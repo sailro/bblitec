@@ -455,7 +455,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "camera:world-matrix-version": {
         provenance:
             "src/scene/world-matrix-state.ts (camera worldMatrixVersion)",
-        consumers: CMAKE,
+        consumers: INVENTORY,
     },
     "camera:view-projection": {
         provenance:
@@ -1081,11 +1081,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "math:quaternion": {
         provenance: "src/math/quat-euler.ts",
-        consumers: CMAKE,
-    },
-    "math:mat4-invert": {
-        provenance: "src/math/invert-mat4.ts",
-        consumers: CMAKE,
+        consumers: INVENTORY,
     },
     "math:mat4-create": {
         provenance:

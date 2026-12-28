@@ -6,10 +6,7 @@
  */
 import ts from "typescript";
 import { type LoweringContext } from "./context.js";
-import {
-    pinnedEulerProxy,
-    pinnedQuaternionMath,
-} from "./pinned-euler-proxy.js";
+import { pinnedEulerProxy } from "./pinned-euler-proxy.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -1282,7 +1279,6 @@ scene_environment(const LibraryScene& scene) {
     return upstream::get_camera_view_matrix(camera.record());
 }
 
-${pinnedQuaternionMath(context)}
 /** ObservableQuat.set over the node's quaternion. */
 inline void node_set_quaternion(SceneNode& node, double x, double y, double z, double w) {
 ${setQuaternion.join("\n")}
@@ -1295,7 +1291,7 @@ ${pinnedEulerProxy(context, {
     quaternion: "node.rotation_quaternion",
     version: "node.quaternion_version",
     syncedVersion: "node.synced_quaternion_version",
-    mathNamespace: "bbl::library",
+    mathNamespace: "upstream",
     setQuaternion: (args) => `node_set_quaternion(node, ${args.join(", ")})`,
 })}
 /**

@@ -3801,6 +3801,12 @@ struct MeshRecord {
     Vec3 rotation{};
     Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
     Vec3 scaling{1.0f, 1.0f, 1.0f};
+    /**
+     * `SceneNode._localMatrix`: the exact affine local setParent keeps, which
+     * may hold a shear no TRS spells. While set it IS the local transform; a
+     * TRS write clears it (`node_trs_written`).
+     */
+    std::optional<std::array<float, 16>> local_matrix;
     // `mesh.receiveShadows`. A composition key for the Standard and PBR
     // families, whose variants carry the sampling code -- and a per-draw
     // VALUE for the node family, whose receiver mixes its factor by the
@@ -3812,7 +3818,8 @@ struct MeshRecord {
     // public object permits either property to be assigned independently:
     // absent, a fixed vector, or a live reader over an array scene code may
     // still write. Retirement releases the geometry but not the Mesh's own
-    // bounds, so it moves the geometry's box here (`retire_mesh_record`).
+    // bounds, so it moves the box the mesh has here (`retire_mesh_record`).
+    // `mesh_local_bounds` is the one reader of the pair.
     MeshBoundOverride bounds_min_override{};
     MeshBoundOverride bounds_max_override{};
     /**
@@ -4066,12 +4073,11 @@ inline bool has_instance_colors(const MeshRecord& mesh) {
     return std::nullopt;
 }
 
-inline void apply_mesh_bound_overrides(const MeshRecord& mesh, Vec3& minimum, Vec3& maximum) {
-    if (const auto override_min = read_mesh_bound_override(mesh.bounds_min_override))
-        minimum = *override_min;
-    if (const auto override_max = read_mesh_bound_override(mesh.bounds_max_override))
-        maximum = *override_max;
-}
+/** `mesh.boundMin` and `mesh.boundMax`, each absent where the pin's is `undefined`. */
+struct MeshLocalBounds {
+    std::optional<Vec3> minimum;
+    std::optional<Vec3> maximum;
+};
 
 // ---------------------------------------------------------------------------
 // Sprites (src/sprite/*). A sprite layer is pure data upstream and stays pure
@@ -8286,12 +8292,31 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
 }
 
 /**
+ * The object-local bounds a mesh has: the box its producer gave the pin's
+ * Mesh (`has_bounds`; a `.babylon` mesh has none, though its geometry
+ * records one), under whichever sides scene code assigned.
+ */
+[[nodiscard]] inline MeshLocalBounds mesh_local_bounds(const Engine& engine,
+                                                       const MeshRecord& mesh) {
+    MeshLocalBounds bounds{read_mesh_bound_override(mesh.bounds_min_override),
+                           read_mesh_bound_override(mesh.bounds_max_override)};
+    if (mesh.has_bounds && mesh.geometry < engine.geometries.size()) {
+        const ModelGeometry& geometry = engine.geometries[mesh.geometry];
+        if (!bounds.minimum)
+            bounds.minimum = geometry.bounds_min;
+        if (!bounds.maximum)
+            bounds.maximum = geometry.bounds_max;
+    }
+    return bounds;
+}
+
+/**
  * `removeFromScene` taking a mesh out of its last scene (`disposeMeshGpu`):
  * the record is retired and gives up its claim on its geometry, whose
  * arrays and slot go with the last claim, and its own slot is offered once
  * no live mesh composes under it and no table reads it
  * (`offer_retired_mesh_slot`). `disposeMeshGpu` destroys GPU buffers only,
- * so the Mesh keeps its `boundMin`/`boundMax`: the geometry's box moves
+ * so the Mesh keeps the `boundMin`/`boundMax` it has: they move
  * onto the record's own bound lanes for the tables that still read it.
  */
 inline void retire_mesh_record(
@@ -8303,15 +8328,14 @@ inline void retire_mesh_record(
     }
     record.retired = true;
     record.live_name.reset();
+    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+    if (bounds.minimum && std::holds_alternative<std::monostate>(record.bounds_min_override))
+        record.bounds_min_override = *bounds.minimum;
+    if (bounds.maximum && std::holds_alternative<std::monostate>(record.bounds_max_override))
+        record.bounds_max_override = *bounds.maximum;
     const std::uint32_t geometry = std::exchange(record.geometry, invalid_handle);
     if (geometry < engine.geometries.size()) {
         ModelGeometry& shared = engine.geometries[geometry];
-        if (std::holds_alternative<std::monostate>(record.bounds_min_override)) {
-            record.bounds_min_override = shared.bounds_min;
-        }
-        if (std::holds_alternative<std::monostate>(record.bounds_max_override)) {
-            record.bounds_max_override = shared.bounds_max;
-        }
         if (shared.owners > 1) {
             --shared.owners;
         } else {
@@ -10293,6 +10317,25 @@ void set_thin_instance_cull_bounds_pad(Engine& engine, MeshHandle mesh, double p
 void mark_mesh_dirty(Engine& engine, MeshHandle mesh);
 /** The same one level up, recursing into both of a node's child arms. */
 void mark_transform_node_dirty(Engine& engine, TransformNodeHandle node, bool local = true);
+/**
+ * scene-node.ts `onWmDirty`: what every write of a node's own position,
+ * rotation or scaling runs. The lanes take the local transform back from a
+ * raw matrix, and the node's subtree is invalidated.
+ */
+void node_trs_written(Engine& engine, MeshHandle mesh);
+void node_trs_written(Engine& engine, TransformNodeHandle node);
+/**
+ * `node.rotation` and `node.rotationQuaternion` as a read sees them: one
+ * rotation, whichever of the two lanes was written last.
+ */
+Vec3d node_rotation(const Engine& engine, MeshHandle mesh);
+Vec3d node_rotation(const Engine& engine, TransformNodeHandle node);
+Vec3d node_rotation(const Engine& engine, SplatMeshHandle splat);
+Vec3d node_rotation(const Engine& engine, FogVolumeHandle volume);
+Vec4d node_rotation_quaternion(const Engine& engine, MeshHandle mesh);
+Vec4d node_rotation_quaternion(const Engine& engine, TransformNodeHandle node);
+Vec4d node_rotation_quaternion(const Engine& engine, SplatMeshHandle splat);
+Vec4d node_rotation_quaternion(const Engine& engine, FogVolumeHandle volume);
 
 /** A provider's `worldMatrix` as the pin's Float32Array world storage reads it. */
 template <typename Values>
@@ -10368,6 +10411,57 @@ inline void clear_mesh_world_matrix_provider(MeshRecord& record) {
     record.provider_world_snapshot.reset();
 }
 
+/**
+ * `mesh.parent === parent`, over the one lane of the field's several that
+ * `Parent` names; an absent handle is the null parent.
+ */
+template <typename Parent>
+[[nodiscard]] bool mesh_parent_is(const MeshRecord& mesh, const Parent& parent) {
+    if (mesh.provider_world || mesh.light_parent.value != invalid_handle)
+        return false;
+    if (parent.value == invalid_handle)
+        return mesh.parent.value == invalid_handle &&
+               mesh.transform_parent.value == invalid_handle && !mesh.parent_world;
+    if constexpr (std::is_same_v<Parent, MeshHandle>)
+        return mesh.parent == parent;
+    else
+        return mesh.transform_parent == parent;
+}
+
+/**
+ * world-matrix-state.ts's parent setter over a mesh or transform-node parent,
+ * or none: the mesh leaves the registry of the parent it had, joins the new
+ * one's, and is invalidated. An unchanged parent is left alone.
+ */
+template <typename Parent>
+void link_mesh_parent(Engine& engine, MeshHandle mesh, const Parent& parent) {
+    MeshRecord& record = handle_at(engine.meshes, mesh);
+    if (mesh_parent_is(record, parent))
+        return;
+    auto* const node = [&] {
+        if constexpr (std::is_same_v<Parent, MeshHandle>)
+            return handle_find(engine.meshes, parent);
+        else
+            return handle_find(engine.transform_nodes, parent);
+    }();
+    if constexpr (std::is_same_v<Parent, MeshHandle>) {
+        if (node)
+            require_live_mesh_parent(*node);
+    }
+    unregister_from_parents(engine, record, mesh);
+    clear_mesh_world_matrix_provider(record);
+    record.parent = MeshHandle{};
+    record.transform_parent = TransformNodeHandle{};
+    if constexpr (std::is_same_v<Parent, MeshHandle>)
+        record.parent = parent;
+    else
+        record.transform_parent = parent;
+    mark_mesh_dirty(engine, mesh);
+    if (node && std::find(node->parented_meshes.begin(), node->parented_meshes.end(), mesh) ==
+                    node->parented_meshes.end())
+        node->parented_meshes.push_back(mesh);
+}
+
 /** The generated `mark_mesh_dirty` walk, for the PAL's provider poll. */
 inline void mark_provider_child_dirty(Engine& engine, MeshHandle mesh) {
     MeshRecord* record = current_mesh_record(engine, mesh);
@@ -10414,7 +10508,8 @@ inline void refresh_world_matrix_providers(Engine& engine) {
         mark_provider_child_dirty(engine, mesh);
     }
 }
-/** Install a mesh quaternion as its rotation source of truth. */
+/** Install a mesh Euler triple, or a quaternion, as its rotation source of truth. */
+void set_mesh_rotation(Engine& engine, MeshHandle mesh, Vec3 rotation);
 void set_mesh_rotation_quaternion(Engine& engine, MeshHandle mesh, Vec4 quaternion);
 void flatten_line_attributes(const std::vector<std::vector<Vec3>>& lines,
                              const std::vector<std::vector<Vec4>>& colors, std::size_t vertex_count,
@@ -11603,32 +11698,9 @@ inline void set_fog_volume_position(Engine& engine, FogVolumeHandle volume, Vec3
     v.position = position;
     ++v.world_matrix_version;
 }
-inline void set_fog_volume_position_component(Engine& engine, FogVolumeHandle volume,
-                                              std::uint32_t axis, double value) {
-    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
-    if (axis == 0)
-        v.position.x = value;
-    else if (axis == 1)
-        v.position.y = value;
-    else if (axis == 2)
-        v.position.z = value;
-    ++v.world_matrix_version;
-}
 inline void set_fog_volume_rotation(Engine& engine, FogVolumeHandle volume, Vec3 rotation) {
     FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
     v.rotation = rotation;
-    v.has_rotation_quaternion = false;
-    ++v.world_matrix_version;
-}
-inline void set_fog_volume_rotation_component(Engine& engine, FogVolumeHandle volume,
-                                              std::uint32_t axis, float value) {
-    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
-    if (axis == 0)
-        v.rotation.x = value;
-    else if (axis == 1)
-        v.rotation.y = value;
-    else if (axis == 2)
-        v.rotation.z = value;
     v.has_rotation_quaternion = false;
     ++v.world_matrix_version;
 }
@@ -11638,34 +11710,9 @@ inline void set_fog_volume_rotation_quaternion(Engine& engine, FogVolumeHandle v
     v.has_rotation_quaternion = true;
     ++v.world_matrix_version;
 }
-inline void set_fog_volume_rotation_quaternion_component(Engine& engine, FogVolumeHandle volume,
-                                                         std::uint32_t axis, float value) {
-    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
-    if (axis == 0)
-        v.rotation_quaternion.x = value;
-    else if (axis == 1)
-        v.rotation_quaternion.y = value;
-    else if (axis == 2)
-        v.rotation_quaternion.z = value;
-    else if (axis == 3)
-        v.rotation_quaternion.w = value;
-    v.has_rotation_quaternion = true;
-    ++v.world_matrix_version;
-}
 inline void set_fog_volume_scaling(Engine& engine, FogVolumeHandle volume, Vec3 scaling) {
     FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
     v.scaling = scaling;
-    ++v.world_matrix_version;
-}
-inline void set_fog_volume_scaling_component(Engine& engine, FogVolumeHandle volume,
-                                             std::uint32_t axis, float value) {
-    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
-    if (axis == 0)
-        v.scaling.x = value;
-    else if (axis == 1)
-        v.scaling.y = value;
-    else if (axis == 2)
-        v.scaling.z = value;
     ++v.world_matrix_version;
 }
 RenderTargetTexture create_render_target_texture(Engine& engine, RenderTargetOptions options,
@@ -12144,6 +12191,8 @@ void set_animation_additive_from_frame(Engine& engine, AnimationGroupHandle grou
                                        double reference_frame);
 js::Callback<void()> attach_control(Engine& engine, CameraHandle camera, const Scene& scene,
                                     CameraControlOptions options = {});
+/** The pinned `wm.markLocalDirty` of a camera: its world moved to a new version. */
+void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);
@@ -12434,27 +12483,27 @@ struct MeshCpuGeometry {
                                                             TransformNodeHandle node);
 [[nodiscard]] js::NumericArrayView scene_node_world_matrix_view(Engine& engine,
                                                                 const SceneNodeHandle& node);
-[[nodiscard]] js::Array<double> mesh_bound_min_array(const Engine& engine, MeshHandle mesh);
-[[nodiscard]] js::Array<double> mesh_bound_max_array(const Engine& engine, MeshHandle mesh);
+[[nodiscard]] js::Nullable<js::Array<double>> mesh_bound_min_array(const Engine& engine,
+                                                                    MeshHandle mesh);
+[[nodiscard]] js::Nullable<js::Array<double>> mesh_bound_max_array(const Engine& engine,
+                                                                    MeshHandle mesh);
 
 inline void set_mesh_bound_component(Engine& engine, MeshHandle mesh, bool is_max, std::size_t axis,
                                      float value) {
     auto& record = handle_at(engine.meshes, mesh);
-    auto& side = is_max ? record.bounds_max_override : record.bounds_min_override;
-    Vec3 bound{};
-    if (const auto existing = read_mesh_bound_override(side)) {
-        bound = *existing;
-    } else if (record.geometry != invalid_handle && record.geometry < engine.geometries.size()) {
-        const auto& geometry = engine.geometries[record.geometry];
-        bound = is_max ? geometry.bounds_max : geometry.bounds_min;
-    }
+    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+    const std::optional<Vec3>& current = is_max ? bounds.maximum : bounds.minimum;
+    if (!current)
+        throw std::runtime_error("Mesh '" + record.name + "' has no " +
+                                 (is_max ? "boundMax" : "boundMin") + " to write a component of.");
+    Vec3 bound = *current;
     if (axis == 0)
         bound.x = value;
     else if (axis == 1)
         bound.y = value;
     else if (axis == 2)
         bound.z = value;
-    side = bound;
+    (is_max ? record.bounds_max_override : record.bounds_min_override) = bound;
 }
 
 /** `createGpuPicker(scene)`. */

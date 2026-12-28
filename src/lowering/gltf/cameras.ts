@@ -2,10 +2,19 @@ import { recordAt } from "../../compiler/record-access.js";
 
 /** Native storage for source-constructed cameras; live pose scheduling is separate. */
 export function gltfCamerasCpp(): {
+    parentWriter: string;
     loading: string;
     poseRefresh: string;
 } {
     return {
+        parentWriter: `
+void set_gltf_camera_parent_world(CameraRecord& camera, const Matrix& parent_world) {
+    if (camera.has_parent_world && camera.parent_world == parent_world) return;
+    camera.parent_world = parent_world;
+    camera.has_parent_world = true;
+    dirty_camera_transform(camera);
+}
+`,
         loading: `
     if (load_cameras) {
         std::vector<CameraHandle> loaded_cameras;
@@ -51,8 +60,7 @@ export function gltfCamerasCpp(): {
             for (const AnimatedCameraBinding& binding : animation_runtime->camera_nodes) {
                 if (binding.camera.value >= engine.cameras.size() || binding.node >= animation_runtime->nodes.size()) continue;
                 auto& camera = ${recordAt("engine.cameras", "binding.camera")};
-                camera.parent_world = upstream::matrix_product(gltf_rooted_world(compute_animated_world(binding.node)), binding.local);
-                camera.has_parent_world = true;
+                set_gltf_camera_parent_world(camera, upstream::matrix_product(gltf_rooted_world(compute_animated_world(binding.node)), binding.local));
             }
 `,
     };

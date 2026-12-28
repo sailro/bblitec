@@ -2553,7 +2553,6 @@ export type Feature =
     // two reaches it.
     | "math:normalize-vec3"
     | "math:quaternion"
-    | "math:mat4-invert"
     | "math:mat4-create"
     // `src/math/create-quat-from-look-direction-rh.ts` and its rotation-basis helper,
     // translated together only when scene code calls the public function.

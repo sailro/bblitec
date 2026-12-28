@@ -62,7 +62,11 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
             .join("\n")}
     }
     namespace bbl {
-        ${["mark_mesh_dirty", "set_mesh_rotation_quaternion"]
+        ${[
+            "mark_mesh_dirty",
+            "node_trs_written",
+            "set_mesh_rotation_quaternion",
+        ]
             .map((name) => cppFunction(scene, `void ${name}(`))
             .join("\n")}
     }

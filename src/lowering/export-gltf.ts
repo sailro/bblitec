@@ -428,15 +428,10 @@ std::array<double, 3> xyz(const auto& value) {
     return {static_cast<double>(value.x), static_cast<double>(value.y), static_cast<double>(value.z)};
 }
 
-/** A record's \`rotationQuaternion\`: its quaternion, or its Euler angles as one. */
+/** A record's \`rotationQuaternion\`. */
 std::array<double, 4> node_quaternion(const auto& node) {
-    const Vec3& euler = node.rotation;
-    const Vec4& quat = node.rotation_quaternion;
-    if (node.has_rotation_quaternion || (euler.x == 0.0f && euler.y == 0.0f && euler.z == 0.0f))
-        return {static_cast<double>(quat.x), static_cast<double>(quat.y),
-                static_cast<double>(quat.z), static_cast<double>(quat.w)};
-    return euler_to_quat(static_cast<double>(euler.x), static_cast<double>(euler.y),
-                         static_cast<double>(euler.z));
+    const Vec4d quaternion = upstream::rotation_quaternion_of(node);
+    return {quaternion.x, quaternion.y, quaternion.z, quaternion.w};
 }
 
 std::uint32_t fnv1a_32(const std::vector<std::uint8_t>& bytes) {
@@ -1380,7 +1375,7 @@ void write_trs(json& out, bool convert, const std::array<double, 3>& t, const st
 }
 
 /** A node's local matrix, or the nearest TRS of one glTF cannot hold. */
-void write_matrix(ExportContext& ctx, json& out, bool convert, const js::F32Array& local, const std::string& name) {
+void write_matrix(ExportContext& ctx, json& out, bool convert, const auto& local, const std::string& name) {
     std::array<float, 16> matrix{};
     std::array<double, 16> cells{};
     for (std::size_t cell = 0; cell < 16; ++cell)
@@ -1478,7 +1473,7 @@ bool can_fold_mesh(const Engine& engine, NodeKey child, std::optional<NodeKey> f
     if (!child.is_mesh)
         return false;
     const MeshRecord& m = engine.meshes[child.index];
-    if (!m.children.empty() || extras.contains(child) || !is_identity_trs(m))
+    if (m.local_matrix || !m.children.empty() || extras.contains(child) || !is_identity_trs(m))
         return false;
     if (!first)
         return true;
@@ -1536,16 +1531,16 @@ std::optional<std::size_t> export_node(ExportContext& ctx, NodeKey key, bool con
         }
     }
 
-    if (key.is_mesh) {
-        const MeshRecord& m = ctx.engine.meshes[key.index];
-        write_trs(out, convert, xyz(m.position), node_quaternion(m), xyz(m.scaling));
-    } else {
-        const TransformNodeRecord& tn = ctx.engine.transform_nodes[key.index];
-        if (tn.local_matrix)
-            write_matrix(ctx, out, convert, *tn.local_matrix, tn.name);
+    const auto write_transform = [&](const auto& node) {
+        if (node.local_matrix)
+            write_matrix(ctx, out, convert, *node.local_matrix, node.name);
         else
-            write_trs(out, convert, xyz(tn.position), node_quaternion(tn), xyz(tn.scaling));
-    }
+            write_trs(out, convert, xyz(node.position), node_quaternion(node), xyz(node.scaling));
+    };
+    if (key.is_mesh)
+        write_transform(ctx.engine.meshes[key.index]);
+    else
+        write_transform(ctx.engine.transform_nodes[key.index]);
 
     json primitives = json::array();
     std::vector<double> weights;

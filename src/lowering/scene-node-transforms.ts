@@ -1,31 +1,35 @@
 /** Adapt the public SceneNode union to the existing concrete TRS writers. */
 import {
     SCENE_NODE_TRANSFORMS,
+    sceneNodeVectorCpp,
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
 import { recordAt } from "../compiler/record-access.js";
 import { PARENT_WRITERS } from "../engine-operations.js";
 import type { LoweringContext } from "./context.js";
 
-function assetRead(descriptor: SceneNodeTransformDescriptor): string {
-    const root =
-        descriptor.nativeField === "rotation"
-            ? "asset_root_rotation(engine, concrete)"
-            : `asset_record(engine, concrete.value).root_${descriptor.nativeField}`;
-    return `const auto root = ${root};
-                return ${descriptor.cppType}{${descriptor.components.map((c) => `static_cast<${descriptor.precision}>(root.${c})`).join(", ")}};`;
+/** A lane read through its owner, as the union's own vector type. */
+function laneRead(
+    descriptor: SceneNodeTransformDescriptor,
+    kind: "mesh" | "transform-node" | "asset-root",
+): string {
+    return `const auto lane = ${sceneNodeVectorCpp(kind, "concrete", "engine", descriptor)};
+            return ${descriptor.cppType}{${descriptor.components.map((c) => `static_cast<${descriptor.precision}>(lane.${c})`).join(", ")}};`;
 }
 
 function assetWrite(descriptor: SceneNodeTransformDescriptor): string {
     return `${descriptor.assetSetter}(engine, concrete, ${descriptor.components.length === 4 ? "Vec4d" : "Vec3d"}{${descriptor.components.map((c) => `value.${c}`).join(", ")}});`;
 }
 
-function meshWrite(descriptor: SceneNodeTransformDescriptor): string {
+function meshWrite(
+    descriptor: SceneNodeTransformDescriptor,
+    value: string,
+): string {
     if (descriptor.meshSetter) {
-        return `${descriptor.meshSetter}(engine, concrete, value);`;
+        return `${descriptor.meshSetter}(engine, concrete, ${value});`;
     }
-    return `${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField} = value;
-            mark_mesh_dirty(engine, concrete);`;
+    return `${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField} = ${value};
+            node_trs_written(engine, concrete);`;
 }
 
 function componentWrite(
@@ -38,19 +42,12 @@ function componentWrite(
                 `case ${index}u: vector.${component} = value; break;`,
         )
         .join("\n            ");
-    const mesh = descriptor.meshSetter
-        ? `${descriptor.cppType} vector =
-                ${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField};
-            assign_component(vector);
-            ${descriptor.meshSetter}(engine, concrete, vector);`
-        : `auto& vector =
-                ${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField};
-            assign_component(vector);
-            mark_mesh_dirty(engine, concrete);`;
+    const current = `${descriptor.cppType} vector = scene_node_${descriptor.nativeField}(engine, node);
+            assign_component(vector);`;
+    const mesh = `${current}
+            ${meshWrite(descriptor, "vector")}`;
     const transformNode = transformNodes
-        ? `${descriptor.cppType} vector =
-                ${recordAt("engine.transform_nodes", "concrete")}.${descriptor.nativeField};
-            assign_component(vector);
+        ? `${current}
             ${descriptor.transformNodeSetter}(engine, concrete, vector);`
         : 'throw std::runtime_error("No transform-node factory is reached by this scene.");';
     const asset = `${descriptor.assetComponentSetter}(engine, concrete, component, value);`;
@@ -188,16 +185,18 @@ export function sceneNodeTraversalSource(
 MeshVisibility& scene_node_visibility(Engine& engine, const SceneNodeHandle& node) {
     return std::visit([&](const auto& concrete) -> MeshVisibility& {
         using Handle = std::decay_t<decltype(concrete)>;
-        if constexpr (std::is_same_v<Handle, MeshHandle>) return engine.meshes.at(concrete.value).visible;
-        else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) return engine.transform_nodes.at(concrete.value).visible;
-        else if constexpr (std::is_same_v<Handle, AssetHandle>) return engine.transform_nodes.at(engine.assets.at(concrete.value).root_node.value).visible;
+        if constexpr (std::is_same_v<Handle, MeshHandle>) return ${recordAt("engine.meshes", "concrete")}.visible;
+        else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) return ${recordAt("engine.transform_nodes", "concrete")}.visible;
+        else if constexpr (std::is_same_v<Handle, AssetHandle>) return ${recordAt("engine.transform_nodes", `${recordAt("engine.assets", "concrete")}.root_node`)}.visible;
         else throw std::runtime_error("Light SceneNode has no mesh visibility.");
     }, node);
 }
 
 js::Nullable<std::shared_ptr<ThinInstancePoolData>> scene_node_thin_instance_pool(Engine& engine, const SceneNodeHandle& node) {
     const auto* mesh = std::get_if<MeshHandle>(&node);
-    return mesh && engine.meshes.at(mesh->value).thin_instances ? js::Nullable<std::shared_ptr<ThinInstancePoolData>>{engine.meshes.at(mesh->value).thin_instances} : js::Nullable<std::shared_ptr<ThinInstancePoolData>>{};
+    if (!mesh) return {};
+    const auto& pool = ${recordAt("engine.meshes", "*mesh")}.thin_instances;
+    return pool ? js::Nullable<std::shared_ptr<ThinInstancePoolData>>{pool} : js::Nullable<std::shared_ptr<ThinInstancePoolData>>{};
 }
 
 bool scene_node_has_thin_instance_property(Engine& engine, const SceneNodeHandle& node) {
@@ -267,7 +266,7 @@ std::size_t SceneNodeChildrenView::size() const {
         } else if constexpr (std::is_same_v<Handle, LightHandle>) {
             return 0u;
         } else {
-            const auto root = engine_->assets.at(concrete.value).root_node;
+            const auto root = ${recordAt("engine_->assets", "concrete")}.root_node;
             if (root.value == invalid_handle)
                 throw std::runtime_error("SceneNode.children requires a retained imported node hierarchy.");
             return ${recordAt("engine_->transform_nodes", "root")}.children.size();
@@ -286,7 +285,7 @@ SceneNodeHandle SceneNodeChildrenView::operator[](std::size_t index) const {
         } else {
             const auto root = [&]() {
                 if constexpr (std::is_same_v<Handle, TransformNodeHandle>) return concrete;
-                else return engine_->assets.at(concrete.value).root_node;
+                else return ${recordAt("engine_->assets", "concrete")}.root_node;
             }();
             const auto& child = ${recordAt("engine_->transform_nodes", "root")}.children.at(index);
             return std::visit([](const auto& entry) -> SceneNodeHandle { return entry; }, child);
@@ -308,11 +307,11 @@ ${descriptor.cppType} scene_node_${descriptor.nativeField}(
     return std::visit([&engine](const auto& concrete) -> ${descriptor.cppType} {
         using Handle = std::decay_t<decltype(concrete)>;
         if constexpr (std::is_same_v<Handle, MeshHandle>) {
-            return ${recordAt("engine.meshes", "concrete")}.${descriptor.nativeField};
+            ${laneRead(descriptor, "mesh")}
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
-            return ${recordAt("engine.transform_nodes", "concrete")}.${descriptor.nativeField};
+            ${laneRead(descriptor, "transform-node")}
         } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
-            ${assetRead(descriptor)}
+            ${laneRead(descriptor, "asset-root")}
         } else {
             return ${descriptor.cppType}{};
         }
@@ -324,7 +323,7 @@ void ${descriptor.sceneNodeSetter}(
     std::visit([&](const auto& concrete) {
         using Handle = std::decay_t<decltype(concrete)>;
         if constexpr (std::is_same_v<Handle, MeshHandle>) {
-            ${meshWrite(descriptor)}
+            ${meshWrite(descriptor, "value")}
         } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
             ${transformNodeWrite}
         } else if constexpr (std::is_same_v<Handle, AssetHandle>) {

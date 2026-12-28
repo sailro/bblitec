@@ -12,21 +12,10 @@ import {
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
 
-import { pinnedHeader } from "./pinned-header.js";
 import { sameSource } from "../compiler/syntax.js";
 
-export function pinnedQuaternionHeader(context: LoweringContext): string {
-    return pinnedHeader(
-        ["<array>", "<cmath>", "<bblite/js_data.hpp>"],
-        pinnedQuaternionMath(context),
-    );
-}
-
-/** The pin's quaternion conversions, or the first alone for a unit that never reads Euler angles back. */
-export function pinnedQuaternionMath(
-    context: LoweringContext,
-    inverse = true,
-): string {
+/** The pin's quaternion conversions, shared by observable transform adapters. */
+export function pinnedQuaternionMath(context: LoweringContext): string {
     const calls = new Map<string, PinnedCallSpelling>();
     return (
         [
@@ -39,7 +28,6 @@ export function pinnedQuaternionMath(
             ],
         ] as const
     )
-        .slice(0, inverse ? 2 : 1)
         .map(([symbol, cppName, parameters, arity]) =>
             lowerPinnedFunction(
                 context,

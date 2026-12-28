@@ -28,6 +28,9 @@ interface PinnedCaster {
 const positions = [1, 2, 3, -4, 0.5, 2, 0, -1, -3, 2.25, 3, 0];
 const joints = [0, 1, 0, 0, 1, 7, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0];
 const weights = [0.75, 0.25, 0, 0, 0.5, 0.5, 0, 0, 1, 0, 0, 0, 0.5, 0.5, 0, 0];
+/** The second influence set of an eight-influence skin: it alone reaches bone 2. */
+const joints1 = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+const weights1 = [0.25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0];
 /** Column-major bone palette: a rotation about Y with a translation, and a scaled offset. */
 const boneMatrices = [
     0.6, 0, -0.8, 0, 0, 1, 0, 0, 0.8, 0, 0.6, 0, 1.5, -2, 0.25, 1, 2, 0, 0, 0,
@@ -41,6 +44,7 @@ const morphDeltas = [0.5, 0, 0, -1, 2, 0, 0, 0, 0.25, 0, 0, 0];
 async function pinnedBounds(providers: {
     skeleton: boolean;
     morph: boolean;
+    eight?: boolean;
 }): Promise<number[]> {
     const pin = await import("@babylonjs/lite");
     let fitted: PinnedCaster[] = [];
@@ -74,6 +78,12 @@ async function pinnedBounds(providers: {
             boneCount: 3,
             joints: new Uint16Array(joints),
             weights: new Float32Array(weights),
+            ...(providers.eight
+                ? {
+                      joints1: new Uint16Array(joints1),
+                      weights1: new Float32Array(weights1),
+                  }
+                : {}),
             boneMatrices: new Float32Array(boneMatrices),
         },
         morphTargets: {
@@ -97,6 +107,7 @@ async function pinnedBounds(providers: {
 function nativeBounds(
     native: NonNullable<ReturnType<typeof optionalNativeFixtureTools>>,
     morph: readonly number[],
+    eight = false,
 ): number[][] {
     const floats = (values: readonly number[]): string =>
         values.map(floatLiteral).join(",");
@@ -105,7 +116,12 @@ function nativeBounds(
         (_, vertex) =>
             `{ModelVertex v; v.position={${floats(positions.slice(vertex * 3, vertex * 3 + 3))}}; ` +
             `v.joints={${joints.slice(vertex * 4, vertex * 4 + 4).join(",")}}; ` +
-            `v.weights={${floats(weights.slice(vertex * 4, vertex * 4 + 4))}}; geometry.vertices.push_back(v);}`,
+            `v.weights={${floats(weights.slice(vertex * 4, vertex * 4 + 4))}}; ` +
+            (eight
+                ? `v.joints1={${joints1.slice(vertex * 4, vertex * 4 + 4).join(",")}}; ` +
+                  `v.weights1={${floats(weights1.slice(vertex * 4, vertex * 4 + 4))}}; `
+                : "") +
+            `geometry.vertices.push_back(v);}`,
     ).join("\n    ");
     const palette = Array.from(
         { length: 3 },
@@ -136,8 +152,8 @@ int main() {
     };
     fit({${floats([-4, -1, -3])}}, {${floats([2.25, 3, 3])}}, false);
     fit({${floats(morph.slice(0, 3))}}, {${floats(morph.slice(3))}}, true);
-    // Both fits read one cache: bones 0 and 1, built once.
-    return geometry.skinned_bones.boxes.size() == 2 ? 0 : 2;
+    // Both fits read one cache: the weighted bones' boxes, built once.
+    return geometry.skinned_bones.boxes.size() == ${eight ? 3 : 2} ? 0 : 2;
 }
 `,
     );
@@ -179,20 +195,25 @@ test("emits the skeleton caster bounds only for a scene that registers them", ()
     );
 });
 
-test("fits a skinned caster by its bones' live boxes, as the pin does", async (t) => {
-    const native = optionalNativeFixtureTools();
-    if (!native) {
-        t.skip("Native fixture compiler unavailable.");
-        return;
-    }
-    const morph = await pinnedBounds({ skeleton: false, morph: true });
-    const [alone, composed] = nativeBounds(native, morph);
-    assert.deepEqual(
-        alone,
-        (await pinnedBounds({ skeleton: true, morph: false })).map(Math.fround),
-    );
-    assert.deepEqual(
-        composed,
-        (await pinnedBounds({ skeleton: true, morph: true })).map(Math.fround),
-    );
-});
+for (const eight of [false, true])
+    test(`fits a skinned caster of ${eight ? "eight" : "four"} influences by its bones' live boxes, as the pin does`, async (t) => {
+        const native = optionalNativeFixtureTools();
+        if (!native) {
+            t.skip("Native fixture compiler unavailable.");
+            return;
+        }
+        const morph = await pinnedBounds({ skeleton: false, morph: true });
+        const [alone, composed] = nativeBounds(native, morph, eight);
+        assert.deepEqual(
+            alone,
+            (await pinnedBounds({ skeleton: true, morph: false, eight })).map(
+                Math.fround,
+            ),
+        );
+        assert.deepEqual(
+            composed,
+            (await pinnedBounds({ skeleton: true, morph: true, eight })).map(
+                Math.fround,
+            ),
+        );
+    });

@@ -1,3 +1,4 @@
+import { pixelViewportResolverCpp } from "./pixel-viewport.js";
 import { lowerFrameGraphTaskActions } from "./frame-graph-task-actions.js";
 import { pinnedHeader } from "./pinned-header.js";
 import ts from "typescript";
@@ -98,31 +99,8 @@ export class GeometryOutputLowerer {
             copyModule,
             "buildBlitPath",
         );
-        for (const [name, expected] of [
-            // The extents the boundaries are floored against are the
-            // TARGET's, matching the emitted resolve_copy_viewport
-            // parameters — the flip below runs in target space.
-            ["w", "target._width"],
-            ["h", "target._height"],
-            ["x", "Math.floor(v.x * w)"],
-            ["vw", "Math.floor((v.x + v.width) * w) - x"],
-            ["yTop", "Math.floor(v.y * h)"],
-            ["vh", "Math.floor((v.y + v.height) * h) - yTop"],
-        ] as const) {
-            this.context.assertExpressionShape(
-                this.context.variableInitializer(buildBlitPath, name),
-                expected,
-                `Copy viewport '${name}'`,
-            );
-        }
-        // The composed pixel rectangle, field by field — and with it the
-        // upstream provenance of the emitted Y-flip. The pinned
-        // buildBlitPath converts the BJS-space viewport (y = 0 at the
-        // visual bottom) to a top-origin pixel row as `h - yTop - vh`, and
-        // the emitted resolve_copy_viewport carries exactly that expression
-        // as `target_height - y_top - viewport_height`. The flip is the
-        // pin's own convention, not a native render-target choice, so it is
-        // anchored here rather than documented as ours.
+        // The composed rectangle converts the BJS-space viewport (y = 0 at the
+        // visual bottom) to a top-origin pixel row, in target space.
         const viewportCompositions = this.context
             .findNodes(buildBlitPath, (node): node is ts.BinaryExpression =>
                 ts.isBinaryExpression(node),
@@ -146,26 +124,6 @@ export class GeometryOutputLowerer {
         const viewportRect = this.context.unwrapExpression(
             viewportCompositions[0]!.right,
         ) as ts.ObjectLiteralExpression;
-        this.context.assertExpressionShape(
-            this.context.propertyInitializer(viewportRect, "y"),
-            "h - yTop - vh",
-            "Copy viewport Y-flip",
-        );
-        for (const [field, source] of [
-            ["x", "x"],
-            ["w", "vw"],
-            ["h", "vh"],
-        ] as const) {
-            const initializer = this.context.unwrapExpression(
-                this.context.propertyInitializer(viewportRect, field),
-            );
-            if (!ts.isIdentifier(initializer) || initializer.text !== source) {
-                this.context.contractError(
-                    viewportRect,
-                    `Expected pixel viewport '${field}' to carry '${source}'.`,
-                );
-            }
-        }
         const { declaration: createCopyTask } =
             this.context.functionDeclaration(
                 copyModule,
@@ -316,35 +274,16 @@ ${meshRemoval ? "#include <bblite/upstream/render_task_removal.hpp>\n" : ""}#inc
 
 namespace bbl::upstream {
 
-PixelViewport resolve_copy_viewport(
-    const NormalizedViewport& viewport,
-    std::uint32_t target_width,
-    std::uint32_t target_height) {
-    const auto pixel = [](
-                           double coordinate,
-                           std::uint32_t extent) -> std::int32_t {
-        return static_cast<std::int32_t>(
-            std::floor(
-                coordinate *
-                static_cast<double>(extent)));
-    };
-    const std::int32_t x = pixel(viewport.x, target_width);
-    const std::int32_t right =
-        pixel(viewport.x + viewport.width, target_width);
-    const std::int32_t y_top =
-        pixel(viewport.y, target_height);
-    const std::int32_t bottom =
-        pixel(viewport.y + viewport.height, target_height);
-    const std::int32_t viewport_height = bottom - y_top;
-    return PixelViewport{
-        x,
-        static_cast<std::int32_t>(target_height) -
-            y_top -
-            viewport_height,
-        right - x,
-        viewport_height,
-    };
-}
+${pixelViewportResolverCpp(this.context, {
+    cppName: "resolve_copy_viewport",
+    scope: buildBlitPath,
+    viewport: "v",
+    target: "target",
+    locals: ["w", "h", "x", "vw", "yTop", "vh"],
+    rectangle: ["x", "y", "w", "h"].map((lane) =>
+        this.context.propertyInitializer(viewportRect, lane),
+    ),
+})}
 
 } // namespace bbl::upstream
 

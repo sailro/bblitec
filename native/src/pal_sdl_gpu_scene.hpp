@@ -211,27 +211,11 @@ void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camer
 [[nodiscard]] inline bool compute_mesh_local_bounding_sphere(const Engine& engine,
                                                              const MeshRecord& record,
                                                              std::array<float, 4>& out) {
-    bool has_min = false;
-    bool has_max = false;
-    Vec3 minimum{};
-    Vec3 maximum{};
-    if (record.has_bounds && record.geometry < engine.geometries.size()) {
-        const ModelGeometry& geometry = engine.geometries[record.geometry];
-        minimum = geometry.bounds_min;
-        maximum = geometry.bounds_max;
-        has_min = true;
-        has_max = true;
-    }
-    if (const auto override_min = read_mesh_bound_override(record.bounds_min_override)) {
-        minimum = *override_min;
-        has_min = true;
-    }
-    if (const auto override_max = read_mesh_bound_override(record.bounds_max_override)) {
-        maximum = *override_max;
-        has_max = true;
-    }
-    if (!has_min || !has_max)
+    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+    if (!bounds.minimum || !bounds.maximum)
         return false;
+    const Vec3 minimum = *bounds.minimum;
+    const Vec3 maximum = *bounds.maximum;
     if (!std::isfinite(minimum.x) || !std::isfinite(minimum.y) || !std::isfinite(minimum.z) ||
         !std::isfinite(maximum.x) || !std::isfinite(maximum.y) || !std::isfinite(maximum.z) ||
         minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z) {

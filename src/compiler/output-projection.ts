@@ -226,7 +226,6 @@ export const featureSources: Record<Feature, string[]> = {
     "math:normalize-vec3": [],
     "math:quaternion": [],
     "math:mat4-create": [],
-    "math:mat4-invert": [],
     "math:look-direction": [],
     "picking:ray": [],
     "picking:gpu": [],
@@ -885,15 +884,12 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     const lookDirectionInclude = features.includes("math:look-direction")
         ? "#include <bblite/upstream/pinned_look_direction.hpp>\n"
         : "";
-    const mat4InvertInclude = features.includes("math:mat4-invert")
-        ? "#include <bblite/upstream/pinned_mat4_invert.hpp>\n"
-        : "";
     const jsDataInclude =
         (features.includes("picking:ray")
             ? "#include <bblite/upstream/picking_ray.hpp>\n"
             : "") +
         (features.includes("math:quaternion")
-            ? "#include <bblite/upstream/pinned_quaternion.hpp>\n"
+            ? "#include <bblite/upstream/pinned_world_transform.hpp>\n"
             : "") +
         (features.includes("math:mat4-create")
             ? "#include <bblite/upstream/pinned_mat4_create.hpp>\n"
@@ -1027,7 +1023,7 @@ ${(
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
 ${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
-${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
+${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>
 #include <exception>

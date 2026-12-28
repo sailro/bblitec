@@ -6841,7 +6841,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         return this.typed(node) ?? super.expressionDomain(node);
     }
 
-    protected override stringExpression(expression: ts.Expression): string {
+    public override stringExpression(expression: ts.Expression): string {
         return this.convert(expression, { kind: "string" });
     }
 

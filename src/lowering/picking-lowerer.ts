@@ -720,8 +720,8 @@ void populate_picked_point(
     if (!inverse) return;
     info.picked_point = unproject_point(
         *inverse,
-        2.0 * sample_x / width - 1.0,
-        1.0 - 2.0 * sample_y / height,
+        ${this.pickedNdc("ndcX")},
+        ${this.pickedNdc("ndcY")},
         depth);
 }
 
@@ -736,6 +736,23 @@ ${billboardPick ? this.lowerBillboardWrapper() : ""}
 } // namespace bbl
 `,
         };
+    }
+
+    /** One NDC coordinate of the sampled pixel, as `pickAsyncImpl` states it. */
+    private pickedNdc(name: "ndcX" | "ndcY"): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            gpuPickerModule,
+            "pickAsyncImpl",
+        );
+        return new PinnedNumericLowerer(file, {
+            calls: new Map(),
+            bindings: new Map<string, PinnedBinding>([
+                ["sampleX", { cpp: "sample_x", type: "scalar" }],
+                ["sampleY", { cpp: "sample_y", type: "scalar" }],
+                ["w", { cpp: "width", type: "scalar" }],
+                ["h", { cpp: "height", type: "scalar" }],
+            ]),
+        }).expression(this.context.variableInitializer(declaration, name));
     }
 
     /**

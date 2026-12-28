@@ -88,7 +88,7 @@ test("native manager keeps registered group identities during callback growth an
 #include <fstream>
 #include <functional>
 using Json=nlohmann::json;
-namespace bbl {void mark_mesh_dirty(Engine&,MeshHandle){}}
+namespace bbl {void node_trs_written(Engine&,MeshHandle){} Vec4d node_rotation_quaternion(const Engine&,MeshHandle){return {0,0,0,1};}}
 int main(){using namespace bbl;Engine engine;Json expected;std::ifstream("cases.json")>>expected;Json actual=Json::array();
     for(bool blending:{false,true}){
         auto manager=create_animation_manager(engine);Json events=Json::array();bool added=false;

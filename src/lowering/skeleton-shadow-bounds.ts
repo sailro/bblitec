@@ -9,15 +9,20 @@
  * where the carrier is filled and composes over the morph provider's box
  * there, in the pin's stage order.
  *
- * The two numeric helpers are lowered from `src/mesh/aabb-corners.ts`. The
- * bone-box build closes over its arrays through a nested `accumulate` arrow
- * and returns object records, and the provider is a method on an object
- * literal over a WeakMap cache; neither is a shape `lowerPinnedFunction`
- * translates, so both are restated below and every pinned function they
- * restate is held to its complete body.
+ * The corner arithmetic and the bone-box build are lowered from
+ * `src/mesh/aabb-corners.ts`. The provider is a method on an object literal
+ * over a WeakMap cache, which `lowerPinnedFunction` does not translate: it is
+ * restated below, and every pinned function it restates is held to its
+ * complete body.
  */
+import ts from "typescript";
 import type { LoweringContext } from "./context.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    type PinnedBinding,
+    type PinnedRecordShape,
+} from "./pinned-numeric-lowerer.js";
 
 const cornersModule = "src/mesh/aabb-corners.ts";
 const providerModule = "src/shadow/enable-skeleton-shadows.ts";
@@ -117,87 +122,6 @@ const restatedBodies: readonly (readonly [string, string, string])[] = [
     return next;
 }`,
     ],
-    [
-        cornersModule,
-        "buildSkinnedBoneCorners",
-        `{
-    const positions = mesh._cpuPositions;
-    const skeleton = mesh.skeleton;
-    if (!positions || positions.length === 0 || !skeleton || !skeleton.weights) {
-        return null;
-    }
-
-    const vertexCount = (positions.length / 3) | 0;
-    const boneCount = skeleton.boneCount;
-    const boneMin = new F32(boneCount * 3).fill(Number.POSITIVE_INFINITY);
-    const boneMax = new F32(boneCount * 3).fill(Number.NEGATIVE_INFINITY);
-    const boneUsed = new Uint8Array(boneCount);
-
-    const accumulate = (joints: Uint8Array | Uint16Array, weights: Float32Array, vertex: number): void => {
-        const base = vertex * 4;
-        for (let k = 0; k < 4; k++) {
-            if (weights[base + k]! > 0) {
-                const bone = joints[base + k]!;
-                if (bone < boneCount) {
-                    const bo = bone * 3;
-                    const vo = vertex * 3;
-                    if (positions[vo]! < boneMin[bo]!) {
-                        boneMin[bo] = positions[vo]!;
-                    }
-                    if (positions[vo + 1]! < boneMin[bo + 1]!) {
-                        boneMin[bo + 1] = positions[vo + 1]!;
-                    }
-                    if (positions[vo + 2]! < boneMin[bo + 2]!) {
-                        boneMin[bo + 2] = positions[vo + 2]!;
-                    }
-                    if (positions[vo]! > boneMax[bo]!) {
-                        boneMax[bo] = positions[vo]!;
-                    }
-                    if (positions[vo + 1]! > boneMax[bo + 1]!) {
-                        boneMax[bo + 1] = positions[vo + 1]!;
-                    }
-                    if (positions[vo + 2]! > boneMax[bo + 2]!) {
-                        boneMax[bo + 2] = positions[vo + 2]!;
-                    }
-                    boneUsed[bone] = 1;
-                }
-            }
-        }
-    };
-
-    const joints0 = skeleton.joints;
-    const weights0 = skeleton.weights;
-    const joints1 = skeleton.joints1;
-    const weights1 = skeleton.weights1;
-    for (let v = 0; v < vertexCount; v++) {
-        accumulate(joints0, weights0, v);
-        if (joints1 && weights1) {
-            accumulate(joints1, weights1, v);
-        }
-    }
-
-    const bones: BoneCornerBox[] = [];
-    for (let b = 0; b < boneCount; b++) {
-        if (boneUsed[b]) {
-            const o = b * 3;
-            bones.push({
-                boneIndex: b,
-                corners: extentCorners([boneMin[o]!, boneMin[o + 1]!, boneMin[o + 2]!], [boneMax[o]!, boneMax[o + 1]!, boneMax[o + 2]!]),
-            });
-        }
-    }
-    return bones;
-}`,
-    ],
-    [
-        cornersModule,
-        "extentCorners",
-        `{
-    const c = new F32(24);
-    setExtentCorners(c, min, max);
-    return c;
-}`,
-    ],
     // The stage order the composition reads: skeleton bounds sit at
     // provider index 0 and morph bounds at 1, so a caster that both apply
     // to takes the skeleton provider, over the morph provider's box.
@@ -241,6 +165,156 @@ const restatedBodies: readonly (readonly [string, string, string])[] = [
     ],
 ];
 
+/** The pin's `BoneCornerBox` as the geometry's cache holds it. */
+const boneCornerBox: PinnedRecordShape = {
+    cpp: "SkinnedBoneCorners",
+    members: [
+        {
+            name: "boneIndex",
+            read: (owner) =>
+                new Map([["", { cpp: `${owner}.bone_index`, type: "scalar" }]]),
+            store: (value) => `static_cast<std::uint32_t>(${value})`,
+        },
+        {
+            name: "corners",
+            read: (owner) =>
+                new Map([["", { cpp: `${owner}.corners`, type: "f32" }]]),
+            store: (value) => value,
+        },
+    ],
+};
+
+/**
+ * `buildSkinnedBoneCorners` past its reads of the mesh, which the native
+ * caller hands over as the pin's flat arrays.
+ */
+function lowerBuildSkinnedBoneCorners(context: LoweringContext): string {
+    const { file, declaration } = context.functionDeclaration(
+        cornersModule,
+        "buildSkinnedBoneCorners",
+    );
+    const statements = declaration.body!.statements;
+    context.assertStatementShapes(
+        declaration,
+        statements.slice(0, 3),
+        `const positions = mesh._cpuPositions;
+    const skeleton = mesh.skeleton;
+    if (!positions || positions.length === 0 || !skeleton || !skeleton.weights) {
+        return null;
+    }`,
+        "Skinned bone box inputs",
+    );
+    const f32 = (cpp: string): PinnedBinding => ({ cpp, type: "f32" });
+    const body = lowerPinnedBody(file, statements.slice(3), {
+        bindings: new Map<string, PinnedBinding>([
+            ["positions", f32("positions")],
+            ["skeleton.boneCount", { cpp: "bone_count", type: "scalar" }],
+            ["skeleton.joints", { cpp: "joints", type: "u32" }],
+            ["skeleton.weights", f32("weights")],
+            [
+                "skeleton.joints1",
+                {
+                    cpp: "joints1",
+                    type: "u32",
+                    absentCpp: "joints1.empty()",
+                },
+            ],
+            [
+                "skeleton.weights1",
+                { ...f32("weights1"), absentCpp: "weights1.empty()" },
+            ],
+            [
+                "Number.POSITIVE_INFINITY",
+                {
+                    cpp: "std::numeric_limits<double>::infinity()",
+                    type: "scalar",
+                },
+            ],
+            [
+                "Number.NEGATIVE_INFINITY",
+                {
+                    cpp: "-std::numeric_limits<double>::infinity()",
+                    type: "scalar",
+                },
+            ],
+        ]),
+        calls: new Map(),
+        recordTypes: new Map([["BoneCornerBox", boneCornerBox]]),
+        // The local storage: the filled `new F32(count).fill(value)` and the
+        // zeroed `new Uint8Array(count)`.
+        statement: (statement, lowerer, indent) => {
+            const declared = ts.isVariableStatement(statement)
+                ? statement.declarationList.declarations[0]
+                : undefined;
+            const initializer = declared?.initializer;
+            if (!declared || !initializer || !ts.isIdentifier(declared.name))
+                return undefined;
+            const fill =
+                ts.isCallExpression(initializer) &&
+                ts.isPropertyAccessExpression(initializer.expression) &&
+                initializer.expression.name.text === "fill" &&
+                initializer.arguments.length === 1
+                    ? {
+                          of: initializer.expression.expression,
+                          value: initializer.arguments[0]!,
+                      }
+                    : undefined;
+            const allocation = fill?.of ?? initializer;
+            if (
+                !ts.isNewExpression(allocation) ||
+                allocation.arguments?.length !== 1
+            )
+                return undefined;
+            context.assertExpressionShape(
+                allocation.expression,
+                fill ? "F32" : "Uint8Array",
+                "Bone box storage",
+            );
+            const name = declared.name.text;
+            const element = fill ? "float" : "std::uint8_t";
+            lowerer.bindLocal(declared.name, {
+                cpp: name,
+                type: fill ? "f32" : "u8",
+            });
+            return [
+                `${indent}std::vector<${element}> ${name}(static_cast<std::size_t>(${lowerer.expression(allocation.arguments[0]!)}), static_cast<${element}>(${fill ? lowerer.expression(fill.value) : "0"}));`,
+            ];
+        },
+        expression: (node, lowerer) => {
+            if (
+                !ts.isCallExpression(node) ||
+                !ts.isIdentifier(node.expression) ||
+                node.expression.text !== "extentCorners"
+            )
+                return undefined;
+            const point = (argument: ts.Expression): string =>
+                ts.isArrayLiteralExpression(argument)
+                    ? `{${argument.elements.map((lane) => lowerer.expression(lane)).join(", ")}}`
+                    : context.contractError(
+                          argument,
+                          "Expected a bone box corner written as three lanes.",
+                      );
+            return `extent_corners(${node.arguments.map(point).join(", ")})`;
+        },
+        returnValue: (expression, lowerer) =>
+            lowerer.binding(expression!)?.cpp ??
+            context.contractError(
+                declaration,
+                "Expected the bone boxes to be returned.",
+            ),
+    });
+    return `// ${context.provenance(cornersModule, "buildSkinnedBoneCorners")}
+inline std::vector<SkinnedBoneCorners> build_skinned_bone_corners(
+    const std::vector<float>& positions,
+    const std::vector<std::uint32_t>& joints,
+    const std::vector<float>& weights,
+    const std::vector<std::uint32_t>& joints1,
+    const std::vector<float>& weights1,
+    double bone_count) {
+${body}
+}`;
+}
+
 /** The lowered corner helpers and the provider, for the shadow header. */
 export function lowerSkeletonShadowBounds(context: LoweringContext): string {
     for (const [module, name, body] of restatedBodies) {
@@ -255,6 +329,14 @@ export function lowerSkeletonShadowBounds(context: LoweringContext): string {
         'provider.kind === "morph" ? 1 : 0',
         "deformable bounds stage index",
     );
+    const corner = (name: string) =>
+        ({
+            pinned: name,
+            kind: "numberList",
+            cpp: name,
+            annotation: "ArrayLike<number>",
+            cppType: "std::array<double, 3>",
+        }) as const;
     const setExtentCorners = lowerPinnedFunction(
         context,
         cornersModule,
@@ -267,22 +349,35 @@ export function lowerSkeletonShadowBounds(context: LoweringContext): string {
                 cppType: "std::array<float, 24>",
                 mutableRecord: true,
             },
-            {
-                pinned: "min",
-                kind: "numberList",
-                cpp: "min",
-                annotation: "ArrayLike<number>",
-                cppType: "std::array<double, 3>",
-            },
-            {
-                pinned: "max",
-                kind: "numberList",
-                cpp: "max",
-                annotation: "ArrayLike<number>",
-                cppType: "std::array<double, 3>",
-            },
+            corner("min"),
+            corner("max"),
         ],
         { cppName: "set_extent_corners", returns: "void", inline: true },
+    );
+    const extentCorners = lowerPinnedFunction(
+        context,
+        cornersModule,
+        "extentCorners",
+        [corner("min"), corner("max")],
+        {
+            cppName: "extent_corners",
+            returns: {
+                type: "std::array<float, 24>",
+                value: (lowerer, expression) =>
+                    lowerer.binding(expression!)?.cpp ??
+                    context.contractError(
+                        expression!,
+                        "Expected extentCorners to return its corners.",
+                    ),
+            },
+            inline: true,
+            calls: new Map([
+                [
+                    "setExtentCorners",
+                    (args) => `set_extent_corners(${args.join(", ")})`,
+                ],
+            ]),
+        },
     );
     const growCornersByMatrix = lowerPinnedFunction(
         context,
@@ -326,51 +421,45 @@ export function lowerSkeletonShadowBounds(context: LoweringContext): string {
     return `
 ${setExtentCorners}
 
+${extentCorners}
+
+${lowerBuildSkinnedBoneCorners(context)}
+
 ${growCornersByMatrix}
 
 /**
  * \`getCache\`: the bone boxes \`buildSkinnedBoneCorners\` builds, with their
  * union, kept on the geometry until its skin lanes or bone count change. A
  * scene skeleton's attachment writes its joints and weights into those
- * lanes, so they are the one skin source; four influences, the lanes this
- * port skins with (eight-influence skins are truncated at load).
+ * lanes, so they are the one skin source.
  */
 inline const SkinnedBoneBounds& skinned_bone_bounds(
     const ModelGeometry& geometry, std::size_t bone_count) {
     SkinnedBoneBounds& cache = geometry.skinned_bones;
     if (cache.source == geometry.vertices.data() && cache.bone_count == bone_count) return cache;
-    constexpr float inf = std::numeric_limits<float>::infinity();
-    std::vector<std::array<float, 3>> bone_min(bone_count, {inf, inf, inf});
-    std::vector<std::array<float, 3>> bone_max(bone_count, {-inf, -inf, -inf});
-    std::vector<bool> bone_used(bone_count);
+    std::vector<float> positions, weights, weights1;
+    std::vector<std::uint32_t> joints, joints1;
+    positions.reserve(geometry.vertices.size() * 3u);
+    weights.reserve(geometry.vertices.size() * 4u);
+    joints.reserve(geometry.vertices.size() * 4u);
+    weights1.reserve(geometry.vertices.size() * 4u);
+    joints1.reserve(geometry.vertices.size() * 4u);
     for (const ModelVertex& vertex : geometry.vertices) {
-        const std::array<float, 3> position{vertex.position.x, vertex.position.y, vertex.position.z};
-        const std::array<float, 4> weights{vertex.weights.x, vertex.weights.y, vertex.weights.z, vertex.weights.w};
-        for (std::size_t k = 0; k < 4u; ++k) {
-            const std::size_t bone = vertex.joints[k];
-            if (!(weights[k] > 0.0f) || bone >= bone_count) continue;
-            for (std::size_t axis = 0; axis < 3u; ++axis) {
-                bone_min[bone][axis] = std::min(bone_min[bone][axis], position[axis]);
-                bone_max[bone][axis] = std::max(bone_max[bone][axis], position[axis]);
-            }
-            bone_used[bone] = true;
-        }
+        positions.insert(positions.end(), {vertex.position.x, vertex.position.y, vertex.position.z});
+        weights.insert(weights.end(), {vertex.weights.x, vertex.weights.y, vertex.weights.z, vertex.weights.w});
+        joints.insert(joints.end(), vertex.joints.begin(), vertex.joints.end());
+        weights1.insert(weights1.end(), {vertex.weights1.x, vertex.weights1.y, vertex.weights1.z, vertex.weights1.w});
+        joints1.insert(joints1.end(), vertex.joints1.begin(), vertex.joints1.end());
     }
-    cache.boxes.clear();
+    cache.boxes = build_skinned_bone_corners(
+        positions, joints, weights, joints1, weights1, static_cast<double>(bone_count));
+    constexpr float inf = std::numeric_limits<float>::infinity();
     cache.base = {std::array<float, 3>{inf, inf, inf}, std::array<float, 3>{-inf, -inf, -inf}};
-    for (std::size_t bone = 0; bone < bone_count; ++bone) {
-        if (!bone_used[bone]) continue;
-        SkinnedBoneCorners box;
-        box.bone_index = static_cast<std::uint32_t>(bone);
-        set_extent_corners(
-            box.corners,
-            {bone_min[bone][0], bone_min[bone][1], bone_min[bone][2]},
-            {bone_max[bone][0], bone_max[bone][1], bone_max[bone][2]});
+    for (const SkinnedBoneCorners& box : cache.boxes) {
         for (std::size_t axis = 0; axis < 3u; ++axis) {
             cache.base[0][axis] = std::min(cache.base[0][axis], box.corners[axis]);
             cache.base[1][axis] = std::max(cache.base[1][axis], box.corners[21u + axis]);
         }
-        cache.boxes.push_back(box);
     }
     cache.source = geometry.vertices.data();
     cache.bone_count = bone_count;

@@ -31,7 +31,6 @@ export class AnimationLowerer {
     private propertyWriterArms(
         record: "mesh" | "camera",
         indent: string,
-        cameraVersions = false,
     ): string {
         const lines: string[] = [];
         for (const lane of propertyAnimationLanes.values()) {
@@ -40,13 +39,24 @@ export class AnimationLowerer {
             const components = laneComponents(lane);
             const whole =
                 components.length === 0
-                    ? record === "camera" && cameraVersions
+                    ? record === "camera"
                         ? `${cameraScalarWrite("camera", lane.field, "value[0]")};`
                         : `${target} = value[0];`
                     : `${target} = ${lane.vector}{${components
                           .map((_unused, index) => `value[${index}]`)
                           .join(", ")}};`;
             lines.push(`case PropertyAnimationPath::${lane.native}:`);
+            if (lane.selects) {
+                // A component write keeps the others of the quaternion the
+                // node has, whichever lane holds its rotation.
+                lines.push(
+                    `    if (!${record}.${lane.selects}) {`,
+                    `        const Vec4d current = node_${lane.field}(engine, target.${record});`,
+                    `        ${target} = ${lane.vector}{${components.map((component) => `static_cast<float>(current.${component})`).join(", ")}};`,
+                    `        ${record}.${lane.selects} = true;`,
+                    "    }",
+                );
+            }
             // A lane with no component paths takes the store directly: the
             // resolver can never name one, so a switch over them would be a
             // branch with nothing to select.
@@ -68,9 +78,6 @@ export class AnimationLowerer {
                     '                "Property animation path names no such component.");',
                     "    }",
                 );
-            }
-            if (lane.selects) {
-                lines.push(`    ${record}.${lane.selects} = true;`);
             }
             lines.push("    break;");
         }
@@ -309,22 +316,9 @@ export class AnimationLowerer {
             "engine || !group._stopped || !group._gltfMixer",
             "glTF stopped-group seek guard",
         );
-        const defaultFrameRateDeclaration = this.context.findNodes(
+        const defaultFrameRate = this.context.pinnedNumber(
             groupFile,
-            (node): node is ts.VariableDeclaration =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "DEFAULT_FRAME_RATE",
-        )[0];
-        if (!defaultFrameRateDeclaration?.initializer) {
-            this.context.contractError(
-                goToFrame,
-                "Expected DEFAULT_FRAME_RATE for glTF seeking.",
-            );
-        }
-        const defaultFrameRate = this.context.numericValue(
-            defaultFrameRateDeclaration.initializer,
-            groupFile,
+            "DEFAULT_FRAME_RATE",
         );
         const loopWriter = `void set_animation_loop(
     Engine& engine,
@@ -1167,8 +1161,8 @@ void enable_animation_blending(
             managedGroups?: boolean;
             /** A generated glTF unit supplies the manager-wide mixer dispatcher. */
             gltfLoaderAvailable?: boolean;
-            /** Exact observable camera setters required by a temporal task. */
-            cameraVersions?: boolean;
+            /** The program has cameras, whose generated setters a track writes through. */
+            cameras?: boolean;
         } = {},
     ): LoweredSource {
         const {
@@ -1176,7 +1170,7 @@ void enable_animation_blending(
             weightFades = false,
             managedGroups = false,
             gltfLoaderAvailable = false,
-            cameraVersions = false,
+            cameras = false,
         } = options;
         const propertyModule = "src/animation/property-animation.ts";
         const managerModule = "src/animation/animation-manager.ts";
@@ -1708,18 +1702,23 @@ void write_track_value(
         return;
     }
     if (target.kind == PropertyAnimationTargetKind::camera) {
-        if (target.index >= engine.cameras.size()) {
+${
+    cameras
+        ? `        if (target.index >= engine.cameras.size()) {
             throw std::runtime_error(
                 "Property animation group has an invalid camera target.");
         }
         CameraRecord& camera = engine.cameras[target.index];
         switch (path) {
-${this.propertyWriterArms("camera", "            ", cameraVersions)}
+${this.propertyWriterArms("camera", "            ")}
             default:
                 throw std::runtime_error(
                     "Property animation path does not belong to a camera.");
         }
-        return;
+        return;`
+        : `        throw std::runtime_error(
+            "Property animation of a camera in a program without cameras.");`
+}
     }
     MeshRecord* found = current_mesh_record(engine, target.mesh);
     if (!found) return;
@@ -1730,7 +1729,7 @@ ${this.propertyWriterArms("mesh", "        ")}
             throw std::runtime_error(
                 "Property animation path does not belong to a mesh.");
     }
-    mark_mesh_dirty(engine, target.mesh);
+    node_trs_written(engine, target.mesh);
 }
 
 void apply_group_at(

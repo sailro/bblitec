@@ -195,7 +195,10 @@ function regionList(cpp: string): PinnedBinding {
 }
 
 /** A body record's members, on the lvalue `cpp`. */
-function bodyMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
+export function bodyMembers(
+    pinned: string,
+    cpp: string,
+): [string, PinnedBinding][] {
     return [
         [pinned, { cpp, type: "opaque" }],
         [`${pinned}._hkBody`, { cpp: `${cpp}.handle`, type: "opaque" }],
@@ -217,8 +220,29 @@ function bodyMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
     ];
 }
 
+/**
+ * The pin's `as const` motion and prestep types, compared as the numbers
+ * they are; the native enumerators carry the same values.
+ */
+export function physicsTypeBindings(
+    motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
+): [string, PinnedBinding][] {
+    return (
+        [
+            ["PhysicsMotionType", motionTypes],
+            ["PhysicsPrestepType", prestepTypes],
+        ] as const
+    ).flatMap(([type, members]) =>
+        [...members].map(([member, value]): [string, PinnedBinding] => [
+            `${type}.${member}`,
+            { ...scalar(`${value}.0`), staticNumber: value },
+        ]),
+    );
+}
+
 /** A `pal::PhysicsTransform` binding and its `[0]`/`[1]` lanes. */
-function transformMembers(
+export function transformMembers(
     pinned: string,
     cpp: string,
     mutable = false,
@@ -453,16 +477,7 @@ function floatingOriginScope(
         ...worldMembers(),
         ...contextMembers(),
         ...bodyMembers("body", "body"),
-        // The pin's `as const` motion and prestep types, compared as the
-        // numbers they are; the native enumerators carry the same values.
-        ...[...motionTypes].map(([member, value]): [string, PinnedBinding] => [
-            `PhysicsMotionType.${member}`,
-            { ...scalar(`${value}.0`), staticNumber: value },
-        ]),
-        ...[...prestepTypes].map(([member, value]): [string, PinnedBinding] => [
-            `PhysicsPrestepType.${member}`,
-            { ...scalar(`${value}.0`), staticNumber: value },
-        ]),
+        ...physicsTypeBindings(motionTypes, prestepTypes),
         ...extra,
     ]);
     const calls = new Map<string, PinnedCallSpelling>();
@@ -969,7 +984,7 @@ function expressionStatement(
         const localPose = lowerer.expression(call.arguments[2]!);
         const limit = lowerer.expression(call.arguments[3]!);
         return [
-            `${indent}submit_action_prestep(${engine}, body, ${localPose}, ${limit});`,
+            `${indent}submit_prestep(${engine}, body, ${localPose}, ${limit});`,
         ];
     }
     // `node.position.set(...)` / `node.rotationQuaternion.set(...)`: the

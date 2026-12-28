@@ -260,6 +260,9 @@ test("F64 thin-instance bounds and physics retain source precision through array
 #include <bblite/pal_physics.hpp>
 #include <cassert>
 #include <span>
+namespace bbl::upstream {
+std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { return {}; }
+}
 namespace bbl {
 ${lowerWorldAabbHelpers(context, { emptyAccumulator: true })}
 struct ThinPhysicsState {

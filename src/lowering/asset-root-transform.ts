@@ -1,9 +1,6 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
-import {
-    pinnedEulerProxy,
-    pinnedQuaternionMath,
-} from "./pinned-euler-proxy.js";
+import { pinnedEulerProxy } from "./pinned-euler-proxy.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -95,10 +92,6 @@ ${descriptor.components
 `;
     }
     return `
-namespace asset_root_detail {
-${pinnedQuaternionMath(context)}
-}
-
 void publish_asset_root_transform(Engine& engine, const AssetRecord& root) {${
         lightChildren
             ? "\n    mark_parented_lights_dirty(engine, root.parented_lights);"
@@ -146,7 +139,7 @@ ${pinnedEulerProxy(context, {
     quaternion: "root.root_rotation_quaternion",
     version: "root.root_quaternion_version",
     syncedVersion: "root.root_synced_quaternion_version",
-    mathNamespace: "asset_root_detail",
+    mathNamespace: "upstream",
     setQuaternion: (args) =>
         `set_asset_root_rotation_quaternion(engine, asset, Vec4d{${args.join(", ")}})`,
 })}

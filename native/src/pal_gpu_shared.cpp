@@ -1630,20 +1630,18 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
         // the bounds retirement left on its record.
         const MeshRecord& record = handle_at(engine.meshes, handle);
         upstream::ShadowCaster caster;
-        auto local_min = upstream::shadow_caster_bounds_fallback_min;
-        auto local_max = upstream::shadow_caster_bounds_fallback_max;
+        const auto lanes = [](const Vec3& value) {
+            return std::array<float, 3>{value.x, value.y, value.z};
+        };
+        const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+        auto local_min = bounds.minimum ? lanes(*bounds.minimum)
+                                        : upstream::shadow_caster_bounds_fallback_min;
+        auto local_max = bounds.maximum ? lanes(*bounds.maximum)
+                                        : upstream::shadow_caster_bounds_fallback_max;
+        // A deformation stage's box replaces the mesh's own bounds, those
+        // scene code assigned included (`updateShadowMesh`).
         if (record.geometry < engine.geometries.size()) {
-            const ModelGeometry& geometry = engine.geometries[record.geometry];
-            local_min = {
-                geometry.bounds_min.x,
-                geometry.bounds_min.y,
-                geometry.bounds_min.z,
-            };
-            local_max = {
-                geometry.bounds_max.x,
-                geometry.bounds_max.y,
-                geometry.bounds_max.z,
-            };
+            [[maybe_unused]] const ModelGeometry& geometry = engine.geometries[record.geometry];
             // Whether the morph stage writes the carrier's box: the skeleton
             // stage composes over it.
             [[maybe_unused]] const bool morph_bounded =
@@ -1653,6 +1651,9 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
             // are what the scene animates, and the fit has to follow them
             // or it bounds a scrambled mesh by its unmorphed box.
             if (morph_bounded) {
+                // It starts from the box of the mesh's positions.
+                local_min = lanes(geometry.bounds_min);
+                local_max = lanes(geometry.bounds_max);
                 upstream::ensure_morph_target_ranges(geometry);
                 upstream::expand_morph_caster_bounds(
                     geometry.morph_bounds, record.morph_storage_weights.data(),
@@ -1667,11 +1668,8 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
                                                         local_max);
 #endif
         }
-        Vec3 minimum{local_min[0], local_min[1], local_min[2]};
-        Vec3 maximum{local_max[0], local_max[1], local_max[2]};
-        apply_mesh_bound_overrides(record, minimum, maximum);
-        caster.bounds_min = {minimum.x, minimum.y, minimum.z};
-        caster.bounds_max = {maximum.x, maximum.y, maximum.z};
+        caster.bounds_min = {local_min[0], local_min[1], local_min[2]};
+        caster.bounds_max = {local_max[0], local_max[1], local_max[2]};
         caster.world = upstream::mesh_world_matrix_f64(engine, record);
         if (record.thin_instances || generator.filter == ShadowFilter::csm_directional) {
             // Copies of a MeshRecord are distinct WeakMap keys in the pin.
@@ -1750,7 +1748,7 @@ upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& eng
     scene_block.viewProjection = view_projection;
     // The pin's fragment reads the view direction from `vEyePosition`, and its
     // reflection path from `view`. Both come from the camera the pass renders
-    // with, the same one `build_pbr_uniforms` reads.
+    // with.
 #if BBLITE_FLOATING_ORIGIN
     const Vec3d fo_offset = floating_origin_offset(scene, engine);
     const Vec3d fo_camera_eye = upstream::arc_rotate_eye_position(camera);

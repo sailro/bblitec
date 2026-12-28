@@ -31,7 +31,7 @@ import {
     doubleLiteral as cppDoubleLiteral,
     floatLiteral as cppFloatLiteral,
 } from "../cpp-literals.js";
-import { sourceLocation } from "../source-location.js";
+import { contractError } from "../source-location.js";
 import { pinnedProvenanceLead } from "../pinned-provenance.js";
 import { foldNumericBinary, foldNumericUnary } from "./pinned-operators.js";
 
@@ -72,11 +72,7 @@ export function statementKind(statement: ts.Statement): string {
 // `ts.SourceFile` (the glTF leaves, the numeric translator) reads through the
 // same code the context's methods do rather than through a copy of it.
 
-/** The refusal every contract states: the pinned location, then the message. */
-export function contractError(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
-}
+export { contractError };
 
 export function hasNode(
     root: ts.Node,
@@ -1721,6 +1717,38 @@ export class LoweringContext {
         return this.stringValue(initializer, file);
     }
 
+    /** The number an object literal states for a property, as a double literal. */
+    public doubleProperty(
+        object: ts.ObjectLiteralExpression,
+        name: string,
+    ): string {
+        return this.doubleLiteral(
+            this.numericValue(
+                this.propertyInitializer(object, name),
+                object.getSourceFile(),
+            ),
+        );
+    }
+
+    /** The only assignment `root` makes to a member `<object>.<member>`. */
+    public soleMemberAssignment(
+        root: ts.Node,
+        member: string,
+        message: string,
+    ): ts.BinaryExpression {
+        const assignments = this.findNodes(
+            root,
+            (node): node is ts.BinaryExpression =>
+                ts.isBinaryExpression(node) &&
+                node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                ts.isPropertyAccessExpression(node.left) &&
+                node.left.name.text === member,
+        );
+        return assignments.length === 1
+            ? assignments[0]!
+            : this.contractError(root, message);
+    }
+
     public moduleScopeConstant(
         file: ts.SourceFile,
         name: string,
@@ -1729,8 +1757,8 @@ export class LoweringContext {
     }
 
     /**
-     * The initializer of a named property, wherever in a module it is
-     * written.
+     * The initializer of a named property, wherever in a module, or a
+     * function of one, it is written.
      *
      * `moduleScopeConstant` reaches a top-level `const`; this reaches a
      * property of an object literal nested anywhere inside one — the shape
@@ -1740,7 +1768,7 @@ export class LoweringContext {
      * a silent choice here.
      */
     public namedPropertyInitializer(
-        file: ts.SourceFile,
+        scope: ts.Node,
         name: string,
     ): ts.Expression | undefined {
         let found: ts.Expression | undefined;
@@ -1756,7 +1784,7 @@ export class LoweringContext {
             }
             ts.forEachChild(node, visit);
         };
-        visit(file);
+        visit(scope);
         return found;
     }
 

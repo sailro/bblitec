@@ -170,7 +170,6 @@ import { pinnedMat4InvertHeader } from "./lowering/pinned-mat4-invert.js";
 import { pinnedInverseImageProcessingHeader } from "./lowering/pinned-inverse-image-processing.js";
 import { pinnedNormalizeVec3Header } from "./lowering/pinned-normalize-vec3.js";
 import { morphTargetsHeader } from "./lowering/morph-targets-lowerer.js";
-import { pinnedQuaternionHeader } from "./lowering/pinned-euler-proxy.js";
 import { pinnedMat4CreateHeader } from "./lowering/pinned-mat4-create.js";
 import { pinnedLookDirectionHeader } from "./lowering/pinned-look-direction.js";
 import { RendererLowerer } from "./lowering/renderer-lowerer.js";
@@ -1222,16 +1221,7 @@ class GeneratedSourceWriter {
                 pinnedNormalizeVec3Header(context),
             );
         }
-        if (features.includes("math:quaternion")) {
-            this.tree.write(
-                "upstream/include/bblite/upstream/pinned_quaternion.hpp",
-                pinnedQuaternionHeader(context),
-            );
-        }
-        if (
-            features.includes("math:mat4-invert") ||
-            features.includes("renderer:ssr")
-        ) {
+        if (features.includes("renderer:ssr")) {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
@@ -1613,7 +1603,7 @@ ${lowerThinInstanceSync(context)}
             "upstream/include/bblite/upstream/clustered_light.hpp",
         );
         this.emitAnimationGroups(features, context, generated);
-        this.emitAnimationProperty(features, context, options, generated);
+        this.emitAnimationProperty(features, context, generated);
         emitReached("upstream/src/vat.cpp", () =>
             new VatLowerer(context).lower({
                 instances: features.includes("mesh:vat-instances"),
@@ -2864,7 +2854,6 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
     private emitAnimationProperty(
         features: string[],
         context: LoweringContext,
-        options: UpstreamEmitOptions,
         generated: { modulePath: string; symbolName: string }[],
     ): void {
         this.emitReached(
@@ -2872,13 +2861,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () =>
                 new AnimationLowerer(context).lowerPropertyAnimation({
                     gltfLoaderAvailable: features.includes("loader:gltf"),
-                    cameraVersions:
-                        features.includes("camera:world-matrix-version") ||
-                        options.postProcessComposites.some(
-                            (composite) =>
-                                composite.intrinsic ===
-                                "createTaaPostProcessTask",
-                        ),
+                    cameras: this.reaches("upstream/src/camera_controls.cpp"),
                     blending: features.includes("animation:property-blending"),
                     weightFades: features.includes("animation:weight-fades"),
                     managedGroups: features.includes(
@@ -3604,9 +3587,7 @@ ${wgsl}`,
                     ),
                     fog: features.includes("renderer:fog"),
                     picking: features.includes("picking:gpu"),
-                    environmentRotation: options.imageBasedLighting,
                     gpuInstancing: options.gpuInstancing,
-                    punctualLights: options.punctualLights,
                     nodeVisibility: options.nodeVisibility,
                     mirroredMeshes: features.includes("mesh:mirrored"),
                     worldMatrixProviders: features.includes(

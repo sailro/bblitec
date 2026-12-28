@@ -134,6 +134,7 @@ ${worlds}
 namespace bbl {
 AssetRecord& asset_record(Engine& engine, std::uint32_t asset) { return engine.assets.at(asset); }
 ${cppFunction(scene, "void mark_mesh_dirty(")}
+${cppFunction(scene, "void node_trs_written(Engine& engine, MeshHandle")}
 ${cppFunction(scene, "void set_mesh_rotation_quaternion(")}
 ${assetRootTransformSource(context)}
 }
@@ -266,7 +267,7 @@ namespace bbl {
 ${[
     "void mark_mesh_dirty(",
     "void mark_transform_node_dirty(",
-    "void transform_node_trs_written(",
+    "void node_trs_written(Engine& engine, TransformNodeHandle",
     "void set_transform_node_position(",
     "void set_transform_node_scaling(",
     "void set_transform_node_rotation_quaternion(",

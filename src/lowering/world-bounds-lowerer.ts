@@ -318,6 +318,19 @@ void read_thin_instance_world_bounds(WorldAabbMesh& target, const MeshRecord& me
     target.instance_count = mesh.thin_instances->count;
 }
 
+// One native record as those members: its object-local bounds and its world.
+WorldAabbMesh world_aabb_mesh(const Engine& engine, const MeshRecord& mesh) {
+    WorldAabbMesh result{};
+    const MeshLocalBounds bounds = mesh_local_bounds(engine, mesh);
+    if (bounds.minimum)
+        result.bound_min = std::array<float, 3>{bounds.minimum->x, bounds.minimum->y, bounds.minimum->z};
+    if (bounds.maximum)
+        result.bound_max = std::array<float, 3>{bounds.maximum->x, bounds.maximum->y, bounds.maximum->z};
+    result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
+    read_thin_instance_world_bounds(result, mesh);
+    return result;
+}
+
 void expand_thin_instance_world_bounds(WorldAabb& bounds, const WorldAabbMesh& mesh) {
 ${thinInstanceBounds}
 }

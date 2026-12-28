@@ -6,7 +6,6 @@ import {
     type PinnedFunctionParameter,
 } from "../pinned-function-lowerer.js";
 import type { PinnedNumericLowerer } from "../pinned-numeric-lowerer.js";
-import { pinnedQuaternionMath } from "../pinned-euler-proxy.js";
 import { lowerGltfFactorBake } from "./factor-bake.js";
 
 const handedness = "src/export-gltf/export-handedness.ts";
@@ -331,6 +330,5 @@ export function lowerExportLeaves(context: LoweringContext): string {
             "b",
         ),
         lowerGltfFactorBake(context.sourceFile("src/math/color.ts")),
-        pinnedQuaternionMath(context, false),
     ].join("\n\n");
 }

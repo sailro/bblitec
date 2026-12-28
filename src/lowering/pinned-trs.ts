@@ -1,13 +1,9 @@
 import type { LoweringContext } from "./context.js";
-import { pinnedQuaternionMath } from "./pinned-euler-proxy.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 
 /**
  * The pin's TRS composition at the JavaScript-number width it runs at:
- * `composeMat4IntoBuffer`, `composeTrsLocalMatrixIntoBuffer` over it and the
- * Euler conversion a record without a quaternion needs. In a namespace of
- * their own, because a program that observes quaternions emits the
- * conversions for itself.
+ * `composeMat4IntoBuffer` and `composeTrsLocalMatrixIntoBuffer` over it.
  */
 export function pinnedTrsComposition(context: LoweringContext): string {
     const compose = lowerPinnedFunction(
@@ -72,13 +68,7 @@ export function pinnedTrsComposition(context: LoweringContext): string {
             ]),
         },
     );
-    return `namespace pinned_trs {
+    return `${compose}
 
-${pinnedQuaternionMath(context, false)}
-
-${compose}
-
-${local}
-
-} // namespace pinned_trs`;
+${local}`;
 }

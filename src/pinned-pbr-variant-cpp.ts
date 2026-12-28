@@ -4,11 +4,10 @@ import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
  *
  * Babylon composes one fragment per material feature set, and each variant's
  * `MaterialUniforms` declares only the fields its own extensions contribute, in
- * registration order — 32 to 96 bytes across the corpus, against the renderer's
- * single monolithic `PbrUniforms`. The layout is not derived here: it is the
- * `_structBody` the pin's composer returns, mapped field for field, so a
- * variant whose fields move produces a different struct rather than a silently
- * mismatched upload.
+ * registration order — 32 to 96 bytes across the corpus. The layout is not
+ * derived here: it is the `_structBody` the pin's composer returns, mapped
+ * field for field, so a variant whose fields move produces a different struct
+ * rather than a silently mismatched upload.
  *
  * The offsets are the pin's own: `_writeMaterialData` keys every field off the
  * composer's `_offsets` map, which makes it the authority on where each field

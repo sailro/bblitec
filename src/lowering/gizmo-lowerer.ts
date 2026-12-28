@@ -79,7 +79,7 @@ import {
 } from "./pinned-gizmo-geometry.js";
 import { lowerComputeAabb } from "./pinned-compute-aabb.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, sameSyntax } from "../compiler/syntax.js";
 import { transformNodeDefaults } from "../pinned-mesh-defaults.js";
 
 const UTILITY_MODULE = "src/gizmo/utility-layer.ts";
@@ -1732,16 +1732,12 @@ EditGizmoHandle push_edit_gizmo(
         // Every one of the four attaches the same way upstream -- bind the
         // node, enable the drag -- so one generated entry point serves all
         // four, and a pin that changed one of the bodies fails here.
-        const attachBodies = EDIT_MODULES.map(({ modulePath, attach }) =>
-            this.context
-                .functionDeclaration(modulePath, attach)
-                .declaration.body!.getText(this.context.sourceFile(modulePath)),
+        const [firstAttach, ...otherAttaches] = EDIT_MODULES.map(
+            ({ modulePath, attach }) =>
+                this.context.functionDeclaration(modulePath, attach).declaration
+                    .body!,
         );
-        if (
-            new Set(
-                attachBodies.map((body) => body.replace(/\s+/g, " ").trim()),
-            ).size !== 1
-        ) {
+        if (!otherAttaches.every((body) => sameSyntax(body, firstAttach!))) {
             this.context.contractError(
                 this.context.functionDeclaration(
                     AXIS_DRAG_MODULE,
@@ -4122,9 +4118,8 @@ ${rotatePoint}
  * The three TRS writes a pinned placement callback performs.
  *
  * A cage handle carries no parent and is positioned directly in world
- * space, so each write is one record store plus a dirty mark -- and the
- * quaternion goes through the setter, which is what selects the quaternion
- * lane over the record's Euler one.
+ * space, so each write is one record store and \`node_trs_written\`; the
+ * quaternion's setter is both.
  */
 void bbox_set_position(
     Engine& engine,
@@ -4133,7 +4128,7 @@ void bbox_set_position(
     double y,
     double z) {
     ${recordAt("engine.meshes", "mesh")}.position = Vec3d{x, y, z};
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 
 void bbox_set_scaling(
@@ -4146,7 +4141,7 @@ void bbox_set_scaling(
         static_cast<float>(x),
         static_cast<float>(y),
         static_cast<float>(z)};
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 
 void bbox_set_rotation(
@@ -4647,6 +4642,38 @@ void attach_bounding_box_gizmo_to_node(
         );
     }
 
+    /** The colour a pinned factory takes where the caller gives none. */
+    private optionColor(
+        modulePath: string,
+        factory: ts.FunctionDeclaration,
+        member: string,
+    ): string {
+        return pinnedOptionTuple(
+            this.context,
+            factory,
+            { member },
+            this.context.sourceFile(modulePath),
+        )
+            .map((lane) => this.context.doubleLiteral(lane))
+            .join(", ");
+    }
+
+    /** The one colour a pinned factory writes to a record's `member`. */
+    private writtenColor(
+        factory: ts.FunctionDeclaration,
+        member: string,
+    ): string {
+        const { right } = this.context.soleMemberAssignment(
+            factory,
+            member,
+            `Expected one pinned '${member}' write.`,
+        );
+        return this.context
+            .numericTuple(right, factory.getSourceFile())
+            .map((lane) => this.context.floatLiteral(lane))
+            .join(", ");
+    }
+
     /**
      * `createCameraGizmo` and `attachCameraGizmoToCamera`, emitted only for
      * a scene that builds a camera gizmo (`gizmo:camera`).
@@ -4706,14 +4733,14 @@ void attach_bounding_box_gizmo_to_node(
     gizmo.layer = layer;
     gizmo.material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.material,
-        js::Array<double>{0.5, 0.5, 0.5});
+        js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{0.1f, 0.1f, 0.1f};
+        Color3{${this.writtenColor(cameraFactory, "specularColor")}};
     gizmo.frustum_material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.frustum_material,
-        js::Array<double>{1.0, 1.0, 1.0});
+        js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "frustumColor")}});
     ${recordAt("engine.materials", "gizmo.frustum_material")}.emissive_factor =
-        Color3{1.0f, 1.0f, 1.0f};
+        Color3{${this.writtenColor(cameraFactory, "emissiveColor")}};
     ${recordAt("engine.materials", "gizmo.frustum_material")}.disable_lighting = true;
     gizmo.root = create_transform_node(
         engine,
@@ -5187,9 +5214,9 @@ void build_light_lines(
     gizmo.layer = layer;
     gizmo.material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.material,
-        js::Array<double>{0.5, 0.5, 0.5});
+        js::Array<double>{${this.optionColor(LIGHT_MODULE, lightFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{0.1f, 0.1f, 0.1f};
+        Color3{${this.writtenColor(lightFactory, "specularColor")}};
     gizmo.root = create_transform_node(
         engine,
         ${this.displayNodeArguments(lightFactory, "root", lightMath)});
@@ -5559,9 +5586,6 @@ MeshHandle gizmo_mesh(
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     record.position = position;
     record.scaling = scaling;
-    // Through the setter rather than the field: a quaternion write also
-    // selects the quaternion lane over the record's Euler one, which is
-    // what the world composition reads.
     set_mesh_rotation_quaternion(
         engine,
         mesh,
@@ -5571,7 +5595,6 @@ MeshHandle gizmo_mesh(
             static_cast<float>(rotation[2]),
             static_cast<float>(rotation[3])});
     set_mesh_transform_parent(engine, mesh, parent);
-    mark_mesh_dirty(engine, mesh);
 }
 
 `
@@ -5602,7 +5625,7 @@ UtilityLayerHandle create_utility_layer(Scene& main_scene, OverlayTargets target
         engine,
         Vec3{${utilityDirection}},
         ${this.context.floatLiteral(utilityIntensity)});
-    ${recordAt("engine.lights", "light")}.ground_color = Color3{0.5f, 0.5f, 0.5f};
+    ${recordAt("engine.lights", "light")}.ground_color = Color3{${this.writtenColor(utility.declaration, "groundColor")}};
     add_to_scene(record->scene, light);
     engine.utility_layers.push_back(std::move(record));
     return UtilityLayerHandle{

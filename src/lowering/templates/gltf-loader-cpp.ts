@@ -86,6 +86,7 @@ interface GltfLoaderLoweredSegments extends GltfDocumentLoweredSegments {
      * the per-pose refresh that keeps a live node's camera following it.
      * Empty strings when the scene never reached `enableGltfCameras`.
      */
+    gltfCameraParentWriter: string;
     gltfCameraLoading: string;
     gltfCameraPoseRefresh: string;
     /**
@@ -824,6 +825,7 @@ ${gltfAccessorTypesCpp}
 
 ${options.cpuGeometry ? gltfCpuStreamsCpp() : ""}
 ${gltfCameras ? `struct AnimatedCameraBinding { CameraHandle camera{}; std::size_t node=0; Matrix local{}; };` : ""}
+${lowered.gltfCameraParentWriter}
 ${animationPointer ? `struct AnimatedLightBinding { LightHandle light{}; std::size_t node=0; };` : ""}
 ${
     nodeTransforms

@@ -335,7 +335,7 @@ test("environment builders share the lowered sizing and world bounds", () => {
     );
     assert.match(
         adapter.source,
-        /upstream::mesh_world_matrix\(\*scene.engine, record\)/,
+        /expand_world_aabb_for_mesh\(acc, world_aabb_mesh\(\*scene\.engine, /,
     );
     assert.match(
         adapter.source,
@@ -361,11 +361,10 @@ test("the copy-blit Y-flip is anchored to the pinned viewport composition", () =
         new LoweringContext(),
     ).lowerTaskRecords();
     // The pinned buildBlitPath composes { x, y: h - yTop - vh, w: vw,
-    // h: vh }; the lowerer asserts that composition field by field, so the
-    // emitted target-space flip below is upstream provenance, not a native
-    // orientation choice.
+    // h: vh }, which is what the resolver returns: the target-space flip is
+    // upstream provenance, not a native orientation choice.
     assert.match(
         lowered.source,
-        /static_cast<std::int32_t>\(target_height\) -\n\s*y_top -\n\s*viewport_height/,
+        /const double h = target_height;[\s\S]*?static_cast<std::int32_t>\(\(\(h - yTop\) - vh\)\),/,
     );
 });

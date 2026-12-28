@@ -55,6 +55,7 @@ test("single-map directional fit follows the pin across thin-pool mutations", as
         worldMatrix: Float64Array;
         worldMatrixVersion: number;
         boundMin: number[];
+        boundMax?: number[];
         thinInstances?: {
             matrices: Float64Array;
             count: number;
@@ -63,6 +64,7 @@ test("single-map directional fit follows the pin across thin-pool mutations", as
     } = {
         worldMatrix: world,
         worldMatrixVersion: 1,
+        // As on a .babylon mesh, the loader assigned no bounds.
         boundMin: [-1.5, -1, -0.25],
     };
     const light = { direction: { x: -1, y: -2, z: 1 }, worldMatrix: identity };
@@ -126,6 +128,8 @@ test("single-map directional fit follows the pin across thin-pool mutations", as
     check(
         "js::F64Array replacement(48); for(std::size_t i=0;i<48;++i) replacement.store(i,data.load(i)); replacement.store(12,-100); pool->matrices=replacement;",
     );
+    mesh.boundMax = [7, 8, 9];
+    check("mesh.has_bounds=true;");
     const header = pinnedShadowHeader(new LoweringContext());
     const constants = header.slice(
         header.indexOf(
@@ -158,6 +162,8 @@ int main() {
     Engine engine; engine.meshes.emplace_back();
     auto& mesh=engine.meshes.front(); mesh.transform_version=1;
     mesh.bounds_min_override=Vec3{-1.5f,-1.f,-.25f};
+    engine.geometries.emplace_back(); mesh.geometry=0;
+    engine.geometries[0].bounds_min=Vec3{-7,-8,-9}; engine.geometries[0].bounds_max=Vec3{7,8,9};
     LightRecord light; light.direction={-1,-2,1};
     ShadowGeneratorRecord generator;
     generator.caster_meshes.push_back({0});

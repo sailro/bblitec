@@ -477,7 +477,7 @@ ${body}
         const rootEditStart = `\n    asset.root_scaling = Vec3d{${pinnedRootScaling(parserFile).join(", ")}};`;
         const gltfCameras = options.gltfCameras
             ? gltfCamerasCpp()
-            : { loading: "", poseRefresh: "" };
+            : { parentWriter: "", loading: "", poseRefresh: "" };
         const boneControl = options.boneControl
             ? lowerBoneControl(this.context)
             : { loading: "", entryPoints: "" };
@@ -565,6 +565,7 @@ ${body}
                     matrixLocal,
                     rootedWorld,
                     rootEditStart,
+                    gltfCameraParentWriter: gltfCameras.parentWriter,
                     gltfCameraLoading: gltfCameras.loading,
                     gltfCameraPoseRefresh: gltfCameras.poseRefresh,
                     boneControlLoading: boneControl.loading,

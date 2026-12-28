@@ -641,7 +641,11 @@ export class GeospatialCameraLowerer {
         );
         const target = this.lookAtTarget();
         const calls = this.helperCalls();
-        calls.set("wm.markLocalDirty", () => `camera.target = ${target}`);
+        calls.set(
+            "wm.markLocalDirty",
+            () =>
+                `camera.target = ${target};\n    dirty_camera_transform(camera)`,
+        );
 
         const body = lowerPinnedBody(file, apply.body.statements, {
             bindings,
@@ -707,12 +711,7 @@ export class GeospatialCameraLowerer {
         }
         const camera = this.context.objectInitializer(declaration, "cam");
         const scalar = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         const lowerer = new PinnedNumericLowerer(file, {
             bindings: new Map<string, PinnedBinding>([
                 ...this.constantBindings(),

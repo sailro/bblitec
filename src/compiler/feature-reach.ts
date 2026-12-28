@@ -52,13 +52,11 @@ export function reachFeatureIn(
             `An operation reaching ${feature}, which only an application realm holds, in a program that is not one is not reached.`,
         );
     if (
-        ((feature === "math:mat4-invert" ||
-            feature === "math:mat4-create" ||
+        ((feature === "math:mat4-create" ||
             feature === "camera:view-projection") &&
             state.features.has("renderer:high-precision-matrix")) ||
         (feature === "renderer:high-precision-matrix" &&
-            (state.features.has("math:mat4-invert") ||
-                state.features.has("math:mat4-create") ||
+            (state.features.has("math:mat4-create") ||
                 state.features.has("camera:view-projection")))
     )
         host.fail(

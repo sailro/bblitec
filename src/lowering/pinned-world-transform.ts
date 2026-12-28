@@ -8,6 +8,7 @@
  */
 import type { LoweringContext } from "./context.js";
 import { lowerMat4Determinant3 } from "./pinned-mat4-decompose.js";
+import { pinnedQuaternionMath } from "./pinned-euler-proxy.js";
 import { lowerMat4MultiplyWriterCpp } from "./pinned-function-lowerer.js";
 import { pinnedTrsComposition } from "./pinned-trs.js";
 import { lowerTransformNodeWorldView } from "./transform-node-world-view.js";
@@ -31,6 +32,7 @@ export function pinnedWorldTransformHeader(context: LoweringContext): string {
 
 #include <bblite/runtime.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,44 @@ export function pinnedWorldTransformHeader(context: LoweringContext): string {
 namespace bbl::upstream {
 
 ${multiply}
+
+${pinnedQuaternionMath(context)}
+
+// scene-node.ts createEulerProxy over a record's two rotation lanes. The
+// quaternion is the pin's source of truth and the Euler triple its view:
+// here \`has_rotation_quaternion\` names the lane written last, and the
+// other one is derived from it. These two reads are the only owners of that
+// choice.
+template <typename Record>
+[[nodiscard]] Vec4d rotation_quaternion_of(const Record& record) {
+    if (record.has_rotation_quaternion) {
+        const auto& lane = record.rotation_quaternion;
+        return {lane.x, lane.y, lane.z, lane.w};
+    }
+    const auto& euler = record.rotation;
+    // The unrotated record is the common one, and its half angles are exact.
+    if (euler.x == 0 && euler.y == 0 && euler.z == 0) return {0, 0, 0, 1};
+    const auto lanes = euler_to_quat(euler.x, euler.y, euler.z);
+    return {lanes[0], lanes[1], lanes[2], lanes[3]};
+}
+
+template <typename Record>
+[[nodiscard]] Vec3d rotation_of(const Record& record) {
+    if (!record.has_rotation_quaternion)
+        return {record.rotation.x, record.rotation.y, record.rotation.z};
+    const auto& lane = record.rotation_quaternion;
+    const auto euler = quat_to_euler_xyz(lane.x, lane.y, lane.z, lane.w);
+    return {euler[0], euler[1], euler[2]};
+}
+
+// The quaternion as the record's own float lane, which a write of one of its
+// components starts from.
+template <typename Record>
+[[nodiscard]] Vec4 rotation_quaternion_lane_of(const Record& record) {
+    const Vec4d lane = rotation_quaternion_of(record);
+    return {static_cast<float>(lane.x), static_cast<float>(lane.y),
+        static_cast<float>(lane.z), static_cast<float>(lane.w)};
+}
 
 ${pinnedTrsComposition(context)}
 
@@ -69,18 +109,9 @@ struct TrsLanes64 {
 // fit a shadow volume before narrowing.
 template <typename Record>
 std::array<double, 16> trs_local_matrix(const Record& mesh) {
-    Vec4d rotation{0, 0, 0, 1};
-    if (mesh.has_rotation_quaternion) {
-        rotation = {mesh.rotation_quaternion.x, mesh.rotation_quaternion.y,
-            mesh.rotation_quaternion.z, mesh.rotation_quaternion.w};
-    } else if (mesh.rotation.x != 0 || mesh.rotation.y != 0 || mesh.rotation.z != 0) {
-        const auto quaternion = pinned_trs::euler_to_quat(
-            mesh.rotation.x, mesh.rotation.y, mesh.rotation.z);
-        rotation = {quaternion[0], quaternion[1], quaternion[2], quaternion[3]};
-    }
     std::array<double, 16> local{};
-    pinned_trs::compose_trs_local_matrix_into_buffer(local,
-        {mesh.position.x, mesh.position.y, mesh.position.z}, rotation,
+    compose_trs_local_matrix_into_buffer(local,
+        {mesh.position.x, mesh.position.y, mesh.position.z}, rotation_quaternion_of(mesh),
         {mesh.scaling.x, mesh.scaling.y, mesh.scaling.z});
     return local;
 }
@@ -111,9 +142,22 @@ std::array<float, 16> trs_matrix(const Record& mesh) {
 inline std::array<float, 16> compose_trs(
     const Vec3d& translation, const Vec4d& rotation, const Vec3d& scale) {
     std::array<double, 16> local{};
-    pinned_trs::compose_mat4_into_buffer(local, 0, translation.x, translation.y, translation.z,
+    compose_mat4_into_buffer(local, 0, translation.x, translation.y, translation.z,
         rotation.x, rotation.y, rotation.z, rotation.w, scale.x, scale.y, scale.z);
     return narrow_mat4(local);
+}
+
+// scene-node.ts initSceneNodeTransform's local matrix producer over a mesh:
+// the raw matrix setParent kept, else the TRS composition.
+inline std::array<float, 16> mesh_node_local(const MeshRecord& mesh) {
+    return mesh.local_matrix ? *mesh.local_matrix : trs_matrix(mesh);
+}
+
+inline std::array<double, 16> mesh_node_local_f64(const MeshRecord& mesh) {
+    if (!mesh.local_matrix) return trs_local_matrix(mesh);
+    std::array<double, 16> local{};
+    std::copy(mesh.local_matrix->begin(), mesh.local_matrix->end(), local.begin());
+    return local;
 }
 
 ${lowerTransformNodeWorldView(context)}

@@ -301,19 +301,14 @@ export class CameraLowerer {
     private lowerArcRotateFactoryBody(): string {
         const modulePath = "src/camera/arc-rotate.ts";
         const symbolName = "createArcRotateCamera";
-        const { file, declaration } = this.context.functionDeclaration(
+        const { declaration } = this.context.functionDeclaration(
             modulePath,
             symbolName,
         );
         const upVector = this.readPinnedUpVector();
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return `namespace bbl {
 
 CameraHandle create_arc_rotate_camera(
@@ -417,11 +412,7 @@ inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle
             return out;
         },
         [eng, camera]() -> double {
-            const CameraRecord& c = handle_at(eng->cameras, camera);
-            return c.world_matrix_version +
-                   c.alpha * 1e-3 + c.beta * 1e-4 + c.radius * 1e-5 +
-                   c.position.x * 1e-6 + c.position.y * 1e-7 + c.position.z * 1e-8 +
-                   c.target.x * 1e-9 + c.target.y * 1e-10 + c.target.z * 1e-11;
+            return handle_at(eng->cameras, camera).world_matrix_version;
         });
 }
 `,
@@ -798,12 +789,7 @@ ${invalidation}
         );
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return {
             modulePath,
             symbolName,
@@ -912,7 +898,7 @@ CameraHandle create_banked_free_camera(
                     "expandWorldAabbForMesh",
                     (args: readonly string[]) =>
                         `expand_world_aabb_for_mesh(${args[0]}, ` +
-                        `default_camera_world_aabb_mesh(engine, ${args[1]}))`,
+                        `world_aabb_mesh(engine, ${recordAt("engine.meshes", args[1]!)}))`,
                 ],
                 [
                     "isFinite",
@@ -986,31 +972,6 @@ namespace bbl {
 namespace {
 
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
-
-// The Mesh members the framing reads, off the native record: the object-local
-// box its producer set (\`has_bounds\`), and \`mesh.worldMatrix\`. A .babylon
-// mesh has neither bound upstream (load-babylon.ts builds it without them),
-// so it frames nothing unless the scene assigns them. A scene may replace
-// either public bound.
-WorldAabbMesh default_camera_world_aabb_mesh(const Engine& engine, MeshHandle handle) {
-    WorldAabbMesh result{};
-    if (handle.value >= engine.meshes.size()) return result;
-    const MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-    const auto lanes = [](const Vec3& value) {
-        return std::array<float, 3>{value.x, value.y, value.z};
-    };
-    if (mesh.has_bounds && mesh.geometry < engine.geometries.size()) {
-        result.bound_min = lanes(engine.geometries[mesh.geometry].bounds_min);
-        result.bound_max = lanes(engine.geometries[mesh.geometry].bounds_max);
-    }
-    if (const auto min_override = read_mesh_bound_override(mesh.bounds_min_override))
-        result.bound_min = lanes(*min_override);
-    if (const auto max_override = read_mesh_bound_override(mesh.bounds_max_override))
-        result.bound_max = lanes(*max_override);
-    result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
-    read_thin_instance_world_bounds(result, mesh);
-    return result;
-}
 
 } // namespace
 

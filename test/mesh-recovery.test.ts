@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerRetainedMeshRecovery } from "../src/lowering/mesh-recovery.js";
+import { pinnedMorphWeightsHeader } from "../src/lowering/pinned-morph-weights.js";
 import { FactoryLowerer } from "../src/lowering/factory-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
@@ -170,7 +171,12 @@ test("retained mesh recovery matches pinned uploads, clone ownership and unchang
         "mesh:update-attributes",
     ]).source;
     const directory = resolve("artifacts/mesh-recovery-check");
-    mkdirSync(directory, { recursive: true });
+    const upstream = resolve(directory, "bblite/upstream");
+    mkdirSync(upstream, { recursive: true });
+    writeFileSync(
+        resolve(upstream, "pinned_morph_weights.hpp"),
+        pinnedMorphWeightsHeader(context),
+    );
     writeFileSync(
         resolve(directory, "expected.json"),
         JSON.stringify(expected),
@@ -268,6 +274,7 @@ int main() {
     );
     runNativeFixtureCompiler(native, [
         "/O2",
+        `/I${directory}`,
         `/Fo:${directory}/`,
         `/Fe:${executable}`,
         file,

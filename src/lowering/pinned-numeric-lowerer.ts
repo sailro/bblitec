@@ -1251,6 +1251,7 @@ export class PinnedNumericLowerer {
         }
         if (ts.isThrowStatement(statement)) {
             const thrown = unwrapExpression(statement.expression);
+            // `throw Error(message)` constructs what `throw new Error(message)` does.
             if (
                 this.caughtSymbol &&
                 ts.isIdentifier(thrown) &&
@@ -1259,7 +1260,7 @@ export class PinnedNumericLowerer {
             )
                 return [`${indent}throw;`];
             if (
-                !ts.isNewExpression(thrown) ||
+                (!ts.isNewExpression(thrown) && !ts.isCallExpression(thrown)) ||
                 !ts.isIdentifier(thrown.expression) ||
                 !["Error", "RangeError", "TypeError"].includes(
                     thrown.expression.text,
@@ -2075,6 +2076,16 @@ export class PinnedNumericLowerer {
                 ts.isArrayLiteralExpression(emptyList) &&
                 emptyList.elements.length === 0
             ) {
+                const record = this.declaredListRecord(declaration);
+                if (record) {
+                    this.bindLocal(declaration.name, {
+                        cpp,
+                        type: "record-list",
+                        record,
+                    });
+                    lines.push(`${indent}std::vector<${record.cpp}> ${cpp};`);
+                    continue;
+                }
                 const shape = this.declaredListType(declaration);
                 this.bindLocal(declaration.name, { cpp, type: shape });
                 lines.push(`${indent}${listStorage(shape)!} ${cpp};`);
@@ -3391,7 +3402,7 @@ export class PinnedNumericLowerer {
      * `+` over strings, or `join` over a string array. Numeric operands use
      * JavaScript's number formatting after their arithmetic is evaluated.
      */
-    protected stringExpression(expression: ts.Expression): string {
+    public stringExpression(expression: ts.Expression): string {
         const node = unwrapExpression(expression);
         if (ts.isStringLiteralLike(node)) {
             return `std::string(${stringLiteral(node.text)})`;
@@ -3598,6 +3609,20 @@ export class PinnedNumericLowerer {
         if (kind === "number")
             return numericLogicalValueCpp(left, right, or, temporary);
         return `([&]() { auto&& ${temporary} = ${left}; return ${test} ? ${select(or ? temporary : right)} : ${select(or ? right : temporary)}; }())`;
+    }
+
+    /** The caller's record a `const list: Name[] = []` annotation names. */
+    private declaredListRecord(
+        declaration: ts.VariableDeclaration,
+    ): PinnedRecordShape | undefined {
+        const annotation = declaration.type;
+        return annotation &&
+            ts.isArrayTypeNode(annotation) &&
+            ts.isTypeReferenceNode(annotation.elementType)
+            ? this.scope.recordTypes?.get(
+                  annotation.elementType.typeName.getText(this.file),
+              )
+            : undefined;
     }
 
     /**
