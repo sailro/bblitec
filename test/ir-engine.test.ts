@@ -8443,6 +8443,45 @@ test("a frame callback makes a mipmap task and a screen-space task, reached once
     assert.equal(manifest.screenSpaceTasks.length, 1);
 });
 
+test("a mesh's skeleton and vat are tested for presence, their other members refused", (t) => {
+    const program = (body: string): string =>
+        engineProgram(`    const mesh = createBox(engine, 1);\n${body}`, {
+            imports: ["createBox"],
+        });
+    const { cpp, manifest } = compileIrSource(
+        program(`    const vat = mesh.vat;
+    document.title = String(mesh.skeleton ? 1 : 0) + (vat ? 1 : 0) + (vat?.joints1Buffer === null) + (mesh.skeleton?.weights1Buffer === null);
+`),
+        { fileName: "attach-records.ts" },
+    );
+    assert.match(cpp, /\.has_vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
+    buildIrNative(
+        t,
+        "ir-engine-native/attach-records",
+        cpp,
+        manifest.features,
+        {},
+    );
+    for (const [record, member] of [
+        ["skeleton", "boneCount"],
+        ["skeleton", "boneMatrices"],
+        ["vat", "boneCount"],
+        ["vat", "settingsBuffer"],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    program(
+                        `    document.title = String(mesh.${record}?.${member});\n`,
+                    ),
+                    { fileName: "attach-records.ts" },
+                ),
+            new RegExp(
+                `A mesh's ${record} is tested for presence here; its ${member} is not read natively`,
+            ),
+        );
+});
+
 test("a GPU device's error listener is removed by its function, and its error scopes are statements or null promises", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`

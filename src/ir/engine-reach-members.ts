@@ -2787,6 +2787,21 @@ export function reachMemberFeature(
         if (holder && isLibraryNodeHandle(holder))
             reachFeature(state, LIBRARY_NODE_PARENT.feature, value.node);
     }
+    // A field of a mesh's attach record (`bbl::ir::MeshAttachRecord`).
+    if (value.kind === "property") {
+        const record = unview(value.object);
+        if (
+            record.kind === "property" &&
+            (record.name === "skeleton" || record.name === "vat") &&
+            engineHandleKind(record.object.type) === "mesh" &&
+            value.name !== "joints1Buffer" &&
+            value.name !== "weights1Buffer"
+        )
+            return refuse(
+                value.node,
+                `A mesh's ${record.name} is tested for presence here; its ${value.name} is not read natively.`,
+            );
+    }
     // A frame task's own `record` or `dispose` (`FRAME_TASK_METHODS`).
     const taskMethod =
         value.kind === "call" && value.callee.kind === "method"

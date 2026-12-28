@@ -677,15 +677,19 @@ struct MeshGpu {
 };
 
 /**
- * A skinned mesh's `skeleton` as the program sees it: present and truthy
- * while the mesh carries its live skeleton; its fields are the engine's, a
- * dynamic read of which is `Unsupported`.
+ * A mesh's attach record as the program sees it, its `skeleton` (`Vat`
+ * false) or its `vat`: present and truthy while the mesh carries it. Its
+ * second influence pair is null, as native vertices carry four influences;
+ * its other fields are the engine's, a dynamic read of which is
+ * `Unsupported`.
  */
-struct MeshSkeleton {
+template <bool Vat> struct MeshAttachRecord {
     MeshHandle mesh;
-    [[nodiscard]] bool operator==(const MeshSkeleton&) const = default;
+    [[nodiscard]] bool operator==(const MeshAttachRecord&) const = default;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
 };
+using MeshSkeleton = MeshAttachRecord<false>;
+using MeshVat = MeshAttachRecord<true>;
 
 namespace detail {
 /**

@@ -518,13 +518,13 @@ export function emitEngineRead(
         const rec = recordAt(`${engine()}.meshes`, object.cpp);
         if (name === "vat") {
             return {
-                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.has_vat) return bbl::ir::Value(); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"joints1Buffer"}); return bbl::ir::make_object(s, {bbl::ir::Value(bbl::js::Null{})}); }(${rec})`,
+                cpp: `(${rec}.has_vat ? bbl::ir::box_engine(bbl::ir::MeshVat{${object.cpp}}) : bbl::ir::Value())`,
                 value: true,
             };
         }
         if (name === "skeleton") {
             return {
-                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.skeleton_attached) return bbl::ir::Value(bbl::js::Null{}); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({}); return bbl::ir::make_object(s, {}); }(${rec})`,
+                cpp: `(${rec}.skeleton_attached ? bbl::ir::box_engine(bbl::ir::MeshSkeleton{${object.cpp}}) : bbl::ir::Value(bbl::js::Null{}))`,
                 value: true,
             };
         }
