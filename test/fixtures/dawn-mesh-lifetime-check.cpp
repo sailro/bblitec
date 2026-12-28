@@ -157,8 +157,8 @@ struct DawnState {
                      image_processing_single_module = nullptr, transmission_grab_module = nullptr,
                      pbr_module = nullptr, vertex_module = nullptr;
     WGPUBindGroup image_processing_group = nullptr, pinned_frame_group = nullptr;
-    WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr, pinned_scene_uniforms = nullptr,
-               view_projection = nullptr;
+    WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr,
+               pinned_scene_uniforms = nullptr, view_projection = nullptr;
     WGPUTextureView transmission_color_view = nullptr, brdf_view = nullptr,
                     environment_cube_view = nullptr, normal_flat_view = nullptr,
                     black_cube_view = nullptr, black_view = nullptr, white_view = nullptr,
