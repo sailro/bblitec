@@ -64,7 +64,7 @@ import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
  *   (`no-color-view.ts` ORs it onto the view).
  *
  * Everything the pin's renderable can reach that this repo cannot yet supply
- * throws by name below — the wave-D worklist, not a silent approximation.
+ * throws by name below.
  */
 import ts from "typescript";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
@@ -264,15 +264,14 @@ interface StdExtDescriptor {
  * registry independent of which scene composes first (the same reasoning as
  * the PBR environment extension).
  *
- * Registering them is also a precondition of *deriving* features at all:
- * 1.23 moved each texture's detection into its extension's own `_detect`, so
- * an unregistered one silently contributes no bit.
+ * Registering them is also a precondition of *deriving* features at all: each
+ * texture's detection is its extension's own `_detect`, so an unregistered one
+ * silently contributes no bit.
  *
  * The pin ships two more that contribute through `_meshFeatures` instead of
- * `_detect`; `standardMeshFeatureExtensionModules` below carries the one this
- * port composes, and `stdSkeletonExt` stays absent because no reached scene
- * calls `enableStandardSkeleton()` and a mesh arriving with a skeleton throws
- * below rather than composing without the fragment.
+ * `_detect`: `standardMeshFeatureExtensionModules` below carries one, and
+ * `stdSkeletonExt` joins for a scene that calls `enableStandardSkeleton()`. A
+ * skinned mesh without that call is refused.
  */
 const standardExtensionModules: ReadonlyArray<readonly [string, string]> = [
     ["material/standard/fragments/normal-map-fragment.js", "bumpStdExt"],
@@ -912,8 +911,6 @@ export async function composePinnedStandardVariant(
 /**
  * One emitted Standard variant, as `upstream-lower.ts` writes it into the
  * generated tree — the Standard mirror of `PinnedVariantManifestEntry`.
- * Selector rows (which renderable resolves which variant) are wave-D work:
- * generation-side composition ships first, behind an option nothing sets.
  */
 export interface PinnedStandardVariantManifestEntry {
     fragmentKey: string;

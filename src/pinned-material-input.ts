@@ -248,12 +248,6 @@ interface PinnedLoaderExecution {
 }
 
 /**
- * Everything the pinned extensions are allowed to have set. A key outside
- * this list means the pin grew a new option this module has never projected,
- * and the right response is a loud failure at generation time, not a silent
- * pass-through whose downstream meaning nobody checked.
- */
-/**
  * `setPbrMetallicReflectance`'s write order, which is also the order the
  * transcription used to write them, so the projection preserves both.
  */
@@ -283,6 +277,12 @@ const specGlossProperties = [
     "specGlossTexture",
 ] as const;
 
+/**
+ * Everything the pinned extensions are allowed to have set. A key outside
+ * this list means the pin grew a new option this module has never projected,
+ * and the right response is a loud failure at generation time, not a silent
+ * pass-through whose downstream meaning nobody checked.
+ */
 const knownLayerProperties = new Set([
     "_clearCoat",
     "_sheen",
