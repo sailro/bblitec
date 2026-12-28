@@ -412,11 +412,7 @@ inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle
             return out;
         },
         [eng, camera]() -> double {
-            const CameraRecord& c = handle_at(eng->cameras, camera);
-            return c.world_matrix_version +
-                   c.alpha * 1e-3 + c.beta * 1e-4 + c.radius * 1e-5 +
-                   c.position.x * 1e-6 + c.position.y * 1e-7 + c.position.z * 1e-8 +
-                   c.target.x * 1e-9 + c.target.y * 1e-10 + c.target.z * 1e-11;
+            return handle_at(eng->cameras, camera).world_matrix_version;
         });
 }
 `,

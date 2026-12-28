@@ -31,7 +31,6 @@ export class AnimationLowerer {
     private propertyWriterArms(
         record: "mesh" | "camera",
         indent: string,
-        cameraVersions = false,
     ): string {
         const lines: string[] = [];
         for (const lane of propertyAnimationLanes.values()) {
@@ -40,7 +39,7 @@ export class AnimationLowerer {
             const components = laneComponents(lane);
             const whole =
                 components.length === 0
-                    ? record === "camera" && cameraVersions
+                    ? record === "camera"
                         ? `${cameraScalarWrite("camera", lane.field, "value[0]")};`
                         : `${target} = value[0];`
                     : `${target} = ${lane.vector}{${components
@@ -1162,8 +1161,8 @@ void enable_animation_blending(
             managedGroups?: boolean;
             /** A generated glTF unit supplies the manager-wide mixer dispatcher. */
             gltfLoaderAvailable?: boolean;
-            /** Exact observable camera setters required by a temporal task. */
-            cameraVersions?: boolean;
+            /** The program has cameras, whose generated setters a track writes through. */
+            cameras?: boolean;
         } = {},
     ): LoweredSource {
         const {
@@ -1171,7 +1170,7 @@ void enable_animation_blending(
             weightFades = false,
             managedGroups = false,
             gltfLoaderAvailable = false,
-            cameraVersions = false,
+            cameras = false,
         } = options;
         const propertyModule = "src/animation/property-animation.ts";
         const managerModule = "src/animation/animation-manager.ts";
@@ -1703,18 +1702,23 @@ void write_track_value(
         return;
     }
     if (target.kind == PropertyAnimationTargetKind::camera) {
-        if (target.index >= engine.cameras.size()) {
+${
+    cameras
+        ? `        if (target.index >= engine.cameras.size()) {
             throw std::runtime_error(
                 "Property animation group has an invalid camera target.");
         }
         CameraRecord& camera = engine.cameras[target.index];
         switch (path) {
-${this.propertyWriterArms("camera", "            ", cameraVersions)}
+${this.propertyWriterArms("camera", "            ")}
             default:
                 throw std::runtime_error(
                     "Property animation path does not belong to a camera.");
         }
-        return;
+        return;`
+        : `        throw std::runtime_error(
+            "Property animation of a camera in a program without cameras.");`
+}
     }
     MeshRecord* found = current_mesh_record(engine, target.mesh);
     if (!found) return;

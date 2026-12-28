@@ -455,7 +455,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "camera:world-matrix-version": {
         provenance:
             "src/scene/world-matrix-state.ts (camera worldMatrixVersion)",
-        consumers: CMAKE,
+        consumers: INVENTORY,
     },
     "camera:view-projection": {
         provenance:

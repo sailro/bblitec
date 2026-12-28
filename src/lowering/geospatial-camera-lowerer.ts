@@ -641,7 +641,11 @@ export class GeospatialCameraLowerer {
         );
         const target = this.lookAtTarget();
         const calls = this.helperCalls();
-        calls.set("wm.markLocalDirty", () => `camera.target = ${target}`);
+        calls.set(
+            "wm.markLocalDirty",
+            () =>
+                `camera.target = ${target};\n    dirty_camera_transform(camera)`,
+        );
 
         const body = lowerPinnedBody(file, apply.body.statements, {
             bindings,

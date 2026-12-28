@@ -19,8 +19,11 @@ void write_gltf_camera_parent_world(CameraRecord& camera, ${flip ? "Matrix" : "c
         node_world[column * 4 + ${flip.lane}] *= ${floatLiteral(flip.sign)};`
                 : ""
         }
-    camera.parent_world = upstream::matrix_product(node_world, local);
+    const Matrix parent_world = upstream::matrix_product(node_world, local);
+    if (camera.has_parent_world && camera.parent_world == parent_world) return;
+    camera.parent_world = parent_world;
     camera.has_parent_world = true;
+    dirty_camera_transform(camera);
 }
 `,
         loading: `

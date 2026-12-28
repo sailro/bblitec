@@ -12188,6 +12188,8 @@ void set_animation_additive_from_frame(Engine& engine, AnimationGroupHandle grou
                                        double reference_frame);
 js::Callback<void()> attach_control(Engine& engine, CameraHandle camera, const Scene& scene,
                                     CameraControlOptions options = {});
+/** The pinned `wm.markLocalDirty` of a camera: its world moved to a new version. */
+void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);

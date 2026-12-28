@@ -1600,7 +1600,7 @@ ${lowerThinInstanceSync(context)}
             "upstream/include/bblite/upstream/clustered_light.hpp",
         );
         this.emitAnimationGroups(features, context, generated);
-        this.emitAnimationProperty(features, context, options, generated);
+        this.emitAnimationProperty(features, context, generated);
         emitReached("upstream/src/vat.cpp", () =>
             new VatLowerer(context).lower({
                 instances: features.includes("mesh:vat-instances"),
@@ -2851,7 +2851,6 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
     private emitAnimationProperty(
         features: string[],
         context: LoweringContext,
-        options: UpstreamEmitOptions,
         generated: { modulePath: string; symbolName: string }[],
     ): void {
         this.emitReached(
@@ -2859,13 +2858,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () =>
                 new AnimationLowerer(context).lowerPropertyAnimation({
                     gltfLoaderAvailable: features.includes("loader:gltf"),
-                    cameraVersions:
-                        features.includes("camera:world-matrix-version") ||
-                        options.postProcessComposites.some(
-                            (composite) =>
-                                composite.intrinsic ===
-                                "createTaaPostProcessTask",
-                        ),
+                    cameras: this.reaches("upstream/src/camera_controls.cpp"),
                     blending: features.includes("animation:property-blending"),
                     weightFades: features.includes("animation:weight-fades"),
                     managedGroups: features.includes(
