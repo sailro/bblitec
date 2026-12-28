@@ -2506,7 +2506,7 @@ void stage_gltf_materials(
             const auto core_slot = unsigned_value(core_index);
             const auto& material = core_materials.at(core_slot);
             entry.source_material_index = material._rawMatDef ? core_source_indices.at(core_slot) : material_json.size();
-            entry.record = build_gltf_material(gltf_material_object(material._rawMatDef), material, buffer, container, views,
+            entry.record = build_gltf_material(material, buffer, container, views,
                 image_json, texture_json, sampler_json, extension_image_fetcher,
                 entry.source_material_index < base_color_definitions.size() && base_color_definitions[entry.source_material_index],
                 material_features, extended_material, material_texture_wrap, sampled_material, &material_texture_cache, &material_sampler_context,
@@ -2540,7 +2540,7 @@ void stage_gltf_materials(
                 const auto index = unsigned_value(source);
                 if (index >= material_json.size()) throw std::runtime_error("Invalid glTF variant material index.");
                 const auto core = assemble_gltf_material(material_json, texture_json, index, variant_image_cache, resolve_material_image);
-                return build_gltf_material(material_json.at(index), core, buffer, container, views,
+                return build_gltf_material(core, buffer, container, views,
                     image_json, texture_json, sampler_json, variant_fetcher, base_color_definitions.at(index), material_features,
                     true, material_texture_wrap, variant_sampled, nullptr, &variant_sampler_context,
                     decode_gltf_bitmap, true, nullptr, base_color_module, &prepared);
@@ -2811,7 +2811,7 @@ ${
         const ts::JsonValue& planned = planned_meshes[index];
         file.cpu_streams[index] = GltfLoadPromise<PreparedMeshCpuStreams>::settle([&] {
             return prepare_gltf_cpu_streams(required(planned, "cpu"), file.cpu_stream_views,
-                file.buffer, container, tables.views, tables.accessors, false);
+                file.buffer, container, tables.views, tables.accessors);
         });
     }
     if (!file.cpu_stream_views.empty()) {

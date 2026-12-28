@@ -1,6 +1,7 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import {
+    recordLiteralCpp,
     collectionBinding,
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -363,7 +364,7 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
                         ],
                     ]),
 
-                    vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+                    recordLiteral: recordLiteralCpp,
                     returnValue: (expression, lowerer) => {
                         if (!expression)
                             context.contractError(

@@ -3,6 +3,7 @@ import { LoweringContext } from "./context.js";
 
 import {
     PinnedNumericLowerer,
+    recordLiteralCpp,
     type PinnedBinding,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
@@ -37,7 +38,7 @@ function numericScope(
             ...bindings,
         ]),
         calls: new Map(),
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: recordLiteralCpp,
     };
 }
 

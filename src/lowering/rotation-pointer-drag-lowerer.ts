@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 /** Source-translated plane-rotation drag; retained native handles replace node identities. */
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
@@ -186,7 +187,7 @@ export function lowerRotationPointerDrag(context: LoweringContext): string {
         {
             calls,
             fixedTupleCalls: tupleCalls,
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
             bindings: new Map<string, PinnedBinding>([
                 ["wm", { cpp: "wm", type: "f32" }],
                 ["node", { cpp: "node", type: "scalar" }],

@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 /** The pinned axis/plane dispatcher, with source-translated drag arithmetic.
  * Native handles replace DOM identities; event delivery and synchronous GPU
  * readback are platform seams. Canvas proxies keep their source listeners.
@@ -40,8 +41,6 @@ export function lowerPointerDrag(
     );
     calls.set("dotVec3", (args) => `drag_dot(${args.join(", ")})`);
     const vector = (cpp: string): PinnedBinding => ({ cpp, type: "vec3" });
-    const vec3Literal = (x: string, y: string, z: string): string =>
-        `Vec3d{${x}, ${y}, ${z}}`;
     const parameters = (names: string[]) =>
         names.map((name) => ({
             pinned: name,
@@ -68,7 +67,7 @@ export function lowerPointerDrag(
                 ),
             ),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) =>
                 expression?.kind === ts.SyntaxKind.NullKeyword
                     ? "std::nullopt"
@@ -93,7 +92,7 @@ export function lowerPointerDrag(
                 ["camPos", "ref", "axis"].map((name) => [name, vector(name)]),
             ),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) => normalLowerer.expression(expression!),
         },
     );
@@ -194,7 +193,7 @@ export function lowerPointerDrag(
             }
             return undefined;
         },
-        vec3Literal,
+        recordLiteral: recordLiteralCpp,
     });
     // Every native pointer gizmo supplies its root position as the live anchor.
     // Read each factory's update option; absent options retain the source default.
@@ -269,7 +268,7 @@ export function lowerPointerDrag(
             ),
         ]),
         calls,
-        vec3Literal,
+        recordLiteral: recordLiteralCpp,
     });
     const local = context.functionDeclaration(MATH, "worldDeltaToLocal");
     const localReturn = local.declaration.body!.statements.at(-1)!;
@@ -286,7 +285,7 @@ export function lowerPointerDrag(
                 ]),
             ]),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) => localLowerer.expression(expression!),
         },
     );

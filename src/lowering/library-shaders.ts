@@ -16,7 +16,7 @@ import { wgslStageStem, type WgslStageKind } from "../wgsl-artifacts.js";
 import type { LoweringContext } from "./context.js";
 
 /** One `import NAME from "./x.wgsl?raw"` of a lowered module. */
-export interface PinnedRawShaderImport {
+interface PinnedRawShaderImport {
     /** The importing pinned module (`src/.../x.ts`). */
     readonly module: string;
     /** The binding the module reads the text through. */

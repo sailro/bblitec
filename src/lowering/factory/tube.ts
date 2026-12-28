@@ -346,7 +346,6 @@ export class TubeLowerer {
             ]),
             callShapes: this.vectorShapes,
             recordLiteral: this.vec3Literal,
-            vec3Literal: (x, y, z) => recordLiteralCpp("vec3", [x, y, z]),
 
             returnValue: (expression, lowerer) => {
                 const returned = expression
@@ -498,7 +497,6 @@ ${body}
                 ]),
                 callShapes: this.vectorShapes,
                 recordLiteral: this.vec3Literal,
-                vec3Literal: (x, y, z) => recordLiteralCpp("vec3", [x, y, z]),
 
                 returnValue: (expression, lowerer) => {
                     const call = expression

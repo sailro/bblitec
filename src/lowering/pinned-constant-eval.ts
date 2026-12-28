@@ -10,7 +10,7 @@ import {
     foldNumericUnary,
 } from "./pinned-operators.js";
 
-export interface EqualityOperator {
+interface EqualityOperator {
     readonly equal: boolean;
     readonly loose: boolean;
 }
@@ -33,7 +33,7 @@ export function classifyEqualityOperator(
     }
 }
 
-export interface TypeofComparison {
+interface TypeofComparison {
     readonly operand: ts.Expression;
     readonly expected: ts.Expression;
     readonly equality: EqualityOperator;

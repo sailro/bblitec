@@ -278,6 +278,19 @@ export function recordTypeOfMembers(
     return undefined;
 }
 
+/** The record shape an object literal's members spell, if they spell one. */
+function recordTypeOfLiteral(
+    node: ts.ObjectLiteralExpression,
+): RecordShapeType | undefined {
+    return recordTypeOfMembers(
+        node.properties.map((property) =>
+            property.name && ts.isIdentifier(property.name)
+                ? property.name.text
+                : "",
+        ),
+    );
+}
+
 /**
  * A positional record literal as its native storage: `Vec3d{x, y, z}`.
  * The default `recordLiteral` spelling, for a caller whose records land on
@@ -561,7 +574,7 @@ export interface PinnedBinding {
  * what one element of it is -- on the binding, so the iteration resolves
  * through the same declaration-keyed table as every other read.
  */
-export interface PinnedElements {
+interface PinnedElements {
     /** The C++ range the loop walks; the binding's own `cpp` when absent. */
     readonly range?: string;
     /**
@@ -793,13 +806,6 @@ export interface PinnedNumericScope {
      * exactly as it did before this option existed. The member ORDER is
      * the pin's own and is checked: a literal whose members are not `x`,
      * `y`, `z` in that order fails rather than being reordered silently.
-     */
-    vec3Literal?: (x: string, y: string, z: string) => string;
-    /**
-     * The general form of `vec3Literal`: how an `{x, y}`, `{x, y, z}` or
-     * `{r, g, b, a}` literal spells the native record it is, given the
-     * shape its member names select and its lowered components in the
-     * pin's own order.
      */
     recordLiteral?: (
         type: PinnedBinding["type"],
@@ -1108,9 +1114,6 @@ export class PinnedNumericLowerer {
         }
         if (ts.isBreakStatement(statement) && !statement.label) {
             return [`${indent}break;`];
-        }
-        if (ts.isContinueStatement(statement) && !statement.label) {
-            return [`${indent}continue;`];
         }
         if (ts.isSwitchStatement(statement)) {
             return this.switchStatement(statement, indent);
@@ -2230,17 +2233,19 @@ export class PinnedNumericLowerer {
                 this.bindRecord(declaration.name, cpp, recordType);
                 continue;
             }
-            if (
-                this.scope.vec3Literal &&
+            const literalType =
+                this.scope.recordLiteral &&
                 ts.isObjectLiteralExpression(initializer)
-            ) {
+                    ? recordTypeOfLiteral(initializer)
+                    : undefined;
+            if (literalType) {
                 const value = this.expression(initializer);
-                this.bindLocal(declaration.name, { cpp, type: "vec3" });
+                this.bindLocal(declaration.name, { cpp, type: literalType });
                 // A JavaScript `const` binds the object, not its members,
                 // so one the body writes a member of is not const here.
                 const writable = this.membersWritten(declaration, name);
                 lines.push(
-                    `${indent}${isConst && !writable ? "const " : ""}Vec3d ${cpp} = ${value};`,
+                    `${indent}${isConst && !writable ? "const " : ""}${RECORD_SHAPES.get(literalType)!.storage} ${cpp} = ${value};`,
                 );
                 continue;
             }
@@ -4164,9 +4169,6 @@ export class PinnedNumericLowerer {
             if (this.scope.recordLiteral) {
                 return this.recordLiteral(node, this.scope.recordLiteral);
             }
-            if (this.scope.vec3Literal) {
-                return this.vec3Literal(node, this.scope.vec3Literal);
-            }
         }
         return undefined;
     }
@@ -4195,12 +4197,7 @@ export class PinnedNumericLowerer {
         node: ts.ObjectLiteralExpression,
         spell: NonNullable<PinnedNumericScope["recordLiteral"]>,
     ): string {
-        const names = node.properties.map((property) =>
-            property.name && ts.isIdentifier(property.name)
-                ? property.name.text
-                : this.fail(property, "record member"),
-        );
-        const type = recordTypeOfMembers(names);
+        const type = recordTypeOfLiteral(node);
         if (!type) this.fail(node, "record literal shape");
         const components = node.properties.map((property) => {
             if (ts.isShorthandPropertyAssignment(property)) {
@@ -4620,33 +4617,6 @@ export class PinnedNumericLowerer {
         value: ts.Expression,
     ): string {
         return this.expression(value);
-    }
-
-    /** `{ x, y, z }` -- the pin's own positional record, as the caller spells it. */
-    private vec3Literal(
-        node: ts.ObjectLiteralExpression,
-        spell: (x: string, y: string, z: string) => string,
-    ): string {
-        const lanes = ["x", "y", "z"];
-        if (node.properties.length !== lanes.length) {
-            this.fail(node, "record literal arity");
-        }
-        const components = node.properties.map((property, lane) => {
-            if (
-                !ts.isIdentifier(property.name ?? node) ||
-                (property.name as ts.Identifier).text !== lanes[lane]
-            ) {
-                this.fail(property, `record lane '${lanes[lane]}'`);
-            }
-            if (ts.isShorthandPropertyAssignment(property)) {
-                return this.expression(property.name);
-            }
-            if (!ts.isPropertyAssignment(property)) {
-                this.fail(property, "record member");
-            }
-            return this.expression(property.initializer);
-        });
-        return spell(components[0]!, components[1]!, components[2]!);
     }
 
     /**

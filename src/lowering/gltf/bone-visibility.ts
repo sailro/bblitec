@@ -1,7 +1,7 @@
 import ts from "typescript";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
-import { jsBitwiseNotCall, jsToUint32Call } from "../pinned-operators.js";
+import { jsToUint32Call } from "../pinned-operators.js";
 
 /** Zero mask denotes an absent entry in the admitted visibility-only native map. */
 export function lowerGltfBoneVisibility(context: LoweringContext): string {
@@ -38,15 +38,6 @@ export function lowerGltfBoneVisibility(context: LoweringContext): string {
                     `(entries.at(static_cast<std::size_t>(${args[0]})).mask = 0u)`,
             ],
         ]),
-
-        expression(node, numeric) {
-            if (
-                ts.isPrefixUnaryExpression(node) &&
-                node.operator === ts.SyntaxKind.TildeToken
-            )
-                return jsBitwiseNotCall(numeric.expression(node.operand));
-            return undefined;
-        },
         statement(node, numeric, indent) {
             if (ts.isVariableStatement(node)) {
                 const variable = node.declarationList.declarations[0];

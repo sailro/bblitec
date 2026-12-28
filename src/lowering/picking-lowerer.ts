@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
 import { jsToUint32Call } from "./pinned-operators.js";
 import { LoweredSource, LoweringContext } from "./context.js";
@@ -1419,7 +1420,7 @@ void populate_pick_ray(
                 ],
             ]),
 
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
             statement: (statement, inner, indent) => {
                 if (statement === originStatement) {
                     return [

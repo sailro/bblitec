@@ -21,6 +21,7 @@ import ts from "typescript";
 import {
     absentBinding,
     PinnedNumericLowerer,
+    recordLiteralCpp,
     type PinnedBinding,
     type PinnedNumericScope,
     type PinnedRecordShape,
@@ -37,7 +38,7 @@ function lower(
             | "recordCalls"
             | "methods"
             | "receiverReturningMethods"
-            | "vec3Literal"
+            | "recordLiteral"
             | "returnValue"
             | "recordTypes"
             | "expression"
@@ -59,7 +60,7 @@ function lower(
         ...(extra.receiverReturningMethods
             ? { receiverReturningMethods: extra.receiverReturningMethods }
             : {}),
-        ...(extra.vec3Literal ? { vec3Literal: extra.vec3Literal } : {}),
+        ...(extra.recordLiteral ? { recordLiteral: extra.recordLiteral } : {}),
         ...(extra.returnValue ? { returnValue: extra.returnValue } : {}),
         ...(extra.recordTypes ? { recordTypes: extra.recordTypes } : {}),
         ...(extra.expression ? { expression: extra.expression } : {}),
@@ -271,7 +272,7 @@ test("member bindings use declaration paths across equivalent source spellings",
             ["record.value", { cpp: "native_value", type: "scalar" }],
             ["values[0]", { cpp: "native_first", type: "scalar" }],
         ],
-        { vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}` },
+        { recordLiteral: recordLiteralCpp },
     );
     assert.equal(cpp.match(/total \+= native_value;/g)?.length, 2);
     assert.match(cpp, /total \+= native_first;/);
@@ -535,7 +536,7 @@ test("compound bitwise stores, array literals and written const records run as J
         calls: new Map([
             ["Number", (args) => `static_cast<double>(${args[0]})`],
         ]),
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: recordLiteralCpp,
     });
     assert.match(body, /v = bbl::js::shift_right\(v, r\);/);
     assert.match(
@@ -740,7 +741,7 @@ test("initialized Vec3 locals retain vector members through assignment", () => {
         `let delta: Vec3 = { x: 1, y: 2, z: 3 }; const projection = delta.x; delta = { x: projection, y: 0, z: 0 };`,
         [],
         {
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
         },
     );
     assert.match(cpp, /Vec3d delta = Vec3d\{1.0, 2.0, 3.0\}/);
@@ -1145,7 +1146,7 @@ test("spells a positional record literal the way the caller names it", () => {
         [["a", { cpp: "a", type: "scalar" }]],
         {
             calls: new Map([["place", (args) => `place(${args.join(", ")})`]]),
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
         },
     );
     assert.match(emitted, /place\(Vec3d\{a, 0\.0, a\}\)/);
@@ -1161,10 +1162,10 @@ test("refuses a record literal whose lanes are not the pin's own order", () => {
                     calls: new Map([
                         ["place", (args) => `place(${args.join(", ")})`],
                     ]),
-                    vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+                    recordLiteral: recordLiteralCpp,
                 },
             ),
-        /record lane 'y'/,
+        /record literal shape: { x: a, z: a, y: a }/,
     );
 });
 

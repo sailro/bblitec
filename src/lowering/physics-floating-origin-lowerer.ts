@@ -446,7 +446,6 @@ function floatingOriginScope(
     methods: NonNullable<PinnedNumericScope["methods"]>;
     statement: NonNullable<PinnedNumericScope["statement"]>;
     expression: NonNullable<PinnedNumericScope["expression"]>;
-    vec3Literal: NonNullable<PinnedNumericScope["vec3Literal"]>;
     recordLiteral: NonNullable<PinnedNumericScope["recordLiteral"]>;
 } {
     const memberBindings = new Map<string, PinnedBinding>([
@@ -652,7 +651,6 @@ function floatingOriginScope(
         ]),
         statement,
         expression,
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
         recordLiteral: recordLiteralCpp,
     };
 }

@@ -3175,7 +3175,7 @@ ${
                 ],
             ]),
             tupleCalls: new Map([["rotateVec3ByQuat", 3]]),
-            vec3Literal: (x, y, z) => vec3d([x, y, z]),
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) =>
                 expression
                     ? lowerer!.expression(expression)
@@ -3348,7 +3348,7 @@ std::array<float, 16> bbox_mat4_from_quat(
                 ],
             ]),
 
-            vec3Literal: (x, y, z) => vec3d([x, y, z]),
+            recordLiteral: recordLiteralCpp,
         };
     }
 
@@ -3678,7 +3678,7 @@ std::array<float, 16> bbox_mat4_from_quat(
             new PinnedNumericLowerer(file, {
                 bindings: new Map(),
                 calls: new Map(),
-                vec3Literal: (x, y, z) => vec3d([x, y, z]),
+                recordLiteral: recordLiteralCpp,
             }).expression(element),
         );
 

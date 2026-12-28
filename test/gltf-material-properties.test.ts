@@ -965,13 +965,13 @@ for (const [variant, context] of [
                 const auto fetcher = make_gltf_extension_image_fetcher(textures, resolve_image);
                 Engine engine;
                 unsigned decodes = 0;
-                load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
+                store_material_record(engine, build_gltf_material(core, {}, {}, {}, images, textures,
                     {}, fetcher, false, features, false, false, false, nullptr, nullptr,
                     [&](const TextureData& texture) {
                         ++decodes;
                         return texture.bytes[0] == 1 ? pal::DecodedImage{2, 1, {10,40,60,255, 14,44,66,255}}
                             : pal::DecodedImage{2, 1, {20,3,5,255, 35,9,8,255}};
-                    });
+                    }));
                 assert(decodes == 2);
                 const auto& orm = engine.materials.back().metallic_roughness_texture;
                 assert(orm.rgba_width == 2 && orm.rgba_height == 1);
@@ -989,9 +989,9 @@ for (const [variant, context] of [
                 const auto unassembled = ts::json_parse(R"({"materials":[{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"occlusionTexture":{"index":1}}],"textures":[{"source":0},{"source":1}],"images":[{}]})");
                 assert(document_pairs(unassembled).empty());
                 const auto load_prepared = [&](GltfPreparedMaterials& prepared) {
-                    load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
+                    store_material_record(engine, build_gltf_material(core, {}, {}, {}, images, textures,
                         {}, fetcher, false, features, false, false, false, nullptr, nullptr,
-                        [&](const TextureData&) { ++decodes; return pal::DecodedImage{}; }, false, nullptr, false, &prepared);
+                        [&](const TextureData&) { ++decodes; return pal::DecodedImage{}; }, false, nullptr, false, &prepared));
                 };
                 GltfPreparedMaterials prepared;
                 prepared.orm_composites[{0, 1}] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>{
@@ -1113,9 +1113,9 @@ for (const [variant, context] of [
                 const bool use_sampled = variant_material ? (sampled || gltf_pbr_variant_needs_sampler(document_value, GltfPbrValue{sampled}).truthy()) : sampled;
                 GltfSamplerContext sampler_context(source_textures.as_array(), source_samplers);
                 if (variant_material) sampler_context.default_sampler = std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state());
-                load_material(engine, *core._rawMatDef, core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
+                store_material_record(engine, build_gltf_material(core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
                     source_samplers, variant_material ? variant_fetcher : extension_fetcher, false,
-                    features, extended, wrap, use_sampled, nullptr, &sampler_context, {}, variant_material);
+                    features, extended, wrap, use_sampled, nullptr, &sampler_context, {}, variant_material));
                 const auto& record = engine.materials.back();
                 const auto wanted_input = ts::JsonValue::from_native(row.at("expected").at(variant_material ? "variantProps" : "selectedProps"));
                 const GltfPbrValue wanted{wanted_input};

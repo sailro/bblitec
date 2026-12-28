@@ -437,7 +437,7 @@ interface LoweredFunction {
 }
 
 /** A generic function's instantiation at one call. */
-export interface GenericInstance {
+interface GenericInstance {
     /** The instantiation's identity: its type arguments' native shapes. */
     readonly key: string;
     /** The stem the native name carries (`of_voice`). */
