@@ -12228,7 +12228,7 @@ void update_sprite_2d_index(Engine& engine, Sprite2DLayerHandle layer, double in
 void clear_sprite_2d_layer(Engine& engine, Sprite2DLayerHandle layer);
 /** The handle family: a stable id over the moving index above. */
 double add_sprite_2d(Engine& engine, Sprite2DLayerHandle layer, Sprite2DProps props);
-double sprite_2d_handle_index(const Engine& engine, Sprite2DLayerHandle layer,
+double sprite_2d_handle_index(Engine& engine, Sprite2DLayerHandle layer,
                               std::uint32_t sprite_id);
 void update_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,
                          Sprite2DProps props);
@@ -12246,7 +12246,7 @@ void set_sprite_2d_y_sort_bias_id(Engine& engine, Sprite2DLayerHandle layer,
 void set_sprite_2d_frame_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,
                             double frame);
 void remove_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
-bool sprite_2d_id_alive(const Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
+bool sprite_2d_id_alive(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
 
 EffectWrapperHandle create_effect_wrapper(Engine& engine, std::uint32_t variant);
 TextureSamplerState effect_texture_sampler();
@@ -12292,12 +12292,12 @@ void register_sprite_renderer(Engine& engine, SpriteRendererHandle renderer);
 void sprite_renderer_before_update(Engine& engine, SpriteRendererHandle renderer,
                                    std::function<void(double)> callback);
 /**
- * sprite-2d.ts `_setSprite2DCount` / `_markSprite2DDirty`: the two
- * internals the pure-2D particle bridge writes a layer's whole live range
- * through, exported by the pin for exactly that caller.
+ * sprite-2d.ts `_setSprite2DCount` / `_markSprite2DDirty`: what writes a
+ * layer's rows without going through add or update (the pure-2D particle
+ * bridge, the UV scroll and the Y sort).
  */
-void set_sprite_2d_count(Sprite2DLayerRecord& layer, std::uint32_t count);
-void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, std::uint32_t lo, std::uint32_t hi);
+void set_sprite_2d_count(Sprite2DLayerRecord& layer, double count);
+void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, double lo, double hi);
 
 void drain_scene_deferred_builders(Scene& scene);
 void register_scene(Scene& scene);

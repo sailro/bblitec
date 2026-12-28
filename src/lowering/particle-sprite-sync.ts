@@ -312,7 +312,7 @@ export function particleSpriteSync(context: LoweringContext): string {
         ["layer", { cpp: "layer", type: "opaque" }],
         [
             "layer._handleHooks",
-            { cpp: "(layer.next_sprite_id != 1u)", type: "bool" },
+            { cpp: "(layer.handle_hooks != nullptr)", type: "bool" },
         ],
         ["bridge.pixelsPerUnit", scalar("pixels_per_unit")],
         ["bridge.originPx", { cpp: "origin", type: "f64-buffer" }],
@@ -368,13 +368,12 @@ export function particleSpriteSync(context: LoweringContext): string {
             ],
             [
                 "_setSprite2DCount",
-                ([layer, count]) =>
-                    `set_sprite_2d_count(${layer}, static_cast<std::uint32_t>(${count}))`,
+                ([layer, count]) => `set_sprite_2d_count(${layer}, ${count})`,
             ],
             [
                 "_markSprite2DDirty",
                 ([layer, begin, end]) =>
-                    `mark_sprite_2d_dirty(${layer}, static_cast<std::uint32_t>(${begin}), static_cast<std::uint32_t>(${end}))`,
+                    `mark_sprite_2d_dirty(${layer}, ${begin}, ${end})`,
             ],
         ]),
         statement(statement) {

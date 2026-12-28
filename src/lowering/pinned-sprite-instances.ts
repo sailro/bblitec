@@ -43,11 +43,7 @@ export function lowerSpriteInstances(context: LoweringContext): string {
             "resolveSpriteFrame",
             (args) => `upstream::resolve_sprite_frame(${args.join(", ")})`,
         ],
-        [
-            "markDirty",
-            (args) =>
-                `touch_sprite_instances(${args[0]}, gpu_u32(gpu_size(${args[1]})), gpu_u32(gpu_size(${args[2]})))`,
-        ],
+        ["markDirty", (args) => `mark_sprite_2d_dirty(${args.join(", ")})`],
     ]);
     const lower = (
         name: string,

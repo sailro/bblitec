@@ -276,7 +276,7 @@ inline constexpr std::uint32_t sprite_saved_size_floats_per_sprite = 2u;
 ${new SpriteLowerer(context).lowerFrameResolver()}
 }
 namespace bbl {
-void touch_sprite_instances(Sprite2DLayerRecord& layer, double, double) { ++layer.version; }
+void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, double, double) { ++layer.version; }
 }
 ${programs.join("\n")}
 void same(double actual, double expected) { static int check=0; ++check; if (std::isnan(expected) ? !std::isnan(actual) : actual != expected || (actual == 0.0 && std::signbit(actual) != std::signbit(expected))) { std::cerr << "numeric check " << check << ": " << actual << " != " << expected << "\\n"; std::exit(1); } }

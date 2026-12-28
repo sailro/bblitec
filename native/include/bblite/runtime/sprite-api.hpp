@@ -42,7 +42,7 @@ void update_billboard_sprite(Engine& engine, BillboardSpriteHandle handle,
                              BillboardSpriteProps props);
 
 void set_billboard_sprite_frame(Engine& engine, BillboardSpriteHandle handle, double frame);
-bool billboard_sprite_alive(const Engine& engine, BillboardSpriteHandle handle);
+bool billboard_sprite_alive(Engine& engine, BillboardSpriteHandle handle);
 void remove_billboard_sprite(Engine& engine, BillboardSpriteHandle handle);
 
 void clear_billboard_sprites(Engine& engine, BillboardSystemHandle system);

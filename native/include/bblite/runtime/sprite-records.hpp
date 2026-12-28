@@ -1,6 +1,23 @@
 #pragma once
 // Included within namespace bbl by runtime.hpp.
 
+// The stable-id tables of `addSprite2D` and `addBillboardSprite`, and the
+// hooks an index removal and a clear keep them current through: the pin's
+// own records, which the generated handle modules define.
+struct Sprite2DHandleState;
+struct Sprite2DIndexHandleHooks;
+struct BillboardHandleState;
+struct BillboardIndexHandleHooks;
+
+/**
+ * `_version = value`: the pin counts in 32 bits and wraps, while an upload
+ * compares native stamps by order, so the counter keeps the carry.
+ */
+inline void advance_sprite_version(std::uint64_t& version, double value) {
+    version += static_cast<std::uint32_t>(static_cast<std::int32_t>(value)) -
+               static_cast<std::uint32_t>(version);
+}
+
 struct Sprite2DLayerRecord {
     SpriteAtlasHandle atlas{};
     SpriteBlendDescriptor blend{};
@@ -23,14 +40,9 @@ struct Sprite2DLayerRecord {
     // by two floats per sprite and stashes the attribute the pipeline pushes.
     // A layer that never scrolls keeps the narrow layout and ships none of it.
     bool uv_scroll = false;
-    // sprite-2d-handle.ts: a stable id per sprite over a moving index, so a
-    // name a scene holds survives the swap a removal performs. Upstream
-    // builds this lazily on the first `addSprite2D`; here it is a plain
-    // member, because the map's own empty state already costs a layer that
-    // never takes a handle nothing but its inline bytes.
-    std::uint32_t next_sprite_id = 1;
-    std::unordered_map<std::uint32_t, std::uint32_t> sprite_id_to_index;
-    std::vector<std::uint32_t> sprite_index_to_id;
+    // Null until a scene asks the layer for a handle.
+    std::shared_ptr<Sprite2DHandleState> handle_state;
+    std::shared_ptr<Sprite2DIndexHandleHooks> handle_hooks;
     // sprite-custom-shader.ts: a layer built with a descriptor draws the
     // composed program and binds the fx block beside its layer block. The
     // pin reaches both through a hook that is null until a descriptor
@@ -169,10 +181,9 @@ struct BillboardSystemRecord {
     // it was written, which the floating-origin upload makes eye-relative
     // before its single float store.
     std::vector<double> anchor;
-    // billboard-sprite-handle.ts: stable ids survive packed-index removal.
-    std::uint32_t next_handle_id = 1u;
-    std::unordered_map<std::uint32_t, std::uint32_t> handle_id_to_index;
-    std::vector<std::uint32_t> index_to_handle_id;
+    // Null until a scene asks the system for a handle.
+    std::shared_ptr<BillboardHandleState> handle_state;
+    std::shared_ptr<BillboardIndexHandleHooks> handle_hooks;
     // The mode-4 second pass's blend; see BillboardSystemOptions.
     SpriteBlendDescriptor add_pass_blend;
     // billboard-custom-shader.ts: the same opt-in the 2D layer carries --

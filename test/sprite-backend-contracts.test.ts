@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
+import { lowerSprite2DHandles } from "../src/lowering/sprite-handles.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     cppFunction,
@@ -33,6 +34,9 @@ test("sprite backend uploads preserve dirty rows, clocks, bindings, scene insert
     mkdirSync(directory, { recursive: true });
     const lowered = new SpriteLowerer(new LoweringContext()).lowerCore();
     const core = lowered.source;
+    const handles = lowerSprite2DHandles(new LoweringContext(), {
+        ySort: false,
+    });
     // The pin's in-place layer sort and the comparator it calls, from the
     // generated header both backends and the capture read.
     writeFileSync(
@@ -43,12 +47,19 @@ test("sprite backend uploads preserve dirty rows, clocks, bindings, scene insert
     writeFileSync(
         join(directory, "mutations.hpp"),
         [
-            "void touch_sprite_instances(",
-            "SpriteRendererHandle create_sprite_renderer(",
-            "void add_sprite_renderer_layer(",
-        ]
-            .map((signature) => cppFunction(core, signature))
-            .join("\n"),
+            handles.declarations,
+            `namespace sprite_2d_detail {\n${cppFunction(handles.definitions, "inline void mark_dirty(")}\n}`,
+            cppFunction(
+                handles.definitions,
+                "inline void mark_sprite2_d_dirty(",
+            ),
+            ...[
+                "void mark_sprite_2d_dirty(",
+                "static void assert_sprite_renderer_layer(",
+                "SpriteRendererHandle create_sprite_renderer(",
+                "void add_sprite_renderer_layer(",
+            ].map((signature) => cppFunction(core, signature)),
+        ].join("\n"),
     );
     const records = [
         cppRecord(shared, "struct SpriteDirtyRange {"),

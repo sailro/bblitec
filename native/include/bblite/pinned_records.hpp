@@ -139,9 +139,9 @@ template <class T> [[nodiscard]] double typed_get(const js::TypedArray<T>& value
 }
 
 /** `typed.fill(value)`: every element, stored as its element type stores it. */
-template <class T>
-js::TypedArray<T>& typed_fill(js::TypedArray<T>& values, double value, double start = 0.0,
-                              double end = std::numeric_limits<double>::infinity()) {
+template <class Values>
+Values& typed_fill(Values& values, double value, double start = 0.0,
+                   double end = std::numeric_limits<double>::infinity()) {
     const auto [from, to] = js::relative_slice_bounds(values.size(), start, end);
     for (std::size_t index = from; index < to; ++index)
         js::typed_array_write(values, static_cast<double>(index), value);

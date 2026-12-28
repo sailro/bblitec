@@ -1600,7 +1600,7 @@ FrozenSystem* frozen_system(int set, int system) {
 constexpr bool retained_frozen_request[] = {${bindings.map((binding) => !!binding.retainFrozen).join(", ")}};
 
 void assert_frozen_bridge_ownership(const Sprite2DLayerRecord& layer) {
-    if (layer.next_sprite_id != 1u) {
+    if (layer.handle_hooks) {
         throw std::runtime_error("A particle bridge-owned layer cannot use the Sprite2D Handle API.");
     }
 }

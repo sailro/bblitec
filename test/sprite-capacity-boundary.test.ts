@@ -5,6 +5,7 @@ import test from "node:test";
 import { sharedPinnedContext } from "../src/lowering/context.js";
 import { lowerSpriteCapacity } from "../src/lowering/pinned-sprite-capacity.js";
 import { lowerSpriteInstances } from "../src/lowering/pinned-sprite-instances.js";
+import { lowerSprite2DHandles } from "../src/lowering/sprite-handles.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
@@ -33,10 +34,20 @@ test("Sprite2D storage checks numeric boundaries before allocation or mutation",
     constants.push(
         `constexpr std::uint32_t sprite_uvscroll_extra_floats = ${context.numericValue(context.variableInitializer(scrollSource, "UVSCROLL_EXTRA_FLOATS_PER_SPRITE"), scrollSource)}u;`,
     );
+    const handles = lowerSprite2DHandles(context, { ySort: false });
     const wrappers = [
         "Sprite2DLayerHandle create_sprite_2d_layer(",
+        "void mark_sprite_2d_dirty(",
+        "static Sprite2DLayerView sprite_layer_view(",
+        "static Sprite2DHandleView sprite_handle_view(",
         "double add_sprite_2d_index(",
         "void update_sprite_2d_index(",
+        "void clear_sprite_2d_layer(",
+        "double add_sprite_2d(",
+        "bool sprite_2d_id_alive(",
+        "void remove_sprite_2d_id(",
+        "double sprite_2d_handle_index(",
+        "void update_sprite_2d_id(",
         "void ensure_sprite_uv_scroll(",
         "void set_sprite_2d_uv_offset(",
     ].map((signature) => cppFunction(core, signature));
@@ -48,6 +59,7 @@ test("Sprite2D storage checks numeric boundaries before allocation or mutation",
     writeFileSync(
         cpp,
         `#include <bblite/runtime.hpp>
+#include <bblite/pinned_records.hpp>
 #include <cassert>
 #include <cmath>
 #include <span>
@@ -59,9 +71,10 @@ ${lowerer.lowerFrameResolver()}
 }
 namespace bbl {
 ${constants.join("\n")}
-${cppFunction(core, "void touch_sprite_instances(")}
+${handles.declarations}
 ${lowerSpriteCapacity(context)}
 ${lowerSpriteInstances(context)}
+${handles.definitions}
 ${wrappers.join("\n")}
 namespace mutated {
 ${lowerSpriteCapacity(mutated)}
@@ -138,6 +151,42 @@ int main() {
     set_sprite_2d_uv_offset(engine, handle, 0.0, {0.25f, 0.5f});
     assert(record.instance_floats_per_sprite == 16u && record.uv_scroll);
     assert(record.instance_data[14] == 0.25f && record.instance_data[15] == 0.5f);
+
+    // Stable ids over the swap-remove, and the pin's codes.
+    const auto refusal = [](auto&& call) -> std::string {
+        try { call(); } catch (const std::exception& error) { return error.what(); }
+        return "";
+    };
+    assert(refusal([&] { update_sprite_2d_index(engine, handle, 1.0, props); }) == "#977");
+    assert(refusal([&] { set_sprite_2d_uv_offset(engine, handle, 1.0, {}); }) == "#970");
+    assert(refusal([&] { add_sprite_2d_index(engine, handle, {}); }) == "#976");
+    assert(!record.handle_hooks);
+    clear_sprite_2d_layer(engine, handle);
+    std::array<std::uint32_t, 3> ids{};
+    for (std::size_t sprite = 0; sprite < ids.size(); ++sprite) {
+        props.position_px = {static_cast<double>(sprite), 0.0};
+        ids[sprite] = static_cast<std::uint32_t>(add_sprite_2d(engine, handle, props));
+    }
+    assert(ids == (std::array<std::uint32_t, 3>{1u, 2u, 3u}) && record.handle_hooks);
+    mark_sprite_dirty_range_consumed(record);
+    remove_sprite_2d_id(engine, handle, ids[0]);
+    assert(record.count == 2u && record.instance_data[0] == 2.0f && record.saved_size[4] == 0.0f);
+    assert(record.dirty_sprite_begin == 0u && record.dirty_sprite_end == 1u);
+    assert(!sprite_2d_id_alive(engine, handle, ids[0]) && sprite_2d_handle_index(engine, handle, ids[2]) == 0.0);
+    remove_sprite_2d_id(engine, handle, ids[0]);
+    assert(record.count == 2u);
+    assert(refusal([&] { update_sprite_2d_id(engine, handle, ids[0], props); }) == "#963");
+    assert(refusal([&] { (void)sprite_2d_handle_index(engine, handle, ids[0]); }) == "#963");
+    clear_sprite_2d_layer(engine, handle);
+    assert(!sprite_2d_id_alive(engine, handle, ids[1]) && add_sprite_2d(engine, handle, props) == 4.0);
+    // The counter wraps in 32 bits while the upload stamp keeps growing.
+    record.version = 0x7fffffffull;
+    update_sprite_2d_index(engine, handle, 0.0, props);
+    assert(record.version == 0x80000000ull);
+    record.version = 0xffffffffull;
+    update_sprite_2d_index(engine, handle, 0.0, props);
+    assert(record.version == 0x100000000ull);
+
     record.count = std::numeric_limits<std::uint32_t>::max();
     record.capacity = record.count;
     const auto before_overflow = record.instance_data;
