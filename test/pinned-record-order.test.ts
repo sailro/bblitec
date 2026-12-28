@@ -224,4 +224,20 @@ test("the record model refuses orders it cannot keep: a compound assignment's ta
         "    log.push(`nullish ${(n > 1000 ? 7 : undefined) ?? (await later(log, 1))}`);\n    return log.join(",
         /await inside an expression lowered as a lambda/,
     );
+    // A string that spells the C++ keyword awaits nothing.
+    assert.match(
+        lowered(
+            SOURCE.replace(
+                "    return log.join(",
+                '    log.push((n > 1000 ? undefined : log[0]) ?? "co_await");\n    return log.join(',
+            ),
+        ),
+        /"co_await"/,
+    );
+    // One absence stands for `null` and `undefined`, which `===` tells apart.
+    refuses(
+        "    return log.join(",
+        "    const held: Pair | null = n > 1000 ? new Pair(1, 2) : null;\n    const found: Pair | undefined = n > 1000 ? new Pair(1, 2) : undefined;\n    log.push(`${(held as Pair | null) === (found as Pair | undefined)}`);\n    return log.join(",
+        /one side may be null and the other undefined/,
+    );
 });

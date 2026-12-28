@@ -5,11 +5,10 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GizmoLowerer } from "../src/lowering/gizmo-lowerer.js";
-import { lowerPointerDrag } from "../src/lowering/pointer-drag-lowerer.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { lowerRotationPointerDrag } from "../src/lowering/rotation-pointer-drag-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
-    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -23,6 +22,10 @@ test(
         mkdirSync(output, { recursive: true });
         const context = new LoweringContext();
         const source = join(output, "rotation.cpp");
+        writeFileSync(
+            join(output, "pinned_vec3.hpp"),
+            pinnedVec3Header(context),
+        );
         const parent = [0, 0, -2, 0, 0, 3, 0, 0, -4, 0, 0, 0, 7, 8, 9, 1];
         writeFileSync(
             source,
@@ -31,9 +34,9 @@ test(
 #include <cmath>
 #include <iostream>
 #include <iomanip>
+#include "pinned_vec3.hpp"
 namespace bbl {
 ${new GizmoLowerer(context, ["gizmo:plane-rotation"])["mathHelpers"]()}
-${cppFunction(lowerPointerDrag(context), "double drag_dot(")}
 namespace upstream {
 std::array<float,16> mesh_world_matrix(Engine&, const MeshRecord&) { return {1,0,0,0,0,1,0,0,0,0,1,0,2,3,4,1}; }
 std::array<float,16> transform_node_world(Engine&, TransformNodeHandle) { return {${parent.join(",")}}; }

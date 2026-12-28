@@ -139,10 +139,9 @@ test("the composed renderable variants carry every arm the materials compose", a
     const reached = armNames.filter((arm) => union[arm]);
     assert.ok(reached.length > 0);
 
-    // What generation ships is the union over the composed renderable
-    // variants -- the capability defines and the slot table are derived
-    // from it -- and it must cover what each material's own composition
-    // reports.
+    // The capability defines and the slot table come from the union over the
+    // composed renderable variants, so it carries every arm a material's own
+    // composition reports.
     const arms = await pinnedSceneArms({
         lightKinds: [],
         multiLight: false,
@@ -152,7 +151,10 @@ test("the composed renderable variants carry every arm the materials compose", a
         fog: false,
     });
     const emitted = unionArms(await composeRenderableVariants(asset, arms));
-    for (const arm of reached) assert.ok(emitted[arm], arm);
+    assert.deepEqual(
+        reached.filter((arm) => !emitted[arm]),
+        [],
+    );
 });
 
 test("scene-code occlusion strength controls the pin's ORM arm", async () => {

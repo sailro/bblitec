@@ -1,4 +1,3 @@
-import type { RenderedCpp } from "../pinned-numeric-expression.js";
 import ts from "typescript";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
@@ -13,28 +12,6 @@ import {
 // context module; the leaves import them here beside the family's own
 // helpers.
 export { findNodes, unwrapExpression };
-
-export type { RenderedCpp } from "../pinned-numeric-expression.js";
-
-export interface CppExpressionScope {
-    /** The pinned symbol, for refusal messages. */
-    symbol: string;
-    file: ts.SourceFile;
-    /** Pin identifier → C++ identifier. Unknown identifiers refuse. */
-    names: ReadonlyMap<string, string>;
-    /** Pin locals inlined at their use sites, pre-rendered per lane. */
-    substitutions?: ReadonlyMap<string, RenderedCpp>;
-    /** How a numeric literal prints: a JavaScript double or a C++ enum. */
-    numeric: (literal: ts.NumericLiteral) => string;
-    /** Resolves `buf[...]` element reads, e.g. to a vector member. */
-    elementRead?: (expression: ts.ElementAccessExpression) => RenderedCpp;
-    /** Resolves `s?.prop` optional reads (the sampler's enum locals). */
-    chainRead?: (expression: ts.PropertyAccessChain) => RenderedCpp;
-    /** Resolves a pinned record field through its native storage mapping. */
-    propertyRead?: (expression: ts.PropertyAccessExpression) => RenderedCpp;
-    /** Resolves a non-Math call whose host operation has a correspondence. */
-    callRead?: (expression: ts.CallExpression) => RenderedCpp;
-}
 
 export function refuseNode(
     symbol: string,
@@ -190,7 +167,7 @@ export function featureMethod(
     return found[0]!;
 }
 
-export function identifierText(expression: ts.Expression): string | undefined {
+function identifierText(expression: ts.Expression): string | undefined {
     const node = unwrapExpression(expression);
     return ts.isIdentifier(node) ? node.text : undefined;
 }

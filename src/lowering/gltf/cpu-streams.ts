@@ -36,6 +36,7 @@ PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
         if (container.bin_offset > binary.byte_length() || container.bin_length > binary.byte_length() - container.bin_offset ||
             view.offset > container.bin_length || view.length > container.bin_length - view.offset)
             throw std::runtime_error("glTF CPU backing buffer exceeds its binary storage.");
+        // Its bytes are copied once every accessor has claimed its view.
         buffer_views.emplace(accessor.buffer_view, std::vector<std::uint8_t>{});
     }
     return PreparedCpuAccessorRef{index, accessor.buffer_view, accessor.offset, accessor.count};

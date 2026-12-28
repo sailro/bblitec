@@ -307,15 +307,7 @@ const shaderSlotMapReadsCpp = `js::Nullable<StoredTexture> shader_slot_texture(
     std::uint32_t slot) {
     MaterialRecord& record = shader_material(engine, material);
     const auto owner = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
-    const bool render_bound = owner.slot < owner.material.shader_render_textures.size() &&
-                              owner.material.shader_render_textures[owner.slot].has_value();
-#if BBLITE_SHADOWS_CSM
-    const bool csm_bound = owner.slot < owner.material.shader_csm_textures.size() &&
-                           owner.material.shader_csm_textures[owner.slot].value != invalid_handle;
-#else
-    constexpr bool csm_bound = false;
-#endif
-    if (render_bound || csm_bound)
+    if (shader_slot_binds_per_draw(owner.material, owner.slot))
         throw std::runtime_error("A ShaderMaterial texture slot read holds a render-target or shadow texture, which its 'current' does not represent natively.");
     if (owner.slot >= owner.material.shader_textures.size() ||
         !owner.material.shader_textures[owner.slot].data.has_image())
@@ -872,6 +864,27 @@ void set_shader_uniform_value(
 
 ${lowerShaderTextureNameBinding(this.context)}
 
+namespace {
+
+// Empties a sampler slot of all it can hold -- an image, a render target's
+// texture, a CSM receiver -- for the one a write puts there, and moves the
+// versions of \`record\`, the material the write names.
+void take_shader_texture_slot(MaterialRecord& record, MaterialRecord& slots, std::uint32_t at) {
+    if (slots.shader_textures.size() <= at)
+        slots.shader_textures.resize(at + 1);
+    slots.shader_textures[at] = {};
+    if (at < slots.shader_render_textures.size())
+        slots.shader_render_textures[at].reset();
+#if BBLITE_SHADOWS_CSM
+    if (at < slots.shader_csm_textures.size())
+        slots.shader_csm_textures[at] = {};
+#endif
+    ++record.shader_texture_version;
+    ++record.shader_resource_version;
+}
+
+} // namespace
+
 // setShaderTexture: the pin stores the Texture2D on the slot the sampler
 // name owns and bumps _resourceVersion so the group-1 bind group rebuilds.
 // A view's slot is the one its table names; the versions that move are those
@@ -892,15 +905,7 @@ void set_shader_texture(
     const bool same_image = texture.data.pixels
         ? previous.data.pixels == texture.data.pixels
         : texture.identity != 0 && previous.identity == texture.identity;
-    const bool render_bound = at < slots.shader_render_textures.size() &&
-                              slots.shader_render_textures[at].has_value();
-#if BBLITE_SHADOWS_CSM
-    const bool csm_bound = at < slots.shader_csm_textures.size() &&
-                          slots.shader_csm_textures[at].value != invalid_handle;
-#else
-    constexpr bool csm_bound = false;
-#endif
-    if (same_image && !render_bound && !csm_bound &&
+    if (same_image && !shader_slot_binds_per_draw(slots, at) &&
         previous.data.sampler == texture.data.sampler &&
         previous.data.srgb == texture.data.srgb &&
         previous.data.rgba_width == texture.data.rgba_width &&
@@ -909,15 +914,8 @@ void set_shader_texture(
         previous.data.premultiply_alpha == texture.data.premultiply_alpha &&
         previous.data.gpu_source == texture.data.gpu_source)
         return;
+    take_shader_texture_slot(record, slots, at);
     slots.shader_textures[at] = std::move(texture);
-    if (at < slots.shader_render_textures.size())
-        slots.shader_render_textures[at].reset();
-#if BBLITE_SHADOWS_CSM
-    if (at < slots.shader_csm_textures.size())
-        slots.shader_csm_textures[at] = {};
-#endif
-    ++record.shader_texture_version;
-    ++record.shader_resource_version;
 }
 
 // A render target's colour texture in the same slot: each draw binds the
@@ -934,9 +932,6 @@ void set_shader_render_texture(
     if (texture.source != RenderTextureSource::render_target && !transmission)
         throw std::runtime_error("setShaderTexture requires a render target or transmission texture.");
     const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
-    if (slots.shader_textures.size() <= at) {
-        slots.shader_textures.resize(at + 1);
-    }
     if (slots.shader_render_textures.size() <= at) {
         slots.shader_render_textures.resize(at + 1);
     }
@@ -945,14 +940,8 @@ void set_shader_render_texture(
         previous->target == texture.target && previous->task == texture.task &&
         previous->depth_only == texture.depth_only)
         return;
+    take_shader_texture_slot(record, slots, at);
     slots.shader_render_textures[at] = texture;
-    slots.shader_textures[at] = {};
-#if BBLITE_SHADOWS_CSM
-    if (at < slots.shader_csm_textures.size())
-        slots.shader_csm_textures[at] = {};
-#endif
-    ++record.shader_texture_version;
-    ++record.shader_resource_version;
 }
 
 void set_shader_storage_buffer(
@@ -986,20 +975,13 @@ void set_shader_csm_texture(
     MaterialRecord& record = shader_material(engine, material);
     require_csm_receiver_generator(engine, generator);
     const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
-    if (slots.shader_textures.size() <= at) {
-        slots.shader_textures.resize(at + 1);
-    }
     if (slots.shader_csm_textures.size() <= at) {
         slots.shader_csm_textures.resize(at + 1);
     }
     if (slots.shader_csm_textures[at].value == generator.value)
         return;
+    take_shader_texture_slot(record, slots, at);
     slots.shader_csm_textures[at] = generator;
-    slots.shader_textures[at] = {};
-    if (at < slots.shader_render_textures.size())
-        slots.shader_render_textures[at].reset();
-    ++record.shader_texture_version;
-    ++record.shader_resource_version;
 }
 #endif
 
@@ -1025,15 +1007,8 @@ void set_shader_pixels_texture(
     const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
     if (at < slots.shader_textures.size()) {
         const FileTexture& previous = slots.shader_textures[at];
-        const bool render_bound = at < slots.shader_render_textures.size() &&
-                                  slots.shader_render_textures[at].has_value();
-#if BBLITE_SHADOWS_CSM
-        const bool csm_bound = at < slots.shader_csm_textures.size() &&
-                               slots.shader_csm_textures[at].value != invalid_handle;
-#else
-        constexpr bool csm_bound = false;
-#endif
-        if (!render_bound && !csm_bound && previous.data.pixels == texture.rgba.state() &&
+        if (!shader_slot_binds_per_draw(slots, at) &&
+            previous.data.pixels == texture.rgba.state() &&
             previous.data.sampler == texture.sampler && previous.data.srgb == texture.srgb &&
             previous.data.rgba_width == texture.width &&
             previous.data.rgba_height == texture.height &&
@@ -2544,26 +2519,30 @@ void release_material_view_gpu(
 namespace bbl {
 namespace {
 
+// The record every material view starts from: its source's own, naming the
+// material the chain of views begins at.
+MaterialRecord material_view_record(const Engine& engine, MaterialHandle source) {
+    if (!handle_names_record(engine.materials, source)) {
+        throw std::runtime_error("Invalid source material handle.");
+    }
+    MaterialRecord view = ${recordAt("engine.materials", "source")};
+    if (view.source_material.value == invalid_handle)
+        view.source_material = source;
+    return view;
+}
+
 MaterialHandle create_no_color_material_view(
     Engine& engine,
     MaterialHandle source,
     bool standard,
     bool shader = false,
     bool no_color = true) {
-    if (!handle_names_record(engine.materials, source)) {
-        throw std::runtime_error("Invalid source material handle.");
-    }
-    const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
-    if (source_record.standard_material != standard || source_record.shader_material != shader) {
+    MaterialRecord view = material_view_record(engine, source);
+    if (view.standard_material != standard || view.shader_material != shader) {
         throw std::runtime_error(
             "No-color material view family does not match its source.");
     }
-    MaterialRecord view = source_record;
     view.no_color = no_color;
-    view.source_material =
-        source_record.source_material.value == invalid_handle
-            ? source
-            : source_record.source_material;
 ${
     shaderMaterials
         ? `    // A shader view reads its slots through its source's.
@@ -2602,20 +2581,12 @@ ${
 MaterialHandle create_node_no_color_material_view(
     Engine& engine,
     MaterialHandle source) {
-    if (!handle_names_record(engine.materials, source)) {
-        throw std::runtime_error("Invalid source material handle.");
-    }
-    const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
-    if (!source_record.node_material) {
+    MaterialRecord view = material_view_record(engine, source);
+    if (!view.node_material) {
         throw std::runtime_error(
             "Node no-color material view does not match its source.");
     }
-    MaterialRecord view = source_record;
     view.no_color = true;
-    view.source_material =
-        source_record.source_material.value == invalid_handle
-            ? source
-            : source_record.source_material;
     return store_material_record(engine, std::move(view));
 }
 `
@@ -2648,20 +2619,12 @@ MaterialHandle create_esm_shadow_material_view(
     MaterialHandle source,
     ShadowGeneratorHandle generator,
     EsmShadowFamily family) {
-    if (!handle_names_record(engine.materials, source)) {
-        throw std::runtime_error("Invalid source material handle.");
-    }
-    const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
-    if (!material_is(source_record, family)) {
+    MaterialRecord view = material_view_record(engine, source);
+    if (!material_is(view, family)) {
         throw std::runtime_error(
             "ESM shadow material view family does not match its source.");
     }
-    MaterialRecord view = source_record;
     view.esm_shadow = true;
-    view.source_material =
-        source_record.source_material.value == invalid_handle
-            ? source
-            : source_record.source_material;
     view.esm_shadow_generator = generator;
     return store_material_record(engine, std::move(view));
 }

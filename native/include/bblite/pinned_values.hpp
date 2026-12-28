@@ -207,36 +207,6 @@ private:
 };
 
 // ── Array iteration over callbacks ────────────────────────────────────
-//
-// Each method reads the length once, then visits the indices below it the
-// array still has (an index the callback removed is skipped, as
-// HasProperty is false for it), passing the element and its index.
-
-template <class R, class T, class F>
-[[nodiscard]] js::Array<R> array_map(const js::Array<T>& values, F&& callback) {
-    const std::size_t length = values.size();
-    js::Array<R> result;
-    result.reserve(length);
-    for (std::size_t index = 0; index < length; ++index) {
-        if (index >= values.size())
-            throw std::runtime_error(
-                "An array shrank under Array.prototype.map; its holes are not represented.");
-        result.push_back(callback(values[index], static_cast<double>(index)));
-    }
-    return result;
-}
-
-template <class T, class F>
-[[nodiscard]] js::Array<T> array_filter(const js::Array<T>& values, F&& callback) {
-    const std::size_t length = values.size();
-    js::Array<T> result;
-    for (std::size_t index = 0; index < length && index < values.size(); ++index) {
-        T element = values[index];
-        if (truthy(callback(element, static_cast<double>(index))))
-            result.push_back(std::move(element));
-    }
-    return result;
-}
 
 /**
  * `Map.prototype.forEach` / `Set.prototype.forEach`: each entry in insertion
@@ -253,69 +223,35 @@ void collection_for_each(const Collection& values, F&& callback) {
     }
 }
 
-template <class Values, class F> void array_for_each(const Values& values, F&& callback) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index)
-        callback(values[index], static_cast<double>(index));
+/** `callback` answering with its result's truthiness, as an array's predicate. */
+template <class F> [[nodiscard]] auto truthy_answer(F& callback) {
+    return
+        [&callback](const auto& element, double index) { return truthy(callback(element, index)); };
+}
+
+template <class T, class F>
+[[nodiscard]] js::Array<T> array_filter(const js::Array<T>& values, F&& callback) {
+    return js::array_filter<js::Array<T>>(values, std::identity{}, truthy_answer(callback));
 }
 
 template <class Values, class F> [[nodiscard]] bool array_some(const Values& values, F&& callback) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index)
-        if (truthy(callback(values[index], static_cast<double>(index))))
-            return true;
-    return false;
+    return js::array_some(values, truthy_answer(callback));
 }
 
 template <class Values, class F>
 [[nodiscard]] bool array_every(const Values& values, F&& callback) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index)
-        if (!truthy(callback(values[index], static_cast<double>(index))))
-            return false;
-    return true;
+    return js::array_every(values, truthy_answer(callback));
 }
 
 /** `find`: the first element the callback accepts, as `R` (a handle or a nullable value). */
 template <class R, class T, class F>
 [[nodiscard]] R array_find(const js::Array<T>& values, F&& callback) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index) {
-        T element = values[index];
-        if (truthy(callback(element, static_cast<double>(index))))
-            return R(std::move(element));
-    }
-    return R{};
+    return js::array_find<R>(values, truthy_answer(callback));
 }
 
 template <class T, class F>
 [[nodiscard]] double array_find_index(const js::Array<T>& values, F&& callback) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index)
-        if (truthy(callback(values[index], static_cast<double>(index))))
-            return static_cast<double>(index);
-    return -1.0;
-}
-
-/** `reduce(callback, initial)`. */
-template <class A, class T, class F>
-[[nodiscard]] A array_reduce(const js::Array<T>& values, F&& callback, A accumulator) {
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && index < values.size(); ++index)
-        accumulator = callback(std::move(accumulator), values[index], static_cast<double>(index));
-    return accumulator;
-}
-
-/** `reduce(callback)`: the first element seeds it; an empty array is a TypeError. */
-template <class A, class T, class F>
-[[nodiscard]] A array_reduce_first(const js::Array<T>& values, F&& callback) {
-    const std::size_t length = values.size();
-    if (length == 0)
-        throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
-    A accumulator = values[0];
-    for (std::size_t index = 1; index < length && index < values.size(); ++index)
-        accumulator = callback(std::move(accumulator), values[index], static_cast<double>(index));
-    return accumulator;
+    return js::array_find_index(values, truthy_answer(callback));
 }
 
 /** `array.sort(compare)` over an array value the pin did not name (a fresh slice). */

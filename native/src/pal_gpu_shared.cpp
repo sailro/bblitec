@@ -1107,29 +1107,36 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
 }
 
 #if BBLITE_SHADOW_RECEIVERS
-/** The filter of each of the scene's first ten shadow generators, three bits a slot. */
+/** The filter of each of the scene's shadow generators, packed as the composed variants key it. */
 static std::uint32_t pinned_scene_shadow_filter(const Scene& scene, const Engine& engine) {
     std::uint32_t filter = 0u;
-    for_each_shadow_generator(scene, engine,
-                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                                  if (slot >= 10)
-                                      return;
-                                  const auto& gen = handle_at(engine.shadow_generators, handle);
-                                  std::uint32_t code = 0u;
-                                  switch (gen.filter) {
-                                  case ShadowFilter::esm_directional:
-                                      code = 1u;
-                                      break;
-                                  case ShadowFilter::pcf_directional:
-                                  case ShadowFilter::pcf_spot:
-                                      code = gen.receiver_plane_bias ? 4u : 2u;
-                                      break;
-                                  case ShadowFilter::csm_directional:
-                                      code = 3u;
-                                      break;
-                                  }
-                                  filter |= (code << (slot * 3u));
-                              });
+    if (!upstream::pbr_shadow_filter_keyed)
+        return filter;
+    for_each_shadow_generator(
+        scene, engine, [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+            if (slot >= upstream::shadow_filter_slots)
+                throw std::runtime_error("Shadow light slot " + std::to_string(slot) +
+                                         " exceeds the " +
+                                         std::to_string(upstream::shadow_filter_slots) +
+                                         "-slot filter signature width.");
+            const auto& generator = handle_at(engine.shadow_generators, handle);
+            std::uint32_t code = 0u;
+            switch (generator.filter) {
+            case ShadowFilter::esm_directional:
+                code = upstream::shadow_filter_code_esm;
+                break;
+            case ShadowFilter::pcf_directional:
+            case ShadowFilter::pcf_spot:
+                code = generator.receiver_plane_bias
+                           ? upstream::shadow_filter_code_pcf_receiver_plane
+                           : upstream::shadow_filter_code_pcf;
+                break;
+            case ShadowFilter::csm_directional:
+                code = upstream::shadow_filter_code_csm;
+                break;
+            }
+            filter |= code << (slot * upstream::shadow_filter_slot_bits);
+        });
     return filter;
 }
 #endif

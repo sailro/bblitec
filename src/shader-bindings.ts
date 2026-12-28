@@ -105,7 +105,12 @@ function uniformBlocks(wgsl: string): WgslVariableDeclaration[] {
     );
 }
 
-/** These read-only blocks retain their layout when moved from uniform to storage. */
+/**
+ * The uniform blocks SDL_GPU's binders also supply as a storage buffer, whose
+ * layout is the same in either address space. A stage past the uniform cap
+ * with a block outside this list is refused at generation: moved, it would
+ * reach a draw with no buffer behind it.
+ */
 export function demotableUniformBlocks(wgsl: string): string[] {
     const blocks = uniformBlocks(wgsl).map(({ name }) => name);
     return [

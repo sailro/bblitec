@@ -117,10 +117,7 @@ ${uniformStruct}
 
 struct FragmentInput {
     @builtin(position) position: vec4<f32>,
-    @location(0) worldPosition: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) tangent: vec4<f32>,
-    @location(3) uv: vec2<f32>,
+    @location(0) uv: vec2<f32>,
 };
 
 fn diagnosticAlpha(input: FragmentInput, alphaOptions: vec4<f32>) -> f32 {

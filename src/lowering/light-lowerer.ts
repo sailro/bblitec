@@ -12,7 +12,7 @@ import { lightKindFacts, type LightKind } from "../compiler/types.js";
  * helper scope ahead of the factory, extra parameters and record fields, a
  * prologue run before the record exists, and entry points after it.
  */
-export interface LightFactoryExtension {
+interface LightFactoryExtension {
     includes: string;
     before: string;
     parameters: readonly string[];

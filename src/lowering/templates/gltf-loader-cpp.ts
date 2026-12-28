@@ -202,7 +202,6 @@ function gltfNodeMeshChildrenCpp(): string {
 `;
 }
 
-/** One lowered glTF extension default: the JSON key and the C++ literal. */
 export function gltfLoaderCpp(
     provenance: string,
     lowered: GltfLoaderLoweredSegments,
@@ -1553,7 +1552,7 @@ void stage_planned_gltf_materials(
                 const auto index = unsigned_value(source);
                 if (index >= material_json.size()) throw std::runtime_error("Invalid glTF variant material index.");
                 const auto core = assemble_gltf_material(material_json, texture_json, index, variant_image_cache, resolve_material_image);
-                return build_gltf_material(material_json.at(index), core, buffer, container, views,
+                return build_gltf_material(core, buffer, container, views,
                     image_json, texture_json, sampler_json, variant_fetcher, selection.base_color_definitions.contains(index), material_features,
                     true, material_texture_wrap, variant_sampled, nullptr, &variant_sampler_context,
                     decode_gltf_bitmap, true, nullptr, selection.base_color_module, &prepared);

@@ -591,7 +591,6 @@ test(
                 ${cppRecord(loader, "struct GltfPreparedMaterial {")}
                 ${cppRecord(loader, "struct GltfPreparedMaterials {")}
                 ${cppFunction(loader, "MaterialRecord build_gltf_material(")}
-                ${cppFunction(loader, "MaterialHandle load_material(")}
             }`,
                 )
                 .join("\n")}
@@ -632,9 +631,9 @@ test(
                         (core._occlusionTexCoord == 1 && core._metallicRoughnessImage && !tex.occlusionTexture));
                     const auto count = engine.materials.size();
                     try {
-                        const auto handle = load_material(engine, gltf_material_object(core._rawMatDef), core, {}, {}, {}, {},
+                        const auto handle = store_material_record(engine, build_gltf_material(core, {}, {}, {}, {},
                             texture_json, gltf_array_or_empty(json, "samplers"), GltfImageFetcher{}, false,
-                            GltfPbrValue::array({}), true, true, true);
+                            GltfPbrValue::array({}), true, true, true));
                         assert(!invalid && handle.value == count);
                     } catch (const std::runtime_error&) { assert(invalid && engine.materials.size() == count); continue; }
                     const auto& material = engine.materials.back();

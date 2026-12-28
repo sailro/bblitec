@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 import {
     methodAccess,
     provenance,
@@ -1129,7 +1130,8 @@ function boundingBoxFunction(): PlanFunction {
     const lowerer = new PinnedNumericLowerer(file, {
         bindings,
         calls: new Map(),
-        vec3Literal: (x, y, z) => `bbl::Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: (type, components) =>
+            `bbl::${recordLiteralCpp(type, components)}`,
         returnValue: (expression) => {
             if (!expression) {
                 return contractError(

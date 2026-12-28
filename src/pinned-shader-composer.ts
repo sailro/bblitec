@@ -424,15 +424,6 @@ export function requirePinnedModule<T>(relativePath: string): T {
 }
 
 /**
- * A geometry task's attachment names as the pin's own enum values.
- *
- * All three material families compose an MRT arm from the same manifest
- * names, and the enum that resolves them is the pin's
- * `frame-graph/geometry-types.ts` — so the lookup and its refusal live here
- * rather than once per family. The import is memoized above, so asking three
- * times costs one read.
- */
-/**
  * Attachments whose pinned writer only supports PBR materials
  * (`createEnvironmentSpecularTextureDescription` throws `#1475` for Standard
  * and Node materials). Multi-mode apps can carry both a PBR geometry task with
@@ -444,6 +435,15 @@ export function geometryAttachmentsPbrOnly(names: readonly string[]): boolean {
     return names.includes("ENVIRONMENT_SPECULAR");
 }
 
+/**
+ * A geometry task's attachment names as the pin's own enum values.
+ *
+ * All three material families compose an MRT arm from the same manifest
+ * names, and the enum that resolves them is the pin's
+ * `frame-graph/geometry-types.ts` — so the lookup and its refusal live here
+ * rather than once per family. The import is memoized above, so asking three
+ * times costs one read.
+ */
 export async function geometryAttachmentTypes(
     names: readonly string[],
 ): Promise<readonly number[]> {

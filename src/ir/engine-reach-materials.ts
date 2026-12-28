@@ -150,7 +150,7 @@ import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     clearColorCpp,
     conditionalTestCpp,
-    EFFECT_CLEAR_COLOR_DEFAULT,
+    effectRendererClearColorCpp,
     effectRendererOptionsCpp,
     ENGINE_OPERATIONS,
     engineOperation,
@@ -1010,7 +1010,7 @@ export function effectRendererOptions(value: IrExpression): string {
     return effectRendererOptionsCpp(
         typeof clear === "boolean" ? String(clear) : "true",
         clearColor === undefined
-            ? EFFECT_CLEAR_COLOR_DEFAULT
+            ? effectRendererClearColorCpp()
             : `bbl::Color4{${channel("r", "0.0f")}, ${channel("g", "0.0f")}, ` +
                   `${channel("b", "0.0f")}, ${channel("a", "1.0f")}}`,
     );

@@ -17,12 +17,24 @@ export const meshCpuStreamFields: ReadonlyMap<string, string> = new Map([
     ["_cpuIndices", "indices"],
 ]);
 
-export const meshCpuStreamParameters =
-    "const js::F32Array& positions, const js::F32Array& normals, const js::U32Array& indices, const std::optional<js::F32Array>& uvs, const std::optional<js::F32Array>& uvs2, const std::optional<js::F32Array>& tangents, const std::optional<js::F32Array>& colors";
-const meshCpuStreamArguments =
-    "positions, normals, indices, uvs, uvs2, tangents, colors";
-const meshUploadedStreamArguments =
-    "retained_upload_stream(positions), retained_upload_stream(normals), retained_upload_stream(indices), retained_upload_stream(uvs), retained_upload_stream(uvs2), retained_upload_stream(tangents), retained_upload_stream(colors)";
+const meshCpuStreams = [
+    ["positions", "js::F32Array"],
+    ["normals", "js::F32Array"],
+    ["indices", "js::U32Array"],
+    ["uvs", "std::optional<js::F32Array>"],
+    ["uvs2", "std::optional<js::F32Array>"],
+    ["tangents", "std::optional<js::F32Array>"],
+    ["colors", "std::optional<js::F32Array>"],
+] as const;
+
+const meshCpuStreamParameterList = meshCpuStreams.map(
+    ([name, type]) => `const ${type}& ${name}`,
+);
+export const meshCpuStreamParameters = meshCpuStreamParameterList.join(", ");
+const meshCpuStreamArguments = meshCpuStreams.map(([name]) => name).join(", ");
+const meshUploadedStreamArguments = meshCpuStreams
+    .map(([name]) => `retained_upload_stream(${name})`)
+    .join(", ");
 
 /** The optional source capture hook retains additional aliases only while enabled. */
 function lowerFactoryRecoveryCapture(context: LoweringContext): string {
@@ -181,7 +193,7 @@ export function lowerMeshCpuStreamRetainers(context: LoweringContext): string {
                     }
                 }
                 return `// ${context.provenance(module, name)}
-std::shared_ptr<MeshCpuStreams> ${name === "createMeshFromData" ? "factory" : "replacement"}_cpu_streams(${meshCpuStreamParameters.replaceAll("const ", "[[maybe_unused]] const ")}) {
+std::shared_ptr<MeshCpuStreams> ${name === "createMeshFromData" ? "factory" : "replacement"}_cpu_streams(${meshCpuStreamParameterList.map((parameter) => `[[maybe_unused]] ${parameter}`).join(", ")}) {
     auto result = std::make_shared<MeshCpuStreams>();
 ${writes.join("\n")}
     return result;

@@ -197,6 +197,7 @@ test("lowered text data matches the pin through run, group and palette edits", a
         { ...repertoire.storage, buffers: [] },
         { kind: "record", name: "GlyphStorage" },
         (index) => `buffer(${index})`,
+        "",
     );
     // The generated source for a live row stays well formed.
     assert.match(

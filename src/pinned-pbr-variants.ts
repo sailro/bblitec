@@ -79,14 +79,10 @@ export interface PinnedPbrVariant {
 /**
  * The extensions a PBR material can reach, by the module that owns each.
  *
- * **Order is part of the contract.** `pbr-renderable.ts` states it: "Registration
- * order is the iteration order consumed by `_getPbrExts().values()` on the hot
- * paths (composePbr, writeMaterialData, collectPbrBoundTextures)", so it decides
- * the material UBO's field order and the bind-group order, not just which
- * fragments exist. Upstream reaches this order by construction — a `setPbr*`
- * entry point registers its extension when scene code creates the material, and
- * `buildPbrRenderables` registers the environment afterwards — so these are
- * listed in that same sequence rather than alphabetically.
+ * The order decides no layout: `composeShader` runs the fragments through
+ * `topoSort`, whose ready queue is sorted by `_id`, so the UBO field order, the
+ * binding order and the fragment key follow the ids under the pin's own
+ * dependency edges.
  */
 const materialExtensionModules = [
     // The baked lightmap, whose opt-in a scene awaits before it creates a
@@ -95,12 +91,7 @@ const materialExtensionModules = [
     // registered unconditionally here for the same reason the environment
     // extension below is: its own `detect` answers `{f: 0, f2: 0}` for a
     // material carrying no `lightmapTexture`, and only `setPbrLightmap`
-    // writes one -- so a scene that never opts in composes exactly what it
-    // composed before. Registration order does not decide composition
-    // either: `composeShader` runs the fragments through `topoSort`, whose
-    // ready queue is sorted by `_id`, so the UBO field order, the binding
-    // order and the fragment key are alphabetical-by-id under the pin's own
-    // dependency edges rather than insertion-ordered.
+    // writes one, so a scene that never opts in composes no lightmap.
     "material/pbr/fragments/lightmap-fragment.js",
     "material/pbr/fragments/clearcoat-fragment.js",
     "material/pbr/fragments/sheen-fragment.js",
@@ -503,11 +494,8 @@ export async function composePinnedPbrVariant(
         // The pin imports these only when a primitive lacks normals or the
         // scene enables fog; passing them unconditionally is identical because
         // insertion is governed by the `MSH_FLAT_NORMAL` mesh bit and the
-        // `PBR_HAS_FOG` scene bit. An empty string here is the transcribed
-        // fallback in another shape: Scene 255's captured fragment carried the
-        // flat-normal lines while "" composed the smooth-normal arm against
-        // them, and the byte-for-byte gate only logs a fragment nothing
-        // matches.
+        // `PBR_HAS_FOG` scene bit. An empty string would compose the
+        // smooth-normal arm for a primitive the pin draws flat.
         importPinnedModule<{ FLAT_NORMAL_WGSL: string }>(
             "material/pbr/fragments/flat-normal-wgsl.js",
         ),

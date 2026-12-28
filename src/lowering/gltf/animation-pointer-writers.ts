@@ -9,7 +9,7 @@ import {
     type GltfMaterialFunction,
 } from "./material-object-lowerer.js";
 
-export interface GltfPointerWriterFunction extends GltfPointerClosure {
+interface GltfPointerWriterFunction extends GltfPointerClosure {
     cpp: string;
     parameters: string[];
     effects: boolean;

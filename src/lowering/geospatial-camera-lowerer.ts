@@ -82,17 +82,6 @@ export class GeospatialCameraLowerer {
             ? `GeospatialScale{${components.join(", ")}}`
             : recordLiteralCpp(type, components);
 
-    /**
-     * The same spelling the DECLARATION path asks for.
-     *
-     * `const horiz = { x: ..., y: ..., z: ... }` inside applyOrientation is a
-     * record local, and the translator recognises one by this hook rather
-     * than by the expression hook above; both are supplied so a literal in
-     * either position lands on the same storage.
-     */
-    private readonly vec3Literal = (x: string, y: string, z: string): string =>
-        `Vec3d{${x}, ${y}, ${z}}`;
-
     private vector(cpp: string): PinnedBinding {
         return { cpp, type: "vec3" };
     }
@@ -300,7 +289,6 @@ export class GeospatialCameraLowerer {
             bindings: new Map(),
             calls: new Map(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         return names
             .map((name) => {
@@ -468,7 +456,6 @@ export class GeospatialCameraLowerer {
             ]),
             calls: this.helperCalls(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         const assignments = LIMIT_FIELDS.map(
             ([pinned, member]) =>
@@ -650,7 +637,6 @@ export class GeospatialCameraLowerer {
             bindings,
             calls,
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         return (
             `// ${this.context.provenance(
@@ -719,7 +705,6 @@ export class GeospatialCameraLowerer {
             ]),
             calls: this.helperCalls(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         // `farPlane: options.planetRadius * 16` is a value the pinned
         // literal computes from the factory's own argument, so it is

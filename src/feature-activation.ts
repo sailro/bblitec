@@ -848,6 +848,12 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "(_uniformValues, _textureSlots, _storageBufferSlots)",
         consumers: CMAKE,
     },
+    // The composed fragments keep the alpha a blend state ignores: the
+    // coverage mask reads it.
+    "material:shader-alpha-to-coverage": {
+        provenance: "src/render/alpha-to-coverage.ts#setAlphaToCoverage",
+        consumers: CMAKE,
+    },
     "material:shader-storage": {
         provenance:
             "src/material/shader/storage-buffer.ts + " +
@@ -1074,9 +1080,9 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/skeleton/update-skeleton-bone-matrices.ts",
         consumers: ["features.cmake", "render_capabilities.hpp"],
     },
-    "math:normalize-vec3": {
+    "math:vec3": {
         provenance:
-            "src/math/normalize-vec3-tuple-or-up.ts + src/math/normalize-vec3.ts",
+            "src/math/normalize-vec3-tuple-or-up.ts + src/math/{add,subtract,cross,scale,dot,length,normalize}-vec3.ts",
         consumers: CMAKE,
     },
     "math:quaternion": {

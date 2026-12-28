@@ -9,8 +9,6 @@ import {
     type PinnedBinding,
 } from "../src/lowering/pinned-numeric-lowerer.js";
 import type { PinnedExpressionSpelling } from "../src/lowering/pinned-numeric-expression.js";
-
-import { renderCppExpression } from "../src/lowering/gltf/cpp-expression.js";
 import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -74,8 +72,12 @@ test("source spelling preserves parentheses through non-null assertions and prin
     );
 });
 
-const nativeTools = optionalNativeFixtureTools();
-test("glTF expression scopes carry arithmetic, comparisons and Math calls through the numeric renderer", () => {
+test("minimal spelling carries arithmetic, comparisons and Math calls", () => {
+    const minimal: PinnedExpressionSpelling = {
+        parentheses: "minimal",
+        remainder: "integral",
+        numeric: (node) => node.text,
+    };
     for (const [source, expected] of [
         ["(a + b) * c", "(a + b) * c"],
         ["a <= b && b !== c", "((a <= b) && (b != c))"],
@@ -84,28 +86,11 @@ test("glTF expression scopes carry arithmetic, comparisons and Math calls throug
             "a <= b ? bbl::js::math_extreme<true>({a, b}) : c",
         ],
         ["a % 3", "a % 3"],
-    ]) {
-        const file = ts.createSourceFile(
-            "gltf-expression.ts",
-            source! + ";",
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        const statement = file.statements[0];
-        assert.ok(statement && ts.isExpressionStatement(statement));
-        const scope = {
-            file,
-            symbol: "interpolate",
-            names: new Map(["a", "b", "c"].map((name) => [name, name])),
-            numeric: (node: ts.NumericLiteral) => node.text,
-        };
-        assert.equal(
-            renderCppExpression(scope, statement.expression).text,
-            expected,
-        );
-    }
+    ])
+        assert.equal(render(source!, minimal), expected);
 });
 
+const nativeTools = optionalNativeFixtureTools();
 test(
     "minimal native expressions preserve floating-point association and unary values",
     { skip: !nativeTools },

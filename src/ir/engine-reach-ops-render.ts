@@ -183,6 +183,7 @@ import {
     sceneContextCreationCpp,
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
+    shaderUniformNameCpp,
     SHADOW_ONLY,
     type SpelledField,
     spelledNumber,
@@ -2639,6 +2640,12 @@ export function reachRenderOperation(
                     call.node,
                     "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
                 );
+            if (target === "shader")
+                reachFeature(
+                    state,
+                    "material:shader-alpha-to-coverage",
+                    call.node,
+                );
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -3906,7 +3913,7 @@ export function reachRenderOperation(
                             return `${shaderUniformByNameCpp(
                                 engine,
                                 target,
-                                stringLiteral(uniform.name),
+                                shaderUniformNameCpp(uniform.name),
                                 valueCpp,
                             )};`;
                         }
@@ -3924,7 +3931,7 @@ export function reachRenderOperation(
                         return `${shaderUniformByNameCpp(
                             engine,
                             target,
-                            stringLiteral(uniform.name),
+                            shaderUniformNameCpp(uniform.name),
                             runtimeUniformValueCpp(value, uniform.components),
                         )};`;
                     });

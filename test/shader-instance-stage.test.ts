@@ -5,6 +5,7 @@ import { GeneratedTree } from "../src/generated-tree.js";
 import { GPU_VERTEX_ATTRIBUTES } from "../src/gpu-vertex-attributes.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
+import { composeThinInstanceCullShaders } from "../src/pinned-instance-cull.js";
 import {
     instanceStagePayloadLimit,
     type InstanceStagePlan,
@@ -128,7 +129,6 @@ function split(
 ): NativeInstanceStage | { refusal: string } {
     return emitNativeInstanceStage(
         lowerWgslShaderProgram(source(shape)),
-        "",
         triangleList,
         (colors) => (colors ? cullColor : cullNoColor),
     );
@@ -734,13 +734,16 @@ class MemoryGeneratedTree extends GeneratedTree {
     }
 }
 
-test("emits instance-stage shaders and table entries only when mesh:thin-instance-gpu-culling is reached", () => {
+test("emits instance-stage shaders and table entries only when mesh:thin-instance-gpu-culling is reached", async () => {
     const program = reachedFixtureProgram(
         source({ body: instanceWork + vertexWork }),
     );
     const shaderPrograms = [program];
 
-    const lowerer = new RendererLowerer(new LoweringContext());
+    const thinInstanceCullShaders = await composeThinInstanceCullShaders();
+    const lowerer = new RendererLowerer(new LoweringContext(), {
+        instanceCull: thinInstanceCullShaders,
+    });
     const withoutCullingShaders = lowerer.lowerShaders({
         shaderPrograms,
         idDiagnostics: false,
@@ -807,7 +810,11 @@ test("emits instance-stage shaders and table entries only when mesh:thin-instanc
     emitUpstreamGenerated(
         withCullingTree.root,
         ["renderer:scene", "mesh:thin-instance-gpu-culling"],
-        { ...DEFAULT_UPSTREAM_EMIT_OPTIONS, shaderPrograms },
+        {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            shaderPrograms,
+            thinInstanceCullShaders,
+        },
         withCullingTree,
     );
     assert.equal(
@@ -868,7 +875,6 @@ fn compact(i: u32) -> u32 {
             lowerWgslShaderProgram(
                 source({ body: instanceWork + vertexWork, colors }),
             ),
-            "",
             true,
             (hasColors) => (hasColors ? compactColor : compactNoColor),
         );
@@ -912,7 +918,6 @@ fn compact(idx: u32) -> u32 {
             lowerWgslShaderProgram(
                 source({ body: instanceWork + vertexWork, colors: false }),
             ),
-            "",
             true,
             () => compactWithLoop(counter),
         );

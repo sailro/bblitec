@@ -35,6 +35,19 @@ function gltfValue(cpp: string, absent = true): PinnedBinding {
     };
 }
 
+/** The feature modules the loader imports on demand, whose lowering this file holds. */
+const materialFeatureModules: ReadonlySet<string> = new Set([
+    ...[
+        "set-transmission",
+        "set-dispersion",
+        "set-metallic-reflectance",
+        "set-emissive",
+        "set-alpha-cutoff",
+        "enable-material-uv-transform",
+    ].map((name) => `../material/pbr/${name}.js`),
+    "./gltf-spec-gloss-occlusion.js",
+]);
+
 const numericOperators = new Map([
     ...PINNED_ARITHMETIC_OPERATORS,
     ...PINNED_RELATIONAL_OPERATORS,
@@ -463,9 +476,7 @@ export function lowerGltfMaterialObjectFunction(
                     if (
                         node.arguments.length !== 1 ||
                         !ts.isStringLiteralLike(node.arguments[0]!) ||
-                        !/^(\.\.\/material\/pbr\/(set-(transmission|dispersion|metallic-reflectance|emissive|alpha-cutoff)|enable-material-uv-transform)|\.\/gltf-spec-gloss-occlusion)\.js$/.test(
-                            node.arguments[0].text,
-                        )
+                        !materialFeatureModules.has(node.arguments[0].text)
                     )
                         context.contractError(
                             node,

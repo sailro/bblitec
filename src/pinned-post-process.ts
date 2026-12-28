@@ -350,22 +350,9 @@ async function runComposite(
 }
 
 /**
- * The effect row an inline pass is, by the suffix the pin named it with.
- *
- * Every inline pass is built through the same `createPostProcessTask`, so
- * the observed symbol names none of them individually; the pin's own naming
- * does, and `passName` already treats that suffix as a pass's identity. A
- * suffix the descriptor does not carry is refused rather than guessed --
- * a composite that grew a pass would otherwise compose one silently against
- * another pass's parameters.
- */
-/**
  * The suffix a composite appended to its own name for one sub-pass.
  *
- * The identity lives here because `COMPOSITION_NAME` does: a second
- * derivation would be a second answer, and the two this replaced disagreed
- * on the failing case — one threw, the other fell back to the whole name and
- * then reported something else.
+ * A name that does not start with `COMPOSITION_NAME` is refused.
  */
 export function passSuffix(name: string): string {
     if (!name.startsWith(COMPOSITION_NAME)) {
@@ -377,6 +364,16 @@ export function passSuffix(name: string): string {
     return name.slice(COMPOSITION_NAME.length);
 }
 
+/**
+ * The effect row an inline pass is, by the suffix the pin named it with.
+ *
+ * Every inline pass is built through the same `createPostProcessTask`, so
+ * the observed symbol names none of them individually; the pin's own naming
+ * does, and `passName` already treats that suffix as a pass's identity. A
+ * suffix the descriptor does not carry is refused rather than guessed --
+ * a composite that grew a pass would otherwise compose one silently against
+ * another pass's parameters.
+ */
 function inlinePassEffect(
     composite: PostProcessComposite,
     name: string,

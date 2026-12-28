@@ -2,16 +2,12 @@
  * Writes the pin's own composed PBR stages into the generated tree.
  *
  * Babylon composes one fragment per renderable feature set, and both
- * backends draw every PBR material through the composed stages written here
- * — the per-scene transcribed fragment these replaced re-expressed every
- * upstream fork as a uniform branch.
+ * backends draw every PBR material through the composed stages written here.
  *
  * These are the composer's own stages: one content-addressed file per distinct
  * vertex or fragment stage, plus the per-pipeline material UBO layout the pin
- * declares for it. A
- * variant carries only the fields its own extensions contribute, in registration
- * order, which is why the layout travels with the fragment instead of being a
- * monolithic struct.
+ * declares for it. A variant carries only the fields its own extensions
+ * contribute, which is why the layout travels with the fragment.
  */
 import type { GeneratedTree } from "./generated-tree.js";
 import type { PinnedRenderableVariant } from "./pinned-material-arms.js";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
@@ -13,6 +13,10 @@ import {
     probeValue,
     rightHandedProbes,
 } from "./right-handed-process.js";
+import {
+    shadowFilterSignature,
+    shadowFilterSignatureCpp,
+} from "../src/pinned-shadow-slots.js";
 import { pbrMaterialBlendsCpp } from "../src/pinned-pbr-variant-cpp.js";
 import {
     runtimeGltfPbrProfiles,
@@ -282,5 +286,103 @@ int main() {
             `/Fo:${join(output, "check.obj")}`,
         ]);
         execFileSync(executable, { stdio: "pipe" });
+    },
+);
+
+test(
+    "a draw packs its scene's shadow filters as the composed variants do",
+    { skip: !native },
+    () => {
+        const generators = [
+            [{ shadowType: "esm" }, "esm_directional"],
+            [{ shadowType: "pcf" }, "pcf_directional"],
+            [{ shadowType: "pcf" }, "pcf_spot"],
+            [{ shadowType: "csm" }, "csm_directional"],
+            [{ shadowType: "pcf", receiverPlaneBias: true }, "pcf_directional"],
+        ] as const;
+        // Each filter in the first and the last slot, and all of them at once.
+        const scenes = [
+            ...generators.flatMap((generator) =>
+                [0, 9].map((slot) => [{ slot, generator }]),
+            ),
+            generators.map((generator, slot) => ({ slot, generator })),
+        ];
+        const output = resolve("artifacts/shadow-filter-signature");
+        mkdirSync(output, { recursive: true });
+        const file = join(output, "check.cpp"),
+            executable = join(output, "check.exe");
+        writeFileSync(
+            file,
+            `#include <bblite/runtime.hpp>
+#include <iostream>
+namespace bbl::upstream {
+${shadowFilterSignatureCpp(true)}
+}
+namespace bbl::pal {
+${cppFunction(readFileSync("native/src/pal_gpu_shadows.hpp", "utf8"), "template <typename Visit>\ninline void for_each_shadow_generator(")}
+${cppFunction(sharedGpuSource(), "static std::uint32_t pinned_scene_shadow_filter(")}
+}
+using namespace bbl;
+struct Caster { std::size_t slot; ShadowFilter filter; bool receiver_plane; };
+std::uint32_t signature(const std::vector<Caster>& casters) {
+    Engine engine; Scene scene;
+    for (const auto& caster : casters) {
+        while (scene.lights.size() <= caster.slot) {
+            scene.lights.push_back(LightHandle{static_cast<std::uint32_t>(engine.lights.size())});
+            engine.lights.emplace_back();
+        }
+        engine.lights[caster.slot].shadow_generator = {static_cast<std::uint32_t>(engine.shadow_generators.size())};
+        auto& generator = engine.shadow_generators.emplace_back();
+        generator.filter = caster.filter;
+        generator.receiver_plane_bias = caster.receiver_plane;
+    }
+    return pal::pinned_scene_shadow_filter(scene, engine);
+}
+int main() {
+${scenes
+    .map(
+        (scene) =>
+            `    std::cout << signature({${scene
+                .map(
+                    ({ slot, generator: [slots, filter] }) =>
+                        `{${slot}, ShadowFilter::${filter}, ${"receiverPlaneBias" in slots}}`,
+                )
+                .join(", ")}}) << "\\n";`,
+    )
+    .join("\n")}
+    try { signature({{10, ShadowFilter::pcf_spot, false}}); }
+    catch (const std::runtime_error& error) { std::cout << error.what() << "\\n"; }
+}
+`,
+        );
+        runNativeFixtureCompiler(native!, [
+            file,
+            `/Fe:${executable}`,
+            `/Fo:${join(output, "check.obj")}`,
+        ]);
+        let refusal = "";
+        try {
+            shadowFilterSignature([{ lightIndex: 10, shadowType: "pcf" }]);
+        } catch (error) {
+            refusal = error instanceof Error ? error.message : "";
+        }
+        assert.deepEqual(
+            execFileSync(executable, { encoding: "utf8" })
+                .trim()
+                .split(/\r?\n/),
+            [
+                ...scenes.map((scene) =>
+                    String(
+                        shadowFilterSignature(
+                            scene.map(({ slot, generator: [slots] }) => ({
+                                lightIndex: slot,
+                                ...slots,
+                            })),
+                        ),
+                    ),
+                ),
+                refusal,
+            ],
+        );
     },
 );

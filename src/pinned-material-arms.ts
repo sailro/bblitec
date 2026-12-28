@@ -503,17 +503,6 @@ function meshNameSelected(
 }
 
 /**
- * The glTF material indices a scene's lightmap walk stamps.
- *
- * The walk is over `scene.meshes`, which after `addToScene` is this
- * container's renderables — one per node primitive, in the loader's own
- * node-major, primitive-minor order — and each carries the name
- * `load-gltf.ts` gives it: its glTF MESH's name, or the pinned fallback
- * prefix plus that walk counter. So the selection is read off the document
- * rather than guessed, and a material drawn by any selected renderable
- * composes the lightmap arm.
- */
-/**
  * Which of a document's materials a scene stamped with a lightmap, and the
  * options it stamped them with.
  *
@@ -526,6 +515,17 @@ export interface SceneLightmapSelection {
     options: ScenePbrLightmapManifest;
 }
 
+/**
+ * The glTF material indices a scene's lightmap walk stamps.
+ *
+ * The walk is over `scene.meshes`, which after `addToScene` is this
+ * container's renderables — one per node primitive, in the loader's own
+ * node-major, primitive-minor order — and each carries the name
+ * `load-gltf.ts` gives it: its glTF MESH's name, or the pinned fallback
+ * prefix plus that walk counter. So the selection is read off the document
+ * rather than guessed, and a material drawn by any selected renderable
+ * composes the lightmap arm.
+ */
 export async function gltfLightmapMaterials(
     document: JsonObject,
     predicate: SceneMeshNamePredicate,
@@ -1229,18 +1229,6 @@ function pluginVariantFields(
     };
 }
 
-/**
- * Composes the variants for a scene's own `createPbrMaterial(...)` calls.
- *
- * The pin's `createPbrMaterial(props)` is `{...props}` — the props ARE the
- * material record its feature derivation and extension detects read — so the
- * composer input carries the recorded option values verbatim under the pin's
- * own names, textures as presence. Loader-only stamps such as `_hasUvTx` and
- * the per-loader option sets stay absent; `enableSpecularAA` is also a public
- * creation option, so the scene manifest carries it only when the call does.
- * That is why this does not share the glTF input builder, which enables the
- * flag unconditionally.
- */
 /** The material construction count across the source's base and variant phases. */
 export async function gltfMaterialCount(document: JsonObject): Promise<number> {
     const plan = await gltfVariantPlan(document);
@@ -1379,6 +1367,18 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
     return scenePbrSettersPromise;
 }
 
+/**
+ * Composes the variants for a scene's own `createPbrMaterial(...)` calls.
+ *
+ * The pin's `createPbrMaterial(props)` is `{...props}` — the props ARE the
+ * material record its feature derivation and extension detects read — so the
+ * composer input carries the recorded option values verbatim under the pin's
+ * own names, textures as presence. Loader-only stamps such as `_hasUvTx` and
+ * the per-loader option sets stay absent; `enableSpecularAA` is also a public
+ * creation option, so the scene manifest carries it only when the call does.
+ * That is why this does not share the glTF input builder, which enables the
+ * flag unconditionally.
+ */
 export async function composeScenePbrVariants(
     materials: readonly ScenePbrMaterialManifest[],
     arms: readonly PinnedSceneArm[],

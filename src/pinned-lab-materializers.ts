@@ -61,7 +61,9 @@ function outputDirectory(path: string): string | undefined {
 const materializersByRoot = new Map<string, readonly Materializer[]>();
 
 /** The catalog's tooling scripts that write beneath `lab/public`, read once. */
-function materializers(repositoryRoot: string): readonly Materializer[] {
+export function pinnedLabMaterializers(
+    repositoryRoot: string,
+): readonly Materializer[] {
     const known = materializersByRoot.get(repositoryRoot);
     if (known) return known;
     const found = (readBabylonLiteCorpus(repositoryRoot).tooling ?? []).flatMap(
@@ -74,15 +76,6 @@ function materializers(repositoryRoot: string): readonly Materializer[] {
     return found;
 }
 
-/** The corpus directories the pinned scripts write and verify. */
-export function pinnedLabMaterializedDirectories(
-    repositoryRoot: string,
-): string[] {
-    return materializers(repositoryRoot).map(
-        ({ output }) => `${CORPUS_ROOT}/${output}`,
-    );
-}
-
 const materialized = new Set<string>();
 
 /**
@@ -91,7 +84,7 @@ const materialized = new Set<string>();
  */
 function materializePinnedLabFile(file: string): void {
     const repositoryRoot = compilerRepositoryRoot();
-    for (const { script, output } of materializers(repositoryRoot)) {
+    for (const { script, output } of pinnedLabMaterializers(repositoryRoot)) {
         const directory = resolve(repositoryRoot, CORPUS_ROOT, output);
         if (materialized.has(script) || !file.startsWith(`${directory}${sep}`))
             continue;

@@ -11,7 +11,7 @@ const SAMPLER_MODULE = "src/resource/sampler-pool.ts";
  * `textureSamplerDefaults` field. Two descriptors with one key are one
  * sampler.
  */
-export interface PinnedSamplerKey {
+interface PinnedSamplerKey {
     /**
      * Every descriptor member the key reads, with the default it reads for
      * an absent one; `compare` has none.

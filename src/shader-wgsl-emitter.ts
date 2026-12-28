@@ -2,6 +2,7 @@ import {
     emitShaderWgslPrelude,
     shaderSamplerName,
     shaderVertexInputStruct,
+    type ShaderTextureBinding,
     type ShaderWgslPreludeSpec,
 } from "./shader-material-programs.js";
 import type { CompiledBlendState } from "./compiler/types.js";
@@ -5317,10 +5318,13 @@ function fragmentHasSideEffects(
  * multiplies by zero and never references through destination factors, so
  * Tint and DXC dead-code-eliminate unreachable lighting, shadow and texture
  * work (and `pruneUnusedVertexOutputs` drops now-unused vertex outputs).
+ * `alphaToCoverage` keeps the alpha: the coverage mask reads it before the
+ * blend does.
  */
 export function stripDeadBlendFragment(
     program: ShaderIrProgram,
     blend: CompiledBlendState | undefined,
+    alphaToCoverage: boolean,
 ): ShaderIrProgram {
     if (!blend) return program;
     const [srcColor, dstColor, srcAlpha, dstAlpha] = blend;
@@ -5336,6 +5340,7 @@ export function stripDeadBlendFragment(
         !usesSrcColor(srcAlpha) &&
         !usesSrcColor(dstAlpha);
     const alphaDead =
+        !alphaToCoverage &&
         srcAlpha === "zero" &&
         !usesSrcAlpha(srcColor) &&
         !usesSrcAlpha(dstColor) &&
@@ -7229,7 +7234,6 @@ function returnAfterDiscards(
 function nativeStage(
     program: ShaderIrProgram,
     stage: ShaderStage,
-    defineText: string,
     interstageFragment: ShaderModule = program.fragment,
 ): { module: ShaderModule; prelude: ShaderWgslPreludeSpec } {
     const block = program.reflection.uniformBlocks.find(
@@ -7251,6 +7255,7 @@ function nativeStage(
     const storageNames = program.reflection.storageBuffers.map(
         ({ name }) => name,
     );
+    const { defineText } = program.prelude;
     const reservedText = [
         defineText,
         ...program.reflection.samplerDeclarations.map(({ name }) => name),
@@ -7304,11 +7309,7 @@ function nativeStage(
         samplers: {
             group: resourceGroup,
             firstBinding: 0,
-            declarations:
-                program.reflection.samplers.length > 0
-                    ? program.reflection.samplerDeclarations
-                    : [],
-            externalAs2d: true,
+            declarations: nativeTextures(program),
         },
         storageBuffers: {
             group: resourceGroup,
@@ -7317,13 +7318,24 @@ function nativeStage(
                 (buffer) => buffer[stage],
             ),
         },
-        storageBeforeSamplers: true,
         defineText,
         ...(stage === "vertex"
             ? { vertexAttributes: program.reflection.attributes }
             : {}),
     };
     return { module, prelude: preludeSpec };
+}
+
+/**
+ * The pin's texture/sampler pairs, with an external texture bound as a plain
+ * `texture_2d<f32>` over its baked RGBA8 video frame.
+ */
+function nativeTextures(program: ShaderIrProgram): ShaderTextureBinding[] {
+    return program.prelude.textures.map((texture) =>
+        texture.textureType === "texture_external"
+            ? { ...texture, textureType: "texture_2d<f32>" }
+            : texture,
+    );
 }
 
 const nativeWgslHeader =
@@ -7353,28 +7365,18 @@ function emitNativeModule(
 export function emitNativeWgslProgram(
     program: ShaderIrProgram,
     stage: ShaderStage,
-    /**
-     * The `const` lines the pin's own prelude writes for this program's
-     * defines (`pinnedShaderDefineText`). They are the one part of the
-     * prelude this port does not re-address: a `const` needs no SDL
-     * binding or location, so the pin's text is spliced unchanged, in the
-     * pin's own position — after the uniform blocks, before `VertexInput`.
-     */
-    defineText = "",
 ): string {
-    const { module, prelude } = nativeStage(program, stage, defineText);
+    const { module, prelude } = nativeStage(program, stage);
     return emitNativeModule(prelude, module, stage);
 }
 
 /** A discard-free specialization's fragment stage, under its discarding fragment's interstage plan. */
 export function emitNativeNoDiscardFragment(
     specialization: NoDiscardSpecialization,
-    defineText = "",
 ): string {
     const { module, prelude } = nativeStage(
         specialization.program,
         "fragment",
-        defineText,
         specialization.discardingFragment,
     );
     return emitNativeModule(prelude, module, "fragment");
@@ -7428,7 +7430,6 @@ export interface NativeInstanceStage {
  */
 export function emitNativeInstanceStage(
     program: ShaderIrProgram,
-    defineText: string,
     triangleList: boolean,
     cullSource: (colors: boolean) => string,
 ): NativeInstanceStage | { refusal: string } {
@@ -7441,7 +7442,7 @@ export function emitNativeInstanceStage(
     );
     if (lanes.length === 0)
         return { refusal: "the program draws no thin instances" };
-    const { module, prelude } = nativeStage(program, "vertex", defineText);
+    const { module, prelude } = nativeStage(program, "vertex");
     const [input] = module.entryPoint.parameters;
     if (
         input?.type !== shaderVertexInputStruct ||
@@ -7458,7 +7459,8 @@ export function emitNativeInstanceStage(
                 block.fields.map(({ name, type }) => [name, type]),
             ),
         });
-    for (const declaration of prelude.samplers?.declarations ?? []) {
+    const samplers = program.reflection.samplerDeclarations;
+    for (const declaration of samplers) {
         globals.set(declaration.name, {
             kind: "texture",
             sampled:
@@ -7470,6 +7472,7 @@ export function emitNativeInstanceStage(
     }
     for (const buffer of prelude.storageBuffers?.buffers ?? [])
         globals.set(buffer.name, { kind: "storage", type: buffer.type });
+    const { defineText } = program.prelude;
     const defines = reflectWgslModule(defineText).declarations.flatMap(
         (declaration) => (declaration.kind === "const" ? [declaration] : []),
     );
@@ -7560,7 +7563,6 @@ export function emitNativeInstanceStage(
             return {
                 refusal: `the cull entry would bind ${bound[resource]} ${resource}; a compute stage binds at most ${computeStageLimits[resource]}`,
             };
-    const samplers = program.reflection.samplerDeclarations;
     const bindings: InstanceStageBindings = {
         group: cull.entry.freeGroup,
         uniformBlock: 0,
@@ -7602,8 +7604,7 @@ export function emitNativeInstanceStage(
             samplers: {
                 group: bindings.group,
                 firstBinding: bindings.firstSampler,
-                declarations: samplers,
-                externalAs2d: true,
+                declarations: nativeTextures(program),
             },
             // Every declared buffer, so a binding is its declaration index.
             storageBuffers: {
@@ -7611,7 +7612,6 @@ export function emitNativeInstanceStage(
                 firstBinding: bindings.firstStorage,
                 buffers: program.reflection.storageBuffers,
             },
-            storageBeforeSamplers: true,
             defineText,
         }),
         `@group(${bindings.group}) @binding(${bindings.records}) var<storage, read_write> ${plan.recordsName}: array<vec4<f32>>;`,

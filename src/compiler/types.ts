@@ -1954,6 +1954,7 @@ export type Feature =
     | "material:shader-declaration-lists"
     | "material:shader-uniform-creation-lanes"
     | "material:shader-slot-maps"
+    | "material:shader-alpha-to-coverage"
     | "material:shader-storage"
     | "material:shader-external-texture"
     | "material:standard"
@@ -2060,11 +2061,9 @@ export type Feature =
     | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
-    // `src/math/normalize-vec3.ts`, which a scene calls directly and the
-    // pin's detailed picking imports. Its own row because the header
-    // carrying the translated declaration is emitted only where one of the
-    // two reaches it.
-    | "math:normalize-vec3"
+    // The Vec3 arithmetic of `src/math`, which a scene calls directly and
+    // the pin's detailed picking imports.
+    | "math:vec3"
     | "math:quaternion"
     | "math:mat4-create"
     // `src/math/create-quat-from-look-direction-rh.ts` and its rotation-basis helper,

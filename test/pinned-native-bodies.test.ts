@@ -25,7 +25,7 @@ import {
 } from "../src/lowering/node-particle-lowerer.js";
 import { pinnedLookDirectionHeader } from "../src/lowering/pinned-look-direction.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
-import { pinnedNormalizeVec3Header } from "../src/lowering/pinned-normalize-vec3.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
 import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
@@ -402,8 +402,7 @@ test(
             files: {
                 "bblite/upstream/pinned_look_direction.hpp":
                     pinnedLookDirectionHeader(context),
-                "bblite/upstream/pinned_normalize_vec3.hpp":
-                    pinnedNormalizeVec3Header(context),
+                "bblite/upstream/pinned_vec3.hpp": pinnedVec3Header(context),
             },
             sources: ["test/fixtures/pinned-math-link-peer.cpp"],
         })

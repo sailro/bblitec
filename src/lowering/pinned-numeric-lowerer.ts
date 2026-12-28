@@ -83,6 +83,7 @@ import {
     JS_BITWISE_FUNCTIONS,
     jsBitwiseCall,
     jsBitwiseNotCall,
+    jsToInt32Call,
     jsToUint32Call,
 } from "./pinned-operators.js";
 import {
@@ -275,6 +276,19 @@ export function recordTypeOfMembers(
         }
     }
     return undefined;
+}
+
+/** The record shape an object literal's members spell, if they spell one. */
+function recordTypeOfLiteral(
+    node: ts.ObjectLiteralExpression,
+): RecordShapeType | undefined {
+    return recordTypeOfMembers(
+        node.properties.map((property) =>
+            property.name && ts.isIdentifier(property.name)
+                ? property.name.text
+                : "",
+        ),
+    );
 }
 
 /**
@@ -560,7 +574,7 @@ export interface PinnedBinding {
  * what one element of it is -- on the binding, so the iteration resolves
  * through the same declaration-keyed table as every other read.
  */
-export interface PinnedElements {
+interface PinnedElements {
     /** The C++ range the loop walks; the binding's own `cpp` when absent. */
     readonly range?: string;
     /**
@@ -793,13 +807,6 @@ export interface PinnedNumericScope {
      * the pin's own and is checked: a literal whose members are not `x`,
      * `y`, `z` in that order fails rather than being reordered silently.
      */
-    vec3Literal?: (x: string, y: string, z: string) => string;
-    /**
-     * The general form of `vec3Literal`: how an `{x, y}`, `{x, y, z}` or
-     * `{r, g, b, a}` literal spells the native record it is, given the
-     * shape its member names select and its lowered components in the
-     * pin's own order.
-     */
     recordLiteral?: (
         type: PinnedBinding["type"],
         components: readonly string[],
@@ -827,19 +834,6 @@ export interface PinnedNumericScope {
 }
 
 /**
- * The `new <ctor>(list)` spellings that end a grown `number[]`, and the
- * conversion each one performs.
- *
- * Two names reach one constructor. `src/engine/typed-arrays.ts` declares
- * `export const F32 = Float32Array` and `export const U32 = Uint32Array`
- * purely so the minifier can shrink the token, and states that the aliases
- * have "identical runtime semantics" — so a pinned module spells whichever
- * it happened to import (`create-disc.ts` the alias, `create-torus-knot.ts`
- * the global) and both mean the same store width. A spelling this table
- * does not carry converts nothing, which leaves the `new` unrecognised and
- * fails generation rather than silently dropping the rounding.
- */
-/**
  * The JavaScript built-ins a numeric body calls that have one meaning
  * whatever the body: `Object.is` is SameValue (NaN equal to itself, the two
  * zeros apart) and `Number.isFinite` rejects NaN and both infinities. A
@@ -866,6 +860,19 @@ const JS_BUILTIN_CALLS: ReadonlyMap<
     ],
 ]);
 
+/**
+ * The `new <ctor>(list)` spellings that end a grown `number[]`, and the
+ * conversion each one performs.
+ *
+ * Two names reach one constructor. `src/engine/typed-arrays.ts` declares
+ * `export const F32 = Float32Array` and `export const U32 = Uint32Array`
+ * purely so the minifier can shrink the token, and states that the aliases
+ * have "identical runtime semantics" — so a pinned module spells whichever
+ * it happened to import (`create-disc.ts` the alias, `create-torus-knot.ts`
+ * the global) and both mean the same store width. A spelling this table
+ * does not carry converts nothing, which leaves the `new` unrecognised and
+ * fails generation rather than silently dropping the rounding.
+ */
 const TYPED_ARRAY_CONVERSIONS: ReadonlyMap<
     string,
     { conversion: string; type: PinnedBinding["type"] }
@@ -1107,9 +1114,6 @@ export class PinnedNumericLowerer {
         }
         if (ts.isBreakStatement(statement) && !statement.label) {
             return [`${indent}break;`];
-        }
-        if (ts.isContinueStatement(statement) && !statement.label) {
-            return [`${indent}continue;`];
         }
         if (ts.isSwitchStatement(statement)) {
             return this.switchStatement(statement, indent);
@@ -1626,20 +1630,6 @@ export class PinnedNumericLowerer {
     }
 
     /**
-     * A `let x: number;` hoisted above the loops that own it.
-     *
-     * `createCapsuleData` declares `x` and `y` once and then writes
-     * `for (y = 0; ...)` four times -- the same loop variable the rest of
-     * the family spells `for (let y = 0; ...)`, hoisted because two of
-     * those loops sit at the same level. Where every reference to the name
-     * lies inside a `for` whose own initializer assigns it, the hoisted
-     * declaration carries no value that outlives a loop, so it declares
-     * nothing here and each `for` declares its own index -- the same C++
-     * the inline spelling produces. A name read or written anywhere else
-     * keeps the ordinary zeroed local, because there the hoisting is what
-     * the body means.
-     */
-    /**
      * Whether the function declaring `name` writes one of its members
      * (`name.x = ...`, `name.x += ...`, `name.x++`) anywhere.
      */
@@ -1677,6 +1667,20 @@ export class PinnedNumericLowerer {
         return written;
     }
 
+    /**
+     * A `let x: number;` hoisted above the loops that own it.
+     *
+     * `createCapsuleData` declares `x` and `y` once and then writes
+     * `for (y = 0; ...)` four times -- the same loop variable the rest of
+     * the family spells `for (let y = 0; ...)`, hoisted because two of
+     * those loops sit at the same level. Where every reference to the name
+     * lies inside a `for` whose own initializer assigns it, the hoisted
+     * declaration carries no value that outlives a loop, so it declares
+     * nothing here and each `for` declares its own index -- the same C++
+     * the inline spelling produces. A name read or written anywhere else
+     * keeps the ordinary zeroed local, because there the hoisting is what
+     * the body means.
+     */
     private hoistedLoopVariable(
         declaration: ts.VariableDeclaration,
         name: string,
@@ -2240,17 +2244,19 @@ export class PinnedNumericLowerer {
                 this.bindRecord(declaration.name, cpp, recordType);
                 continue;
             }
-            if (
-                this.scope.vec3Literal &&
+            const literalType =
+                this.scope.recordLiteral &&
                 ts.isObjectLiteralExpression(initializer)
-            ) {
+                    ? recordTypeOfLiteral(initializer)
+                    : undefined;
+            if (literalType) {
                 const value = this.expression(initializer);
-                this.bindLocal(declaration.name, { cpp, type: "vec3" });
+                this.bindLocal(declaration.name, { cpp, type: literalType });
                 // A JavaScript `const` binds the object, not its members,
                 // so one the body writes a member of is not const here.
                 const writable = this.membersWritten(declaration, name);
                 lines.push(
-                    `${indent}${isConst && !writable ? "const " : ""}Vec3d ${cpp} = ${value};`,
+                    `${indent}${isConst && !writable ? "const " : ""}${RECORD_SHAPES.get(literalType)!.storage} ${cpp} = ${value};`,
                 );
                 continue;
             }
@@ -3175,11 +3181,13 @@ export class PinnedNumericLowerer {
         if (element === "float") return `static_cast<float>(${text})`;
         // A `Uint32Array`/`Uint8Array` store is ECMAScript ToUint32/ToUint8:
         // it truncates toward zero and wraps modulo 2^32/256, and NaN and the
-        // infinities store 0. A `static_cast` agrees inside the range and is
-        // undefined outside it -- a cluster mask's bit 31 arrives as a
-        // negative int32 -- so the conversion is the spec's rather than the
-        // language's. A bitwise lane converts from its own 32 bits.
+        // infinities store 0; an `Int32Array` store is ToInt32 likewise. A
+        // `static_cast` agrees inside the range and is undefined outside it --
+        // a cluster mask's bit 31 arrives as a negative int32 -- so the
+        // conversion is the spec's rather than the language's. A bitwise lane
+        // converts from its own 32 bits.
         if (element === "std::uint32_t") return jsToUint32Call(text);
+        if (element === "std::int32_t") return jsToInt32Call(text);
         if (element === "std::uint8_t") return jsToUint8(text);
         return text;
     }
@@ -3390,14 +3398,6 @@ export class PinnedNumericLowerer {
     }
 
     /**
-     * A lowered condition, without the parentheses the expression printer
-     * wraps every binary in.
-     *
-     * `if ((a == b))` is what a fully-parenthesized printer produces and
-     * what `-Wparentheses-equality` refuses, so the one enclosing pair is
-     * dropped where the statement supplies its own.
-     */
-    /**
      * A string the pin composes: a literal, a bound string, a template or a
      * `+` over strings, or `join` over a string array. Numeric operands use
      * JavaScript's number formatting after their arithmetic is evaluated.
@@ -3521,6 +3521,14 @@ export class PinnedNumericLowerer {
         return this.condition(expression);
     }
 
+    /**
+     * A lowered condition, without the parentheses the expression printer
+     * wraps every binary in.
+     *
+     * `if ((a == b))` is what a fully-parenthesized printer produces and
+     * what `-Wparentheses-equality` refuses, so the one enclosing pair is
+     * dropped where the statement supplies its own.
+     */
     protected condition(expression: ts.Expression): string {
         if (this.scope.condition) return this.scope.condition(expression, this);
         const known = this.staticCondition(expression);
@@ -4186,9 +4194,6 @@ export class PinnedNumericLowerer {
             if (this.scope.recordLiteral) {
                 return this.recordLiteral(node, this.scope.recordLiteral);
             }
-            if (this.scope.vec3Literal) {
-                return this.vec3Literal(node, this.scope.vec3Literal);
-            }
         }
         return undefined;
     }
@@ -4217,12 +4222,7 @@ export class PinnedNumericLowerer {
         node: ts.ObjectLiteralExpression,
         spell: NonNullable<PinnedNumericScope["recordLiteral"]>,
     ): string {
-        const names = node.properties.map((property) =>
-            property.name && ts.isIdentifier(property.name)
-                ? property.name.text
-                : this.fail(property, "record member"),
-        );
-        const type = recordTypeOfMembers(names);
+        const type = recordTypeOfLiteral(node);
         if (!type) this.fail(node, "record literal shape");
         const components = node.properties.map((property) => {
             if (ts.isShorthandPropertyAssignment(property)) {
@@ -4642,33 +4642,6 @@ export class PinnedNumericLowerer {
         value: ts.Expression,
     ): string {
         return this.expression(value);
-    }
-
-    /** `{ x, y, z }` -- the pin's own positional record, as the caller spells it. */
-    private vec3Literal(
-        node: ts.ObjectLiteralExpression,
-        spell: (x: string, y: string, z: string) => string,
-    ): string {
-        const lanes = ["x", "y", "z"];
-        if (node.properties.length !== lanes.length) {
-            this.fail(node, "record literal arity");
-        }
-        const components = node.properties.map((property, lane) => {
-            if (
-                !ts.isIdentifier(property.name ?? node) ||
-                (property.name as ts.Identifier).text !== lanes[lane]
-            ) {
-                this.fail(property, `record lane '${lanes[lane]}'`);
-            }
-            if (ts.isShorthandPropertyAssignment(property)) {
-                return this.expression(property.name);
-            }
-            if (!ts.isPropertyAssignment(property)) {
-                this.fail(property, "record member");
-            }
-            return this.expression(property.initializer);
-        });
-        return spell(components[0]!, components[1]!, components[2]!);
     }
 
     /**

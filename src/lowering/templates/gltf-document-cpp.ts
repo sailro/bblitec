@@ -892,7 +892,7 @@ void stage_gltf_materials(
             GltfPreparedMaterial entry;
             const auto& material = core_materials.at(core_slot);
             entry.source_material_index = material._rawMatDef ? selection.cores.at(core_slot) : material_json.size();
-            entry.record = build_gltf_material(gltf_material_object(material._rawMatDef), material, buffer, container, views,
+            entry.record = build_gltf_material(material, buffer, container, views,
                 image_json, texture_json, sampler_json, extension_image_fetcher,
                 selection.base_color_definitions.contains(entry.source_material_index),
                 material_features, extended_material, material_texture_wrap, sampled_material, &material_texture_cache, &material_sampler_context,

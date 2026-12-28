@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GizmoLowerer } from "../src/lowering/gizmo-lowerer.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { FactoryLowerer } from "../src/lowering/factory/material-factories.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { lowerPointerDrag } from "../src/lowering/pointer-drag-lowerer.js";
@@ -811,7 +812,14 @@ test(
     },
     async () => {
         const output = resolve("artifacts", "pinned-gizmo-unit-check");
-        mkdirSync(output, { recursive: true });
+        const pinnedVec3 = join(
+            output,
+            "bblite",
+            "upstream",
+            "pinned_vec3.hpp",
+        );
+        mkdirSync(dirname(pinnedVec3), { recursive: true });
+        writeFileSync(pinnedVec3, pinnedVec3Header(new GeometryContext()));
         for (const [name, features] of [
             ["display", ["gizmo:camera", "gizmo:light"]],
             // Each display half alone, an editing widget alone and the cage
@@ -842,6 +850,8 @@ test(
                 "/c",
                 `/Fo:${output}\\`,
                 "/I",
+                output,
+                "/I",
                 "generated\\scene224\\upstream\\include",
                 source,
             ]);
@@ -850,6 +860,7 @@ test(
             join(output, "math_helpers.hpp"),
             `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/upstream/pinned_vec3.hpp>
 #include <cmath>
 namespace bbl {
 ${new GizmoLowerer(new GeometryContext(), ["gizmo:light"])["mathHelpers"]()}
@@ -863,14 +874,14 @@ ${new GizmoLowerer(new GeometryContext(), ["gizmo:light"])["mathHelpers"]()}
 #include <iomanip>
 #include <iostream>
 int main() {
-    bbl::Vec3 value{};
+    bbl::Vec3d value{};
     std::cout << std::setprecision(17);
     while (std::cin >> value.x >> value.y >> value.z) {
         const auto rotation = bbl::direction_to_quat(value);
-        const auto normal = bbl::normalize_vec3(value);
+        const auto normal = bbl::upstream::normalize_vec3_object(value);
         for (const double lane : rotation) std::cout << lane << ' ';
         std::cout << normal.x << ' ' << normal.y << ' ' << normal.z << ' '
-                  << bbl::length_vec3(value) << '\\n';
+                  << bbl::upstream::length_vec3(value) << '\\n';
     }
 }
 `,
@@ -879,6 +890,8 @@ int main() {
         runNativeFixtureCompiler(nativeTools!, [
             `/Fo:${output}\\`,
             `/Fe:${executable}`,
+            "/I",
+            output,
             fixture,
         ]);
         const input = [

@@ -9,6 +9,7 @@
  * naming the option.
  */
 import ts from "typescript";
+import { lightKindFacts, type LightKind } from "../compiler/types.js";
 import { sharedPinnedContext } from "./context.js";
 import {
     nullishFallback,
@@ -171,4 +172,131 @@ export const loadSpriteAtlasDefaults = once(() => {
         addressModeU: addressMode("addressModeU"),
         addressModeV: addressMode("addressModeV"),
     };
+});
+
+/** The default of a factory's own parameter (`intensity = 1.0`). */
+function parameterDefault(
+    { context, declaration }: ReturnType<typeof factory>,
+    name: string,
+): ts.Expression {
+    const parameter = declaration.parameters.find(
+        (candidate) =>
+            ts.isIdentifier(candidate.name) && candidate.name.text === name,
+    );
+    return parameter?.initializer
+        ? context.unwrapExpression(parameter.initializer)
+        : context.contractError(
+              declaration,
+              `Expected ${declaration.name?.text ?? "a pinned factory"} to default its '${name}'.`,
+          );
+}
+
+/** The named lanes of a pinned `{ r, g, b, a }` or `{ x, y, z }` default. */
+function lanes(
+    { context, file }: ReturnType<typeof factory>,
+    value: ts.Expression,
+    names: string,
+): number[] {
+    const literal = context.unwrapExpression(value);
+    return ts.isObjectLiteralExpression(literal)
+        ? [...names].map((name) =>
+              context.numericValue(
+                  context.propertyInitializer(literal, name),
+                  file,
+              ),
+          )
+        : context.contractError(
+              literal,
+              `Expected a pinned { ${[...names].join(", ")} } default.`,
+          );
+}
+
+const lightFactory = (kind: LightKind): ReturnType<typeof factory> => {
+    const { modulePath, factory: symbol } = lightKindFacts[kind];
+    return factory(modulePath, symbol);
+};
+
+/** Each light factory's default intensity. */
+const lightIntensities = new Map<LightKind, number>();
+export function lightIntensityDefault(kind: LightKind): number {
+    let value = lightIntensities.get(kind);
+    if (value === undefined) {
+        const light = lightFactory(kind);
+        value = light.context.numericValue(
+            parameterDefault(light, "intensity"),
+            light.file,
+        );
+        lightIntensities.set(kind, value);
+    }
+    return value;
+}
+
+/** `createHemisphericLight`'s default direction. */
+export const hemisphericDirectionDefault = once(() => {
+    const light = lightFactory("hemispheric");
+    return light.context.numericTuple(
+        parameterDefault(light, "direction"),
+        light.file,
+    );
+});
+
+/** `createSpriteRenderer`'s `opts.clearValue ?? { r, g, b, a }`. */
+export const spriteRendererClearColor = once(() => {
+    const renderer = factory(
+        "src/sprite/sprite-renderer.ts",
+        "createSpriteRenderer",
+    );
+    return lanes(
+        renderer,
+        pinnedOptionFallback(renderer.context, renderer.declaration, {
+            member: "clearValue",
+        }),
+        "rgba",
+    );
+});
+
+/** `createEffectRenderer`'s `options?.clearColor ?? { r, g, b, a }`. */
+export const effectRendererClearColor = once(() => {
+    const renderer = factory(
+        "src/effect/effect-renderer.ts",
+        "createEffectRenderer",
+    );
+    return lanes(
+        renderer,
+        pinnedOptionFallback(renderer.context, renderer.declaration, {
+            local: "clearColor",
+        }),
+        "rgba",
+    );
+});
+
+/** `createEffectRenderTask`'s `config.clearColor ??= { r, g, b, a }`. */
+export const effectRenderTaskClearColor = once(() => {
+    const task = factory(
+        "src/effect/effect-renderer.ts",
+        "createEffectRenderTask",
+    );
+    const [store] = task.context.findNodes(
+        task.declaration,
+        (node): node is ts.BinaryExpression =>
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind ===
+                ts.SyntaxKind.QuestionQuestionEqualsToken &&
+            task.context.expressionMatchesShape(node.left, "config.clearColor"),
+    );
+    return store
+        ? lanes(task, store.right, "rgba")
+        : task.context.contractError(
+              task.declaration,
+              "Expected createEffectRenderTask to default its clear colour.",
+          );
+});
+
+/** `createBankedFreeCamera`'s default up vector. */
+export const bankedFreeCameraUp = once(() => {
+    const camera = factory(
+        "src/camera/banked-free-camera.ts",
+        "createBankedFreeCamera",
+    );
+    return lanes(camera, parameterDefault(camera, "up"), "xyz");
 });

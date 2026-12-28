@@ -1814,7 +1814,7 @@ std::size_t queue_manager_tick(PropertyAnimationManager manager, Engine& engine)
             auto& owner = *retained;
             if (${clock.tickGuard}) return;
             const double delta_ms = ${clock.delta};
-${clock.tickWrites.replaceAll("    ", "            ")}
+${clock.tickWrites}
             const double step = ${clock.autonomousStep};
             update_animation_manager(retained, *std::get<1>(captures), delta_ms);
             if (owner.on_update) owner.on_update(step);

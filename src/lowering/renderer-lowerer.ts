@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { backgroundFactories } from "../pinned-background-factories.js";
+import type { PinnedThinInstanceCullShaders } from "../pinned-instance-cull.js";
 import ts from "typescript";
 import { materialShadowReceiverCpp } from "./material-shadow-receiver.js";
 import { CameraLowerer } from "./camera-lowerer.js";
@@ -37,10 +38,7 @@ import {
     type NativeInstanceStage,
     type NoDiscardSpecialization,
 } from "../shader-wgsl-emitter.js";
-import {
-    pinnedShaderDefineText,
-    shaderPipelineModule,
-} from "./pinned-shader-defines.js";
+import { shaderPipelineModule } from "./pinned-shader-prelude.js";
 import {
     lowerWgslShaderProgram,
     readsSkinningAttributes,
@@ -53,7 +51,6 @@ import type {
     ShaderSystemMatrix,
 } from "../shader-ir.js";
 import {
-    composeStandaloneWgsl,
     shaderSamplerDeclarations,
     shaderUniformSlots,
     shaderUniformValueLayout,
@@ -245,7 +242,6 @@ const cameraModule = "src/camera/camera.ts";
 const cameraViewportModule = "src/camera/viewport.ts";
 const rgbdDecodeModule = "src/loader-env/rgbd-decode.ts";
 const surfaceModule = "src/engine/surface.ts";
-const sceneUniformsSourceModule = "src/shader/scene-uniforms.ts";
 const thinInstanceCullModule = "src/mesh/thin-instance-gpu-culling.ts";
 
 interface LoweredShader {
@@ -742,37 +738,15 @@ export class RendererLowerer {
         LoweredShaderProgram
     >();
 
-    public constructor(private readonly context: LoweringContext) {}
-
-    /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
-    private pinnedCullWgsl(name: string): string {
-        const file = this.context.sourceFile(thinInstanceCullModule);
-        const initializer = this.context.moduleScopeConstant(file, name);
-        if (!initializer)
-            return this.context.contractError(
-                file,
-                `Expected ${thinInstanceCullModule} to declare ${name}.`,
-            );
-        const value = this.context.unwrapExpression(initializer);
-        if (!ts.isTemplateExpression(value))
-            return this.context.stringValue(value, file);
-        return (
-            value.head.text +
-            value.templateSpans
-                .map((span) => {
-                    const spliced = this.context.unwrapExpression(
-                        span.expression,
-                    );
-                    return (
-                        (ts.isIdentifier(spliced)
-                            ? this.pinnedCullWgsl(spliced.text)
-                            : this.context.stringValue(spliced, file)) +
-                        span.literal.text
-                    );
-                })
-                .join("")
-        );
-    }
+    public constructor(
+        private readonly context: LoweringContext,
+        private readonly shaderMaterials: {
+            /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
+            readonly alphaToCoverage?: boolean;
+            /** The pinned cull kernels an instance stage is composed with (`mesh:thin-instance-gpu-culling`). */
+            readonly instanceCull?: PinnedThinInstanceCullShaders | undefined;
+        } = {},
+    ) {}
 
     /** A program's native stages and its discard-free specialization. */
     private loweredProgram(
@@ -783,6 +757,7 @@ export class RendererLowerer {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
                 source.blend,
+                this.shaderMaterials.alphaToCoverage ?? false,
             );
             lowered = {
                 program,
@@ -808,12 +783,15 @@ export class RendererLowerer {
         if (!lowered.instanceStage) {
             const stage = emitNativeInstanceStage(
                 lowered.program,
-                pinnedShaderDefineText(this.context, source.defines ?? []),
                 source.topology === undefined,
-                (colors) =>
-                    this.pinnedCullWgsl(
-                        colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
-                    ),
+                (colors) => {
+                    const cull = this.shaderMaterials.instanceCull;
+                    if (!cull)
+                        throw new Error(
+                            `Shader program '${source.name}' splits for the instance cull without the pinned cull kernels.`,
+                        );
+                    return colors ? cull.color : cull.noColor;
+                },
             );
             lowered.instanceStage = {
                 split: "refusal" in stage ? undefined : stage,
@@ -3137,10 +3115,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 },
             );
         }
-        const sceneUniformsWgsl =
-            options.shaderPrograms.length > 0
-                ? this.compiledSceneUniformsWgsl()
-                : "";
         for (const source of options.shaderPrograms) {
             if (source.drawReachable === false) continue;
             const name = source.name;
@@ -3170,61 +3144,26 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                     attribute?.kind === "builtin" &&
                     attribute.value === "position",
             );
-            // The prelude's `defines` lines come from the pin's own
-            // builder; everything else in it this port re-addresses.
-            const defineText = pinnedShaderDefineText(
-                this.context,
-                source.defines ?? [],
-            );
             const instanceStage = options.thinInstanceGpuCulling
                 ? this.instanceStage(source)
                 : undefined;
             result.push(
                 {
-                    output: `upstream/shaders/${name}.vert.wgsl`,
-                    data:
-                        `// ${this.context.provenance(shaderPipelineModule, "buildShaderPrelude")}\n` +
-                        composeStandaloneWgsl(
-                            source,
-                            sceneUniformsWgsl,
-                            "vertex",
-                            defineText,
-                        ),
-                },
-                {
-                    output: `upstream/shaders/${name}.frag.wgsl`,
-                    data:
-                        `// ${this.context.provenance(shaderPipelineModule, "buildShaderPrelude")}\n` +
-                        composeStandaloneWgsl(
-                            source,
-                            sceneUniformsWgsl,
-                            "fragment",
-                            defineText,
-                        ),
-                },
-                {
                     output: `upstream/shaders/${name}.vert.native.wgsl`,
                     positionFirst,
-                    data: emitNativeWgslProgram(program, "vertex", defineText),
+                    data: emitNativeWgslProgram(program, "vertex"),
                 },
                 {
                     output: `upstream/shaders/${name}.frag.native.wgsl`,
                     positionFirst,
-                    data: emitNativeWgslProgram(
-                        program,
-                        "fragment",
-                        defineText,
-                    ),
+                    data: emitNativeWgslProgram(program, "fragment"),
                 },
                 ...(noDiscard
                     ? [
                           {
                               output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
                               positionFirst,
-                              data: emitNativeNoDiscardFragment(
-                                  noDiscard,
-                                  defineText,
-                              ),
+                              data: emitNativeNoDiscardFragment(noDiscard),
                           },
                       ]
                     : []),
@@ -3260,8 +3199,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
      *   `loadDdsCube` uploads.
      * - Both PALs copy scene colour before the first transmissive draw, the
      *   grab `executePassWithTransmission` performs.
-     * - The custom-shader composer re-addresses the pin's prelude bindings
-     *   and splices the scene-uniform block the pin imports.
      */
     private assertPinnedRestatedContracts(options: {
         shaderPrograms: CompiledShaderProgram[];
@@ -3368,38 +3305,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 transmissionPass.declaration,
                 "Expected executePassWithTransmission to grab scene colour before a transmissive draw.",
             );
-        }
-        if (options.shaderPrograms.length === 0) return;
-        const { declaration: preludeDecl } = this.context.functionDeclaration(
-            shaderPipelineModule,
-            "buildShaderPrelude",
-        );
-        const preludeText = preludeDecl.getText(preludeDecl.getSourceFile());
-        for (const marker of [
-            packagedWgsl`@group(1) @binding(0) var<uniform> shaderSystem`,
-            packagedWgsl`@group(1) @binding(1) var<uniform> shaderUniforms`,
-            // The template's own placeholders, kept as above.
-            packagedWgsl`@location(\${i}) \${attr}: \${vbSupport?._wgslType(material, attr) ?? _attributeInfo(attr)._type}`,
-        ]) {
-            if (!preludeText.includes(marker)) {
-                throw new Error(
-                    `Pinned custom shader composition changed: ${marker}.`,
-                );
-            }
-        }
-        const sceneUniformsFile = this.context.sourceFile(
-            sceneUniformsSourceModule,
-        );
-        const hasSceneUniformsImport = sceneUniformsFile.statements.some(
-            (statement) =>
-                ts.isImportDeclaration(statement) &&
-                statement.importClause?.name?.text === "sceneUniformsWgsl" &&
-                ts.isStringLiteral(statement.moduleSpecifier) &&
-                statement.moduleSpecifier.text ===
-                    "../../shaders/scene-uniforms.wgsl?raw",
-        );
-        if (!hasSceneUniformsImport) {
-            throw new Error("Pinned scene uniform WGSL import changed.");
         }
     }
 

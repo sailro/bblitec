@@ -83,7 +83,6 @@ ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textu
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline const SharedTextures&\nshader_draw_textures(")}
 ${cppFunction(materials, "inline std::string shader_sampler_unmapped(")}
-${cppFunction(materials, "inline bool shader_slot_binds_per_draw(")}
 ${cppFunction(gpuShared, "std::string shader_sampler_shortfall(")}
 ${["SDL_GPUTextureSamplerBinding shader_material_texture_binding(", ...lifted].map((signature) => cppFunction(source, signature)).join("\n")}
 }
@@ -295,10 +294,6 @@ test(
     () => {
         const dawn = sceneBackendSource("dawn");
         const vertex = readFileSync("native/src/pal_gpu_vertex.hpp", "utf8");
-        const materials = readFileSync(
-            "native/src/pal_gpu_materials.hpp",
-            "utf8",
-        );
         runFixture(
             "material-texture-bindings/dawn-views",
             `#include <bblite/runtime.hpp>
@@ -327,7 +322,6 @@ void upload_material_slot_texture(DawnState&, DawnSampledTexture& sampled, const
 }
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textures(")}
-${cppFunction(materials, "inline bool shader_slot_binds_per_draw(")}
 ${cppFunction(dawn, "void upload_shader_material_textures(")}
 ${cppFunction(dawn, "DawnSharedShaderMaterialTextures&\nensure_shader_material_textures(")}
 ${cppFunction(dawn, "void refresh_shader_material_textures(")}

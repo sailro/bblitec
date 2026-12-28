@@ -4,6 +4,7 @@ import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import {
     lowerPinnedFunction,
+    lowerPinnedFunctionParts,
     type PinnedFunctionParameter,
 } from "../src/lowering/pinned-function-lowerer.js";
 import { sharedUpstreamStore } from "../src/upstream-source.js";
@@ -146,5 +147,37 @@ test("pinned parameter contracts check optionality and specialized defaults", ()
                 "function body(input?: number, offset = 1) { return offset; }",
             ),
         /default to 0/,
+    );
+});
+
+test("a definition's head repeats no default argument of its prototype", () => {
+    const parts = lowerPinnedFunctionParts(
+        new FunctionContext(
+            "function body(input: number, scale = 2) { return input * scale; }",
+        ),
+        "defaults.ts",
+        "body",
+        [
+            { ...input[0]!, cppDefault: "pick(bbl::Vec3d{0, 1, 0}, 1)" },
+            {
+                pinned: "scale",
+                kind: "number",
+                cpp: "scale",
+                pinnedDefault: true,
+            },
+        ],
+        {
+            cppName: "body",
+            returns: "double",
+            trailingParameters: ["int last"],
+        },
+    );
+    assert.equal(
+        parts.declaration,
+        "double body(\n    double input = pick(bbl::Vec3d{0, 1, 0}, 1),\n    double scale = 2.0,\n    int last)",
+    );
+    assert.equal(
+        parts.definitionHead,
+        "double body(\n    double input,\n    double scale,\n    int last)",
     );
 });
