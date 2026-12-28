@@ -4000,12 +4000,15 @@ template <typename Event, typename Convert> struct NativeEventReadingListener {
     }
 };
 
-/** A native closure predicate reading its event. */
+/** A native closure predicate reading its event, with active dispatch scope. */
 template <typename Event, typename Convert> struct NativeEventPredicate {
     js::Callback<bool(Value)> callback;
     std::remove_cv_t<Convert> convert;
 
-    bool operator()(Event& event) const { return callback(convert(event)); }
+    bool operator()(Event& event) const {
+        const detail::EventDispatchScope scope;
+        return callback(convert(event));
+    }
 
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(callback);
@@ -4082,8 +4085,9 @@ struct CallWithoutArguments {
 /** A predicate the engine calls with its event (a camera deferral's `shouldHandlePointerDown`). */
 template <typename Event, typename Convert>
 [[nodiscard]] js::Callback<bool(const Event&)> event_predicate(Value function, Convert convert) {
-    return js::Callback<bool(const Event&)>(
-        ProgramCallable<bool(const Event&), Convert>{std::move(function), std::move(convert)});
+    return js::Callback<bool(const Event&)>(NativeEventPredicate<const Event, Convert>{
+        js::Callback<bool(Value)>(ProgramCallable<bool(Value)>{std::move(function)}),
+        std::move(convert)});
 }
 
 /**

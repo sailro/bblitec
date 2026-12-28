@@ -426,6 +426,39 @@ void check_map_over_a_shortened_array() {
     assert(grown.size() == 2 && values.size() == 4);
 }
 
+/** An event a camera predicate keeps answers no method once the predicate returned. */
+void check_event_kept_by_a_predicate() {
+    struct Event {
+        int prevented = 0;
+    };
+    const js::RealmScope realm;
+    const auto kept = std::make_shared<Value>();
+    const auto convert = [](const Event& event) {
+        return event_method(
+            event, +[](const Event& each) { ++const_cast<Event&>(each).prevented; });
+    };
+    const Value function(
+        Function(js::make_closure(std::tuple{kept}, [](auto& held, Value, Args arguments) {
+            *std::get<0>(held) = arguments[0];
+            static_cast<void>(call(arguments[0], Value(), Args{}));
+            return Value(true);
+        })));
+    const auto dynamic = event_predicate<Event>(function, convert);
+    const auto native =
+        native_event_predicate<Event>(js::Callback<bool(Value)>([kept](const Value& event) {
+                                          *kept = event;
+                                          static_cast<void>(call(event, Value(), Args{}));
+                                          return true;
+                                      }),
+                                      convert);
+    for (const auto& predicate : {dynamic, native}) {
+        Event event;
+        assert(predicate(event) && event.prevented == 1);
+        static_cast<void>(call(*kept, Value(), Args{}));
+        assert(event.prevented == 1);
+    }
+}
+
 struct LateScratch {
     int uses = 0;
 };
@@ -1055,6 +1088,7 @@ int main() {
     check_held_environment_lifetime();
     check_scratch_made_during_teardown();
     check_map_over_a_shortened_array();
+    check_event_kept_by_a_predicate();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
