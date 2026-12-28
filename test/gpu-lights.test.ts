@@ -485,7 +485,7 @@ int main() {
         frame();
         frame();
     }
-    std::printf("uploads %d, most held %s\n", uploads, most <= 2 ? "bounded" : "unbounded");
+    std::printf("uploads %d, most held %s\\n", uploads, most <= 2 ? "bounded" : "unbounded");
 }
 `,
         );

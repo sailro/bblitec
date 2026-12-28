@@ -210,13 +210,18 @@ int main() {
                 task.pinned_frame_group = make<WGPUBindGroup>(
                     {task.pinned_scene_uniforms.get(), task.pinned_geometry_params.get(), layout});
             }
+            auto& textures = *state.shared_composed_material_textures.emplace_back(
+                std::make_unique<DawnSharedComposedMaterialTextures>());
             const auto texture = make<WGPUTexture>();
             const auto view = make<WGPUTextureView>({texture});
+            textures.textures[0] = texture;
+            textures.views[0] = view;
+            textures.samplers[0] = make<WGPUSampler>();
             try {
                 DawnMesh mesh(state);
-                mesh.owned_textures[0] = texture;
-                mesh.owned_views[0] = view;
-                mesh.samplers[0] = make<WGPUSampler>();
+                mesh.shared_composed_textures = &textures;
+                ++textures.users;
+                mesh.samplers[0] = textures.samplers[0].get();
                 mesh.samplers[1] = state.default_sampler;
                 mesh.vertices = make<WGPUBuffer>();
                 mesh.indices = make<WGPUBuffer>();
@@ -239,6 +244,7 @@ int main() {
                 assert(fail_construction);
             }
             if (fail_construction) {
+                state.prune_shared_composed_material_textures();
                 assert(!texture->alive && !view->alive);
             }
             assert(state.default_sampler->alive);
