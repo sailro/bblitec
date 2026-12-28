@@ -262,11 +262,16 @@ const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: { when: "rec.source_emissive_texture.has_value()" },
         inKeys: { when: "rec.source_emissive_texture.has_value()" },
     }),
+    // A plugin's WGSL is composed at generation, which records no list a
+    // read could answer.
     {
         keys: ["plugins"],
-        get: "Value()",
-        set: [],
-        has: "never",
+        getBody: ["if (!material_carries_plugins(rec))", "    return Value();"],
+        set: [
+            "if (!is_nullish(value) || material_carries_plugins(rec))",
+            "    return false;",
+        ],
+        has: { when: "material_carries_plugins(rec)" },
     },
 ];
 

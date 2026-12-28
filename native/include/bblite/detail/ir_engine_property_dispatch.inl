@@ -450,8 +450,10 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
         return (material_family_name(rec) == "pbr") ? rec.has_public_base_color_texture ? box_engine(material_source_texture(engine, handle, MaterialTextureSlot::base_color)) : Value() : Value();
     if (key == "emissiveTexture")
         return (material_family_name(rec) == "pbr") ? rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value() : Value();
-    if (key == "plugins")
-        return Value();
+    if (key == "plugins") {
+        if (!material_carries_plugins(rec))
+            return Value();
+    }
     return std::nullopt;
 }
 
@@ -484,6 +486,8 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
         return (material_family_name(rec) == "pbr") && rec.has_public_base_color_texture;
     if (key == "emissiveTexture")
         return (material_family_name(rec) == "pbr") && rec.source_emissive_texture.has_value();
+    if (key == "plugins")
+        return material_carries_plugins(rec);
     return false;
 }
 
@@ -566,8 +570,11 @@ BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
             return false;
         return true;
     }
-    if (key == "plugins")
+    if (key == "plugins") {
+        if (!is_nullish(value) || material_carries_plugins(rec))
+            return false;
         return true;
+    }
     return false;
 }
 

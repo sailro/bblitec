@@ -115,6 +115,19 @@ void check_material_families(Engine& engine) {
     assert(to_number(read(pbr_value, "alpha")) == 0.25);
 }
 
+void check_plugins(Engine& engine) {
+    const MaterialHandle bare = add_material(engine, {});
+    assert(is_nullish(read(box_engine(bare), "plugins")));
+    write(box_engine(bare), "plugins", Value());
+    refuses_write(box_engine(bare), "plugins", make_array({make_literal()}));
+    MaterialRecord carrying;
+    carrying.plugin_signature_index = 1;
+    const Value material = box_engine(add_material(engine, carrying));
+    assert(refusal([&] { static_cast<void>(read(material, "plugins")); }).find("plugins") !=
+           std::string::npos);
+    refuses_write(material, "plugins", Value());
+}
+
 /** A camera's vector read as a value stays the camera's: it reads its later moves. */
 void check_camera(Engine& engine) {
     CameraRecord record;
@@ -176,6 +189,7 @@ int main() {
     check_base_color_texture(*engine);
     check_emissive_texture(*engine);
     check_material_families(*engine);
+    check_plugins(*engine);
     check_camera(*engine);
     check_engine_and_light(engine);
     check_material_object(*engine);

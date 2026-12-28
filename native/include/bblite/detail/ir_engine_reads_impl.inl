@@ -177,6 +177,12 @@ material_base_color_factor_value(const MaterialRecord& rec) {
                        Value(static_cast<double>(f.b)), Value(static_cast<double>(f.a))});
 }
 
+/** Whether a material carries a plugin list (`material.plugins`), which its composed program holds. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool material_carries_plugins(const MaterialRecord& rec) {
+    return rec.plugin_signature_index != 0 || !rec.plugin_textures.empty() ||
+           rec.plugin_uniform_writers != nullptr;
+}
+
 } // namespace bbl::ir::detail
 
 #include <bblite/detail/ir_engine_property_dispatch.inl>
