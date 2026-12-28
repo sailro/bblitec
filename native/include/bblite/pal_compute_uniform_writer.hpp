@@ -33,8 +33,6 @@ struct ComputeUniformWriter {
     js::TypedArray<float> f32;
     js::TypedArray<std::uint32_t> u32;
     js::TypedArray<std::int32_t> i32;
-    js::DataView data_view;
-    std::optional<js::DataView> f16_scratch;
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(arena);
         visitor(layout);

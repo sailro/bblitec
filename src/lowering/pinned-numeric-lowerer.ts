@@ -1546,7 +1546,7 @@ export class PinnedNumericLowerer {
 
     /**
      * A statement list, stopped at the first statement that definitely
-     * returns. What follows a `return` is unreachable in the pin too; it
+     * returns or throws. What follows one is unreachable in the pin too; it
      * matters here because a shape test that folded to its returning arm
      * leaves behind the arms for the other shapes, which read members the
      * selected shape does not have.
@@ -1570,6 +1570,12 @@ export class PinnedNumericLowerer {
                 !statement.label)
         ) {
             return true;
+        }
+        if (ts.isExpressionStatement(statement)) {
+            const call = unwrapExpression(statement.expression);
+            return (
+                ts.isCallExpression(call) && isPinnedErrorCall(this.file, call)
+            );
         }
         if (ts.isBlock(statement)) {
             const last = statement.statements[statement.statements.length - 1];

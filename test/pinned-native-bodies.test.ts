@@ -15,6 +15,7 @@ import { lowerComputeTaskExecution } from "../src/lowering/compute-task-executio
 import { lowerComputeTask } from "../src/lowering/compute-task-lowerer.js";
 import { computeTextureSamplingHeader } from "../src/lowering/compute-texture-descriptor.js";
 import { lowerComputeTextureMipmaps } from "../src/lowering/compute-texture-mipmaps-lowerer.js";
+import { lowerComputeUniformWriter } from "../src/lowering/compute-uniform-writer-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerDeviceRecovery } from "../src/lowering/device-recovery-lowerer.js";
 import { lowerEngineDisposal } from "../src/lowering/engine-dispose-lowerer.js";
@@ -300,6 +301,32 @@ test(
                         ),
                         mip_disposed: pinnedError(
                             'Compute storage texture mipmap task "${a0}" contains a disposed resource.',
+                        ),
+                    }),
+                ].join("\n"),
+            }),
+            "",
+        );
+    },
+);
+
+test(
+    "a compute uniform writer stores its fields and refuses an f16 one as the pin does without its f16 module",
+    { skip: !tools },
+    () => {
+        const { source } = lowerComputeUniformWriter(new LoweringContext());
+        assert.doesNotMatch(source, /f16/i);
+        assert.equal(
+            runNativeFixture(tools!, "compute-uniform-writer-check", {
+                flags: OFFSCREEN_FLAGS,
+                prelude: [
+                    source,
+                    pinnedErrorsCpp({
+                        f16_field: pinnedError(
+                            "ComputeUniformWriter: f16 fields require createComputeUniformF16Writer.",
+                        ),
+                        f16_write: pinnedError(
+                            "ComputeUniformWriter: f16 writes require createComputeUniformF16Writer.",
                         ),
                     }),
                 ].join("\n"),
