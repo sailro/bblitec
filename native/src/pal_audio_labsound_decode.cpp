@@ -40,6 +40,16 @@ AudioNodeRecord& require_buffer_source(AudioNodeHandle source) {
     return *source.ownership;
 }
 
+/**
+ * LabSound takes a source's loop when it starts. An edit that would change what a source plays
+ * from then on is refused.
+ */
+void require_loop_edit_before_start(const AudioNodeRecord& source, const char* attribute) {
+    if (source.source->started && !source.source->completed)
+        throw std::runtime_error(std::string("Changing ") + attribute +
+                                 " of a started AudioBufferSourceNode is not supported natively.");
+}
+
 /** A context's buffer whose channels are the `frames` samples `channel_samples(index)` makes. */
 template <typename ChannelSamples>
 AudioBufferHandle make_audio_buffer(AudioContextHandle context, std::uint32_t channels,
@@ -398,7 +408,10 @@ void audio_set_loop_start(AudioNodeHandle source, double seconds) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
     if (!std::isfinite(seconds))
         throw js::NamedError("TypeError", "loopStart must be a finite number.");
-    require_buffer_source(source).source_loop_start = seconds;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop && record.source_loop_start != seconds)
+        require_loop_edit_before_start(record, "loopStart");
+    record.source_loop_start = seconds;
 #else
     (void)source;
     (void)seconds;
@@ -410,7 +423,10 @@ void audio_set_loop_end(AudioNodeHandle source, double seconds) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
     if (!std::isfinite(seconds))
         throw js::NamedError("TypeError", "loopEnd must be a finite number.");
-    require_buffer_source(source).source_loop_end = seconds;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop && record.source_loop_end != seconds)
+        require_loop_edit_before_start(record, "loopEnd");
+    record.source_loop_end = seconds;
 #else
     (void)source;
     (void)seconds;
@@ -420,7 +436,10 @@ void audio_set_loop_end(AudioNodeHandle source, double seconds) {
 
 void audio_set_loop(AudioNodeHandle source, bool enabled) {
 #if BBLITE_HAS_AUDIO_BUFFER_SOURCE
-    require_buffer_source(source).source_loop = enabled;
+    auto& record = require_buffer_source(source);
+    if (record.source_loop != enabled)
+        require_loop_edit_before_start(record, "loop");
+    record.source_loop = enabled;
 #else
     (void)source;
     (void)enabled;
