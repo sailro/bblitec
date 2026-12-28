@@ -3335,6 +3335,9 @@ function uiRows(): [string, Speller][] {
     ];
 }
 
+/** The document's title, held natively. */
+export const DOCUMENT_TITLE_CPP = "bbl::ir::document_title()";
+
 /** The document's roots (`document.body`), each its native document part. */
 export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
     new Map([
@@ -3697,6 +3700,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             held: "value",
         }),
     ],
+    ["document.title", () => ({ cpp: DOCUMENT_TITLE_CPP, held: "string" })],
     [
         "screen",
         () => ({

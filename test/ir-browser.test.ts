@@ -481,14 +481,16 @@ test("a standalone document keeps identity and exposes later title changes witho
     const { cpp, manifest } = compileIrSource(
         `const page = document;
 document.title = "Updated";
-console.log(page === document, page.title);`,
+console.log(page === document, page.title, document.title.length);
+document.title += "!";
+console.log(document.title);`,
         { fileName: "document-value.ts" },
     );
     assert.ok(!manifest.features.includes("ui:rml"));
     assert.ok(!manifest.features.includes("input:dom"));
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/document-value", cpp, {
-            expectedOutput: "true Updated\n",
+            expectedOutput: "true Updated 7\nUpdated!\n",
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });

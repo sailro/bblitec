@@ -98,6 +98,7 @@ import {
     IR_ERROR_CLASSES,
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
+    DOCUMENT_TITLE_CPP,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
     NATIVE_ARRAY_INTRINSICS,
@@ -14126,9 +14127,8 @@ class ProgramEmitter {
                 ) {
                     return {
                         prelude: [],
-                        read: "bbl::ir::document_title()",
-                        write: (value) =>
-                            `bbl::ir::document_title() = ${value};`,
+                        read: DOCUMENT_TITLE_CPP,
+                        write: (value) => `${DOCUMENT_TITLE_CPP} = ${value};`,
                         held: "string",
                         lvalue: true,
                     };
