@@ -6,6 +6,8 @@ import {
     eventTargets,
     eventValues,
     recursiveListeners,
+    selectedListeners,
+    dispatchedOnThePage,
     structuralCapture,
 } from "./listeners.js";
 import {
@@ -41,6 +43,8 @@ check("child replacement", childReplacement);
 check("selected receiver", selectedReceiver);
 check("tree reads", treeReads);
 check("recursive listeners", recursiveListeners);
+check("dispatched on the page", dispatchedOnThePage);
+check("selected listeners", selectedListeners);
 check("structural capture", structuralCapture);
 check("event targets", eventTargets);
 check("event values", eventValues);

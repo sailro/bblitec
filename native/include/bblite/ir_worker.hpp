@@ -189,7 +189,7 @@ inline void add_worker_error_listener(const Value& worker, Value listener) {
             return pal::create_realm_engine(std::move(options), *offscreen);
     }
     return pal::create_realm_engine(
-        std::move(options), pal::window_canvas(unbox_engine<UiElementHandle>(canvas, "a canvas")));
+        std::move(options), pal::window_canvas(unbox_engine<UiElementRef>(canvas, "a canvas")));
 }
 
 } // namespace bbl::ir

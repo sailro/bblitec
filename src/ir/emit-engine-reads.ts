@@ -524,13 +524,13 @@ export function emitEngineRead(
     }
     if (object.handle === "gpu-device" && name === "limits") {
         return {
-            cpp: `[&]() -> bbl::ir::Value { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"maxTextureDimension1D", "maxTextureDimension2D", "maxTextureDimension3D", "maxTextureArrayLayers", "maxBindGroups", "maxStorageBufferBindingSize", "maxUniformBufferBindingSize", "maxBufferSize"}); return bbl::ir::make_object(s, {bbl::ir::Value(8192.0), bbl::ir::Value(8192.0), bbl::ir::Value(2048.0), bbl::ir::Value(256.0), bbl::ir::Value(4.0), bbl::ir::Value(134217728.0), bbl::ir::Value(65536.0), bbl::ir::Value(268435456.0)}); }()`,
+            cpp: "bbl::ir::gpu_device_limits()",
             value: true,
         };
     }
     if (object.handle === "scene" && name === "surface") {
         return {
-            cpp: `bbl::Surface{${object.cpp}.engine, ${object.cpp}.surface_canvas.value_or(${object.cpp}.engine->ir_realm_canvas.value_or(bbl::UiElementHandle{}))}`,
+            cpp: `bbl::Surface{${object.cpp}.engine, ${object.cpp}.surface_canvas.value_or(${object.cpp}.engine->ir_realm_canvas.value_or(bbl::UiElementRef{}))}`,
             handle: "surface",
         };
     }

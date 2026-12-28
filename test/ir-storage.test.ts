@@ -674,6 +674,27 @@ console.log(acquire(0).name);
     );
 });
 
+test("an array read at a number not yet known to be held as one stays native", () => {
+    const { cpp } = compileIrSource(
+        `const candidates = { list: new Int32Array([4, 5]), from: 0 };
+function narrowed(on: boolean): typeof candidates | null {
+    return on ? candidates : null;
+}
+function total(on: boolean): number {
+    const found = narrowed(on);
+    const list = found ? found.list : null;
+    let sum = 0;
+    for (let k = found ? found.from : 0; k < 2; k++) sum += list ? list[k]! : k;
+    return sum;
+}
+console.log(total(true), total(false));
+`,
+        { fileName: resolve("ir-storage-number-typed-key.ts") },
+    );
+    assert.doesNotMatch(cpp, /box_native\(/);
+    assert.doesNotMatch(cpp, /element_in\(/);
+});
+
 test("a value that is an object literal or an engine object holds the literal boxed", () => {
     const emitted = compileIrSource(
         `import { createEngine, type EngineContext } from "babylon-lite";
@@ -899,9 +920,9 @@ console.log(a === getOther(), calls);
     const emitted = compileIrSource(source, {
         fileName: "optional-handles-d2.ts",
     });
-    assert.match(emitted.cpp, /std::optional<bbl::UiElementHandle>/);
+    assert.match(emitted.cpp, /std::optional<bbl::UiElementRef>/);
     assert.match(emitted.cpp, /bbl::ir::truthy_optional_engine\(/);
-    assert.match(emitted.cpp, /\.value_or\(bbl::UiElementHandle\{\}\)/);
+    assert.match(emitted.cpp, /\.value_or\(bbl::UiElementRef\{\}\)/);
     assert.match(
         emitted.cpp,
         /\{ const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/,
@@ -914,7 +935,7 @@ console.log(a === getOther(), calls);
         emitted.cpp,
         /f2_getOther\(\);.*!t\d+\.has_value\(\) && !t\d+\.has_value\(\)/,
     );
-    assert.doesNotMatch(emitted.cpp, /unbox_engine<bbl::UiElementHandle>/);
+    assert.doesNotMatch(emitted.cpp, /unbox_engine<bbl::UiElementRef>/);
     assert.doesNotMatch(emitted.cpp, /nullable_engine\(/);
 });
 

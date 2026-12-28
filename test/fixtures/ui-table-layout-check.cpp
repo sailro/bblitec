@@ -60,14 +60,14 @@ int main() {
     int failures = 0;
     {
         Engine engine;
-        std::vector<UiElementHandle> hosts;
+        std::vector<UiElementRef> hosts;
         for (const auto style : table_case_hosts) {
             const auto host = ui_create_element(engine, "div");
             ui_set_attribute(engine, host, "style", std::string(style));
             ui_append_to_root(engine, host);
             hosts.push_back(host);
         }
-        std::vector<UiElementHandle> elements(table_nodes.size());
+        std::vector<UiElementRef> elements(table_nodes.size());
         for (std::size_t index = 0; index < table_nodes.size(); ++index) {
             const auto& node = table_nodes[index];
             const auto parent = node.parent < 0 ? hosts[static_cast<std::size_t>(node.case_index)]

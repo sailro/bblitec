@@ -276,7 +276,7 @@ int main() try {
         ui_set_attribute(
             engine, grid, "style",
             "display:grid;width:200px;grid-template-columns:20px 20px 20px;grid-template-rows:20px 20px;grid-auto-columns:20px;gap:10px;justify-content:start;");
-        std::vector<UiElementHandle> items;
+        std::vector<UiElementRef> items;
         for (const char* style : {"grid-column:2;grid-row:2;", "grid-column:span 2;grid-row:2;",
                                   "grid-row:1 / span 2;", "grid-row:2;"}) {
             auto item = ui_create_element(engine, "div");

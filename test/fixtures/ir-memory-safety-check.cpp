@@ -6,6 +6,8 @@
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/runtime.hpp>
 
+#include "ui-let-go.hpp"
+
 #include <atomic>
 #include <cassert>
 #include <iostream>
@@ -165,7 +167,7 @@ void check_cpp1_concurrent_realms_and_restarts() {
 
             StoredEngine engine(std::make_shared<Engine>());
             const auto reads = install_engine_object_reads(*engine);
-            remember_engine_canvas(*engine, UiElementHandle{7});
+            remember_engine_canvas(*engine, UiElementRef{UiElementHandle{7, 0}});
             assert(engine_canvas(*engine).value == 7u);
         }
         assert(exit_callbacks_ran == 1);
@@ -211,8 +213,8 @@ void check_cpp1_concurrent_realms_and_restarts() {
 
                     StoredEngine engine(std::make_shared<Engine>());
                     const auto reads = install_engine_object_reads(*engine);
-                    remember_engine_canvas(*engine,
-                                           UiElementHandle{static_cast<std::uint32_t>(id + 1)});
+                    remember_engine_canvas(*engine, UiElementRef{UiElementHandle{
+                                                        static_cast<std::uint32_t>(id + 1), 0}});
                     assert(engine_canvas(*engine).value == static_cast<std::uint32_t>(id + 1));
                 }
                 assert(js::gc::registry.nodes.empty());
@@ -583,20 +585,16 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_task_threw);
 
-    // UiElementRecord free-list recycling + DOM identity token & property eviction.
-    UiElementHandle first_ui = store_ui_element_record(engine, UiElementRecord{});
-    const auto ui_dom_key = dom_target_identity_key(DomEventTargetKind::Element, first_ui.value);
-    static_cast<void>(engine.dom_targets.identities.at(ui_dom_key));
-    assert(engine.dom_targets.identities.size() == 1u);
+    // UiElementRecord free-list recycling + property eviction.
+    const UiElementRef first_ui = store_ui_element_record(engine, UiElementRecord{});
     (*props)[engine_object_identity(first_ui)] = 456;
-    retire_ui_element_record(engine, first_ui);
-    assert(engine.dom_targets.identities.empty());
+    let_go_of(engine, first_ui);
     assert(props->empty());
     for (int i = 0; i < 200; ++i) {
-        UiElementHandle h = store_ui_element_record(engine, UiElementRecord{});
+        const UiElementRef h = store_ui_element_record(engine, UiElementRecord{});
         assert(h.value == 0u);
         assert(h.generation == static_cast<std::uint32_t>(i + 1));
-        retire_ui_element_record(engine, h);
+        let_go_of(engine, h);
     }
     assert(engine.ui_elements.size() == 1u);
     bool stale_ui_threw = false;
@@ -935,6 +933,26 @@ void check_native_uniform_lists() {
     assert(lanes_of(box_native(wide)) == expected);
 }
 
+/** Lists of data whose elements a place takes as of one of several kinds. */
+void check_data_of_several_kinds() {
+    using Item = std::variant<js::Array<double>, double, std::string>;
+    const Value data = make_array(
+        {make_array({box(1.0), box(2.0)}), box(3.0), box(std::string("four")), make_array({})});
+    const auto items = read_native<js::Array<Item>>(data, "items");
+    assert(items.size() == 4);
+    assert(std::get<js::Array<double>>(items[0])[1] == 2.0);
+    assert(std::get<double>(items[1]) == 3.0);
+    assert(std::get<std::string>(items[2]) == "four");
+    assert(std::get<js::Array<double>>(items[3]).empty());
+    bool refused = false;
+    try {
+        static_cast<void>(read_native<Item>(make_literal(), "items"));
+    } catch (const js::NamedError&) {
+        refused = true;
+    }
+    assert(refused);
+}
+
 } // namespace
 
 int main() {
@@ -950,6 +968,7 @@ int main() {
     check_cpp10_boxed_mesh_lease_and_weak_identity();
     check_mesh_provider_parents();
     check_native_uniform_lists();
+    check_data_of_several_kinds();
     std::cout << "ok\n";
     return 0;
 }

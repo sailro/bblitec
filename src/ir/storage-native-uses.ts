@@ -68,6 +68,7 @@ import {
     iteratedSite,
     isPromiseSite,
     isSetSite,
+    isStaticNumberType,
     isTypedSite,
     isNoOpSpreadSource,
     mapEntryPairs,
@@ -1017,6 +1018,9 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             value.object,
                             (native) =>
                                 numberedElement(value.index)(native) ||
+                                (isStaticNumberType(value.index.type) &&
+                                    (isArraySite(native) ||
+                                        isTypedSite(native))) ||
                                 isJsonSite(native) ||
                                 (numbered && record(native)) ||
                                 keyed(value.index)(native) ||

@@ -19,6 +19,39 @@ import {
 } from "./native-fixture.js";
 import { meshFeaturesNamespace } from "../src/lowering/mesh-attribute-features.js";
 
+const card = reachedFixtureProgram(fixtureShaderProgram("alpha-card"));
+/** A program checked at run time whose vertex stage reads `read` of its draw's instances. */
+const reading = (name: string, read: string) => ({
+    ...card,
+    name,
+    vertexSource: card.vertexSource.replace(
+        "var out: VertexOutput;",
+        `var out: VertexOutput;\n    let lane = ${read};`,
+    ),
+    runtimeInstanceLayoutCheck: true,
+});
+
+test("a program is held to a mesh's instance layout only where its source follows the lanes", () => {
+    const { source } = new RendererLowerer(
+        new LoweringContext(),
+    ).lowerRenderPlan({
+        shaderPrograms: [
+            { ...card, runtimeInstanceLayoutCheck: true },
+            reading("placed", "input.world3.xyz"),
+            reading("tinted", "getFinalColor(input)"),
+            reading("colored", "input.instanceColor"),
+        ],
+    });
+    const checked = (name: string): string | undefined =>
+        new RegExp(
+            `"${name}",\\s*\\w+,\\s*ShaderTopology::\\w+,\\s*\\w+,\\s*\\w+,\\s*(\\w+),`,
+        ).exec(source)?.[1];
+    assert.deepEqual(
+        ["alpha-card", "placed", "tinted", "colored"].map(checked),
+        ["false", "true", "true", "true"],
+    );
+});
+
 test("thin material bindings retain source captures across overrides, refresh and recovery", (t) => {
     const native = optionalNativeFixtureTools(false);
     if (!native) return t.skip("Native fixture compiler unavailable.");
@@ -29,12 +62,7 @@ test("thin material bindings retain source captures across overrides, refresh an
     }).source;
     const renderer = new RendererLowerer(context).lowerRenderPlan({
         gpuInstancing: true,
-        shaderPrograms: [
-            {
-                ...reachedFixtureProgram(fixtureShaderProgram("alpha-card")),
-                runtimeInstanceLayoutCheck: true,
-            },
-        ],
+        shaderPrograms: [reading("placed", "input.world3.xyz")],
     });
     assert.match(renderer.header, /ThinMaterialBindingOwner thin_binding/);
     assert.match(renderer.source, /item\.thin_binding = output->thin_binding/);

@@ -42,6 +42,7 @@ import {
     unview,
     fieldsSetAfter,
     getterProperty,
+    getterField,
     hasGetterField,
     isCopy,
     type IrCopy,
@@ -114,6 +115,7 @@ import {
     askedTypeAt,
     ownTypeAt,
     takesProperty,
+    tellsNoFields,
 } from "./storage-types.js";
 
 /** The library calls that define or delete properties of their first argument. */
@@ -666,6 +668,15 @@ export interface StorageFlowResult {
     readonly redefined: ReadonlyMap<Allocation, string>;
     /** The places holding none but objects their type does not say, or asserted to be of a type none of their objects meets. */
     readonly misnamed: ReadonlySet<FlowNode>;
+    /** The functions `value` may be. */
+    readonly valueFunctions: (value: IrStored) => readonly IrFunction[];
+    /** The functions field `name` holds of the literals and instances `receiver` may be. */
+    readonly fieldFunctions: (
+        receiver: IrExpression,
+        name: string,
+    ) => readonly IrFunction[];
+    /** Whether `value` reads a property nothing gives any of the literals its object may be, whatever that is asserted to be. */
+    readonly readsLacked: (value: IrExpression) => boolean;
     /** The records of anything read as another type where the program says so. */
     readonly records: ReadonlySet<Allocation>;
     /** The properties a program deletes of each literal's objects, whose type names them all. */
@@ -1257,16 +1268,31 @@ export function solveStorageFlow(
     };
     /** The layouts whose objects may be given properties after they are made. */
     const extended = new Set<IrLayout>();
-    /** The places a layout did not meet the demand of, which it may once extended. */
+    /** The places a layout did not meet the demand of, which it may once extended or asserted to be of another type. */
     const refused = new Map<IrLayout, FlowNode[]>();
     /** The places an object the program makes may reach by a call the flow does not follow. */
     const foreign = new Set<FlowNode>();
-    const reopen = (layout: IrLayout): void => {
-        if (extended.has(layout)) return;
-        extended.add(layout);
+    const offerAgain = (layout: IrLayout): void => {
         const places = refused.get(layout);
         refused.delete(layout);
         for (const place of places ?? []) add(place, layout);
+    };
+    const reopen = (layout: IrLayout): void => {
+        if (extended.has(layout)) return;
+        extended.add(layout);
+        offerAgain(layout);
+    };
+    /** Its objects are of `type` too, as the program asserts: they go where one of that type goes. */
+    const alsoOf = (layout: IrLayout, type: ts.Type): void => {
+        const known = propertiesOf(layout);
+        if (!known) return;
+        const names = presentMembers(type)
+            .flatMap((each) => checker.getPropertiesOfType(each))
+            .map((each) => each.getName())
+            .filter((name) => !known.has(name));
+        if (names.length === 0) return;
+        properties.set(layout, new Set([...known, ...names]));
+        offerAgain(layout);
     };
     /**
      * Each place whose type tells nothing of its values that holds an object
@@ -1292,8 +1318,73 @@ export function solveStorageFlow(
     /** The nodes of type assertions, and of the values each says are what they are not. */
     const assertions = new Map<
         FlowNode,
-        { readonly viewed: FlowNode; misnames: boolean }
+        {
+            readonly viewed: FlowNode;
+            readonly type: ts.Type;
+            misnames: boolean;
+        }
     >();
+    /** A literal whose expression names its fields: one spreading a record of anything is read from what it holds. */
+    const isPlainLiteral = (value: Allocation): value is IrLayout =>
+        isLayout(value) &&
+        value.kind === "literal" &&
+        !(
+            ts.isObjectLiteralExpression(value.site) &&
+            value.site.properties.some(
+                (each) =>
+                    ts.isSpreadAssignment(each) &&
+                    tellsNoFields(
+                        checker,
+                        checker.getTypeAtLocation(each.expression),
+                    ),
+            )
+        );
+    /** The arrays asserted to be of another type than their elements'. */
+    const assertedArrays = new Set<ArraySite>();
+    const assertedOf = new Map<FlowNode, Set<ts.Type>>();
+    /**
+     * The literals `place` holds are of `type`, whatever they lack; so are
+     * those their fields hold of its properties' types, those an array
+     * holds of its elements', and those a function returns of its result's.
+     */
+    const assertedAs = (place: FlowNode, type: ts.Type): void => {
+        const known = memo(assertedOf, place, () => new Set<ts.Type>());
+        const demand = demandOf(type);
+        if (known.has(type) || !demand || demand.length === 0) return;
+        known.add(type);
+        rule(place, (made) => {
+            if (isFunction(made)) {
+                if (!made.async && !made.generator)
+                    for (const each of presentMembers(type))
+                        for (const call of each.getCallSignatures())
+                            assertedAs(returned(made), call.getReturnType());
+                return;
+            }
+            if (isArraySite(made)) {
+                assertedArrays.add(made);
+                for (const each of presentMembers(type)) {
+                    const element = arrayElementType(checker, each);
+                    if (element) assertedAs(made.element, element);
+                }
+                return;
+            }
+            if (!isPlainLiteral(made)) return;
+            if (!meetsDemand(made, demand, propertiesOf)) alsoOf(made, type);
+            for (const each of presentMembers(type))
+                for (const property of checker.getPropertiesOfType(each))
+                    if (hasSlot(made, property.name))
+                        assertedAs(
+                            field(made, property.name),
+                            checker.getTypeOfSymbol(property),
+                        );
+        });
+    };
+    /** Whether neither of two types that name objects can be the other: a test narrows none to the other. */
+    const unrelatedTypes = (one: ts.Type, other: ts.Type): boolean =>
+        !tellsNothing(one) &&
+        !tellsNothing(other) &&
+        !checker.isTypeAssignableTo(one, other) &&
+        !checker.isTypeAssignableTo(other, one);
     /** Puts `value` in `into`, whatever its type says: whether it is new there. */
     const hold = (into: FlowNode, value: Allocation, id?: number): boolean => {
         if (into.membership) {
@@ -1729,6 +1820,7 @@ export function solveStorageFlow(
         if (
             !own ||
             !asked ||
+            assertedArrays.has(value) ||
             tellsNothing(own) ||
             presentMembers(own).length === 0
         )
@@ -3396,13 +3488,16 @@ export function solveStorageFlow(
                     flow(windowProperties(unview(value)), result);
                     break;
                 }
-                const literal = unview(value.value).kind === "object";
                 const viewed = expression(value.value, fn);
                 if (assertsEngineObject(checker, value)) {
                     unfollowed(result, [viewed]);
                     break;
                 }
-                assertions.set(result, { viewed, misnames: false });
+                assertions.set(result, {
+                    viewed,
+                    type: value.type,
+                    misnames: false,
+                });
                 if (
                     readsMessage(unview(value.value)) &&
                     !tellsNothing(value.type)
@@ -3414,17 +3509,31 @@ export function solveStorageFlow(
                     break;
                 }
                 // One asserted another type is what that says, whatever it
-                // lacks.
-                if (literal && result.demand) {
-                    const { demand } = result;
-                    rule(viewed, (made) => {
-                        if (
-                            isLayout(made) &&
-                            !meetsDemand(made, demand, propertiesOf)
-                        )
-                            reopen(made);
-                    });
-                }
+                // lacks: a literal, a value of a type that names its fields
+                // asserted through one that tells nothing (`x as unknown as
+                // T`), or one of a type no test narrows to it. `x as never`
+                // is of the type its place asks for. A record of anything
+                // tells of no object it may be: what reads it asks.
+                const asserted = unview(value.value);
+                const node = ts.getOriginalNode(value.node);
+                const wildcard =
+                    (value.type.flags &
+                        (ts.TypeFlags.Never | ts.TypeFlags.Any)) !==
+                    0;
+                const said = !wildcard
+                    ? value.type
+                    : ts.isExpression(node)
+                      ? checker.getContextualType(node)
+                      : undefined;
+                if (
+                    said &&
+                    (wildcard ||
+                        asserted.kind === "object" ||
+                        (tellsNothing(value.value.type) &&
+                            !tellsNoFields(checker, asserted.type)) ||
+                        unrelatedTypes(asserted.type, said))
+                )
+                    assertedAs(viewed, said);
                 flow(viewed, result);
                 break;
             }
@@ -4654,7 +4763,11 @@ export function solveStorageFlow(
         for (const [place, objects] of given) {
             if (place.values.length > 0 || place.unknown) continue;
             if (place.demand?.length === 0) continue;
-            mistype(place, objects);
+            // Literals asserted another type, none of which is: they are.
+            const assertion = assertions.get(place);
+            if (assertion && objects.every(isPlainLiteral))
+                assertedAs(assertion.viewed, assertion.type);
+            else mistype(place, objects);
         }
         drain();
     }
@@ -4673,10 +4786,7 @@ export function solveStorageFlow(
             ts.TypeFlags.Any |
             ts.TypeFlags.Unknown |
             ts.TypeFlags.NonPrimitive |
-            ts.TypeFlags.TypeParameter |
-            ts.TypeFlags.Conditional |
-            ts.TypeFlags.IndexedAccess |
-            ts.TypeFlags.Substitution;
+            ts.TypeFlags.InstantiableNonPrimitive;
         const sourceTypeFitsTarget = (
             type: ts.Type,
             targetFieldNames: ReadonlySet<string>,
@@ -4779,6 +4889,37 @@ export function solveStorageFlow(
                   ? fields.get(`${value.layout.id}.${value.field.name}`)
                   : nodes.get(value);
 
+        /** Whether no object of `layout` is given `name`, by its literal, a store or a copy: its type alone may name it. */
+        const neverGiven = (layout: IrLayout, name: string): boolean => {
+            const slot = field(layout, name);
+            return (
+                !reshaped.has(layout) &&
+                !layout.fields.some((each) => each.name === name) &&
+                !copiedFields.get(layout)?.has(name) &&
+                slot.unknown === undefined &&
+                slot.values.length === 0 &&
+                !slotStores.has(slot)
+            );
+        };
+        const readsLacked = (value: IrExpression): boolean => {
+            const read = unview(value);
+            if (read.kind !== "property") return false;
+            const { name } = read;
+            const place = nodes.get(read.object);
+            return (
+                !(name in Object.prototype) &&
+                place !== undefined &&
+                !place.unknown &&
+                place.values.length > 0 &&
+                place.values.every(
+                    (each) =>
+                        isLayout(each) &&
+                        each.kind === "literal" &&
+                        neverGiven(each, name) &&
+                        !hasSlot(each, getterField(name)),
+                )
+            );
+        };
         return {
             entered,
             records: new Set(records.keys()),
@@ -4805,6 +4946,17 @@ export function solveStorageFlow(
             jsonSites,
             parsedTypes,
             promiseSites,
+            readsLacked,
+            valueFunctions: (value) =>
+                (storedNode(value)?.values ?? []).filter(isFunction),
+            fieldFunctions: (receiver, name) =>
+                (nodes.get(receiver)?.values ?? [])
+                    .filter(isLayout)
+                    .flatMap(
+                        (each) =>
+                            fields.get(`${each.id}.${name}`)?.values ?? [],
+                    )
+                    .filter(isFunction),
             storesOf: (layout, name) => {
                 const slot = fields.get(`${layout.id}.${name}`);
                 return (slot && slotStores.get(slot)) ?? [];
@@ -4833,7 +4985,12 @@ export function solveStorageFlow(
                         : [],
                 ),
             ]),
-            spreads,
+            // What no object has is undefined, which copies nothing.
+            spreads: spreads.map(([literal, branches, member]) => [
+                literal,
+                branches.filter((each) => !readsLacked(each)),
+                member,
+            ]),
             objectAssigns,
             field,
             lacking,

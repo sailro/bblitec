@@ -172,7 +172,7 @@ int main() {
                                                       } else
                                                           assert(false);
                                                   });
-        const auto target = DomEventTarget::node(canvas.value);
+        const auto target = DomEventTarget::node(canvas);
         on_dom_pointer(document, target, "pointerdown", 2,
                        [request](const PlatformMouseEvent& event) {
                            if (event.button == 2) {

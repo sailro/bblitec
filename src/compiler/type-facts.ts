@@ -293,7 +293,8 @@ function reachedTypes(
 /**
  * Whether `JSON.stringify` of a value of `type` may meet an object whose
  * `toJSON` it calls: a type it reaches (`reachedTypes`) declares one, or
- * does not say what it holds (any, unknown, object, a type parameter).
+ * does not say what it holds (any, unknown, object, one an instantiation
+ * decides).
  */
 export function mayReachToJson(
     checker: ts.TypeChecker,
@@ -303,13 +304,50 @@ export function mayReachToJson(
         ts.TypeFlags.Any |
         ts.TypeFlags.Unknown |
         ts.TypeFlags.NonPrimitive |
-        ts.TypeFlags.TypeParameter;
+        ts.TypeFlags.InstantiableNonPrimitive;
     return reachedTypes(checker, type).some(
         (each) =>
             (each.flags & unsaid) !== 0 ||
             ((each.flags & ts.TypeFlags.Object) !== 0 &&
                 each.getProperty("toJSON") !== undefined),
     );
+}
+
+/**
+ * Whether `JSON.stringify` of a value of `type` may answer undefined, which
+ * its declared `string` result does not say: the value, or what its `toJSON`
+ * gives in its place, may be undefined, a function or a symbol, or its type
+ * does not say what it holds.
+ */
+export function mayStringifyNothing(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): boolean {
+    const given = unionMembers(type).flatMap((each) => {
+        const own =
+            (each.flags & ts.TypeFlags.Object) !== 0
+                ? each.getProperty("toJSON")
+                : undefined;
+        const calls = own
+            ? callSignatures(checker, checker.getTypeOfSymbol(own), "present")
+            : [];
+        return calls.length > 0
+            ? calls.map((call) => call.getReturnType())
+            : [each];
+    });
+    const nothing = (each: ts.Type): boolean =>
+        each.isUnion()
+            ? each.types.some(nothing)
+            : (each.flags &
+                  (ts.TypeFlags.Any |
+                      ts.TypeFlags.Unknown |
+                      ts.TypeFlags.Undefined |
+                      ts.TypeFlags.Void |
+                      ts.TypeFlags.ESSymbolLike |
+                      ts.TypeFlags.NonPrimitive |
+                      ts.TypeFlags.Instantiable)) !==
+                  0 || each.getCallSignatures().length > 0;
+    return given.some(nothing);
 }
 
 /**

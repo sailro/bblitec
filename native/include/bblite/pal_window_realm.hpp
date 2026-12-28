@@ -33,7 +33,7 @@ bool window_message_box(bool confirm, std::string message);
 js::Promise<js::PromiseVoid> window_request_fullscreen(UiElementHandle element);
 /** `document.exitFullscreen()`: TypeError without a fullscreen element. */
 js::Promise<js::PromiseVoid> window_exit_fullscreen();
-js::Nullable<UiElementHandle> window_fullscreen_element();
+js::Nullable<UiElementRef> window_fullscreen_element();
 /** `fullscreenchange` listeners of the document; false for a duplicate listener. */
 bool window_on_fullscreen_change(std::uint64_t identity, js::Callback<void()> callback, bool once,
                                  ListenerLeasePtr lease = {});

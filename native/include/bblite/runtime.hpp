@@ -281,9 +281,30 @@ struct PlatformMouseEvent : PlatformEventFlags, PlatformModifierKeys {
  * below need the feature.
  */
 struct UiElementHandle {
+    constexpr UiElementHandle() = default;
+    constexpr UiElementHandle(std::uint32_t slot, std::uint32_t slot_generation)
+        : value(slot), generation(slot_generation) {}
     std::uint32_t value = invalid_handle;
+    /** The slot's `UiElementRecord::generation` when the element was created. */
     std::uint32_t generation = 0;
-    [[nodiscard]] bool operator==(const UiElementHandle&) const = default;
+    [[nodiscard]] constexpr bool operator==(const UiElementHandle&) const = default;
+};
+
+/**
+ * An element as the program and the retained tree hold it: every reference
+ * shares the element's lease, and its record is reclaimed once none is left
+ * (`UiElementLease`). The handle alone names the element without keeping it,
+ * and crosses threads; a lease stays on the realm's thread. `ui_element_ref`
+ * makes a reference of a handle.
+ */
+struct UiElementRef : UiElementHandle {
+    UiElementRef() = default;
+    /** Without a lease: a display's copy of a tree, whose realm keeps its elements. */
+    explicit UiElementRef(UiElementHandle element) : UiElementHandle(element) {}
+    UiElementRef(UiElementHandle element, std::shared_ptr<const UiElementLease> element_lease)
+        : UiElementHandle(element), lease(std::move(element_lease)) {}
+    std::shared_ptr<const UiElementLease> lease;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(lease); }
 };
 
 /** Opaque URL token for one engine-owned Blob payload. */
@@ -453,8 +474,8 @@ struct MeshHandle {
 using ReleasedRecords = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
 using ReleasedMeshNames = ReleasedRecords;
 using ReleasedTransformNodes = ReleasedRecords;
+using ReleasedUiElements = ReleasedRecords;
 
-template <typename Table> struct RecordLease;
 struct MeshLeaseTable;
 struct TransformNodeLeaseTable;
 using MeshNameLease = RecordLease<MeshLeaseTable>;
@@ -5585,6 +5606,8 @@ private:
 struct UiElementRecord {
     bool retired = false;
     std::uint32_t generation = 0;
+    /** What the references to the element share; none in a display's copy. */
+    std::weak_ptr<const UiElementLease> lease;
     /** Readiness belongs to the application realm, not the rendered snapshot. */
     std::shared_ptr<UiImageRequest> image_request;
     /** A video element's media state (`ui_video_*`), created by its first media operation. */
@@ -5608,7 +5631,7 @@ struct UiElementRecord {
         bool round_join = false;
         bool round_cap = false;
         /** A blit's canvas source; an image source is its captured `bitmap` instead. */
-        UiElementHandle source{};
+        UiElementRef source{};
         std::shared_ptr<const CanvasBitmap> bitmap;
         /** A blit's source rectangle in source pixels; its destination quad is `points`. */
         double source_x = 0.0;
@@ -5694,22 +5717,22 @@ struct UiElementRecord {
     std::vector<UiStyleRule> style_rules;
     /** Its `@keyframes` blocks as RmlUi reads them. */
     std::string style_keyframes;
-    UiElementHandle parent{};
-    std::vector<UiElementHandle> children;
+    UiElementRef parent{};
+    std::vector<UiElementRef> children;
     /**
      * A compiler-addressable node inside static inner RML. These records do
      * not render a second element; the UI projection binds them to the node
      * carrying the matching data-bbl-node attribute.
      */
-    UiElementHandle markup_owner{};
+    UiElementRef markup_owner{};
     std::uint32_t markup_node_id = invalid_handle;
     /** Original marker-to-closing-tag span; replacement content has its own owner. */
     std::size_t markup_begin = 0;
     std::size_t markup_end = 0;
     bool markup_content_overridden = false;
     /** Materialized static-markup nodes owned by this element. */
-    std::vector<UiElementHandle> markup_children;
-    std::vector<std::function<void()>> click_callbacks;
+    std::vector<UiElementRef> markup_children;
+    std::vector<js::Callback<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
     FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
@@ -6118,6 +6141,16 @@ struct GpuTextureView {
     std::uint64_t object = 0;
     friend bool operator==(const GpuTextureView&, const GpuTextureView&) = default;
 };
+/** The listeners a document keeps by element slot, apart from the element's record. */
+class UiElementListeners {
+public:
+    virtual void trace_element(std::uint32_t slot, const js::TraceVisitor& visitor) const = 0;
+    virtual void forget_element(std::uint32_t slot) = 0;
+
+protected:
+    ~UiElementListeners() = default;
+};
+
 struct EnvironmentIdentity {
     Engine* engine = nullptr;
     std::shared_ptr<SceneState> scene;
@@ -6148,6 +6181,9 @@ struct Engine {
      */
     std::shared_ptr<ReleasedTransformNodes> released_transform_nodes =
         std::make_shared<ReleasedTransformNodes>();
+    /** Queued by `UiElementLease`, released by `reclaim_ui_elements`; declared first for the same reason. */
+    std::shared_ptr<ReleasedUiElements> released_ui_elements =
+        std::make_shared<ReleasedUiElements>();
     /** Queued by `MeshNameLease`, drained by `reclaim_mesh_names`; declared first for the same reason. */
     std::shared_ptr<ReleasedMeshNames> released_mesh_names = std::make_shared<ReleasedMeshNames>();
     /** Realm allocations publish a weak owner for APIs reached through scene borrows. */
@@ -6221,7 +6257,7 @@ struct Engine {
     };
     std::unordered_map<const void*, ObjectPropertyTable> object_properties;
     /** The canvas element a realm engine was created on (`ir::remember_engine_canvas`). */
-    mutable std::optional<UiElementHandle> ir_realm_canvas;
+    mutable std::optional<UiElementRef> ir_realm_canvas;
     /** Per-engine tables owned by `ir_engine.hpp` (data sprite atlases, VAT clips, proxy drag dispatchers). */
     std::unordered_map<const void*, std::shared_ptr<void>> ir_tables;
     std::shared_ptr<pal::OffscreenRun> offscreen_run;
@@ -6250,7 +6286,7 @@ struct Engine {
     std::function<void(Engine&)> resize_surface;
     void (*resize_surface_canvas)(pal::OffscreenRun&, double, double) = nullptr;
     /** Window canvas ownership and native presentation layout stay in the owning realm. */
-    std::function<void(UiElementHandle, std::shared_ptr<bool>)> attach_surface;
+    std::function<void(const UiElementRef&, std::shared_ptr<bool>)> attach_surface;
     std::function<void(Engine&)> update_surface_layout;
     /** Internal presentation panes; invalid_handle names the primary surface. */
     std::unordered_map<std::uint32_t, PixelViewport> surface_panes;
@@ -6333,6 +6369,10 @@ struct Engine {
     std::uint64_t next_interval_id = 1;
     /** Platform callbacks with DOM listener identity and removal semantics. */
     std::shared_ptr<DomInput> dom_input;
+    /** `dom_input`'s listeners on elements, whose leases trace them and whose end drops them. */
+    UiElementListeners* element_listeners = nullptr;
+    /** The document's owner forgets what it holds for a reclaimed element. */
+    std::function<void(UiElementHandle)> ui_element_retired;
     PlatformEventListeners<void(const PlatformKeyboardEvent&)> key_down_callbacks;
     PlatformEventListeners<void(const PlatformKeyboardEvent&)> key_up_callbacks;
     PlatformEventListeners<void()> pointer_down_callbacks;
@@ -6369,6 +6409,8 @@ struct Engine {
     std::vector<UiElementRecord> ui_elements;
     /** Retired UI element slots `store_ui_element_record` reuses. */
     std::vector<std::uint32_t> free_ui_element_slots;
+    /** Slots retired since the display last took the records (`offer_retired_ui_slots`). */
+    std::vector<std::uint32_t> retired_ui_element_slots;
     /** Deduplicated UI slot indices created, mutated, or retired since the last non-text publish. */
     std::vector<std::uint32_t> ui_dirty_elements;
     std::vector<std::uint8_t> ui_dirty_marks;
@@ -6376,9 +6418,9 @@ struct Engine {
     std::vector<std::uint32_t> ui_form_elements;
     std::vector<std::uint8_t> ui_form_marks;
     /** The primary 2D canvas, when this engine is only a platform host. */
-    UiElementHandle primary_canvas{};
+    UiElementRef primary_canvas{};
     /** Retained canvas of the engine's primary GPU surface, when hosted in a page. */
-    std::optional<UiElementHandle> surface_canvas;
+    std::optional<UiElementRef> surface_canvas;
     UiElementHandle ui_focused_element{};
     std::uint64_t ui_focus_revision = 0;
     bool ui_focus_visible = true;
@@ -6402,9 +6444,9 @@ struct Engine {
     /** Whether a script element exists, so insertions look for scripts to prepare. */
     bool ui_has_scripts = false;
     /** Direct document children in live DOM attachment order. */
-    std::vector<UiElementHandle> ui_root_children;
+    std::vector<UiElementRef> ui_root_children;
     struct DocumentRoots {
-        UiElementHandle html, head, body;
+        UiElementRef html, head, body;
         [[nodiscard]] bool active() const noexcept { return html.value != invalid_handle; }
     } ui_document_roots;
     std::function<void(UiElementHandle, const std::string&)> ui_attribute_changed;
@@ -6875,8 +6917,21 @@ inline void note_ui_dirty_element(Engine& engine, std::uint32_t index) {
     detail::note_slot_once(engine.ui_dirty_marks, engine.ui_dirty_elements, index);
 }
 
+/**
+ * Offers the retired slots for reuse once the display took their retirement: a
+ * display applies one state of the records at a time, and a slot reused within
+ * one would show the new element as the old one changed.
+ */
+inline void offer_retired_ui_slots(Engine& engine) {
+    engine.free_ui_element_slots.insert(engine.free_ui_element_slots.end(),
+                                        engine.retired_ui_element_slots.begin(),
+                                        engine.retired_ui_element_slots.end());
+    engine.retired_ui_element_slots.clear();
+}
+
 /** Clears `engine.ui_dirty_elements` after a non-text Window snapshot commits. */
-inline void drain_ui_dirty_elements(Engine& engine) noexcept {
+inline void drain_ui_dirty_elements(Engine& engine) {
+    offer_retired_ui_slots(engine);
     for (const std::uint32_t index : engine.ui_dirty_elements) {
         if (index < engine.ui_dirty_marks.size())
             engine.ui_dirty_marks[index] = 0u;
@@ -6904,6 +6959,29 @@ inline void mark_ui_records_changed(Engine& engine, std::initializer_list<UiElem
     if (index >= engine.ui_elements.size() || engine.ui_elements[index].retired)
         return {};
     return UiElementHandle{index, engine.ui_elements[index].generation};
+}
+
+/** Whether an element still is the one `element` names: its record is neither reclaimed nor another's. */
+[[nodiscard]] inline bool ui_element_live(const Engine& engine, UiElementHandle element) noexcept {
+    return element.value != invalid_handle &&
+           ui_element_handle_at(engine, element.value) == element;
+}
+
+/**
+ * The program's reference to an element: empty for one that is gone, or that
+ * nothing references any more and the next safe point reclaims. A display's
+ * copy, whose records have no lease, answers a reference without one.
+ */
+[[nodiscard]] inline UiElementRef ui_element_ref(const Engine& engine, UiElementHandle element) {
+    if (!ui_element_live(engine, element))
+        return {};
+    const std::weak_ptr<const UiElementLease>& held = engine.ui_elements[element.value].lease;
+    const std::weak_ptr<const UiElementLease> none;
+    const bool leased = held.owner_before(none) || none.owner_before(held);
+    if (!leased)
+        return UiElementRef{element};
+    auto lease = held.lock();
+    return lease ? UiElementRef{element, std::move(lease)} : UiElementRef{};
 }
 
 [[nodiscard]] inline UiElementRecord::CanvasState& ui_canvas(Engine& engine,
@@ -7032,36 +7110,6 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
     ++engine.render_targets_version;
     if (has_next_generation(generation))
         engine.free_render_target_slots.push_back(handle.value);
-}
-
-/** Stores a UI element record in a retired slot (at the next generation) or appends one. */
-inline UiElementHandle store_ui_element_record(Engine& engine, UiElementRecord record) {
-    record.retired = false;
-    const bool is_form = ui_display_edits_record(record);
-    const auto slot = detail::allocate_generational_slot(
-        engine.ui_elements, engine.free_ui_element_slots, std::move(record),
-        "Native UI element handle space exhausted.");
-    note_ui_dirty_element(engine, slot.index);
-    if (is_form)
-        detail::note_slot_once(engine.ui_form_marks, engine.ui_form_elements, slot.index);
-    return UiElementHandle{slot.index, slot.generation};
-}
-
-/** Retires a detached UI element record, evicting its DOM identity token and dynamic properties. */
-inline void retire_ui_element_record(Engine& engine, UiElementHandle handle) {
-    UiElementRecord* found = handle_find(engine.ui_elements, handle);
-    if (!found || found->retired)
-        return;
-    const std::uint32_t generation = found->generation;
-    evict_engine_object_properties(engine, engine_object_identity(handle));
-    engine.dom_targets.identities.erase(
-        dom_target_identity_key(DomEventTargetKind::Element, handle.value));
-    *found = UiElementRecord{};
-    found->generation = generation;
-    found->retired = true;
-    note_ui_dirty_element(engine, handle.value);
-    if (has_next_generation(generation))
-        engine.free_ui_element_slots.push_back(handle.value);
 }
 
 /** Engine identity in source data. Realm engines retain their actual owner;
@@ -7194,7 +7242,18 @@ inline bool ui_is_content_editable(const Engine& engine, UiElementHandle element
 }
 
 inline DomEventTargetValue dom_target_value(Engine& engine, DomEventTarget target) {
-    return {&engine, target, engine.lifetime.token()};
+    DomEventTargetValue value{&engine, target, engine.lifetime.token(), {}};
+    if (target.kind == DomEventTargetKind::Element)
+        value.element = ui_element_ref(engine, {target.element, target.generation}).lease;
+    return value;
+}
+
+/** The retained node a target names: an element or a text, invalid for another target. */
+[[nodiscard]] inline UiElementRef dom_target_node(const Engine& engine,
+                                                  const DomEventTargetValue& value) {
+    if (value.target.kind == DomEventTargetKind::Element)
+        return ui_element_ref(engine, {value.target.element, value.target.generation});
+    return value.target.kind == DomEventTargetKind::Canvas ? engine.primary_canvas : UiElementRef{};
 }
 
 /** The other admitted `config.depth` is a geometry task's wrapper, not a render-target handle. */
@@ -7964,6 +8023,94 @@ inline void reclaim_transform_nodes(Engine& engine) {
         evict_engine_object_properties(engine, (std::uint64_t{generation} << 32) | slot);
         if (has_next_generation(generation))
             engine.free_transform_node_slots.push_back(slot);
+    }
+}
+
+/**
+ * An element's liveness, a TransformNode's twin (`TransformNodeLeaseTable`):
+ * a detached DOM node lives as long as the script reaches it, and one in a
+ * tree as long as any node of the tree is reached. Its trace names what the
+ * node reaches: its tree neighbours, its listeners and a canvas's sources. A
+ * document's tree is held by its roots.
+ */
+struct UiElementLeaseTable {
+    /** The engine, while `engine_alive` says it has not moved or gone. */
+    const Engine* engine = nullptr;
+    std::weak_ptr<const int> engine_alive;
+    explicit UiElementLeaseTable(Engine& owner)
+        : engine(&owner), engine_alive(owner.lifetime.token()) {}
+    static const auto& release_queue(Engine& owner) { return owner.released_ui_elements; }
+    void trace_record(std::uint32_t slot, std::uint32_t generation,
+                      const js::TraceVisitor& visitor) const {
+        if (engine_alive.expired() || slot >= engine->ui_elements.size())
+            return;
+        const UiElementRecord& record = engine->ui_elements[slot];
+        if (record.generation != generation || record.retired)
+            return;
+        visitor(record.parent);
+        visitor(record.children);
+        visitor(record.markup_owner);
+        visitor(record.markup_children);
+        visitor(record.click_callbacks);
+        for (const auto& [event, listeners] : record.event_callbacks)
+            visitor(listeners);
+        visitor(record.file_change_callbacks);
+        if (record.canvas)
+            for (const auto& draw : record.canvas->draws)
+                visitor(draw.source);
+        if (engine->element_listeners)
+            engine->element_listeners->trace_element(slot, visitor);
+    }
+};
+
+/** Stores a UI element record in a retired slot (at the next generation) or appends one. */
+inline UiElementRef store_ui_element_record(Engine& engine, UiElementRecord record) {
+    record.retired = false;
+    const bool is_form = ui_display_edits_record(record);
+    const auto slot = detail::allocate_generational_slot(
+        engine.ui_elements, engine.free_ui_element_slots, std::move(record),
+        "Native UI element handle space exhausted.");
+    auto lease = js::make_gc_shared<UiElementLease>(engine, slot.index, slot.generation);
+    engine.ui_elements[slot.index].lease = lease;
+    note_ui_dirty_element(engine, slot.index);
+    if (is_form)
+        detail::note_slot_once(engine.ui_form_marks, engine.ui_form_elements, slot.index);
+    return {UiElementHandle{slot.index, slot.generation}, std::move(lease)};
+}
+
+/**
+ * Releases the records of the elements whose lease ended: each drops the
+ * references it held, which may end further leases. Runs between two tasks
+ * of the element's realm, so no running code names a released element.
+ */
+inline void reclaim_ui_elements(Engine& engine) {
+    ReleasedUiElements& released = *engine.released_ui_elements;
+    while (!released.empty()) {
+        const auto [slot, generation] = released.back();
+        released.pop_back();
+        const UiElementHandle element{slot, generation};
+        UiElementRecord* found = handle_find(engine.ui_elements, element);
+        if (!found || found->retired)
+            continue;
+        evict_engine_object_properties(engine, engine_object_identity(element));
+        if (engine.element_listeners)
+            engine.element_listeners->forget_element(slot);
+        if (engine.ui_element_retired)
+            engine.ui_element_retired(element);
+        if (engine.ui_focused_element == element)
+            engine.ui_focused_element = {};
+        if (engine.ui_text_selection == element)
+            engine.ui_text_selection = {};
+        std::erase_if(engine.ui_scroll_requests,
+                      [&](const auto& request) { return request.first == element; });
+        // Moved out first: destroying the references can end more leases,
+        // which queue their records while this one is already settled.
+        const UiElementRecord ended = std::exchange(*found, UiElementRecord{});
+        found->generation = generation;
+        found->retired = true;
+        note_ui_dirty_element(engine, slot);
+        if (has_next_generation(generation))
+            engine.retired_ui_element_slots.push_back(slot);
     }
 }
 
@@ -8761,7 +8908,7 @@ struct EnvironmentState {
  */
 struct Surface {
     Engine* engine = nullptr;
-    UiElementHandle canvas{};
+    UiElementRef canvas{};
     std::shared_ptr<bool> disposed = std::make_shared<bool>(false);
     [[nodiscard]] bool operator==(const Surface&) const noexcept = default;
 };
@@ -8863,7 +9010,7 @@ struct SceneState {
     /** Optional `scene._resize` callback wrapped by application code before frame-graph rebuild. */
     js::Callback<void()> on_resize;
     /** Canvas identity when this scene belongs to an auxiliary surface. */
-    std::optional<UiElementHandle> surface_canvas;
+    std::optional<UiElementRef> surface_canvas;
     /**
      * overlay-scene.ts `_overlayBase`: the scene whose output this overlay
      * composites onto, set only by `createOverlayScene`. A scene without one
@@ -9110,7 +9257,7 @@ inline void add_pass_after(SceneState& state, TaskHandle task, TaskHandle after)
 struct Scene {
     std::shared_ptr<SceneState> state;
     Engine*& engine;
-    std::optional<UiElementHandle>& surface_canvas;
+    std::optional<UiElementRef>& surface_canvas;
     bool& disposed;
     bool& mirrored_meshes;
     Color4& clear_color;
@@ -9845,7 +9992,7 @@ struct DdsEnvironmentOptions {
 // options literal, so an omitted-argument arm would be a dead second
 // copy of the pin's defaults waiting for a caller to trust it.
 Engine create_engine(EngineOptions options);
-Surface create_surface(Engine& engine, UiElementHandle canvas);
+Surface create_surface(Engine& engine, const UiElementRef& canvas);
 void dispose_surface(Surface& surface);
 Scene create_scene_context(Engine& engine);
 double scene_callback_delta(const Scene& scene, double engine_delta_ms);

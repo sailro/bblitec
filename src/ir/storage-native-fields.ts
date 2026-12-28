@@ -4,6 +4,7 @@ import { libraryName } from "../compiler/symbols.js";
 import { unionMembers } from "../compiler/type-facts.js";
 import { memo } from "./memo.js";
 import { site } from "./print.js";
+import type { StorageFlowResult } from "./storage-flow.js";
 import {
     type IrExpression,
     type IrLayout,
@@ -94,6 +95,7 @@ export interface NativeStructFieldsContext {
     readonly holds: (value: IrExpression) => readonly Allocation[];
     readonly members: (root: Allocation) => readonly Allocation[];
     readonly fieldNames: (layouts: readonly IrLayout[]) => string[];
+    readonly readsLacked: StorageFlowResult["readsLacked"];
     readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
     readonly givenUndefined: (
         layouts: readonly IrLayout[],
@@ -289,6 +291,7 @@ export function resolveNativeStructFields(
         holds,
         members,
         fieldNames,
+        readsLacked,
         lacked,
         givenUndefined,
     } = context;
@@ -479,6 +482,7 @@ export function resolveNativeStructFields(
     };
 
     const resolveStoreKey = (store: IrExpression): string => {
+        if (readsLacked(store)) return "absent:undefined";
         const source = nativeRead(store);
         return source !== undefined
             ? (fieldKinds.get(source) ??
@@ -680,6 +684,7 @@ export function resolveNativeStructFields(
                             ) &&
                             slotsOf(from, copy.name).slots.every(
                                 (slot) =>
+                                    slot.unknown === undefined &&
                                     slot.values.length === 0 &&
                                     (placeStores.get(slot)?.length ?? 0) ===
                                         0 &&
@@ -728,7 +733,9 @@ export function resolveNativeStructFields(
                     kinds.size === 0 &&
                     !deferred &&
                     isLacked &&
-                    literalOnly;
+                    literalOnly &&
+                    // Code the analysis does not follow may write it.
+                    slots.every((slot) => slot.unknown === undefined);
                 const decided = isNeverSet
                     ? "absent:undefined"
                     : held.length === 0 &&

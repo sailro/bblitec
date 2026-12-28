@@ -103,6 +103,7 @@ import {
 } from "./render-task-pass.js";
 import { nativeDepthCompare } from "./pinned-depth-state.js";
 import { recordAt } from "../compiler/record-access.js";
+import { checksInstanceLayout } from "../compiler/shader-material.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { finalReturn } from "../compiler/loop-control.js";
 
@@ -1324,8 +1325,7 @@ export class RendererLowerer {
                         (attribute) => attribute.name === "world0",
                     ) ??
                         false),
-                runtimeInstanceLayoutCheck:
-                    program.runtimeInstanceLayoutCheck === true,
+                runtimeInstanceLayoutCheck: checksInstanceLayout(program),
                 thinInstanceColorOption: program.thinInstanceColorOption,
                 alphaBlending: program.needAlphaBlending,
                 additiveBlending: program.blendMode === "additive",
@@ -1742,6 +1742,13 @@ ${
     // textures rebinds them per draw, after the opaque bundle replays.
     bool direct = false;
     bool skybox_mode = false;
+${
+    options.picking
+        ? `    // Whether the scene holds the mesh, which its picker draws; a task can draw others.
+    bool scene_member = true;
+`
+        : ""
+}\
     double order = 0.0;
 };
 
@@ -2419,7 +2426,7 @@ void append_draw(
     std::uint32_t item_index,
     const RenderItem& item,
     const Engine& engine) {
-${options.shaderPrograms?.some((program) => program.runtimeInstanceLayoutCheck) ? "    require_shader_instance_layout(item, engine);\n" : ""}\
+${options.shaderPrograms?.some(checksInstanceLayout) ? "    require_shader_instance_layout(item, engine);\n" : ""}\
     // Opaque lists are the pin's cached render bundles: visibility is read when a bundle
     // is RECORDED, and the two writers differ by design. setMeshVisible
     // bumps the visibility epoch, which the backends answer by re-running
@@ -2799,18 +2806,38 @@ ${
     // of scene membership. These rows supply native geometry storage only;
     // each task's existing packet owner still supplies its renderable state.
     const std::size_t scene_item_count = result.items.size();
+    std::vector<bool> stored;
+    const auto append_storage = [&](MeshHandle mesh, MaterialHandle material) {
+        if (stored.empty()) {
+            stored.resize(engine.meshes.size());
+            for (const RenderItem& item : result.items) stored[item.mesh.value] = true;
+        }
+        if (mesh.value >= stored.size() || stored[mesh.value]) return;
+        stored[mesh.value] = true;
+        append_item(mesh, material, nullptr);
+    };
     for (const auto task_handle : scene.frame_passes()) {
         const auto& task = ${recordAt("engine.frame_tasks", "task_handle")};
         if (task.kind != FrameTaskKind::render) continue;
         for (const auto& entry : task.render_meshes) {
             const auto material = render_task_mesh_material(engine, entry);
-            if (material.value == invalid_handle) continue;
-            if (std::any_of(result.items.begin(), result.items.end(), [&](const RenderItem& item) {
-                    return item.mesh == entry.mesh;
-                })) continue;
-            append_item(entry.mesh, material, nullptr);
+            if (material.value != invalid_handle) append_storage(entry.mesh, material);
         }
     }
+${
+    options.picking
+        ? `    // src/picking/gpu-picker.ts draws every mesh of the scene, one without a
+    // material included, and none a task alone draws.
+    for (const MeshHandle mesh : scene.meshes) append_storage(mesh, MaterialHandle{});
+    if (result.items.size() > scene_item_count) {
+        std::vector<bool> member(engine.meshes.size());
+        for (const MeshHandle mesh : scene.meshes) member[mesh.value] = true;
+        for (std::size_t index = scene_item_count; index < result.items.size(); ++index)
+            result.items[index].scene_member = member[result.items[index].mesh.value];
+    }
+`
+        : ""
+}\
     result.auxiliary_item_count = result.items.size() - scene_item_count;
     result.draw_lists =
         build_render_draw_lists(result.scene_items(), engine);

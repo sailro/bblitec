@@ -353,6 +353,14 @@ public:
         require_owner();
         return host_services_ ? host_services_->graphics_identity() : nullptr;
     }
+    /** A new record of the adapter the native host selected, or null. */
+    [[nodiscard]] js::Nullable<GpuAdapterHandle> graphics_adapter() const {
+        const auto info = host_services_ ? host_services_->graphics_adapter_info() : std::nullopt;
+        if (!info)
+            return std::nullopt;
+        return js::make_ref<GpuAdapterRecord>(
+            GpuAdapterRecord{js::make_ref<GpuAdapterInfo>(*info)});
+    }
     /** Promise reactions run on this realm; only immutable native strings cross the host boundary. */
     auto request_graphics_adapter(const js::Nullable<std::string>& power_preference = std::nullopt,
                                   bool force_fallback = false,
@@ -367,11 +375,7 @@ public:
                 xr_compatible)
                 throw std::runtime_error(
                     "GPU adapter options do not select the native host's high-performance core device.");
-            const auto info =
-                host_services_ ? host_services_->graphics_adapter_info() : std::nullopt;
-            return Promise::resolved(info ? Result{js::make_ref<GpuAdapterRecord>(GpuAdapterRecord{
-                                                js::make_ref<GpuAdapterInfo>(*info)})}
-                                          : Result{std::nullopt});
+            return Promise::resolved(graphics_adapter());
         } catch (...) {
             return Promise::rejected(std::current_exception());
         }

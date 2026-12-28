@@ -214,6 +214,7 @@ export function runtimeSelectors(): void {
     const secondary = quoted.hasAttribute("data-secondary");
     alpha.classList.add("is-active");
     quoted.classList.add("is-active");
+    quoted.classList.add("is-active");
     const scope = secondary
         ? ".row.secondary.is-active"
         : ".row:not(.secondary).is-active";
@@ -222,7 +223,8 @@ export function runtimeSelectors(): void {
         .forEach((el) => el.classList.remove("is-active"));
     if (
         !alpha.classList.contains("is-active") &&
-        quoted.classList.contains("is-active")
+        quoted.classList.contains("is-active") &&
+        quoted.className.split("is-active").length === 2
     )
         note("j");
 

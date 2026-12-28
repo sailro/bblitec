@@ -100,7 +100,7 @@ int run() {
         auto* raw_replacement = projected(replacement_child);
         assert(text_content(*projected(empty_markup)) == "new");
         assert(text_content(*raw_text) == "replacement");
-        for (const auto handle : {empty_text, empty_children, empty_html})
+        for (const auto& handle : {empty_text, empty_children, empty_html})
             assert(projected(handle)->GetNumChildren() == 0);
         assert(raw_sibling != raw_replacement && text_content(*raw_sibling) == "sibling");
         assert(raw_sibling == runtime.document->GetElementById("original-sibling"));

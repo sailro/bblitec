@@ -5,6 +5,7 @@
 import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
 import { resolveBundledAsset } from "../compiler/assets.js";
+import type { CompileAsset } from "../compiler/types.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -23,6 +24,7 @@ import {
 } from "../compiler/host-ui.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
+    packagedAssetTableCpp,
     packagedDirectory,
     packagedFetchCandidate,
     packagedResponseEntries,
@@ -1315,6 +1317,24 @@ export function directoryUrls(
     if (!found) return undefined;
     if ("refusal" in found) return refuse(node, found.refusal);
     return found.files.map((file) => file.logicalSource);
+}
+
+/** The native table of the packaged files `urls` name (`packagedModuleUrl`), each registered as an asset of `kind`. */
+export function packagedUrlsTableCpp(
+    state: ReachState,
+    urls: readonly string[],
+    kind: CompileAsset["kind"],
+): string {
+    return packagedAssetTableCpp(
+        urls.map((url) => ({
+            key: url,
+            output: state.assetRegistry.registerAsset(
+                packagedModuleUrl(url),
+                kind,
+            ).output,
+        })),
+        stringLiteral,
+    );
 }
 
 /**

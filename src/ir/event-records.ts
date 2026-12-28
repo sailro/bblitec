@@ -135,6 +135,8 @@ interface EventProgramIndex {
     readonly touchMembers: readonly string[];
     readonly readProperties: ReadonlySet<string>;
     readonly capturersByLocal: ReadonlyMap<IrLocal, readonly IrFunction[]>;
+    /** What `onlyTestsParameter` found of each function asked. */
+    readonly onlyTests: Map<IrFunction, boolean>;
 }
 
 const eventProgramIndexes = new WeakMap<
@@ -173,6 +175,7 @@ function eventProgramIndex(program: EventProgram): EventProgramIndex {
         touchMembers: [...touchMembers],
         readProperties,
         capturersByLocal,
+        onlyTests: new Map(),
     };
     eventProgramIndexes.set(program.functions, index);
     return index;
@@ -187,6 +190,50 @@ export function eventParameterUse(
     const use = parameterUse(fn, 0, program, index, new Map());
     if (!use) return undefined;
     return { ...use, async: fn.async, touchMembers: index.touchMembers };
+}
+
+/** Whether every read of `fn`'s first parameter asks its truth alone: a test, or an operand of `!`, `&&` or `||` of one. */
+export function onlyTestsParameter(
+    fn: IrFunction,
+    program: EventProgram,
+): boolean {
+    const { onlyTests, capturersByLocal } = eventProgramIndex(program);
+    const known = onlyTests.get(fn);
+    if (known !== undefined) return known;
+    const local = fn.parameters[0]!.local;
+    const tested = new Set<IrExpression>();
+    const test = (value: IrExpression | undefined): void => {
+        if (!value) return;
+        const read = unview(value);
+        if (tested.has(read)) return;
+        tested.add(read);
+        if (read.kind === "logical" && read.operator !== "??") {
+            test(read.left);
+            test(read.right);
+        }
+    };
+    const reads: IrExpression[] = [];
+    for (const each of [fn, ...(capturersByLocal.get(local) ?? [])])
+        walkFunction(
+            each,
+            (value) => {
+                if (value.kind === "local" && value.local === local)
+                    reads.push(value);
+                else if (value.kind === "conditional") test(value.test);
+                else if (value.kind === "unary" && value.operator === "!")
+                    test(value.operand);
+                // The event itself is never what `&&` stops at.
+                else if (value.kind === "logical" && value.operator === "&&")
+                    test(value.left);
+            },
+            (statement) => {
+                if (statement.kind === "if" || statement.kind === "loop")
+                    test(statement.test);
+            },
+        );
+    const only = !local.reassigned && reads.every((read) => tested.has(read));
+    onlyTests.set(fn, only);
+    return only;
 }
 
 /**

@@ -15,7 +15,6 @@ import { isPinnedType } from "../compiler/data-types.js";
 import { handleCppType } from "../compiler/data-types/handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { packagedModuleUrl } from "../compiler/deployment.js";
 import {
     booleanOptions,
     GRID_MATERIAL_OPTIONS_REFUSAL,
@@ -127,10 +126,7 @@ import {
     recordShadowTaskCasters,
     SHADOW_GENERATOR_FACTORIES,
 } from "../compiler/shadow-generator-factories.js";
-import {
-    packagedAssetLookupCpp,
-    packagedAssetTableCpp,
-} from "../compiler/static-fetch.js";
+import { packagedAssetLookupCpp } from "../compiler/static-fetch.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import {
     holdsOnly,
@@ -281,6 +277,7 @@ import {
     generationUrl,
     knownString,
     objectUrlHandleCpp,
+    packagedUrlsTableCpp,
     patternUrls,
     realmLoadCpp,
     retainedClearColor,
@@ -4227,23 +4224,38 @@ export function reachRenderOperation(
             );
             return undefined;
         }
-        // A KTX2 image of an object URL, loaded in the window
-        // application: the chain generation transcoded from the same
-        // bytes in a packaged file (`demandContentImages`).
+        // A KTX2 image loaded in the window application: a packaged file
+        // the URL may name, or an object URL, whose bytes select the chain
+        // generation transcoded from the same bytes in a packaged file
+        // (`demandContentImages`).
         case "loadKtx2Texture2D": {
             if (!objectUrlArgument(argument(call, 1)) && !state.facts.realm)
                 return refuse(
                     call.node,
                     "loadKtx2Texture2D of a URL other than an object URL is not reached yet.",
                 );
+            const source = argument(call, 1);
+            const urls =
+                source && !objectUrlArgument(source)
+                    ? (selectedUrls(state, source) ??
+                      patternUrls(state, source) ??
+                      state.mirrorPublicDirUrls("ktx2"))
+                    : undefined;
+            const table = urls && packagedUrlsTableCpp(state, urls, "ktx2");
             state.assetRegistry.demandContentImages();
             state.heldResults.set(call, "value");
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, argument(call, 2) !== undefined),
+                    preparedKey(name, argument(call, 2) !== undefined, table),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
+                        const contentPath = `bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`;
+                        const url = at(1).text?.();
+                        const path =
+                            table && url
+                                ? `(bbl::js::is_object_url(${url}) ? ${contentPath} : ${packagedAssetLookupCpp(table, url)})`
+                                : contentPath;
                         const srgb = argument(call, 2)
                             ? (at(2).boolean?.() ??
                               refuse(
@@ -4252,7 +4264,7 @@ export function reachRenderOperation(
                               ))
                             : "false";
                         return realmLoadCpp(
-                            `bbl::pal::load_realm_ktx2_texture(${engine}, bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))}), ${srgb})`,
+                            `bbl::pal::load_realm_ktx2_texture(${engine}, ${path}, ${srgb})`,
                         );
                     },
                 ),
@@ -4404,18 +4416,7 @@ export function reachRenderOperation(
                       )
                     : spellEngineOperation(reached, engine, [engine, load]);
             if (urls) {
-                const table = packagedAssetTableCpp(
-                    urls.map((url) => ({
-                        key: url,
-                        // A URL the module's own names is the
-                        // package's file (`packagedModuleUrl`).
-                        output: state.assetRegistry.registerAsset(
-                            packagedModuleUrl(url),
-                            "texture",
-                        ).output,
-                    })),
-                    stringLiteral,
-                );
+                const table = packagedUrlsTableCpp(state, urls, "texture");
                 state.preparedCalls.set(
                     call,
                     preparedCall(
@@ -7003,28 +7004,10 @@ export function reachRenderOperation(
                         "loadEnvironment's brdfUrl selects no packaged file here.",
                     );
                 const brdfTable = brdfUrls
-                    ? packagedAssetTableCpp(
-                          brdfUrls.map((each) => ({
-                              key: each,
-                              output: state.assetRegistry.registerAsset(
-                                  packagedModuleUrl(each),
-                                  "texture",
-                              ).output,
-                          })),
-                          stringLiteral,
-                      )
+                    ? packagedUrlsTableCpp(state, brdfUrls, "texture")
                     : undefined;
                 const envTable = dynamicEnvUrls
-                    ? packagedAssetTableCpp(
-                          dynamicEnvUrls.map((each) => ({
-                              key: each,
-                              output: state.assetRegistry.registerAsset(
-                                  packagedModuleUrl(each),
-                                  "environment",
-                              ).output,
-                          })),
-                          stringLiteral,
-                      )
+                    ? packagedUrlsTableCpp(state, dynamicEnvUrls, "environment")
                     : undefined;
                 state.preparedCalls.set(
                     call,

@@ -4,6 +4,7 @@
 #include <bblite/capture_run.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/pal_offscreen.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -144,6 +145,28 @@ inline float window_render_density(SDL_Window* window,
     density = std::min(density, static_cast<float>(options.max_device_pixel_ratio));
 #endif
     return density;
+}
+
+/**
+ * Gives a new desktop window its size in CSS pixels, as a browser's, where SDL's coordinates are
+ * physical pixels: the requested size at the display's scale, within nine tenths of the display's
+ * usable area. Captures keep the requested pixels.
+ */
+inline void scale_page_window(SDL_Window* window, const EngineOptions& options) {
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN)
+        return;
+    SDL_Rect usable{};
+    const float pixel_density = SDL_GetWindowPixelDensity(window);
+    if (pixel_density <= 0 || !SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable))
+        return;
+    const float scale = std::min({window_render_density(window, options) / pixel_density,
+                                  .9f * static_cast<float>(usable.w) / options.width,
+                                  .9f * static_cast<float>(usable.h) / options.height});
+    if (scale <= 1)
+        return;
+    SDL_SetWindowSize(window, static_cast<int>(options.width * scale),
+                      static_cast<int>(options.height * scale));
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 }
 
 class SdlWindowRun {

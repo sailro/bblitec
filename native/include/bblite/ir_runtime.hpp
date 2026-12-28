@@ -172,12 +172,18 @@ template <typename T> [[nodiscard]] const Class* native_class_of(const T& object
 } // namespace detail
 
 class EngineObject {
+    /** A bare element handle would name an element the program does not keep. */
+    template <typename T> static constexpr bool keeps_object = !std::is_same_v<T, UiElementHandle>;
+
 public:
     template <typename T>
     explicit EngineObject(T handle)
-        : held_(js::make_gc_shared_if<js::gc_traceable<T>, Held<T>>(std::move(handle))) {}
+        : held_(js::make_gc_shared_if<js::gc_traceable<T>, Held<T>>(std::move(handle))) {
+        static_assert(keeps_object<T>, "An element is boxed as a UiElementRef.");
+    }
     /** Its handle, where it is one of a `T`. */
     template <typename T> [[nodiscard]] const T* get_if() const noexcept {
+        static_assert(keeps_object<T>, "An element is boxed as a UiElementRef.");
         if (!held_ || held_->type_tag != &detail::engine_object_tag<T>)
             return nullptr;
         return &static_cast<const Held<T>*>(held_.get())->handle;
@@ -1603,6 +1609,107 @@ inline void add_keys(const Shape*& keys, const Shape& added,
     for (const auto& property : added.properties())
         if (std::find(excluded.begin(), excluded.end(), property.key) == excluded.end())
             add_key(keys, property.key);
+}
+
+/**
+ * The own keys, in order, of a native object data may give keys its struct
+ * has no field for, and their values: a row an older version wrote.
+ */
+class OwnKeys {
+public:
+    OwnKeys(const Shape* shape) : shape_(shape) {}
+    [[nodiscard]] const Shape* operator->() const { return shape_; }
+    [[nodiscard]] const Shape*& shape() { return shape_; }
+    [[nodiscard]] const Shape* shape() const { return shape_; }
+    /** The value of `key`, one no field holds; null where the object has none. */
+    [[nodiscard]] const Value* unnamed(std::string_view key) const { return find(*this, key); }
+    /** The values no field holds, each with its key. */
+    [[nodiscard]] const std::vector<std::pair<std::string, Value>>& unnamed() const {
+        return unnamed_;
+    }
+    /** Holds `value` as what `key` is, which no field holds. */
+    void hold(std::string key, Value value) {
+        if (replace(key, value))
+            return;
+        add_key(shape_, key);
+        unnamed_.emplace_back(std::move(key), std::move(value));
+    }
+    /** Stores `value` as what `key` is, where no field holds it already: whether it did. */
+    bool replace(std::string_view key, const Value& value) {
+        Value* const held = find(*this, key);
+        if (held)
+            *held = value;
+        return held != nullptr;
+    }
+    void remove(std::string_view key) {
+        remove_key(shape_, key);
+        std::erase_if(unnamed_, [&](const auto& entry) { return entry.first == key; });
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(unnamed_); }
+
+private:
+    [[nodiscard]] static auto find(auto& keys, std::string_view key)
+        -> decltype(&keys.unnamed_.front().second) {
+        for (auto& [name, value] : keys.unnamed_)
+            if (name == key)
+                return &value;
+        return nullptr;
+    }
+    const Shape* shape_;
+    std::vector<std::pair<std::string, Value>> unnamed_;
+};
+inline void add_key(OwnKeys& keys, std::string_view key) { add_key(keys.shape(), key); }
+inline void remove_key(OwnKeys& keys, std::string_view key) { keys.remove(key); }
+
+/** The value of `key`, one the struct of an object that keeps `keys` has no field for. */
+[[nodiscard]] inline std::optional<Value> unnamed_member(const OwnKeys& keys,
+                                                         std::string_view key) {
+    const Value* held = keys.unnamed(key);
+    return held ? std::optional(*held) : std::nullopt;
+}
+[[nodiscard]] inline std::optional<Value> unnamed_member(const Shape*, std::string_view) {
+    return std::nullopt;
+}
+/** Stores `key`, one its struct has no field for: whether the object has it. */
+[[nodiscard]] inline bool set_unnamed_member(OwnKeys& keys, std::string_view key,
+                                             const Value& value) {
+    return keys.replace(key, value);
+}
+[[nodiscard]] inline bool set_unnamed_member(const Shape*, std::string_view, const Value&) {
+    return false;
+}
+
+[[nodiscard]] inline const Shape*& shape_of(OwnKeys& keys) { return keys.shape(); }
+[[nodiscard]] inline const Shape*& shape_of(const Shape*& keys) { return keys; }
+
+/**
+ * Adds the keys `to` copies from `from`, but the `excluded` ones, with the
+ * values no field of `from` holds. `lacking`: the fields of `to` that the
+ * struct of `from` has none for, which such a value fills.
+ */
+template <typename To, typename From>
+void copy_keys(const js::Ref<To>& to, const js::Ref<From>& from,
+               std::initializer_list<std::string_view> excluded,
+               [[maybe_unused]] std::initializer_list<std::string_view> lacking) {
+    const auto listed = [](std::initializer_list<std::string_view> names, std::string_view key) {
+        return std::find(names.begin(), names.end(), key) != names.end();
+    };
+    if constexpr (std::is_same_v<decltype(from->keys_), OwnKeys>) {
+        add_keys(shape_of(to->keys_), *from->keys_.shape(), excluded);
+        for (const auto& [key, value] : from->keys_.unnamed()) {
+            if (listed(excluded, key))
+                continue;
+            if (listed(lacking, key)) {
+                if constexpr (requires { native_set(to, key, value); })
+                    native_set(to, key, value);
+                else
+                    throw Unsupported("A spread gives the field '" + key +
+                                      "', which its type does not name.");
+            } else if constexpr (std::is_same_v<decltype(to->keys_), OwnKeys>)
+                to->keys_.hold(key, value);
+        }
+    } else
+        add_keys(shape_of(to->keys_), *from->keys_, excluded);
 }
 
 // ── internal slots: collections, typed arrays, buffers, iterators ─────
@@ -9901,38 +10008,13 @@ inline void with_optional_abort_signal(const Value& options, Add&& add, Remove&&
                : js::math_extreme_in<false, double>(values, number);
 }
 
-/** `Math.hypot(...values)`: IEEE-754 scaled Euclidean norm of ToNumber arguments. */
+/** `Math.hypot(...values)` of dynamic values: each ToNumber, in order (`js::hypot_js`). */
 [[nodiscard]] inline double math_hypot(const Array<Value>& values) {
-    double max_abs = 0.0;
-    bool has_inf = false;
-    bool has_nan = false;
-    std::vector<double> nums;
-    nums.reserve(values.size());
-    for (const auto& item : values) {
-        const double x = to_number(item);
-        if (std::isinf(x))
-            has_inf = true;
-        else if (std::isnan(x))
-            has_nan = true;
-        else {
-            const double a = std::abs(x);
-            if (a > max_abs)
-                max_abs = a;
-            nums.push_back(a);
-        }
-    }
-    if (has_inf)
-        return std::numeric_limits<double>::infinity();
-    if (has_nan)
-        return std::numeric_limits<double>::quiet_NaN();
-    if (max_abs == 0.0)
-        return 0.0;
-    double sum = 0.0;
-    for (const double a : nums) {
-        const double scaled = a / max_abs;
-        sum += scaled * scaled;
-    }
-    return max_abs * std::sqrt(sum);
+    std::vector<double> numbers;
+    numbers.reserve(values.size());
+    for (const auto& value : values)
+        numbers.push_back(to_number(value));
+    return js::hypot_js(numbers);
 }
 
 /** `Math.max(...values)` (`Math.min` without `max`) of a native number array (`js::math_extreme`). */
@@ -11571,19 +11653,65 @@ template <typename T>
 inline constexpr bool is_never_absent<js::Ref<T>> = true;
 } // namespace detail
 
-/** The keys of a document's object, or of one held dynamically, in order (a native struct's `keys_`). */
-template <typename Source> [[nodiscard]] const Shape& document_shape(const Source& source) {
-    Array<std::string> keys;
-    if constexpr (std::is_same_v<Source, Value>)
-        keys = key_names(source);
-    else
-        detail::document_entries(source,
-                                 [&](const std::string& key, const auto&) { keys.push_back(key); });
-    const std::vector<std::string_view> names(keys.begin(), keys.end());
-    return Shape::literal(names);
+/**
+ * Adds the keys of a document's object, or of one held dynamically, but the
+ * `excluded` ones, to those a native object keeps, in order, with the values
+ * of the ones none of its `fields` holds.
+ */
+template <typename Keys, typename Source>
+void add_document_keys(Keys& keys, const Source& source,
+                       [[maybe_unused]] std::initializer_list<std::string_view> fields,
+                       std::initializer_list<std::string_view> excluded = {}) {
+    const auto held = [&](std::string_view key) {
+        return std::is_same_v<Keys, OwnKeys> &&
+               std::find(fields.begin(), fields.end(), key) == fields.end() &&
+               std::find(excluded.begin(), excluded.end(), key) == excluded.end();
+    };
+    std::vector<std::pair<std::string, Value>> unnamed;
+    Array<std::string> names;
+    if constexpr (std::is_same_v<Source, Value>) {
+        names = key_names(source);
+        for (const auto& key : names)
+            if (held(key))
+                unnamed.emplace_back(key, get(source, key));
+    } else
+        detail::document_entries(source, [&](const std::string& key, const auto& value) {
+            names.push_back(key);
+            if (held(key))
+                unnamed.emplace_back(key, detail::document_value(value));
+        });
+    const std::vector<std::string_view> views(names.begin(), names.end());
+    add_keys(shape_of(keys), Shape::literal(views), excluded);
+    if constexpr (std::is_same_v<Keys, OwnKeys>)
+        for (auto& [key, value] : unnamed)
+            keys.hold(std::move(key), std::move(value));
 }
 
 namespace detail {
+/** An array or an object of data as the one of a place's several kinds it fits. */
+template <typename... Each>
+[[nodiscard]] std::variant<Each...> read_alternative(const Value& source, const char* site,
+                                                     std::type_identity<std::variant<Each...>>) {
+    std::optional<std::variant<Each...>> found;
+    std::size_t fitting = 0;
+    const auto consider = [&]<typename T>(std::type_identity<T>) {
+        if constexpr (is_native_array<T> || is_native_dictionary<T> ||
+                      requires(const T& object) { read_fields(object, source); }) {
+            // A list is one of the kind's lists before a tuple.
+            constexpr bool lists = (is_native_array<Each> || ...);
+            const bool fits =
+                document_array(source) ? is_native_array<T> || !lists : document_fits<T>(source);
+            if (fits && fitting++ == 0)
+                found.emplace(std::in_place_type<T>, read_document<T>(source, site));
+        }
+    };
+    (consider(std::type_identity<Each>{}), ...);
+    if (fitting != 1)
+        document_error(document_type(source),
+                       fitting == 0 ? "one of kinds it is none of" : "one of several kinds it fits",
+                       site);
+    return *std::move(found);
+}
 template <typename T, typename Source>
 void append_elements(js::Array<T>& made, const js::Array<Source>& values, const char* site) {
     made.reserve(values.size());
@@ -11665,9 +11793,12 @@ template <typename T, typename Source>
             if (detail::document_absence(source))
                 return T();
         detail::document_error(detail::document_type(source), "an object", site);
-    } else if constexpr (js::detail::is_variant_v<T> && !std::is_same_v<Source, Value>)
-        return read_document<T>(detail::document_value(source), site);
-    else {
+    } else if constexpr (js::detail::is_variant_v<T>) {
+        if constexpr (!std::is_same_v<Source, Value>)
+            return read_document<T>(detail::document_value(source), site);
+        else
+            return detail::read_alternative(source, site, std::type_identity<T>{});
+    } else {
         // A place no data fills (a function's, a map's): none, where it is not given.
         if constexpr (std::is_default_constructible_v<T>)
             if (detail::document_absent(source))
@@ -11706,17 +11837,29 @@ template <typename T> [[nodiscard]] T read_native(const Value& value, const char
     return detail::from_json(js::json_parse(text));
 }
 
-/** `JSON.stringify(value, null, indent)` of plain data, what is serialized of it first (`json_input`). */
-[[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
+/**
+ * `JSON.stringify(value, null, indent)` of plain data, what is serialized of
+ * it first (`json_input`): none for undefined and a function.
+ */
+[[nodiscard]] inline std::optional<std::string> json_stringify_optional(const Value& value,
+                                                                        double indent = 0) {
     const Value input = detail::json_input(value, [] { return std::string(); });
     if (input.is<Undefined>() || input.is<Function>())
-        throw Unsupported(
-            "JSON.stringify of undefined or a function returns undefined, which a string "
-            "result does not hold.");
+        return std::nullopt;
     js::JsonWriter writer(static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
     std::vector<const void*> open;
     detail::json_value(writer, input, open);
     return writer.take();
+}
+
+/** `json_stringify_optional` of a value that is neither undefined nor a function. */
+[[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
+    auto text = json_stringify_optional(value, indent);
+    if (!text)
+        throw Unsupported(
+            "JSON.stringify of undefined or a function returns undefined, which a string "
+            "result does not hold.");
+    return std::move(*text);
 }
 
 /** Converts a native `bbl::js::JsonValue` to a dynamic `bbl::ir::Value`. */
@@ -11814,8 +11957,11 @@ json_native_entries(const js::JsonValue& json) {
     }
     return Value(std::move(out));
 }
-[[nodiscard]] inline std::string json_stringify_native(const js::JsonValue& json,
-                                                       double indent = 0) {
+/** `json_stringify_optional` of a parsed document's value. */
+[[nodiscard]] inline std::optional<std::string> json_stringify_native(const js::JsonValue& json,
+                                                                      double indent = 0) {
+    if (json.is_undefined() || json.is_callable())
+        return std::nullopt;
     return js::json_stringify(json, static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
 }
 [[nodiscard]] inline bool json_loose_equals(const js::JsonValue& left, const js::JsonValue& right) {

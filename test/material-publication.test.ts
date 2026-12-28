@@ -222,7 +222,9 @@ test("material output publication and captured draw identity follow source frame
     }[];
     const vector = (values: readonly number[]) =>
         `std::vector<unsigned>{${values.join(",")}}`;
-    const renderer = new RendererLowerer(context).lowerRenderPlan();
+    const renderer = new RendererLowerer(context).lowerRenderPlan({
+        picking: true,
+    });
     writeFileSync(resolve(directory, "renderer-plan.hpp"), renderer.header);
     const headers = resolve(directory, "include/bblite/upstream");
     mkdirSync(headers, { recursive: true });
@@ -247,6 +249,7 @@ test("material output publication and captured draw identity follow source frame
     namespace bbl::upstream {
     RenderItem bind_render_item(RenderItem item, const Engine& engine, MaterialHandle material) {
         item.material = material;
+        if (material.value == invalid_handle) return item;
         item.bucket = engine.materials.at(material.value).alpha_mode == MaterialAlphaMode::blend ? RenderBucket::alpha_blend : RenderBucket::opaque;
         return item;
     }
@@ -344,8 +347,32 @@ test("material output publication and captured draw identity follow source frame
         assert(material_ids(scenes[0]) == ${vector(sharedExpected[0]!)});
         assert(material_ids(scenes[1]) == ${vector(sharedExpected[1]!)});
     }
+    // A mesh without a material is the picker's, whether a task draws it or nothing does; one a
+    // task alone draws is not.
+    void picker_rows() {
+        Engine engine;
+        engine.materials.emplace_back();
+        engine.geometries.emplace_back();
+        engine.meshes.resize(4);
+        for (auto& mesh : engine.meshes) mesh.geometry = 0;
+        engine.meshes[0].material = MaterialHandle{0};
+        Scene scene; scene.engine = &engine; scene.state->source_material_publication = true;
+        scene.meshes = {MeshHandle{0}, MeshHandle{1}, MeshHandle{2}};
+        append_material_outputs(scene, {capture_material_output(scene, MeshHandle{0})});
+        auto& task = engine.frame_tasks.emplace_back();
+        task.kind = FrameTaskKind::render;
+        for (const unsigned mesh : {1u, 3u}) task.render_meshes.push_back({MeshHandle{mesh}, MaterialHandle{0}});
+        scene.state->tasks.push_back(TaskHandle{0});
+        const auto plan = upstream::build_render_plan(scene, engine);
+        std::vector<unsigned> members;
+        for (const auto& item : plan.items) if (item.scene_member) members.push_back(item.mesh.value);
+        assert(plan.items.size() == 4 && plan.scene_items().size() == 1);
+        assert((members == std::vector<unsigned>{0, 1, 2}));
+        assert(plan.draw_lists.opaque.commands.size() == 1);
+    }
     }
     int main() {
+        bbl::picker_rows();
     ${scenarios.map((scenario, i) => `bbl::integrated_phase(${scenario.kind.startsWith("first")}, ${scenario.kind.startsWith("gamma") || scenario.kind === "failure"}, ${scenario.kind.startsWith("thin")}, ${scenario.opaque}, ${scenario.direct}, ${scenario.kind.endsWith("cancel") ? 1 : scenario.kind === "first-changed" ? 2 : scenario.kind === "first-removed" ? 3 : scenario.kind === "first-disposed" ? 4 : 0}, ${scenario.kind === "failure"}, ${vector(cases[i]!.before)}, ${vector(cases[i]!.after)}, ${vector(cases[i]!.outputsBefore)}, ${vector(cases[i]!.outputsAfter)}, ${cases[i]!.failed});`).join("\n")}
         bbl::shared_scene_cancellation();
         std::cout << "${scenarios.length + 1} source/native publication phases passed\\n";

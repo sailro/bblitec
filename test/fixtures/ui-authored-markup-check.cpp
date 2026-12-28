@@ -23,10 +23,10 @@ int main() try {
         const auto& record = ui_element(engine, panel);
         check(record.inner_rml.empty(), "inner_rml empty");
         std::string tags;
-        for (const auto child : record.children)
+        for (const auto& child : record.children)
             tags += ui_element(engine, child).tag + ";";
         const auto find_by_class = [&](std::string_view cls) {
-            for (const auto child : record.children) {
+            for (const auto& child : record.children) {
                 const auto& rec = ui_element(engine, child);
                 if (const auto it = rec.attributes.find("class");
                     it != rec.attributes.end() && it->second == cls)

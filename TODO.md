@@ -11,3 +11,10 @@
 - [ ] iOS: qualify device bundles on hardware.
 - [ ] Linux/Vulkan: every registered scene within its thresholds against same-host browser references.
 - [ ] macOS/Metal: every registered scene within its thresholds against same-host browser references, fonts included, on an Apple Silicon host.
+- [ ] Hold a platform class as a constructor value (`GPUAdapter`), then keep a pending device request per adapter.
+- [ ] Release the `BBLITE_INPUT_REPLAY` entries already read once SDL reports that it no longer reads a text event's string.
+- [ ] Share one `JSON.stringify` writer between native and dynamic values.
+- [ ] Measure large style, text and object-copy workloads before batching style-observer retirement, narrowing text invalidation or bulk-inserting keys (`OwnKeys`).
+- [ ] Give the window and UI native fixtures a common host, then one runner for their element-lifetime checks (`test/fixtures/ui-let-go.hpp`).
+- [ ] Represent a hole in a native `number[]` written past its end.
+- [ ] Read the instance lanes a shader follows from parsed WGSL that keeps the program's names, not from patterns.

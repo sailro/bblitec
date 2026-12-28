@@ -11895,10 +11895,11 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * A KTX2 texture of an object URL, loaded in the window application:
-     * the URL's bytes select the chain generation transcoded from the same
-     * bytes in a packaged file (`object_url_ktx2_path`); the engine reach
-     * spells it whole (`realmTextureLoadCpp`), a promise of the texture.
+     * A KTX2 texture loaded in the window application: a packaged file, or
+     * an object URL, whose bytes select the chain generation transcoded
+     * from the same bytes in a packaged file (`object_url_ktx2_path`); the
+     * engine reach spells it whole (`realmLoadCpp`), a promise of the
+     * texture.
      */
     loadKtx2Texture2D: {
         features: ["texture:compressed", "texture:ktx2"],

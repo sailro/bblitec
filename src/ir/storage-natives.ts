@@ -11,6 +11,7 @@ import {
     type Absent,
 } from "../compiler/type-facts.js";
 import {
+    assertedPresent,
     classMethod,
     EQUALITY_OPERATORS,
     type IrArgument,
@@ -705,12 +706,13 @@ export function analyzeNativeAllocations(
         if (type) elementPlaceTypes.set(site.element, type);
     }
     /**
-     * What a type parameter's bound says of the objects it stands for:
-     * itself, where the bound requires no more than one property of them,
+     * What the bound of a type an instantiation decides (`T`, `Awaited<T>`,
+     * `T[K]`) says of the objects it stands for: the type itself, where the bound requires no more than one property of them,
      * which objects of any type may share (an id).
      */
     const boundOf = (type: ts.Type): ts.Type => {
-        if ((type.flags & ts.TypeFlags.TypeParameter) === 0) return type;
+        if ((type.flags & ts.TypeFlags.InstantiableNonPrimitive) === 0)
+            return type;
         const bound = checker.getBaseConstraintOfType(type);
         return bound &&
             presentMembers(bound).every(
@@ -1350,6 +1352,9 @@ export function analyzeNativeAllocations(
         });
     };
     const spreadSurelySets = (expr: IrExpression, name: string): boolean => {
+        // One asserted present (`...found!`) may be absent, and then sets none.
+        if (expr.kind === "view" && assertedPresent(expr))
+            return spreadSurelySets(expr.value, name);
         const raw = unview(expr);
         if (isNoOpSpreadSource(raw)) return false;
         if (raw.kind === "conditional")
@@ -3598,7 +3603,7 @@ export function analyzeNativeAllocations(
                         (part.type.flags &
                             (ts.TypeFlags.Any |
                                 ts.TypeFlags.Unknown |
-                                ts.TypeFlags.TypeParameter)) !==
+                                ts.TypeFlags.InstantiableNonPrimitive)) !==
                             0
                     )
                         unspelled = ["a value held dynamically", part];
@@ -4307,6 +4312,8 @@ export function analyzeNativeAllocations(
             for (const each of inner.expressions) markDiscarded(each);
     };
     const usedReturnFunctions = new Set<IrFunction>();
+    // The calls of a function a value holds, native or not.
+    const heldCalls: [call: IrExpression, called: IrExpression][] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -4316,6 +4323,8 @@ export function analyzeNativeAllocations(
                 else if (value.kind === "sequence")
                     for (let i = 0; i < value.expressions.length - 1; ++i)
                         markDiscarded(value.expressions[i]);
+                else if (value.kind === "call" && value.callee.kind === "value")
+                    heldCalls.push([value, value.callee.value]);
                 else if (
                     value.kind === "call" &&
                     value.callee.kind === "intrinsic"
@@ -4342,6 +4351,10 @@ export function analyzeNativeAllocations(
     for (const [closureCall, fns] of closureValueCalls)
         if (!discardedExpressions.has(closureCall))
             for (const fn of fns) usedReturnFunctions.add(fn);
+    for (const [call, called] of heldCalls)
+        if (!discardedExpressions.has(call))
+            for (const held of holds(called))
+                if (isFunction(held)) usedReturnFunctions.add(held);
     for (const [call, callback] of callbackCalls)
         if (
             call.callee.kind !== "intrinsic" ||
@@ -5371,6 +5384,7 @@ export function analyzeNativeAllocations(
             new Set(holds(source).filter(isLayout).map(find));
         for (const [{ layout: target }, branches, member] of spreads) {
             const whole = member.value;
+            const named = new Set(fieldsOf(target));
             for (const source of branches) {
                 const sources = holds(source);
                 // An object held dynamically gives each field by its name,
@@ -5379,23 +5393,35 @@ export function analyzeNativeAllocations(
                 const other = sources.find(
                     (each) => !isLayout(each) && !isJsonSite(each),
                 );
+                // A copy of what a type tells nothing of has its fields
+                // under no name of the literal's.
+                const unnamed = sources
+                    .filter(isLayout)
+                    .flatMap(fieldsOf)
+                    .find(
+                        (name) =>
+                            !leavesOut(member, name) &&
+                            !named.has(getterProperty(name) ?? name),
+                    );
                 const why =
                     sources.length === 0 || untracked(source)
                         ? "a value the analysis does not follow"
                         : other
                           ? describeAllocation(other)
-                          : !isDynamicSource(source) &&
-                              !sources.some(isJsonSite)
-                            ? undefined
-                            : tellsNoFields(checker, source.type)
-                              ? "an object known at run time alone whose type names no fields"
-                              : sources.some(
-                                      (each) =>
-                                          isLayout(each) &&
-                                          each.kind !== "literal",
-                                  )
-                                ? "an instance held dynamically"
-                                : undefined;
+                          : unnamed !== undefined
+                            ? `an object whose field ${unnamed} the literal does not name`
+                            : !isDynamicSource(source) &&
+                                !sources.some(isJsonSite)
+                              ? undefined
+                              : tellsNoFields(checker, source.type)
+                                ? "an object known at run time alone whose type names no fields"
+                                : sources.some(
+                                        (each) =>
+                                            isLayout(each) &&
+                                            each.kind !== "literal",
+                                    )
+                                  ? "an instance held dynamically"
+                                  : undefined;
                 if (why)
                     escape(
                         target,
@@ -5893,6 +5919,7 @@ export function analyzeNativeAllocations(
             holds,
             members,
             fieldNames,
+            readsLacked: flow.readsLacked,
             lacked,
             givenUndefined,
         });

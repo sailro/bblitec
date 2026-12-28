@@ -1,5 +1,10 @@
 import ts from "typescript";
-import { spreadLanes, absentOf, type Absent } from "../compiler/type-facts.js";
+import {
+    spreadLanes,
+    absentOf,
+    mayStringifyNothing,
+    type Absent,
+} from "../compiler/type-facts.js";
 import { site } from "./print.js";
 import type {
     IrExpression,
@@ -446,9 +451,7 @@ export function analyzeStorage(
                         return {
                             name: slot.name,
                             ...(unset ? { unset: true as const } : {}),
-                            ...(unset &&
-                            slot.kind === "value" &&
-                            slot.stores.length === 0
+                            ...(slot.kind === "value" && slot.neverSet
                                 ? { neverSet: true as const }
                                 : {}),
                             ...(natives.fixed(groupLayouts, slot.name)
@@ -512,16 +515,7 @@ export function analyzeStorage(
         closedMethodTargets: (call) => natives.closedMethodCalls.get(call),
         fieldFunctions: (call) =>
             call.kind === "call" && call.callee.kind === "method"
-                ? (nodes.get(call.callee.receiver)?.values ?? []).flatMap(
-                      (each) =>
-                          isLayout(each)
-                              ? (
-                                    fields.get(
-                                        `${each.id}.${(call.callee as { name: string }).name}`,
-                                    )?.values ?? []
-                                ).filter(isFunction)
-                              : [],
-                  )
+                ? flow.fieldFunctions(call.callee.receiver, call.callee.name)
                 : [],
         receiver: (fn) => {
             const place = natives.groups.has(fn)
@@ -609,12 +603,17 @@ export function analyzeStorage(
         },
         taken: (args) => natives.taken.get(args),
         parametersOf: (value) => {
-            const place = nodes.get(value);
-            const functions = place?.values.filter(isFunction) ?? [];
-            return !place || place.unknown || functions.length === 0
+            const functions = flow.valueFunctions(value);
+            return nodes.get(value)?.unknown || functions.length === 0
                 ? undefined
                 : Math.max(...functions.map((fn) => fn.parameters.length));
         },
+        functionsTaking: (value) =>
+            flow
+                .valueFunctions(value)
+                .filter((each) => each.parameters.length > 0),
+        stringifiesNothing: (value) => mayStringifyNothing(checker, value.type),
+        readsLacked: flow.readsLacked,
         lacksField: (value, name) =>
             (storedNode(value)?.values ?? []).every(
                 (each) => isLayout(each) && !fields.has(`${each.id}.${name}`),

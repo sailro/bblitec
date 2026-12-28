@@ -67,3 +67,18 @@ const first: (Opts | null)[] = [
 ];
 const present = [first[0] ?? { gain: 8 }, first[1]!];
 console.log(present.map((o) => o.gain).join());
+// An index past the list's end takes the default a logical assignment gives it, and grows the list.
+const rows: number[][] = [];
+for (const range of [{ row: 1, from: 0, len: 2 }, { row: 1, from: 2, len: 1 }, { row: 3, from: 0, len: 1 }]) {
+    const keys = (rows[range.row] ??= []);
+    for (let i = range.from; i < range.from + range.len; i++) keys[i] = i + 10 * range.row;
+}
+console.log(rows.length, rows[1]!.join(), rows[3]!.join(), rows[2]?.[0] ?? 0);
+const names: string[] = [];
+names[0] ||= "zero";
+names[0] ||= "other";
+names[1] ??= "one";
+const marks: Opts[] = [];
+(marks[0] ??= { gain: 5 }).label = "made";
+(marks[0] ??= { gain: 6 }).offset = [1, 2];
+console.log(names.join(), marks.length, marks[0]!.gain, marks[0]!.label, marks[0]!.offset?.join());

@@ -565,7 +565,7 @@ struct RetainedUiSelectorTree {
     std::optional<Node> focused{};
     /** Hover and active are the projection's: an SVG shape, drawn in its root's markup, has none. */
     bool pointer_states = true;
-    static constexpr Node document{invalid_handle - 1};
+    static constexpr Node document{invalid_handle - 1, 0};
     bool root(Node node) const { return node == engine.ui_document_roots.html; }
     bool valid(Node node) const {
         return node == document || node.value < engine.ui_elements.size();
@@ -590,7 +590,7 @@ struct RetainedUiSelectorTree {
         if (node == document)
             return {};
         const auto& record = ui_element(engine, node);
-        return record.attached_to_root ? document : record.parent;
+        return record.attached_to_root ? document : Node{record.parent};
     }
     std::size_t child_count(Node node) const {
         if (node == document)
@@ -1102,8 +1102,10 @@ struct UiCachedCanvasDraw {
     Rml::CompiledGeometryHandle geometry{};
     Rml::Geometry text_geometry;
     Rml::Texture text_texture;
+    /** A text's face, which owns its texture, and the face's version that made it. */
+    Rml::FontFaceHandle text_face;
+    int text_face_version = 0;
     std::size_t source_draw_index = 0;
-    bool is_text = false;
     bool is_blit = false;
     bool nearest_sampling = false;
 };
@@ -1116,6 +1118,28 @@ struct UiCachedCanvasState {
     double scale_x = 0.0;
     double scale_y = 0.0;
     std::vector<UiCachedCanvasDraw> draws;
+
+    /** Whether each text's face still has the texture its geometry reads. */
+    [[nodiscard]] bool texts_current() const {
+        return std::all_of(draws.begin(), draws.end(), [](const UiCachedCanvasDraw& draw) {
+            return !draw.text_face || Rml::GetFontEngineInterface()->GetVersion(draw.text_face) ==
+                                          draw.text_face_version;
+        });
+    }
+};
+
+/** The children a projection last saw: names, which keep none of the elements. */
+struct ProjectedChildren : std::vector<UiElementHandle> {
+    ProjectedChildren() = default;
+    ProjectedChildren(const std::vector<UiElementRef>& children)
+        : std::vector<UiElementHandle>(children.begin(), children.end()) {}
+    ProjectedChildren& operator=(const std::vector<UiElementRef>& children) {
+        assign(children.begin(), children.end());
+        return *this;
+    }
+    [[nodiscard]] bool operator==(const std::vector<UiElementRef>& children) const {
+        return std::equal(begin(), end(), children.begin(), children.end());
+    }
 };
 
 struct ProjectedUiElement {
@@ -1152,7 +1176,7 @@ struct ProjectedUiElement {
     double cached_transform_origin_vp_h = -1.0;
     double cached_transform_origin_font = -1.0;
     UiElementHandle parent{};
-    std::vector<UiElementHandle> child_order;
+    ProjectedChildren child_order;
     std::string intrinsic_min_width;
     std::optional<float> form_spacing;
     bool text_wrapped = false;
@@ -1768,6 +1792,11 @@ struct UiRmlRuntime {
 
     bool update_density_ratio();
 
+    /** A window point in the context's pixels, the drawable's; a CSS pixel has `density_ratio`. */
+    Rml::Vector2f context_point(float x, float y) const {
+        return Rml::Vector2f{x, y} * SDL_GetWindowPixelDensity(window);
+    }
+
     /**
      * The insets env() reads: the page viewport's (`Engine::ui_page_viewport`) under
      * `viewport-fit=cover`, none otherwise (the page's viewport is then the safe rectangle).
@@ -1821,7 +1850,7 @@ struct UiRmlRuntime {
             const auto& record = handle_at(engine.ui_elements, handle);
             if (record.tag == "style")
                 callback(handle.value, record);
-            for (const auto child : record.children)
+            for (const auto& child : record.children)
                 self(self, child);
         };
         for (const UiElementHandle handle : engine.ui_root_children) {
@@ -2199,13 +2228,13 @@ struct UiRmlRuntime {
 
     bool has_pointer_listeners(UiElementHandle handle, const UiElementRecord& record) const;
 
-    void set_projected_element(std::uint32_t index, Rml::Element* raw, std::string_view tag) {
-        auto& projected = projected_elements[index];
+    void set_projected_element(UiElementHandle handle, Rml::Element* raw, std::string_view tag) {
+        auto& projected = projected_elements[handle.value];
         if (projected.element && projected.element != raw)
             event_targets.erase(projected.element);
         projected.element = raw;
         if (raw && tag != "#text")
-            event_targets[raw] = DomEventTarget::node(index);
+            event_targets[raw] = DomEventTarget::node(handle);
     }
 
     void release_projected_canvas_cache(ProjectedUiElement& projected) {
@@ -2555,7 +2584,7 @@ struct UiRmlRuntime {
     };
     std::vector<PercentageSvgViewport> percentage_viewport_svg_elements;
     std::vector<std::uint32_t> projected_root_order;
-    std::vector<UiElementHandle> projected_root_children;
+    ProjectedChildren projected_root_children;
     bool inline_touched_intrinsic = false;
     bool inline_touched_layout = false;
     bool inline_touched_transform = false;

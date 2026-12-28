@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bblite/js_gc.hpp>
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -11,6 +13,10 @@
 namespace bbl {
 
 struct Engine;
+struct UiElementHandle;
+template <typename Table> struct RecordLease;
+struct UiElementLeaseTable;
+using UiElementLease = RecordLease<UiElementLeaseTable>;
 
 enum class DomEventTargetKind { Window, Document, Canvas, Element };
 
@@ -18,11 +24,14 @@ enum class DomEventTargetKind { Window, Document, Canvas, Element };
 struct DomEventTarget {
     DomEventTargetKind kind = DomEventTargetKind::Window;
     std::uint32_t element = 0;
+    /** The element's, which tells it from a later one in its slot. */
+    std::uint32_t generation = 0;
     static DomEventTarget window() { return {}; }
-    static DomEventTarget document() { return {DomEventTargetKind::Document, {}}; }
-    static DomEventTarget canvas() { return {DomEventTargetKind::Canvas, {}}; }
-    static DomEventTarget node(std::uint32_t element) {
-        return {DomEventTargetKind::Element, element};
+    static DomEventTarget document() { return {DomEventTargetKind::Document, {}, {}}; }
+    static DomEventTarget canvas() { return {DomEventTargetKind::Canvas, {}, {}}; }
+    /** The element a `UiElementHandle` names. */
+    template <typename Handle> static DomEventTarget node(const Handle& element) {
+        return {DomEventTargetKind::Element, element.value, element.generation};
     }
     [[nodiscard]] bool operator==(const DomEventTarget&) const = default;
 };
@@ -43,6 +52,9 @@ struct DomEventTargetValue {
     Engine* engine = nullptr;
     DomEventTarget target{};
     std::weak_ptr<const int> owner_lifetime;
+    /** Keeps an element target, as the program's other references do. */
+    std::shared_ptr<const UiElementLease> element;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(element); }
     [[nodiscard]] bool operator==(const DomEventTargetValue& other) const {
         return engine == other.engine && target == other.target &&
                !owner_lifetime.owner_before(other.owner_lifetime) &&
@@ -80,6 +92,9 @@ struct DomEventState {
      * once the dispatch ends (`Event.target`), while that realm lives. */
     Engine* owner_engine = nullptr;
     std::weak_ptr<const int> owner_lifetime;
+    /** Keeps an element target from its dispatch on, as long as the program keeps the event. */
+    std::shared_ptr<const UiElementLease> target_lease;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(target_lease); }
 
     [[nodiscard]] DomEventTarget exposed_target() const { return target_override.value_or(target); }
     void stop_propagation() noexcept { propagation_stopped = true; }
@@ -104,12 +119,16 @@ inline DomEventClock& dom_event_clock() {
     return clock;
 }
 
-/** The dispatch state of an event created now. */
-[[nodiscard]] inline std::shared_ptr<DomEventState> new_dom_event_state() {
-    auto state = std::make_shared<DomEventState>();
+/** Stamps the state of an event created now. */
+[[nodiscard]] inline std::shared_ptr<DomEventState>
+stamped_event_state(std::shared_ptr<DomEventState> state) {
     if (const DomEventClock clock = dom_event_clock())
         state->time_stamp = clock();
     return state;
+}
+/** The dispatch state of an event the program creates: a node of its realm's collector. */
+[[nodiscard]] inline std::shared_ptr<DomEventState> new_dom_event_state() {
+    return stamped_event_state(js::make_gc_shared<DomEventState>());
 }
 
 template <typename Event> DomEventState& dom_event_state(const Event& event) {
@@ -150,6 +169,7 @@ private:
 struct PlatformEventFlags {
     mutable SharedEventFlag default_prevented;
     std::shared_ptr<DomEventState> dom{};
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(dom); }
 
     void prevent_default() const noexcept {
         if (dom && !dom->can_prevent_default())

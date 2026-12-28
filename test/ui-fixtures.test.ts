@@ -59,6 +59,7 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-box-shadow-animation",
         "ui-canvas-rectangle",
         "ui-canvas-stacking",
+        "ui-canvas-text",
         "ui-checkbox",
         "ui-color-input",
         "ui-colour-interpolation",
@@ -80,6 +81,7 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-media-motion",
         "ui-presentation",
         "ui-range-parts",
+        "ui-shrink-to-fit",
         "ui-wrap",
     ];
     await runRmlUiFixtures(

@@ -79,7 +79,7 @@ int main() try {
         const auto centred = ui_create_element(engine, "div");
         ui_set_attribute(engine, centred, "style",
                          "position:absolute;top:0;width:64px;height:10px;left:calc(50% - 32px);");
-        for (const auto child : {fill, capped, centred})
+        for (const auto& child : {fill, capped, centred})
             ui_append_child(engine, box, child);
         ui_append_to_root(engine, box);
         pal::UiRmlRuntime runtime(engine, window, 1280, 720);

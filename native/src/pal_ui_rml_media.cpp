@@ -16,13 +16,13 @@ namespace bbl {
 namespace {
 /**
  * HTML's image request completion: a task fires `load` at a decoded image, else `error`; an
- * aborted request (its src changed again) fires neither, nor does one whose element or realm
- * is gone when the task runs.
+ * aborted request (its src changed again) fires neither, nor does one whose realm is gone when
+ * the task runs. A request that has an event to fire keeps its element until then.
  */
-void queue_image_event(Engine& engine, UiElementHandle element,
+void queue_image_event(Engine& engine, UiElementRef element,
                        std::shared_ptr<UiImageRequest> request) {
     pal::EventLoop::current().post(
-        [weak = WeakEngine(engine), element, request = std::move(request)] {
+        [weak = WeakEngine(engine), element = std::move(element), request = std::move(request)] {
             Engine* const live = weak.try_get();
             if (live && !request->invalidated) {
                 if (const auto* record = handle_find(live->ui_elements, element);
@@ -123,7 +123,7 @@ void settle_image_decode(Engine& engine, UiImageRequest& request) {
  * when a read of the image's state finds it pending (`settled_image_request`). Jobs complete
  * in start order, so images whose src was written in an order fire `load` or `error` in it.
  */
-void start_image_decode(Engine& engine, UiElementHandle element,
+void start_image_decode(Engine& engine, UiElementRef element,
                         std::shared_ptr<UiImageRequest> request, bool notifies,
                         ImageSourceBytes located) {
     std::packaged_task<std::pair<int, int>()> decode([located = std::move(located)]() mutable {
@@ -131,27 +131,26 @@ void start_image_decode(Engine& engine, UiElementHandle element,
         return std::pair<int, int>{image.width, image.height};
     });
     request->pending_size = decode.get_future().share();
-    pal::start_native_job(
-        [decode = std::move(decode)]() mutable { decode(); },
-        [weak = WeakEngine(engine), element, request, notifies](pal::NativeWork<void>& job) {
-            job.get();
-            // The realm may be gone since the decode started.
-            Engine* const live = weak.try_get();
-            if (live)
-                settle_image_decode(*live, *request);
-            // The promises left are those of a request that never completes:
-            // its src aborted it, or its realm is gone.
-            for (const auto& result : std::exchange(request->pending_decodes, {}))
-                settle_image_decode_promise(*request, result);
-            // No decode is pending any more: a later `decode()` settles at once.
-            request->pending_size = {};
-            if (!live || !notifies)
-                return;
-            // The element may be gone too, and its slot another's.
-            if (const auto* record = handle_find(live->ui_elements, element);
-                record && !record->retired && record->image_request == request)
-                queue_image_event(*live, element, request);
-        });
+    pal::start_native_job([decode = std::move(decode)]() mutable { decode(); },
+                          [weak = WeakEngine(engine), element = std::move(element), request,
+                           notifies](pal::NativeWork<void>& job) {
+                              job.get();
+                              // The realm may be gone since the decode started.
+                              Engine* const live = weak.try_get();
+                              if (live)
+                                  settle_image_decode(*live, *request);
+                              // The promises left are those of a request that never completes:
+                              // its src aborted it, or its realm is gone.
+                              for (const auto& result : std::exchange(request->pending_decodes, {}))
+                                  settle_image_decode_promise(*request, result);
+                              // No decode is pending any more: a later `decode()` settles at once.
+                              request->pending_size = {};
+                              if (!live || !notifies)
+                                  return;
+                              if (const auto* record = handle_find(live->ui_elements, element);
+                                  record && !record->retired && record->image_request == request)
+                                  queue_image_event(*live, element, request);
+                          });
 }
 #endif
 } // namespace
@@ -171,9 +170,11 @@ std::shared_ptr<UiImageRequest> image_request(Engine& engine, UiElementHandle el
         // An empty source is a broken request at once.
         request->complete = true;
         if (notifies)
-            queue_image_event(engine, element, request);
+            queue_image_event(engine, ui_element_ref(engine, element), request);
     } else
-        pal::EventLoop::current().queue_microtask([&engine, element, request, notifies] {
+        pal::EventLoop::current().queue_microtask([&engine,
+                                                   element = ui_element_ref(engine, element),
+                                                   request, notifies] {
             if (request->invalidated)
                 return;
             try {
@@ -313,18 +314,17 @@ void select_media_resource(Engine& engine, UiElementHandle element, bool playing
         !record.attributes.contains("autoplay"))
         return;
     state.selecting = true;
-    pal::EventLoop::current().post([&engine, element, load = state.load] {
-        if (element.value >= engine.ui_elements.size())
-            return;
-        const auto media = ui_element(engine, element).media;
-        if (!media || media->load != load)
-            return;
-        media->selecting = false;
-        media->failed = true;
-        fire_element_event(engine, element, "error");
-        pal::reject_media_plays(std::exchange(media->pending_plays, {}),
-                                pal::media_no_supported_sources);
-    });
+    pal::EventLoop::current().post(
+        [&engine, element = ui_element_ref(engine, element), load = state.load] {
+            const auto media = ui_element(engine, element).media;
+            if (!media || media->load != load)
+                return;
+            media->selecting = false;
+            media->failed = true;
+            fire_element_event(engine, element, "error");
+            pal::reject_media_plays(std::exchange(media->pending_plays, {}),
+                                    pal::media_no_supported_sources);
+        });
 }
 #endif
 
@@ -405,7 +405,7 @@ void mark_canvas_changed(Engine& engine, UiElementRecord::CanvasState& canvas) {
 
 } // namespace
 
-UiElementHandle ui_primary_canvas(Engine& engine, std::string_view id) {
+UiElementRef ui_primary_canvas(Engine& engine, std::string_view id) {
     if (engine.primary_canvas.value < engine.ui_elements.size()) {
         return engine.primary_canvas;
     }
@@ -736,7 +736,8 @@ canvas_image_bitmap(Engine& engine, const std::string& source) {
 std::optional<pal::CanvasImageSource> canvas_image_source(Engine& engine, UiElementHandle source) {
     const auto& record = ui_element(engine, source);
     if (record.canvas)
-        return pal::CanvasImageSource{source, nullptr, record.canvas->width, record.canvas->height};
+        return pal::CanvasImageSource{ui_element_ref(engine, source), nullptr, record.canvas->width,
+                                      record.canvas->height};
     if (record.tag != "img")
         throw std::runtime_error("Canvas2D drawImage requires an image or canvas source.");
 #if BBLITE_WORKERS
@@ -1194,8 +1195,9 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
         const bool hit = cache.valid && cache.draw_revision == record.canvas->draw_revision &&
                          cache.canvas_width == record.canvas->width &&
                          cache.canvas_height == record.canvas->height && cache.scale_x == scale_x &&
-                         cache.scale_y == scale_y;
-        if (!hit) {
+                         cache.scale_y == scale_y && cache.texts_current();
+        // A text can add glyphs to a face an earlier one read; the next pass finds them all.
+        for (bool current = hit; !current; current = cache.texts_current()) {
             release_projected_canvas_cache(*projected);
             cache.draws.reserve(record.canvas->draws.size());
             for (std::size_t draw_index = 0; draw_index < record.canvas->draws.size();
@@ -1235,7 +1237,7 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
             cache.valid = true;
         }
         for (auto& cached : cache.draws) {
-            if (cached.is_text) {
+            if (cached.text_face) {
                 cached.text_geometry.Render(offset, cached.text_texture);
                 continue;
             }
@@ -1324,6 +1326,7 @@ bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& 
 
     const auto render_text = [&](Rml::Vector2f position, Rml::ColourbPremultiplied color) {
         Rml::TexturedMeshList meshes;
+        const int version = fonts->GetVersion(face);
         fonts->GenerateString(render_manager, face, {}, draw.text, position, color, 1.0f, shaping,
                               meshes);
         for (Rml::TexturedMesh& textured_mesh : meshes) {
@@ -1333,7 +1336,8 @@ bool UiRmlRuntime::render_canvas_text(const UiElementRecord::CanvasDrawCommand& 
                 cached.text_geometry = std::move(geometry);
                 cached.text_texture = textured_mesh.texture;
                 cached.source_draw_index = source_draw_index;
-                cached.is_text = true;
+                cached.text_face = face;
+                cached.text_face_version = version;
                 cache_out->push_back(std::move(cached));
             } else {
                 geometry.Render({}, textured_mesh.texture);

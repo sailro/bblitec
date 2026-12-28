@@ -43,7 +43,7 @@ void check_hidden_hud(SDL_Window* window) {
     assert(record().draws.empty());
     ui_set_boolean_attribute(engine, hud, "hidden", false);
     const auto& frame = record();
-    for (const auto handle : {counter, score}) {
+    for (const auto& handle : {counter, score}) {
         auto* raw = runtime.projected_elements.at(handle.value).element;
         auto* text = dynamic_cast<Rml::ElementText*>(raw->GetChild(0));
         assert(text && text->GetFontFaceHandle());
@@ -214,7 +214,7 @@ int main() {
             const auto point = box->GetAbsoluteOffset(Rml::BoxArea::Content) + size * 0.5f;
             assert(size.x > 0 && size.y > 0);
             auto* hit = runtime.context->GetElementAtPoint(point);
-            assert(runtime.event_path(hit).front() == DomEventTarget::node(label.value));
+            assert(runtime.event_path(hit).front() == DomEventTarget::node(label));
         };
         check();
         const auto sibling = ui_create_element(engine, "div");

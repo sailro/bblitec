@@ -99,7 +99,8 @@ int main(int argc, char** argv) {
     require(first.slot != second.slot || first.generation != second.generation,
             "object URL identity");
 
-    const bbl::UiElementHandle anchor_handle{static_cast<std::uint32_t>(engine.ui_elements.size())};
+    const bbl::UiElementHandle anchor_handle{static_cast<std::uint32_t>(engine.ui_elements.size()),
+                                             0};
     bbl::UiElementRecord anchor;
     anchor.tag = "a";
     anchor.download_url = first;
@@ -155,7 +156,8 @@ int main(int argc, char** argv) {
     require(!engine.object_urls[named.slot].active, "revocation by the URL's string");
     bbl::js::revoke_object_url(engine, std::string_view(named_text));
 
-    const bbl::UiElementHandle input_handle{static_cast<std::uint32_t>(engine.ui_elements.size())};
+    const bbl::UiElementHandle input_handle{static_cast<std::uint32_t>(engine.ui_elements.size()),
+                                            0};
     bbl::UiElementRecord input;
     input.tag = "input";
     input.file_input = true;
@@ -184,7 +186,7 @@ int main(int argc, char** argv) {
     engine.ui_elements.push_back(std::move(input));
     int changes = 0;
     std::string shared_events;
-    bbl::on_dom_pointer(engine, bbl::DomEventTarget::node(input_handle.value), "input", 900,
+    bbl::on_dom_pointer(engine, bbl::DomEventTarget::node(input_handle), "input", 900,
                         [&](const bbl::PlatformMouseEvent& event) {
                             require(event.dom->trusted && !event.dom->cancelable &&
                                         event.dom->composed,
@@ -193,7 +195,7 @@ int main(int argc, char** argv) {
                                     "selected file precedes input callback");
                             shared_events += "I";
                         });
-    bbl::on_dom_pointer(engine, bbl::DomEventTarget::node(input_handle.value), "change", 901,
+    bbl::on_dom_pointer(engine, bbl::DomEventTarget::node(input_handle), "change", 901,
                         [&](const bbl::PlatformMouseEvent& event) {
                             require(!event.dom->composed && event.dom->bubbles &&
                                         !event.dom->cancelable,
@@ -237,7 +239,7 @@ int main(int argc, char** argv) {
     open_dialog_hook = {};
     require(changes == 1, "selection fires change exactly once");
     require(shared_events == "IC", "file selection publishes input then change once");
-    bbl::off_dom_pointer(engine, bbl::DomEventTarget::node(input_handle.value), "change", 901);
+    bbl::off_dom_pointer(engine, bbl::DomEventTarget::node(input_handle), "change", 901);
     require(selected_text == readable, "File.text success");
     require(last_open_options.filter_pattern == "*.json", "accept filter");
     open_file.reset();
@@ -355,7 +357,7 @@ int main(int argc, char** argv) {
     bbl::Engine capped_engine;
     capped_engine.browser_file_storage = std::make_shared<bbl::BrowserFileStorage>(6u);
     const bbl::UiElementHandle capped_input_handle{
-        static_cast<std::uint32_t>(capped_engine.ui_elements.size())};
+        static_cast<std::uint32_t>(capped_engine.ui_elements.size()), 0};
     bbl::UiElementRecord capped_input;
     capped_input.tag = "input";
     capped_input.file_input = true;

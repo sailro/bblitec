@@ -9,6 +9,7 @@
 #include <bblite/pal.hpp>
 #include <bblite/pal_animation_frame.hpp>
 #include <bblite/pal_location.hpp>
+#include <bblite/js_json.hpp>
 #include <bblite/js_url.hpp>
 #include "pal_window_presenter.hpp"
 #include "pal_window_frame_clock.hpp"
@@ -121,7 +122,7 @@ struct WindowEvent final : ExternalEvent {
             checked = ui_get_checked(engine, element);
         else if (handle_at(engine.ui_elements, element).tag == "select") {
             selected_option = UiElementHandle{};
-            for (const auto option : handle_at(engine.ui_elements, element).children)
+            for (const auto& option : handle_at(engine.ui_elements, element).children)
                 if (ui_get_selected(engine, option)) {
                     selected_option = option;
                     break;
@@ -209,7 +210,7 @@ struct DocumentSnapshot {
     /** A partial snapshot keeps display slots and replaces only the named records. */
     std::vector<std::uint32_t> indices;
     std::optional<std::size_t> slot_count;
-    std::vector<UiElementHandle> roots;
+    std::vector<UiElementRef> roots;
     std::uint64_t style_revision = 0;
     UiElementHandle focused_element{};
     std::uint64_t focus_revision = 0;
@@ -376,6 +377,30 @@ struct LayoutSnapshot {
                elements == other.elements;
     }
 };
+/** Where a mouse event is, in the window's coordinates. */
+std::pair<float&, float&> mouse_position(SDL_Event& event) {
+    if (event.type == SDL_EVENT_MOUSE_MOTION)
+        return {event.motion.x, event.motion.y};
+    if (event.type == SDL_EVENT_MOUSE_WHEEL)
+        return {event.wheel.mouse_x, event.wheel.mouse_y};
+    return {event.button.x, event.button.y};
+}
+/** A mouse event for a canvas: its position in CSS pixels from the canvas's box. */
+std::unique_ptr<WindowPointerEvent>
+canvas_mouse_event(const Engine& display, const SDL_Event& event, UiElementHandle canvas,
+                   const LayoutSnapshot& layout, SDL_MouseButtonFlags buttons) {
+    const auto& box = handle_at(layout.elements, canvas).rectangle;
+    auto packet = std::make_unique<WindowPointerEvent>();
+    packet->element = canvas;
+    packet->pointer = event;
+    packet->buttons = buttons;
+    const auto [x, y] = mouse_position(packet->pointer);
+    x = static_cast<float>(x * display.canvas_window_to_client_scale -
+                           box.left / layout.pixel_ratio);
+    y = static_cast<float>(y * display.canvas_window_to_client_scale -
+                           box.top / layout.pixel_ratio);
+    return packet;
+}
 
 /**
  * `BBLITE_CAPTURE_SETTLE` (`data-attribute=value|value;milliseconds`): the
@@ -869,7 +894,22 @@ struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
             dispatch_window_file_action(*host, std::move(action));
         };
 #endif
+        engine.ui_element_retired = [this](UiElementHandle element) { forget_element(element); };
         static_cast<void>(ui_document_root(engine, UiDocumentPart::Html));
+    }
+    /** The realm let go of an element: what the document keeps beside its record goes too. */
+    void forget_element(UiElementHandle element) {
+        input_targets.erase(element.value);
+        if (canvases.erase(element.value)) {
+            const std::lock_guard lock(host->mutex);
+            host->canvases.erase(element.value);
+        }
+        const auto resized = observers;
+        for (const auto& observer : resized)
+            observer->unobserve(element);
+        const auto mutated = mutation_observers;
+        for (const auto& observer : mutated)
+            observer->forget(element);
     }
     std::shared_ptr<WindowServices> host;
     bool wait_for_canvas_ready = false;
@@ -951,11 +991,11 @@ struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     std::vector<std::shared_ptr<MutationObserver>> mutation_observers;
     std::vector<std::shared_ptr<MediaQueryList>> media;
     /** The first canvas an engine was created on. */
-    std::optional<std::uint32_t> primary_canvas;
+    std::optional<UiElementRef> primary_canvas;
     /** The functions the program hung on the Window for its harness (`define_window_hook`). */
     std::unordered_map<std::string, js::Callback<void()>> hooks;
     /** Fullscreen elements, the document's fullscreen element last. */
-    std::vector<UiElementHandle> fullscreen;
+    std::vector<UiElementRef> fullscreen;
     PlatformEventListeners<void()> fullscreen_listeners;
     std::weak_ptr<Engine> pointer_lock_owner;
     ApplicationErrors* errors = nullptr;
@@ -966,6 +1006,21 @@ WindowDocument& current_document() {
     if (!document)
         throw std::logic_error("Window API used outside its application realm.");
     return *document;
+}
+
+/** The element as a display names it: the lease stays with the realm. */
+UiElementRef for_display(UiElementHandle element) { return UiElementRef{element}; }
+std::vector<UiElementRef> for_display(const std::vector<UiElementRef>& elements) {
+    std::vector<UiElementRef> named;
+    named.reserve(elements.size());
+    for (const UiElementHandle element : elements)
+        named.push_back(for_display(element));
+    return named;
+}
+UiElementRecord::CanvasState for_display(UiElementRecord::CanvasState canvas) {
+    for (auto& draw : canvas.draws)
+        draw.source.lease.reset();
+    return canvas;
 }
 
 inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source,
@@ -991,14 +1046,14 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
     native.style_property_order = source.style_property_order;
     native.style_rules = source.style_rules;
     native.style_keyframes = source.style_keyframes;
-    native.parent = source.parent;
-    native.children = source.children;
-    native.markup_owner = source.markup_owner;
+    native.parent = for_display(source.parent);
+    native.children = for_display(source.children);
+    native.markup_owner = for_display(source.markup_owner);
     native.markup_node_id = source.markup_node_id;
     native.markup_begin = source.markup_begin;
     native.markup_end = source.markup_end;
     native.markup_content_overridden = source.markup_content_overridden;
-    native.markup_children = source.markup_children;
+    native.markup_children = for_display(source.markup_children);
     native.client_rect = source.client_rect;
     native.content_box = source.content_box;
     native.client_rect_requested = source.client_rect_requested;
@@ -1007,7 +1062,8 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
     native.computed_style_requested = source.computed_style_requested;
     native.computed_transform_requested = source.computed_transform_requested;
     native.computed_custom_properties = source.computed_custom_properties;
-    native.canvas = source.canvas;
+    if (source.canvas)
+        native.canvas.ensure() = for_display(*source.canvas);
     native.external_gpu_canvas = source.external_gpu_canvas;
     native.attached_to_root = source.attached_to_root;
     native.pointer_states = source.pointer_states;
@@ -1067,7 +1123,7 @@ std::unique_ptr<DocumentSnapshot> snapshot_document(
                 if (record.text_revision > *text_since)
                     updates.push_back({handle, record.text});
                 if (record.canvas && record.canvas->draw_revision > canvas_since)
-                    snapshot->canvas_updates.push_back({handle, *record.canvas});
+                    snapshot->canvas_updates.push_back({handle, for_display(*record.canvas)});
             }
         }
         return snapshot;
@@ -1115,8 +1171,10 @@ std::unique_ptr<DocumentSnapshot> snapshot_document(
         snapshot->elements.push_back(clone_ui_record_for_display(source, names));
         snapshot->listeners.push_back(std::move(names));
     }
-    snapshot->roots = engine.ui_root_children;
-    snapshot->document_roots = engine.ui_document_roots;
+    snapshot->roots = for_display(engine.ui_root_children);
+    const auto& document_roots = engine.ui_document_roots;
+    snapshot->document_roots = {for_display(document_roots.html), for_display(document_roots.head),
+                                for_display(document_roots.body)};
     snapshot->style_revision = engine.ui_style_revision;
     snapshot->focused_element = engine.ui_focused_element;
     snapshot->focus_revision = engine.ui_focus_revision;
@@ -1270,6 +1328,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
 namespace {
 /** The periodic document tick: publishes without waiting for the display. */
 void tick_document_changes() {
+    reclaim_ui_elements(current_document().engine);
     update_window_document(false);
     auto& doc = current_document();
     const auto observers = doc.observers;
@@ -1327,10 +1386,52 @@ std::string dataset_attribute(std::string_view key) {
     return name;
 }
 
+/** The document's connected elements in tree order, as one JSON array. */
+std::string describe_page(Engine& engine) {
+    js::JsonWriter out(0);
+    out.begin_array();
+    const auto field = [&](std::string_view name, const std::string& value) {
+        out.key(name);
+        out.string(value);
+    };
+    const auto visit = [&](const auto& self, UiElementHandle element, int depth) -> void {
+        const auto rect = ui_get_client_rect(engine, element);
+        const auto& record = handle_at(engine.ui_elements, element);
+        out.begin_object();
+        out.key("depth");
+        out.number(depth);
+        field("tag", record.tag);
+        out.key("rect");
+        out.begin_array();
+        for (const double side : {rect.left, rect.top, rect.bounding_width, rect.bounding_height})
+            out.number(static_cast<double>(std::lround(side)));
+        out.end_array();
+        for (const auto& name : record.attribute_order)
+            if (const auto value = record.attributes.find(name); value != record.attributes.end())
+                field("@" + name, value->second);
+        if (!record.text.empty())
+            field("text", record.text);
+        if (!record.inner_rml.empty())
+            field("html", record.inner_rml);
+        if (engine.ui_focused_element == element) {
+            out.key("focused");
+            out.boolean(true);
+        }
+        out.end_object();
+        const std::vector<UiElementHandle> children(record.children.begin(), record.children.end());
+        for (const auto child : children)
+            self(self, child, depth + 1);
+    };
+    visit(visit, ui_document_root(engine, UiDocumentPart::Body), 0);
+    out.end_array();
+    return out.take();
+}
+
 /**
  * The document's answer to a tape entry: `GlobalCall@name` calls the
- * Window's hook; `Dataset@key=value` sets the primary canvas's data
- * attribute; `DeviceLoss` forces the loss of its engine's device.
+ * Window's hook; `Page@name` writes the page's elements; `Dataset@key=value`
+ * sets the primary canvas's data attribute; `DeviceLoss` forces the loss of
+ * its engine's device.
  */
 void answer_replay_entry(const std::string& code) {
     auto& doc = current_document();
@@ -1342,6 +1443,13 @@ void answer_replay_entry(const std::string& code) {
         hook->second();
         return;
     }
+    if (code.starts_with(PlatformInputReplay::page_prefix)) {
+        const auto line = "[page] " + code.substr(PlatformInputReplay::page_prefix.size()) + ' ' +
+                          describe_page(doc.engine) + '\n';
+        std::fwrite(line.data(), 1, line.size(), stdout);
+        std::fflush(stdout);
+        return;
+    }
     if (!doc.primary_canvas)
         throw std::runtime_error("The input replay entry " + code +
                                  " needs the document's primary canvas.");
@@ -1350,13 +1458,13 @@ void answer_replay_entry(const std::string& code) {
         const auto equal = code.find('=', key);
         if (equal == std::string::npos || equal == key)
             throw std::runtime_error("Dataset replay requires a key and value.");
-        ui_set_attribute(doc.engine, ui_element_handle_at(doc.engine, *doc.primary_canvas),
+        ui_set_attribute(doc.engine, *doc.primary_canvas,
                          dataset_attribute(std::string_view(code).substr(key, equal - key)),
                          code.substr(equal + 1));
         return;
     }
 #if BBLITE_DEVICE_RECOVERY
-    const auto target = doc.input_targets.find(*doc.primary_canvas);
+    const auto target = doc.input_targets.find(doc.primary_canvas->value);
     const auto engine = target == doc.input_targets.end() ? nullptr : target->second.engine.lock();
     if (!engine)
         throw std::runtime_error("DeviceLoss replay needs the primary canvas's engine.");
@@ -1388,7 +1496,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
         return;
     }
     const auto target = doc.input_targets.find(packet.element.value);
-    if (target == doc.input_targets.end())
+    if (target == doc.input_targets.end() || !handle_find(doc.engine.ui_elements, packet.element))
         return;
     const auto engine = target->second.engine.lock();
     if (!engine)
@@ -1436,7 +1544,7 @@ void request_window_pointer_lock(std::weak_ptr<Engine> owner, UiElementHandle ca
 
 namespace {
 struct WindowSurface {
-    UiElementHandle canvas;
+    UiElementRef canvas;
     std::shared_ptr<OffscreenRun> run;
     std::shared_ptr<bool> disposed;
 };
@@ -1525,8 +1633,9 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
                                     [&](const auto& value) { return value.second == canvas; });
     if (entry == doc.canvases.end())
         throw InvalidCanvasState("Engine canvas is not attached to this Window.");
+    const UiElementHandle element = ui_element_handle_at(doc.engine, entry->first);
     if (!doc.primary_canvas)
-        doc.primary_canvas = entry->first;
+        doc.primary_canvas = ui_element_ref(doc.engine, element);
     auto& target =
         doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true))
             .first->second;
@@ -1547,7 +1656,6 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         if (entry->first < doc.engine.ui_elements.size())
             doc.engine.ui_elements[entry->first].client_rect_requested = true;
         target.canvas_box_pending = true;
-        const auto element = ui_element_handle_at(doc.engine, entry->first);
         engine->ensure_canvas_box = [weak_doc = doc.weak_from_this(),
                                      weak_engine = std::weak_ptr<Engine>(engine), element]() {
             const auto locked_doc = weak_doc.lock();
@@ -1571,14 +1679,14 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
             }
         };
     } else {
-        const auto box = window_element_size({entry->first});
+        const auto box = window_element_size(element);
         engine->canvas_client_width = box.width;
         engine->canvas_client_height = box.height;
     }
     engine->dom_canvas = true;
     auto surfaces = std::make_shared<std::vector<WindowSurface>>();
     engine->attach_surface = [surfaces, owner = std::weak_ptr<Engine>(engine)](
-                                 UiElementHandle element, std::shared_ptr<bool> disposed) {
+                                 const UiElementRef& element, std::shared_ptr<bool> disposed) {
         const auto target = owner.lock();
         if (!target)
             throw InvalidCanvasState("Additional surface has no owning engine.");
@@ -1600,11 +1708,10 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
             };
         update_window_surfaces(*target, *surfaces);
     };
-    engine->request_platform_pointer_lock =
-        [owner = std::weak_ptr<Engine>(engine),
-         element = ui_element_handle_at(current_document().engine, entry->first)](bool locked) {
-            request_window_pointer_lock(owner, element, locked);
-        };
+    engine->request_platform_pointer_lock = [owner = std::weak_ptr<Engine>(engine),
+                                             element](bool locked) {
+        request_window_pointer_lock(owner, element, locked);
+    };
 }
 
 Engine& window_document_engine() { return current_document().engine; }
@@ -1774,14 +1881,15 @@ js::Promise<js::PromiseVoid> window_request_fullscreen(UiElementHandle element) 
     js::Promise<js::PromiseVoid> result;
     try {
         if (element != ui_document_root(doc.engine, UiDocumentPart::Html) &&
-            !(doc.primary_canvas && element.value == *doc.primary_canvas))
+            !(doc.primary_canvas && element == *doc.primary_canvas))
             throw js::make_dom_exception(
                 "Native fullscreen admits the document element and the primary canvas.",
                 "NotSupportedError");
         if (!ui_is_connected(doc.engine, element))
             std::rethrow_exception(
                 js::make_error("TypeError", "Fullscreen requires a connected element."));
-        request_window_fullscreen(true, [element, result](const std::string& error) {
+        request_window_fullscreen(true, [element = ui_element_ref(doc.engine, element),
+                                         result](const std::string& error) {
             if (!error.empty()) {
                 result.reject(js::make_error("TypeError", "Fullscreen request failed: " + error));
                 return;
@@ -1834,10 +1942,9 @@ js::Promise<js::PromiseVoid> window_exit_fullscreen() {
     }
     return result;
 }
-js::Nullable<UiElementHandle> window_fullscreen_element() {
+js::Nullable<UiElementRef> window_fullscreen_element() {
     const auto& stack = current_document().fullscreen;
-    return stack.empty() ? js::Nullable<UiElementHandle>()
-                         : js::Nullable<UiElementHandle>(stack.back());
+    return stack.empty() ? js::Nullable<UiElementRef>() : js::Nullable<UiElementRef>(stack.back());
 }
 bool window_on_fullscreen_change(std::uint64_t identity, js::Callback<void()> callback, bool once,
                                  ListenerLeasePtr lease) {
@@ -2121,6 +2228,7 @@ void publish_window_document(DocumentPublication mode, UiElementHandle metric_ta
  * The fixed clock also advances CSS animations to the frame's capture time. */
 void render_window_document() {
     auto& doc = current_document();
+    reclaim_ui_elements(doc.engine);
     auto& host = *doc.host;
     if (EventLoop::current().fixed_animation_time())
         publish_window_document(DocumentPublication::render);
@@ -2321,11 +2429,13 @@ void ResizeObserver::observe(UiElementHandle element) {
             throw std::logic_error("ResizeObserver must be created by its Window realm.");
         current_document().observers.push_back(std::move(owner));
     }
-    observed_.try_emplace(element.value, UiClientRect{-1, -1, -1, -1});
+    if (std::ranges::find(observed_, element, &std::pair<UiElementHandle, UiClientRect>::first) ==
+        observed_.end())
+        observed_.emplace_back(element, UiClientRect{-1, -1, -1, -1});
 }
 void ResizeObserver::unobserve(UiElementHandle element) {
-    observed_.erase(element.value);
-    if (observed_.empty())
+    if (std::erase_if(observed_, [&](const auto& entry) { return entry.first == element; }) &&
+        observed_.empty())
         disconnect();
 }
 void ResizeObserver::disconnect() {
@@ -2344,7 +2454,7 @@ void ResizeObserver::deliver() {
     std::vector<UiElementHandle> upcoming;
     upcoming.reserve(upcoming_limit);
     for (const auto& entry : observed_)
-        upcoming.push_back({entry.first});
+        upcoming.push_back(entry.first);
     const auto self = std::find_if(doc.observers.begin(), doc.observers.end(),
                                    [this](const auto& observer) { return observer.get() == this; });
     for (auto later = self == doc.observers.end() ? self : std::next(self);
@@ -2352,7 +2462,7 @@ void ResizeObserver::deliver() {
         for (const auto& entry : (*later)->observed_) {
             if (upcoming.size() == upcoming_limit)
                 break;
-            upcoming.push_back({entry.first});
+            upcoming.push_back(entry.first);
         }
     }
     const auto batchable = [&](UiElementHandle element) {
@@ -2363,7 +2473,7 @@ void ResizeObserver::deliver() {
     };
     bool changed = false;
     std::size_t position = 0;
-    for (auto& [index, prior] : observed_) {
+    for (auto& [element, prior] : observed_) {
         std::size_t run = 0;
         if (batchable(upcoming[position])) {
             while (run + 1 < max_narrow_metric_targets && position + 1 + run < upcoming.size() &&
@@ -2371,7 +2481,7 @@ void ResizeObserver::deliver() {
                 ++run;
         }
         const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
-        const auto next = measure_window_element({index}, batch);
+        const auto next = measure_window_element(element, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
         ++position;
@@ -2393,6 +2503,10 @@ void MutationObserver::observe(UiElementHandle element,
         current_document().mutation_observers.push_back(std::move(owner));
     }
     observed_.insert_or_assign(element.value, Observation{std::move(filter), subtree});
+}
+void MutationObserver::forget(UiElementHandle element) {
+    if (observed_.erase(element.value) && observed_.empty())
+        disconnect();
 }
 void MutationObserver::disconnect() {
     observed_.clear();
@@ -2504,6 +2618,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         /** Runs until the user closes it: no fixed clock, frame budget or capture. */
         const bool interactive_run = !fixed_clock && frame_options.frame_budget() == 0 &&
                                      frame_options.screenshot_path.empty();
+        if (interactive_run)
+            scale_page_window(window.get(), options);
         const bool batched_repaints = compositor_clock.available() || fixed_clock;
         // Reload replaces realm-owned state while keeping the native window and device.
         const auto location = std::make_shared<WindowLocation>();
@@ -2675,6 +2791,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             if (focus->expected_element &&
                                 doc_engine.ui_focused_element != *focus->expected_element)
                                 return;
+                            if (focus->element.value != invalid_handle &&
+                                !ui_element_live(doc_engine, focus->element))
+                                return;
                             doc_engine.ui_focus_modality_keyboard = focus->keyboard;
                             ui_record_focus(doc_engine, focus->element, focus->visible);
                             return;
@@ -2701,11 +2820,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                                    });
                             return;
                         }
-                        const auto* event = dynamic_cast<WindowEvent*>(packet.get());
+                        auto* event = dynamic_cast<WindowEvent*>(packet.get());
                         if (!event)
                             throw std::logic_error("Unknown Window event.");
                         auto& engine = window_document_engine();
-                        if (event->element.value >= engine.ui_elements.size())
+                        // The display can still show an element the realm has let go of.
+                        if (!ui_element_live(engine, event->element))
                             return;
                         if (event->checked)
                             ui_set_checked(engine, event->element, *event->checked);
@@ -2713,11 +2833,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             ui_set_boolean_attribute(
                                 engine, event->element, "open",
                                 !ui_has_attribute(engine, event->element, "open"));
-                        if (event->selected_option)
+                        if (event->selected_option &&
+                            (event->selected_option->value == invalid_handle ||
+                             ui_element_live(engine, *event->selected_option)))
                             ui_set_selection(engine, event->element, *event->selected_option);
                         if (event->form_value)
                             ui_set_form_value(engine, event->element, *event->form_value);
                         if (event->mouse.dom) {
+                            const ProgramEventState program_state(event->mouse.dom);
                             dom_input(engine).pointer.dispatch(
                                 event->mouse,
                                 [](auto& callback, const auto& payload) {
@@ -2864,7 +2987,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     const auto& box = layout->elements[index].rectangle;
                     if (display.ui_elements[index].external_gpu_canvas && x >= box.left &&
                         y >= box.top && x < box.left + box.width && y < box.top + box.height)
-                        return {static_cast<std::uint32_t>(index)};
+                        return {static_cast<std::uint32_t>(index),
+                                display.ui_elements[index].generation};
                 }
                 return {};
             };
@@ -3326,19 +3450,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 if (!pointer_buttons)
                                     pointer_capture = {};
                                 if (prev_capture.value != invalid_handle && layout &&
-                                    prev_capture.value < layout->elements.size()) {
-                                    const auto& box =
-                                        handle_at(layout->elements, prev_capture).rectangle;
-                                    auto packet = std::make_unique<WindowPointerEvent>();
-                                    packet->element = prev_capture;
-                                    packet->pointer = event;
-                                    packet->buttons = pointer_buttons;
-                                    packet->pointer.button.x -=
-                                        static_cast<float>(box.left / layout->pixel_ratio);
-                                    packet->pointer.button.y -=
-                                        static_cast<float>(box.top / layout->pixel_ratio);
-                                    services->inbox->post(std::move(packet));
-                                }
+                                    prev_capture.value < layout->elements.size())
+                                    services->inbox->post(canvas_mouse_event(
+                                        display, event, prev_capture, *layout, pointer_buttons));
                             }
                             continue;
                         }
@@ -3446,15 +3560,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         continue;
                     if (!layout)
                         continue;
-                    const double x = move    ? event.motion.x
-                                     : wheel ? event.wheel.mouse_x
-                                             : event.button.x;
-                    const double y = move    ? event.motion.y
-                                     : wheel ? event.wheel.mouse_y
-                                             : event.button.y;
                     auto target = display.pointer_lock_canvas.value_or(pointer_capture);
-                    if (target.value == invalid_handle)
-                        target = canvas_at(x * layout->pixel_ratio, y * layout->pixel_ratio);
+                    if (target.value == invalid_handle) {
+                        // Layout boxes are in the drawable's pixels.
+                        const double to_drawable =
+                            display.canvas_window_to_client_scale * layout->pixel_ratio;
+                        const auto [x, y] = mouse_position(event);
+                        target = canvas_at(x * to_drawable, y * to_drawable);
+                    }
                     if (target.value == invalid_handle || target.value >= layout->elements.size())
                         continue;
                     if (down) {
@@ -3468,24 +3581,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         if (!pointer_buttons)
                             pointer_capture = {};
                     }
-                    const auto& box = handle_at(layout->elements, target).rectangle;
-                    auto packet = std::make_unique<WindowPointerEvent>();
-                    packet->element = target;
-                    packet->pointer = event;
-                    packet->buttons = pointer_buttons;
-                    const auto left = static_cast<float>(box.left / layout->pixel_ratio),
-                               top = static_cast<float>(box.top / layout->pixel_ratio);
-                    if (move) {
-                        packet->pointer.motion.x -= left;
-                        packet->pointer.motion.y -= top;
-                    } else if (wheel) {
-                        packet->pointer.wheel.mouse_x -= left;
-                        packet->pointer.wheel.mouse_y -= top;
-                    } else {
-                        packet->pointer.button.x -= left;
-                        packet->pointer.button.y -= top;
-                    }
-                    services->inbox->post(std::move(packet));
+                    services->inbox->post(
+                        canvas_mouse_event(display, event, target, *layout, pointer_buttons));
                 }
                 if (finished)
                     break;
@@ -3551,6 +3648,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 const auto collect_canvas_frames_locked = [&] {
                     std::size_t presenting = 0;
                     bool any_live = false;
+                    if (std::erase_if(latest, [&](const auto& shown) {
+                            return !services->canvases.contains(shown.first);
+                        }))
+                        presentation_pending = true;
                     for (const auto& [index, canvas] : services->canvases) {
                         if (!canvas->surface->presenting()) {
                             if (latest.erase(index))
@@ -3564,7 +3665,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         }
                         if (const auto found = latest.find(index);
                             found != latest.end() && index < layout->elements.size()) {
-                            frames.push_back({UiElementHandle{index}, found->second});
+                            frames.push_back({ui_element_handle_at(display, index), found->second});
                             WindowCanvasFrame& entry = frames.back();
                             // A frozen canvas draws no later frame, so its source readiness
                             // is read now rather than at the publication it may predate.

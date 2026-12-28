@@ -21,6 +21,7 @@
 #include <bblite/features/scene_node_transforms.hpp>
 #include <bblite/features/web_objects.hpp>
 #include <bblite/features/workers.hpp>
+#include <bblite/gpu.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
 #if BBLITE_HAS_AUDIO
@@ -143,7 +144,7 @@ inline void focus_element(Engine& engine, UiElementHandle element, const Value& 
         if (const auto* target = object->get_if<DomEventTargetValue>();
             target && target->target.kind == DomEventTargetKind::Document)
             return {};
-    return unbox_engine<UiElementHandle>(value, "an ui-element");
+    return unbox_engine<UiElementRef>(value, "an ui-element");
 }
 #endif
 
@@ -270,35 +271,27 @@ namespace detail {
 
 /**
  * Widens a DOM event target (`DomEventTargetValue`) referencing an element,
- * canvas, or text node to its `UiElementHandle` so dynamic event handlers
+ * canvas, or text node to its `UiElementRef` so dynamic event handlers
  * (`event.target`) interoperate seamlessly with element/node APIs.
  */
-template <> struct HandleUnion<UiElementHandle> : std::true_type {
-    static std::optional<UiElementHandle> widen(const EngineObject& object) {
+template <> struct HandleUnion<UiElementRef> : std::true_type {
+    static std::optional<UiElementRef> widen(const EngineObject& object) {
         const auto* target = object.get_if<DomEventTargetValue>();
         if (!target || !target->engine || target->owner_lifetime.expired())
             return std::nullopt;
-        const Engine& engine = *target->engine;
-        const UiElementHandle element = target->target.kind == DomEventTargetKind::Element
-                                            ? ui_element_handle_at(engine, target->target.element)
-                                        : target->target.kind == DomEventTargetKind::Canvas
-                                            ? engine.primary_canvas
-                                            : UiElementHandle{};
-        const auto* record = handle_find(engine.ui_elements, element);
-        if (!record || record->retired)
-            return std::nullopt;
-        return element;
+        auto element = dom_target_node(*target->engine, *target);
+        return element.value == invalid_handle ? std::nullopt : std::optional{std::move(element)};
     }
 };
 
 /**
- * Widens a `UiElementHandle` to `DomEventTargetValue` so dynamic DOM element
+ * Widens a `UiElementRef` to `DomEventTargetValue` so dynamic DOM element
  * values interoperate seamlessly with event-target APIs (`Node.contains`,
  * `EventTarget`, `MutationObserver`, etc.).
  */
 template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
     static std::optional<DomEventTargetValue> widen(const EngineObject& object) {
-        const auto* ui = object.get_if<UiElementHandle>();
+        const auto* ui = object.get_if<UiElementRef>();
         if (!ui || ui->value == invalid_handle)
             return std::nullopt;
 #if BBLITE_HAS_UI && BBLITE_WORKERS
@@ -308,7 +301,7 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
 #endif
         if (!engine)
             return std::nullopt;
-        return dom_target_value(*engine, DomEventTarget::node(ui->value));
+        return dom_target_value(*engine, DomEventTarget::node(*ui));
     }
 };
 
@@ -375,20 +368,32 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
     return handle;
 }
 
+/** A GPUDevice's `limits`: the WebGPU defaults, which the native device grants. */
+[[nodiscard]] inline Value gpu_device_limits() {
+    static const Shape& shape =
+        Shape::literal({"maxTextureDimension1D", "maxTextureDimension2D", "maxTextureDimension3D",
+                        "maxTextureArrayLayers", "maxBindGroups", "maxStorageBufferBindingSize",
+                        "maxUniformBufferBindingSize", "maxBufferSize"});
+    return make_object(shape,
+                       {Value(8192.0), Value(8192.0), Value(2048.0), Value(256.0), Value(4.0),
+                        Value(gpu_default_limits.max_storage_buffer_binding_size), Value(65536.0),
+                        Value(gpu_default_limits.max_buffer_size)});
+}
+
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
-inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas) {
-    engine.ir_realm_canvas = canvas;
+inline void remember_engine_canvas(const Engine& engine, UiElementRef canvas) {
+    engine.ir_realm_canvas = std::move(canvas);
 }
 
 /** As above, for a canvas held as a value: an element is kept, an OffscreenCanvas is none. */
 inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
     if (const auto* object = canvas.get_if<EngineObject>())
-        if (const auto* element = object->get_if<UiElementHandle>())
+        if (const auto* element = object->get_if<UiElementRef>())
             remember_engine_canvas(engine, *element);
 }
 
 /** `engine.canvas`: the canvas element the realm engine was created on. */
-[[nodiscard]] inline UiElementHandle engine_canvas(const Engine& engine) {
+[[nodiscard]] inline UiElementRef engine_canvas(const Engine& engine) {
     if (!engine.ir_realm_canvas)
         throw Unsupported("An engine's canvas, other than a realm engine's, is not read.");
     return *engine.ir_realm_canvas;
@@ -407,8 +412,8 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
         return std::nullopt;
     if (const auto* target = object->get_if<DomEventTargetValue>())
         return *target;
-    if (const auto* element = object->get_if<UiElementHandle>())
-        return dom_target_value(document, DomEventTarget::node(element->value));
+    if (const auto* element = object->get_if<UiElementRef>())
+        return dom_target_value(document, DomEventTarget::node(*element));
     return std::nullopt;
 }
 
@@ -836,7 +841,7 @@ template <typename Event> [[nodiscard]] Value event_composed_path_value(const Ev
     Array<Value> out;
 #if BBLITE_HAS_DOM_INPUT
     for (const auto& target : dom_event_composed_path(event)) {
-        const UiElementHandle element = dom_target_retained_element(target);
+        const UiElementRef element = dom_target_retained_element(target);
         out.push_back(element.value != invalid_handle ? box_engine(element)
                                                       : event_target_value(target));
     }

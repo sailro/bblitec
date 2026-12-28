@@ -35,6 +35,19 @@ inline void bind_canvas_engine(const std::shared_ptr<OffscreenCanvas>&,
  */
 void bind_engine_webgpu_device(Engine& engine);
 
+/** What the realm's program runs when an engine has its device (`ir::gpu_adapter_interface`), or none. */
+inline std::function<void(Engine&)>& engine_device_request() {
+    struct EngineDeviceRequest {
+        std::function<void(Engine&)> run;
+    };
+    return js::realm_scratch<EngineDeviceRequest>().run;
+}
+
+inline void announce_engine_device(Engine& engine) {
+    if (const auto request = engine_device_request())
+        request(engine);
+}
+
 /** Optional graphics ownership layered on the renderer-independent realm loop. */
 template <typename Canvas>
 std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
@@ -73,6 +86,7 @@ std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
         // native resource owners before the last external engine reference.
         *engine = Engine{};
     });
+    announce_engine_device(*engine);
     return engine;
 }
 

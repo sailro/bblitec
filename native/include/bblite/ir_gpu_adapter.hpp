@@ -1,8 +1,10 @@
 #pragma once
 
-// `navigator.gpu` as the IR program's object, over the realm's selected adapter.
+// `navigator.gpu` and `GPUAdapter` as the IR program's objects, over the realm's selected adapter.
 
+#include <bblite/ir_engine.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/pal_async_engine.hpp>
 #include <bblite/pal_worker.hpp>
 
 #include <optional>
@@ -24,13 +26,58 @@ namespace detail {
     return !is_nullish(options) && truthy(get(options, name));
 }
 
+/** The realm's `GPUAdapter.prototype`, whose `requestDevice` a program may replace, and the engine's request. */
+struct GpuAdapterRequests {
+    Value prototype;
+    /** The adapter an engine asks for its device, until its native `requestDevice` answers. */
+    Value adapter;
+    Engine* engine = nullptr;
+};
+
+/** `GPUAdapter.prototype.requestDevice`: the device the native host made for the asking engine. */
+[[nodiscard]] inline Value request_device(const Value& self) {
+    auto& requests = js::realm_scratch<GpuAdapterRequests>();
+    if (!requests.engine || !strict_equals(self, requests.adapter))
+        return promise_reject(
+            make_error("OperationError", "The native host makes a GPU device for an engine only."));
+    const Value device = box_engine(gpu_device_identity(*requests.engine));
+    requests.adapter = Value();
+    requests.engine = nullptr;
+    return promise_resolve(device);
+}
+
+[[nodiscard]] inline Value gpu_adapter_prototype() {
+    Value& made = js::realm_scratch<GpuAdapterRequests>().prototype;
+    if (made.is<Undefined>()) {
+        static const Shape& shape = Shape::literal({"requestDevice"});
+        made = make_object(
+            shape,
+            {Value(Function(js::make_closure(std::tuple<>{}, [](auto&, Value self, Args) -> Value {
+                return request_device(self);
+            })))});
+    }
+    return made;
+}
+
+/** An adapter's class: its method is the one its prototype holds when it is called. */
+inline const Class gpu_adapter_class{
+    "GPUAdapter",
+    nullptr,
+    {Method{"requestDevice",
+            [](const Value& self, Args arguments) -> Value {
+                return call(get(gpu_adapter_prototype(), "requestDevice"), self, arguments);
+            }}},
+    {},
+    nullptr,
+    {}};
+
 /** One adapter's object: each read of its `info` is the same object. */
 [[nodiscard]] inline Value adapter_object(const js::Nullable<pal::GpuAdapterHandle>& adapter) {
     if (!adapter)
         return Value(js::Null{});
     static const Shape& info_shape =
         Shape::literal({"vendor", "architecture", "device", "description"});
-    static const Shape& adapter_shape = Shape::literal({"info"});
+    static const Shape& adapter_shape = Shape::root(&gpu_adapter_class).with("info", true);
     const pal::GpuAdapterInfo& info = *(*adapter)->info;
     return make_object(adapter_shape,
                        {make_object(info_shape, {Value(info.vendor), Value(info.architecture),
@@ -50,6 +97,33 @@ namespace detail {
                                         detail::adapter_option(options, "featureLevel"),
                                         detail::adapter_flag(options, "xrCompatible")),
         &detail::adapter_object);
+}
+
+/**
+ * `GPUAdapter`, the realm's one object. The pinned createEngine asks its adapter for its device
+ * through the prototype; the native engine has its device when it is created, so its creation
+ * makes that request for the program that reads the interface.
+ */
+[[nodiscard]] inline Value gpu_adapter_interface() {
+    struct AdapterInterface {
+        Value made;
+    };
+    Value& made = js::realm_scratch<AdapterInterface>().made;
+    if (made.is<Undefined>()) {
+        static const Shape& shape = Shape::literal({"prototype"});
+        made = make_object(shape, {detail::gpu_adapter_prototype()});
+        pal::engine_device_request() = [](Engine& engine) {
+            const Value adapter =
+                detail::adapter_object(pal::WorkerRealm::current().graphics_adapter());
+            if (is_nullish(adapter))
+                return;
+            auto& requests = js::realm_scratch<detail::GpuAdapterRequests>();
+            requests.adapter = adapter;
+            requests.engine = &engine;
+            static_cast<void>(call(get(adapter, "requestDevice"), adapter, {}));
+        };
+    }
+    return made;
 }
 
 /** `navigator.gpu`, the realm's one object. */

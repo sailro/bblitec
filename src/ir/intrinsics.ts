@@ -288,6 +288,25 @@ export function heldOptional(absent: "null" | "undefined", value: Held): Held {
     return { kind: "optional", absent, value };
 }
 
+/** How a value held as `held` is held where it may be undefined too, its absences told apart. */
+export function orUndefined(held: Held): Held {
+    const variant = variantOf(held);
+    if (variant)
+        return {
+            kind: "variant",
+            members: variant.members,
+            absent:
+                variant.absent === "none" || variant.absent === "undefined"
+                    ? "undefined"
+                    : "both",
+        };
+    return held === "value" ||
+        held === "json" ||
+        optionalOf(held)?.absent === "undefined"
+        ? held
+        : heldOptional("undefined", held);
+}
+
 export function heldClosure(fn: number): Held {
     return { kind: "closure", fn };
 }
@@ -613,6 +632,15 @@ export interface IntrinsicOperand {
      * declared once holds.
      */
     readonly functionParameters?: number | undefined;
+    /**
+     * Where its type declares no parameter and a function it may be has one
+     * (`() => void` for `(now = false) => void`): what that parameter is, a
+     * boolean the function only asks the truth of (`onlyTestsParameter`) or
+     * another.
+     */
+    readonly hiddenEvent?: "tested boolean" | "other" | undefined;
+    /** Whether `JSON.stringify` of its type may answer undefined (`mayStringifyNothing`). */
+    readonly stringifiesNothing?: boolean;
     /**
      * Where that function takes one parameter, what it does with it: the
      * members it reads anywhere, the methods it calls directly on it in
@@ -1283,17 +1311,8 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                               value: element,
                           },
                       };
-            const variant = element && variantOf(element);
-            if (variant) {
-                const held = {
-                    kind: "variant",
-                    members: variant.members,
-                    absent:
-                        variant.absent === "none" ||
-                        variant.absent === "undefined"
-                            ? "undefined"
-                            : "both",
-                } as const;
+            if (element && variantOf(element)) {
+                const held = orUndefined(element);
                 const found = {
                     cpp: `bbl::ir::native_find_optional(${call.receiver!.cpp}, ${callback!.cpp})`,
                     held: {
@@ -2157,7 +2176,7 @@ function uiRows(): [string, Speller][] {
                 ? `static_cast<void>(${uiReplaceChildrenCpp(native, "parent")}); `
                 : "";
             // A value `node`: a string's text, else an element.
-            const appendValue = `if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')});`;
+            const appendValue = `if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementRef>(node, "a DOM node")')});`;
             if (call.arguments.some((argument) => argument.spread))
                 return {
                     cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { ${appendValue} } }(${parent})`,
@@ -2204,7 +2223,7 @@ function uiRows(): [string, Speller][] {
                     ? arg.cpp
                     : arg.held === "string"
                       ? `bbl::ui_create_text_node(${eng}, ${arg.cpp})`
-                      : `[&](const bbl::ir::Value& v) -> bbl::UiElementHandle { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementHandle>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
+                      : `[&](const bbl::ir::Value& v) -> bbl::UiElementRef { return v.is<std::string>() ? bbl::ui_create_text_node(${eng}, bbl::ir::to_string(v)) : bbl::ir::unbox_engine<bbl::UiElementRef>(v, "a DOM node"); }(${spelling.convert(arg, "value")})`,
             );
             const args = `${eng}, node, {${items.join(", ")}}`;
             const insert =
@@ -2402,7 +2421,7 @@ function uiRows(): [string, Speller][] {
             const found = markup?.nodes;
             return found
                 ? {
-                      cpp: `bbl::ir::engine_array(bbl::js::Array<bbl::UiElementHandle>{${found.map((node) => markupElement(call, spelling, node)).join(", ")}})`,
+                      cpp: `bbl::ir::engine_array(bbl::js::Array<bbl::UiElementRef>{${found.map((node) => markupElement(call, spelling, node)).join(", ")}})`,
                       held: "value",
                   }
                 : unmarkedQueryAll(root)(call, spelling);
@@ -2507,11 +2526,11 @@ function uiRows(): [string, Speller][] {
                     handleOf(optionalOf(other!.held)!.value) === "ui-element"
                 )
                     return {
-                        cpp: `[&](const bbl::UiElementHandle anc, const std::optional<bbl::UiElementHandle>& node) -> bool { return node.has_value() && bbl::ui_contains(${eng}, anc, *node); }(${parent}, ${other!.cpp})`,
+                        cpp: `[&](const bbl::UiElementHandle anc, const std::optional<bbl::UiElementRef>& node) -> bool { return node.has_value() && bbl::ui_contains(${eng}, anc, *node); }(${parent}, ${other!.cpp})`,
                         held: "boolean",
                     };
                 return {
-                    cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; if (const auto handle = bbl::ir::engine_handle_if<bbl::UiElementHandle>(node)) return bbl::ui_contains(${eng}, anc, *handle); if (bbl::ir::is_engine<bbl::DomEventTargetValue>(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
+                    cpp: `[&](const bbl::UiElementHandle anc, const bbl::ir::Value& node) -> bool { if (bbl::ir::is_nullish(node)) return false; if (const auto handle = bbl::ir::engine_handle_if<bbl::UiElementRef>(node)) return bbl::ui_contains(${eng}, anc, *handle); if (bbl::ir::is_engine<bbl::DomEventTargetValue>(node)) return false; return bbl::ui_contains(${eng}, anc, bbl::ir::unbox_engine<bbl::UiElementRef>(node, "a DOM node")); }(${parent}, ${spelling.convert(other!, "value")})`,
                     held: "boolean",
                 };
             },
@@ -2576,8 +2595,8 @@ function uiRows(): [string, Speller][] {
                         : optionalOf(ref!.held) &&
                             handleOf(optionalOf(ref!.held)!.value) ===
                                 "ui-element"
-                          ? `(${ref!.cpp}).value_or(bbl::UiElementHandle{})`
-                          : `[&](const bbl::ir::Value& r) -> bbl::UiElementHandle { return bbl::ir::is_nullish(r) ? bbl::UiElementHandle{} : bbl::ir::unbox_engine<bbl::UiElementHandle>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
+                          ? `(${ref!.cpp}).value_or(bbl::UiElementRef{})`
+                          : `[&](const bbl::ir::Value& r) -> bbl::UiElementRef { return bbl::ir::is_nullish(r) ? bbl::UiElementRef{} : bbl::ir::unbox_engine<bbl::UiElementRef>(r, "a DOM node"); }(${spelling.convert(ref!, "value")})`;
                 return {
                     cpp: `bbl::ui_insert_child(${eng}, ${parentCpp}, ${childCpp}, ${refCpp})`,
                     held: heldHandle("ui-element"),
@@ -2853,7 +2872,7 @@ function uiRows(): [string, Speller][] {
                         : {
                               text: false,
                               name: `node_${index}`,
-                              cpp: `const bbl::UiElementHandle node_${index} = ${element(node, spelling, "A prepended node")};`,
+                              cpp: `const bbl::UiElementRef node_${index} = ${element(node, spelling, "A prepended node")};`,
                           },
                 );
                 const reference = uiFirstChildNodeCpp(
@@ -2908,7 +2927,7 @@ function uiRows(): [string, Speller][] {
                         : uiFocusCpp(engine, target);
                 if (call.receiver?.held === "value") {
                     return {
-                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { ${focus("*bbl_el")}; } }(${call.receiver.cpp})`,
+                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementRef>(bbl_target)) { ${focus("*bbl_el")}; } }(${call.receiver.cpp})`,
                         held: "void",
                     };
                 }
@@ -2942,7 +2961,7 @@ function uiRows(): [string, Speller][] {
                 const engine = domEngine(spelling);
                 if (call.receiver?.held === "value") {
                     return {
-                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementHandle>(bbl_target)) { bbl::ui_blur(${engine}, *bbl_el); } }(${call.receiver.cpp})`,
+                        cpp: `[&](const bbl::ir::Value& bbl_target) { if (const auto bbl_el = bbl::ir::engine_handle_if<bbl::UiElementRef>(bbl_target)) { bbl::ui_blur(${engine}, *bbl_el); } }(${call.receiver.cpp})`,
                         held: "void",
                     };
                 }
@@ -3280,11 +3299,11 @@ function uiRows(): [string, Speller][] {
                     .join(" ");
                 return {
                     cpp: [
-                        "[&](bbl::Engine& eng, bbl::UiElementHandle el) {",
+                        "[&](bbl::Engine& eng, bbl::UiElementRef el) {",
                         "auto style = bbl::ir::make_literal();",
                         "const auto reader = [&](std::string_view key) {",
                         "return bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(",
-                        "std::tuple<bbl::Engine*, bbl::UiElementHandle, std::string_view>{&eng, el, key},",
+                        "std::tuple<bbl::Engine*, bbl::UiElementRef, std::string_view>{&eng, el, key},",
                         "[](auto& env, bbl::ir::Value, bbl::ir::Args args) {",
                         "auto [engine, element, name] = env;",
                         "if (!name.empty()) return bbl::ir::Value(bbl::ui_computed_style(*engine, element, name));",
@@ -3393,7 +3412,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             held: heldHandle("ui-element"),
         }),
     ],
-    // The document's visibility, on the program's engine (`documentVisibilityCpp`).
+    // The document's visibility, on the engine its `visibilitychange` runs on (`documentVisibilityCpp`).
     ...(["hidden", "visibilityState"] as const).map(
         (
             property,
@@ -3403,7 +3422,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         ] => [
             `document.${property}`,
             (spelling) => {
-                const engine = spelling.programEngine();
+                const engine = spelling.engine();
                 return engine
                     ? {
                           cpp: documentVisibilityCpp(
@@ -3582,6 +3601,15 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     [
         "navigator.userAgentData",
         () => ({ cpp: "bbl::ir::Value()", held: "value" }),
+    ],
+    [
+        "GPUAdapter",
+        (spelling) =>
+            spelling.realm()
+                ? { cpp: "bbl::ir::gpu_adapter_interface()", held: "value" }
+                : spelling.refuse(
+                      "GPUAdapter outside an application realm is not spelled yet.",
+                  ),
     ],
     [
         "navigator.gpu",
@@ -4021,7 +4049,7 @@ function domListenerRows(): [string, Speller][] {
             handleOf(receiverInner) === "ui-element"
         )
             return {
-                targetCpp: "bbl::DomEventTarget::node(element.value)",
+                targetCpp: "bbl::DomEventTarget::node(element)",
                 param: "const bbl::UiElementHandle element, ",
                 arg: `${element(call.receiver, spelling, "A DOM listener's target")}, `,
                 dynamic: false,
@@ -4430,7 +4458,7 @@ function domListenerRows(): [string, Speller][] {
             );
             const engine = domEngine(spelling);
             return {
-                cpp: `[&](const bbl::UiElementHandle element) { return ${operation}(bbl::dom_target_value(${engine}, bbl::DomEventTarget::node(element.value)), ${spelling.convert(id!, "number")}); }(${target})`,
+                cpp: `[&](const bbl::UiElementHandle element) { return ${operation}(bbl::dom_target_value(${engine}, bbl::DomEventTarget::node(element)), ${spelling.convert(id!, "number")}); }(${target})`,
                 held: name === "hasPointerCapture" ? "boolean" : "void",
             };
         };
@@ -4587,6 +4615,21 @@ function listenerCallback(
         spelling.refuse(
             "A DOM listener other than a program function declaring at most its event is not spelled yet.",
         );
+    const hidden = removing ? undefined : listener?.hiddenEvent;
+    if (hidden === "other")
+        spelling.refuse(
+            "A DOM listener whose type hides a parameter other than a boolean it only tests is not spelled yet.",
+        );
+    if (hidden === "tested boolean") {
+        // An event in a boolean's place is true to what tests it.
+        const event = domListenerEventCpp(family);
+        return useNative && listener?.nativeCallback
+            ? listener.nativeCallback({
+                  params: [{ type: event, name: "event" }],
+                  args: [{ cpp: "true", held: "boolean" }],
+              })
+            : `bbl::ir::event_reading_listener<std::remove_cvref_t<${event}>>(listener, [](const auto&) { return bbl::ir::Value(true); })`;
+    }
     if (useNative && !removing && listener?.nativeCallback) {
         if (listener.functionParameters === 0)
             return listener.nativeCallback({
@@ -5825,6 +5868,16 @@ function syntheticEventRows(): NativeIntrinsicRow[] {
                 };
             }),
         ),
+        // Another event than a CustomEvent the call constructs, made elsewhere or of another kind.
+        ...[...DISPATCH_CUSTOM_EVENTS].map(([name, { target }]) =>
+            row(name, (call, spelling) => {
+                const [event] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::dispatch_event(${domEngine(spelling)}, bbl::DomEventTarget::${target}(), ${spelling.convert(event!, "value")})`,
+                    held: "boolean",
+                };
+            }),
+        ),
         row("EventTarget.prototype.dispatchEvent", (call, spelling) => {
             const [event] = plainArguments(call, spelling, 1, 1);
             const surface = spelling.surfaceCanvasEngine();
@@ -5892,10 +5945,9 @@ export const IR_INTRINSIC_HEADERS: ReadonlyMap<string, string> = new Map([
     ...NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
         row.header ? [[row.name, row.header]] : [],
     ),
-    ...["navigator", "navigator.gpu"].map((name): [string, string] => [
-        name,
-        "ir_gpu_adapter.hpp",
-    ]),
+    ...["GPUAdapter", "navigator", "navigator.gpu"].map(
+        (name): [string, string] => [name, "ir_gpu_adapter.hpp"],
+    ),
 ]);
 
 export const IR_BODY_HEADERS: ReadonlyMap<string, string> = new Map(
@@ -8929,12 +8981,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 spelling.refuse(
                     "JSON.stringify with a replacer is not spelled.",
                 );
+            // A value held dynamic or optional may be the undefined it answers for.
+            const absent =
+                value!.stringifiesNothing ||
+                value!.held === "value" ||
+                optionalOf(value!.held) !== undefined;
             return {
-                cpp: `bbl::ir::json_stringify(${[
+                cpp: `bbl::ir::${absent ? "json_stringify_optional" : "json_stringify"}(${[
                     spelling.convert(value!, "value"),
                     ...(space ? [spelling.number(space)] : []),
                 ].join(", ")})`,
-                held: "string",
+                held: absent ? heldOptional("undefined", "string") : "string",
             };
         },
     ],

@@ -15,7 +15,7 @@ int main() try {
         ui_set_attribute(engine, row, "style",
                          "width:322px;columns:2;column-gap:22px;column-rule:2px solid red;");
         ui_append_child(engine, host, row);
-        std::vector<UiElementHandle> items;
+        std::vector<UiElementRef> items;
         for (const int height : {90, 10, 10, 10}) {
             const auto child = ui_create_element(engine, "article");
             ui_set_attribute(engine, child, "style",
@@ -60,7 +60,7 @@ int main() try {
             return top && bottom;
         };
         assert(rule(160, 162, 90));
-        for (const auto child : items) {
+        for (const auto& child : items) {
             ui_set_style_property(engine, child, "height", "40px");
             ui_set_style_property(engine, child, "margin-bottom", "14px");
         }

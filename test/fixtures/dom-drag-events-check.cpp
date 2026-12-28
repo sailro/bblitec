@@ -32,8 +32,8 @@ bbl::UiElementHandle box(bbl::Engine& engine, const char* left) {
 void listen(bbl::Engine& engine, Page& page) {
     using namespace bbl;
     page.root = box(engine, "0");
-    const auto root = DomEventTarget::node(page.root.value);
-    const auto other = DomEventTarget::node(box(engine, "250px").value);
+    const auto root = DomEventTarget::node(page.root);
+    const auto other = DomEventTarget::node(box(engine, "250px"));
     const auto document = DomEventTarget::document(), window = DomEventTarget::window();
     on_dom_drag(
         engine, document, "dragenter", 1,
@@ -164,7 +164,7 @@ int run() {
         send(SDL_EVENT_DROP_COMPLETE);
         assert(page.log == before + "EOL");
         // Removing the handler stops its cancellation and prevents a subsequent drop.
-        set_dom_drag_handler(engine, DomEventTarget::node(page.root.value), "dragover", {});
+        set_dom_drag_handler(engine, DomEventTarget::node(page.root), "dragover", {});
         send(SDL_EVENT_DROP_BEGIN);
         send(SDL_EVENT_DROP_POSITION);
         drop_files();

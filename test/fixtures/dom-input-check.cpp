@@ -84,19 +84,18 @@ void element_from_point(SDL_Window* window) {
     const auto panel = place(engine, "div", "left:20px;top:20px;width:200px;height:80px");
     const auto button = place(engine, "button", "left:20px;top:20px;width:80px;height:40px");
     place(engine, "div", "left:20px;top:20px;width:200px;height:80px;pointer-events:none");
-    on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 1,
+    on_dom_pointer(engine, DomEventTarget::node(button), "click", 1,
                    [](const PlatformMouseEvent&) {});
     // No display has laid the document out yet.
     assert(throws(std::type_identity<std::logic_error>{}, 40));
     pal::UiRmlRuntime runtime(engine, window, 640, 480);
     pal::update_ui_rml_runtime(runtime, 640, 480);
-    assert(at(40, 40) == DomEventTarget::node(button.value));
-    assert(at(150, 60) == DomEventTarget::node(panel.value));
+    assert(at(40, 40) == DomEventTarget::node(button));
+    assert(at(150, 60) == DomEventTarget::node(panel));
     // The canvas is the page's background; without one the root element answers.
     assert(at(300, 300) == DomEventTarget::canvas());
     engine.dom_input->canvas_background = false;
-    assert(at(300, 300) ==
-           DomEventTarget::node(ui_document_root(engine, UiDocumentPart::Html).value));
+    assert(at(300, 300) == DomEventTarget::node(ui_document_root(engine, UiDocumentPart::Html)));
     engine.dom_input->canvas_background = true;
     // Outside the viewport there is no element; its far edges are inside.
     assert(!at(-1, 5) && !at(5, -1) && !at(641, 5) && !at(5, 481));
@@ -112,7 +111,7 @@ void event_handlers(SDL_Window* window) {
     const auto button = place(engine, "button",
                               "left:0;top:0;width:80px;height:40px;padding:4px;"
                               "border:3px solid black;box-sizing:content-box");
-    const auto target = DomEventTarget::node(button.value);
+    const auto target = DomEventTarget::node(button);
     std::string order;
     int clicks = 0;
     const auto listen = [&](std::size_t identity, auto callback) {
@@ -163,7 +162,7 @@ void drive_page() {
         const auto button = ui_get_element_by_id(engine, "button"),
                    log = ui_get_element_by_id(engine, "log");
         const auto path = engine.dom_input->hit_path(40, 40);
-        assert(path.front() == DomEventTarget::node(button.value));
+        assert(path.front() == DomEventTarget::node(button));
         assert(path.back() == DomEventTarget::window());
         const auto send = [&](SDL_Event event) {
             const auto batch = pal::prepare_dom_platform_input(engine, event);
@@ -190,7 +189,7 @@ void drive_page() {
         down.button.y = 40;
         down.button.clicks = 1;
         double click_detail = -1;
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 899,
+        on_dom_pointer(engine, DomEventTarget::node(button), "click", 899,
                        [&](const PlatformMouseEvent& event) { click_detail = event.detail; });
         assert(send(down));
         assert(ui_element(engine, log).text == "DPW");
@@ -203,7 +202,7 @@ void drive_page() {
         assert(ui_element(engine, log).text == "DPWC");
         assert(click_detail == 1);
         double wheel_x = 0;
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "wheel", 898,
+        on_dom_pointer(engine, DomEventTarget::node(button), "wheel", 898,
                        [&](const PlatformMouseEvent& event) { wheel_x = event.delta_x; });
         SDL_Event wheel{};
         wheel.type = SDL_EVENT_MOUSE_WHEEL;
@@ -226,7 +225,7 @@ void drive_page() {
         assert(send(key));
         assert(ui_element(engine, log).text == "DPWCDWMK");
         int clicks = 0;
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 900,
+        on_dom_pointer(engine, DomEventTarget::node(button), "click", 900,
                        [&](const PlatformMouseEvent& event) {
                            assert(!event.dom->trusted);
                            assert(event.dom->path.back() == DomEventTarget::window());
@@ -239,14 +238,14 @@ void drive_page() {
                          "position:absolute;left:260px;top:20px;width:80px;height:40px");
         ui_append_child(engine, ui_document_root(engine, UiDocumentPart::Body), late);
         pal::update_ui_rml_runtime(runtime, 640, 480);
-        assert(engine.dom_input->hit_path(280, 40).front() != DomEventTarget::node(late.value));
-        on_dom_pointer(engine, DomEventTarget::node(late.value), "click", 901,
+        assert(engine.dom_input->hit_path(280, 40).front() != DomEventTarget::node(late));
+        on_dom_pointer(engine, DomEventTarget::node(late), "click", 901,
                        [](const PlatformMouseEvent&) {});
         pal::update_ui_rml_runtime(runtime, 640, 480);
-        assert(engine.dom_input->hit_path(280, 40).front() == DomEventTarget::node(late.value));
+        assert(engine.dom_input->hit_path(280, 40).front() == DomEventTarget::node(late));
         ui_set_style_property(engine, late, "pointer-events", "none");
         pal::update_ui_rml_runtime(runtime, 640, 480);
-        assert(engine.dom_input->hit_path(280, 40).front() != DomEventTarget::node(late.value));
+        assert(engine.dom_input->hit_path(280, 40).front() != DomEventTarget::node(late));
         SDL_Event leave{};
         leave.type = SDL_EVENT_WINDOW_MOUSE_LEAVE;
         assert(!send(leave));
@@ -278,7 +277,7 @@ void drive_page() {
     {
         Engine engine;
         pal::update_engine_canvas_metrics(engine, 640, 480, 1, 1);
-        std::array<UiElementHandle, 2> buttons;
+        std::array<UiElementRef, 2> buttons;
         std::array<std::set<double>, 2> held;
         std::map<double, bool> primary;
         int mouse_downs = 0, cancelled = 0;
@@ -288,7 +287,7 @@ void drive_page() {
                              "position:absolute;left:" + std::to_string(20 + i * 120) +
                                  "px;top:20px;width:80px;height:60px");
             ui_append_to_root(engine, button);
-            on_dom_pointer(engine, DomEventTarget::node(button.value), "pointerdown", 1,
+            on_dom_pointer(engine, DomEventTarget::node(button), "pointerdown", 1,
                            [&, i](const PlatformMouseEvent& event) {
                                assert(event.pointer_type == "touch" && event.buttons == 1);
                                held[i].insert(event.pointer_id);
@@ -297,17 +296,16 @@ void drive_page() {
                                    event.prevent_default();
                            });
             for (const auto type : {"pointerup", "pointercancel"})
-                on_dom_pointer(engine, DomEventTarget::node(button.value), type, 2,
+                on_dom_pointer(engine, DomEventTarget::node(button), type, 2,
                                [&, i](const PlatformMouseEvent& event) {
-                                   assert(event.dom->target ==
-                                          DomEventTarget::node(buttons[i].value));
+                                   assert(event.dom->target == DomEventTarget::node(buttons[i]));
                                    assert(event.buttons == 0);
                                    assert(primary.at(event.pointer_id) == event.is_primary);
                                    assert(held[i].erase(event.pointer_id) == 1);
                                    if (event.dom->type == "pointercancel")
                                        ++cancelled;
                                });
-            on_dom_pointer(engine, DomEventTarget::node(button.value), "mousedown", 3,
+            on_dom_pointer(engine, DomEventTarget::node(button), "mousedown", 3,
                            [&](const PlatformMouseEvent&) { ++mouse_downs; });
         }
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
@@ -461,7 +459,7 @@ void drive_page() {
                         });
         const auto control = ui_create_element(engine, "button");
         ui_append_child(engine, ui_document_root(engine, UiDocumentPart::Body), control);
-        on_dom_keyboard(engine, DomEventTarget::node(control.value), "keydown", 42,
+        on_dom_keyboard(engine, DomEventTarget::node(control), "keydown", 42,
                         [&](const PlatformKeyboardEvent&) { ++control_keys; });
         pal::update_ui_rml_runtime(runtime, 640, 480);
         SDL_Event key{};

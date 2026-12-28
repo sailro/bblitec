@@ -417,10 +417,10 @@ int main() try {
         const auto canvas = ui_create_element(engine, "canvas");
         ui_set_attribute(engine, canvas, "style", "width:40px;height:40px;");
         ui_append_to_root(engine, canvas);
-        hud_marker = ui_create_element(engine, "div");
-        ui_set_attribute(engine, hud_marker, "style",
-                         "width:20px;height:10px;background-color:red;");
-        ui_append_to_root(engine, hud_marker);
+        const auto element = ui_create_element(engine, "div");
+        ui_set_attribute(engine, element, "style", "width:20px;height:10px;background-color:red;");
+        ui_append_to_root(engine, element);
+        hud_marker = element;
         const auto run = window_canvas(canvas)->rendering_context();
         require(window_element_size(canvas).width == 40, "Initial canvas layout failed");
         run->publish(40, 40, std::make_shared<OffscreenImage>());

@@ -7,7 +7,13 @@ using Target = bbl::DomEventTarget;
 using Event = bbl::PlatformMouseEvent;
 using Registry = bbl::DomEventListeners<Event>;
 const auto window = Target::window(), document = Target::document();
-const auto parent = Target::node(1), child = Target::node(2);
+const auto parent = Target::node(bbl::UiElementHandle{1, 0});
+const auto child = Target::node(bbl::UiElementHandle{2, 0});
+
+/** An engine whose page has the elements the checks name. */
+struct Page : bbl::Engine {
+    Page() { ui_elements.resize(9); }
+};
 
 void require(bool condition, const char* message) {
     if (!condition)
@@ -181,7 +187,7 @@ void keyboard() {
 }
 
 void engine_ownership() {
-    bbl::Engine application, display;
+    Page application, display;
     int calls = 0;
     bbl::on_dom_pointer(application, child, "pointermove", 1, [&](const Event&) { ++calls; });
     bbl::on_dom_pointer(application, window, "pointermove", 1, [&](const Event&) { ++calls; });
@@ -200,8 +206,8 @@ void engine_ownership() {
 }
 
 void physical_input_transactions() {
-    bbl::Engine application, display;
-    const auto sibling = bbl::DomEventTarget::node(8);
+    Page application, display;
+    const auto sibling = bbl::DomEventTarget::node(bbl::UiElementHandle{8, 0});
     std::vector<std::string> visits;
     bbl::on_dom_pointer(application, child, "pointerout", 1, [&](const Event& event) {
         require(&bbl::dom_event_owner(event) == &application,
@@ -269,7 +275,7 @@ void physical_input_transactions() {
 void pointer_dispatch_completion() {
     for (const auto type : {"pointerup", "pointercancel"}) {
         for (const bool fail : {false, true}) {
-            bbl::Engine engine;
+            Page engine;
             const auto captures = bbl::dom_input(engine).pointer_captures;
             auto event = pointer(type);
             event.pointer_id = 42;
@@ -307,7 +313,7 @@ void pointer_dispatch_completion() {
 
 /** UIEvent.detail: a press's click count reaches its mousedown, mouseup and click; a tap counts one. */
 void click_counts() {
-    bbl::Engine engine;
+    Page engine;
     std::map<std::string, double> details;
     int id = 1;
     for (const auto type : {"pointerover", "mouseover", "pointerdown", "mousedown", "pointerup",

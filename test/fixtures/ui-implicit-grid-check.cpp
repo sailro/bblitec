@@ -45,7 +45,7 @@ UI_FIXTURE(ui_implicit_grid) {
     const auto columns =
         make("div", "position:absolute;left:10px;top:300px;display:grid;grid-auto-flow:column;"
                     "grid-template-rows:repeat(2,10px);grid-auto-columns:20px;");
-    std::vector<UiElementHandle> cells;
+    std::vector<UiElementRef> cells;
     for (int i = 0; i < 3; ++i) {
         cells.push_back(make("div", "width:20px;height:10px;"));
         ui_append_child(engine, columns, cells.back());

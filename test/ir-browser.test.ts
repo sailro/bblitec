@@ -98,8 +98,8 @@ test("creates, appends, writes attributes and class lists through the UI operati
         { fileName: "dom-operations.ts" },
     );
     for (const pattern of [
-        /bbl::UiElementHandle \w+panel = bbl::ui_create_element\((\w+), "div"\);/,
-        /bbl::UiElementHandle \w+label = bbl::ui_create_element\(\w+, "span"\);/,
+        /bbl::UiElementRef \w+panel = bbl::ui_create_element\((\w+), "div"\);/,
+        /bbl::UiElementRef \w+label = bbl::ui_create_element\(\w+, "span"\);/,
         /bbl::ui_append_child\(\w+, \w+panel, \w+label\)/,
         /bbl::ui_append_text\(\w+, parent, /,
         /bbl::ui_append_child\(\w+, parent, \w+label\)/,
@@ -1722,7 +1722,7 @@ install(".b{color:blue}", false);`,
     assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
     assert.match(
         cpp,
-        /\[\]\(const std::optional<bbl::UiElementHandle>& bbl_target,.*const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/,
+        /\[\]\(const std::optional<bbl::UiElementRef>& bbl_target,.*const auto bbl_style_el = bbl::ir::present_optional\(bbl_target,/,
     );
     assert.match(
         cpp,
@@ -1763,9 +1763,9 @@ globalThis.close();`;
                 headlessRealmHost({ timeoutMs: 2000 }) +
                 `
 namespace bbl {
-UiElementHandle ui_create_element(Engine&, std::string_view) {
+UiElementRef ui_create_element(Engine&, std::string_view) {
     static std::uint32_t id = 0;
-    return {++id, 1};
+    return UiElementRef{UiElementHandle{++id, 1}};
 }
 void ui_clear_style_rules(Engine&, UiElementHandle h) { std::cout << h.value << ":"; }
 void ui_add_class_style(Engine&, UiElementHandle h, std::string name, std::string) {
@@ -1818,7 +1818,7 @@ document.body.append(button);
     for (const pattern of [
         // The sheet's element is read once for its rules and its text.
         /\{ const auto bbl_style_el = \w+sheet[^;]*; bbl::ui_clear_style_rules\([\w:]+\(\), bbl_style_el\); bbl::ui_add_class_style\([\w:]+\(\), bbl_style_el, "toggle", "color:#102030;"\);/,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\), "click", listener_id, bbl::js::make_closure\(.+?\), false, false, /,
     ])
         assert.match(cpp, pattern);
     for (const [body, message] of [
@@ -1899,11 +1899,11 @@ void new Other();`),
     );
     assert.match(
         named.cpp,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), /,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\), "click", bbl::ir::listener_identity\(listener\), /,
     );
     assert.match(
         named.cpp,
-        /bbl::off_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), false\)/,
+        /bbl::off_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\), "click", bbl::ir::listener_identity\(listener\), false\)/,
     );
     // A query of a created element no lowered markup is inside walks the
     // retained tree at run time, in a program storing markup elsewhere.
@@ -1960,7 +1960,7 @@ new Swatches().build();
     );
     assert.match(
         blurred.cpp,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "blur", /,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\), "blur", /,
     );
     // Options generation knows: a boolean, its capture; a literal, its flags.
     const optioned = compileIrSource(
@@ -1972,7 +1972,7 @@ new Swatches().build();
     );
     assert.match(
         optioned.cpp,
-        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "wheel", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<.+?>\(listener\), false, true, true\)/,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\), "wheel", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<.+?>\(listener\), false, true, true\)/,
     );
     assert.match(
         optioned.cpp,
@@ -2208,7 +2208,7 @@ test("unboxes an element held in an optional or dynamic place, checked, for an e
     );
     assert.match(
         optional.cpp,
-        /std::optional<bbl::UiElementHandle> \w+current = std::optional<bbl::UiElementHandle>\(\);/,
+        /std::optional<bbl::UiElementRef> \w+current = std::optional<bbl::UiElementRef>\(\);/,
     );
     assert.match(
         optional.cpp,
@@ -2222,7 +2222,7 @@ test("unboxes an element held in an optional or dynamic place, checked, for an e
     );
     assert.match(
         dynamic.cpp,
-        /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(\w+current, "[^"]*"\), "data-x", /,
+        /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementRef>\(\w+current, "[^"]*"\), "data-x", /,
     );
 });
 
@@ -2267,10 +2267,10 @@ test("looks an element up by id as an optional handle or null", () => {
     );
     assert.match(
         cpp,
-        /std::optional<bbl::UiElementHandle> \w+status = bbl::ir::optional_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
+        /std::optional<bbl::UiElementRef> \w+status = bbl::ir::optional_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
     );
     assert.match(cpp, /bbl::ui_set_attribute\(\w+, \(\*\w+\), "data-state", /);
-    assert.doesNotMatch(cpp, /unbox_engine<bbl::UiElementHandle>/);
+    assert.doesNotMatch(cpp, /unbox_engine<bbl::UiElementRef>/);
     assert.ok(manifest.features.includes("ui:rml"));
     const page = compileIrSource(
         'console.log(document.getElementById("status"));\n',
@@ -2356,8 +2356,8 @@ test("queries the document and elements by literal selectors as retained queries
         { fileName: "dom-queries.ts" },
     );
     for (const pattern of [
-        /std::optional<bbl::UiElementHandle> \w+first = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
-        /std::optional<bbl::UiElementHandle> \w+inner = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
+        /std::optional<bbl::UiElementRef> \w+first = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
+        /std::optional<bbl::UiElementRef> \w+inner = bbl::ir::optional_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
         /bbl::ui_query_element\(\w+, \w+panel, \{[^;]*"section"[^;]*, bbl::UiQueryMode::Closest\)/,
         /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
     ])
@@ -2720,7 +2720,7 @@ globalThis.close();`,
             headlessRealmHost({ timeoutMs: 2000 }) +
             `
 namespace bbl {
-UiElementHandle ui_create_svg_element(Engine&, std::string_view) { return {1, 1}; }
+UiElementRef ui_create_svg_element(Engine&, std::string_view) { return UiElementRef{UiElementHandle{1, 1}}; }
 js::Nullable<js::DomMatrixHandle> ui_svg_screen_ctm(Engine&, UiElementHandle) {
     return js::make_ref<js::DomMatrix>(js::DomMatrix{0, 2, -2, 0, 30, 20});
 }
@@ -2765,7 +2765,7 @@ test("appends to the document's body, and spread nodes in order", () => {
         { fileName: "dom-body.ts" },
     );
     for (const pattern of [
-        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementHandle>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
         /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
     ])
         assert.match(cpp, pattern);

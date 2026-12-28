@@ -538,7 +538,8 @@ export function resolveBundledAsset(
 }
 
 /** Asset family predicates for explicit whole-directory public mirroring (`--mirror-public-dir`). */
-export type PublicMirrorAssetKind = "texture" | "gltf" | "env" | "fetch";
+export type PublicMirrorAssetKind =
+    "texture" | "ktx2" | "gltf" | "env" | "fetch";
 
 /** One lazy directory snapshot per reach, filtered by the loader predicates. */
 export function createPublicMirror(
@@ -559,11 +560,13 @@ export function createPublicMirror(
             kind === "texture"
                 ? (source: string) =>
                       imageCodecForFileName(source) !== undefined
-                : kind === "gltf"
-                  ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
-                  : kind === "env"
-                    ? (source: string) => /\.env$/i.test(source)
-                    : () => true;
+                : kind === "ktx2"
+                  ? (source: string) => /\.ktx2$/i.test(source)
+                  : kind === "gltf"
+                    ? (source: string) => /\.(?:glb|gltf)$/i.test(source)
+                    : kind === "env"
+                      ? (source: string) => /\.env$/i.test(source)
+                      : () => true;
         const urls = files
             .filter(accepts)
             .map((file) => `/${relative(root, file).split(sep).join("/")}`);

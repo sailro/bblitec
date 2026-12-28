@@ -79,7 +79,7 @@ const handleCppTypes: Record<HandleKind, string> = {
     "camera-ortho": "bbl::CameraHandle",
     "property-animation-group": "bbl::PropertyAnimationGroup",
     "morph-targets": "bbl::MorphTargets",
-    "ui-element": "bbl::UiElementHandle",
+    "ui-element": "bbl::UiElementRef",
     "utility-layer": "bbl::UtilityLayerHandle",
     "pointer-drag": "bbl::PointerDragHandle",
     gamepad: "bbl::GamepadHandle",

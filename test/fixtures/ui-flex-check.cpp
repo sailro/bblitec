@@ -13,7 +13,7 @@ int main() {
         ui_set_attribute(
             engine, panel, "style",
             "display:flex;width:220px;height:120px;flex-flow:wrap row;align-content:start;align-items:start;column-gap:10px;row-gap:8px;");
-        std::vector<UiElementHandle> children;
+        std::vector<UiElementRef> children;
         for (int i = 0; i < 3; ++i) {
             const auto child = ui_create_element(engine, "div");
             ui_set_attribute(engine, child, "style", "flex:0 0 100px;height:20px;");
@@ -356,7 +356,7 @@ int main() {
              {{"margin:0 7px;padding:0 3px;flex:1;", 100}},
              120},
         };
-        std::vector<UiElementHandle> rows;
+        std::vector<UiElementRef> rows;
         for (const auto& contribution : contributions) {
             const auto measured_row =
                 make((std::string(
@@ -427,7 +427,7 @@ int main() {
         // Without automatic minimums the items share the measured width.
         const auto zero_minimums =
             make("position:fixed;top:400px;right:18px;display:flex;align-items:start;");
-        std::vector<UiElementHandle> shared;
+        std::vector<UiElementRef> shared;
         for (const int content : {100, 60}) {
             shared.push_back(make("flex:1 1 0px;min-width:0;"));
             ui_append_child(engine, shared.back(),
@@ -461,7 +461,7 @@ int main() {
              {{"flex:0 1 auto;max-width:40px;", 100}, {"flex:0 1 auto;", 60}},
              {40, 60}},
         };
-        std::vector<std::vector<UiElementHandle>> minimum_items;
+        std::vector<std::vector<UiElementRef>> minimum_items;
         for (const auto& minimum : minimums) {
             const auto minimum_row = make(
                 "position:absolute;left:10px;top:420px;width:120px;display:flex;align-items:start;");

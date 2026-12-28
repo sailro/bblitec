@@ -19,7 +19,7 @@ UI_FIXTURE(ui_grid_column) {
         const auto range = make("input", "width:100%;grid-column:1 / 3;margin:0;");
         ui_set_attribute(engine, range, "type", "range");
         const auto next = make("span", "height:20px;");
-        for (const auto child : {title, output, range, next})
+        for (const auto& child : {title, output, range, next})
             ui_append_child(engine, grid, child);
         ui_append_to_root(engine, grid);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);
@@ -70,7 +70,7 @@ UI_FIXTURE(ui_grid_column) {
         const auto output = make("output", "width:40px;height:20px;");
         const auto range = make("input", "width:100%;grid-column:1 / 3;margin:0;");
         ui_set_attribute(engine, range, "type", "range");
-        for (const auto child : {title, output, range})
+        for (const auto& child : {title, output, range})
             ui_append_child(engine, row, child);
         ui_append_child(engine, details, row);
         ui_append_child(engine, panel, details);
@@ -81,7 +81,7 @@ UI_FIXTURE(ui_grid_column) {
         const auto intrinsic_output = make("output", "width:40px;height:20px;");
         const auto intrinsic_range = make("input", "width:100%;grid-column:1 / 3;margin:0;");
         ui_set_attribute(engine, intrinsic_range, "type", "range");
-        for (const auto child : {intrinsic_title, intrinsic_output, intrinsic_range})
+        for (const auto& child : {intrinsic_title, intrinsic_output, intrinsic_range})
             ui_append_child(engine, intrinsic, child);
         ui_append_to_root(engine, intrinsic);
         pal::UiRmlRuntime runtime(engine, window, 640, 480);

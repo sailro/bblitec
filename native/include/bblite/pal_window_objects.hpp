@@ -9,6 +9,7 @@ public:
     using Callback = js::Callback<void()>;
     explicit ResizeObserver(Callback callback) : callback_(std::move(callback)) {}
     void observe(UiElementHandle element);
+    /** Also when the document lets go of the element, which only its observer still named. */
     void unobserve(UiElementHandle element);
     void disconnect();
     void deliver();
@@ -20,7 +21,8 @@ private:
     // cannot discover their control block. The factory supplies this weak identity.
     std::weak_ptr<ResizeObserver> self_;
     Callback callback_;
-    std::unordered_map<std::uint32_t, UiClientRect> observed_;
+    /** In the order observed, which `deliver` reads them in. */
+    std::vector<std::pair<UiElementHandle, UiClientRect>> observed_;
 };
 
 class MediaQueryList {
@@ -67,6 +69,8 @@ public:
     void observe(UiElementHandle element, std::optional<std::vector<std::string>> filter,
                  bool subtree = false);
     void disconnect();
+    /** The document let go of the element. */
+    void forget(UiElementHandle element);
     void notify(UiElementHandle element, const std::string& attribute);
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(callback_); }
 

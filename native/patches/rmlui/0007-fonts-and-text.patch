@@ -526,7 +526,7 @@ index fe1dd2e..acef8c0 100644
  
  	FontEngineInterface* font_engine_interface = GetFontEngineInterface();
  
-@@ -265,20 +376,41 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
+@@ -265,20 +376,44 @@ bool ElementText::GenerateLine(String& line, int& line_length, float& line_width
  		// Generate the next token and determine its pixel-length.
  		bool break_line = BuildToken(token, next_token_begin, string_end, line.empty() && trim_whitespace_prefix, collapse_white_space,
  			break_at_endline, text_transform_property, decode_escape_characters);
@@ -541,10 +541,14 @@ index fe1dd2e..acef8c0 100644
  		{
  			const bool is_last_token = LastToken(next_token_begin, string_end, collapse_white_space, break_at_endline);
 -			int max_token_width = RoundDownToIntegerClamped(maximum_line_width - (is_last_token ? line_width + right_spacing_width : line_width));
-+			float max_token_width = maximum_line_width - (is_last_token ? line_width + right_spacing_width : line_width);
++			// Summed as the line's own width is, so that a line measured from its text holds it.
++			const auto exceeds_line = [&](float width) {
++				const float total = line_width + width;
++				return (is_last_token ? total + right_spacing_width : total) > maximum_line_width;
++			};
 +
 +			// Spaces ending the token are removed or hang at a line end, so they never make the token overflow.
-+			bool overflows = token_width > max_token_width;
++			bool overflows = exceeds_line(token_width);
 +			if (overflows && (collapse_white_space || white_space_property == WhiteSpace::Prewrap))
 +			{
 +				const size_t content_end = token.find_last_not_of(' ');
@@ -554,10 +558,9 @@ index fe1dd2e..acef8c0 100644
 +					const Character prior = (spaces == token.data()
 +							? previous_codepoint
 +							: StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(spaces - 1, token.data()), spaces));
-+					overflows = token_width -
-+							font_engine_interface->GetStringWidth(font_face_handle, StringView(spaces, token.data() + token.size()), text_shaping_context,
-+								prior) >
-+						max_token_width;
++					overflows = exceeds_line(token_width -
++						font_engine_interface->GetStringWidth(font_face_handle, StringView(spaces, token.data() + token.size()), text_shaping_context,
++							prior));
 +				}
 +			}
  
@@ -569,11 +572,11 @@ index fe1dd2e..acef8c0 100644
  				{
  					// Try to break up the word
 -					max_token_width = RoundDownToIntegerClamped(maximum_line_width - line_width);
-+					max_token_width = maximum_line_width - line_width;
++					const float max_token_width = maximum_line_width - line_width;
  					const int token_max_size = int(next_token_begin - token_begin);
  					const char* partial_string_end = token_begin + token_max_size;
  
-@@ -353,6 +485,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
+@@ -353,6 +488,22 @@ void ElementText::AddLine(Vector2f line_position, String line)
  	geometry_dirty = true;
  }
  
@@ -596,7 +599,7 @@ index fe1dd2e..acef8c0 100644
  void ElementText::SuppressAutoLayout()
  {
  	dirty_layout_on_change = false;
-@@ -362,6 +510,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -362,6 +513,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  {
  	RMLUI_ZoneScoped;
  
@@ -604,7 +607,7 @@ index fe1dd2e..acef8c0 100644
  	Element::OnPropertyChange(changed_properties);
  
  	bool colour_changed = false;
-@@ -378,6 +527,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -378,6 +530,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  
  		if (colour_changed)
  		{
@@ -612,7 +615,7 @@ index fe1dd2e..acef8c0 100644
  			colour = new_colour;
  		}
  		if (opacity_changed)
-@@ -398,6 +548,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
+@@ -398,6 +551,7 @@ void ElementText::OnPropertyChange(const PropertyIdSet& changed_properties)
  		changed_properties.Contains(PropertyId::RmlUi_Direction) || //
  		changed_properties.Contains(PropertyId::TextOverflow))
  	{
@@ -620,7 +623,7 @@ index fe1dd2e..acef8c0 100644
  		font_face_changed = true;
  		geometry_dirty = true;
  
-@@ -491,14 +642,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -491,14 +645,45 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  	TexturedMeshList mesh_list;
  	mesh_list.reserve(geometry.size());
  
@@ -672,7 +675,7 @@ index fe1dd2e..acef8c0 100644
  	{
  		mesh_list.clear();
  
-@@ -512,23 +694,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -512,23 +697,27 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  			StringIteratorU8 view(line.text, line.text.size());
  			--view;
  
@@ -710,7 +713,7 @@ index fe1dd2e..acef8c0 100644
  	// Apply the new geometry and textures. Reuse the old geometry if the mesh matches, which can be relatively common
  	// where the layout is changed in a way that does not visually affect this element.
  	geometry.resize(mesh_list.size());
-@@ -540,6 +726,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
+@@ -540,6 +729,7 @@ void ElementText::GenerateGeometry(RenderManager& render_manager, const FontFace
  		geometry[i].texture = mesh_list[i].texture;
  	}
  
@@ -718,7 +721,7 @@ index fe1dd2e..acef8c0 100644
  	generated_decoration = Style::TextDecoration::None;
  	geometry_dirty = false;
  }
-@@ -678,6 +865,18 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
+@@ -678,6 +868,18 @@ static bool BuildToken(String& token, const char*& token_begin, const char* stri
  		}
  		else
  		{

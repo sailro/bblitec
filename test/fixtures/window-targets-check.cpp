@@ -59,8 +59,8 @@ void drive_page() {
     dispatch_dom_pointer(engine, dom_event(PlatformMouseEvent{}, "pagehide",
                                            {DomEventTarget::window()}, false, false));
     assert(ui_get_attribute(engine, panel, "data-pagehide") == "yes");
-    dispatch_dom_pointer(
-        engine, dom_event(PlatformMouseEvent{}, "click", {DomEventTarget::node(panel.value)}));
+    dispatch_dom_pointer(engine,
+                         dom_event(PlatformMouseEvent{}, "click", {DomEventTarget::node(panel)}));
     resize();
     storage();
     assert(ui_get_attribute(engine, panel, "data-resizes") == "1");
@@ -68,7 +68,7 @@ void drive_page() {
     assert(ui_get_attribute(engine, panel, "data-storage") == "1");
     const auto first = dom_target_value(engine, DomEventTarget::window());
     const auto document = dom_target_value(engine, DomEventTarget::document());
-    const auto element = dom_target_value(engine, DomEventTarget::node(panel.value));
+    const auto element = dom_target_value(engine, DomEventTarget::node(panel));
     assert(dom_owner_document(element).has_value() && *dom_owner_document(element) == document);
     assert(!dom_owner_document(document).has_value());
     assert(dom_document_window(document) == first);
@@ -84,7 +84,7 @@ void drive_page() {
     assert(replacement.value != panel.value);
     assert(!element_key.expired());
     const auto replacement_key =
-        dom_target_weak_identity(dom_target_value(engine, DomEventTarget::node(replacement.value)));
+        dom_target_weak_identity(dom_target_value(engine, DomEventTarget::node(replacement)));
     assert(element_key.owner_before(replacement_key) || replacement_key.owner_before(element_key));
     struct Property {
         int value = 0;
