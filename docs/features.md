@@ -93,11 +93,12 @@ Rules:
 
 ## Cameras and input
 
-- ArcRotate and Free cameras, orthographic projection, viewports, and SDL controls are live; `attachControl` variants keep independent attachments.
+- ArcRotate, Free and Geospatial cameras, orthographic projection, viewports, and SDL controls are live; `attachControl` variants keep independent attachments.
 - ArcRotate limits read back as `setCameraLimits` wrote them (`undefined` until set).
 - `shouldHandlePointerDown` receives the press's `PointerEvent` (mouse or touch) in DOM spelling.
 - Window realms route keys to camera controls after a primary press focuses the canvas.
-- Parented/geospatial cameras, high-precision matrices, and floating origin refuse public matrix caches; post-setup orthographic plane writes refuse.
+- `attachGeospatialControls` runs the pinned drag, tilt, wheel, pinch, keyboard and double-click fly-to with every option; it refuses high-precision matrices.
+- Parented cameras, high-precision matrices, and floating origin refuse public matrix caches; post-setup orthographic plane writes refuse.
 
 ## Platforms
 

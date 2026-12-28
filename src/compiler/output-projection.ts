@@ -76,6 +76,7 @@ export const featureSources: Record<Feature, string[]> = {
     "camera:free": [],
     "camera:configurable-free": [],
     "camera:geospatial": [],
+    "camera:geospatial-controls": [],
     "camera:orthographic": [],
     "camera:world-matrix-version": [],
     "camera:view-projection": [],
@@ -545,6 +546,15 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
     "mesh:thin-instances-dynamic": ["mesh:thin-instances"],
     "mesh:thin-instance-gpu-culling": ["mesh:thin-instances"],
     "camera:view-projection": ["camera:world-matrix-version"],
+    // The controls listen on the canvas and the window, and pick the globe
+    // through the camera's view-projection matrix.
+    "camera:geospatial-controls": [
+        "camera:geospatial",
+        "camera:view-projection",
+        "input:dom",
+        "math:mat4-invert",
+        "picking:ray",
+    ],
     "mesh:update-geometry": ["mesh:resize-geometry"],
     "compute:task-execution": [
         "compute:task",
@@ -864,7 +874,10 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     // The geospatial factory, its orientation setter and the pinned
     // recompute both reach live in their own generated translation unit.
     const cameraGeospatialInclude = features.includes("camera:geospatial")
-        ? "#include <bblite/upstream/camera_geospatial.hpp>\n"
+        ? "#include <bblite/upstream/camera_geospatial.hpp>\n" +
+          (features.includes("camera:geospatial-controls")
+              ? "#include <bblite/upstream/geospatial_controls.hpp>\n"
+              : "")
         : "";
     const cameraProjectionInclude =
         (projection.runtimeMeshProfiles &&

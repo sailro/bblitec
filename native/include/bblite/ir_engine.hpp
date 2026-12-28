@@ -400,6 +400,13 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 }
 
 /**
+ * The canvas camera controls of `scene` listen on: its surface's element, the
+ * realm engine's canvas element, or the native window's own canvas.
+ */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE DomEventTargetValue controls_canvas(Engine& engine,
+                                                                          const Scene& scene);
+
+/**
  * The native DOM target of a Window, boxed EventTarget or retained element;
  * none for another value.
  */

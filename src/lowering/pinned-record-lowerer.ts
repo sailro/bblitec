@@ -219,6 +219,11 @@ export interface RecordSpec {
     readonly handle?: string;
     /** Declared by a native header; its members are exactly `members`. */
     readonly native?: boolean;
+    /**
+     * A native record that keeps every member the pin declares: an object
+     * literal with exactly these members is one.
+     */
+    readonly structural?: true;
     /** Emitted from the return type of this pinned function (`module#name`). */
     readonly returnOf?: string;
     /** Pinned members the port does not represent, each with its reason. */
@@ -356,7 +361,7 @@ export interface RecordSchema {
     readonly platformClasses?: ReadonlyMap<string, RecordShape>;
     /**
      * Platform globals read as values (`globalThis.fetch` stored as a
-     * function), keyed by the global's name.
+     * function, `window` as an event target), keyed by the global's name.
      */
     readonly globalValues?: ReadonlyMap<string, ModuleValue>;
     /**
@@ -1054,10 +1059,12 @@ export class PinnedRecordModel {
                     return `optional_${stem(shape.value)}`;
                 case "array":
                 case "set":
+                case "iterator":
                     return `${stem(shape.element)}_${shape.kind}`;
                 case "native":
                 case "function":
                 case "tuple":
+                case "row":
                 case "map":
                 case "weakmap":
                 case "typed":
@@ -1147,26 +1154,38 @@ export class PinnedRecordModel {
             const symbol = type.getSymbol();
             const name = symbol?.name;
             if (this.checker.isTupleType(type)) {
+                const { elementFlags } = (type as ts.TupleTypeReference).target;
                 const elements = this.checker
                     .getTypeArguments(type as ts.TypeReference)
-                    .map((element) => this.shapeOf(element, site));
+                    .map((element, index) => {
+                        const shape = this.shapeOf(element, site);
+                        return elementFlags[index]! & ts.ElementFlags.Optional
+                            ? optionalOf(shape)
+                            : shape;
+                    });
                 if (elements.every((element) => element.kind === "number"))
                     return { kind: "tuple", elements };
                 // A tuple is an array: one of a single element type (the
                 // pin's five image URLs) is that array.
                 const [first] = elements;
                 if (
-                    first === undefined ||
-                    elements.some(
+                    first !== undefined &&
+                    elements.every(
                         (element) =>
-                            this.cppType(element) !== this.cppType(first),
+                            this.cppType(element) === this.cppType(first),
                     )
+                )
+                    return { kind: "array", element: first };
+                if (
+                    first === undefined ||
+                    elementFlags.some((flag) => flag & ts.ElementFlags.Variable)
                 )
                     return this.fail(
                         site,
-                        "Pinned tuples are admitted over numbers or one element type.",
+                        "Pinned tuples are admitted over a fixed list of elements.",
                     );
-                return { kind: "array", element: first };
+                this.include("tuple");
+                return { kind: "row", elements };
             }
             const argumentsOf = (): readonly ts.Type[] =>
                 this.checker.getTypeArguments(type as ts.TypeReference);
@@ -1230,6 +1249,11 @@ export class PinnedRecordModel {
             if (name === "Set" || name === "ReadonlySet")
                 return {
                     kind: "set",
+                    element: this.shapeOf(argumentsOf()[0]!, site),
+                };
+            if (library && (name === "MapIterator" || name === "SetIterator"))
+                return {
+                    kind: "iterator",
                     element: this.shapeOf(argumentsOf()[0]!, site),
                 };
             if (name === "WeakMap")
@@ -1419,7 +1443,7 @@ export class PinnedRecordModel {
         // literal as a member) is not yet comparable, and is not the literal.
         const matching = this.schema.records.filter((spec) => {
             if (
-                spec.native ||
+                (spec.native && !spec.structural) ||
                 this.literalTypes.has(spec.pinned[0]!) ||
                 this.resolvingMembers.has(spec.pinned[0]!) ||
                 this.genericParameters(spec)
@@ -2558,6 +2582,8 @@ export class PinnedRecordModel {
                 case "promise":
                 case "bigint":
                 case "module":
+                case "row":
+                case "iterator":
                     throw new Error(
                         `A pinned ${shape.kind} value does not cross the generation transport.`,
                     );
@@ -5506,6 +5532,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             : `${owner}.${unwrapped.name.text}`;
     }
 
+    /** A platform global read as a value (`globalThis.fetch`, `window`). */
+    private globalValue(node: ts.Expression): ModuleValue | undefined {
+        const values = this.model.schema.globalValues;
+        const global = values?.size ? this.libraryPath(node) : undefined;
+        return global === undefined ? undefined : values?.get(global);
+    }
+
     /** The platform adapter standing in for a pinned call, if one does. */
     private adapterOf(node: ts.CallExpression): CallAdapter | undefined {
         const callee = unwrapTypePreserving(node.expression);
@@ -5684,12 +5717,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (restElement) return restElement.shape;
         if (this.jsonSource(node))
             return this.jsonNarrowed(this.typeAt(node), node);
-        if (ts.isPropertyAccessExpression(node)) {
-            const global = this.libraryPath(node);
-            const platform =
-                global !== undefined
-                    ? this.model.schema.globalValues?.get(global)
-                    : undefined;
+        if (ts.isPropertyAccessExpression(node) || ts.isIdentifier(node)) {
+            const platform = this.globalValue(node);
             if (platform) return platform.shape;
         }
         if (node.kind === ts.SyntaxKind.ThisKeyword) {
@@ -6949,7 +6978,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             if (node.text === "Infinity")
                 return "std::numeric_limits<double>::infinity()";
         }
-        const platform = this.moduleValue(declaration);
+        const platform =
+            this.moduleValue(declaration) ?? this.globalValue(node);
         if (platform) return platform.cpp;
         if (ts.isFunctionDeclaration(declaration))
             return this.functionReference(node, declaration);
@@ -7912,10 +7942,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const owner = node.expression;
         // A platform global read as a value (`globalThis.fetch`).
         const global = this.libraryPath(node);
-        const platformValue =
-            global !== undefined
-                ? this.model.schema.globalValues?.get(global)
-                : undefined;
+        const platformValue = this.globalValue(node);
         if (platformValue)
             return this.narrowed(platformValue.cpp, platformValue.shape, node);
         // `Math.PI` and the other constants of `Math`: the doubles they are.
@@ -7937,8 +7964,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             libraryGlobal(this.checker, expression),
         );
         if (numericConstant !== undefined) return doubleCpp(numericConstant);
-        const first = this.firstIterated(node);
-        if (first !== undefined) return first;
+        const next = this.nextIterated(node);
+        if (next !== undefined) return next;
         const shape = this.ownerShape(owner);
         const value = (): string => this.presentValue(owner);
         switch (shape.kind) {
@@ -8083,11 +8110,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * `set.values().next().value`: the set's first element in insertion
-     * order, absent while it is empty, through a fresh iterator nothing
-     * else holds.
+     * `iterator.next().value`: the next element of a map's or set's
+     * iterator, absent once it is done.
      */
-    private firstIterated(
+    private nextIterated(
         node: ts.PropertyAccessExpression,
     ): string | undefined {
         const pulled = unwrapTypePreserving(node.expression);
@@ -8099,23 +8125,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             pulled.expression.name.text !== "next"
         )
             return undefined;
-        const view = unwrapTypePreserving(pulled.expression.expression);
-        if (
-            !ts.isCallExpression(view) ||
-            view.arguments.length !== 0 ||
-            !ts.isPropertyAccessExpression(view.expression) ||
-            !["values", "keys"].includes(view.expression.name.text)
-        )
-            return undefined;
-        const set = view.expression.expression;
-        const shape = this.ownerShape(set);
-        if (shape.kind !== "set")
-            return this.refuse(
-                node,
-                "Pinned first iterated value of a non-set.",
-            );
+        const iterator = pulled.expression.expression;
+        const shape = this.ownerShape(iterator);
+        if (shape.kind !== "iterator") return undefined;
         return this.narrowed(
-            `bbl::js::set_iterator<${this.cpp(shape.element)}, false>(${this.presentValue(set)}).next().value`,
+            this.collectionResult(
+                `${this.presentValue(iterator)}.next().value`,
+                shape.element,
+            ),
             optionalOf(shape.element),
             node,
         );
@@ -9275,6 +9292,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         return `${receiver()}.erase(${this.convert(node.arguments[0]!, shape.key)})`;
                     case "clear":
                         return `${receiver()}.clear()`;
+                    case "keys":
+                    case "values":
+                        return `bbl::js::map_iterator<${this.cpp(name === "keys" ? shape.key : shape.value)}, bbl::js::MapPart::${name}>(${receiver()})`;
                     default:
                         break;
                 }
@@ -9306,6 +9326,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         return `${receiver()}.erase(${this.convert(node.arguments[0]!, shape.element)})`;
                     case "clear":
                         return `${receiver()}.clear()`;
+                    case "keys":
+                    case "values":
+                        return `bbl::js::set_iterator<${this.cpp(shape.element)}, false>(${receiver()})`;
                     default:
                         break;
                 }
@@ -10979,6 +11002,15 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 return this.refuse(node, "Pinned tuple literal arity.");
             return `${this.cpp(shape)}{${node.elements.map((element) => this.convert(element, { kind: "number" })).join(", ")}}`;
         }
+        if (shape.kind === "row")
+            return `${this.cpp(shape)}{${shape.elements
+                .map((element, index) => {
+                    const item = node.elements[index];
+                    return item
+                        ? this.convert(item, element)
+                        : this.model.absent(element, node);
+                })
+                .join(", ")}}`;
         if (shape.kind === "record") {
             const record = this.model.record(shape.name);
             const order = record.spec.sequence;
@@ -12087,12 +12119,15 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         );
     }
 
-    /** `[a, , b]` bound from a tuple or tuple-typed array `source`, a name read in place. */
+    /**
+     * `[a, , b]` bound from a tuple, a tuple-typed array or a row of the
+     * given elements, `source` a name read in place.
+     */
     private tuplePattern(
         pattern: ts.ArrayBindingPattern,
         source: string,
         indent: string,
-        kind: "tuple" | "array" = "tuple",
+        kind: "tuple" | "array" | readonly RecordShape[] = "tuple",
     ): string[] {
         const lines: string[] = [];
         for (const [index, element] of pattern.elements.entries()) {
@@ -12106,11 +12141,16 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             const elementShape: RecordShape =
                 kind === "array"
                     ? this.shapeAt(element.name)
-                    : { kind: "number" };
+                    : kind === "tuple"
+                      ? { kind: "number" }
+                      : (kind[index] ??
+                        this.refuse(element, "Pinned destructuring element."));
             const value =
                 kind === "array"
                     ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
-                    : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
+                    : kind === "tuple"
+                      ? `bbl::pinned::tuple_at(${source}, ${index}.0)`
+                      : `std::get<${index}>(${source})`;
             const symbol = declaredSymbol(this.checker, element.name);
             const captured = symbol ? this.locals.get(symbol) : undefined;
             if (captured?.captured) {
@@ -13184,11 +13224,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (shape.kind === "array") {
             const index = this.temporary("index");
             const header = `std::size_t ${index} = 0; ${index} < ${range}.size(); ++${index}`;
-            // `for (const [x, y] of points)`: each number of the element's
+            // `for (const [x, y] of points)`: each value of the element's
             // tuple into its own binding.
+            const items = stripOptional(shape.element);
             if (
                 ts.isArrayBindingPattern(binding) &&
-                stripOptional(shape.element).kind === "tuple"
+                (items.kind === "tuple" || items.kind === "row")
             ) {
                 const item = this.temporary("item");
                 return {
@@ -13196,7 +13237,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     header,
                     bindings: [
                         `const auto& ${item} = ${range}[${index}];`,
-                        ...this.tuplePattern(binding, item, ""),
+                        ...this.tuplePattern(
+                            binding,
+                            item,
+                            "",
+                            items.kind === "row" ? items.elements : "tuple",
+                        ),
                     ],
                 };
             }

@@ -21,7 +21,8 @@ const MODULE = "src/fixture/record-collections.ts";
  * `.from`/`.set`/`.slice` across element kinds, `ArrayLike<number>` and
  * `Iterable<T>` parameters (with a default), a record intersected with an
  * optional view of its own member, destructuring `for...of` over records
- * and map entries, an effectful optional-chain head evaluated once, a Map
+ * and map entries, rows of several element types and iterators held across
+ * their `next()` calls, an effectful optional-chain head evaluated once, a Map
  * seeded from a mapped list, a closure default reading an earlier
  * parameter, unread callback parameters, optional array elements and a
  * `Promise<void>` taken as `Promise<unknown>`. `run` prints what it
@@ -168,6 +169,26 @@ function slots(plans: Plan[]): string {
     return [list[0]?.id ?? -1, list[1]?.id ?? -1, list[5]?.id ?? -1].join(",");
 }
 
+function rows(plans: Plan[]): string {
+    const table: [Plan, string, (value: number) => number, number?][] = [
+        [plans[1]!, "double", (value) => value * 2],
+        [plans[2]!, "shift", (value) => value + 1, 100],
+    ];
+    const out: string[] = [];
+    for (const [plan, name, apply, extra] of table) out.push(\`\${name}:\${apply(plan.weight)}:\${extra ?? "none"}\`);
+    for (const [, name] of table) out.push(name);
+    return out.join(",");
+}
+
+function pulled(plans: Plan[]): string {
+    const byId = new Map<number, Plan>(plans.map((plan) => [plan.id, plan]));
+    const iterator = byId.values();
+    const first = iterator.next().value as Plan;
+    const second = iterator.next().value as Plan;
+    const ids = new Set([4, 5]).values();
+    return \`\${first.weight}|\${second.weight}|\${ids.next().value}|\${ids.next().value}|\${ids.next().value}\`;
+}
+
 async function idle(): Promise<void> {}
 
 async function settled(): Promise<string> {
@@ -202,6 +223,8 @@ export async function run(): Promise<string> {
         entries(plans),
         \`\${scaled([1, 2], 3).join(",")}|\${scaled([1, 2], 3, (value) => value - 1).join(",")}\`,
         slots(plans),
+        rows(plans),
+        pulled(plans),
         String(ignore(5, "x")),
         settledText,
     ];

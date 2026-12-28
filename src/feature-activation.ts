@@ -444,8 +444,13 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "camera:geospatial": {
         provenance:
-            "src/camera/geospatial-camera.ts + src/camera/geospatial-limits.ts" +
-            " + src/camera/geospatial-camera-controls.ts",
+            "src/camera/geospatial-camera.ts + src/camera/geospatial-limits.ts",
+        consumers: CMAKE,
+    },
+    "camera:geospatial-controls": {
+        provenance:
+            "src/camera/geospatial-camera-controls.ts + src/camera/geospatial-camera-fly.ts" +
+            " + src/camera/geospatial-movement.ts",
         consumers: CMAKE,
     },
     "camera:orthographic": {

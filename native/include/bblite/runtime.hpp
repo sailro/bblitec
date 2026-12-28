@@ -4974,6 +4974,8 @@ struct CameraRecord {
     double pitch = 0.0;
     Vec3d look_at{};
     GeospatialLimits limits;
+    /** `_cancelFly`: ends the fly-to in flight, empty while none is. */
+    js::Callback<void()> cancel_fly;
 };
 
 struct Scene;
@@ -12141,6 +12143,8 @@ void set_animation_additive_from_frame(Engine& engine, AnimationGroupHandle grou
                                        double reference_frame);
 js::Callback<void()> attach_control(Engine& engine, CameraHandle camera, const Scene& scene,
                                     CameraControlOptions options = {});
+/** The world matrix state's `markLocalDirty`: cached matrix readers compare the version it advances. */
+void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);

@@ -56,7 +56,8 @@ template <typename T> struct State {
             visitor(rejected);
         }
     };
-    pal::EventLoop* loop = &pal::EventLoop::current();
+    /** The realm's loop; none in a program without one, whose promises can settle but queue no job. */
+    pal::EventLoop* loop = pal::EventLoop::current_if_any();
     std::thread::id owner = std::this_thread::get_id();
     std::variant<std::monostate, T, Error> outcome;
     std::vector<Reaction> reactions;
@@ -68,6 +69,8 @@ template <typename T> struct State {
         if (owner != std::this_thread::get_id())
             throw std::logic_error("A Promise crossed realm ownership.");
     }
+    /** The loop its reactions run on. */
+    [[nodiscard]] pal::EventLoop& jobs() const { return loop ? *loop : pal::EventLoop::current(); }
     void gc_trace(const TraceVisitor& visitor) const {
         if (const auto* value = std::get_if<1>(&outcome))
             visitor(*value);
@@ -199,8 +202,8 @@ public:
         }
         // Resolution locks immediately; invoking the adopted promise's then
         // protocol is a separate job, even when it is already fulfilled.
-        state_->loop->queue_microtask([result = *this, other,
-                                       convert = std::move(convert)]() mutable {
+        state_->jobs().queue_microtask([result = *this, other,
+                                        convert = std::move(convert)]() mutable {
             other.observe(
                 make_closure(
                     std::tuple{result, std::move(convert)},
@@ -407,7 +410,7 @@ private:
         if (view_)
             throw std::logic_error("A promise result view does not expose a resolver.");
     }
-    pal::EventLoop* event_loop() const { return view_ ? view_->event_loop() : state_->loop; }
+    pal::EventLoop* event_loop() const { return view_ ? view_->event_loop() : &state_->jobs(); }
     T result_value() const {
         if (view_)
             return view_->result();
@@ -423,12 +426,12 @@ private:
         else
             state_->outcome.template emplace<1>(std::move(value));
         if (state_->outcome.index() == 2 && !state_->handled) {
-            state_->loop->after_microtasks([state = state_] {
+            state_->jobs().after_microtasks([state = state_] {
                 if (state->handled)
                     return;
-                state->loop->post([state] {
+                state->jobs().post([state] {
                     if (!state->handled)
-                        state->loop->report_unhandled_rejection(std::get<2>(state->outcome));
+                        state->jobs().report_unhandled_rejection(std::get<2>(state->outcome));
                 });
             });
         }
@@ -437,7 +440,7 @@ private:
             enqueue(std::move(reaction));
     }
     void enqueue(Reaction reaction) const {
-        state_->loop->queue_microtask([state = state_, reaction = std::move(reaction)] {
+        state_->jobs().queue_microtask([state = state_, reaction = std::move(reaction)] {
             if (const auto* value = std::get_if<1>(&state->outcome))
                 reaction.fulfilled(*value);
             else

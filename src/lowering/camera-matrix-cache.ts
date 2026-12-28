@@ -270,7 +270,7 @@ export function lowerCameraMatrixCaches(
                 },
             },
         );
-        return `// ${parts.provenance}\n${parts.declaration} {\n    if (camera.has_parent_world || camera.kind == CameraKind::geospatial) throw std::runtime_error("Camera matrix caches require unparented ArcRotate or Free cameras.");\n    if (!camera.${cache}) camera.${cache}.emplace(16u);\n${parts.body}\n}`;
+        return `// ${parts.provenance}\n${parts.declaration} {\n    if (camera.has_parent_world) throw std::runtime_error("Camera matrix caches require unparented cameras.");\n    if (!camera.${cache}) camera.${cache}.emplace(16u);\n${parts.body}\n}`;
     });
     const orthographicBody = orthographic
         ? `void write_cached_orthographic(const CameraRecord& camera, double aspect, js::F32Array& projection) {\n${new CameraLowerer(context).lowerOrthographicProjection("cached_write_ortho_off_center_mat4_lh_into_buffer")}\n}`

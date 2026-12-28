@@ -201,7 +201,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 222 | <img src="images/scenes/scene222.png" alt="Scene 222 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Composite Gizmos |
 | 223 | <img src="images/scenes/scene223.png" alt="Scene 223 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Camera And Light Gizmos |
 | 224 | <img src="images/scenes/scene224.png" alt="Scene 224 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bounding Box Gizmo |
-| 225 | <img src="images/scenes/scene225.png" alt="Scene 225 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geospatial Camera; renders its pose, controls attach without input arms. |
+| 225 | <img src="images/scenes/scene225.png" alt="Scene 225 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geospatial Camera |
 | 226 | <img src="images/scenes/scene226.png" alt="Scene 226 rendering" width="160"> | 0.001/0.003 | 0.001/0.003 | Gaussian Splatting glTF |
 | 227 | <img src="images/scenes/scene227.png" alt="Scene 227 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Shared Scene Surfaces |
 | 228 | <img src="images/scenes/scene228.png" alt="Scene 228 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Independent Scene Surfaces |

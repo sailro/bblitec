@@ -2913,16 +2913,14 @@ const GEOSPATIAL_CAMERA = {
             (fields.center ?? "bbl::Vec3d{}")
         );
     },
-    /**
-     * The attach: the camera's controls enabled on the scene, its result
-     * the detach (the pinned function installs canvas listeners and one
-     * scene hook, and makes no camera the scene's).
-     */
-    attachControls: (engine: string, camera: string, scene: string): string =>
-        `[&]() { auto& record = ${recordAt(`${engine}.cameras`, camera)}; record.controls_enabled = true; record.controls_scene = ${scene}.state; ` +
-        // An init-capture names an engine spelled as an expression.
-        `return std::function<void()>{[&camera_engine = ${engine}, camera = ${camera}]() { ` +
-        `${recordAt("camera_engine.cameras", "camera")}.controls_enabled = false; }}; }()`,
+    /** The pinned controls attached on the scene's canvas, their result the detach. */
+    attachControls: (
+        engine: string,
+        camera: string,
+        scene: string,
+        options: string | undefined,
+    ): string =>
+        `bbl::attach_geospatial_controls(${engine}, ${camera}, bbl::ir::controls_canvas(${engine}, ${scene}), ${scene}, ${options ?? "std::nullopt"})`,
 } as const;
 
 /**
@@ -8203,12 +8201,48 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its camera a geospatial one, which the engine reach checks. */
     attachGeospatialControls: {
-        features: [GEOSPATIAL_CAMERA.feature],
-        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        features: ["camera:geospatial-controls"],
+        parameters: [
+            handle("camera"),
+            { kind: "surface" },
+            handle("scene"),
+            {
+                kind: "typed-bag",
+                struct: "bbl::GeospatialControlOptions",
+                nullable: true,
+                fields: [
+                    { ts: "zoomToCursor", cpp: "zoom_to_cursor", kind: "bool" },
+                    {
+                        ts: "checkCollisions",
+                        cpp: "check_collisions",
+                        kind: "bool",
+                    },
+                    {
+                        ts: "doubleTapAnimationDurationMs",
+                        cpp: "double_tap_animation_duration_ms",
+                        kind: "number",
+                    },
+                    {
+                        ts: "doubleTapEasingFunction",
+                        cpp: "double_tap_easing_function",
+                        kind: {
+                            kind: "custom",
+                            assign: (value, target) =>
+                                `${target} = bbl::ir::easing_callback(${value});`,
+                        },
+                    },
+                ],
+            },
+        ],
         required: 3,
-        spell: (engine, [camera, , scene]) =>
+        spell: (engine, [camera, , scene, options]) =>
             detachFunctionCpp(
-                `bbl::js::Callback<void()>(${GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? "")})`,
+                GEOSPATIAL_CAMERA.attachControls(
+                    engine,
+                    camera ?? "",
+                    scene ?? "",
+                    options,
+                ),
             ),
         value: true,
         detach: true,

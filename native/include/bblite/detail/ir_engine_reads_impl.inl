@@ -594,4 +594,18 @@ namespace bbl::ir {
     return Value(Null{});
 }
 
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE DomEventTargetValue controls_canvas(Engine& engine,
+                                                                          const Scene& scene) {
+#if BBLITE_HAS_UI
+    Engine& document = detail::ui_document_engine(engine);
+    if (scene.surface_canvas)
+        return dom_target_value(document, DomEventTarget::node(*scene.surface_canvas));
+    if (engine.ir_realm_canvas)
+        return dom_target_value(document, DomEventTarget::node(*engine.ir_realm_canvas));
+#else
+    static_cast<void>(scene);
+#endif
+    return dom_target_value(engine, DomEventTarget::canvas());
+}
+
 } // namespace bbl::ir

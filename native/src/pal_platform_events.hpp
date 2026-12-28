@@ -984,6 +984,62 @@ inline std::string_view keyboard_event_code(SDL_Scancode scancode) {
         return "Comma";
     case SDL_SCANCODE_PERIOD:
         return "Period";
+    case SDL_SCANCODE_MINUS:
+        return "Minus";
+    case SDL_SCANCODE_EQUALS:
+        return "Equal";
+    case SDL_SCANCODE_LEFTBRACKET:
+        return "BracketLeft";
+    case SDL_SCANCODE_RIGHTBRACKET:
+        return "BracketRight";
+    case SDL_SCANCODE_BACKSLASH:
+        return "Backslash";
+    case SDL_SCANCODE_SEMICOLON:
+        return "Semicolon";
+    case SDL_SCANCODE_APOSTROPHE:
+        return "Quote";
+    case SDL_SCANCODE_GRAVE:
+        return "Backquote";
+    case SDL_SCANCODE_SLASH:
+        return "Slash";
+    case SDL_SCANCODE_NONUSBACKSLASH:
+        return "IntlBackslash";
+    case SDL_SCANCODE_CAPSLOCK:
+        return "CapsLock";
+    case SDL_SCANCODE_NUMLOCKCLEAR:
+        return "NumLock";
+    case SDL_SCANCODE_KP_DIVIDE:
+        return "NumpadDivide";
+    case SDL_SCANCODE_KP_MULTIPLY:
+        return "NumpadMultiply";
+    case SDL_SCANCODE_KP_MINUS:
+        return "NumpadSubtract";
+    case SDL_SCANCODE_KP_PLUS:
+        return "NumpadAdd";
+    case SDL_SCANCODE_KP_ENTER:
+        return "NumpadEnter";
+    case SDL_SCANCODE_KP_PERIOD:
+        return "NumpadDecimal";
+    case SDL_SCANCODE_KP_0:
+        return "Numpad0";
+    case SDL_SCANCODE_KP_1:
+        return "Numpad1";
+    case SDL_SCANCODE_KP_2:
+        return "Numpad2";
+    case SDL_SCANCODE_KP_3:
+        return "Numpad3";
+    case SDL_SCANCODE_KP_4:
+        return "Numpad4";
+    case SDL_SCANCODE_KP_5:
+        return "Numpad5";
+    case SDL_SCANCODE_KP_6:
+        return "Numpad6";
+    case SDL_SCANCODE_KP_7:
+        return "Numpad7";
+    case SDL_SCANCODE_KP_8:
+        return "Numpad8";
+    case SDL_SCANCODE_KP_9:
+        return "Numpad9";
     default:
         return {};
     }
@@ -1342,6 +1398,16 @@ inline void sync_pointer_lock(SDL_Window* window, Engine& engine) {
     dispatch_pointer_lock_change(engine);
 }
 
+/**
+ * Whether a two-finger canvas gesture arrives as `wheel`, which zooms a page
+ * that listens for it and handles no touch: one that listens for touches gets
+ * them as a browser sends them.
+ */
+inline bool pinches_as_wheel(const DomInput& input) {
+    const auto& types = input.event_types;
+    return types.contains("wheel") && !types.contains("touchstart") && !types.contains("touchmove");
+}
+
 /** Whether a listener names a file drag event. */
 inline bool listens_dom_drag(const DomInput& input) {
     return std::any_of(input.event_types.begin(), input.event_types.end(), [](const auto& type) {
@@ -1661,7 +1727,7 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
                             : event.type == SDL_EVENT_FINGER_UP       ? DomPointerAction::Up
                             : event.type == SDL_EVENT_FINGER_CANCELED ? DomPointerAction::Cancel
                                                                       : DomPointerAction::Move;
-        if (down && current_span > 0 && input.event_types.contains("wheel")) {
+        if (down && current_span > 0 && pinches_as_wheel(input)) {
             batch = std::make_shared<DomEventBatch>();
             for (auto& [id, item] : input.touches) {
                 (void)id;
