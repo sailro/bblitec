@@ -27,7 +27,12 @@ import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
 import { moduleRelativeAssetHelper } from "../compiler/module-relative-assets.js";
-import { definesAccessors, hasEffects, type AccessorReads } from "./effects.js";
+import {
+    accessorNames,
+    definesAccessors,
+    hasEffects,
+    type AccessorReads,
+} from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
 import {
     closedRunContext,
@@ -114,6 +119,7 @@ import {
     EQUALITY_OPERATORS,
     engineCallName,
     isGlobalObject,
+    isUndefinedConstant,
     freshFunctionId,
     freshLocalId,
     frozenArgument,
@@ -1044,10 +1050,12 @@ export function loopIterable(local: IrLocal): IrExpression | undefined {
 const PINNED_WGSL_TAG = `${PINNED_PACKAGE}#wgsl`;
 
 /**
- * The arguments each call site passes a parameter of a function the program
- * only calls directly, where every call reads that argument through the
- * parameter (`passedArgument`): a read of the parameter has their value at generation when they
- * all have the same primitive one.
+ * What each call site gives a parameter of a function the program only
+ * calls directly, where every call reads its argument through the parameter
+ * (`passedArgument`): the argument, a defaulted parameter's default where
+ * there is none or it is undefined, and both where it may be undefined. A
+ * read of the parameter has their value at generation when they all have
+ * the same primitive one.
  */
 interface PendingParameterArguments {
     readonly checker: ts.TypeChecker;
@@ -1691,11 +1699,19 @@ function recordParameterArguments(
                                 .every((each) => !each.spread),
                     )
                 ) {
-                    const resolved = list.map((call) =>
-                        call.kind === "call" && call.arguments[index]
-                            ? call.arguments[index].value
-                            : parameter.initializer!,
-                    );
+                    const { initializer } = parameter;
+                    const resolved = list.flatMap((call) => {
+                        const argument =
+                            call.kind === "call"
+                                ? call.arguments[index]?.value
+                                : undefined;
+                        if (!argument || isUndefinedConstant(argument))
+                            return [initializer];
+                        // One that may be undefined takes either.
+                        return admitsUndefined(argument.type)
+                            ? [argument, initializer]
+                            : [argument];
+                    });
                     if (resolved.length > 0)
                         parameterArguments.set(parameter.local, resolved);
                 }
@@ -2211,6 +2227,7 @@ function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
     storedMembers = new Map();
+    accessorReads = accessorNames(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
 
@@ -3284,6 +3301,9 @@ export function pinnedWgslTemplate(
  */
 let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
 
+/** The names a read of may run an accessor of the program (`accessorNames`), found with `storedMembers`. */
+let accessorReads: AccessorReads = false;
+
 /**
  * A primitive member of the record a synchronous program helper returns,
  * an object literal ending it or the one a local it returns was declared
@@ -3291,11 +3311,14 @@ let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
  * through the locals and parameters holding the call: the field's value
  * with the helper's parameters at what the call passes (their defaults
  * where it passes none), where the program stores that member on no value
- * of the record's type; `UNKNOWN_AT_GENERATION` otherwise.
+ * of the record's type; `UNKNOWN_AT_GENERATION` otherwise. A call no
+ * local holds (`held`) runs only where the member is read: it must change
+ * nothing, as the value stands in its place.
  */
 function returnedRecordMember(
     object: IrExpression,
     name: string,
+    held = false,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const read = unview(object);
     if (read.kind === "local") {
@@ -3306,7 +3329,7 @@ function returnedRecordMember(
         if (!source) return UNKNOWN_AT_GENERATION;
         readingLocals.add(read.local);
         try {
-            return returnedRecordMember(source, name);
+            return returnedRecordMember(source, name, true);
         } finally {
             readingLocals.delete(read.local);
         }
@@ -3324,6 +3347,17 @@ function returnedRecordMember(
     )
         return UNKNOWN_AT_GENERATION;
     const last = returnedLast(fn);
+    if (
+        !held &&
+        (read.arguments.some((each) => hasEffects(each.value, accessorReads)) ||
+            last?.before.some(
+                (each) =>
+                    each.kind !== "declare" ||
+                    (each.initializer &&
+                        hasEffects(each.initializer, accessorReads)),
+            ))
+    )
+        return UNKNOWN_AT_GENERATION;
     // The literal returned, or the one a local it returns was declared with.
     const returned = last && unview(last.returned);
     const record =
@@ -3341,9 +3375,15 @@ function returnedRecordMember(
         const argument = read.arguments[index];
         if (parameter.rest || parameter.local.reassigned || argument?.spread)
             return UNKNOWN_AT_GENERATION;
-        const source = argument?.value ?? parameter.initializer;
+        const given = argument && generationValue(argument.value);
+        // An argument that is undefined takes the default.
+        const source =
+            parameter.initializer && given === undefined
+                ? parameter.initializer
+                : argument?.value;
         if (!source) continue;
-        const value = generationValue(source);
+        const value =
+            source === argument?.value ? given! : generationValue(source);
         if (
             value !== UNKNOWN_AT_GENERATION &&
             (value === null || typeof value !== "object")
@@ -3384,7 +3424,7 @@ const evaluatingFunctions = new Set<IrFunction>();
  * What a call of a program function returns where generation knows it: a
  * synchronous function whose body generation runs (`bodyValue`), each
  * parameter at the value generation knows its argument at (its
- * initializer's, or undefined, where the call passes none), or at the
+ * initializer's where that is undefined or the call passes none), or at the
  * function an argument is (`callbackFunction`), which a call of the
  * parameter then runs.
  */
@@ -3418,12 +3458,11 @@ function returnedValue(
             });
             continue;
         }
+        const given = index < args.length ? evaluateArg(index) : undefined;
         const value =
-            index < args.length
-                ? evaluateArg(index)
-                : parameter.initializer
-                  ? generationValue(parameter.initializer)
-                  : undefined;
+            given === undefined && parameter.initializer
+                ? generationValue(parameter.initializer)
+                : given;
         if (value === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
         bound.set(parameter.local, value);
     }
@@ -3442,7 +3481,8 @@ const FELL_THROUGH = Symbol("fell through");
 /**
  * The value a body returns where generation knows it, run statement by
  * statement: a `const` declaration binds its local (one generation does not
- * know is read through its initializer), an `if` whose test generation
+ * know, and whose evaluation changes nothing, is read through its
+ * initializer), an `if` whose test generation
  * settles runs the branch it takes, a block runs its statements, a
  * `return` returns. Any other statement, a reassigned local or a test
  * generation does not settle makes it unknown.
@@ -3462,6 +3502,8 @@ function bodyValue(
                 const value = known(statement.initializer);
                 if (value !== UNKNOWN_AT_GENERATION)
                     bound.set(statement.local, value);
+                else if (hasEffects(statement.initializer, accessorReads))
+                    return UNKNOWN_AT_GENERATION;
                 break;
             }
             case "if": {

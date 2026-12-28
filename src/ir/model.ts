@@ -1221,6 +1221,12 @@ export function isNullishConstant(expression: IrExpression): boolean {
     );
 }
 
+/** Whether `expression` (through views) is the `undefined` constant. */
+export function isUndefinedConstant(expression: IrExpression): boolean {
+    const read = unview(expression);
+    return read.kind === "constant" && read.value === undefined;
+}
+
 /** The global object (`window`, `globalThis`) read as a value, through views. */
 export function isGlobalObject(expression: IrExpression): boolean {
     const global = unview(expression);
