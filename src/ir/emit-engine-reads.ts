@@ -308,7 +308,7 @@ export function emitEngineRead(
         return {
             cpp:
                 spelling?.kind === STORE_SPELLING_KIND.appendedPlugins
-                    ? "bbl::ir::Value()"
+                    ? `bbl::ir::appended_plugins_value(${engine()}, ${object.cpp})`
                     : `bbl::ir::material_plugins_value(${engine()}, ${object.cpp})`,
             value: true,
         };

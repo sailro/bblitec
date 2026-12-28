@@ -262,11 +262,21 @@ const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: { when: "rec.source_emissive_texture.has_value()" },
         inKeys: { when: "rec.source_emissive_texture.has_value()" },
     }),
+    // A plugin's WGSL is composed at generation: a list stored here is the
+    // material's to read, and its draw refuses (`require_composed_plugins`).
     {
         keys: ["plugins"],
-        get: "Value()",
-        set: [],
-        has: "never",
+        get: "material_plugins_value(engine, handle)",
+        set: [
+            "if (rec.plugin_signature_index != 0)",
+            "    return false;",
+            "rec.uncomposed_plugins = is_nullish(value) ? nullptr : std::make_shared<const Value>(value);",
+        ],
+        has: {
+            when: "rec.plugin_signature_index != 0 || rec.uncomposed_plugins != nullptr",
+        },
+        // A copy of the material (`{ ...material }`) keeps its composed list.
+        inKeys: { when: "rec.uncomposed_plugins != nullptr" },
     },
 ];
 

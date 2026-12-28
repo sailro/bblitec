@@ -1211,6 +1211,7 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         return key;
     }
     const MaterialRecord& draw_material = handle_at(engine.materials, draw.item.material);
+    require_composed_plugins(draw_material);
     key.material_view = draw_material.esm_shadow ? 2u : draw_material.no_color ? 1u : 0u;
     key.material_index = row.index;
     // The mesh half of the key comes per original renderable. Renderer
@@ -1468,6 +1469,7 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
         return key;
     }
     const MaterialRecord& material = handle_at(engine.materials, draw.item.material);
+    require_composed_plugins(material);
     key.features = upstream::standard_material_features(material);
 #if BBLITE_RECT_AREA_LIGHTS
     // `renderFeatures.features | sceneShader._materialFeatures`: the bits of

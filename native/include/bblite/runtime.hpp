@@ -43,6 +43,10 @@
 #include <variant>
 #include <vector>
 
+namespace bbl::ir {
+class Value;
+}
+
 namespace bbl {
 
 struct Engine;
@@ -4605,6 +4609,8 @@ struct MaterialRecord {
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::opaque;
     bool has_alpha_cutoff = false;
     float alpha_cutoff = 0.5f;
+    /** A `plugins` list stored through a value, whose WGSL no variant holds: read back, never drawn. */
+    std::shared_ptr<const ir::Value> uncomposed_plugins;
     /** An `alphaCutOff` stored on a material whose family draws none. */
     std::optional<double> undrawn_alpha_cutoff;
     bool soft_transparent_shadow = false;

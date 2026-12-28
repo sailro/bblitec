@@ -7536,12 +7536,24 @@ public:
                 throw;
         }
     }
-    /** Whether leaving it closes a generator: one that ended, or threw, is not closed. */
-    [[nodiscard]] bool open() const { return generator_ && !done_; }
+    /** Whether leaving it closes an iterator: one that ended, or threw, is not closed. */
+    [[nodiscard]] bool open() const {
+        return !done_ && (generator_ || !custom_iterator_.is<Undefined>());
+    }
     /** IteratorClose, but for the completion it leaves by. */
     void close() {
         done_ = true;
-        generator_->close();
+        if (generator_) {
+            generator_->close();
+            return;
+        }
+        PropertyCache cache;
+        const Value method = get(custom_iterator_, "return", cache);
+        if (is_nullish(method))
+            return;
+        const Value result = call(method, custom_iterator_, Args{});
+        if (!is_object_like(result))
+            throw js::NamedError("TypeError", to_string(result) + " is not an object");
     }
     [[nodiscard]] std::optional<Value> next() {
         if (done_)
@@ -7584,23 +7596,6 @@ private:
         PropertyCache done_cache;
         PropertyCache val_cache;
     };
-    /** Whether it holds an iterator to close that has more to give. */
-    [[nodiscard]] bool open() const {
-        return !done_ && (generator_ || !custom_iterator_.is<Undefined>());
-    }
-    void close() const {
-        if (generator_) {
-            generator_->close();
-            return;
-        }
-        PropertyCache cache;
-        const Value method = get(custom_iterator_, "return", cache);
-        if (is_nullish(method))
-            return;
-        const Value result = call(method, custom_iterator_, Args{});
-        if (!is_object_like(result))
-            throw js::NamedError("TypeError", to_string(result) + " is not an object");
-    }
     std::optional<Array<Value>> fast_array_;
     std::size_t fast_index_ = 0;
     std::optional<IteratorState> state_;
@@ -12996,7 +12991,7 @@ public:
         open_ = false;
         if (async_gen_)
             return async_gen_->return_();
-        // Only a generator has a `return` to wait for.
+        // Without an iterator to close there is nothing to wait for.
         if (!sync_iter_->open())
             return js::Promise<Result>::resolved(Result{true, {}});
         sync_iter_->close();

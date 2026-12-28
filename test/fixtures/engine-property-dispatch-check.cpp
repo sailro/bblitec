@@ -115,6 +115,26 @@ void check_material_families(Engine& engine) {
     assert(to_number(read(pbr_value, "alpha")) == 0.25);
 }
 
+/** A plugin list stored through a value is the material's own; one generation composed is not replaced. */
+void check_plugins(Engine& engine) {
+    const MaterialHandle bare = add_material(engine, {});
+    const Value material = box_engine(bare);
+    assert(is_nullish(read(material, "plugins")));
+    const Value list = make_array({make_literal()});
+    write(material, "plugins", list);
+    assert(strict_equals(read(material, "plugins"), list));
+    assert(engine.materials[bare.value].uncomposed_plugins);
+    write(material, "plugins", Value());
+    assert(is_nullish(read(material, "plugins")));
+    assert(!engine.materials[bare.value].uncomposed_plugins);
+    MaterialRecord carrying;
+    carrying.plugin_signature_index = 1;
+    const Value composed = box_engine(add_material(engine, carrying));
+    assert(refusal([&] { static_cast<void>(read(composed, "plugins")); }).find("plugins") !=
+           std::string::npos);
+    refuses_write(composed, "plugins", list);
+}
+
 /** A camera's vector read as a value stays the camera's: it reads its later moves. */
 void check_camera(Engine& engine) {
     CameraRecord record;
@@ -174,6 +194,7 @@ int main() {
     check_base_color_texture(*engine);
     check_emissive_texture(*engine);
     check_material_families(*engine);
+    check_plugins(*engine);
     check_camera(*engine);
     check_engine_and_light(engine);
     check_material_object(*engine);

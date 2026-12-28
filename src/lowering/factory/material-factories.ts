@@ -2185,6 +2185,7 @@ void set_material_plugins(
     std::uint8_t signature_index) {
     MaterialRecord& record = standard_slot_material(engine, material);
     record.plugin_signature_index = signature_index;
+    record.uncomposed_plugins.reset();
     // Upstream a second \`material.plugins = [...]\` replaces the list the
     // bridge reads, so the textures the previous list bound go with it.
     record.plugin_textures.clear();

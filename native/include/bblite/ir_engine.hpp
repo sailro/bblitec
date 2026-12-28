@@ -1331,10 +1331,19 @@ struct PluginSamplerNames {
     const char* sampler;
 };
 
-/** `material.plugins`: undefined for a material without plugins; a list, which generation composed, is not held. */
+/** `material.plugins`: the list a value stored, undefined for none; one generation composed is not held. */
 [[nodiscard]] inline Value material_plugins_value(const Engine& engine, MaterialHandle material) {
     if (material_plugin_signature(engine, material) != 0)
-        throw std::runtime_error("Reading back a material's plugins is not supported natively.");
+        throw Unsupported("Reading back a material's plugins is not supported natively.");
+    const auto& stored = handle_at(engine.materials, material).uncomposed_plugins;
+    return stored ? *stored : Value();
+}
+
+/** The list an append (`[...(material.plugins ?? []), plugin]`) grows, which its native attach holds. */
+[[nodiscard]] inline Value appended_plugins_value(const Engine& engine, MaterialHandle material) {
+    if (handle_at(engine.materials, material).uncomposed_plugins)
+        throw Unsupported("Appending to a plugin list stored through a value is not "
+                          "supported natively.");
     return Value();
 }
 

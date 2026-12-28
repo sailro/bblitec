@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <stdexcept>
 #include "pal_gpu_variants.hpp"
 #if BBLITE_NODE_VARIANTS > 0
 #include <bblite/node_material.hpp>
@@ -34,6 +35,14 @@
 #endif
 
 namespace bbl::pal {
+
+/** A drawn material's plugins are ones its variant composes. */
+inline void require_composed_plugins(const MaterialRecord& material) {
+    if (material.uncomposed_plugins)
+        throw std::runtime_error("Material '" + material.name +
+                                 "' is drawn with a plugin list stored through a value, whose WGSL "
+                                 "was not composed at generation.");
+}
 
 #if BBLITE_MESH_OPACITY
 /** The composed blocks' name for mesh opacity's binding. */
