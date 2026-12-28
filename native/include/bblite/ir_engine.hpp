@@ -1318,6 +1318,13 @@ struct PluginSamplerNames {
     const char* sampler;
 };
 
+/** `material.plugins`: undefined for a material without plugins; a list, which generation composed, is not held. */
+[[nodiscard]] inline Value material_plugins_value(const Engine& engine, MaterialHandle material) {
+    if (material_plugin_signature(engine, material) != 0)
+        throw std::runtime_error("Reading back a material's plugins is not supported natively.");
+    return Value();
+}
+
 /** Whether each read that the plugin fold `Fold` took a value for gave the run that value. */
 template <std::size_t Fold> inline bool folded_reads_hold = true;
 

@@ -4048,6 +4048,48 @@ test("a custom post-process task refuses an option its native pass lacks", () =>
     task("resolveTexture: null");
 });
 
+test("a material's plugins read as undefined only where it has none", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `
+import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine, type MaterialPlugin } from "@babylonjs/lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const half: MaterialPlugin = { name: "half", getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: "color=color*0.5;" } : null) };
+    const gains = { gain: 0.5 };
+    const gain: MaterialPlugin = {
+        name: "gain",
+        getUniforms: () => ({ ubo: [{ name: "gain", type: "f32" }] }),
+        writeUbo: (data, offsets) => { data[offsets.get("gain")! / 4] = gains.gain; },
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: "color=color*material.gain;" } : null),
+    };
+    const material = createPbrMaterial({ plugins: [half] });
+    material.plugins = [...(material.plugins ?? []), gain];
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    console.log(material.plugins?.length);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "plugin-reads.ts" },
+    );
+    // The append attaches its plugin, the first of the list it builds, to the material's own.
+    assert.match(
+        cpp,
+        /set_material_plugins\([^;]*\); bbl::ir::add_material_plugin_writer\([^;]*, bbl::ir::element\(plugin_list, 0\.0\)\);/,
+    );
+    assert.equal(cpp.match(/bbl::ir::material_plugins_value\(/g)?.length, 1);
+    buildIrNative(t, "ir-engine-native/plugin-reads", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
 test("plugin WGSL folded with the canvas size and the camera fov is checked against the run's", (t) => {
     const compile = (cameraStores: string) =>
         compileIrSource(

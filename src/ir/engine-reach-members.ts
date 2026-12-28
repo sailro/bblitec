@@ -219,7 +219,7 @@ import {
     helperReadHandle,
     presentEngineHandleKind,
 } from "./storage.js";
-import { walkFunction } from "./walk.js";
+import { walker, walkFunction } from "./walk.js";
 
 /**
  * The clone the pin's container of one entity holds,
@@ -2642,6 +2642,17 @@ export function materialPluginsStore(
             node,
             "A plugin list grown from the material's own is not reached yet.",
         );
+    if (appended) {
+        const list = unview(value.value);
+        const own = list.kind === "array" ? list.elements[0]?.value : undefined;
+        if (own)
+            walker((each) => {
+                if (each.kind === "property" && each.name === "plugins")
+                    state.storeSpellings.set(each, {
+                        kind: STORE_SPELLING_KIND.appendedPlugins,
+                    });
+            }).expression(own);
+    }
     let plugins: ReturnType<typeof foldMaterialPluginList>;
     let members: ReturnType<typeof runTimePluginMembers>;
     let checked: number | undefined;

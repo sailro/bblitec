@@ -180,6 +180,8 @@ export type StoreSpelling =
           /** The `folded-read`s the list was folded with, which the store checks. */
           readonly checked?: number;
       }
+    /** A material's own `plugins` spread at the head of the list appended to it: its run-time members stay on the material. */
+    | { readonly kind: "appended-plugins" }
     /** A read whose `value` generation composed the WGSL of the fold `fold` with: the run's is compared with it. */
     | {
           readonly kind: "folded-read";
@@ -333,6 +335,7 @@ export const STORE_SPELLING_KIND = {
     trackedLayerField: "tracked-layer-field",
     textureUv: "texture-uv",
     materialPlugins: "material-plugins",
+    appendedPlugins: "appended-plugins",
     foldedRead: "folded-read",
     styleAttribute: "style-attribute",
     imageSource: "image-source",

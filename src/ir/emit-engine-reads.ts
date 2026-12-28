@@ -269,9 +269,14 @@ export function emitEngineRead(
             value: true,
         };
     }
-    if (object.handle === "material" && name === "plugins") {
-        return { cpp: "bbl::ir::Value()", value: true };
-    }
+    if (object.handle === "material" && name === "plugins")
+        return {
+            cpp:
+                spelling?.kind === STORE_SPELLING_KIND.appendedPlugins
+                    ? "bbl::ir::Value()"
+                    : `bbl::ir::material_plugins_value(${engine()}, ${object.cpp})`,
+            value: true,
+        };
     if (isSceneNodeHandle(object.handle) && name === "metadata") {
         return {
             cpp:
