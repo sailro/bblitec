@@ -4700,10 +4700,10 @@ namespace detail {
                 cache.record({target.shape, method, 0, 0, PropertyCache::Kind::class_method});
             return method_value(*method);
         }
-        // An error's name, unless its own, is its library error class's prototype's.
-        if (key == "name")
+        // An error's name and message, unless its own, are its library error class's prototype's.
+        if (key == "name" || key == "message")
             if (const Class* library = detail::library_error_class(target.shape->owner()))
-                return Value(std::string(library->name));
+                return Value(key == "name" ? std::string(library->name) : std::string());
         // An instance's constructor is its class.
         if (key == "constructor" && target.shape->owner())
             return class_value(*target.shape->owner());
@@ -6334,7 +6334,8 @@ template <typename... Arguments>
                 return *index < detail::typed_length(*numbers);
         if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
-        if (name == "name" && detail::library_error_class(target.shape->owner()))
+        if ((name == "name" || name == "message") &&
+            detail::library_error_class(target.shape->owner()))
             return true;
         if (name == "@@iterator") {
             const auto* collection = std::get_if<Collection>(&target.internal);
@@ -9930,9 +9931,13 @@ inline Value private_call(const Value& object, const PrivateName& name, Args arg
 /**
  * `super(message)` of a class extending a library error class: the
  * instance's own `message`, not enumerable, as the error constructor
- * defines it; its `name` is the prototype's.
+ * defines it, none for undefined; its `name` is the prototype's.
  */
 inline void construct_error(const Value& self, const Value& message) {
+    if (message.is<Undefined>())
+        return;
+    // Its conversion may run program code.
+    Value text(to_string(message));
     Object& target = **self.get_if<ObjectRef>();
     if (target.dictionary) {
         target.push_dictionary_property({"message", false, false});
@@ -9941,7 +9946,7 @@ inline void construct_error(const Value& self, const Value& message) {
     } else {
         target.push_dictionary_property({"message", false, false});
     }
-    target.slots.push_back(is_nullish(message) ? Value(std::string()) : Value(to_string(message)));
+    target.slots.push_back(std::move(text));
 }
 
 /**
