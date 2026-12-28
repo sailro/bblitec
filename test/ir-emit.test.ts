@@ -22,6 +22,7 @@ import {
 import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
+    pinnedVec3HeaderFlag,
     runGeneratedProgram,
     irRuntimeMacroFlags,
 } from "./native-fixture.js";
@@ -1537,7 +1538,10 @@ ${source}`,
     );
     assert.match(cpp, /if \(!\(\w+_n == 1\.0\)\)/);
     return expectNodeOutput(t, "early-returns", cpp, source, {
-        flags: irRuntimeMacroFlags(manifest.features),
+        flags: [
+            ...irRuntimeMacroFlags(manifest.features),
+            pinnedVec3HeaderFlag(),
+        ],
     });
 });
 

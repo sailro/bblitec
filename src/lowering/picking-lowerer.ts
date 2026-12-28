@@ -9,7 +9,7 @@ import {
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
 
-import { normalizeVec3Call } from "./pinned-normalize-vec3.js";
+import { normalizeVec3Call, pinnedVec3Include } from "./pinned-vec3.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
@@ -567,8 +567,7 @@ ${body}
 #include <bblite/upstream/camera_math.hpp>
 ${
     detailed
-        ? "#include <bblite/upstream/pinned_normalize_vec3.hpp>\n" +
-          "#include <bblite/upstream/renderer_plan.hpp>\n"
+        ? pinnedVec3Include + "#include <bblite/upstream/renderer_plan.hpp>\n"
         : ""
 }
 #include <cmath>

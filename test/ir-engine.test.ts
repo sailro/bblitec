@@ -31,6 +31,7 @@ import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
     runNativeFixtureCompiler,
+    pinnedVec3HeaderFlag,
 } from "./native-fixture.js";
 import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
 import {
@@ -5083,7 +5084,7 @@ function run() {
 run();`,
         { fileName: "vector-outputs.ts" },
     );
-    assert.doesNotMatch(cpp, /bbl_length_vec3\(bbl::Vec3d\{0\.0, 0\.0, 0\.0\}/);
+    assert.doesNotMatch(cpp, /length_vec3\(bbl::Vec3d\{0\.0, 0\.0, 0\.0\}/);
     const tools = optionalNativeFixtureTools(false);
     if (!tools) {
         t.diagnostic(
@@ -5099,6 +5100,7 @@ run();`,
             flags: [
                 ...irRuntimeMacroFlags(manifest.features),
                 ...OBSERVE_CONSOLE_FLAGS,
+                pinnedVec3HeaderFlag(),
             ],
         },
     );
@@ -5172,20 +5174,20 @@ test("runs the pinned Vec3 math: fresh records, numbers, and writes through out"
         { fileName: "vec3-math.ts" },
     );
     for (const pattern of [
-        /bbl::ir::Value bbl_cross_vec3\(\s*const bbl::Vec3d& a,\s*const bbl::Vec3d& b\);\s*/,
-        /bbl::ir::vec3_value\(bbl::Vec3d\{\(\(a\.y \* b\.z\) - \(a\.z \* b\.y\)\), /,
+        /bbl::ir::vec3_value\(bbl::upstream::cross_vec3\(/,
         /bbl::ir::Value bbl_normalize_vec3_to_ref\(\s*const bbl::Vec3d& v,\s*const bbl::ir::Value& out,\s*double epsilon = 1e-10\);/,
         /const double len = bbl::js::hypot_js\(\{v\.x, v\.y, v\.z\}\);/,
         /out_vec\.x = \(a\.x \+ \(\(b\.x - a\.x\) \* t\)\);/,
         /bbl::ir::set_vec3\(out, out_vec\.x, out_vec\.y, out_vec\.z\)/,
-        /bbl::ir::Value\(\(\(\(a\.x \* b\.x\) \+ \(a\.y \* b\.y\)\) \+ \(a\.z \* b\.z\)\)\)/,
-        /bbl::ir::Value\(std::sqrt\(\(\(\(v\.x \* v\.x\) \+ \(v\.y \* v\.y\)\) \+ \(v\.z \* v\.z\)\)\)\)/,
+        /bbl::ir::vec3_value\(bbl::upstream::scale_vec3\(/,
+        /bbl::ir::Value\(bbl::upstream::dot_vec3\(/,
+        /bbl::ir::Value\(bbl::upstream::length_vec3\(/,
         /bbl::ir::vec3_value\(bbl::upstream::normalize_vec3_object\(/,
         /bbl_normalize_vec3_to_ref\(/,
         /bbl_lerp_vec3_to_ref\(/,
     ])
         assert.match(cpp, pattern);
-    assert.ok(manifest.features.includes("math:normalize-vec3"));
+    assert.ok(manifest.features.includes("math:vec3"));
 });
 
 test("reads a box's data, a fresh object of its streams and counts", () => {
@@ -16476,7 +16478,7 @@ disposePicker(picker);
     for (const feature of [
         "picking:gpu",
         "picking:detailed",
-        "math:normalize-vec3",
+        "math:vec3",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
 });

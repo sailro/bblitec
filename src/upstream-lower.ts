@@ -168,7 +168,7 @@ import { pinnedRgbdHeader } from "./lowering/pinned-rgbd.js";
 import { pinnedMatrixHeader } from "./lowering/pinned-matrix.js";
 import { pinnedMat4InvertHeader } from "./lowering/pinned-mat4-invert.js";
 import { pinnedInverseImageProcessingHeader } from "./lowering/pinned-inverse-image-processing.js";
-import { pinnedNormalizeVec3Header } from "./lowering/pinned-normalize-vec3.js";
+import { pinnedVec3Header } from "./lowering/pinned-vec3.js";
 import { morphTargetsHeader } from "./lowering/morph-targets-lowerer.js";
 import { pinnedQuaternionHeader } from "./lowering/pinned-euler-proxy.js";
 import { pinnedMat4CreateHeader } from "./lowering/pinned-mat4-create.js";
@@ -1201,10 +1201,6 @@ class GeneratedSourceWriter {
             "upstream/include/bblite/upstream/pinned_inverse_image_processing.hpp",
             pinnedInverseImageProcessingHeader(context),
         );
-        // The pin's tuple normalization, where a scene calls it or the
-        // detailed pick's own two bodies import it. Gated rather than
-        // always emitted because nothing else reaches it, and the header
-        // is what its consumers on both sides of the split include.
         // The pin's deltas packing, where the morph storage the two render
         // backends upload compiles at all (`BBLITE_GPU_MORPH_STORAGE`).
         if (gpuMorphStorage) {
@@ -1213,10 +1209,16 @@ class GeneratedSourceWriter {
                 morphTargetsHeader(context),
             );
         }
-        if (features.includes("math:normalize-vec3")) {
+        // The pin's Vec3 arithmetic, where a scene calls it or a generated
+        // unit whose own pinned bodies call it is reached.
+        if (
+            features.includes("math:vec3") ||
+            this.reaches("upstream/src/mesh_tube.cpp") ||
+            this.reaches("upstream/src/gizmo.cpp")
+        ) {
             this.tree.write(
-                "upstream/include/bblite/upstream/pinned_normalize_vec3.hpp",
-                pinnedNormalizeVec3Header(context),
+                "upstream/include/bblite/upstream/pinned_vec3.hpp",
+                pinnedVec3Header(context),
             );
         }
         if (features.includes("math:quaternion")) {

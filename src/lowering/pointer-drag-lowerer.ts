@@ -7,15 +7,13 @@ import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
 import { objectProperty, sameSource } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
-import {
-    lowerMat4InvertCpp,
-    lowerPinnedFunction,
-} from "./pinned-function-lowerer.js";
+import { lowerMat4InvertCpp } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 
+import { pinnedVec3Call, pinnedVec3Calls } from "./pinned-vec3.js";
 import { lowerRotationPointerDrag } from "./rotation-pointer-drag-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 
@@ -35,28 +33,12 @@ export function lowerPointerDrag(
         materialFactory.parameters[1]!.initializer!,
         materialFactory.getSourceFile(),
     );
-    calls.set(
-        "normalizeVec3Obj",
-        (args) => `normalize_vec3(${args.join(", ")})`,
+    calls.set("normalizeVec3Obj", (args) =>
+        pinnedVec3Call("normalizeVec3", args),
     );
-    calls.set("dotVec3", (args) => `drag_dot(${args.join(", ")})`);
+    for (const [name, spelling] of pinnedVec3Calls("dotVec3"))
+        calls.set(name, spelling);
     const vector = (cpp: string): PinnedBinding => ({ cpp, type: "vec3" });
-    const parameters = (names: string[]) =>
-        names.map((name) => ({
-            pinned: name,
-            kind: "record" as const,
-            cpp: name,
-            cppType: "Vec3d",
-            annotation: "Vec3",
-            binding: vector(name),
-        }));
-    const dot = lowerPinnedFunction(
-        context,
-        "src/math/dot-vec3.ts",
-        "dotVec3",
-        parameters(["a", "b"]),
-        { cppName: "drag_dot", calls, returns: "double" },
-    );
     const ray = context.functionDeclaration(MATH, "rayPlaneIntersect");
     const rayLowerer: PinnedNumericLowerer = new PinnedNumericLowerer(
         ray.file,
@@ -303,7 +285,6 @@ export function lowerPointerDrag(
     return `
 namespace {
 ${lowerMat4InvertCpp(context)}
-${dot}
 ${rotation ? lowerRotationPointerDrag(context) : ""}
 // ${context.provenance(MATH, "rayPlaneIntersect")}
 std::optional<Vec3d> drag_ray_plane(const Vec3d& rayOrigin, const Vec3d& rayDir,
@@ -354,7 +335,7 @@ Vec3d drag_plane(PointerDragDispatcher& state, const EditGizmoRecord& drag, cons
     Engine& engine = *state.engine;
     const auto& scene = utility_layer_scene(engine, state.layer);
     const auto axis = drag_axis(engine, drag);
-    return drag.plane_drag ? normalize_vec3(axis)
+    return drag.plane_drag ? ${pinnedVec3Call("normalizeVec3", ["axis"])}
         : drag_axis_plane(upstream::camera_position(${recordAt("engine.cameras", "scene.camera")}), hit, axis);
 }
 void drag_update_plane(PointerDragDispatcher& state, const EditGizmoRecord& drag, const Vec3d& hit) {

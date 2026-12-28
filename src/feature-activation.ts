@@ -1083,9 +1083,9 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/skeleton/update-skeleton-bone-matrices.ts",
         consumers: ["features.cmake", "render_capabilities.hpp"],
     },
-    "math:normalize-vec3": {
+    "math:vec3": {
         provenance:
-            "src/math/normalize-vec3-tuple-or-up.ts + src/math/normalize-vec3.ts",
+            "src/math/normalize-vec3-tuple-or-up.ts + src/math/{add,subtract,cross,scale,dot,length,normalize}-vec3.ts",
         consumers: CMAKE,
     },
     "math:quaternion": {

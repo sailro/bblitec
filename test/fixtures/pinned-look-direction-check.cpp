@@ -1,5 +1,5 @@
 #include <bblite/upstream/pinned_look_direction.hpp>
-#include <bblite/upstream/pinned_normalize_vec3.hpp>
+#include <bblite/upstream/pinned_vec3.hpp>
 
 #include <array>
 #include <iomanip>

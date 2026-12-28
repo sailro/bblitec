@@ -1,6 +1,7 @@
 import type { Feature } from "./types.js";
 import { reachesShadowGenerator } from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
+import { pinnedVec3Include } from "../lowering/pinned-vec3.js";
 
 /**
  * The output projection: the feature→sources authority and the renders
@@ -224,7 +225,7 @@ export const featureSources: Record<Feature, string[]> = {
     "mesh:parenting": [],
     "mesh:clone": [],
     "mesh:geometry-access": [],
-    "math:normalize-vec3": [],
+    "math:vec3": [],
     "math:quaternion": [],
     "math:mat4-create": [],
     "math:mat4-invert": [],
@@ -879,10 +880,8 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     const clusteredInclude = features.includes("light:clustered")
         ? "#include <bblite/upstream/clustered_light.hpp>\n"
         : "";
-    // The pin's tuple normalization, which scene code calls by name.
-    const normalizeVec3Include = features.includes("math:normalize-vec3")
-        ? "#include <bblite/upstream/pinned_normalize_vec3.hpp>\n"
-        : "";
+    // The pin's Vec3 arithmetic, which scene code calls by name.
+    const vec3Include = features.includes("math:vec3") ? pinnedVec3Include : "";
     const lookDirectionInclude = features.includes("math:look-direction")
         ? "#include <bblite/upstream/pinned_look_direction.hpp>\n"
         : "";
@@ -1028,7 +1027,7 @@ ${(
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
 ${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
-${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
+${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${vec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>
 #include <exception>

@@ -82,11 +82,15 @@ import {
 } from "./compiler/intrinsics/sampler.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import {
-    lowerObjectComponents,
     lowerPinnedFunctionParts,
     vec3MemberBindings,
     type PinnedFunctionParameter,
 } from "./lowering/pinned-function-lowerer.js";
+import {
+    pinnedVec3Call,
+    pinnedVec3Functions,
+    type PinnedVec3Name,
+} from "./lowering/pinned-vec3.js";
 import { loweredLibraryOperation } from "./lowered-library-operations.js";
 import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
@@ -1335,11 +1339,7 @@ export const SCENE_REMOVAL = {
  */
 export const GPU_PICKING = {
     feature: "picking:gpu",
-    detailedFeatures: [
-        "picking:detailed",
-        "math:normalize-vec3",
-        "mesh:geometry-access",
-    ],
+    detailedFeatures: ["picking:detailed", "math:vec3", "mesh:geometry-access"],
     create: (scene: string): string => `bbl::create_gpu_picker(${scene})`,
     pick: (
         engine: string,
@@ -1372,7 +1372,7 @@ export const GPU_PICKING = {
  * the pinned body's triple, as the fresh tuple a scene holds.
  */
 const NORMALIZE_VEC3 = {
-    feature: "math:normalize-vec3",
+    feature: "math:vec3",
     tuple: (lanes: readonly string[]): string =>
         `bbl::js::Tuple<3>(bbl::upstream::normalize_vec3(${lanes.join(", ")}))`,
 } as const;
@@ -5474,41 +5474,44 @@ const VEC3_OPERAND = {
     },
 } as const satisfies Record<string, EngineArgument>;
 
+/** One of the pinned Vec3 functions `pinned_vec3.hpp` holds, its result the program's value. */
+function pinnedVec3Row(name: PinnedVec3Name): EngineOperation {
+    const { operands, returns } = pinnedVec3Functions[name];
+    return {
+        features: ["math:vec3"],
+        parameters: operands.map(([, kind]) => VEC3_OPERAND[kind]),
+        required: operands.length,
+        spellNoEngine: (args) => {
+            const call = pinnedVec3Call(
+                name,
+                args.map((arg) => arg ?? ""),
+            );
+            return returns === "vec3"
+                ? `bbl::ir::vec3_value(${call})`
+                : `bbl::ir::Value(${call})`;
+        },
+        value: true,
+        synchronous: true,
+    };
+}
+
 /**
- * A pinned Vec3 math function (`src/math/*.ts`) lowered directly from the
- * pin via `lowerPinnedFunctionParts` and emitted once as a `NativeDefinition`
- * in `bbl_program`:
- * - `"vec3"`: lowers a returned `{ x, y, z }` literal into `bbl::ir::vec3_value(bbl::Vec3d{...})`
- * - `"number"`: lowers a returned scalar into `bbl::ir::Value(...)`
- * - `"out"`: lowers a `...ToRef` body writing `out.{x,y,z}` through a local
- *   `bbl::Vec3d out_vec` and commits via `bbl::ir::set_vec3(out, out_vec.x, out_vec.y, out_vec.z)`.
+ * A pinned `...ToRef` of `src/math/vec3-ref.ts`, emitted once as a
+ * `NativeDefinition` in `bbl_program`: its body writes `out.{x,y,z}` through
+ * a local `bbl::Vec3d out_vec`, which `bbl::ir::set_vec3` commits to `out`.
  */
-function pinnedVec3Operation(
-    modulePath: string,
+function pinnedVec3ToRef(
     symbolName: string,
     operands: readonly (readonly [string, keyof typeof VEC3_OPERAND])[],
-    resultKind: "vec3" | "number" | "out",
     options: {
         readonly required?: number;
         readonly pinnedDefaultParam?: string;
     } = {},
 ): EngineOperation {
+    const modulePath = "src/math/vec3-ref.ts";
     const nativeName = `bbl_${snakeCase(symbolName)}`;
-    const parameters: PinnedFunctionParameter[] = operands.map(
-        ([name, kind]) => {
-            if (kind === "vec3") {
-                return { pinned: name, kind: "vec3", cpp: name };
-            }
-            if (kind === "number") {
-                return {
-                    pinned: name,
-                    kind: "number",
-                    cpp: name,
-                    ...(options.pinnedDefaultParam === name
-                        ? { pinnedDefault: true }
-                        : {}),
-                };
-            }
+    const parameters = operands.map(([name, kind]): PinnedFunctionParameter => {
+        if (kind === "out")
             return {
                 pinned: name,
                 kind: "record",
@@ -5516,9 +5519,15 @@ function pinnedVec3Operation(
                 cppType: "bbl::ir::Value",
                 annotation: "Vec3",
             };
-        },
-    );
-    const outParam = operands.find(([, kind]) => kind === "out")?.[0];
+        return {
+            pinned: name,
+            kind,
+            cpp: name,
+            ...(options.pinnedDefaultParam === name
+                ? { pinnedDefault: true }
+                : {}),
+        };
+    });
     let lowered:
         | { readonly prototype: string; readonly lines: readonly string[] }
         | undefined;
@@ -5540,58 +5549,31 @@ function pinnedVec3Operation(
                     parameters,
                     {
                         cppName: nativeName,
-                        ...(outParam
-                            ? {
-                                  memberBindings: new Map(
-                                      vec3MemberBindings(outParam, "out_vec"),
-                                  ),
-                              }
-                            : {}),
+                        memberBindings: new Map(
+                            vec3MemberBindings("out", "out_vec"),
+                        ),
                         returns: {
                             type: "bbl::ir::Value",
-                            value: (lowerer, expression) => {
-                                if (!expression) {
-                                    return context.contractError(
-                                        context.sourceFile(modulePath),
-                                        `Expected pinned ${symbolName} to return a value.`,
-                                    );
-                                }
-                                if (resultKind === "vec3") {
-                                    const [x, y, z] = lowerObjectComponents(
-                                        context,
-                                        lowerer,
-                                        expression,
-                                        ["x", "y", "z"],
-                                    );
-                                    return `bbl::ir::vec3_value(bbl::Vec3d{${x}, ${y}, ${z}})`;
-                                }
-                                if (resultKind === "number") {
-                                    return `bbl::ir::Value(${lowerer.expression(expression)})`;
-                                }
-                                if (
-                                    !ts.isIdentifier(expression) ||
-                                    expression.text !== outParam
-                                ) {
-                                    return context.contractError(
-                                        expression,
-                                        `Expected pinned ${symbolName} to return '${outParam}'.`,
-                                    );
-                                }
-                                return `bbl::ir::set_vec3(${outParam}, out_vec.x, out_vec.y, out_vec.z)`;
-                            },
+                            value: (_lowerer, expression) =>
+                                expression &&
+                                ts.isIdentifier(expression) &&
+                                expression.text === "out"
+                                    ? "bbl::ir::set_vec3(out, out_vec.x, out_vec.y, out_vec.z)"
+                                    : context.contractError(
+                                          expression ??
+                                              context.sourceFile(modulePath),
+                                          `Expected pinned ${symbolName} to return 'out'.`,
+                                      ),
                         },
                     },
                 );
-                const bodyLines = [
-                    ...(outParam ? ["    bbl::Vec3d out_vec{};"] : []),
-                    ...parts.body.split("\n"),
-                ];
                 return (lowered = {
                     prototype: `${parts.declaration};`,
                     lines: [
                         `// ${parts.provenance}`,
                         `${parts.definitionHead} {`,
-                        ...bodyLines,
+                        "    bbl::Vec3d out_vec{};",
+                        ...parts.body.split("\n"),
                         "}",
                     ],
                 });
@@ -7857,127 +7839,47 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
-    addVec3: pinnedVec3Operation(
-        "src/math/add-vec3.ts",
-        "addVec3",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-        ],
-        "vec3",
-    ),
-    subtractVec3: pinnedVec3Operation(
-        "src/math/subtract-vec3.ts",
-        "subtractVec3",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-        ],
-        "vec3",
-    ),
-    crossVec3: pinnedVec3Operation(
-        "src/math/cross-vec3.ts",
-        "crossVec3",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-        ],
-        "vec3",
-    ),
-    scaleVec3: pinnedVec3Operation(
-        "src/math/scale-vec3.ts",
-        "scaleVec3",
-        [
-            ["v", "vec3"],
-            ["s", "number"],
-        ],
-        "vec3",
-    ),
-    dotVec3: pinnedVec3Operation(
-        "src/math/dot-vec3.ts",
-        "dotVec3",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-        ],
-        "number",
-    ),
-    lengthVec3: pinnedVec3Operation(
-        "src/math/length-vec3.ts",
-        "lengthVec3",
-        [["v", "vec3"]],
-        "number",
-    ),
-    normalizeVec3: {
-        features: ["math:normalize-vec3"],
-        parameters: [VEC3_OPERAND.vec3],
-        required: 1,
-        spellNoEngine: ([v]) =>
-            `bbl::ir::vec3_value(bbl::upstream::normalize_vec3_object(${v ?? ""}))`,
-        value: true,
-        synchronous: true,
-    },
-    addVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
-        "addVec3ToRef",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-            ["out", "out"],
-        ],
-        "out",
-    ),
-    subtractVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
-        "subtractVec3ToRef",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-            ["out", "out"],
-        ],
-        "out",
-    ),
-    crossVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
-        "crossVec3ToRef",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-            ["out", "out"],
-        ],
-        "out",
-    ),
-    scaleVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
-        "scaleVec3ToRef",
-        [
-            ["v", "vec3"],
-            ["s", "number"],
-            ["out", "out"],
-        ],
-        "out",
-    ),
-    lerpVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
-        "lerpVec3ToRef",
-        [
-            ["a", "vec3"],
-            ["b", "vec3"],
-            ["t", "number"],
-            ["out", "out"],
-        ],
-        "out",
-    ),
+    addVec3: pinnedVec3Row("addVec3"),
+    subtractVec3: pinnedVec3Row("subtractVec3"),
+    crossVec3: pinnedVec3Row("crossVec3"),
+    scaleVec3: pinnedVec3Row("scaleVec3"),
+    dotVec3: pinnedVec3Row("dotVec3"),
+    lengthVec3: pinnedVec3Row("lengthVec3"),
+    normalizeVec3: pinnedVec3Row("normalizeVec3"),
+    addVec3ToRef: pinnedVec3ToRef("addVec3ToRef", [
+        ["a", "vec3"],
+        ["b", "vec3"],
+        ["out", "out"],
+    ]),
+    subtractVec3ToRef: pinnedVec3ToRef("subtractVec3ToRef", [
+        ["a", "vec3"],
+        ["b", "vec3"],
+        ["out", "out"],
+    ]),
+    crossVec3ToRef: pinnedVec3ToRef("crossVec3ToRef", [
+        ["a", "vec3"],
+        ["b", "vec3"],
+        ["out", "out"],
+    ]),
+    scaleVec3ToRef: pinnedVec3ToRef("scaleVec3ToRef", [
+        ["v", "vec3"],
+        ["s", "number"],
+        ["out", "out"],
+    ]),
+    lerpVec3ToRef: pinnedVec3ToRef("lerpVec3ToRef", [
+        ["a", "vec3"],
+        ["b", "vec3"],
+        ["t", "number"],
+        ["out", "out"],
+    ]),
     /** Zero within `epsilon` (the pin's default), else each lane times the inverse length. */
-    normalizeVec3ToRef: pinnedVec3Operation(
-        "src/math/vec3-ref.ts",
+    normalizeVec3ToRef: pinnedVec3ToRef(
         "normalizeVec3ToRef",
         [
             ["v", "vec3"],
             ["out", "out"],
             ["epsilon", "number"],
         ],
-        "out",
         {
             required: 2,
             pinnedDefaultParam: "epsilon",

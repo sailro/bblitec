@@ -28,6 +28,8 @@ import {
     type DevelopmentTools,
     type WindowsBuildTools,
 } from "../src/development-tools.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { artifactPatchState } from "../src/patch-inventory.js";
 import {
     featureMacros,
@@ -1755,6 +1757,15 @@ export function writeFixtureHeaders(
         writeFileSync(path, text);
     }
     return directory;
+}
+
+/** The include flag of a fixture program whose `math:vec3` reaches the generated Vec3 header. */
+export function pinnedVec3HeaderFlag(): string {
+    return `/I${writeFixtureHeaders("native-fixture-vec3", {
+        "bblite/upstream/pinned_vec3.hpp": pinnedVec3Header(
+            new LoweringContext(),
+        ),
+    })}`;
 }
 
 /**

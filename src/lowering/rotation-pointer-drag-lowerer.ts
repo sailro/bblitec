@@ -3,15 +3,13 @@ import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 /** Source-translated plane-rotation drag; retained native handles replace node identities. */
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
-import {
-    lowerPinnedFunction,
-    lowerObjectComponents,
-} from "./pinned-function-lowerer.js";
+import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 
+import { pinnedVec3Calls } from "./pinned-vec3.js";
 import { PINNED_DECOMPOSE_ROTATION } from "./pinned-mat4-decompose.js";
 import { assertRotationPointerContract } from "./rotation-pointer-contract.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -22,10 +20,10 @@ const MATH = "src/gizmo/gizmo-math.ts";
 const ROTATION = "src/gizmo/plane-rotation-gizmo.ts";
 
 export function lowerRotationPointerDrag(context: LoweringContext): string {
-    const calls = new Map<string, PinnedCallSpelling>();
+    const calls = new Map<string, PinnedCallSpelling>(
+        pinnedVec3Calls("dotVec3", "crossVec3"),
+    );
     for (const [source, native] of [
-        ["dotVec3", "drag_dot"],
-        ["crossVec3", "drag_cross"],
         ["signedAngleAroundNormal", "drag_signed_angle"],
         ["quatMul", "quat_mul"],
         ["quatNormalize", "quat_normalize"],
@@ -42,21 +40,6 @@ export function lowerRotationPointerDrag(context: LoweringContext): string {
             annotation: "Vec3",
             binding: { cpp: name, type: "vec3" as const },
         }));
-    const cross = lowerPinnedFunction(
-        context,
-        "src/math/cross-vec3.ts",
-        "crossVec3",
-        parameters(["a", "b"]),
-        {
-            cppName: "drag_cross",
-            calls,
-            returns: {
-                type: "Vec3d",
-                value: (lowerer, expression) =>
-                    `Vec3d{${lowerObjectComponents(context, lowerer, expression!, ["x", "y", "z"]).join(", ")}}`,
-            },
-        },
-    );
     const angle = lowerPinnedFunction(
         context,
         MATH,
@@ -242,7 +225,6 @@ export function lowerRotationPointerDrag(context: LoweringContext): string {
         })
         .join("\n");
     return `
-${cross}
 ${angle}
 std::array<double, 4> drag_parent_rotation(const std::array<float, 16>& world) {
     const auto q = ${PINNED_DECOMPOSE_ROTATION}(world);

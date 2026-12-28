@@ -53,6 +53,7 @@ import {
     lowerTupleComponents,
 } from "./pinned-function-lowerer.js";
 import {
+    type PinnedCallSpelling,
     type PinnedBinding,
     type PinnedNumericScope,
     PinnedNumericLowerer,
@@ -73,6 +74,11 @@ import {
 import { pinnedPolyhedron } from "../pinned-polyhedra.js";
 import { lowerPointerDrag } from "./pointer-drag-lowerer.js";
 import {
+    pinnedVec3Call,
+    pinnedVec3Calls,
+    pinnedVec3Include,
+} from "./pinned-vec3.js";
+import {
     pinnedGizmoBoundsGeometry,
     pinnedGizmoFollowGeometry,
     pinnedGizmoGeometry,
@@ -87,8 +93,6 @@ const MATH_MODULE = "src/gizmo/gizmo-math.ts";
 const CORE_MODULE = "src/gizmo/gizmo-core.ts";
 const CAMERA_MODULE = "src/gizmo/camera-gizmo.ts";
 const LIGHT_MODULE = "src/gizmo/light-gizmo.ts";
-const LENGTH_MODULE = "src/math/length-vec3.ts";
-const NORMALIZE_MODULE = "src/math/normalize-vec3.ts";
 const AXIS_DRAG_MODULE = "src/gizmo/axis-drag-gizmo.ts";
 const AXIS_SCALE_MODULE = "src/gizmo/axis-scale-gizmo.ts";
 const PLANE_DRAG_MODULE = "src/gizmo/plane-drag-gizmo.ts";
@@ -369,17 +373,13 @@ export class GizmoLowerer {
 
     /** The pin's own quaternion helpers, as C++. */
     private mathHelpers(): string {
-        const calls = new Map([
+        const calls = new Map<string, PinnedCallSpelling>([
             [
                 "quatFromBjsEuler",
                 (args: readonly string[]): string =>
                     `quat_from_bjs_euler(${args.join(", ")})`,
             ],
-            [
-                "lengthVec3",
-                (args: readonly string[]): string =>
-                    `length_vec3(${args.join(", ")})`,
-            ],
+            ...pinnedVec3Calls("lengthVec3", "normalizeVec3"),
             [
                 "quatFromAxisAngle",
                 (args: readonly string[]): string =>
@@ -462,29 +462,11 @@ export class GizmoLowerer {
             this.context,
             MATH_MODULE,
             "directionToQuat",
-            [
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    // `const auto&`: the pin's `Vec3` is a JavaScript
-                    // number triple, and the two callers hold it at
-                    // different widths -- a light's `direction` is the
-                    // float the record stores, a gizmo's drag axis is the
-                    // double the scene wrote. The annotation below is
-                    // what checks the pin still spells it `Vec3`.
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
+            [{ pinned: "dir", kind: "vec3", cpp: "dir" }],
             {
                 cppName: "direction_to_quat",
                 calls,
                 memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
-                    ),
                     // The pin's own constant, at the width its body reads
                     // it: a JavaScript number, so a double here.
                     ["Math.PI", { cpp: "pi_double", type: "scalar" as const }],
@@ -527,80 +509,9 @@ export class GizmoLowerer {
                     "decomposeMat4(m).rotation.",
             );
         }
-        // The four the editing widgets add. `lookAtQuat` is what orients
-        // every one of their roots onto its drag axis or plane normal,
-        // and it is the pin's own shortest-arc rotation rather than a
-        // second copy of it -- so are the three helpers under it, down to
-        // the `Math.hypot(...) || 1` guard `quatNormalize` opens with.
-        const lengthVec3 = lowerPinnedFunction(
-            this.context,
-            LENGTH_MODULE,
-            "lengthVec3",
-            [
-                {
-                    pinned: "v",
-                    kind: "record",
-                    cpp: "v",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
-            {
-                cppName: "length_vec3",
-                calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "v",
-                        (axis) => "static_cast<double>(v." + axis + ")",
-                    ),
-                ]),
-                returns: "double",
-            },
-        );
-        const normalizeVec3 = lowerPinnedFunction(
-            this.context,
-            NORMALIZE_MODULE,
-            "normalizeVec3",
-            [
-                {
-                    pinned: "v",
-                    kind: "record",
-                    cpp: "v",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
-            {
-                cppName: "normalize_vec3",
-                calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "v",
-                        (axis) => "static_cast<double>(v." + axis + ")",
-                    ),
-                ]),
-                returns: {
-                    type: "Vec3d",
-                    value: (lowerer, expression) =>
-                        vec3d(
-                            lowerObjectComponents(
-                                this.context,
-                                lowerer,
-                                expression ??
-                                    this.context.contractError(
-                                        this.context.functionDeclaration(
-                                            NORMALIZE_MODULE,
-                                            "normalizeVec3",
-                                        ).declaration,
-                                        "Expected pinned normalizeVec3 to " +
-                                            "return a value.",
-                                    ),
-                                ["x", "y", "z"],
-                            ),
-                        ),
-                },
-            },
-        );
+        // What the editing widgets add. `lookAtQuat` orients every one of
+        // their roots onto its drag axis or plane normal: the pin's own
+        // shortest-arc rotation, over the helpers below.
         const quatFromAxisAngle = lowerPinnedFunction(
             this.context,
             MATH_MODULE,
@@ -680,24 +591,11 @@ export class GizmoLowerer {
                     cppType: "std::array<float, 16>",
                     annotation: "Mat4",
                 },
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
+                { pinned: "dir", kind: "vec3", cpp: "dir" },
             ],
             {
                 cppName: "transform_direction_by_world",
-                calls: new Map([
-                    ...calls,
-                    [
-                        "normalizeVec3",
-                        (args: readonly string[]): string =>
-                            `normalize_vec3(${args.join(", ")})`,
-                    ],
-                ]),
+                calls,
                 memberBindings: new Map([
                     ...([0, 1, 2, 4, 5, 6, 8, 9, 10] as const).map(
                         (index): [string, PinnedBinding] => [
@@ -707,10 +605,6 @@ export class GizmoLowerer {
                                 type: "scalar",
                             },
                         ],
-                    ),
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
                     ),
                 ]),
                 returns: {
@@ -737,14 +631,16 @@ export class GizmoLowerer {
                                     "combination.",
                             );
                         }
-                        return `normalize_vec3(${vec3d(
-                            lowerObjectComponents(
-                                this.context,
-                                lowerer,
-                                returned.arguments[0]!,
-                                ["x", "y", "z"],
+                        return pinnedVec3Call("normalizeVec3", [
+                            vec3d(
+                                lowerObjectComponents(
+                                    this.context,
+                                    lowerer,
+                                    returned.arguments[0]!,
+                                    ["x", "y", "z"],
+                                ),
                             ),
-                        )})`;
+                        ]);
                     },
                 },
             },
@@ -753,33 +649,19 @@ export class GizmoLowerer {
             this.context,
             MATH_MODULE,
             "lookAtQuat",
-            [
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
+            [{ pinned: "dir", kind: "vec3", cpp: "dir" }],
             {
                 cppName: "look_at_quat",
                 calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
-                    ),
-                ]),
+                memberBindings: new Map([]),
                 returns: this.quatReturn(MATH_MODULE, "lookAtQuat"),
             },
         );
         // Each helper is emitted beside the widgets that call it, because
         // an emitted static function nothing calls is an error under
-        // -Werror. `lengthVec3` and `normalizeVec3` serve `directionToQuat`,
-        // which the light gizmo and the editing widgets reach; the
-        // shortest-arc trio is called only from an editing widget's root
-        // orientation; the rotation decomposition from the camera follow,
+        // -Werror. `directionToQuat` turns the light gizmo and the axis-scale
+        // widget; the shortest-arc trio is called only from an editing
+        // widget's root orientation; the rotation decomposition from the camera follow,
         // the editing follow and the cage's refresh.
         const camera = this.reachesCameraGizmo();
         const light = this.reachesLightGizmo();
@@ -788,8 +670,8 @@ export class GizmoLowerer {
         return [
             ...(camera || light || editing ? [quatFromBjsEuler] : []),
             ...(light || boundingBox ? [rotateVec3ByQuat] : []),
-            ...(light || editing
-                ? [directionToQuat, lengthVec3, normalizeVec3]
+            ...(light || this.features.includes("gizmo:axis-scale")
+                ? [directionToQuat]
                 : []),
             ...(editing
                 ? [
@@ -1075,7 +957,9 @@ export class GizmoLowerer {
                     node.expression.text === "normalizeVec3") &&
                 node.arguments.length === 1
             ) {
-                return `normalize_vec3(${render(node.arguments[0]!)})`;
+                return pinnedVec3Call("normalizeVec3", [
+                    render(node.arguments[0]!),
+                ]);
             }
             if (ts.isObjectLiteralExpression(node)) {
                 return vec3d(
@@ -2542,7 +2426,7 @@ EditGizmoHandle create_axis_scale_gizmo(
     const std::array<double, 4> baked =
         uniform_scaling
             ? std::array<double, 4>{${identityRotation.join(", ")}}
-            : direction_to_quat(normalize_vec3(drag_axis));
+            : direction_to_quat(${pinnedVec3Call("normalizeVec3", ["drag_axis"])});
     const TransformNodeHandle root = edit_gizmo_root(
         engine,
         scene,
@@ -5384,8 +5268,6 @@ void attach_light_gizmo_to_light(
             [AXIS_DRAG_MODULE, ["buildArrow"]],
             [AXIS_SCALE_MODULE, ["buildScaleArrow"]],
             [MATH_MODULE, ["lookAtQuat", "quatNormalize", "quatFromAxisAngle"]],
-            [LENGTH_MODULE, ["lengthVec3"]],
-            [NORMALIZE_MODULE, ["normalizeVec3"]],
             // The bounding-box cage, anchored whole: its factory, its
             // attach and the four builders behind its handle groups, so
             // a pin that renamed one fails generation by name rather
@@ -5505,7 +5387,7 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
-#include <bblite/upstream/pinned_world_transform.hpp>
+${pinnedVec3Include}#include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <algorithm>
 #include <array>
