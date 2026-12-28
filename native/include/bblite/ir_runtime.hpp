@@ -7283,8 +7283,8 @@ public:
     Iteration(const Iteration&) = delete;
     Iteration& operator=(const Iteration&) = delete;
     ~Iteration() noexcept(false) {
-        if (generator_ && !done_)
-            js::close_iterator([&] { generator_->close(); }, exceptions_);
+        if (open())
+            js::close_iterator([&] { close(); }, exceptions_);
     }
     explicit Iteration(const Value& iterable) {
         if (const auto* values = iterable.get_if<Array<Value>>()) {
@@ -7338,15 +7338,21 @@ public:
      * throw. The emitter calls it where a yield can close the loop.
      */
     void leave(const std::exception_ptr& pending) {
-        if (!generator_ || done_)
+        if (!open())
             return;
-        done_ = true;
         try {
-            generator_->close();
+            close();
         } catch (...) {
             if (!js::is_throw_completion(pending))
                 throw;
         }
+    }
+    /** Whether leaving it closes a generator: one that ended, or threw, is not closed. */
+    [[nodiscard]] bool open() const { return generator_ && !done_; }
+    /** IteratorClose, but for the completion it leaves by. */
+    void close() {
+        done_ = true;
+        generator_->close();
     }
     [[nodiscard]] std::optional<Value> next() {
         if (done_)
@@ -12668,7 +12674,11 @@ inline const Class async_generator_class{"AsyncGenerator",
     return detail::make_builtin(async_generator_class, AsyncGeneratorState{std::move(iterator)});
 }
 
-/** `for await (const x of iterable)`: async iterator (or sync fallback). */
+/**
+ * `for await (const x of iterable)`: async generator (or sync fallback). The
+ * emitter awaits the `close()` of one left while `open()`, which no
+ * destructor can.
+ */
 class AsyncIteration {
 public:
     using Result = js::Iterator<Value>::Result;
@@ -12677,54 +12687,53 @@ public:
     explicit AsyncIteration(const Value& iterable) {
         if (const auto* gen = detail::internal_of<AsyncGeneratorState>(iterable)) {
             async_gen_ = gen->iterator;
-        } else if (iterable.is<ObjectRef>() &&
-                   has_property(iterable, Value(std::string("@@asyncIterator")))) {
-            PropertyCache cache;
-            const Value fn = get(iterable, "@@asyncIterator", cache);
-            if (!fn.is<Function>())
-                throw js::NamedError("TypeError", "Symbol.asyncIterator is not a function");
-            Value custom = call(fn, iterable, Args{});
-            if (const auto* gen2 = detail::internal_of<AsyncGeneratorState>(custom))
-                async_gen_ = gen2->iterator;
-            else
-                custom_iter_ = std::move(custom);
         } else {
             sync_iter_.emplace(iterable);
         }
     }
+    /** Whether `step` gives a value; until the next one the iterator is open. */
+    [[nodiscard]] bool takes(const Result& step) { return open_ = !step.done; }
+    /** Whether leaving the loop closes the iterator: its last step gave a value. */
+    [[nodiscard]] bool open() const { return open_; }
+    /** AsyncIteratorClose, but for the completion it leaves by. */
+    [[nodiscard]] js::Promise<Result> close() {
+        open_ = false;
+        if (async_gen_)
+            return async_gen_->return_();
+        // Only a generator has a `return` to wait for.
+        if (!sync_iter_->open())
+            return js::Promise<Result>::resolved(Result{true, {}});
+        sync_iter_->close();
+        return continued({});
+    }
     [[nodiscard]] js::Promise<Result> next() {
+        open_ = false;
         if (async_gen_)
             return async_gen_->next();
-        if (!custom_iter_.is<Undefined>()) {
-            js::Promise<Value> step_p =
-                awaited(call_method(custom_iter_, "next", next_cache_, Args{}));
-            js::Promise<Result> result;
-            result.adopt(step_p, [](const Value& step) -> Result {
-                PropertyCache done_cache, val_cache;
-                if (truthy(get(step, "done", done_cache)))
-                    return Result{true, {}};
-                return Result{false, js::Nullable<Value>(get(step, "value", val_cache))};
-            });
-            return result;
-        }
-        if (!sync_iter_)
-            return js::Promise<Result>::resolved(Result{true, {}});
-        auto next_val = sync_iter_->next();
-        if (!next_val)
-            return js::Promise<Result>::resolved(Result{true, {}});
-        js::Promise<Value> awaited_val = awaited(*next_val);
-        js::Promise<Result> result;
-        result.adopt(awaited_val, [](const Value& v) -> Result {
-            return Result{false, js::Nullable<Value>(v)};
-        });
-        return result;
+        return continued(sync_iter_->next());
     }
 
 private:
+    /** A synchronous iterator's step: its value awaited, or its end after as many turns. */
+    [[nodiscard]] static js::Promise<Result> continued(const std::optional<Value>& step) {
+        js::Promise<Result> result;
+        awaited(step.value_or(Value()))
+            .observe(js::make_closure(std::tuple{result, !step},
+                                      [](auto& environment, const Value& value) {
+                                          const auto& [settled, done] = environment;
+                                          settled.resolve(
+                                              done ? Result{true, {}}
+                                                   : Result{false, js::Nullable<Value>(value)});
+                                      }),
+                     js::make_closure(std::tuple{result},
+                                      [](auto& environment, std::exception_ptr error) {
+                                          std::get<0>(environment).reject(error);
+                                      }));
+        return result;
+    }
     std::optional<js::AsyncIterator<Value>> async_gen_;
-    Value custom_iter_;
-    MethodCache next_cache_;
     std::optional<Iteration> sync_iter_;
+    bool open_ = false;
 };
 
 /** `promise.then(fulfilled, rejected)` accepting native closures or Value/nullptr handlers. */

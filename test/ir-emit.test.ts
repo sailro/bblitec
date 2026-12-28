@@ -6527,3 +6527,248 @@ console.log(JSON.stringify(frozen), Object.isFrozen(frozen));`;
     );
     return expectNodeOutput(t, "literal-shapes", cpp, source);
 });
+
+test("reads a field of a class's instance only the top level reads, as Node does", (t) => {
+    const source = `class Counter { n = 3; }
+class Sub extends Counter { override n = 4; }
+const counter = new Counter();
+const sub = new Sub();
+console.log(counter.n, sub.n);`;
+    const { cpp } = compileIrSource(source, { fileName: "entry-shape.ts" });
+    return expectNodeOutput(t, "entry-shape", cpp, source);
+});
+
+test("runs a class's method on the object it is copied to, as Node does", async (t) => {
+    const source = `class Counter {
+    n = 3;
+    add(k: number): number { return this ? this.n + k : -1; }
+    hit(): void { this.n++; }
+    arrow(): () => number { return () => this.n; }
+    async later(): Promise<number> { await null; return this.n; }
+    *each(): Generator<number> { yield this.n; }
+}
+class Sub extends Counter { override n = 4; }
+class Holder { n = 50; add: (k: number) => number = counter.add; }
+class Hidden { #x = 1; x(): number { return this.#x; } }
+interface Adds { n: number; add(k: number): number }
+const run = (adds: Adds): number => adds.add(1);
+const make = (add: (k: number) => number): Adds => ({ n: 60, add });
+const counter = new Counter();
+const copy = { n: 100, add: counter.add, hit: counter.hit, arrow: counter.arrow, later: counter.later, each: counter.each };
+copy.hit();
+console.log(copy.add(2), copy.arrow()(), [...copy.each()][0], counter.n);
+const { add } = counter;
+console.log(add(1), { n: 2, add }.add(1), make(add).add(1), new Holder().add(1), run(counter), run(copy));
+console.log({ n: 70, add: new Sub().add }.add(1), add.call({ n: 5 } as Counter, 1), add.bind({ n: 6 } as Counter)(1));
+const optional: { n: number; add?: (k: number) => number } = { n: 80 };
+optional.add = counter.add;
+console.log(optional.add?.(1));
+const shapes = new Map<string, Adds>([["class", counter], ["copy", { n: 90, add: counter.add }]]);
+for (const [name, adds] of shapes) console.log(name, adds.add(1));
+const table: { a: (k: number) => number; b: (k: number) => number; n: number } = { a: counter.add, b: (k) => k, n: 7 };
+for (const key of ["a", "b"] as const) console.log(table[key](1));
+const list = [counter.add];
+console.log(list[0]!(1), list.map((each) => each(1)));
+const hidden = { x: new Hidden().x };
+try { console.log(hidden.x()); } catch (error) { console.log(error instanceof TypeError); }
+void copy.later().then((n) => console.log(n));`;
+    const { cpp } = compileIrSource(source, { fileName: "copied-method.ts" });
+    return expectNodeOutput(t, "copied-method", cpp, source, { settled: true });
+});
+
+test("reads and writes a class's statics through the `this` of its static methods, as Node does", (t) => {
+    const source = `class Pool {
+    static size = 1;
+    static names: string[] = ["a"];
+    static format = (n: number): string => "#" + n;
+    static grow(by = 1): number { this.size += by; this.size++; return this.size; }
+    static reader(): () => number { return () => this.size; }
+    static label(): string { return this.format(this.size) + this.names.join() + this.doubled(); }
+    static doubled(): number { return this.size * 2; }
+    static scaled(this: { size: number }, by: number): number { return this.size * by; }
+}
+class Limits { static max = 4; static half(): number { return this.max / 2; } }
+class Tight extends Limits { static own = 7; static sum(): number { return this.own + this.max; } }
+console.log(Pool.grow(2), Pool.size, Pool.reader()(), Pool.label());
+const other = { size: 10, scaled: Pool.scaled };
+console.log(other.scaled(3), Pool.scaled.call({ size: 5 }, 2), Pool.grow.call(Pool, 1));
+Limits.max = 8;
+console.log(Tight.half(), Tight.sum(), Tight.max, Object.hasOwn(Tight, "max"));`;
+    const { cpp } = compileIrSource(source, { fileName: "static-this.ts" });
+    return expectNodeOutput(t, "static-this", cpp, source);
+});
+
+test("keeps what a function writes to its `arguments`, as Node does", (t) => {
+    const source = `function r(...a: number[]): number { arguments[0] = 9; return (arguments[0] as number) + a[0]!; }
+console.log(r(1));
+function first(x: number, ...rest: number[]): string { x = 5; rest[0] = 6; arguments[1]++; return [x, rest[0], arguments[0], arguments[1], arguments.length].join(); }
+console.log(first(1, 2, 3));
+function grown(...values: unknown[]): string { arguments[0] = "text"; arguments[1] += 1; return String(arguments[0]) + arguments[1] + values.length; }
+console.log(grown(1, 2));
+function same(...values: number[]): boolean { const held = arguments; held[0] = 4; return held === arguments && arguments[0] === 4 && values[0] === 1; }
+console.log(same(1));
+function inner(...values: number[]): number[] { const read = () => { arguments[0] = arguments[0] * 2; return arguments[0] as number; }; return [read(), read(), values[0]!]; }
+console.log(inner(3).join());
+class K { total: number; constructor(...parts: number[]) { arguments[0] = 10; this.total = arguments[0] + parts.length; } add(...more: number[]): number { return Array.from(arguments as ArrayLike<number>).reduce((a, b) => a + b, this.total) + more.length; } }
+console.log(new K(1, 2).total, new K().add(1, 2));
+const spread = (...all: number[]): number => all.length;
+function pass(...v: number[]): number { return spread(...(arguments as unknown as number[]), v.length); }
+console.log(pass(1, 2, 3));`;
+    const { cpp } = compileIrSource(source, { fileName: "arguments.ts" });
+    return expectNodeOutput(t, "arguments", cpp, source);
+});
+
+test("closes the async generator a `for await` leaves, however it leaves it, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+async function* ag(name: string, fails = false): AsyncGenerator<number> {
+    try { yield 1; await null; yield 2; yield 3; }
+    catch { log("never", name); }
+    finally { log("closing", name); await Promise.resolve(); log("closed", name); if (fails) throw new Error("close " + name); }
+}
+async function breaks(): Promise<void> { for await (const v of ag("break")) { log(v); if (v === 2) break; } log("after break"); }
+async function returns(): Promise<string> { for await (const v of ag("return")) if (v === 2) return "returned " + v; return "end"; }
+async function throws(): Promise<void> { for await (const v of ag("throw")) if (v === 2) throw new Error("body"); }
+async function throwsBoth(): Promise<void> { for await (const v of ag("both", true)) if (v === 2) throw new Error("body wins"); }
+async function closeFails(): Promise<void> { for await (const v of ag("fails", true)) if (v === 1) break; log("unreached"); }
+async function closeFailsReturn(): Promise<number> { for await (const v of ag("failsReturn", true)) return v; return 0; }
+async function whole(): Promise<void> { for await (const v of ag("whole")) log(v); }
+async function nested(): Promise<void> {
+    outer: for (let i = 0; i < 3; i++) {
+        for await (const a of ag("a" + i)) {
+            for await (const b of ag("b" + i + a)) {
+                if (b === 1) continue;
+                if (i === 0) continue outer;
+                if (a === 2) break outer;
+                break;
+            }
+            log("after inner", i, a);
+        }
+    }
+    log("nested done");
+}
+async function labelled(): Promise<void> {
+    outer: for await (const a of ag("outer")) {
+        for await (const b of ag("inner" + a)) { if (a === 1) continue outer; if (b === 2) break outer; }
+    }
+}
+async function inTry(): Promise<string> {
+    try { for await (const v of ag("try")) { try { if (v === 2) return "try " + v; } finally { log("inner finally", v); await null; } } }
+    finally { log("outer finally"); }
+    return "none";
+}
+async function* relay(): AsyncGenerator<number> { for await (const v of ag("relayed")) { yield v * 10; } }
+async function closesRelay(): Promise<void> { for await (const v of relay()) { log(v); break; } }
+async function nextFails(): Promise<void> {
+    async function* bad(): AsyncGenerator<number> { try { yield 1; throw new Error("next"); } finally { log("bad finally"); } }
+    for await (const v of bad()) log(v);
+}
+async function reported(name: string, run: () => Promise<unknown>): Promise<void> {
+    try { log(name, "=>", await run()); } catch (error) { log(name, "threw", (error as Error).message); }
+}
+async function main(): Promise<void> {
+    await reported("breaks", breaks); await reported("returns", returns); await reported("throws", throws);
+    await reported("throwsBoth", throwsBoth); await reported("closeFails", closeFails); await reported("closeFailsReturn", closeFailsReturn);
+    await reported("whole", whole); await reported("nested", nested); await reported("labelled", labelled);
+    await reported("inTry", inTry); await reported("closesRelay", closesRelay); await reported("nextFails", nextFails);
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "async-close.ts" });
+    return expectNodeOutput(t, "async-close", cpp, source, { settled: true });
+});
+
+test("closes the generator a loop leaves, also a `for await` over a synchronous one, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+function* g(name: string, fails = false): Generator<number> { try { yield 1; yield 2; yield 3; } finally { log("closed", name); if (fails) throw new Error("close " + name); } }
+function breaks(): void { for (const v of g("break")) if (v === 2) break; }
+function returns(): number { for (const v of g("return")) if (v === 2) return v; return 0; }
+function throws(): void { for (const v of g("throw")) if (v === 2) throw new Error("body"); }
+function throwsBoth(): void { for (const v of g("both", true)) if (v === 2) throw new Error("body wins"); }
+function closeFails(): void { for (const v of g("fails", true)) if (v === 2) break; }
+function closeFailsReturn(): number { for (const v of g("failsReturn", true)) return v; return 0; }
+function nested(): void { outer: for (let i = 0; i < 3; i++) for (const a of g("a" + i)) for (const b of g("b" + i + a)) { if (b === 1) continue; if (i === 0) continue outer; if (a === 2) break outer; break; } }
+function* relay(): Generator<number> { for (const v of g("relayed")) yield v * 10; }
+function* delegate(): Generator<number> { yield* g("delegated"); }
+function closesRelay(): void { for (const v of relay()) if (v === 20) break; for (const v of delegate()) if (v === 2) break; }
+function pattern(): number { const [first] = g("pattern"); return first!; }
+function manual(): string { const it = g("manual"); it.next(); const done = it.return(7); return String(done.done); }
+async function overSync(): Promise<void> { for await (const v of g("for await")) if (v === 2) break; for (const v of g("in async")) { await null; if (v === 2) return; } }
+function reported(name: string, run: () => unknown): void { try { log(name, "=>", run()); } catch (error) { log(name, "threw", (error as Error).message); } }
+reported("breaks", breaks); reported("returns", returns); reported("throws", throws); reported("throwsBoth", throwsBoth);
+reported("closeFails", closeFails); reported("closeFailsReturn", closeFailsReturn); reported("nested", nested); reported("closesRelay", closesRelay);
+reported("pattern", pattern); reported("manual", manual);
+void overSync().then(() => log("done"));
+function* rejecting(): Generator<Promise<number>> { try { yield Promise.resolve(1); yield Promise.reject(new Error("element")); } finally { console.log("sync finally"); } }
+async function elements(): Promise<void> {
+    for await (const v of [Promise.resolve(4), 5]) { console.log(v); if (v === 4) continue; break; }
+    for await (const v of new Set([1, 2])) { console.log(v); break; }
+    for await (const v of rejecting()) { console.log(v); break; }
+}
+void elements();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-close.ts" });
+    return expectNodeOutput(t, "sync-close", cpp, source, { settled: true });
+});
+
+test("a variable read before its assignment is undefined, whatever its type says, as Node does", (t) => {
+    const source = `function g(p: number): number { var p = p + 1; if (p > 3) { var late = p; } return (late as number | undefined) === undefined ? -1 : late!; }
+console.log(g(1), g(5));
+function kind(): string { const before = typeof v; var v = 3; return before + v; }
+console.log(kind());
+function kinds(c: boolean): void { if (c) { var o = { n: 1 }; var list = [1, 2]; var m = new Map([[1, 2]]); var fn = () => 3; var s = "x"; var b = true; }
+  console.log(typeof o!, o! === undefined, typeof list!, list! === undefined, typeof m!, !m!, typeof fn!, fn! === undefined, typeof s!, s! === undefined, String(b!)); }
+kinds(false); kinds(true);
+function sum(): string { const before = v! + 1; var v = 3; return before + "," + v; }
+console.log(sum());
+function typed(): string { const early = read(); var x = "set"; function read(): string { return typeof x + (x === undefined); } return early + read(); }
+console.log(typed());
+function assigned(): string { const early = read(); var x: string; x = "set"; function read(): string { return "<" + x + ">"; } return early + read(); }
+console.log(assigned());
+function loop(): string { const out: string[] = []; for (var i = 0; i < 3; i++) { if (i === 1) { var seen = i; } out.push(String(seen!)); } return out.join() + i; }
+console.log(loop());
+function either(c: number): string { if (c > 0) { var a = "p"; } else { a = "n"; } switch (c) { case 1: var b = 10; break; case 2: b = 20; break; default: b = 30; } return a + (b + 1); }
+console.log(either(1), either(2), either(-1));
+function part(c: number): string { switch (c) { case 1: var b = 10; break; case 2: b = 20; } return String(b!) + (b! ?? "none") + (b! ? 1 : 0); }
+console.log(part(1), part(2), part(3));
+function caught(fail: boolean): string { try { if (fail) throw new Error("x"); var v = 1; } catch { return "caught " + typeof v!; } return "got " + v; }
+console.log(caught(true), caught(false));
+function counted(): number { var n = 0; const add = () => { n++; }; add(); add(); return n; }
+console.log(counted());
+function hoisted(): string { const early = read(); var x = "set"; return early + read(); function read(): string { return "<" + x + ">"; } }
+console.log(hoisted());
+function redeclared(p?: number): number { var q = p ?? 1; var q = q + 1; return q; }
+console.log(redeclared(), redeclared(4));
+function updates(): string { if (Math.random() > 2) { var n = 1; } n!++; return String(n!); }
+console.log(updates());
+function compound(): string { if (Math.random() > 2) { var s = "a"; } s! += "b"; return s!; }
+console.log(compound());
+function destructured(c: boolean): string { if (c) { var { a, b = 2 } = { a: 1 } as { a: number; b?: number }; var [first] = ["f"]; } return typeof a! + typeof b! + first!; }
+console.log(destructured(true), destructured(false));
+var total = 0; function bump(by: number): void { total += by; } bump(2); bump(3); console.log(total);
+let handler: () => number; const call = () => { handler = () => 5; return handler(); }; console.log(call());
+let kept: { n: number }; function init(): void { kept = { n: 3 }; } init(); console.log(kept!.n, kept! === undefined);
+function closureTest(): string { let late: number; const has = () => late !== undefined; const a = has(); late = 2; return \`\${a} \${has()}\`; }
+console.log(closureTest());
+let nul: string | null; const show = () => nul === undefined ? "undefined" : nul === null ? "null" : nul; console.log(show()); nul = null; console.log(show()); nul = "s"; console.log(show());
+function given(p: number, q?: string): string { var p = p + 0; var q; if (p > 1) { var p = p * 2; } return p + "," + q + typeof q; }
+console.log(given(1), given(2, "x"));
+function same(p: number): number { var p: number; return p; }
+console.log(same(4));
+for (var k = 0; k < 2; k++) { let each: number; if (k === 1) each = k; console.log(String(each!)); }`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-reads.ts" });
+    return expectNodeOutput(t, "unset-reads", cpp, source);
+});
+
+test("a variable read before its assignment stops the program where its value goes on as its type", (t) => {
+    const source = `let count: number;
+const read = (): number => count;
+console.log(read());`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-flow.ts" });
+    return t.test("the generated C++ stops", { skip: !native }, () => {
+        assert.throws(
+            () =>
+                runGeneratedProgram(native!, "ir-emit/unset-flow", cpp, {
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                }),
+            /unset-flow\.ts:2: an absent value is used as present\./,
+        );
+    });
+});

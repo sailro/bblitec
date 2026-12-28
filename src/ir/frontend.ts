@@ -25,6 +25,7 @@ import {
     skippedUnitOf,
     type RecordedRefusal,
 } from "./refusal.js";
+import { UnsetReads } from "./unset-reads.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
@@ -93,6 +94,7 @@ import {
     arrayElementType,
     stringLiteralValues,
     absentOf,
+    admitsUndefined,
 } from "../compiler/type-facts.js";
 import {
     absentLiteral,
@@ -243,6 +245,8 @@ interface FunctionState {
     thisLocal: IrLocal | undefined;
     /** Where that local's declaration goes: after a derived constructor's `super(...)`. */
     thisAt: number;
+    /** The local holding the function's `arguments`, declared first on its first read. */
+    argumentsLocal: IrLocal | undefined;
 }
 
 const BINARY_OPERATORS: readonly IrBinaryOperator[] = [
@@ -389,6 +393,10 @@ class Frontend {
     private readonly functionValues = new Set<ts.Node>();
     /** The names of the methods and function properties that read their own `this`; undefined, one no name tells. */
     private readonly thisReaders = new Set<string | undefined>();
+    /** The classes that extend each class of the program, directly. */
+    private readonly extensions = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
+    /** The names of the members a program reads as values, not only calls. */
+    private readonly readMembers = new Set<string>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
     /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
@@ -399,6 +407,8 @@ class Frontend {
     private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
+    /** The reads of variables that may find them unset. */
+    private unsetReads!: UnsetReads;
     /** The browser-only helper calls lowered to nothing. */
     private browserHelpers!: BrowserHelperErasure;
 
@@ -414,6 +424,7 @@ class Frontend {
         loader?: PageLoaderProgram,
     ): IrProgram {
         const modules = this.moduleOrder(entry);
+        this.unsetReads = new UnsetReads(this.program, this.checker, modules);
         this.browserHelpers = new BrowserHelperErasure(
             this.checker,
             this.program,
@@ -957,6 +968,36 @@ class Frontend {
         return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
+    /** The name of the member `node` reads as a value (`c.m` in `{ m: c.m }`, `const { m } = c`), neither calling it, storing it nor reading a member of it. */
+    private memberRead(node: ts.Node): string | undefined {
+        if (ts.isBindingElement(node)) {
+            const name = node.propertyName ?? node.name;
+            return ts.isObjectBindingPattern(node.parent) &&
+                (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+                ? name.text
+                : undefined;
+        }
+        if (!isMemberAccess(node) || directCallOf(node)) return undefined;
+        const outer = outermostWrapper(node);
+        const { parent } = outer;
+        if (
+            (isMemberAccess(parent) && parent.expression === outer) ||
+            (ts.isBinaryExpression(parent) &&
+                parent.left === outer &&
+                parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        )
+            return undefined;
+        return this.namedMember(node)?.name;
+    }
+
+    /** Whether the program reads a method that reads its `this` as a value: an array or a key of another name may then hold it. */
+    private movesThisReader(): boolean {
+        return (this.thisReaderMoved ??= [...this.readMembers].some((name) =>
+            this.thisReaders.has(name),
+        ));
+    }
+    private thisReaderMoved: boolean | undefined;
+
     /** Every function a program file reads as a value by its declared name (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
         for (const node of sourceFileNodes(file)) {
@@ -981,6 +1022,20 @@ class Frontend {
                         : undefined,
                 );
             }
+            const heritage = ts.isClassLike(node)
+                ? classBaseExpression(node)
+                : undefined;
+            const base =
+                heritage &&
+                resolvedSymbol(this.checker, heritage.expression)
+                    ?.valueDeclaration;
+            if (base && ts.isClassLike(node))
+                this.extensions.set(base, [
+                    ...(this.extensions.get(base) ?? []),
+                    node,
+                ]);
+            const read = this.memberRead(node);
+            if (read !== undefined) this.readMembers.add(read);
             // A namespace's member read as a value (`export const clone =
             // vec4.clone`) reads the function it names.
             if (
@@ -1072,7 +1127,14 @@ class Frontend {
         parent: FunctionState | undefined,
     ): FunctionState {
         if (parent) this.enclosing.set(ir, parent.ir);
-        return { ir, parent, pending: [], thisLocal: undefined, thisAt: 0 };
+        return {
+            ir,
+            parent,
+            pending: [],
+            thisLocal: undefined,
+            thisAt: 0,
+            argumentsLocal: undefined,
+        };
     }
 
     /**
@@ -1229,17 +1291,18 @@ class Frontend {
         type: ts.Type,
         parameter = false,
         key?: ts.Node,
+        state = this.current,
     ): IrLocal {
         const local: IrLocal = {
             id: this.nextLocal++,
             name,
             type,
             declaration,
-            function: this.current.ir,
+            function: state.ir,
             captured: false,
             reassigned: false,
         };
-        if (!parameter) this.current.ir.locals.push(local);
+        if (!parameter) state.ir.locals.push(local);
         if (key) this.locals.set(key, local);
         return local;
     }
@@ -1255,12 +1318,38 @@ class Frontend {
             this.fail(name, "a declaration the checker binds no symbol to");
         const known = this.locals.get(key);
         if (known) return known;
+        const type = this.checker.getTypeAtLocation(name);
         return this.newLocal(
             name.text,
             declaration,
-            this.checker.getTypeAtLocation(name),
+            this.startsUnset(key) && this.unsetReads.of(key).size > 0
+                ? this.unsetType(type)
+                : type,
             parameter,
             key,
+        );
+    }
+
+    /** The type of a variable of `type` that a read may find unset. */
+    private unsetType(type: ts.Type): ts.Type {
+        return this.checker.getNullableType(type, ts.TypeFlags.Undefined);
+    }
+
+    /**
+     * Whether a variable holds `undefined` from its declaration on, until
+     * the program assigns it: a hoisted `var`, or a `let` without a value.
+     */
+    private startsUnset(declaration: ts.Declaration): boolean {
+        const kind = variableKind(declaration);
+        const variable = ts.findAncestor(declaration, ts.isVariableDeclaration);
+        if (!kind || !variable) return false;
+        if (kind === "var") return !this.declaredAtSite.has(variable);
+        const statement = variable.parent.parent;
+        return (
+            kind === "let" &&
+            !variable.initializer &&
+            !ts.isForInStatement(statement) &&
+            !ts.isForOfStatement(statement)
         );
     }
 
@@ -1910,6 +1999,8 @@ class Frontend {
                     "a destructured member its value's type does not name",
                     read.key,
                 );
+            if (!array)
+                this.refuseHeldStatic(slot.element, source.type, read.key);
             part = array
                 ? this.at(
                       slot.element,
@@ -2978,7 +3069,7 @@ class Frontend {
     private staticMember(
         irClass: IrClass,
         name: string,
-    ): { local: IrLocal; method?: IrFunction } | undefined {
+    ): { local: IrLocal; method?: IrFunction; owner: IrClass } | undefined {
         for (
             let owner: IrClass | undefined = irClass;
             owner;
@@ -2986,9 +3077,126 @@ class Frontend {
         ) {
             const local = owner.statics.get(name);
             const method = this.staticMethods.get(owner)?.get(name);
-            if (local) return { local, ...(method ? { method } : {}) };
+            if (local) return { local, ...(method ? { method } : {}), owner };
         }
         return undefined;
+    }
+
+    /**
+     * The class of the static method whose own `this` an expression is:
+     * the class the method is called on, or one extending it. A method
+     * that types its `this` says it is called on another object.
+     */
+    private staticMethodClass(expression: ts.Expression): IrClass | undefined {
+        const node = unwrapExpression(expression);
+        const member =
+            node.kind === ts.SyntaxKind.ThisKeyword
+                ? thisMember(node)
+                : undefined;
+        return member &&
+            ts.isMethodDeclaration(member) &&
+            isStaticMember(member) &&
+            !typesOwnThis(member)
+            ? this.classesByDeclaration.get(member.parent)
+            : undefined;
+    }
+
+    /** Whether a class extending `declaration` satisfies `test`. */
+    private someExtension(
+        declaration: ts.Node,
+        test: (extension: ts.ClassLikeDeclaration) => boolean,
+    ): boolean {
+        return (this.extensions.get(declaration) ?? []).some(
+            (extension) =>
+                test(extension) || this.someExtension(extension, test),
+        );
+    }
+
+    /**
+     * The static `node` reads or stores by a class's name, or by the `this`
+     * of a class's static method: a binding of the class that declares it.
+     * An own static a class extending it has, or a store would give it, has
+     * no binding: refused.
+     */
+    private staticAccess(
+        node: MemberAccess,
+        name: string,
+        stores: boolean,
+    ): ReturnType<Frontend["staticMember"]> {
+        const named = this.namedClass(node.expression);
+        const running = named
+            ? undefined
+            : this.staticMethodClass(node.expression);
+        const irClass = named ?? running;
+        const found = irClass && this.staticMember(irClass, name);
+        if (!irClass || !found) {
+            if (!irClass)
+                this.refuseHeldStatic(
+                    node,
+                    this.checker.getTypeAtLocation(node.expression),
+                    name,
+                );
+            return undefined;
+        }
+        if (stores && found.method)
+            this.fail(node, "an assignment to a static method");
+        if (
+            stores &&
+            (found.owner !== irClass ||
+                (running &&
+                    this.someExtension(irClass.declaration, () => true)))
+        )
+            this.fail(
+                node,
+                "a write of an inherited static through a subclass",
+                name,
+            );
+        if (
+            running &&
+            this.someExtension(irClass.declaration, (extension) =>
+                extension.members.some(
+                    (member) =>
+                        isStaticMember(member) &&
+                        member.name !== undefined &&
+                        !ts.isPrivateIdentifier(member.name) &&
+                        this.memberName(member.name, member) === name,
+                ),
+            )
+        )
+            this.fail(
+                node,
+                "a static read through `this` that a subclass redefines",
+                name,
+            );
+        return found;
+    }
+
+    /** Refuses the static field `name` of a program class held in a value of `type`: its binding is the class's name's alone. */
+    private refuseHeldStatic(node: ts.Node, type: ts.Type, name: string): void {
+        const declaration = this.checker.getPropertyOfType(
+            this.checker.getNonNullableType(type),
+            name,
+        )?.valueDeclaration;
+        if (
+            declaration &&
+            ts.isPropertyDeclaration(declaration) &&
+            isStaticMember(declaration) &&
+            loweredSourceFile(declaration.getSourceFile())
+        )
+            this.fail(node, "a static field of a class held as a value", name);
+    }
+
+    /** Whether `node`, a class's static method read as a value, is called or bound on the class itself (`C.m.bind(C)`). */
+    private forwardedOnClass(node: MemberAccess, irClass: IrClass): boolean {
+        const outer = outermostWrapper(node);
+        const call = isMemberAccess(outer.parent) && directCallOf(outer.parent);
+        const receiver =
+            call && forwardedCallShape(this.checker, call) && call.arguments[0];
+        return (
+            receiver !== undefined &&
+            receiver !== false &&
+            this.namedClass(receiver) === irClass
+        );
     }
 
     // ---- expressions ------------------------------------------------------
@@ -3046,11 +3254,16 @@ class Frontend {
     private link(node: ts.Expression): IrExpression {
         if (isGroupingParentheses(node))
             return this.expression(node.expression);
-        if (isTypeOnlyWrapper(node))
-            return this.at(node, {
-                kind: "view",
-                value: this.expression(node.expression),
-            });
+        if (isTypeOnlyWrapper(node)) {
+            const value = this.expression(node.expression);
+            // `v!` of a variable read unset hides nothing.
+            const read = skipParentheses(node.expression);
+            return ts.isNonNullExpression(node) &&
+                ts.isIdentifier(read) &&
+                this.observesUnset(read)
+                ? value
+                : this.at(node, { kind: "view", value });
+        }
         if (ts.isNumericLiteral(node))
             return this.constant(node, Number(node.text));
         if (ts.isBigIntLiteral(node))
@@ -3310,9 +3523,16 @@ class Frontend {
         const declaration = symbol?.valueDeclaration;
         const local = declaration && this.locals.get(declaration);
         if (local) {
-            // A read in the source has the checker's type there, narrowing included.
+            // A read in the source has the checker's type there, narrowing
+            // included, but for one that may find the variable unset.
             this.capture(local);
-            return this.at(node, { kind: "local", local });
+            return this.at(
+                node,
+                { kind: "local", local },
+                this.observesUnset(node)
+                    ? this.unsetType(this.checker.getTypeAtLocation(node))
+                    : undefined,
+            );
         }
         // A pinned engine export read as a value (a function passed on, a constant table).
         const engine = symbol && pinnedApiName(symbol);
@@ -3344,21 +3564,8 @@ class Frontend {
         if (declaration && ts.isEnumDeclaration(declaration))
             this.fail(node, "a const enum read as a value", node.text);
         // The checker's own `arguments` binding declares nothing.
-        if (!symbol?.declarations?.length && node.text === "arguments") {
-            if (
-                this.current.parent !== undefined &&
-                !ts.isArrowFunction(this.current.ir.declaration) &&
-                this.current.ir.parameters.some((parameter) => parameter.rest)
-            )
-                return this.at(node, {
-                    kind: "array",
-                    elements: this.current.ir.parameters.map((parameter) => ({
-                        value: this.read(parameter.local, node),
-                        spread: parameter.rest,
-                    })),
-                });
-            this.fail(node, "the arguments object");
-        }
+        if (!symbol?.declarations?.length && node.text === "arguments")
+            return this.argumentsObject(node);
         // So does its `globalThis`: the global object.
         if (!symbol?.declarations?.length && node.text === "globalThis")
             return this.at(node, this.globalRead(node, "globalThis"));
@@ -3371,6 +3578,52 @@ class Frontend {
             node,
             "a read of a binding no program declaration lowers",
             node.text,
+        );
+    }
+
+    /**
+     * Whether a read of a variable may find it unset where the program can
+     * tell, the variable's type leaving that out and no test narrowing it.
+     * One that reads a member of the value, or only passes it on to a place
+     * whose type has no `undefined`, has the declared type: an absent value
+     * stops the program there.
+     */
+    private observesUnset(node: ts.Identifier): boolean {
+        const symbol = valueSymbolOf(this.checker, node);
+        const declaration = symbol?.valueDeclaration;
+        if (
+            !declaration ||
+            !this.startsUnset(declaration) ||
+            !this.unsetReads.of(declaration).has(node)
+        )
+            return false;
+        const type = this.checker.getTypeOfSymbol(symbol);
+        if (
+            admitsUndefined(type) ||
+            this.checker.getTypeAtLocation(node) !== type
+        )
+            return false;
+        let read: ts.Expression = node;
+        while (
+            ts.isParenthesizedExpression(read.parent) ||
+            ts.isNonNullExpression(read.parent) ||
+            (ts.isConditionalExpression(read.parent) &&
+                read !== read.parent.condition)
+        )
+            read = read.parent;
+        const given = this.checker.getContextualType(read);
+        if (given) return admitsUndefined(given);
+        const { parent } = read;
+        return !(
+            (isMemberAccess(parent) && parent.expression === read) ||
+            (ts.isCallExpression(parent) && parent.expression === read) ||
+            ts.isReturnStatement(parent) ||
+            ts.isYieldExpression(parent) ||
+            ts.isArrowFunction(parent) ||
+            ts.isPropertyAssignment(parent) ||
+            ts.isShorthandPropertyAssignment(parent) ||
+            ts.isPropertyDeclaration(parent) ||
+            ts.isArrayLiteralExpression(parent)
         );
     }
 
@@ -3401,16 +3654,14 @@ class Frontend {
         if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
         if (!owner.thisLocal) {
-            const local: IrLocal = {
-                id: this.nextLocal++,
-                name: "this",
-                type: this.checker.getTypeAtLocation(node),
-                declaration: owner.ir.declaration,
-                function: owner.ir,
-                captured: false,
-                reassigned: false,
-            };
-            owner.ir.locals.push(local);
+            const local = this.newLocal(
+                "this",
+                owner.ir.declaration,
+                this.checker.getTypeAtLocation(node),
+                false,
+                undefined,
+                owner,
+            );
             owner.ir.body.statements.splice(owner.thisAt, 0, {
                 kind: "declare",
                 local,
@@ -3419,6 +3670,60 @@ class Frontend {
             owner.thisLocal = local;
         }
         return this.read(owner.thisLocal, node);
+    }
+
+    /**
+     * `arguments`: one array of what the call passed, made before the body
+     * runs, an arrow function's that of the function around it. Only a rest
+     * parameter tells the values past the declared parameters, and no
+     * parameter a call may leave out.
+     */
+    private argumentsObject(node: ts.Identifier): IrExpression {
+        let owner = this.current;
+        while (owner.parent && ts.isArrowFunction(owner.ir.declaration))
+            owner = owner.parent;
+        const { parameters } = owner.ir;
+        if (!owner.parent || !parameters.some(({ rest }) => rest))
+            this.fail(node, "the arguments object");
+        if (
+            parameters.some(
+                ({ local: { declaration } }) =>
+                    ts.isParameter(declaration) &&
+                    (declaration.questionToken ?? declaration.initializer),
+            )
+        )
+            this.fail(
+                node,
+                "the arguments object of a function with an optional parameter",
+            );
+        if (!owner.argumentsLocal) {
+            const local = this.newLocal(
+                "arguments",
+                node,
+                this.checker.getTypeAtLocation(node),
+                false,
+                undefined,
+                owner,
+            );
+            owner.ir.body.statements.unshift({
+                kind: "declare",
+                local,
+                initializer: this.at(node, {
+                    kind: "array",
+                    elements: parameters.map(({ local: passed, rest }) => ({
+                        value: this.at(
+                            node,
+                            { kind: "local", local: passed },
+                            passed.type,
+                        ),
+                        spread: rest,
+                    })),
+                }),
+            });
+            owner.thisAt++;
+            owner.argumentsLocal = local;
+        }
+        return this.read(owner.argumentsLocal, node);
     }
 
     private arguments(elements: readonly ts.Expression[]): IrArgument[] {
@@ -3783,12 +4088,25 @@ class Frontend {
                 node.name.text,
             );
         const member = members(node);
-        const irClass = this.namedClass(node.expression);
         // A static the class declares; any other member (`prototype`, `name`)
         // is the class value's own.
-        const found =
-            irClass && member && this.staticMember(irClass, member.name);
-        if (found) return this.read(found.local, node);
+        const found = member && this.staticAccess(node, member.name, false);
+        if (found) {
+            const declaration = found.method?.declaration;
+            if (
+                declaration &&
+                ts.isMethodDeclaration(declaration) &&
+                readsOwnThis(declaration) &&
+                !typesOwnThis(declaration) &&
+                !this.forwardedOnClass(node, found.owner)
+            )
+                this.fail(
+                    node,
+                    "a static method that reads `this`, held as a value",
+                    member.name,
+                );
+            return this.read(found.local, node);
+        }
         const object = this.expression(node.expression);
         const optional = node.questionDotToken !== undefined;
         if (member && keyIndex(member.name) === undefined)
@@ -3842,12 +4160,8 @@ class Frontend {
             if (node.expression.kind === ts.SyntaxKind.SuperKeyword)
                 this.fail(node, "a `super` member access");
             const member = this.namedMember(node);
-            const irClass = this.namedClass(node.expression);
-            const found =
-                irClass && member && this.staticMember(irClass, member.name);
+            const found = member && this.staticAccess(node, member.name, true);
             if (found) {
-                if (found.method)
-                    this.fail(node, "an assignment to a static method");
                 found.local.reassigned = true;
                 this.capture(found.local);
                 return { kind: "static", local: found.local };
@@ -4072,7 +4386,8 @@ class Frontend {
         if (
             names === undefined ||
             names.size === 0 ||
-            this.thisReaders.has(undefined)
+            this.thisReaders.has(undefined) ||
+            this.movesThisReader()
         )
             return false;
         const receiver = this.checker.getNonNullableType(
@@ -4206,7 +4521,8 @@ class Frontend {
                 optional: false,
             };
         if (
-            callsArrayElement(this.checker, callee) ||
+            (callsArrayElement(this.checker, callee) &&
+                !this.movesThisReader()) ||
             this.callsThisFreeMember(callee)
         )
             return {
@@ -4268,8 +4584,24 @@ class Frontend {
             };
         }
         const irClass = this.namedClass(callee.expression);
-        const found = irClass && this.staticMember(irClass, member.name);
-        if (irClass && found) {
+        const found = this.staticAccess(callee, member.name, false);
+        if (found) {
+            // One that types its `this` reads the class as such an object.
+            const running = found.method?.declaration;
+            const self =
+                running &&
+                ts.isMethodDeclaration(running) &&
+                typesOwnThis(running) &&
+                running.parameters[0];
+            if (self)
+                for (const { name } of this.checker
+                    .getTypeAtLocation(self)
+                    .getProperties())
+                    this.refuseHeldStatic(
+                        callee,
+                        this.checker.getTypeAtLocation(callee.expression),
+                        name,
+                    );
             return found.method
                 ? {
                       callee: {
@@ -4278,10 +4610,12 @@ class Frontend {
                           // A static method reading `this` reads the class it is called on.
                           ...(readsOwnThis(found.method.declaration)
                               ? {
-                                    receiver: this.at(callee.expression, {
-                                        kind: "class",
-                                        class: irClass,
-                                    }),
+                                    receiver: irClass
+                                        ? this.at(callee.expression, {
+                                              kind: "class",
+                                              class: irClass,
+                                          })
+                                        : this.expression(callee.expression),
                                 }
                               : {}),
                       },
@@ -4554,6 +4888,11 @@ function isPattern(
     return (
         ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
     );
+}
+
+/** Whether a function declares the type of its `this`. */
+function typesOwnThis(declaration: ts.SignatureDeclaration): boolean {
+    return ownParameters(declaration) !== declaration.parameters;
 }
 
 /** Whether a function's body reads its own `this` (an arrow's in it included). */

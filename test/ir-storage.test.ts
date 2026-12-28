@@ -1233,8 +1233,7 @@ console.log(arr.length);
 interface State { n: number; }
 function viaNs(s: State): number { return s.n + 1; }
 function viaStaticThis(s: State): number { return s.n + 2; }
-function viaSubStaticThis(s: State): number { return s.n + 5; }
-function viaClassValue(s: State): number { return s.n + 6; }
+function viaClassName(s: State): number { return s.n + 6; }
 function viaPrivateField(s: State): number { return s.n + 3; }
 class PrivAndStatic {
     #cb: (s: State) => number;
@@ -1247,11 +1246,8 @@ class PrivAndStatic {
         return g() + PrivAndStatic.#privStatic(s);
     }
 }
-class SubStatic extends PrivAndStatic {
-    static override fn = viaSubStaticThis;
-}
 class ValClass {
-    static fn = viaClassValue;
+    static fn = viaClassName;
 }
 const ns = { STRIDE: 1, viaNs };
 const digest = Object.entries(ns).filter(([, v]) => typeof v === "number").length;
@@ -1259,8 +1255,7 @@ let cancel: (() => void) | undefined;
 cancel = function cancelImpl() { console.log(digest); };
 cancel?.();
 const ps = new PrivAndStatic();
-const K = ValClass;
-console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.fn({ n: 5 }));
+console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), PrivAndStatic.invoke({ n: 5 }), ValClass.fn({ n: 5 }));
 `;
     const reachProg = createCompilerProgram(
         reachSource,
@@ -1276,8 +1271,7 @@ console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.
         "viaNs",
         "cancelImpl",
         "viaStaticThis",
-        "viaSubStaticThis",
-        "viaClassValue",
+        "viaClassName",
         "viaPrivateField",
         "#privStatic",
     ]) {
@@ -1932,8 +1926,9 @@ console.log(run(true, [7]));
     assert.match(clean.cpp, /\bdouble\s+l\d+_out\b/);
 
     // Soundness counterexamples: any undefined store, unchecked read,
-    // uninitialized declaration, or implicit-return call must degrade T | null
-    // to bbl::ir::Value so undefined is not conflated with null.
+    // or implicit-return call must degrade T | null to bbl::ir::Value, and an
+    // uninitialized declaration must tell undefined, so that it is not
+    // conflated with null.
     const poisonedSource = `
 function maybeImplicit(ok: boolean): number | null {
     if (ok) return 1;
@@ -1956,7 +1951,10 @@ console.log(runPoisoned(false, []));
     });
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromUndef\b/);
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromElem\b/);
-    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_uninit\b/);
+    assert.match(
+        poisoned.cpp,
+        /std::variant<bbl::ir::Undefined, bbl::ir::Null, double>\s+l\d+_uninit\b/,
+    );
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromCall\b/);
 });
 

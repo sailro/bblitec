@@ -1637,7 +1637,6 @@ export function createRepresentationResolver(
             case "local":
                 return (
                     unchecked.has(value.local) ||
-                    uninitializedLocals.has(value.local) ||
                     mayRepBeUndefined(representation(value.local))
                 );
             case "logical":
@@ -1733,9 +1732,6 @@ export function createRepresentationResolver(
                 if (value) fieldStores.push([name, value]);
     // The locals a compound store or an update writes besides.
     const rewritten = new Set<IrLocal>();
-    // Locals declared without an initializer start as `undefined`, which
-    // `optional<null, T>` cannot distinguish from `null`.
-    const uninitializedLocals = new Set<IrLocal>();
     // The primitive parameters a method's caller gives an absence their type
     // leaves out: methods are bivariant, so one taking a `string` stands
     // where its interface says `string | null`.
@@ -1832,11 +1828,8 @@ export function createRepresentationResolver(
                 }
             },
             (statement) => {
-                if (statement.kind === "declare") {
-                    if (statement.initializer)
-                        stores.push([statement.local, statement.initializer]);
-                    else uninitializedLocals.add(statement.local);
-                }
+                if (statement.kind === "declare" && statement.initializer)
+                    stores.push([statement.local, statement.initializer]);
             },
         );
     /** The locals the program tells values of other kinds than their type's from (`createValueKinds`). */
@@ -1860,18 +1853,6 @@ export function createRepresentationResolver(
         promotedOptional.clear();
         uncheckedFields.clear();
         for (const local of absentParameters) unchecked.add(local);
-        for (const local of uninitializedLocals) {
-            const held = produced(local.type, producedLocals.get(local));
-            if (
-                (held.kind === "optional" &&
-                    held.absent === "null" &&
-                    unboxed(held.value)) ||
-                (!unboxed(held) &&
-                    held.kind !== "handle" &&
-                    absentOf(local.type) === "null")
-            )
-                unchecked.add(local);
-        }
         const isNarrowedPresent = (expr: IrExpression): boolean => {
             if (expr.kind === "view" && ts.isNonNullExpression(expr.node))
                 return true;
