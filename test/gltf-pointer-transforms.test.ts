@@ -4,10 +4,15 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { floatLiteral } from "../src/cpp-literals.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { pinnedPbrVariantsHeader } from "../src/pinned-pbr-variant-cpp.js";
-import { composePinnedPbrVariant } from "../src/pinned-pbr-variants.js";
+import {
+    composePinnedPbrVariant,
+    type PinnedComposeOptions,
+    type PinnedMaterialInput,
+} from "../src/pinned-pbr-variants.js";
 import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -27,9 +32,74 @@ function runFixture(name: string, source: string): void {
         `/Fe:${executable}`,
         fixture,
     ]);
-    assert.ok(
-        execFileSync(executable, { encoding: "utf8" }).includes(`${name}: ok`),
+    assert.match(
+        execFileSync(executable, { encoding: "utf8" }),
+        new RegExp(`${name}: ok`),
     );
+}
+
+interface MaterialUboSpec {
+    _offsets: Map<string, number>;
+    _totalBytes: number;
+    _structBody: string;
+}
+
+/** A material's composed block and one of its emitted writers, as C++. */
+async function emittedWriter(
+    material: PinnedMaterialInput,
+    baseField: string,
+    options: PinnedComposeOptions = {},
+): Promise<{ spec: MaterialUboSpec; declarations: string }> {
+    const variant = await composePinnedPbrVariant(material, options);
+    const spec = variant.materialUboSpec as MaterialUboSpec;
+    const header = inlineCpp(
+        pinnedPbrVariantsHeader(
+            context,
+            variant.vertexWgsl,
+            368,
+            20,
+            4,
+            "test",
+            [
+                {
+                    fragmentKey: variant.fragmentKey,
+                    pipeline: "test",
+                    selectors: [],
+                    vertex: "",
+                    fragment: "",
+                    vertexWgsl: variant.vertexWgsl,
+                    fragmentWgsl: variant.fragmentWgsl,
+                    materialUbo: {
+                        ...spec,
+                        _offsets: Object.fromEntries(spec._offsets),
+                    },
+                },
+            ],
+            [],
+            [],
+        ),
+    );
+    const start = header.indexOf("struct PbrTestMaterialUniforms");
+    const structEnd = header.indexOf(
+        "inline void write_PbrTest_material",
+        start,
+    );
+    const writerStart = header.indexOf(
+        `inline void write_PbrTest_${baseField}`,
+        structEnd,
+    );
+    const writerEnd = header.indexOf("\n}", writerStart) + 2;
+    assert.ok(
+        start >= 0 &&
+            structEnd > start &&
+            writerStart > structEnd &&
+            writerEnd > writerStart,
+    );
+    return {
+        spec,
+        declarations: `${header.slice(start, structEnd)}
+${header.slice(writerStart, writerEnd)}`,
+    };
 }
 
 for (const layer of [
@@ -92,54 +162,9 @@ for (const layer of [
                     ),
                 },
             };
-            const variant = await composePinnedPbrVariant(material);
-            const spec = variant.materialUboSpec as {
-                _offsets: Map<string, number>;
-                _totalBytes: number;
-                _structBody: string;
-            };
-            const header = inlineCpp(
-                pinnedPbrVariantsHeader(
-                    context,
-                    variant.vertexWgsl,
-                    368,
-                    20,
-                    4,
-                    "test",
-                    [
-                        {
-                            fragmentKey: variant.fragmentKey,
-                            pipeline: "test",
-                            selectors: [],
-                            vertex: "",
-                            fragment: "",
-                            vertexWgsl: variant.vertexWgsl,
-                            fragmentWgsl: variant.fragmentWgsl,
-                            materialUbo: {
-                                ...spec,
-                                _offsets: Object.fromEntries(spec._offsets),
-                            },
-                        },
-                    ],
-                    [],
-                    [],
-                ),
-            );
-            const start = header.indexOf("struct PbrTestMaterialUniforms");
-            const structEnd = header.indexOf(
-                "inline void write_PbrTest_material",
-                start,
-            );
-            const writerStart = header.indexOf(
-                `inline void write_PbrTest_${layer.baseField}`,
-                structEnd,
-            );
-            const writerEnd = header.indexOf("\n}", writerStart) + 2;
-            assert.ok(
-                start >= 0 &&
-                    structEnd > start &&
-                    writerStart > structEnd &&
-                    writerEnd > writerStart,
+            const { spec, declarations } = await emittedWriter(
+                material,
+                layer.baseField,
             );
             const writers = await importPinnedModule<
                 Record<
@@ -159,8 +184,7 @@ for (const layer of [
 #include <cassert>
 #include <iostream>
 using namespace bbl;
-${header.slice(start, structEnd)}
-${header.slice(writerStart, writerEnd)}
+${declarations}
 int main() {
     MaterialRecord material{};
     // The pin's layer is \`isEnabled\`, the record's presence flag.
@@ -202,6 +226,73 @@ int main() {
             );
         },
     );
+
+test(
+    "the emitted refraction writer uploads the pin's thickness range and tint",
+    { skip: !tools },
+    async () => {
+        const material = {
+            _transmissive: true,
+            _subsurface: {
+                refraction: { intensity: 0.75, indexOfRefraction: 1.4 },
+                thickness: { min: 0, max: 2.5, texture: {} },
+                tint: { color: [0.25, 0.5, 1], atDistance: 0 },
+            },
+        };
+        const { PBR_HAS_ENV } = await importPinnedModule<{
+            PBR_HAS_ENV: number;
+        }>("material/pbr/pbr-flags.js");
+        const { spec, declarations } = await emittedWriter(
+            material,
+            "refractionParams",
+            { sceneFeatures: PBR_HAS_ENV },
+        );
+        const { makeRefractionRttExt } = await importPinnedModule<{
+            makeRefractionRttExt: () => {
+                writeUbo: (
+                    data: Float32Array,
+                    material: object,
+                    offsets: Map<string, number>,
+                ) => void;
+            };
+        }>("material/pbr/fragments/refraction-rtt-fragment.js");
+        const expected = new Float32Array(spec._totalBytes / 4);
+        makeRefractionRttExt().writeUbo(expected, material, spec._offsets);
+        const fields = [
+            ["refractionParams", 4],
+            ["volumeParams", 4],
+            ["thicknessParams", 2],
+        ] as const;
+        runFixture(
+            "gltf-refraction-writer-check",
+            `#include <bblite/runtime.hpp>
+#include <cassert>
+#include <iostream>
+using namespace bbl;
+${declarations}
+int main() {
+    MaterialRecord material{};
+    material.transmission_factor = 0.75f;
+    material.index_of_refraction = 1.4f;
+    material.thickness = 2.5f;
+    material.attenuation_color = {0.25f, 0.5f, 1.0f};
+    material.attenuation_distance = 0.0f;
+    PbrTestMaterialUniforms actual{};
+    write_PbrTest_refractionParams(material, TextureTransform{}, actual);
+    ${fields
+        .flatMap(([field, lanes]) =>
+            Array.from({ length: lanes }, (_, lane) => {
+                const value = expected[spec._offsets.get(field)! / 4 + lane]!;
+                return `if (std::abs(actual.${field}[${lane}] - ${floatLiteral(value)}) > ${floatLiteral(Math.abs(value) * 1e-6)}) { std::cout << "${field}[${lane}] " << actual.${field}[${lane}] << " pin ${value}"; return 0; }`;
+            }),
+        )
+        .join("\n    ")}
+    std::cout << "gltf-refraction-writer-check: ok\\n";
+}
+`,
+        );
+    },
+);
 
 test("source pointer transforms resolve shared occlusion and extension owners", async () => {
     const { resolveAnimationPointer } = await importPinnedModule<{

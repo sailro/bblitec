@@ -40,6 +40,8 @@ import {
     wgslVector,
     type WgslTypeShape,
 } from "./wgsl-layout.js";
+import { pinnedModuleFunction } from "./lowering/pinned-shader-builders.js";
+import { refuseGeneration } from "./generation-refusal.js";
 import { shadowFilterSignatureCpp } from "./pinned-shadow-slots.js";
 import { pinnedLightModeCpp } from "./pinned-light-mode.js";
 import { pinnedSceneLayoutCpp } from "./pinned-scene-layout.js";
@@ -370,9 +372,8 @@ const extensionWriters: ReadonlyArray<
             color: "material.attenuation_color",
             atDistance: "material.attenuation_distance",
             dispersion: "material.dispersion",
-            // `Math.max(ss.tint?.atDistance ?? 1, 1e-4)` guards a zero
-            // distance; `min` is that clamp's own name in the pinned helper.
-            min: "1.0e-4f",
+            // `_subsurface.thickness.min`, the record's own for both writers.
+            min: "material.subsurface_minimum_thickness",
         },
         vectorProperties: { color: 3 },
         // Each call takes its own texture's transform: Scene 244 animates the
@@ -570,6 +571,18 @@ function variantFields(members: readonly WgslMemberSyntax[]): {
         offsets: layout.offsets,
         totalBytes: roundUp(16, layout.extent),
     };
+}
+
+/** Where a UBO writer finds each field of a laid-out block. */
+function uboSlots(
+    fields: readonly VariantField[],
+    offsets: readonly number[],
+): UboFieldSlot[] {
+    return fields.map((field, index) => ({
+        name: field.name,
+        offset: offsets[index]!,
+        lanes: laneCount(field.shape),
+    }));
 }
 
 /**
@@ -1062,8 +1075,9 @@ const lightSources: Readonly<Record<string, string>> = {
     // it; the record keeps that precision (docs/fidelity.md#numeric-width)
     // rather than recomputing it per frame.
     _cosHalfAngle: "light.cos_half_angle",
-    // `Number.MAX_VALUE` fills a directional light's range slot.
-    MAX_VALUE: "std::numeric_limits<float>::max()",
+    // `Number.MAX_VALUE` fills a directional light's range slot, whose
+    // Float32Array stores it as infinity.
+    MAX_VALUE: "std::numeric_limits<float>::infinity()",
 };
 
 /**
@@ -1093,7 +1107,6 @@ const lightVectors: Readonly<Record<string, number>> = {
     groundColor: 3,
 };
 
-/** The pin's `LightEntry`, and a writer per light kind. */
 /**
  * The pin's own `MeshUniforms`, mirrored from the fragment that declares it.
  *
@@ -1269,6 +1282,9 @@ export function meshUniformsBlock(
     );
 }
 
+const LIGHT_STRUCTS_MODULE = "src/material/pbr/fragments/multilight-wgsl.ts";
+
+/** The pin's `LightEntry`, and a writer per light kind. */
 export function lightUniformsBlock(
     context: LoweringContext,
     maxLights: number,
@@ -1280,12 +1296,21 @@ export function lightUniformsBlock(
      */
     lightKinds: readonly LightKind[],
 ): string {
-    const slots: UboFieldSlot[] = [
-        { name: "vLightData", offset: 0, lanes: 4 },
-        { name: "vLightDiffuse", offset: 16, lanes: 4 },
-        { name: "vLightSpecular", offset: 32, lanes: 4 },
-        { name: "vLightDirection", offset: 48, lanes: 4 },
-    ];
+    const structs: unknown = pinnedModuleFunction(
+        LIGHT_STRUCTS_MODULE,
+        "MULTI_LIGHT_STRUCTS",
+    )();
+    const entry =
+        typeof structs === "string"
+            ? reflectWgslStruct(structs, "LightEntry")
+            : undefined;
+    if (!entry)
+        return refuseGeneration(
+            LIGHT_STRUCTS_MODULE,
+            "Pinned MULTI_LIGHT_STRUCTS no longer declares LightEntry.",
+        );
+    const { fields, offsets } = variantFields(entry.members);
+    const slots = uboSlots(fields, offsets);
     const reachedLightWriters = allLightKinds
         .filter((kind) => lightKinds.includes(kind))
         .map(lightWriter);
@@ -1314,13 +1339,6 @@ export function lightUniformsBlock(
                 slots,
             }).join("\n")}\n}`,
     );
-    const members = slots
-        .map(
-            (slot) =>
-                `    // offset ${slot.offset}, vec4<f32>\n` +
-                `    std::array<float, 4> ${slot.name}{};`,
-        )
-        .join("\n");
     // Which writer a kind takes is Babylon's own mapping, so it is emitted here
     // rather than restated in each PAL — and a scene that compiles no light of a
     // kind gets no arm for it, which is what keeps the lowered light matrix out
@@ -1355,10 +1373,12 @@ export function lightUniformsBlock(
     return (
         `// src/light/types.ts MAX_LIGHTS\n` +
         `inline constexpr std::size_t pinned_max_lights = ${maxLights};\n\n` +
-        `// src/render/lights-ubo.ts fillLightsData\n` +
-        `struct LightEntry {\n${members}\n};\n` +
-        `static_assert(\n    sizeof(LightEntry) == 64,\n` +
-        `    "The pinned LightEntry is 4 x vec4.");\n\n` +
+        mirroredStructFromWgsl(
+            "LightEntry",
+            entry.members,
+            `${LIGHT_STRUCTS_MODULE} MULTI_LIGHT_STRUCTS`,
+        ) +
+        "\n\n" +
         writers.join("\n\n") +
         dispatch
     );
@@ -1765,11 +1785,7 @@ export function pinnedPbrVariantsHeader(
             totalBytes,
         );
         const members = mirroredVariant.members;
-        const slots: UboFieldSlot[] = fields.map((field, index) => ({
-            name: field.name,
-            offset: offsets[index]!,
-            lanes: laneCount(field.shape),
-        }));
+        const slots = uboSlots(fields, offsets);
         const pluginFields = new Set(variant.pluginUniformFields ?? []);
         // Every pinned extension writer whose base field this variant declares,
         // lowered from that declaration's own AST. The arithmetic is the pin's.
@@ -3282,11 +3298,7 @@ export function pinnedStandardVariantsHeader(
                 `layout computes ${totalBytes}.`,
         );
     }
-    const slots: UboFieldSlot[] = fields.map((field, index) => ({
-        name: field.name,
-        offset: offsets[index]!,
-        lanes: laneCount(field.shape),
-    }));
+    const slots = uboSlots(fields, offsets);
     const mirrored = mirroredMembers(
         "StandardMaterialUniforms",
         fields,
