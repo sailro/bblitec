@@ -1325,19 +1325,70 @@ function engineObjectLabel(kind: EngineObjectKind): string {
     return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
 }
 
-/** Whether `statement` reads or assigns `local`, the functions it holds aside. */
+/** Whether `statement` names `local` (`namedLocals`). */
 function readsLocal(statement: IrStatement, local: IrLocal): boolean {
     let reads = false;
     walker((expression) => {
-        if (
-            (expression.kind === "local" && expression.local === local) ||
-            (expression.kind === "assign" &&
-                expression.target.kind === "local" &&
-                expression.target.local === local)
-        )
-            reads = true;
+        reads ||= namedLocals(expression).includes(local);
     }).block({ statements: [statement] });
     return reads;
+}
+
+/** The locals an expression names itself: read, stored, or reached by the function it makes or calls. */
+function namedLocals(expression: IrExpression): readonly IrLocal[] {
+    switch (expression.kind) {
+        case "local":
+            return [expression.local];
+        case "assign":
+        case "update":
+            return expression.target.kind === "local"
+                ? [expression.target.local]
+                : [];
+        case "closure":
+            return expression.function.captures;
+        case "call":
+            return expression.callee.kind === "function"
+                ? expression.callee.function.captures
+                : [];
+        default:
+            return [];
+    }
+}
+
+/**
+ * The locals a clause of a `switch` in `fn` declares that its other
+ * clauses name: every clause shares one scope.
+ */
+function clauseSharedLocals(fn: IrFunction): readonly IrLocal[] {
+    const shared: IrLocal[] = [];
+    walkFunction(
+        fn,
+        () => undefined,
+        (statement) => {
+            if (statement.kind !== "switch") return;
+            const clauses = statement.cases.map(({ test, body }) => {
+                const named = new Set<IrLocal>();
+                const walk = walker((expression) => {
+                    for (const local of namedLocals(expression))
+                        named.add(local);
+                });
+                if (test) walk.expression(test);
+                walk.block(body);
+                return { body, named };
+            });
+            for (const clause of clauses)
+                for (const each of clause.body.statements)
+                    if (
+                        each.kind === "declare" &&
+                        clauses.some(
+                            (other) =>
+                                other !== clause && other.named.has(each.local),
+                        )
+                    )
+                        shared.push(each.local);
+        },
+    );
+    return shared;
 }
 
 /** The constant an expression is, seen through views. */
@@ -2153,6 +2204,8 @@ class ProgramEmitter {
     private readonly inlineLeaves = new Map<IrFunction, boolean>();
     private readonly capturedValues = new Map<IrLocal, boolean>();
     private readonly capturingFunctions = new Map<IrLocal, IrFunction[]>();
+    /** The locals several clauses of a `switch` name (`clauseSharedLocals`). */
+    private readonly clauseShared = new Set<IrLocal>();
     /** The string locals each function reads through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Map<IrFunction, Set<IrLocal>>();
     /** The typed-array locals held as values whose elements a native handle reads and writes, each with its C++ element type (`findTypedHandles`). */
@@ -2240,6 +2293,8 @@ class ProgramEmitter {
                     this.bindingIds.set(local, `${fn.id}_${slot++}`);
             }
             this.functionNames.set(fn, functionCppName(fn));
+            for (const local of clauseSharedLocals(fn))
+                this.clauseShared.add(local);
             for (const captured of fn.captures) {
                 let list = this.capturingFunctions.get(captured);
                 if (!list) this.capturingFunctions.set(captured, (list = []));
@@ -8410,10 +8465,10 @@ class ProgramEmitter {
         );
     }
 
-    /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
+    /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures, or the clauses of its `switch`, reach. */
     private celled(local: IrLocal): boolean {
         return (
-            local.captured &&
+            (local.captured || this.clauseShared.has(local)) &&
             !this.globals.has(local) &&
             !this.isEngineLocal(local) &&
             !this.capturedValue(local)
@@ -10572,16 +10627,29 @@ class ProgramEmitter {
         return lines;
     }
 
+    /** The creations of the cells of the locals `block` declares that `admits` admits. */
+    private declaredCells(
+        block: IrBlock,
+        admits: (local: IrLocal) => boolean = () => true,
+    ): string[] {
+        return block.statements.flatMap((statement) =>
+            statement.kind === "declare" &&
+            this.celled(statement.local) &&
+            admits(statement.local)
+                ? [this.declaration(statement.local, undefined)]
+                : [],
+        );
+    }
+
     /**
      * A block's statements, the cells of the captured locals it declares
      * created first: a closure may name a binding its block declares later,
      * or its own (a recursive arrow), and a loop body's are fresh each turn.
      */
     private blockStatements(block: IrBlock, scope: Scope): string[] {
-        const cells = block.statements.flatMap((statement) =>
-            statement.kind === "declare" && this.celled(statement.local)
-                ? [this.declaration(statement.local, undefined)]
-                : [],
+        const cells = this.declaredCells(
+            block,
+            (local) => !this.clauseShared.has(local),
         );
         // What follows spells a block's statements in continuations.
         const spelled = (statements: readonly IrStatement[]): string[] =>
@@ -10608,11 +10676,7 @@ class ProgramEmitter {
             const body = statement.body.statements;
             const guard = this.temporary();
             const completion = this.temporary();
-            const bodyCells = body.flatMap((each) =>
-                each.kind === "declare" && this.celled(each.local)
-                    ? [this.declaration(each.local, undefined)]
-                    : [],
-            );
+            const bodyCells = this.declaredCells(statement.body);
             return [
                 ...cells,
                 ...spelled(block.statements.slice(0, -1)),
@@ -11590,7 +11654,8 @@ class ProgramEmitter {
     /**
      * `switch`: the case tests run in order until one is strictly equal,
      * then every body from the matched case (or `default`) on, as cases
-     * fall through.
+     * fall through. The cells of the locals its clauses share are created
+     * first.
      */
     private switchStatement(
         statement: IrStatement & { kind: "switch" },
@@ -11616,11 +11681,29 @@ class ProgramEmitter {
         const defaultIndex = statement.cases.findIndex(
             (clause) => clause.test === undefined,
         );
+        const hoisted = statement.cases
+            .flatMap((clause) => clause.body.statements)
+            .find(
+                (each) =>
+                    each.kind === "declare" &&
+                    this.clauseShared.has(each.local) &&
+                    ts.isFunctionDeclaration(each.local.declaration),
+            );
+        if (hoisted?.kind === "declare")
+            refuse(
+                hoisted.local.declaration,
+                "A function one clause of a switch declares and another reads as a value is not spelled yet.",
+            );
         return this.withTarget(scope, "switch", statement.label, (target) => [
             ...this.braced([
                 this.evaluatedOnce("auto", value, discriminant.cpp, {
                     isConst: true,
                 }),
+                ...statement.cases.flatMap((clause) =>
+                    this.declaredCells(clause.body, (local) =>
+                        this.clauseShared.has(local),
+                    ),
+                ),
                 `std::size_t ${selected} = ${defaultIndex < 0 ? statement.cases.length : defaultIndex};`,
                 ...(tests.length === 0 ? [] : [tests.join(" else ")]),
                 ...statement.cases.flatMap((clause, index) => [

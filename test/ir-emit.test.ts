@@ -120,6 +120,67 @@ console.log(run({ count: () => 2 }), run(ops));
     });
 });
 
+test("the clauses of a switch share their scope, as Node does", (t) => {
+    const source = `
+function fall(k: number): string {
+    let s = "";
+    const held: (() => string)[] = [];
+    switch (k) {
+        case 0:
+            let y = 1;
+            const label = "k" + k;
+            held.push(() => label + y);
+            s += y;
+        case 1:
+            y = 5;
+            s += y;
+            if (k === 0) held.push(() => label + (y += 1));
+            break;
+        default: {
+            let y = 9;
+            s += y;
+        }
+    }
+    return s + held.map((read) => read()).join();
+}
+console.log(fall(0), fall(2));
+try { console.log(fall(1)); } catch (error) { console.log((error as Error).name, (error as Error).message); }
+function own(k: number): number {
+    switch (k) {
+        case 0: { let y = 1; return y; }
+        case 1: let y = 2; y++; return y;
+        case 2: return twice(k);
+        default: return -1;
+    }
+    function twice(n: number): number { return 2 * n; }
+}
+console.log(own(0), own(1), own(2), own(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "switch-scope.ts" });
+    return expectNodeOutput(t, "switch-scope", cpp, source);
+});
+
+test("a function value of one switch clause that another reads refuses", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `
+function pick(k: number): () => number {
+    switch (k) {
+        case 0:
+            function one(): number { return 1; }
+        default:
+            return one;
+    }
+}
+console.log(pick(1)());
+`,
+                { fileName: "switch-function.ts" },
+            ),
+        /A function one clause of a switch declares and another reads as a value/,
+    );
+});
+
 test("a program string that spells native code leaves the declarations as another string does", (t) => {
     const directory = resolve("artifacts/ir-emit");
     mkdirSync(directory, { recursive: true });
