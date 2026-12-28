@@ -101,10 +101,17 @@ import {
     type GeometryVelocityState,
 } from "./pinned-geometry-velocity.js";
 import {
+    isPinnedBindingDecl,
+    pinnedTextureSamplerPairs,
     type MaterialPluginManifest,
     type MaterialPluginSamplerManifest,
+    type PinnedBindingDecl,
     standardPluginFeatureBits,
 } from "./pinned-material-plugins.js";
+import {
+    pinnedModuleBinding,
+    pinnedModuleFunction,
+} from "./lowering/pinned-shader-builders.js";
 import { plainUboSpec } from "./pinned-material-arms.js";
 import { refuseGeneration } from "./generation-refusal.js";
 import { pinnedBabylonMaterials } from "./pinned-babylon-materials.js";
@@ -1809,60 +1816,59 @@ interface StandardBuiltinBinding {
     origin: readonly string[];
 }
 
-/** The pin's own Standard binding names, in the generated table's order. */
-const standardBuiltinBindings: readonly StandardBuiltinBinding[] = [
+/**
+ * Where each Standard texture pair's data comes from in the native table, in
+ * the generated table's order: the extension declaring the pair (none for
+ * the template's own diffuse) and the row it resolves through.
+ */
+const standardTextureSources: ReadonlyArray<
+    Omit<StandardBuiltinBinding, "texture" | "sampler"> & {
+        readonly extension?: string;
+    }
+> = [
     {
-        texture: "dT",
-        sampler: "dS",
         source: "base_color",
         reflectionCube: false,
         origin: ["The template's own diffuse pair (standard-template.ts)."],
     },
     {
-        texture: "sT",
-        sampler: "sS",
+        extension: "stdSpecularExt",
         source: "specular_or_metallic_roughness",
         reflectionCube: false,
         origin: ["std-specular-fragment.ts."],
     },
     {
-        texture: "oT",
-        sampler: "oS",
+        extension: "stdOpacityExt",
         source: "opacity_or_normal",
         reflectionCube: false,
         origin: ["std-opacity-fragment.ts."],
     },
     {
-        texture: "aT",
-        sampler: "aS",
+        extension: "stdAmbientExt",
         source: "ambient_or_emissive",
         reflectionCube: false,
         origin: ["std-ambient-fragment.ts."],
     },
     {
-        texture: "eT",
-        sampler: "eS",
+        extension: "stdEmissiveExt",
         source: "standard_emissive",
         reflectionCube: false,
         origin: ["std-emissive-fragment.ts."],
     },
     {
-        texture: "bT",
-        sampler: "bS",
+        extension: "bumpStdExt",
         source: "standard_bump",
         reflectionCube: false,
         origin: ["normal-map-fragment.ts."],
     },
     {
-        texture: "lT",
-        sampler: "lS",
+        extension: "stdLightmapExt",
         source: "lightmap",
         reflectionCube: false,
         origin: ["std-lightmap-fragment.ts."],
     },
     {
-        texture: "rT",
-        sampler: "rS",
+        extension: "stdReflectionExt",
         source: "standard_reflection",
         reflectionCube: false,
         origin: [
@@ -1872,15 +1878,13 @@ const standardBuiltinBindings: readonly StandardBuiltinBinding[] = [
         ],
     },
     {
-        texture: "cRT",
-        sampler: "cRS",
+        extension: "stdCubeReflectionExt",
         source: "base_color",
         reflectionCube: true,
         origin: ["std-cube-reflection-fragment.ts; outside the slot table."],
     },
     {
-        texture: "parallaxHeightTexture",
-        sampler: "parallaxHeightSampler",
+        extension: "stdParallaxOcclusionExt",
         source: "parallax_height",
         reflectionCube: false,
         origin: [
@@ -1890,10 +1894,93 @@ const standardBuiltinBindings: readonly StandardBuiltinBinding[] = [
     },
 ];
 
+/** The bindings a composed piece declares under `field`, executed on the pin. */
+function declaredBindings(
+    module: string,
+    composed: unknown,
+    field: string,
+): readonly PinnedBindingDecl[] {
+    const bindings: unknown =
+        typeof composed === "object" && composed !== null
+            ? Reflect.get(composed, field)
+            : undefined;
+    return Array.isArray(bindings) && bindings.every(isPinnedBindingDecl)
+        ? bindings
+        : refuseGeneration(
+              module,
+              `Pinned ${module} no longer composes a '${field}' declaration list.`,
+          );
+}
+
+let builtinBindings: readonly StandardBuiltinBinding[] | undefined;
+
+/**
+ * The texture pairs the pinned template and its extensions declare: each
+ * name is the one the pin's own fragment, composed for its feature, states.
+ */
+function standardBuiltinBindings(): readonly StandardBuiltinBinding[] {
+    const modules = [
+        ...standardExtensionModules,
+        [STANDARD_PARALLAX_MODULE, "stdParallaxOcclusionExt"] as const,
+    ];
+    return (builtinBindings ??= standardTextureSources.map(
+        ({ extension, ...row }) => {
+            const path = extension
+                ? modules.find(([, name]) => name === extension)?.[0]
+                : "material/standard/standard-template.js";
+            if (!path)
+                throw new Error(
+                    `No registered Standard extension is named '${extension}'.`,
+                );
+            const module = pinnedSourcePath(path);
+            const bindings = extension
+                ? declaredBindings(
+                      module,
+                      composedExtensionFragment(module, extension),
+                      "_bindings",
+                  )
+                : declaredBindings(
+                      module,
+                      pinnedModuleFunction(
+                          module,
+                          "createStandardTemplate",
+                      )({ _diffuse: true, _needsUV: true }),
+                      "_baseBindings",
+                  );
+            const [pair, ...others] = pinnedTextureSamplerPairs(
+                bindings,
+                `Pinned ${extension ?? "createStandardTemplate"}`,
+            );
+            if (!pair || others.length > 0)
+                return refuseGeneration(
+                    module,
+                    `Pinned ${extension ?? "createStandardTemplate"} no longer declares one texture pair.`,
+                );
+            return { ...pair, ...row };
+        },
+    ));
+}
+
+/** An extension's fragment, composed for the feature it registers. */
+function composedExtensionFragment(module: string, name: string): unknown {
+    const extension = pinnedModuleBinding(module, name);
+    if (typeof extension === "object" && extension !== null) {
+        const compose: unknown = Reflect.get(extension, "_frag");
+        if (typeof compose === "function")
+            return Reflect.apply(compose, extension, [
+                Reflect.get(extension, "_feature"),
+            ]);
+    }
+    return refuseGeneration(
+        module,
+        `Pinned ${name} no longer composes a fragment.`,
+    );
+}
+
 /** Every WGSL name the composed Standard variants declare for themselves. */
 export function standardBuiltinBindingNames(): ReadonlySet<string> {
     const bindings = [
-        ...standardBuiltinBindings,
+        ...standardBuiltinBindings(),
         standardSkeletonBinding(sharedPinnedContext()),
     ];
     return new Set(
@@ -1961,7 +2048,7 @@ function standardSkeletonBinding(
 
 /** `standard_binding_resources`' rows, rendered from the list above. */
 function standardBindingResourceRows(
-    bindings = standardBuiltinBindings,
+    bindings: readonly StandardBuiltinBinding[],
 ): string {
     return bindings
         .map((binding) => {
@@ -1972,9 +2059,8 @@ function standardBindingResourceRows(
             const rest =
                 `MaterialTextureSource::${binding.source}, ` +
                 `${binding.reflectionCube ? "true" : "false"}},`;
-            // Wrapped exactly where the row outgrows the column the rest of the
-            // emitted header keeps to, which is what leaves the generated text
-            // byte-identical to the table this list replaced.
+            // Wrapped where the row outgrows the column the rest of the
+            // emitted header keeps to.
             const row = names + rest;
             return (
                 `${comment}\n` +
@@ -2080,7 +2166,7 @@ export function pinnedStandardSupportBlock(
     const skeletonModule =
         "src/material/standard/fragments/std-skeleton-fragment.ts";
     let skeletonBlock = "";
-    const builtinBindings = [...standardBuiltinBindings];
+    const builtinRows = [...standardBuiltinBindings()];
     if (options.skeleton) {
         const { file, declaration } = context.methodDeclaration(
             skeletonModule,
@@ -2132,11 +2218,11 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
     return (variant.features & ${flag("HAS_SKELETON")}u) != 0u;
 }
 `;
-        builtinBindings.push(standardSkeletonBinding(context));
+        builtinRows.push(standardSkeletonBinding(context));
     }
     // The area extensions' scene-owned rows each backend fills from its
     // own allocations, as `bindAreaLightLtc` and `bindAreaLightEmission` do.
-    builtinBindings.push(
+    builtinRows.push(
         ...rectAreaTextureRows(options.rectAreaLighting?.lightings).map(
             (row): StandardBuiltinBinding => ({
                 ...row,
@@ -2335,7 +2421,7 @@ struct StandardBindingResource {
     bool reflection_cube;
 };
 
-${cpp.table("StandardBindingResource", "standard_binding_resources", builtinBindings.length, `${standardBindingResourceRows(builtinBindings)}`)}
+${cpp.table("StandardBindingResource", "standard_binding_resources", builtinRows.length, `${standardBindingResourceRows(builtinRows)}`)}
 ${pluginBindingBlock}${skeletonBlock}
 struct StandardVariantSelector {
     /** standard_material_features(record), plus the no-color pass bit for a
