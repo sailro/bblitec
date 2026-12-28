@@ -69,16 +69,7 @@ interface GltfLoaderLoweredSegments {
     assetSceneSetupOrder: string[];
     /** Pinned sRGB byte conversion. */
     factorBake: string;
-    /**
-     * `local_matrix`, lowered from
-     * `src/loader-gltf/gltf-parser.ts#computeNodeWorldMatrix` (the
-     * authored-matrix arm, the three JSON keys and their whole-array
-     * defaults, the compose argument order) through the same
-     * `composeMat4IntoBuffer` walk `trs_matrix` uses — but reading the raw
-     * JSON doubles and rounding once per lane at the store, which is
-     * the pin's own precision chain. See the round-3/4 notes in
-     * `gltf-lowerer.ts`.
-     */
+    /** `gltf_matrix_from_json`: an authored node matrix, each JSON double rounded once at its store. */
     matrixLocal: string;
     /**
      * `trs_matrix`, lowered from
@@ -235,7 +226,6 @@ function gltfNodeMeshChildrenCpp(): string {
 `;
 }
 
-/** One lowered glTF extension default: the JSON key and the C++ literal. */
 export function gltfLoaderCpp(
     provenance: string,
     lowered: GltfLoaderLoweredSegments,

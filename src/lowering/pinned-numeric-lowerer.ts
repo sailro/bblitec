@@ -834,19 +834,6 @@ export interface PinnedNumericScope {
 }
 
 /**
- * The `new <ctor>(list)` spellings that end a grown `number[]`, and the
- * conversion each one performs.
- *
- * Two names reach one constructor. `src/engine/typed-arrays.ts` declares
- * `export const F32 = Float32Array` and `export const U32 = Uint32Array`
- * purely so the minifier can shrink the token, and states that the aliases
- * have "identical runtime semantics" — so a pinned module spells whichever
- * it happened to import (`create-disc.ts` the alias, `create-torus-knot.ts`
- * the global) and both mean the same store width. A spelling this table
- * does not carry converts nothing, which leaves the `new` unrecognised and
- * fails generation rather than silently dropping the rounding.
- */
-/**
  * The JavaScript built-ins a numeric body calls that have one meaning
  * whatever the body: `Object.is` is SameValue (NaN equal to itself, the two
  * zeros apart) and `Number.isFinite` rejects NaN and both infinities. A
@@ -873,6 +860,19 @@ const JS_BUILTIN_CALLS: ReadonlyMap<
     ],
 ]);
 
+/**
+ * The `new <ctor>(list)` spellings that end a grown `number[]`, and the
+ * conversion each one performs.
+ *
+ * Two names reach one constructor. `src/engine/typed-arrays.ts` declares
+ * `export const F32 = Float32Array` and `export const U32 = Uint32Array`
+ * purely so the minifier can shrink the token, and states that the aliases
+ * have "identical runtime semantics" — so a pinned module spells whichever
+ * it happened to import (`create-disc.ts` the alias, `create-torus-knot.ts`
+ * the global) and both mean the same store width. A spelling this table
+ * does not carry converts nothing, which leaves the `new` unrecognised and
+ * fails generation rather than silently dropping the rounding.
+ */
 const TYPED_ARRAY_CONVERSIONS: ReadonlyMap<
     string,
     { conversion: string; type: PinnedBinding["type"] }
@@ -1629,20 +1629,6 @@ export class PinnedNumericLowerer {
     }
 
     /**
-     * A `let x: number;` hoisted above the loops that own it.
-     *
-     * `createCapsuleData` declares `x` and `y` once and then writes
-     * `for (y = 0; ...)` four times -- the same loop variable the rest of
-     * the family spells `for (let y = 0; ...)`, hoisted because two of
-     * those loops sit at the same level. Where every reference to the name
-     * lies inside a `for` whose own initializer assigns it, the hoisted
-     * declaration carries no value that outlives a loop, so it declares
-     * nothing here and each `for` declares its own index -- the same C++
-     * the inline spelling produces. A name read or written anywhere else
-     * keeps the ordinary zeroed local, because there the hoisting is what
-     * the body means.
-     */
-    /**
      * Whether the function declaring `name` writes one of its members
      * (`name.x = ...`, `name.x += ...`, `name.x++`) anywhere.
      */
@@ -1680,6 +1666,20 @@ export class PinnedNumericLowerer {
         return written;
     }
 
+    /**
+     * A `let x: number;` hoisted above the loops that own it.
+     *
+     * `createCapsuleData` declares `x` and `y` once and then writes
+     * `for (y = 0; ...)` four times -- the same loop variable the rest of
+     * the family spells `for (let y = 0; ...)`, hoisted because two of
+     * those loops sit at the same level. Where every reference to the name
+     * lies inside a `for` whose own initializer assigns it, the hoisted
+     * declaration carries no value that outlives a loop, so it declares
+     * nothing here and each `for` declares its own index -- the same C++
+     * the inline spelling produces. A name read or written anywhere else
+     * keeps the ordinary zeroed local, because there the hoisting is what
+     * the body means.
+     */
     private hoistedLoopVariable(
         declaration: ts.VariableDeclaration,
         name: string,
@@ -3387,14 +3387,6 @@ export class PinnedNumericLowerer {
     }
 
     /**
-     * A lowered condition, without the parentheses the expression printer
-     * wraps every binary in.
-     *
-     * `if ((a == b))` is what a fully-parenthesized printer produces and
-     * what `-Wparentheses-equality` refuses, so the one enclosing pair is
-     * dropped where the statement supplies its own.
-     */
-    /**
      * A string the pin composes: a literal, a bound string, a template or a
      * `+` over strings, or `join` over a string array. Numeric operands use
      * JavaScript's number formatting after their arithmetic is evaluated.
@@ -3518,6 +3510,14 @@ export class PinnedNumericLowerer {
         return this.condition(expression);
     }
 
+    /**
+     * A lowered condition, without the parentheses the expression printer
+     * wraps every binary in.
+     *
+     * `if ((a == b))` is what a fully-parenthesized printer produces and
+     * what `-Wparentheses-equality` refuses, so the one enclosing pair is
+     * dropped where the statement supplies its own.
+     */
     protected condition(expression: ts.Expression): string {
         if (this.scope.condition) return this.scope.condition(expression, this);
         const known = this.staticCondition(expression);
