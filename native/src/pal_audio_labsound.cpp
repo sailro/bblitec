@@ -1020,7 +1020,8 @@ AudioParamHandle audio_listener_param(AudioContextHandle context, AudioParamName
 
 void audio_connect(AudioNodeHandle source, AudioNodeHandle destination) {
     if (context_of(source.value) != context_of(destination.value)) {
-        throw std::runtime_error("Audio nodes from different contexts cannot be connected.");
+        throw js::make_dom_exception("Audio nodes from different contexts cannot be connected.",
+                                     "InvalidAccessError");
     }
     // One context lookup, two indexes: the single-argument `require_node`
     // would resolve the context twice for one edge.
@@ -1033,8 +1034,9 @@ void audio_connect(AudioNodeHandle source, AudioNodeHandle destination) {
 
 void audio_connect_param(AudioNodeHandle source, AudioParamHandle destination) {
     if (context_of(source.value) != context_of(destination.node.value)) {
-        throw std::runtime_error(
-            "Audio nodes and parameters from different contexts cannot be connected.");
+        throw js::make_dom_exception(
+            "Audio nodes and parameters from different contexts cannot be connected.",
+            "InvalidAccessError");
     }
     ContextRecord& record = require_context(context_of(source.value));
     const auto source_node = require_node(record, source);
@@ -1100,7 +1102,8 @@ static void audio_node_start_impl(AudioNodeHandle node, double when, double offs
     if (!node.ownership->source)
         throw std::runtime_error("Audio node is not a scheduled source.");
     if (node.ownership->source->started)
-        throw std::runtime_error("An AudioScheduledSourceNode can only be started once.");
+        throw js::make_dom_exception("An AudioScheduledSourceNode can only be started once.",
+                                     "InvalidStateError");
 #if !BBLITE_HAS_AUDIO_BUFFER_SOURCE
     (void)offset;
     (void)duration;

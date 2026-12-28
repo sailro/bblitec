@@ -44,6 +44,12 @@ void check_targeted_disconnect() {
     const auto other = audio_create_context();
     assert(thrown([&] { audio_disconnect(source, audio_create_gain(other)); }) ==
            "InvalidAccessError");
+    const auto foreign = audio_create_gain(other);
+    assert(thrown([&] { audio_connect(source, foreign); }) == "InvalidAccessError");
+    assert(thrown([&] {
+               audio_connect_param(source, audio_node_param(foreign, AudioParamName::Gain));
+           }) == "InvalidAccessError");
+    assert(thrown([&] { audio_node_start(source, 0.0); }) == "InvalidStateError");
 
     // The modulator's input edge goes; its parameter edge keeps `left` reached.
     audio_disconnect(modulator, left, 0.0, 0.0);
