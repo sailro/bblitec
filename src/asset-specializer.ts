@@ -272,26 +272,11 @@ const supportedExtensions = new Set<string>([
 const metadataExtensions = new Set<string>(["KHR_xmp", "KHR_xmp_json_ld"]);
 
 /**
- * The effective image behind a texture index, through the `EXT_texture_webp`
- * source override, mirroring the generated loader's `texture_image_index`.
- */
-function textureImageIndex(
-    document: JsonRecord,
-    textureIndex: unknown,
-): number | undefined {
-    const index = asIndex(textureIndex);
-    if (index === undefined) return undefined;
-    const texture = asRecords(document.textures)[index];
-    if (!texture) return index;
-    const webp = asObject(asObject(texture.extensions)?.["EXT_texture_webp"]);
-    return asIndex(webp?.source) ?? asIndex(texture.source) ?? index;
-}
-
-/**
  * Fails generation for asset content the pinned loader implements and this
  * port does not, instead of shipping a binary that renders a plausible wrong
  * image (unhandled extensions, eight-influence skinning) or throws while
- * loading (an unresolved sparse accessor, the un-lowered ORM shapes). The load-time
+ * loading (an unresolved sparse accessor, the un-lowered ORM shapes; packaging
+ * refuses the images `gltf-ext-orm.ts` composites, as it runs that module). The load-time
  * checks stay in the generated loader as defense for `BBLITE_ASSET_DIR`
  * overrides; this names the asset before a native build exists.
  */
@@ -400,18 +385,6 @@ function refuseUnsupportedGltf(
                     `names the same texture object as the ` +
                     `metallic-roughness slot composes an occlusion binding ` +
                     `the pinned loader builds no texture for.`,
-            );
-        }
-        if (
-            metallicRoughness !== undefined &&
-            textureImageIndex(document, occlusion.index) !==
-                textureImageIndex(document, metallicRoughness.index)
-        ) {
-            refuseGeneration(
-                assetName,
-                `${assetName}: distinct glTF occlusion and metallic-roughness ` +
-                    `images are not lowered (upstream composites them on a ` +
-                    `canvas — gltf-ext-orm.ts).`,
             );
         }
     }

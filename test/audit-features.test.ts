@@ -3,6 +3,7 @@ import test from "node:test";
 import { specializeGltf } from "../src/asset-specializer.js";
 import { CUBE_FACE_SUFFIXES } from "../src/cube-face-suffixes.js";
 import { GLTF_MESH_PLAN } from "../src/gltf-document.js";
+import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
 import {
     gltfFeatureModules,
     pinnedGltfFeatureId,
@@ -10,6 +11,7 @@ import {
 import type { JsonObject } from "../src/json-fields.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { babylonLoaderCpp } from "../src/lowering/templates/babylon-loader-cpp.js";
+import { buildGlb, readGlbFixture } from "./glb-fixture.js";
 
 function materialPointerDocument(planFeatures: string[]): JsonObject {
     return {
@@ -77,6 +79,75 @@ test("specializeGltf gates animationPointerMaterials on loader.animationPointer"
     );
     assert.equal(active.loader?.animationPointer, true);
     assert.equal(active.features.animationPointerMaterials, true);
+});
+
+test("generation refuses exactly the ORM images the pinned loader composites", async () => {
+    const specialize = async (occlusion: number, drawn = 0) => {
+        const positions = Buffer.from(
+            new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer,
+        );
+        const packaged = await packageGltfLoadPlan(
+            buildGlb(
+                {
+                    asset: { version: "2.0" },
+                    buffers: [{ byteLength: positions.length }],
+                    bufferViews: [{ buffer: 0, byteLength: positions.length }],
+                    accessors: [
+                        {
+                            bufferView: 0,
+                            componentType: 5126,
+                            count: 3,
+                            type: "VEC3",
+                            min: [0, 0, 0],
+                            max: [1, 1, 0],
+                        },
+                    ],
+                    images: [{ uri: "a.png" }, { uri: "b.png" }],
+                    // Texture 2 names texture 0's image through its override.
+                    textures: [
+                        { source: 0 },
+                        { source: 1 },
+                        {
+                            source: 1,
+                            extensions: { EXT_texture_webp: { source: 0 } },
+                        },
+                    ],
+                    materials: [
+                        {
+                            pbrMetallicRoughness: {
+                                metallicRoughnessTexture: { index: 0 },
+                            },
+                            occlusionTexture: { index: occlusion },
+                        },
+                        {},
+                    ],
+                    meshes: [
+                        {
+                            primitives: [
+                                {
+                                    attributes: { POSITION: 0 },
+                                    material: drawn,
+                                },
+                            ],
+                        },
+                    ],
+                    nodes: [{ mesh: 0 }],
+                    scenes: [{ nodes: [0] }],
+                },
+                positions,
+            ),
+            "orm.glb",
+        );
+        return specializeGltf(readGlbFixture(packaged).document, "orm.glb");
+    };
+    await assert.rejects(
+        specialize(1),
+        /^Error: orm\.glb: glTF ORM compositing requires decoded browser images/,
+    );
+    assert.ok((await specialize(0)).loader);
+    assert.ok((await specialize(2)).loader);
+    // The pin composites only a material it builds.
+    assert.ok((await specialize(1, 1)).loader);
 });
 
 test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () => {
