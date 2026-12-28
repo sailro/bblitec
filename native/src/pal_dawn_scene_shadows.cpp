@@ -186,16 +186,15 @@ DawnCsmReceiverBinding csm_receiver_binding(DawnState& state, const Engine& engi
     return {shadow_map_view(state, engine, generator), state.shadow_comparison_sampler};
 }
 
-std::vector<ShadowGeneratorHandle> shadow_generators_in_light_order(const Scene& scene,
-                                                                    const Engine& engine) {
+void shadow_generators_in_light_order(const Scene& scene, const Engine& engine,
+                                      std::vector<ShadowGeneratorHandle>& generators) {
     // One entry per scene light, so a row's light slot indexes it directly.
     // A light with no generator keeps the default invalid handle, which is
     // what the caller's bounds test reads.
-    std::vector<ShadowGeneratorHandle> generators(scene.lights.size());
+    generators.assign(scene.lights.size(), {});
     pal::for_each_shadow_generator(scene, engine,
                                    [&](ShadowGeneratorHandle handle, LightHandle,
                                        std::size_t slot) { generators[slot] = handle; });
-    return generators;
 }
 
 WGPUBindGroupLayoutEntry shadow_layout_entry(const upstream::PinnedShadowBinding& row) {
@@ -305,18 +304,18 @@ WGPUBindGroupLayout shadow_layout_for(DawnState& state, DawnLayoutFamily family,
 
 WGPUBindGroup shadow_group_for(DawnState& state, const Scene& scene, const Engine& engine,
                                DawnLayoutFamily family, std::size_t variant) {
-    const DawnLayoutKey key{family, variant};
+    DawnShadowGroupKey& key = state.shadow_group_lookup;
+    key.layout = {family, variant};
+    shadow_generators_in_light_order(scene, engine, key.generators);
     if (const auto found = state.shadow_groups.find(key); found != state.shadow_groups.end())
         return found->second;
     ensure_shadow_samplers(state);
-    const std::vector<ShadowGeneratorHandle> generators =
-        shadow_generators_in_light_order(scene, engine);
     const std::span<const upstream::PinnedShadowBinding> rows =
         receiver_shadow_rows(family, variant);
     std::vector<WGPUBindGroupEntry> entries;
     entries.reserve(rows.size());
     for (const upstream::PinnedShadowBinding& row : rows) {
-        entries.push_back(shadow_group_entry(state, engine, generators, row));
+        entries.push_back(shadow_group_entry(state, engine, key.generators, row));
     }
     WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     descriptor.layout = shadow_layout_for(state, family, variant);

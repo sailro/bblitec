@@ -892,6 +892,26 @@ struct DawnLayoutKey {
     friend auto operator<=>(const DawnLayoutKey&, const DawnLayoutKey&) = default;
 };
 
+#if BBLITE_SHADOW_RECEIVERS
+/**
+ * A receiver's group 2: the variant's layout, whose rows name lights by
+ * their slot, and the generator each slot of the drawn scene holds.
+ */
+struct DawnShadowGroupKey {
+    DawnLayoutKey layout;
+    std::vector<ShadowGeneratorHandle> generators;
+    friend bool operator<(const DawnShadowGroupKey& left, const DawnShadowGroupKey& right) {
+        if (left.layout != right.layout)
+            return left.layout < right.layout;
+        return std::lexicographical_compare(
+            left.generators.begin(), left.generators.end(), right.generators.begin(),
+            right.generators.end(), [](ShadowGeneratorHandle a, ShadowGeneratorHandle b) {
+                return a.value < b.value;
+            });
+    }
+};
+#endif
+
 /**
  * Every bind-group and pipeline layout the material families build, created
  * on first use under one key and released together. Pipeline layouts are
@@ -1327,9 +1347,9 @@ struct DawnState : DawnDevice {
      */
     std::vector<WGPUBuffer> shadow_params;
 #endif
-    /** Per receiving variant, keyed like its layout: two variants can
-     *  declare different rows. */
-    std::map<DawnLayoutKey, DawnBindGroup> shadow_groups;
+    std::map<DawnShadowGroupKey, DawnBindGroup> shadow_groups;
+    /** The key of the draw being encoded, kept for its capacity. */
+    DawnShadowGroupKey shadow_group_lookup;
 #if BBLITE_SHADOWS_ESM
     /**
      * One ESM generator's separable blur, built from what its own factory
@@ -2966,8 +2986,8 @@ DawnCsmReceiverBinding csm_receiver_binding(DawnState& state, const Engine& engi
  * the refresh that rebuilds these generators' matrices visits them in the
  * same order, and a second spelling could disagree.
  */
-std::vector<ShadowGeneratorHandle> shadow_generators_in_light_order(const Scene& scene,
-                                                                    const Engine& engine);
+void shadow_generators_in_light_order(const Scene& scene, const Engine& engine,
+                                      std::vector<ShadowGeneratorHandle>& generators);
 
 /**
  * One receiver row's layout entry.
@@ -3009,10 +3029,9 @@ WGPUBindGroupLayout shadow_layout_for(DawnState& state, DawnLayoutFamily family,
                                       std::size_t variant);
 
 /**
- * Group 2 itself, one per receiving variant and shared by every mesh drawn
- * through it -- which is the cache `rebuildSingle` keys by the layout for the
- * same reason. Each row names its role and its light, so the resource it
- * wants is a lookup rather than a name parse.
+ * Group 2 itself, one per receiving variant and the generators of the scene
+ * drawn, shared by every mesh drawn through both. Each row names its role and
+ * its light, so the resource it wants is a lookup rather than a name parse.
  */
 WGPUBindGroup shadow_group_for(DawnState& state, const Scene& scene, const Engine& engine,
                                DawnLayoutFamily family, std::size_t variant);

@@ -5289,6 +5289,21 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        // A layered scene over another, a shadow light in each: receivers of
+        // one material variant sample their own scene's map.
+        id: "regression-two-shadows",
+        name: "Regression - Two Scenes With Shadows",
+        source: "examples/regression-two-shadows.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Two Scenes With Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 26, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         id: "regression-gltf-node-transform-animation",
         name: "Regression - glTF Node Transform Animation",
         source: "examples/regression-gltf-node-transform-animation.ts",

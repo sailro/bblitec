@@ -2292,8 +2292,8 @@ WGPUBindGroup build_node_draw_group(
         // given mesh receives is the `meshU.receivesShadow` lane, not a
         // selection, so every draw of this graph binds them.
         ensure_shadow_samplers(state);
-        const std::vector<ShadowGeneratorHandle> generators =
-            shadow_generators_in_light_order(scene, engine);
+        std::vector<ShadowGeneratorHandle> generators;
+        shadow_generators_in_light_order(scene, engine, generators);
         for (const upstream::PinnedShadowBinding& row : pal::node_shadow_rows(view)) {
             entries.push_back(shadow_group_entry(state, engine, generators, row));
         }
