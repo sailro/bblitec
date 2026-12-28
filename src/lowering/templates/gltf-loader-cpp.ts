@@ -145,14 +145,7 @@ function gltfNodeHierarchyCpp(): string {
         }
         asset.root_node = create_node(root, "__root__");
         ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_scaffolding_root = true;
-        const bool hierarchy_prepared = file.hierarchy.prepared;
-        file.hierarchy.prepared = false;
-        if (hierarchy_prepared) {
-            if (file.hierarchy.root_extras_json) {
-                ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_extras_json = std::move(*file.hierarchy.root_extras_json);
-                file.hierarchy.root_extras_json.reset();
-            }
-        } else if (const auto gltf_asset = optional(document, "asset"); gltf_asset && gltf_asset->is_object()) {
+        if (const auto gltf_asset = optional(document, "asset"); gltf_asset && gltf_asset->is_object()) {
             if (const auto extras = optional(*gltf_asset, "extras"))
                 ${recordAt("engine.transform_nodes", "asset.root_node")}.gltf_extras_json = extras->stringify();
         }
@@ -166,21 +159,11 @@ function gltfNodeHierarchyCpp(): string {
             const ts::JsonValue planned_name = required(planned_node, "name");
             asset.nodes[index] = create_node(planned_node, std::string(planned_name.as_string_view()));
             TransformNodeRecord& node = ${recordAt("engine.transform_nodes", "asset.nodes[index]")};
-            if (hierarchy_prepared && index < file.hierarchy.nodes.size() && file.hierarchy.nodes[index]) {
-                auto prepared_node = file.hierarchy.nodes[index].take();
-                if (prepared_node.extras_json) node.gltf_extras_json = std::move(*prepared_node.extras_json);
-                if (prepared_node.local_matrix) node.local_matrix.emplace(prepared_node.local_matrix->begin(), prepared_node.local_matrix->end());
-            } else {
-                if (const auto extras = optional(node_json[index], "extras"))
-                    node.gltf_extras_json = extras->stringify();
-                if (const auto matrix = optional(planned_node, "matrix")) {
-                    const auto& storage = accessors.at(unsigned_value(*matrix));
-                    if (storage.type != "VEC4" || storage.component_type != 5126 || storage.count != 4)
-                        throw std::runtime_error("Invalid glTF node matrix storage.");
-                    const auto local = read_matrix(storage, 0);
-                    node.local_matrix.emplace(local.begin(), local.end());
-                }
-            }
+            auto prepared_node = take_prepared(&file.hierarchy_nodes, index, [&] {
+                return prepare_gltf_hierarchy_node(node_json[index], planned_node, accessors, read_matrix);
+            });
+            node.gltf_extras_json = std::move(prepared_node.extras_json);
+            if (prepared_node.local_matrix) node.local_matrix.emplace(prepared_node.local_matrix->begin(), prepared_node.local_matrix->end());
             node.local_matrix_locked = required(planned_node, "locked").as_boolean();
         }
         const auto node_at = [&](std::size_t index) -> const TransformNodeHandle& {
@@ -387,36 +370,14 @@ ${
 ${lowered.iblLoading}${
             gaussianSplats
                 ? `
-    const auto prepared_splats = std::make_shared<std::vector<PreparedGltfSplat>>();
-    // KHR_gaussian_splatting: packaging ran the pin's own preParse and
-    // applyAsset over this document (compressed-geometry.ts), so what is left
-    // of the extension is the 32-byte-per-splat row buffer each GS primitive
-    // converted to, appended as an ordinary bufferView. Building the cloud is
-    // the engine half of the pin's attachParsedSplat; registering it on a
-    // scene is the scene half, which the container's own scene hook performs
-    // -- exactly where the pinned feature's _sceneSetup performs it.
-    if (file.splats) {
-        *prepared_splats = std::move(*file.splats);
-        file.splats.reset();
-        const AssetHandle self{static_cast<std::uint32_t>(engine.assets.size())};
-        gaussian_splat_setup = [self, prepared_splats](Scene& scene) {
-            setup_gltf_gaussian_splats(scene, ${recordAt("scene.engine->assets", "self")}, *prepared_splats,
-                [](Scene& target, const PreparedGltfSplat& item) {
-                    const auto splat = create_gaussian_splatting_mesh(*target.engine, item.name, item.rows);
-                    attach_gaussian_splatting_mesh(target, splat);
-                    return splat;
-                });
-        };
-    } else if (const auto gaussian_splat_value =
-            optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}")) {
-        gaussian_splat_value->for_each_element([&](const ts::JsonValue& entry) {
-            const BufferViewInfo& view =
-                views.at(unsigned_value(required(entry, "bufferView")));
-            const std::uint8_t* rows =
-                buffer.data() + container.bin_offset + view.offset;
-            prepared_splats->push_back(PreparedGltfSplat{
-                string_or(entry, "name"), std::vector<std::uint8_t>(rows, rows + view.length)});
-        });
+    // KHR_gaussian_splatting: building the clouds is the engine half of the
+    // pin's attachParsedSplat; registering one on a scene is the scene half,
+    // which the container's own scene hook performs -- exactly where the
+    // pinned feature's _sceneSetup performs it.
+    const auto prepared_splats = std::make_shared<std::vector<PreparedGltfSplat>>(take_prepared(&file.splats, [&] {
+        return prepare_gltf_splats(document, buffer, container, views);
+    }));
+    if (optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}")) {
         const AssetHandle self{static_cast<std::uint32_t>(engine.assets.size())};
         gaussian_splat_setup = [self, prepared_splats](Scene& scene) {
             setup_gltf_gaussian_splats(scene, ${recordAt("scene.engine->assets", "self")}, *prepared_splats,
@@ -586,12 +547,11 @@ ${options.cpuGeometry ? "    GltfCpuStreamCache cpu_stream_cache;" : ""}
             record.geometry = geometry_slot;
 ${
     options.cpuGeometry
-        ? `            if (gltf_mesh_counter < file.cpu_streams.size() && file.cpu_streams[gltf_mesh_counter]) {
-                const PreparedMeshCpuStreams prepared_cpu = file.cpu_streams[gltf_mesh_counter].take();
-                record.cpu_streams = hydrate_gltf_cpu_streams(prepared_cpu, file.cpu_stream_views, cpu_stream_cache);
-            } else {
-                record.cpu_streams = read_gltf_cpu_streams(required(planned, "cpu"), cpu_stream_cache, buffer, container, views, accessors);
-            }`
+        ? `            record.cpu_streams = hydrate_gltf_cpu_streams(
+                take_prepared(&file.cpu_streams, gltf_mesh_counter, [&] {
+                    return prepare_gltf_cpu_streams(required(planned, "cpu"), file.cpu_stream_views, buffer, container, views, accessors);
+                }),
+                file.cpu_stream_views, cpu_stream_cache, buffer, container, views);`
         : ""
 }
             // load-gltf.ts sets boundMin/boundMax on every primitive.
@@ -749,7 +709,6 @@ ${
         : ""
 }
     if (retained_pose) {
-        PreparedAnimationScope prepared_animation_scope(&file.animation);
 ${gltfAnimationLoadingCpp(options, lowered.animationRootFlip)}
 ${gltfAnimationPoseTransportCpp(options, lowered.gltfCameraPoseRefresh, animatedLight)}
 ${lowered.boneControlLoading}
@@ -903,23 +862,9 @@ struct AnimatedMeshBinding {
     std::vector<Matrix> initial_joint_matrices;
 };
 
-namespace gltf_anim_raw {
 ${lowered.animationBindings}
 
 ${lowered.animationStorage}
-} // namespace gltf_anim_raw
-using gltf_anim_raw::GltfAnimationSkeletonBinding;
-using gltf_anim_raw::GltfAnimationMorphBinding;
-using gltf_anim_raw::GltfAnimationBindingPlan;
-using gltf_anim_raw::GltfAnimationFloats;
-using gltf_anim_raw::GltfAnimationObjectRows;
-using gltf_anim_raw::GltfAnimationPoseNode;
-using gltf_anim_raw::GltfAnimationPoseSampler;
-using gltf_anim_raw::GltfAnimationPoseChannel;
-using gltf_anim_raw::GltfAnimationPoseSkeleton;
-using gltf_anim_raw::GltfAnimationPoseMorph;
-using gltf_anim_raw::GltfAnimationPoseBinding;
-using gltf_anim_raw::GltfAnimationPoseState;
 ${lowered.animationPlayback}
 ${lowered.animationMask}
 ${gltfAnimationRuntimeTypesCpp(options)}
@@ -1182,6 +1127,28 @@ GltfAnimationFloats read_gltf_animation_floats(
     return result;
 }
 
+/** The packaged skeleton and morph bindings of the document's animated meshes. */
+GltfAnimationBindingPlan prepare_gltf_animation_bindings(
+    const ts::JsonValue& mesh_plan,
+    std::size_t mesh_count,
+    std::size_t node_count,
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views,
+    const std::vector<AccessorInfo>& accessors) {
+    return read_gltf_animation_bindings(required(mesh_plan, "animationBindings"), mesh_count, node_count,
+        [&](std::size_t index, std::size_t count) {
+            const auto values = read_gltf_animation_floats(buffer, container, views, accessors, index);
+            if (values.size() != count * 16)
+                throw std::runtime_error("Invalid source animation matrix storage.");
+            std::vector<Matrix> matrices;
+            matrices.reserve(count);
+            for (std::size_t matrix = 0; matrix < count; ++matrix)
+                matrices.push_back(gltf_animation_matrix(values, matrix));
+            return matrices;
+        });
+}
+
 std::vector<int> prepare_gltf_parents(const JsonArray& nodes) {
     auto parents = build_gltf_parents(nodes);
     validate_gltf_parents(parents);
@@ -1257,89 +1224,6 @@ std::vector<SkinRuntime> prepare_gltf_skins(
     return skins;
 }
 
-struct PreparedGltfClipChannel {
-    double nodeIdx = -1;
-    double samplerIdx = 0;
-    double path = 0;
-    double pointerArity = 0;
-    bool pointerQuaternion = false;
-    std::optional<ts::JsonValue> writer;
-};
-
-struct PreparedGltfClipPose {
-    std::vector<GltfAnimationPoseSampler> samplers;
-    std::vector<PreparedGltfClipChannel> channels;
-    std::vector<GltfAnimationPoseBinding> node_trs_bindings;
-    std::vector<double> topo_order;
-    std::vector<std::size_t> clip_skeletons;
-    std::vector<std::optional<std::vector<std::size_t>>> morph_bindings_by_node;
-    std::size_t trs_size = 0;
-    std::size_t local_mat_size = 0;
-    std::size_t world_mat_size = 0;
-    std::size_t pointer_size = 0;
-    bool requires_engine = false;
-};
-
-PreparedGltfClipPose prepare_gltf_clip_pose(
-    const ts::JsonValue& clip,
-    std::size_t node_count,
-    const ts::ArrayBuffer& buffer,
-    const upstream::ParsedGlbContainer& container,
-    const std::vector<BufferViewInfo>& views,
-    const std::vector<AccessorInfo>& accessors) {
-    PreparedGltfClipPose result;
-    const ts::JsonValue samplers = required(clip, "samplers");
-    result.samplers.reserve(samplers.array_size());
-    samplers.for_each_element([&](const ts::JsonValue& sampler) {
-        result.samplers.push_back({
-            read_gltf_animation_floats(buffer, container, views, accessors, unsigned_value(required(sampler, "input"))),
-            read_gltf_animation_floats(buffer, container, views, accessors, unsigned_value(required(sampler, "output"))),
-            required(sampler, "interpolation").as_number()});
-    });
-    const ts::JsonValue channels = required(clip, "channels");
-    result.channels.reserve(channels.array_size());
-    channels.for_each_element([&](const ts::JsonValue& channel) {
-        PreparedGltfClipChannel target;
-        target.nodeIdx = required(channel, "nodeIdx").as_number();
-        target.samplerIdx = required(channel, "samplerIdx").as_number();
-        target.path = required(channel, "path").as_number();
-        if (unsigned_value(required(channel, "samplerIdx")) >= result.samplers.size())
-            throw std::runtime_error("Invalid source animation sampler identity.");
-        if (const auto arity = optional(channel, "pointerArity")) target.pointerArity = arity->as_number();
-        if (const auto quaternion = optional(channel, "pointerQuaternion")) target.pointerQuaternion = quaternion->as_boolean();
-        target.writer = optional(channel, "writer");
-        result.channels.push_back(std::move(target));
-    });
-    const ts::JsonValue controller = required(clip, "controller");
-    result.requires_engine = required(controller, "requiresEngine").as_boolean();
-    required(controller, "clipSkeletons").for_each_element([&](const ts::JsonValue& index) {
-        result.clip_skeletons.push_back(unsigned_value(index));
-    });
-    required(controller, "nodeTrsBindings").for_each_element([&](const ts::JsonValue& binding) {
-        const auto target = unsigned_value(required(binding, "target"));
-        if (target >= node_count) throw std::runtime_error("Invalid source animation node target.");
-        result.node_trs_bindings.push_back({target, required(binding, "off").as_number(), required(binding, "mask").as_number()});
-    });
-    required(controller, "topoOrder").for_each_element([&](const ts::JsonValue& value) {
-        result.topo_order.push_back(value.as_number());
-    });
-    required(controller, "morphBindingsByNode").for_each_element([&](const ts::JsonValue& value) {
-        if (value.is_null()) {
-            result.morph_bindings_by_node.emplace_back();
-            return;
-        }
-        std::vector<std::size_t> entries;
-        value.for_each_element([&](const ts::JsonValue& index) { entries.push_back(unsigned_value(index)); });
-        result.morph_bindings_by_node.emplace_back(std::move(entries));
-    });
-    const ts::JsonValue scratch = required(controller, "scratch");
-    result.trs_size = unsigned_value(required(scratch, "trs"));
-    result.local_mat_size = unsigned_value(required(scratch, "localMat"));
-    result.world_mat_size = unsigned_value(required(scratch, "worldMat"));
-    result.pointer_size = unsigned_value(required(scratch, "pointer"));
-    return result;
-}
-
 struct GltfPreparedAnimation {
     GltfLoadPromise<std::vector<int>> parents;
     GltfLoadPromise<GltfPreparedNodeRest> node_rest;
@@ -1347,93 +1231,6 @@ struct GltfPreparedAnimation {
     GltfLoadPromise<GltfAnimationBindingPlan> bindings;
     std::vector<GltfLoadPromise<PreparedGltfClipPose>> clip_poses;
 };
-
-thread_local GltfPreparedAnimation* active_prepared_animation = nullptr;
-
-struct PreparedAnimationScope {
-    GltfPreparedAnimation* previous = nullptr;
-    explicit PreparedAnimationScope(GltfPreparedAnimation* target) noexcept
-        : previous(active_prepared_animation) {
-        active_prepared_animation = target;
-    }
-    ~PreparedAnimationScope() { active_prepared_animation = previous; }
-    PreparedAnimationScope(const PreparedAnimationScope&) = delete;
-    PreparedAnimationScope& operator=(const PreparedAnimationScope&) = delete;
-};
-
-// Niebloid function objects suppress ADL into gltf_anim_raw (whose types appear
-// in the parameter list of read_gltf_animation_pose), avoiding overload ambiguity.
-struct ReadGltfAnimationBindingsFn {
-    template <class ReadMatrices>
-    GltfAnimationBindingPlan operator()(const ts::JsonValue& source,
-        std::size_t mesh_count, std::size_t node_count, ReadMatrices read_matrices) const {
-        if (active_prepared_animation && active_prepared_animation->bindings)
-            return active_prepared_animation->bindings.take();
-        return gltf_anim_raw::read_gltf_animation_bindings(source, mesh_count, node_count, std::move(read_matrices));
-    }
-};
-constexpr ReadGltfAnimationBindingsFn read_gltf_animation_bindings{};
-
-struct ReadGltfAnimationPoseFn {
-    template <class ReadFloats, class BindPointer>
-    std::shared_ptr<GltfAnimationPoseState> operator()(std::size_t clip_index, const ts::JsonValue& clip,
-        const std::vector<GltfAnimationPoseNode>& nodes,
-        const GltfAnimationObjectRows<GltfAnimationPoseSkeleton>& skeletons,
-        const GltfAnimationObjectRows<GltfAnimationPoseMorph>& morphs,
-        ReadFloats read_floats, BindPointer bind_pointer, const GltfAnimationFloats& root_flip) const {
-        if (active_prepared_animation && clip_index < active_prepared_animation->clip_poses.size() &&
-            active_prepared_animation->clip_poses[clip_index]) {
-                PreparedGltfClipPose prepared = active_prepared_animation->clip_poses[clip_index].take();
-                auto result = std::make_shared<GltfAnimationPoseState>();
-                result->nodes = nodes;
-                result->ROOT_TRANSFORM = root_flip;
-                result->samplers = std::move(prepared.samplers);
-                result->channels.reserve(prepared.channels.size());
-                for (const auto& ch : prepared.channels) {
-                    GltfAnimationPoseChannel target;
-                    target.nodeIdx = ch.nodeIdx;
-                    target.samplerIdx = ch.samplerIdx;
-                    target.path = ch.path;
-                    target.pointerArity = ch.pointerArity;
-                    target.pointerQuaternion = ch.pointerQuaternion;
-                    if (ch.writer) target.pointer_writer = bind_pointer(*ch.writer);
-                    result->channels.push_back(std::move(target));
-                }
-                result->requires_engine = prepared.requires_engine;
-                result->skeletons.entries.reserve(prepared.clip_skeletons.size());
-                result->bone_scratch.entries.reserve(prepared.clip_skeletons.size());
-                for (const std::size_t index : prepared.clip_skeletons) {
-                    const auto& skeleton = skeletons.entries.at(index);
-                    result->skeletons.entries.push_back(skeleton);
-                    result->bone_scratch.entries.push_back(skeleton->boneMatrices);
-                }
-                result->node_trs_bindings = std::move(prepared.node_trs_bindings);
-                result->topo_order = std::move(prepared.topo_order);
-                result->morphs_by_node.reserve(prepared.morph_bindings_by_node.size());
-                for (const auto& entry : prepared.morph_bindings_by_node) {
-                    if (!entry) {
-                        result->morphs_by_node.emplace_back();
-                        continue;
-                    }
-                    GltfAnimationObjectRows<GltfAnimationPoseMorph> bindings;
-                    bindings.entries.reserve(entry->size());
-                    for (const std::size_t index : *entry)
-                        bindings.entries.push_back(morphs.entries.at(index));
-                    result->morphs_by_node.emplace_back(std::move(bindings));
-                }
-                result->currentTRS.resize(prepared.trs_size);
-                result->localMat.resize(prepared.local_mat_size);
-                result->worldMat.resize(prepared.world_mat_size);
-                result->pointerScratch = std::make_shared<GltfAnimationFloats>(prepared.pointer_size);
-                result->morphUploadF32 = result->pointerScratch;
-                result->masked_nodes.resize(nodes.size());
-                return result;
-        }
-        return gltf_anim_raw::read_gltf_animation_pose(clip, nodes, skeletons, morphs,
-            std::move(read_floats), std::move(bind_pointer), root_flip);
-    }
-};
-constexpr ReadGltfAnimationPoseFn read_gltf_animation_pose{};
 
 struct PreparedGltfLight {
     LightRecord record;
@@ -1640,11 +1437,23 @@ struct PreparedGltfNodeHierarchyEntry {
     std::optional<std::string> extras_json;
     std::optional<Matrix> local_matrix;
 };
-struct GltfPreparedHierarchy {
-    bool prepared = false;
-    std::optional<std::string> root_extras_json;
-    std::vector<GltfLoadPromise<PreparedGltfNodeHierarchyEntry>> nodes;
-};`
+
+PreparedGltfNodeHierarchyEntry prepare_gltf_hierarchy_node(
+    const ts::JsonValue& node,
+    const ts::JsonValue& planned_node,
+    const std::vector<AccessorInfo>& accessors,
+    const GltfMatrixReader& read_matrix) {
+    PreparedGltfNodeHierarchyEntry entry;
+    if (const auto extras = optional(node, "extras"))
+        entry.extras_json = extras->stringify();
+    if (const auto matrix = optional(planned_node, "matrix")) {
+        const auto& storage = accessors.at(unsigned_value(*matrix));
+        if (storage.type != "VEC4" || storage.component_type != 5126 || storage.count != 4)
+            throw std::runtime_error("Invalid glTF node matrix storage.");
+        entry.local_matrix = read_matrix(storage, 0);
+    }
+    return entry;
+}`
         : ""
 }${
         gaussianSplats
@@ -1652,7 +1461,27 @@ struct GltfPreparedHierarchy {
 struct PreparedGltfSplat {
     std::string name;
     std::vector<std::uint8_t> rows;
-};`
+};
+
+// Packaging ran the pin's own KHR_gaussian_splatting preParse and applyAsset
+// over this document (compressed-geometry.ts), so what is left of the
+// extension is the 32-byte-per-splat row buffer each GS primitive converted
+// to, appended as an ordinary bufferView.
+std::vector<PreparedGltfSplat> prepare_gltf_splats(
+    const ts::JsonValue& document,
+    const ts::ArrayBuffer& buffer,
+    const upstream::ParsedGlbContainer& container,
+    const std::vector<BufferViewInfo>& views) {
+    std::vector<PreparedGltfSplat> splats;
+    if (const auto entries = optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}"))
+        entries->for_each_element([&](const ts::JsonValue& entry) {
+            const BufferViewInfo& view = views.at(unsigned_value(required(entry, "bufferView")));
+            const std::uint8_t* rows = buffer.data() + container.bin_offset + view.offset;
+            splats.push_back(PreparedGltfSplat{
+                string_or(entry, "name"), std::vector<std::uint8_t>(rows, rows + view.length)});
+        });
+    return splats;
+}`
             : ""
     }
 ${gltfMaterialStagingCpp(animationPointer)}
@@ -1735,10 +1564,11 @@ void stage_planned_gltf_materials(
 } // namespace
 
 /**
- * One glTF file as read_gltf reads and parses it, off any realm. A realm
- * load's job also settles, with prepare_gltf, what load_gltf computes without
- * writing an engine record; load_gltf takes each settled product where it
- * uses it, so a failed preparation raises its error in the loader's order.
+ * One glTF file as read_gltf reads and parses it, off any realm.
+ * prepare_gltf settles what load_gltf computes without writing an engine
+ * record; load_gltf takes each settled product where it uses it, so a failed
+ * preparation raises its error in the loader's order, and runs the product's
+ * own function where a document lookup stopped preparing before it.
  */
 struct GltfSource {
     std::string path;
@@ -1760,7 +1590,7 @@ ${
 }    std::vector<GltfLoadPromise<PreparedGltfLight>> lights;
     GltfPreparedMaterials materials;
     GltfPreparedAnimation animation;
-${nodeTransforms ? "    GltfPreparedHierarchy hierarchy;\n" : ""}${gaussianSplats ? "    std::optional<std::vector<PreparedGltfSplat>> splats;\n" : ""}    GltfLoadPromise<std::vector<std::uint8_t>> brdf_lut;
+${nodeTransforms ? "    std::vector<GltfLoadPromise<PreparedGltfNodeHierarchyEntry>> hierarchy_nodes;\n" : ""}${gaussianSplats ? "    GltfLoadPromise<std::vector<PreparedGltfSplat>> splats;\n" : ""}    GltfLoadPromise<std::vector<std::uint8_t>> brdf_lut;
 };
 
 namespace {
@@ -1776,13 +1606,7 @@ namespace {
  * or contend on the worker pool mutex when all threads are already busy.
  */
 template <typename Fn>
-void run_cooperative_gltf_batch(std::size_t count, const Fn& fn) {
-    if (count == 0) return;
-    const std::size_t idle_workers = pal::NativeWorkers::instance().idle_count();
-    if (count < 2 || idle_workers == 0) {
-        for (std::size_t index = 0; index < count; ++index) fn(index);
-        return;
-    }
+void steal_gltf_batch(std::size_t count, std::size_t idle_workers, const Fn& fn) {
     struct State {
         std::atomic<std::size_t> next{0};
         std::mutex mutex;
@@ -1859,6 +1683,19 @@ void run_cooperative_gltf_batch(std::size_t count, const Fn& fn) {
 }
 #endif
 
+/** Runs \`fn\` over every index: across the idle workers, or in order without any. */
+template <typename Fn>
+void run_cooperative_gltf_batch(std::size_t count, const Fn& fn) {
+#if BBLITE_WORKERS
+    const std::size_t idle_workers = pal::NativeWorkers::instance().idle_count();
+    if (count >= 2 && idle_workers != 0) {
+        steal_gltf_batch(count, idle_workers, fn);
+        return;
+    }
+#endif
+    for (std::size_t index = 0; index < count; ++index) fn(index);
+}
+
 /**
  * prepare_gltf's products, in load_gltf's order. A product's own failure is
  * settled in its promise; a document lookup that fails stops preparing, and
@@ -1879,46 +1716,29 @@ void prepare_gltf_products(GltfSource& file) {
     const JsonArray node_json = gltf_array_or_empty(document, "nodes");
     file.materials.images.resize(images.size());
     const bool allow_zero_copy_images = gltf_images_allow_zero_copy(file.buffer, container, tables.views, images);
+    const auto prepare_image = [&](std::size_t index) {
+        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
+            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
+        });
+    };
 ${
     compressedImages
-        ? `#if BBLITE_WORKERS
-    run_cooperative_gltf_batch(images.size(), [&](std::size_t index) {
-        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
-        });
-    });
-#else
-    for (std::size_t index = 0; index < images.size(); ++index)
-        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
-        });
-#endif`
-        : `    for (std::size_t index = 0; index < images.size(); ++index)
-        file.materials.images[index] = GltfLoadPromise<TextureData>::settle([&] {
-            return image_data(file.buffer, container, tables.views, images, index, allow_zero_copy_images);
-        });`
+        ? "    run_cooperative_gltf_batch(images.size(), prepare_image);"
+        : "    for (std::size_t index = 0; index < images.size(); ++index) prepare_image(index);"
 }
     const auto decode = [&](std::size_t image) { return decode_gltf_bitmap(file.materials.images.at(image).get()); };
     std::vector<GltfLoadPromise<GltfCoreMaterial>> preassembled_materials;
     const auto orm_pairs = gltf_orm_composite_pairs(material_json, textures, images, &preassembled_materials);
-#if BBLITE_WORKERS
-    if (orm_pairs.size() >= 2) {
-        const std::vector<std::pair<std::size_t, std::size_t>> orm_pair_list(orm_pairs.begin(), orm_pairs.end());
-        std::vector<GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_results(orm_pair_list.size());
-        run_cooperative_gltf_batch(orm_pair_list.size(), [&](std::size_t index) {
-            const auto& pair = orm_pair_list[index];
-            orm_results[index] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>::settle([&] {
-                return gltf_orm_composite(decode, pair.first, pair.second);
-            });
-        });
-        for (std::size_t index = 0; index < orm_pair_list.size(); ++index)
-            file.materials.orm_composites[orm_pair_list[index]] = std::move(orm_results[index]);
-    } else
-#endif
-    for (const auto& pair : orm_pairs)
-        file.materials.orm_composites[pair] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>::settle([&] {
+    const std::vector<std::pair<std::size_t, std::size_t>> orm_pair_list(orm_pairs.begin(), orm_pairs.end());
+    std::vector<GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_results(orm_pair_list.size());
+    run_cooperative_gltf_batch(orm_pair_list.size(), [&](std::size_t index) {
+        const auto& pair = orm_pair_list[index];
+        orm_results[index] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>::settle([&] {
             return gltf_orm_composite(decode, pair.first, pair.second);
         });
+    });
+    for (std::size_t index = 0; index < orm_pair_list.size(); ++index)
+        file.materials.orm_composites[orm_pair_list[index]] = std::move(orm_results[index]);
     const ts::JsonValue mesh_plan = required(document, "${GLTF_MESH_PLAN}");
     try {
         stage_planned_gltf_materials(file.materials, file.buffer, container, document, tables.views,
@@ -1947,7 +1767,6 @@ ${
     file.geometries.resize(planned_meshes.size());
     const bool skins_ready = file.animation.skins.fulfilled();
     if (skins_ready) file.mesh_meta.resize(planned_meshes.size());
-#if BBLITE_WORKERS
     run_cooperative_gltf_batch(planned_meshes.size(), [&](std::size_t index) {
         file.geometries[index] = GltfLoadPromise<ModelGeometry>::settle([&] {
             return decode_planned_primitive(file.buffer, container, tables.views, tables.accessors, planned_meshes, planned_geometries, index);
@@ -1960,20 +1779,6 @@ ${
             });
         }
     });
-#else
-    for (std::size_t index = 0; index < planned_meshes.size(); ++index) {
-        file.geometries[index] = GltfLoadPromise<ModelGeometry>::settle([&] {
-            return decode_planned_primitive(file.buffer, container, tables.views, tables.accessors, planned_meshes, planned_geometries, index);
-        });
-        if (skins_ready) {
-            file.mesh_meta[index] = GltfLoadPromise<PreparedGltfMeshMeta>::settle([&] {
-                return prepare_planned_mesh_meta(document, mesh_json, node_json, planned_meshes, planned_geometries,
-                    file.animation.skins.get(), file.buffer, container, tables.views, tables.accessors,
-                    read_matrix, animated, index);
-            });
-        }
-    }
-#endif
     for (std::size_t index = 0; index < planned_meshes.size(); ++index) {
         const ts::JsonValue& planned = planned_meshes[index];
         const ts::JsonValue setup = required(planned, "setup");
@@ -1993,26 +1798,17 @@ ${
         const ts::JsonValue& planned = planned_meshes[index];
         file.cpu_streams[index] = GltfLoadPromise<PreparedMeshCpuStreams>::settle([&] {
             return prepare_gltf_cpu_streams(required(planned, "cpu"), file.cpu_stream_views,
-                file.buffer, container, tables.views, tables.accessors, false);
+                file.buffer, container, tables.views, tables.accessors);
         });
     }
-    if (!file.cpu_stream_views.empty()) {
-        std::vector<std::pair<std::size_t, std::vector<std::uint8_t>*>> cpu_view_targets;
-        cpu_view_targets.reserve(file.cpu_stream_views.size());
-        for (auto& [view_index, target] : file.cpu_stream_views)
-            cpu_view_targets.emplace_back(view_index, &target);
-#if BBLITE_WORKERS
-        if (cpu_view_targets.size() >= 2) {
-            run_cooperative_gltf_batch(cpu_view_targets.size(), [&](std::size_t index) {
-                const auto& [view_index, target] = cpu_view_targets[index];
-                copy_gltf_cpu_stream_view(*target, view_index, file.buffer, container, tables.views);
-            });
-        } else
-#endif
-        for (const auto& [view_index, target] : cpu_view_targets) {
-            copy_gltf_cpu_stream_view(*target, view_index, file.buffer, container, tables.views);
-        }
-    }
+    std::vector<std::pair<std::size_t, std::vector<std::uint8_t>*>> cpu_view_targets;
+    cpu_view_targets.reserve(file.cpu_stream_views.size());
+    for (auto& [view_index, target] : file.cpu_stream_views)
+        cpu_view_targets.emplace_back(view_index, &target);
+    run_cooperative_gltf_batch(cpu_view_targets.size(), [&](std::size_t index) {
+        const auto& [view_index, target] = cpu_view_targets[index];
+        copy_gltf_cpu_stream_view(*target, view_index, file.buffer, container, tables.views);
+    });
 `
         : ""
 }    const ts::JsonValue planned_lights = required(mesh_plan, "lights");
@@ -2024,87 +1820,43 @@ ${
     });
 ${
     nodeTransforms
-        ? `    try {
-        const ts::JsonValue hierarchy = required(mesh_plan, "hierarchy");
-        if (const auto gltf_asset = optional(document, "asset"); gltf_asset && gltf_asset->is_object()) {
-            if (const auto extras = optional(*gltf_asset, "extras"))
-                file.hierarchy.root_extras_json = extras->stringify();
-        }
-        const JsonArray planned_nodes = json_array(required(hierarchy, "nodes"));
+        ? `    if (const auto hierarchy = optional(mesh_plan, "hierarchy")) {
+        const JsonArray planned_nodes = json_array(required(*hierarchy, "nodes"));
         if (planned_nodes.size() == node_json.size()) {
-            file.hierarchy.nodes.resize(planned_nodes.size());
+            file.hierarchy_nodes.resize(planned_nodes.size());
             for (std::size_t index = 0; index < planned_nodes.size(); ++index) {
                 if (planned_nodes[index].is_null()) continue;
-                const ts::JsonValue& planned_node = planned_nodes[index];
-                file.hierarchy.nodes[index] = GltfLoadPromise<PreparedGltfNodeHierarchyEntry>::settle([&] {
-                    PreparedGltfNodeHierarchyEntry entry;
-                    if (const auto extras = optional(node_json[index], "extras"))
-                        entry.extras_json = extras->stringify();
-                    if (const auto matrix = optional(planned_node, "matrix")) {
-                        const auto& storage = tables.accessors.at(unsigned_value(*matrix));
-                        if (storage.type != "VEC4" || storage.component_type != 5126 || storage.count != 4)
-                            throw std::runtime_error("Invalid glTF node matrix storage.");
-                        entry.local_matrix = read_matrix(storage, 0);
-                    }
-                    return entry;
+                file.hierarchy_nodes[index] = GltfLoadPromise<PreparedGltfNodeHierarchyEntry>::settle([&] {
+                    return prepare_gltf_hierarchy_node(node_json[index], planned_nodes[index], tables.accessors, read_matrix);
                 });
             }
-            file.hierarchy.prepared = true;
         }
-    } catch (...) {
-        file.hierarchy.prepared = false;
     }
 `
         : ""
 }${
         gaussianSplats
-            ? `    if (const auto gaussian_splat_value = optional(document, "${GAUSSIAN_SPLAT_DOCUMENT_KEY}")) {
-        std::vector<PreparedGltfSplat> splats;
-        splats.reserve(gaussian_splat_value->array_size());
-        gaussian_splat_value->for_each_element([&](const ts::JsonValue& entry) {
-            const BufferViewInfo& view = tables.views.at(unsigned_value(required(entry, "bufferView")));
-            const std::uint8_t* rows = file.buffer.data() + container.bin_offset + view.offset;
-            splats.push_back(PreparedGltfSplat{
-                string_or(entry, "name"), std::vector<std::uint8_t>(rows, rows + view.length)});
-        });
-        file.splats = std::move(splats);
-    }
+            ? `    file.splats = GltfLoadPromise<std::vector<PreparedGltfSplat>>::settle([&] {
+        return prepare_gltf_splats(document, file.buffer, container, tables.views);
+    });
 `
             : ""
     }    if (retained_pose) {
         file.animation.bindings = GltfLoadPromise<GltfAnimationBindingPlan>::settle([&] {
-            return gltf_anim_raw::read_gltf_animation_bindings(required(mesh_plan, "animationBindings"),
-                planned_meshes.size(), node_json.size(), [&](std::size_t index, std::size_t count) {
-                    const auto values = read_gltf_animation_floats(file.buffer, container, tables.views, tables.accessors, index);
-                    if (values.size() != count * 16)
-                        throw std::runtime_error("Invalid source animation matrix storage.");
-                    std::vector<Matrix> matrices;
-                    matrices.reserve(count);
-                    for (std::size_t matrix = 0; matrix < count; ++matrix)
-                        matrices.push_back(gltf_animation_matrix(values, matrix));
-                    return matrices;
-                });
+            return prepare_gltf_animation_bindings(mesh_plan, planned_meshes.size(), node_json.size(),
+                file.buffer, container, tables.views, tables.accessors);
         });
         if (animated && file.animation.node_rest.fulfilled()) {
             const std::size_t rest_node_count = file.animation.node_rest.get().source_nodes.size();
             const JsonArray clips = json_array(required(source_animation, "clips"));
             std::vector<GltfLoadPromise<PreparedGltfClipPose>> prepared_clips(clips.size());
-#if BBLITE_WORKERS
-            if (clips.size() >= 2) {
-                run_cooperative_gltf_batch(clips.size(), [&](std::size_t index) {
-                    prepared_clips[index] = GltfLoadPromise<PreparedGltfClipPose>::settle([&] {
-                        return prepare_gltf_clip_pose(clips[index], rest_node_count,
-                            file.buffer, container, tables.views, tables.accessors);
+            run_cooperative_gltf_batch(clips.size(), [&](std::size_t index) {
+                prepared_clips[index] = GltfLoadPromise<PreparedGltfClipPose>::settle([&] {
+                    return prepare_gltf_clip_pose(clips[index], rest_node_count, [&](std::size_t accessor) {
+                        return read_gltf_animation_floats(file.buffer, container, tables.views, tables.accessors, accessor);
                     });
                 });
-            } else
-#endif
-            for (std::size_t index = 0; index < clips.size(); ++index) {
-                prepared_clips[index] = GltfLoadPromise<PreparedGltfClipPose>::settle([&] {
-                    return prepare_gltf_clip_pose(clips[index], rest_node_count,
-                        file.buffer, container, tables.views, tables.accessors);
-                });
-            }
+            });
             file.animation.clip_poses = std::move(prepared_clips);
         }
     }
@@ -2150,13 +1902,17 @@ ${
 }
 
 AssetHandle load_gltf(Engine& engine, const std::string& path, bool load_cameras) {
-    return load_gltf(engine, *read_gltf(path), load_cameras);
+    const auto file = read_gltf(path);
+    prepare_gltf(*file);
+    return load_gltf(engine, *file, load_cameras);
 }
 
 `
         : ""
 }AssetHandle load_gltf(Engine& engine, const std::string& path) {
-    return load_gltf(engine, *read_gltf(path));
+    const auto file = read_gltf(path);
+    prepare_gltf(*file);
+    return load_gltf(engine, *file);
 }
 
 AssetHandle load_gltf(Engine& engine, GltfSource& file${gltfCameras ? ", bool load_cameras" : ""}) {

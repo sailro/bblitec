@@ -331,14 +331,9 @@ export function gltfAnimationLoadingCpp(
         const auto read_animation_floats=[&](std::size_t index) {
             return read_gltf_animation_floats(buffer,container,views,accessors,index);
         };
-        const auto animation_bindings=read_gltf_animation_bindings(required(mesh_plan,"animationBindings"),
-            planned_meshes.size(),node_json.size(),[&](std::size_t index,std::size_t count) {
-                const auto values=read_animation_floats(index);
-                if(values.size()!=count*16)throw std::runtime_error("Invalid source animation matrix storage.");
-                std::vector<Matrix> matrices;
-                for(std::size_t matrix=0;matrix<count;++matrix)matrices.push_back(gltf_animation_matrix(values,matrix));
-                return matrices;
-            });
+        const auto animation_bindings=take_prepared(&file.animation.bindings,[&] {
+            return prepare_gltf_animation_bindings(mesh_plan,planned_meshes.size(),node_json.size(),buffer,container,views,accessors);
+        });
         for(std::size_t index=0;index<animation_bindings.skeletons.size();++index) {
             const auto& source=animation_bindings.skeletons[index];
             auto skeleton=std::make_shared<GltfAnimationPoseSkeleton>();
@@ -386,8 +381,9 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
             const ts::JsonValue name_value=required(source,"name");
             gltf_initialize_animation_group(clip,std::string(name_value.as_string_view()),required(source,"duration").as_number(),
                 frame_rate?frame_rate->as_number():std::numeric_limits<double>::quiet_NaN(),static_cast<double>(index),required(source,"startTime").as_number());
-            clip.pose=read_gltf_animation_pose(index,source,animation_runtime->source_nodes,animation_runtime->source_skeletons,
-                animation_runtime->source_morphs,read_animation_floats,
+            clip.pose=build_gltf_animation_pose(take_prepared(&file.animation.clip_poses,index,[&] {
+                    return prepare_gltf_clip_pose(source,animation_runtime->source_nodes.size(),read_animation_floats);
+                }),animation_runtime->source_nodes,animation_runtime->source_skeletons,animation_runtime->source_morphs,
                 ${options.animationPointer ? "[&](const ts::JsonValue& writer){return gltf_bind_animation_pointer(animation_runtime->pointers,writer);}" : '[](const ts::JsonValue&)->js::Callback<void(const GltfAnimationFloats&,double)>{throw std::runtime_error("Animation pointer feature is absent.");}'},${rootFlip});
             clip.pose->mask_resolver=${options.animationMask === true};
             clip.channel_count=clip.pose->channels.size();
