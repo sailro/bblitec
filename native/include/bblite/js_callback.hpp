@@ -124,21 +124,6 @@ template <typename Environment, typename Invoke>
     return TaggedClosure<Environment, decltype(fn)>{tag, std::move(environment), std::move(fn)};
 }
 
-/** Direct recursive calls share automatic callable storage. */
-template <typename... Functions> struct RecursiveGroup {
-    std::tuple<Functions...> functions;
-    template <std::size_t Index, typename... Args>
-    std::invoke_result_t<std::tuple_element_t<Index, std::tuple<Functions...>>&, RecursiveGroup&,
-                         Args...>
-    call(Args&&... args) {
-        return std::get<Index>(functions)(*this, std::forward<Args>(args)...);
-    }
-};
-
-template <typename... Functions> [[nodiscard]] auto make_recursive_group(Functions... functions) {
-    return RecursiveGroup<Functions...>{std::tuple<Functions...>{std::move(functions)...}};
-}
-
 inline std::size_t next_callback_identity() { return realm_state.callback_identity++; }
 
 /** Calling an absent function value is JavaScript's TypeError. */
@@ -600,50 +585,6 @@ template <typename R, typename... Args, typename Receiver>
 [[nodiscard]] Callback<R(Args...)> bind_callback(std::function<R(Args...)> target,
                                                  const Receiver& receiver) {
     return bind_callback(Callback<R(Args...)>(std::move(target)), receiver);
-}
-
-/** A bound function with leading arguments: fresh identity, the target and the bound
- * arguments as they were when `bind` ran, then the call's own arguments; thisArg as above. */
-template <typename Target, typename Function, typename Receiver, typename... Bound>
-[[nodiscard]] Target bind_callback_arguments(Function target, const Receiver&, Bound... bound) {
-    return make_closure(
-        std::tuple{std::move(target), std::move(bound)...},
-        [](auto& captures, auto&&... arguments) {
-            return std::apply(
-                [&](auto& function, auto&... leading) {
-                    return function(leading..., std::forward<decltype(arguments)>(arguments)...);
-                },
-                captures);
-        });
-}
-
-/** A bound function whose arguments reach the target's rest parameter: the fixed bound
- * arguments, then a fresh rest array of the bound elements and the call's own; thisArg as above. */
-template <typename Target, typename Function, typename Receiver, typename Rest, typename... Bound>
-[[nodiscard]] Target bind_callback_rest(Function target, const Receiver&, Rest leading,
-                                        Bound... bound) {
-    return make_closure(std::tuple{std::move(target), std::move(leading), std::move(bound)...},
-                        [](auto& captures, Rest tail) {
-                            return std::apply(
-                                [&](auto& function, const Rest& elements, auto&... fixed) {
-                                    Rest values;
-                                    if constexpr (requires { values.reserve(0); })
-                                        values.reserve(elements.size() + tail.size());
-                                    values.insert(values.end(), elements.begin(), elements.end());
-                                    values.insert(values.end(), tail.begin(), tail.end());
-                                    return function(fixed..., std::move(values));
-                                },
-                                captures);
-                        });
-}
-
-/** The function arm a call reads from a union slot; any other arm is not callable. */
-template <std::size_t Index, typename... Members>
-[[nodiscard]] const std::variant_alternative_t<Index, std::variant<Members...>>&
-function_member(const std::variant<Members...>& slot) {
-    if (slot.index() != Index)
-        throw_not_a_function();
-    return std::get<Index>(slot);
 }
 
 template <typename Function> class NativeInvocation {
