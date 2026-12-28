@@ -225,9 +225,8 @@ void collection_for_each(const Collection& values, F&& callback) {
 
 /** `callback` answering with its result's truthiness, as an array's predicate. */
 template <class F> [[nodiscard]] auto truthy_answer(F& callback) {
-    return [&callback](const auto& element, double index) {
-        return truthy(callback(element, index));
-    };
+    return
+        [&callback](const auto& element, double index) { return truthy(callback(element, index)); };
 }
 
 template <class T, class F>
@@ -235,8 +234,7 @@ template <class T, class F>
     return js::array_filter<js::Array<T>>(values, std::identity{}, truthy_answer(callback));
 }
 
-template <class Values, class F>
-[[nodiscard]] bool array_some(const Values& values, F&& callback) {
+template <class Values, class F> [[nodiscard]] bool array_some(const Values& values, F&& callback) {
     return js::array_some(values, truthy_answer(callback));
 }
 

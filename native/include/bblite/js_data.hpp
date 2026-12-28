@@ -6218,15 +6218,13 @@ template <typename Values, typename F> void array_for_each(Values values, F&& ca
     });
 }
 
-template <typename Values, typename F>
-[[nodiscard]] bool array_some(Values values, F&& callback) {
+template <typename Values, typename F> [[nodiscard]] bool array_some(Values values, F&& callback) {
     return array_visit(values, [&](const auto& element, double index) {
         return static_cast<bool>(callback(element, index));
     });
 }
 
-template <typename Values, typename F>
-[[nodiscard]] bool array_every(Values values, F&& callback) {
+template <typename Values, typename F> [[nodiscard]] bool array_every(Values values, F&& callback) {
     return !array_visit(values, [&](const auto& element, double index) {
         return !static_cast<bool>(callback(element, index));
     });
