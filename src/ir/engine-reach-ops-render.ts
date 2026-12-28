@@ -145,6 +145,7 @@ import {
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     bagOptions,
+    optionCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
     BENT_NORMALS_ORDER_REFUSAL,
@@ -1939,12 +1940,12 @@ export function reachRenderOperation(
                     preparedKey(name, typed, argument(call, 3) !== undefined),
                     (_engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const offset = argument(call, 3)
-                            ? (at(3).number?.() ??
-                              at(3).fail(
-                                  "A storage buffer update's byte offset is a number here.",
-                              ))
-                            : "0.0";
+                        const offset = optionCpp(
+                            operands[3],
+                            "number",
+                            "0.0",
+                            "A storage buffer update's byte offset",
+                        );
                         const boxed =
                             at(2).boxed?.() ??
                             at(2).fail("Storage data is held as a value here.");
@@ -2687,13 +2688,10 @@ export function reachRenderOperation(
                     preparedKey(name, "file"),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const level = at(2).field?.("level");
                         return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             spellTexture(at(1).cpp),
-                            level
-                                ? `static_cast<float>(${spelledNumber(level, "A lightmap's level")})`
-                                : "1.0f",
+                            `static_cast<float>(${optionCpp(at(2).field?.("level"), "number", "1.0", "A lightmap's level")})`,
                         ]);
                     },
                     { textureStorage: "file" },
@@ -3881,13 +3879,12 @@ export function reachRenderOperation(
                             table && url
                                 ? `(bbl::js::is_object_url(${url}) ? ${contentPath} : ${packagedAssetLookupCpp(table, url)})`
                                 : contentPath;
-                        const srgb = argument(call, 2)
-                            ? (at(2).boolean?.() ??
-                              refuse(
-                                  call.node,
-                                  "loadKtx2Texture2D's srgb is a boolean here.",
-                              ))
-                            : "false";
+                        const srgb = optionCpp(
+                            operands[2],
+                            "boolean",
+                            "false",
+                            "loadKtx2Texture2D's srgb",
+                        );
                         return realmLoadCpp(
                             `bbl::pal::load_realm_ktx2_texture(${engine}, ${path}, ${srgb})`,
                         );
@@ -5350,9 +5347,7 @@ export function reachRenderOperation(
                         }
                         const ufcField =
                             fieldOperand?.field?.("uniformFloatCount");
-                        const ufcCpp = ufcField
-                            ? `static_cast<std::uint32_t>(${spelledNumber(ufcField, "uniformFloatCount")})`
-                            : `${uniformFloatCount}u`;
+                        const ufcCpp = `static_cast<std::uint32_t>(${optionCpp(ufcField, "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`;
                         return isColor
                             ? `bbl::enable_volumetric_fog_color_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`
                             : `bbl::enable_volumetric_fog_emission_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`;
@@ -5379,20 +5374,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const darkF = bag?.field?.("shadowDarkening");
-                        const hardF = bag?.field?.("shadowHardness");
-                        const intF = bag?.field?.("shadowedRayIntensity");
-                        const darkCpp = darkF
-                            ? spelledNumber(darkF, "shadowDarkening")
-                            : "0.0";
-                        const hardCpp = hardF
-                            ? spelledNumber(hardF, "shadowHardness")
-                            : "0.0";
-                        const intCpp = intF
-                            ? spelledNumber(intF, "shadowedRayIntensity")
-                            : "1.0";
-                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${darkCpp}, ${hardCpp}, ${intCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${number("shadowDarkening", "0.0")}, ${number("shadowHardness", "0.0")}, ${number("shadowedRayIntensity", "1.0")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5428,12 +5411,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const intensityField = bag?.field?.("intensity");
-                        const intensityCpp = intensityField
-                            ? spelledNumber(intensityField, "intensity")
-                            : "1.0";
-                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${intensityCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${number("intensity", "1.0")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5457,16 +5436,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const maxOpField = bag?.field?.("maxOpacity");
-                        const skyDistField = bag?.field?.("skyDistance");
-                        const maxOpCpp = maxOpField
-                            ? spelledNumber(maxOpField, "maxOpacity")
-                            : "1.0";
-                        const skyDistCpp = skyDistField
-                            ? spelledNumber(skyDistField, "skyDistance")
-                            : "std::numeric_limits<double>::infinity()";
-                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${maxOpCpp}, ${skyDistCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${number("maxOpacity", "1.0")}, ${number("skyDistance", "std::numeric_limits<double>::infinity()")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5505,27 +5476,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const resField = bag?.field?.("resolution");
-                        const extField = bag?.field?.("extent");
-                        const strField = bag?.field?.("strength");
-                        const surfField = bag?.field?.("surfaces");
-                        const resCpp = resField
-                            ? `static_cast<std::uint32_t>(${spelledNumber(resField, "resolution")})`
-                            : "64u";
-                        const extCpp = extField
-                            ? spelledNumber(extField, "extent")
-                            : "40.0";
-                        const strCpp = strField
-                            ? spelledNumber(strField, "strength")
-                            : "1.0";
-                        const surfCpp = surfField
-                            ? (surfField.boolean?.() ??
-                              (surfField.boxed
-                                  ? `bbl::ir::truthy(${surfField.boxed()})`
-                                  : surfField.cpp))
-                            : "false";
-                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${resCpp}, ${extCpp}, ${strCpp}, ${surfCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, static_cast<std::uint32_t>(${number("resolution", "64.0")}), ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
                     },
                     {
                         features: ["renderer:volumetric-fog"],

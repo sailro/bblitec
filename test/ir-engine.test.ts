@@ -3977,6 +3977,54 @@ ${push}
     );
 });
 
+test("an option the run leaves undefined takes the pin's default", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createGeospatialCamera({ planetRadius: 10 });
+    scene.camera = camera;
+    const fog = enableVolumetricFog(scene, engine, { density: 0.1 });
+    interface Options { size?: number; flat?: boolean; milliseconds?: number }
+    const points = [{ x: 0, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }];
+    const make = (o: Options): void => {
+        addToScene(scene, createPolyhedron(engine, { type: 1, sizeX: o.milliseconds, size: o.size, flat: o.flat }));
+        addToScene(scene, createExtrudeShape(engine, { shape: points, path: points, scale: o.size }));
+        enableVolumetricFogFarField(fog, { maxOpacity: o.size });
+        attachGeospatialControls(camera, canvas, scene, { doubleTapAnimationDurationMs: o.milliseconds });
+    };
+    const list: Options[] = [{}, { size: 2, flat: false, milliseconds: 3 }];
+    for (const o of list) make(o);`,
+            {
+                imports: [
+                    "addToScene",
+                    "attachGeospatialControls",
+                    "createExtrudeShape",
+                    "createGeospatialCamera",
+                    "createPolyhedron",
+                    "enableVolumetricFog",
+                    "enableVolumetricFogFarField",
+                ],
+            },
+        ),
+        { fileName: "undefined-options.ts" },
+    );
+    assert.doesNotMatch(cpp, /present_optional\(/);
+    const given = (absent: string, coerce: string) =>
+        String.raw`\[&\]\(const bbl::ir::Value& (\w+)\) \{ return bbl::ir::is_nullish\(\1\) \? ${absent} : ${coerce}\(\1\); \}`;
+    const number = (absent: string) =>
+        new RegExp(given(absent, "bbl::ir::to_number"));
+    // `sizeX ?? size ?? 1` and `flat ?? true` of createPolyhedronData.
+    assert.match(cpp, number(String.raw`polyhedron_size\.value_or\(1\.0\)`));
+    assert.match(cpp, new RegExp(given("true", "bbl::ir::truthy")));
+    // The extrusion's scale and the far field's opacity.
+    assert.match(cpp, number(String.raw`1\.0`));
+    buildIrNative(
+        t,
+        "ir-engine-native/undefined-options",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("an engine record read whole is the record's own object, or a frozen copy of its numbers", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(
@@ -12081,7 +12129,7 @@ main().catch(console.error);
     });
     for (const pattern of [
         // The pinned row of type 3, its flatness the factory's default.
-        /bbl::create_polyhedron\(\w+, bbl::PolyhedronOptions\{0\.8, 0\.8, 0\.8, (?:true|false), \{\{/,
+        /bbl::create_polyhedron\(\w+, [^;]*bbl::PolyhedronOptions\{(?:polyhedron_size\.value_or\(1\.0\), ){3}(?:true|false), \{\{[^;]*; \}\(std::optional<double>\{0\.8\}\)\)/,
         // The rotation unnamed: the factory's own default.
         /bbl::create_extrude_shape\(\w+, bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_square\), bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_path\), 1\.0, [\d.]+\)/,
         /bbl::create_ribbon\(\w+, bbl::RibbonOptions\{bbl::ir::vec3_lists<bbl::Vec3d>\([^;]*\), false, false\}\)/,
@@ -12474,7 +12522,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::create_sprite_atlas_from_frames\([^;]*, frames, bbl::SpriteAtlasPackOptions\{std::nullopt, 64\.0, std::nullopt, std::nullopt, std::nullopt\}\)/,
+        /bbl::create_sprite_atlas_from_frames\([^;]*, frames, bbl::SpriteAtlasPackOptions\{std::optional<double>\{\}, std::optional<double>\{64\.0\}, std::nullopt, std::optional<bool>\{\}, std::nullopt\}\)/,
     );
     assert.match(
         cpp,

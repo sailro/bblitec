@@ -19,6 +19,7 @@ import {
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementCpp,
     typedBagCpp,
+    typedBagStoreCpp,
     VAT_HANDLE,
     type BagCallback,
     type EngineArgument,
@@ -930,6 +931,13 @@ export function spellArgument(
                     const f = fieldReader(field.ts);
                     if (!f || generationValue(f.expression) === undefined)
                         continue;
+                    // One the run may leave undefined takes the pin's default there.
+                    if (f.orAbsent && f.boxed) {
+                        stores.push(
+                            `{ const bbl::ir::Value given = ${f.boxed()}; ${typedBagStoreCpp(field, "given")} }`,
+                        );
+                        continue;
+                    }
                     const target = `o.${field.cpp}`;
                     let assign: string | undefined;
                     if (field.kind === "bool")
@@ -1293,9 +1301,15 @@ function optionSpellings(
             continue;
         }
         const form = options.forms[name];
+        const read = operand.field?.(name);
+        if (read?.orAbsent)
+            return refuse(
+                node,
+                `${operation}'s ${name} may be undefined; it is present here.`,
+            );
         const number =
             form === "number" || form === "float" || form === "double"
-                ? operand.field?.(name)?.onceNumber?.()
+                ? read?.onceNumber?.()
                 : undefined;
         if (number === undefined)
             return refuse(
