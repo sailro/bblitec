@@ -2546,7 +2546,7 @@ const ENGINE_DISPOSAL = {
  * published (`flushThinInstances`), each recording the mesh's pool
  * (`recordThinInstanceMesh`).
  */
-export const THIN_INSTANCE_UPDATES = {
+const THIN_INSTANCE_UPDATES = {
     features: [
         "mesh:thin-instances",
         "mesh:thin-instances-dynamic",
@@ -11330,8 +11330,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene"), handle("light-cookie")],
         required: 2,
-        spell: (engine, [scene, cookie]) =>
-            `bbl::disable_light_cookie(${engine}, ${scene ?? ""}, ${cookie ?? ""})`,
+        spellNoEngine: ([scene, cookie]) =>
+            `bbl::disable_light_cookie(${scene ?? ""}, ${cookie ?? ""})`,
         synchronous: true,
     },
     enableSceneTransmission: {

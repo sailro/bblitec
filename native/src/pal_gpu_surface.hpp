@@ -193,8 +193,8 @@ inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
  * against an eye-relative `worldPos`. Direction-only entries (directional,
  * hemispheric) are left alone.
  */
-void apply_light_floating_origin(std::span<upstream::LightEntry> entries, std::uint32_t count,
-                                 const Scene& scene, const Engine& engine);
+void apply_light_floating_origin(std::span<upstream::LightEntry> entries, const Scene& scene,
+                                 const Engine& engine);
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER

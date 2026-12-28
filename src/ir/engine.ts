@@ -1180,7 +1180,7 @@ function pathHeld(local: IrLocal): PathValue | undefined {
 }
 
 /** The literal the walk of the current path holds a parameter at (`pathValues`). */
-function literalBound(local: IrLocal): IrExpression | undefined {
+export function literalBound(local: IrLocal): IrExpression | undefined {
     const held = pathValues.get(local);
     return held && "literal" in held ? held.literal : undefined;
 }
@@ -7607,7 +7607,7 @@ function matchPinnedHandleMemberRule(
  * `"expression"` (physics private members, container folds, and handle-member
  * expression folds after event handler store folding).
  */
-export function applyPinnedHandleMemberRules(
+function applyPinnedHandleMemberRules(
     program: IrProgram,
     checker: ts.TypeChecker,
     phase: PinnedHandleMemberPhase,

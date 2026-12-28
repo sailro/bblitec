@@ -535,7 +535,7 @@ export function emitEngineWrite(
         return `${object.cpp}->source = ${value.cpp};`;
     }
     if (object.handle === "light-cookie" && name === "color") {
-        return `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color = ${spellArgument({ kind: "color3" }, value, name)};`;
+        return `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
     }
     if (!spelling && object.handle === "task") {
         const ssField: Record<string, string> = {

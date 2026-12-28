@@ -117,6 +117,15 @@ export interface TaskSpellings {
     color4(name: string): string;
 }
 
+/** A task's optional normalized `viewport`, as the two members a native pass keeps it in. */
+export function viewportCpp(given: boolean, spellings: TaskSpellings): string {
+    if (!given) return "false, bbl::NormalizedViewport{}";
+    const fields = ["x", "y", "width", "height"]
+        .map((field) => spellings.number("viewport", field))
+        .join(", ");
+    return `true, bbl::NormalizedViewport{${fields}}`;
+}
+
 /** A pass or a composite: what generation records of it, and its creation's options from what the run spells. */
 export interface DecidedTask<Manifest> {
     readonly manifest: Manifest;
@@ -187,11 +196,6 @@ export function decidePostProcessTask(
         cpp: (spellings) => {
             const source = spellings.texture("sourceTexture", "pass-source");
             const target = spellings.target("targetTexture");
-            const viewport = hasViewport
-                ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
-                      .map((field) => spellings.number("viewport", field))
-                      .join(", ")}}`
-                : "bbl::NormalizedViewport{}";
             const clear = descriptor.property("clear")
                 ? spellings.condition("clear")
                 : "true";
@@ -207,8 +211,8 @@ export function decidePostProcessTask(
                 `bbl::PostProcessTaskOptions{${stringLiteral(name)}, ` +
                 `{bbl::PostProcessPassOptions{${stringLiteral(name)}, ` +
                 `${shaderIndex}u, ${source}, ${target}, ${sampling}, ` +
-                `${alphaMode}u, ${hasViewport ? "true" : "false"}, ` +
-                `${viewport}, ${clear}, {${extraTextures.join(", ")}}, ` +
+                `${alphaMode}u, ${viewportCpp(hasViewport, spellings)}, ` +
+                `${clear}, {${extraTextures.join(", ")}}, ` +
                 `${camera}, {${params
                     .map((value) => doubleLiteral(value))
                     .join(", ")}}}}}`

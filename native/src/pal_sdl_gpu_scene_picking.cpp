@@ -528,12 +528,11 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
                                BillboardPickContributor& billboard_pick
 #endif
 ) {
-    const auto layer = picker_scene_index(engine, picker, active_registered_scenes);
+    const auto layer = picked_layer(engine, picker, active_registered_scenes, root_plan,
+                                    overlay_plans, state.meshes, state.overlay_meshes);
     if (!layer)
         return PickingInfo{};
-    const Scene& scene = *active_registered_scenes[*layer];
-    const auto& render_plan = *layer == 0 ? root_plan : overlay_plans[*layer - 1];
-    auto& pick_meshes = *layer == 0 ? state.meshes : state.overlay_meshes[*layer - 1];
+    const auto& [scene, render_plan, pick_meshes] = *layer;
     // The pin's preamble -- camera, pointer mapping, scene block -- is
     // shared with the Dawn pick (shared GPU helpers).
     const std::optional<PickRequest> request = prepare_gpu_pick(engine, picker, scene, x, y);

@@ -62,6 +62,13 @@ import {
     audioLibraryRoots,
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
+import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
+import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
+import {
+    prefilterCubeParamsHeader,
+    ssrUniformsHeader,
+} from "./lowering/ssr-uniforms-lowerer.js";
+import { thinInstanceCullHeader } from "./lowering/thin-instance-cull-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
 import {
@@ -156,6 +163,7 @@ import {
 } from "./lowering/shadow-lowerer.js";
 import { csmStaticCacheHeader } from "./lowering/csm-static-cache.js";
 import { pinnedSurfaceHeader } from "./lowering/pinned-surface.js";
+import { lowerLightCookies } from "./lowering/light-cookie-lowerer.js";
 import { pinnedWorldTransformHeader } from "./lowering/pinned-world-transform.js";
 import {
     pinnedTaskTransmissionHeader,
@@ -420,7 +428,7 @@ import type {
     GeometryOutputTaskManifest,
     PostProcessTaskManifest,
 } from "./compiler/types.js";
-import { blitVertexWgsl } from "./shader-builtins-utility.js";
+import { blitVertexWgsl, depthCopyWgsl } from "./shader-builtins-utility.js";
 import {
     pinnedImageProcessingModules,
     pinnedMipBlitModule,
@@ -1179,6 +1187,10 @@ class GeneratedSourceWriter {
             pinnedMorphWeightsHeader(context),
         );
         this.tree.write(
+            "upstream/include/bblite/upstream/pinned_scene_pack.hpp",
+            new SceneUboLowerer(context).packingHeader(),
+        );
+        this.tree.write(
             "upstream/include/bblite/upstream/pinned_texture.hpp",
             pinnedTextureHeader(context),
         );
@@ -1228,6 +1240,31 @@ class GeneratedSourceWriter {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
+            );
+        }
+        if (features.includes("renderer:ssr")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_uniforms.hpp",
+                ssrUniformsHeader(context),
+            );
+        }
+        if (
+            features.includes("renderer:ssr") ||
+            features.includes("texture:prefilter-cube")
+        ) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/prefilter_cube_params.hpp",
+                prefilterCubeParamsHeader(context),
+            );
+        }
+        this.tree.write(
+            "upstream/include/bblite/upstream/thin_instance_cull.hpp",
+            thinInstanceCullHeader(context),
+        );
+        if (features.includes("renderer:volumetric-fog")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_volume.hpp",
+                fogVolumeHeader(context),
             );
         }
         if (features.includes("picking:ray")) {
@@ -1604,6 +1641,15 @@ ${lowerThinInstanceSync(context)}
             "upstream/src/clustered_light.cpp",
             () => lowerClusteredLights(context),
             "upstream/include/bblite/upstream/clustered_light.hpp",
+        );
+        emitReached(
+            "upstream/src/light_cookie.cpp",
+            () =>
+                lowerLightCookies(
+                    context,
+                    features.includes("renderer:floating-origin"),
+                ),
+            "upstream/include/bblite/upstream/light_cookie.hpp",
         );
         this.emitAnimationGroups(features, context, generated);
         this.emitAnimationProperty(features, context, generated);
@@ -3656,6 +3702,15 @@ ${wgsl}`,
             // and the transmission grab and trailing image processing, in
             // both of the pin's arms, wherever transmission compiles.
             deployMipBlit();
+            // Only a render target of these resources has a sampled depth.
+            if (this.reaches("upstream/src/frame_graph_resources.cpp"))
+                composedShaders.push(
+                    wholeModuleShader(
+                        "depth-copy",
+                        depthCopyWgsl(),
+                        "The PAL's copy of a sampled depth attachment.",
+                    ),
+                );
             if (transmission) {
                 for (const module of pinnedTransmissionModules())
                     deployUtility(module);

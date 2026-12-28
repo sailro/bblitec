@@ -238,7 +238,7 @@ export function emitEngineRead(
     if (object.handle === "light-cookie" && name === "color") {
         const ref = `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color`;
         return {
-            cpp: `bbl::ir::Value::array({bbl::ir::Value::number(${ref}.r), bbl::ir::Value::number(${ref}.g), bbl::ir::Value::number(${ref}.b)})`,
+            cpp: `bbl::ir::Value::array({bbl::ir::Value::number(${ref}.x), bbl::ir::Value::number(${ref}.y), bbl::ir::Value::number(${ref}.z)})`,
             value: true,
         };
     }

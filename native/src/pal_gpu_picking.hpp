@@ -394,6 +394,27 @@ inline std::uint32_t pick_candidate_instances([[maybe_unused]] const PickMeshCan
 std::optional<std::size_t> picker_scene_index(const Engine& engine, GpuPickerHandle picker,
                                               const std::vector<std::shared_ptr<Scene>>& scenes);
 
+/** The scene a picker reads, with the plan and the meshes a backend drew it from. */
+template <class Meshes> struct PickedLayer {
+    const Scene& scene;
+    const upstream::RenderPlan& plan;
+    Meshes& meshes;
+};
+
+template <class Meshes>
+std::optional<PickedLayer<Meshes>> picked_layer(
+    const Engine& engine, GpuPickerHandle picker, const std::vector<std::shared_ptr<Scene>>& scenes,
+    const upstream::RenderPlan& root_plan, const std::vector<upstream::RenderPlan>& overlay_plans,
+    Meshes& root_meshes, std::vector<Meshes>& overlay_meshes) {
+    const auto layer = picker_scene_index(engine, picker, scenes);
+    if (!layer)
+        return std::nullopt;
+    if (*layer == 0)
+        return PickedLayer<Meshes>{*scenes[0], root_plan, root_meshes};
+    return PickedLayer<Meshes>{*scenes[*layer], overlay_plans[*layer - 1],
+                               overlay_meshes[*layer - 1]};
+}
+
 /** The first `ignore` entry naming `mesh` (`picking-ignore.ts` `forMesh`), if any. */
 inline const Engine::PickIgnore* pick_ignore_entry(const Engine::PickOptions* options,
                                                    MeshHandle mesh) {

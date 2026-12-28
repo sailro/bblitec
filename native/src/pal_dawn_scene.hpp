@@ -104,6 +104,9 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_dawn_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#if BBLITE_LIGHT_COOKIES
+#include "pal_gpu_light_cookie.hpp"
+#endif
 #include "pal_scene_synchronize.hpp"
 #include "pal_texture_upload_cache.hpp"
 #include "pal_frame_session.hpp"
@@ -736,6 +739,11 @@ struct DawnGeometryTask {
     // The pin's gpUniforms for the task's MRT arms: previous-frame
     // view-projection and the camera near/far.
     DawnBuffer pinned_geometry_params;
+    // The task's own scene block and group 0: two tasks of one submission
+    // project through their own camera, aspect and jitter, and a queue write
+    // lands before the whole command buffer runs.
+    DawnBuffer pinned_scene_uniforms;
+    DawnBindGroup pinned_frame_group;
     std::array<float, 16> previous_view_projection{};
     bool has_previous_view_projection = false;
     /** The task's renderables' velocity state (`PinnedVelocityHistory`). */
@@ -1288,7 +1296,6 @@ struct DawnState : DawnDevice {
 #endif
     WGPUShaderModule blit_vertex_module = nullptr;
     WGPUShaderModule blit_fragment_module = nullptr;
-    WGPUShaderModule depth_copy_module = nullptr;
     WGPURenderPipeline depth_copy_pipeline = nullptr;
     // Blit pipelines keyed by target (format, samples).
     std::map<std::pair<WGPUTextureFormat, std::uint32_t>, WGPURenderPipeline> blit_pipelines;
@@ -1412,11 +1419,6 @@ struct DawnState : DawnDevice {
     // Standard composed families through the same group-0 layout.
     WGPUBuffer pinned_scene_uniforms = nullptr;
     WGPUBuffer pinned_lights_uniforms = nullptr;
-    // The geometry tasks' scene block: the same struct written for a
-    // task's own camera and aspect, sharing the lights buffer through its
-    // own group 0.
-    WGPUBuffer pinned_geometry_scene_uniforms = nullptr;
-    WGPUBindGroup pinned_geometry_frame_group = nullptr;
     // One swapchain overlay layer's own group 0. A layer is a second
     // scene: its lights are not the base scene's, so unlike a render
     // task it needs its own lights buffer beside its own scene block --
@@ -1563,8 +1565,9 @@ struct DawnState : DawnDevice {
                 continue;
             render_targets[index] = {};
         }
-        // A task's own history (velocity, previous view-projection) outlives
-        // its attachments, as the pin's task outlives a `record()`.
+        // A task's own history (velocity, previous view-projection) and its
+        // uniform blocks, which the meshes' geometry groups bind, outlive its
+        // attachments, as the pin's task outlives a `record()`.
         for (DawnGeometryTask& task : geometry_tasks) {
             task.colors.clear();
             task.color_views.clear();
@@ -1572,7 +1575,6 @@ struct DawnState : DawnDevice {
             task.sampled_views.clear();
             task.depth = {};
             task.depth_view = {};
-            task.pinned_geometry_params = {};
         }
 #if BBLITE_HAS_POST_PROCESS
         // The pass's pipeline and bind group name the attachments the graph
@@ -1994,9 +1996,6 @@ struct DawnState : DawnDevice {
         if (depth_copy_pipeline) {
             wgpuRenderPipelineRelease(depth_copy_pipeline);
         }
-        if (depth_copy_module) {
-            wgpuShaderModuleRelease(depth_copy_module);
-        }
         if (blit_fragment_module) {
             wgpuShaderModuleRelease(blit_fragment_module);
         }
@@ -2099,8 +2098,10 @@ struct DawnState : DawnDevice {
         // backend tears down layout-owned binding metadata eagerly, so a
         // bind group dropped after its layout can dereference freed state.
 #if BBLITE_PINNED_MATERIALS
-        if (pinned_geometry_frame_group) {
-            wgpuBindGroupRelease(pinned_geometry_frame_group);
+        for (DawnGeometryTask& task : geometry_tasks) {
+            task.pinned_frame_group.reset();
+            task.pinned_scene_uniforms.reset();
+            task.pinned_geometry_params.reset();
         }
         if (pinned_frame_group)
             wgpuBindGroupRelease(pinned_frame_group);
@@ -2116,9 +2117,6 @@ struct DawnState : DawnDevice {
             }
         }
         overlay_frames.clear();
-        if (pinned_geometry_scene_uniforms) {
-            wgpuBufferRelease(pinned_geometry_scene_uniforms);
-        }
         if (pinned_lights_uniforms) {
             wgpuBufferRelease(pinned_lights_uniforms);
         }
@@ -2544,7 +2542,6 @@ constexpr std::uint32_t base_vertex_attribute_count = 6;
 void fill_base_vertex_attributes(WGPUVertexAttribute* attributes);
 
 struct PipelineKindTraits {
-    bool standard = false;
     bool transparent = false;
     WGPUCullMode cull = WGPUCullMode_Back;
     WGPUFrontFace front = WGPUFrontFace_CCW;
@@ -2688,11 +2685,12 @@ void restore_temporal_source_buffer(DawnState& state, FrameTaskRecord& source, D
  */
 WGPUBindGroup overlay_frame_group(DawnState& state, DawnState::OverlayFrame& overlay);
 
-/** Group 0 for the geometry tasks: their scene block beside the shared
- *  lights buffer, in the same layout as the main frame group. */
-inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
-    return pinned_frame_group_over(state, state.pinned_geometry_scene_uniforms,
-                                   state.pinned_geometry_frame_group, "pinned geometry frame");
+/** Group 0 for one geometry task: its scene block beside its scene's lights,
+ *  in the same layout as the main frame group. `lights` is null for the base scene. */
+inline WGPUBindGroup geometry_pinned_frame_group(DawnState& state, DawnGeometryTask& geometry,
+                                                 WGPUBuffer lights) {
+    return pinned_frame_group_over(state, geometry.pinned_scene_uniforms,
+                                   geometry.pinned_frame_group, "pinned geometry frame", lights);
 }
 
 /**
@@ -2703,12 +2701,11 @@ inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
  * and the previous view-projection tracking. Both writers used to carry
  * this sequence verbatim.
  */
-[[maybe_unused]] void write_pinned_geometry_prologue(DawnState& state, const Scene& scene,
-                                                     const Engine& engine,
-                                                     const CameraRecord& camera,
-                                                     const GeometryTaskOptions& task,
-                                                     DawnGeometryTask& geometry,
-                                                     const std::array<float, 16>& geometry_matrix);
+[[maybe_unused]] void
+write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
+                               const CameraRecord& camera, const GeometryTaskOptions& task,
+                               DawnGeometryTask& geometry,
+                               const std::array<float, 16>& geometry_matrix, WGPUBuffer lights);
 
 #if BBLITE_PINNED_MATERIALS
 struct PinnedResource {
@@ -2737,7 +2734,8 @@ state_resource_for(const DawnState& state, upstream::MaterialTextureSource sourc
  * meet. A variant that declares a resource this does not know fails by name
  * rather than drawing with whatever sat at that index.
  */
-PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::string_view name,
+PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scene& scene,
+                                   const DawnMesh& mesh, std::string_view name,
                                    const DawnAreaLightEmission* area_light_emission,
                                    [[maybe_unused]] const MaterialRecord* material = nullptr,
                                    // The pass the draw belongs to, which a pass-dependent
@@ -2787,7 +2785,7 @@ void write_pinned_vat_texture(DawnState& state, DawnMesh& mesh, const MeshRecord
  * states, which differ only in where their buffers live.
  */
 WGPUBindGroup
-build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
+build_pinned_draw_group(DawnState& state, const Scene& scene, DawnMesh& mesh, std::size_t variant,
                         WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
                         WGPUBuffer geometry_params,
                         // The draw state's `meshOpacity` block, null where none is composed.
@@ -2838,13 +2836,14 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
 /**
  * Writes one geometry task's pinned blocks for the frame.
  *
- * The shared geometry scene block carries the task's view-projection; the
+ * The task's scene block carries its view-projection; the
  * task's gpUniforms holds last frame's matrix (seeded with the current one)
  * and the camera's near/far; and every PBR draw's mesh and material blocks
  * are written against the MRT variant the selector table keys on this task.
  */
-void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
-                                const FrameTaskRecord& task, DawnGeometryTask& geometry,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene,
+                                const Engine& engine, const FrameTaskRecord& task,
+                                DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists);
 
 #endif
@@ -3140,8 +3139,8 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
  * selector keys on the task index — so the per-variant map cannot mix
  * two tasks' groups.
  */
-[[maybe_unused]] void write_standard_geometry_task(DawnState& state, const Scene& scene,
-                                                   const Engine& engine,
+[[maybe_unused]] void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                                   const Scene& scene, const Engine& engine,
                                                    const FrameTaskRecord& task,
                                                    DawnGeometryTask& geometry,
                                                    const upstream::RenderDrawLists& draw_lists);
@@ -3473,17 +3472,13 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
  * the task's gpUniforms. Keyed per view by construction, so the per-view map
  * cannot mix two tasks' groups.
  */
-void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                              NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists);
 #endif
 #endif
-
-// Depth-only pipelines mirror SDL: the scene vertex module with the
-// empty depth-only fragment, depth writes on, no color targets.
-WGPURenderPipeline depth_only_pipeline_for(DawnState& state, bool double_sided,
-                                           std::uint32_t samples, WGPUTextureFormat format);
 
 // Geometry MRT pipelines mirror SDL: the per-task generated fragment
 // modules over the shared vertex module, one color target per
@@ -3541,15 +3536,6 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
 // direct D3D12 depth SRV (r = depth, g/b = 0, a = 1). Pure PAL
 // mechanics: WebGPU cannot bind a depth view where the generated
 // shader expects a filterable float texture.
-constexpr const char* depth_copy_wgsl =
-    "@group(0)@binding(0)var t:texture_depth_2d;\n"
-    "struct V{@builtin(position)p:vec4f};\n"
-    "@vertex fn vs(@builtin(vertex_index)i:u32)->V{let "
-    "p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i];return "
-    "V(vec4f(p,0,1));}\n"
-    "@fragment fn fs(v:V)->@location(0)vec4f{return "
-    "vec4f(textureLoad(t,vec2u(v.p.xy),0),0,0,1);}";
-
 void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
                        const DawnRenderTarget& target);
 
@@ -3912,9 +3898,12 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
 #if BBLITE_LIGHT_COOKIES
 void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& scene,
                            WGPUCommandEncoder encoder);
-std::pair<WGPUTextureView, WGPUSampler> light_cookie_active_texture(DawnState& state);
-WGPUBuffer light_cookie_active_uniform_buffer(DawnState& state);
-std::uint64_t light_cookie_active_generation(DawnState& state);
+/** The array and block `scene` binds: its cookies', or a placeholder holding none. */
+std::pair<WGPUTextureView, WGPUSampler> light_cookie_texture(DawnState& state, const Scene& scene);
+WGPUBuffer light_cookie_uniform_buffer(DawnState& state, const Scene& scene);
+/** Replaced whenever a bound cookie resource is, whichever scene owns it. */
+std::uint32_t light_cookie_generation(DawnState& state, const Scene& scene);
+LightCookieVersions light_cookie_versions(DawnState& state, const Scene& scene);
 #endif
 
 } // namespace dawn_scene

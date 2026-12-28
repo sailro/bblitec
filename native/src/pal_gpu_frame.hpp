@@ -63,7 +63,6 @@ struct FrameOptions {
     std::string screenshot_path;
     std::string id_buffer_path;
     std::string cluster_buffer_path;
-    std::string shader_directory;
     std::string copy_task_filter;
     // Where to write the frame's full CPU-side description
     // (pal_render_capture.hpp), for diffing against the browser's

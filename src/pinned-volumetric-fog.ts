@@ -1,7 +1,7 @@
 /**
  * Composes volumetric fog WGSL compute/render shaders and PBR surface task
  * extensions by executing Babylon Lite's own pinned volumetric-fog modules
- * against a strict recording WebGPU device.
+ * against the strict recording device (`recording-device.ts`).
  *
  * Zero shader composition logic is reimplemented here: every pass
  * (`fog-inject`, `fog-temporal`, `fog-integrate`, `fog-composite`,
@@ -10,6 +10,12 @@
  */
 import type { VolumetricFogProgramManifest } from "./compiler/types.js";
 import { importPinnedModule } from "./pinned-shader-composer.js";
+import {
+    createRecordingDevice,
+    type DescriptorShapes,
+    type RecordedBuffer,
+    type RecordedTexture,
+} from "./recording-device.js";
 
 export interface ComposedVolumetricFogProgram {
     readonly id: number;
@@ -23,137 +29,76 @@ export interface ComposedVolumetricFogProgram {
     readonly dustDrawWgsl: string | null;
 }
 
-interface RecordedShaders {
-    readonly byLabel: Map<string, string>;
+interface FogDescriptorShapes extends DescriptorShapes {
+    shaderModule: { readonly label?: string; readonly code: string };
 }
 
-function createFogRecordingDevice(): {
-    readonly device: Record<string, unknown>;
-    readonly recorded: RecordedShaders;
-    readonly makeTexture: (label: string) => Record<string, unknown>;
-    readonly makeBuffer: (label: string) => Record<string, unknown>;
-} {
-    const byLabel = new Map<string, string>();
-    const makeView = (label: string) => ({ __kind: "texture-view", label });
-    const makeTexture = (
-        label: string,
-        desc?: {
-            size?: {
-                width?: number;
-                height?: number;
-                depthOrArrayLayers?: number;
-            };
-            format?: string;
-            mipLevelCount?: number;
+/** The recording device the pinned fog and light cookies compose against. */
+function createFogRecordingDevice() {
+    const recording = createRecordingDevice<FogDescriptorShapes>({
+        producer: "volumetric-fog",
+        device: [
+            "createBuffer",
+            "createTexture",
+            "createSampler",
+            "createShaderModule",
+            "createBindGroupLayout",
+            "createPipelineLayout",
+            "createRenderPipeline",
+            "createComputePipeline",
+            "createComputePipelineAsync",
+            "createBindGroup",
+            "pushErrorScope",
+            "popErrorScope",
+        ],
+        queue: ["writeBuffer"],
+        encoder: ["beginComputePass", "beginRenderPass", "copyBufferToBuffer"],
+        renderPass: ["setPipeline", "setBindGroup", "draw", "end"],
+        computePass: [
+            "setPipeline",
+            "setBindGroup",
+            "dispatchWorkgroups",
+            "end",
+        ],
+        deviceFields: {
+            limits: {
+                maxUniformBufferBindingSize: 65536,
+                maxUniformBuffersPerShaderStage: 12,
+                maxSampledTexturesPerShaderStage: 16,
+                maxSamplersPerShaderStage: 16,
+                maxBindingsPerBindGroup: 1000,
+                maxBufferSize: 268435456,
+                maxComputeWorkgroupsPerDimension: 65535,
+                maxStorageBufferBindingSize: 134217728,
+            },
         },
-    ) => ({
-        __kind: "texture",
-        label,
-        dimension: "2d",
-        width: desc?.size?.width ?? 512,
-        height: desc?.size?.height ?? 512,
-        depthOrArrayLayers: desc?.size?.depthOrArrayLayers ?? 1,
-        format: desc?.format ?? "rgba8unorm",
-        mipLevelCount: desc?.mipLevelCount ?? 1,
-        createView: () => makeView(label),
-        destroy: () => {},
     });
-    const makeBuffer = (label: string, size = 64) => ({
-        __kind: "buffer",
-        label,
-        getMappedRange: () => new ArrayBuffer(size),
-        unmap: () => {},
-        destroy: () => {},
-    });
-    const device: Record<string, unknown> = {
-        limits: {
-            maxUniformBufferBindingSize: 65536,
-            maxUniformBuffersPerShaderStage: 12,
-            maxSampledTexturesPerShaderStage: 16,
-            maxSamplersPerShaderStage: 16,
-            maxBindingsPerBindGroup: 1000,
-            maxBufferSize: 268435456,
-            maxComputeWorkgroupsPerDimension: 65535,
-            maxStorageBufferBindingSize: 134217728,
-        },
-        queue: {
-            writeBuffer: () => {},
-            writeTexture: () => {},
-            submit: () => {},
-        },
-        pushErrorScope: () => {},
-        popErrorScope: async () => null,
-        createBuffer: (desc: { label?: string; size?: number }) =>
-            makeBuffer(desc.label ?? "buffer", desc.size ?? 64),
-        createTexture: (desc: {
-            label?: string;
-            size?: {
-                width?: number;
-                height?: number;
-                depthOrArrayLayers?: number;
-            };
-            format?: string;
-            mipLevelCount?: number;
-        }) => makeTexture(desc.label ?? "texture", desc),
-        createSampler: (desc: { label?: string }) => ({
-            __kind: "sampler",
-            label: desc?.label ?? "sampler",
-        }),
-        createBindGroupLayout: (desc: { entries?: unknown[] }) => ({
-            __kind: "bgl",
-            entries: desc.entries ?? [],
-        }),
-        createPipelineLayout: (desc: { bindGroupLayouts?: unknown[] }) => ({
-            __kind: "pipeline-layout",
-            bindGroupLayouts: desc.bindGroupLayouts ?? [],
-        }),
-        createBindGroup: (desc: { entries?: unknown[] }) => ({
-            __kind: "bind-group",
-            entries: desc.entries ?? [],
-        }),
-        createShaderModule: (desc: { label?: string; code: string }) => {
-            if (desc.label) byLabel.set(desc.label, desc.code);
-            return {
-                __kind: "shader-module",
-                label: desc.label ?? "",
-                code: desc.code,
-                getCompilationInfo: async () => ({ messages: [] }),
-            };
-        },
-        createComputePipeline: (desc: unknown) => ({
-            __kind: "compute-pipeline",
-            desc,
-            getBindGroupLayout: () => ({ __kind: "bgl" }),
-        }),
-        createComputePipelineAsync: async (desc: unknown) => ({
-            __kind: "compute-pipeline",
-            desc,
-            getBindGroupLayout: () => ({ __kind: "bgl" }),
-        }),
-        createRenderPipeline: (desc: unknown) => ({
-            __kind: "render-pipeline",
-            desc,
-            getBindGroupLayout: () => ({ __kind: "bgl" }),
-        }),
-    };
-    return { device, recorded: { byLabel }, makeTexture, makeBuffer };
-}
-
-function makeStubEncoder(): Record<string, unknown> {
+    const { device, recorder } = recording;
     return {
-        beginComputePass: () => ({
-            setPipeline: () => {},
-            setBindGroup: () => {},
-            dispatchWorkgroups: () => {},
-            end: () => {},
-        }),
-        beginRenderPass: () => ({
-            setPipeline: () => {},
-            setBindGroup: () => {},
-            draw: () => {},
-            end: () => {},
-        }),
-        copyBufferToBuffer: () => {},
+        ...recording,
+        makeTexture: (
+            label: string,
+            format = "rgba8unorm",
+            size: readonly number[] = [512, 512],
+            dimension = "2d",
+        ): RecordedTexture =>
+            device.createTexture({ label, size, format, dimension, usage: 0 }),
+        makeBuffer: (label: string): RecordedBuffer =>
+            device.createBuffer({ label, size: 64 }),
+        /** The one module the pin created under `label`, if it reached it. */
+        shaderCode: (label: string): string | undefined => {
+            const codes = new Set(
+                recorder.shaderModules
+                    .filter((module) => module.label === label)
+                    .map((module) => module.code),
+            );
+            if (codes.size > 1) {
+                throw new Error(
+                    `Pinned volumetric fog composed '${label}' ${codes.size} ways in one program.`,
+                );
+            }
+            return [...codes][0];
+        },
     };
 }
 
@@ -163,11 +108,9 @@ function identityMatrix16(): Float64Array {
     return m;
 }
 
-interface FogRecordingScaffold {
-    readonly device: Record<string, unknown>;
-    readonly recorded: RecordedShaders;
-    readonly makeTexture: (label: string) => Record<string, unknown>;
-    readonly makeBuffer: (label: string) => Record<string, unknown>;
+interface FogRecordingScaffold extends ReturnType<
+    typeof createFogRecordingDevice
+> {
     readonly engine: Record<string, unknown>;
     readonly sun: Record<string, unknown>;
     readonly scene: Record<string, unknown>;
@@ -180,8 +123,8 @@ function createFogRecordingScaffold(
     camera: Record<string, unknown>,
     texturePrefix: string,
 ): FogRecordingScaffold {
-    const { device, recorded, makeTexture, makeBuffer } =
-        createFogRecordingDevice();
+    const recording = createFogRecordingDevice();
+    const { device, makeTexture } = recording;
     const engine: Record<string, unknown> = {
         _device: device,
         useFloatingOrigin: false,
@@ -223,9 +166,9 @@ function createFogRecordingScaffold(
         _width: 1280,
         _height: 720,
         _colorTexture: colorTex,
-        _colorView: (colorTex.createView as () => unknown)(),
+        _colorView: colorTex.createView(),
         _depthTexture: depthTex,
-        _depthView: (depthTex.createView as () => unknown)(),
+        _depthView: depthTex.createView(),
         _descriptor: {
             format: "rgba16float",
             samples,
@@ -250,16 +193,39 @@ function createFogRecordingScaffold(
     };
     tasks.push(sceneTask);
     return {
-        device,
-        recorded,
-        makeTexture,
-        makeBuffer,
+        ...recording,
         engine,
         sun,
         scene,
         sceneTask,
         tasks,
     };
+}
+
+type EnableLightCookie = (
+    scene: Record<string, unknown>,
+    light: Record<string, unknown>,
+    options: Record<string, unknown>,
+) => Record<string, unknown>;
+
+/** A cookie on the scaffold's sun: the state every cookie program composes under. */
+function enableSunCookie(
+    enableLightCookie: EnableLightCookie,
+    { makeTexture, scene, sun }: FogRecordingScaffold,
+): void {
+    const texture = makeTexture("light-cookie-src");
+    enableLightCookie(scene, sun, {
+        texture: {
+            texture,
+            view: texture.createView(),
+            width: texture.width,
+            height: texture.height,
+            invertY: false,
+        },
+        position: [0, 0, 0],
+        right: [1, 0, 0],
+        up: [0, 1, 0],
+    });
 }
 
 export async function composeVolumetricFogProgram(
@@ -364,11 +330,7 @@ export async function composeVolumetricFogProgram(
             ) => Record<string, unknown>;
         }>("volumetric-fog/volumetric-fog-shadow-controls.js"),
         importPinnedModule<{
-            enableLightCookie: (
-                scene: Record<string, unknown>,
-                light: Record<string, unknown>,
-                options: Record<string, unknown>,
-            ) => Record<string, unknown>;
+            enableLightCookie: EnableLightCookie;
         }>("light/light-cookie.js"),
         importPinnedModule<{
             createVolumetricFogDustTask: (
@@ -385,17 +347,19 @@ export async function composeVolumetricFogProgram(
     });
     camera.nearPlane = 0.1;
     camera.farPlane = 1000;
+    const scaffold = createFogRecordingScaffold(spec.samples, camera, "scene");
     const {
         device,
-        recorded,
+        encoder,
         makeTexture,
         makeBuffer,
+        shaderCode,
         engine,
         sun,
         scene,
         sceneTask,
         tasks,
-    } = createFogRecordingScaffold(spec.samples, camera, "scene");
+    } = scaffold;
 
     if (spec.sunShadowType !== "none") {
         const generator: Record<string, unknown> = {
@@ -403,7 +367,7 @@ export async function composeVolumetricFogProgram(
             _shadowType: spec.sunShadowType,
             _version: 0,
             _depthTexture: makeTexture("shadow-depth"),
-            _depthSampler: { __kind: "sampler", label: "shadow-sampler" },
+            _depthSampler: device.createSampler({ label: "shadow-sampler" }),
             _shadowUBO: makeBuffer("shadow-ubo"),
         };
         shadowInputsMod.setShadowTaskCasterMeshes(generator, []);
@@ -449,19 +413,7 @@ export async function composeVolumetricFogProgram(
     }
 
     if (spec.lightCookies) {
-        const cookieTex = makeTexture("light-cookie-src");
-        lightCookieMod.enableLightCookie(scene, sun, {
-            texture: {
-                texture: cookieTex,
-                view: (cookieTex.createView as () => unknown)(),
-                width: 512,
-                height: 512,
-                invertY: false,
-            },
-            position: [0, 0, 0],
-            right: [1, 0, 0],
-            up: [0, 1, 0],
-        });
+        enableSunCookie(lightCookieMod.enableLightCookie, scaffold);
     }
 
     const fog = volFogMod.enableVolumetricFog(scene, engine, fogOptions);
@@ -490,10 +442,9 @@ export async function composeVolumetricFogProgram(
                     _shadowType: entry.shadowType,
                     _version: 0,
                     _depthTexture: makeTexture(`shadow-depth-${idx}`),
-                    _depthSampler: {
-                        __kind: "sampler",
+                    _depthSampler: device.createSampler({
                         label: `shadow-sampler-${idx}`,
-                    },
+                    }),
                     _shadowUBO: makeBuffer(`shadow-ubo-${idx}`),
                 };
                 shadowInputsMod.setShadowTaskCasterMeshes(generator, []);
@@ -530,15 +481,9 @@ export async function composeVolumetricFogProgram(
             _device: device,
             _hasSpots: spec.clusteredLights.hasSpots,
             paramsBuffer: makeBuffer("cluster-params"),
-            lightsView: (
-                makeTexture("cluster-lights").createView as () => unknown
-            )(),
-            cellsView: (
-                makeTexture("cluster-cells").createView as () => unknown
-            )(),
-            indicesView: (
-                makeTexture("cluster-indices").createView as () => unknown
-            )(),
+            lightsView: makeTexture("cluster-lights").createView(),
+            cellsView: makeTexture("cluster-cells").createView(),
+            indicesView: makeTexture("cluster-indices").createView(),
             refresh: () => {},
         };
         scene._clusteredLightContainer = clusterContainer;
@@ -553,11 +498,15 @@ export async function composeVolumetricFogProgram(
     if (hasVolumes) {
         const vSpec = spec.volumes;
         const maskTextures = Array.from({ length: vSpec.maskCount }, (_, i) => {
-            const tex = makeTexture(`fog-volume-mask-${i}`);
-            tex.dimension = "3d";
+            const tex = makeTexture(
+                `fog-volume-mask-${i}`,
+                "r8unorm",
+                [4, 4, 4],
+                "3d",
+            );
             return {
                 texture: tex,
-                view: (tex.createView as () => unknown)(),
+                view: tex.createView(),
                 width: 4,
                 height: 4,
                 depth: 4,
@@ -665,25 +614,25 @@ export async function composeVolumetricFogProgram(
             densityParamsBuffer: unknown;
         };
         transport._beforeInjection(
-            makeStubEncoder(),
+            encoder,
             gpuState.paramsBuffer,
             gpuState.densityParamsBuffer,
             scene.camera,
         );
     }
 
-    const injectWgsl = recorded.byLabel.get("fog-inject");
+    const injectWgsl = shaderCode("fog-inject");
     const integrateWgsl =
-        recorded.byLabel.get("fog-shadow-ray-integrate") ??
-        recorded.byLabel.get("fog-medium-integrate") ??
-        recorded.byLabel.get("fog-integrate");
-    const compositeWgsl = recorded.byLabel.get("fog-composite");
-    const temporalWgsl = recorded.byLabel.get("fog-temporal") ?? null;
-    const selfShadowWgsl = recorded.byLabel.get("fog-self-shadow") ?? null;
+        shaderCode("fog-shadow-ray-integrate") ??
+        shaderCode("fog-medium-integrate") ??
+        shaderCode("fog-integrate");
+    const compositeWgsl = shaderCode("fog-composite");
+    const temporalWgsl = shaderCode("fog-temporal") ?? null;
+    const selfShadowWgsl = shaderCode("fog-self-shadow") ?? null;
 
     if (!injectWgsl || !integrateWgsl || !compositeWgsl) {
         throw new Error(
-            `Pinned volumetric fog recording for '${spec.key}' missed required shaders (got: ${[...recorded.byLabel.keys()].join(", ")}).`,
+            `Pinned volumetric fog recording for '${spec.key}' missed required shaders (got: ${scaffold.recorder.shaderModules.map((module) => module.label).join(", ")}).`,
         );
     }
     if (spec.temporalReprojection && !temporalWgsl) {
@@ -705,8 +654,8 @@ export async function composeVolumetricFogProgram(
         });
         tasks.push(dustTask);
         (dustTask.record as () => void)();
-        dustCullWgsl = recorded.byLabel.get("volumetric-fog-dust-cull") ?? null;
-        dustDrawWgsl = recorded.byLabel.get("volumetric-fog-dust-draw") ?? null;
+        dustCullWgsl = shaderCode("volumetric-fog-dust-cull") ?? null;
+        dustDrawWgsl = shaderCode("volumetric-fog-dust-draw") ?? null;
         if (!dustCullWgsl || !dustDrawWgsl) {
             throw new Error(
                 `Pinned volumetric fog dust recording for '${spec.key}' missed required shaders.`,
@@ -738,41 +687,25 @@ export async function composeLightCookieBlitShader(): Promise<string> {
     if (cachedLightCookieBlitWgsl !== undefined)
         return cachedLightCookieBlitWgsl;
     const lightCookieMod = await importPinnedModule<{
-        enableLightCookie: (
-            scene: Record<string, unknown>,
-            light: Record<string, unknown>,
-            options: Record<string, unknown>,
-        ) => Record<string, unknown>;
+        enableLightCookie: EnableLightCookie;
     }>("light/light-cookie.js");
-    const { engine, recorded, makeTexture, sun, scene } =
-        createFogRecordingScaffold(
-            1,
-            {
-                nearPlane: 0.1,
-                farPlane: 1000,
-                fov: 0.8,
-                worldMatrix: identityMatrix16(),
-                ortho: null,
-                viewport: null,
-            },
-            "cookie",
-        );
-    const cookieTex = makeTexture("light-cookie-src");
-    lightCookieMod.enableLightCookie(scene, sun, {
-        texture: {
-            texture: cookieTex,
-            view: (cookieTex.createView as () => unknown)(),
-            width: 512,
-            height: 512,
-            invertY: false,
+    const scaffold = createFogRecordingScaffold(
+        1,
+        {
+            nearPlane: 0.1,
+            farPlane: 1000,
+            fov: 0.8,
+            worldMatrix: identityMatrix16(),
+            ortho: null,
+            viewport: null,
         },
-        position: [0, 0, 0],
-        right: [1, 0, 0],
-        up: [0, 1, 0],
-    });
-    engine._currentEncoder = makeStubEncoder();
+        "cookie",
+    );
+    enableSunCookie(lightCookieMod.enableLightCookie, scaffold);
+    const { engine, scene, shaderCode } = scaffold;
+    engine._currentEncoder = scaffold.encoder;
     for (const cb of scene._beforeRender as (() => void)[]) cb();
-    const blitWgsl = recorded.byLabel.get("light-cookie-blit");
+    const blitWgsl = shaderCode("light-cookie-blit");
     if (!blitWgsl) {
         throw new Error(
             "Pinned light-cookie recording missed light-cookie-blit shader.",
@@ -820,6 +753,7 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
         farFieldMod,
         lightCookieMod,
         pbrRenderable,
+        pbrFlags,
     ] = await Promise.all([
         importPinnedModule<{
             enableVolumetricFog: (
@@ -846,11 +780,7 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
             ) => unknown;
         }>("volumetric-fog/volumetric-fog-far-field.js"),
         importPinnedModule<{
-            enableLightCookie: (
-                scene: Record<string, unknown>,
-                light: Record<string, unknown>,
-                options: Record<string, unknown>,
-            ) => Record<string, unknown>;
+            enableLightCookie: EnableLightCookie;
         }>("light/light-cookie.js"),
         importPinnedModule<{
             _resolvePbrTaskExtension?: (
@@ -859,9 +789,12 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
                 f2: number,
             ) => unknown;
         }>("material/pbr/pbr-renderable.js"),
+        importPinnedModule<{ PBR_HAS_ALPHA_BLEND: number }>(
+            "material/pbr/pbr-flag-bits.js",
+        ),
     ]);
 
-    const { engine, makeTexture, sun, scene } = createFogRecordingScaffold(
+    const scaffold = createFogRecordingScaffold(
         1,
         {
             nearPlane: 0.1,
@@ -873,21 +806,10 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
         },
         "ss",
     );
+    const { engine, sun, scene } = scaffold;
 
     if (options.lightCookies) {
-        const cookieTex = makeTexture("light-cookie-src");
-        lightCookieMod.enableLightCookie(scene, sun, {
-            texture: {
-                texture: cookieTex,
-                view: (cookieTex.createView as () => unknown)(),
-                width: 512,
-                height: 512,
-                invertY: false,
-            },
-            position: [0, 0, 0],
-            right: [1, 0, 0],
-            up: [0, 1, 0],
-        });
+        enableSunCookie(lightCookieMod.enableLightCookie, scaffold);
     }
 
     if (options.selfShadowSurfaces || options.transparency) {
@@ -921,7 +843,11 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
     }
 
     const opaque = pbrRenderable._resolvePbrTaskExtension?.(scene, 0, 0);
-    const alpha = pbrRenderable._resolvePbrTaskExtension?.(scene, 64, 0);
+    const alpha = pbrRenderable._resolvePbrTaskExtension?.(
+        scene,
+        pbrFlags.PBR_HAS_ALPHA_BLEND,
+        0,
+    );
     if ((options.selfShadowSurfaces || options.lightCookies) && !opaque) {
         throw new Error(
             "Failed to resolve pinned PBR task extension for opaque surfaces.",

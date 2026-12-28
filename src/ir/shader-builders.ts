@@ -49,9 +49,12 @@ import {
     generationValue,
     hasPathValues,
     readsAsDeclared,
+    heldValue,
+    isChangedLiteral,
     isGenerationList,
     isGenerationRecord,
     isPartialRecord,
+    literalBound,
     localInitializer,
     markPartialRecord,
     objectFields,
@@ -59,6 +62,7 @@ import {
     pinnedWgslTemplate,
     programCallee,
     regExpOf,
+    returnedLast,
     rewriteBlocks,
     settledTest,
     unview,
@@ -387,6 +391,14 @@ const foldedSourceLocals = new WeakMap<
     GenerationValue | typeof UNKNOWN_AT_GENERATION
 >();
 const activeSourceLocals = new Set<IrLocal>();
+/** The expressions `withClosedLiteral` is reading for the locals they give a value, so a cycle is unknown. */
+const followedExpressions = new Set<IrExpression>();
+/**
+ * Whether only the value of what `closedGenerationValue` reads is wanted,
+ * the program still evaluating the expression (`closedPropertyOf`): what a
+ * function does beside returning is then no part of the answer.
+ */
+let valueOnly = false;
 
 /**
  * Binds `fn.parameters` from `args` (or parameter initializers) into a generation-value
@@ -494,10 +506,13 @@ function closedEvalTest(
     test: IrExpression,
     checker: ts.TypeChecker,
 ): boolean | undefined {
-    const testVal = closedGenerationValue(test, checker);
-    return testVal !== UNKNOWN_AT_GENERATION
-        ? Boolean(testVal)
-        : settledTest(test, false);
+    const value = closedGenerationValue(test, checker);
+    if (value !== UNKNOWN_AT_GENERATION) return Boolean(value);
+    const settled = settledTest(test, false);
+    if (settled !== undefined || !valueOnly) return settled;
+    // An object is truthy whatever its members.
+    const object = withClosedLiteral(test, [], checker, () => true);
+    return object === true ? true : undefined;
 }
 
 function closedArgValue(
@@ -570,102 +585,205 @@ function mapClosureOver(
 }
 
 /**
- * Resolve a single property `name` directly from `source` when `source`
- * produces an object literal (or returns one from a simple pure-branch helper)
- * whose sibling fields may hold non-data values such as runtime callbacks.
+ * Runs `use` with the object literal `source` evaluates to, reading under
+ * the parameters of the program functions that return it: their sibling
+ * fields may hold non-data values such as runtime callbacks. Followed are
+ * locals never reassigned whose reads of `path`, the names `use` reads from
+ * the literal to its answer, read as declared (`readsAsDeclared`), fields of
+ * such literals, tests generation settles, and functions that return one
+ * value at their end or whose branches generation settles.
  */
-function closedPropertyOf(
+function withClosedLiteral<T extends GenerationValue>(
     source: IrExpression,
-    name: string,
+    path: readonly string[],
     checker: ts.TypeChecker,
+    use: (
+        literal: Extract<IrExpression, { kind: "object" | "object-members" }>,
+    ) => T | typeof UNKNOWN_AT_GENERATION,
     depth = 0,
-): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (depth > 6) return UNKNOWN_AT_GENERATION;
+): T | typeof UNKNOWN_AT_GENERATION {
+    if (depth > 24) return UNKNOWN_AT_GENERATION;
+    const follow = (next: IrExpression) =>
+        withClosedLiteral(next, path, checker, use, depth + 1);
     const read = unview(source);
+    if (read.kind === "object" || read.kind === "object-members")
+        return use(read);
     if (read.kind === "local" && !read.local.reassigned) {
-        if (activeSourceLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
-        const init = localInitializer(read.local);
-        if (!init) return UNKNOWN_AT_GENERATION;
-        activeSourceLocals.add(read.local);
+        const held = literalBound(read.local) ?? localInitializer(read.local);
+        if (!held || followedExpressions.has(held))
+            return UNKNOWN_AT_GENERATION;
+        followedExpressions.add(held);
         try {
-            const value = closedPropertyOf(init, name, checker, depth + 1);
+            const value = follow(held);
             return value === UNKNOWN_AT_GENERATION ||
-                readsAsDeclared(read.local, value, name)
+                readsAsDeclared(
+                    read.local,
+                    path
+                        .slice(1)
+                        .reduceRight<GenerationValue>(
+                            (inner, name) => ({ [name]: inner }),
+                            value,
+                        ),
+                    path[0],
+                )
                 ? value
                 : UNKNOWN_AT_GENERATION;
         } finally {
-            activeSourceLocals.delete(read.local);
+            followedExpressions.delete(held);
         }
     }
     if (read.kind === "conditional") {
-        const test = closedGenerationValue(read.test, checker);
-        if (test === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
-        return closedPropertyOf(
-            test ? read.then : read.otherwise,
-            name,
+        const test = closedEvalTest(read.test, checker);
+        return test === undefined
+            ? UNKNOWN_AT_GENERATION
+            : follow(test ? read.then : read.otherwise);
+    }
+    if (read.kind === "property")
+        return withLiteralField(
+            read.object,
+            [read.name, ...path],
             checker,
+            (value) => (value ? follow(value) : UNKNOWN_AT_GENERATION),
             depth + 1,
         );
-    }
-    if (read.kind === "object") {
-        const idx = read.layout.fields.findIndex((f) => f.name === name);
-        return idx >= 0
-            ? closedGenerationValue(read.fields[idx]!, checker)
-            : undefined;
-    }
-    if (read.kind === "object-members") {
-        for (let i = read.members.length - 1; i >= 0; i--) {
-            const member = read.members[i]!;
-            if (member.kind === "field") {
-                if (read.layout.fields[member.field]!.name === name)
-                    return closedGenerationValue(member.value, checker);
-            } else if (member.kind === "spread") {
-                const spreadVal = closedPropertyOf(
-                    member.value,
-                    name,
-                    checker,
-                    depth + 1,
-                );
-                if (spreadVal === UNKNOWN_AT_GENERATION)
-                    return UNKNOWN_AT_GENERATION;
-                if (spreadVal !== undefined) return spreadVal;
-            } else {
-                return UNKNOWN_AT_GENERATION;
-            }
-        }
-        return undefined;
-    }
     const frozen = frozenArgument(read);
-    if (frozen) return closedPropertyOf(frozen, name, checker, depth + 1);
+    if (frozen) return follow(frozen);
     if (read.kind === "call" && !read.arguments.some((arg) => arg.spread)) {
         const fn = programCallee(read);
-        if (!fn || fn.async || fn.generator) return UNKNOWN_AT_GENERATION;
-        const bound = bindCallArguments(fn, read.arguments, (expr) =>
-            closedArgValue(expr, checker),
-        );
+        if (
+            !fn ||
+            fn.async ||
+            fn.generator ||
+            fn.parameters.some(
+                ({ local }) => local.reassigned || isChangedLiteral(local),
+            )
+        )
+            return UNKNOWN_AT_GENERATION;
+        // An argument generation knows in part is read through its literal.
+        const literals = new Map<IrLocal, IrExpression>();
+        const bound = bindCallArguments(fn, read.arguments, (expr, param) => {
+            const value = closedArgValue(expr, checker);
+            if (value === UNKNOWN_AT_GENERATION) literals.set(param, expr);
+            return value;
+        });
         if (!bound) return UNKNOWN_AT_GENERATION;
-        const result = withPathValues(bound, () =>
-            evalPureCallee(fn.body, bound, {
-                onReturn: (value) =>
-                    value
-                        ? closedPropertyOf(value, name, checker, depth + 1)
-                        : undefined,
-                evalTest: (test) => closedEvalTest(test, checker),
-                evalDeclare: (local, initializer) => {
-                    if (!initializer) {
-                        bound.set(local, undefined);
-                        return true;
-                    }
-                    const initVal = closedGenerationValue(initializer, checker);
-                    if (initVal === UNKNOWN_AT_GENERATION) return false;
-                    bound.set(local, initVal);
-                    return true;
-                },
-            }),
+        return withPathValues(
+            bound,
+            () => {
+                // What runs before the only return changes no local the
+                // returned value may read here (`localInitializer`,
+                // `isChangedLiteral`).
+                const shape = valueOnly ? returnedLast(fn) : undefined;
+                if (shape) return follow(shape.returned);
+                const result = evalPureCallee(fn.body, bound, {
+                    onReturn: (value) =>
+                        value ? follow(value) : UNKNOWN_AT_GENERATION,
+                    evalTest: (test) => closedEvalTest(test, checker),
+                    evalDeclare: (_local, initializer) =>
+                        valueOnly ||
+                        !initializer ||
+                        closedGenerationValue(initializer, checker) !==
+                            UNKNOWN_AT_GENERATION,
+                });
+                return result?.returned ? result.value : UNKNOWN_AT_GENERATION;
+            },
+            literals,
         );
-        if (result?.returned) return result.value;
     }
     return UNKNOWN_AT_GENERATION;
+}
+
+/**
+ * Runs `use` with the value the object literal `source` evaluates to gives
+ * its field `path[0]`, or with undefined where it has no such field; the
+ * rest of `path` is what `use` reads of that value.
+ */
+function withLiteralField<T extends GenerationValue>(
+    source: IrExpression,
+    path: readonly [string, ...string[]],
+    checker: ts.TypeChecker,
+    use: (value: IrExpression | undefined) => T | typeof UNKNOWN_AT_GENERATION,
+    depth = 0,
+): T | typeof UNKNOWN_AT_GENERATION {
+    const [name] = path;
+    return withClosedLiteral(
+        source,
+        path,
+        checker,
+        (literal) => {
+            const { fields } = literal.layout;
+            if (literal.kind === "object")
+                return use(
+                    literal.fields[
+                        fields.findIndex((field) => field.name === name)
+                    ],
+                );
+            const before = (end: number): T | typeof UNKNOWN_AT_GENERATION => {
+                const member = literal.members[end];
+                if (!member) return use(undefined);
+                if (member.kind === "field")
+                    return fields[member.field]!.name === name
+                        ? use(member.value)
+                        : before(end - 1);
+                return member.kind === "spread"
+                    ? withLiteralField(
+                          member.value,
+                          path,
+                          checker,
+                          (value) => (value ? use(value) : before(end - 1)),
+                          depth + 1,
+                      )
+                    : UNKNOWN_AT_GENERATION;
+            };
+            return before(literal.members.length - 1);
+        },
+        depth,
+    );
+}
+
+/**
+ * The value of property `name` of the object literal `source` evaluates to
+ * (`withClosedLiteral`); undefined where it has none. The program still
+ * evaluates `source` (`valueOnly`).
+ */
+export function closedPropertyOf(
+    source: IrExpression,
+    name: string,
+    checker: ts.TypeChecker,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const outer = valueOnly;
+    valueOnly = true;
+    try {
+        return closedLiteralProperty(source, name, checker);
+    } finally {
+        valueOnly = outer;
+    }
+}
+
+function closedLiteralProperty(
+    source: IrExpression,
+    name: string,
+    checker: ts.TypeChecker,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    return withLiteralField<GenerationValue>(
+        source,
+        [name],
+        checker,
+        (value) => (value ? closedGenerationValue(value, checker) : undefined),
+    );
+}
+
+/** The element count `new Float32Array(count)` and its siblings give the typed array `source` holds, which no write changes. */
+function typedArrayCount(source: IrExpression): IrExpression | undefined {
+    const made = heldValue(source);
+    const count = made.kind === "new-intrinsic" ? made.arguments[0] : undefined;
+    return made.kind === "new-intrinsic" &&
+        /^(?:Float|Uint|Int)\d+Array$/u.test(made.name) &&
+        count &&
+        !count.spread &&
+        valueKindOf(count.value.type) === "number"
+        ? count.value
+        : undefined;
 }
 
 /**
@@ -682,7 +800,7 @@ export function closedGenerationValue(
     if (known !== UNKNOWN_AT_GENERATION) return known;
     const read = unview(source);
     if (read.kind === "local" && !read.local.reassigned) {
-        const cacheable = !hasPathValues();
+        const cacheable = !hasPathValues() && !valueOnly;
         if (cacheable && foldedSourceLocals.has(read.local))
             return foldedSourceLocals.get(read.local)!;
         if (activeSourceLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
@@ -732,7 +850,11 @@ export function closedGenerationValue(
                 if (stageExpr) return closedGenerationValue(stageExpr, checker);
             }
         }
-        const direct = closedPropertyOf(read.object, read.name, checker);
+        if (read.name === "length") {
+            const count = typedArrayCount(read.object);
+            if (count) return closedGenerationValue(count, checker);
+        }
+        const direct = closedLiteralProperty(read.object, read.name, checker);
         if (direct !== UNKNOWN_AT_GENERATION) return direct;
         const objOnPath = pathMember(read.object);
         if (
@@ -801,11 +923,19 @@ export function closedGenerationValue(
             closedGenerationValue(value, checker),
         );
     }
-    if (read.kind === "unary")
-        return foldUnary(
-            read.operator,
-            closedGenerationValue(read.operand, checker),
-        );
+    if (read.kind === "unary") {
+        // A test settles where the value itself is known in part.
+        const settled =
+            read.operator === "!"
+                ? closedEvalTest(read.operand, checker)
+                : undefined;
+        return settled === undefined
+            ? foldUnary(
+                  read.operator,
+                  closedGenerationValue(read.operand, checker),
+              )
+            : !settled;
+    }
     if (read.kind === "binary")
         return foldBinary(
             read.operator,
@@ -815,7 +945,7 @@ export function closedGenerationValue(
     if (read.kind === "logical") {
         const left = closedGenerationValue(read.left, checker);
         if (left === UNKNOWN_AT_GENERATION) {
-            const settled = settledTest(read.left, false);
+            const settled = closedEvalTest(read.left, checker);
             if (settled !== undefined) {
                 if (read.operator === "&&")
                     return settled
@@ -837,20 +967,10 @@ export function closedGenerationValue(
         return UNKNOWN_AT_GENERATION;
     }
     if (read.kind === "conditional") {
-        const test = closedGenerationValue(read.test, checker);
-        if (test === UNKNOWN_AT_GENERATION) {
-            const settled = settledTest(read.test, false);
-            return settled === undefined
-                ? UNKNOWN_AT_GENERATION
-                : closedGenerationValue(
-                      settled ? read.then : read.otherwise,
-                      checker,
-                  );
-        }
-        return closedGenerationValue(
-            test ? read.then : read.otherwise,
-            checker,
-        );
+        const test = closedEvalTest(read.test, checker);
+        return test === undefined
+            ? UNKNOWN_AT_GENERATION
+            : closedGenerationValue(test ? read.then : read.otherwise, checker);
     }
     if (read.kind === "array") {
         const out: GenerationValue[] = [];

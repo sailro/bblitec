@@ -11,6 +11,7 @@ import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
     optionalNativeFixtureTools,
+    runGeneratedProgram,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -308,6 +309,7 @@ test("whole pinned scene pack matches bytes, optional contributors and getter or
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 struct Engine { bool use_floating_origin = false; double width = 256, height = 128; };
 struct Fog { double mode, start, end, density; std::array<double,3> color; };
 struct Environment { double lod_generation_scale; bool has_harmonics = false; std::array<float,36> harmonics{}; };
@@ -321,7 +323,8 @@ int main(int argc, char** argv) {
     auto view = ${doubleArray(view)};
     auto world = ${doubleArray(world)};
     auto slab = ${doubleArray(slab)};
-    std::vector<float> data(92);
+    std::vector<float> storage(92);
+    std::span<float> data{storage};
     Engine engine; Scene scene; int camera = 0;
     std::string fail, events; bool mutate_alias = false, contributors = false;
     auto observe = [&](const char* name, const std::array<double,16>& matrix) -> const auto& {
@@ -388,6 +391,158 @@ ${aliasBody}
             allExpected.readUInt32LE(offset),
             `snapshot ${Math.floor(offset / 368)}, lane ${(offset / 4) % 92}`,
         );
+});
+
+test("the backends' scene block holds a scene's fog, clip plane and environment as the pin's does", async (t) => {
+    const native = optionalNativeFixtureTools(false);
+    if (!native) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const { _packSceneUniforms } = await importPinnedModule<{
+        _packSceneUniforms(
+            this: void,
+            data: Float32Array,
+            engine: object,
+            scene: Scene,
+            camera: object,
+            aspect: number,
+        ): void;
+    }>("frame-graph/scene-uniforms-pack.js");
+    const extras = await importPinnedModule<{
+        setFog(this: void, scene: Scene, fog: Fog): void;
+        setClipPlane(this: void, scene: Scene, plane: number[]): void;
+        registerEnvSceneUniforms(this: void, scene: Scene): void;
+    }>("scene/scene-ubo-extras.js");
+    const matrix = (offset: number): Float32Array =>
+        Float32Array.from({ length: 16 }, (_, i) => offset + i / 4);
+    const camera = {
+        worldMatrixVersion: 0,
+        _projFov: 1,
+        fov: 1,
+        _projNear: 1,
+        nearPlane: 1,
+        _projFar: 2,
+        farPlane: 2,
+        _projRev: 0,
+        _vpVer: 0,
+        _vpAspect: 2,
+        _viewVer: 0,
+        _vpCache: matrix(1),
+        _viewCache: matrix(20),
+        worldMatrix: matrix(40),
+    };
+    const scene: Scene = {
+        imageProcessing: {
+            exposure: 1.25,
+            contrast: 0.75,
+            toneMappingEnabled: true,
+        },
+    };
+    const harmonics = Float32Array.from({ length: 36 }, (_, i) =>
+        i % 4 === 3 ? 0 : (i - 18) / 8,
+    );
+    const steps: readonly { pin?: () => void; native?: string }[] = [
+        {},
+        {
+            pin: () => {
+                extras.setFog(scene, {
+                    mode: 3,
+                    start: 0.25,
+                    end: 7.5,
+                    density: 0.5,
+                    color: [0.125, 0.25, 0.375],
+                });
+                extras.setClipPlane(scene, [1, -2, 0.5, 4]);
+            },
+            native: `scene.state->fog_identity = 1;
+    scene.fog_mode = 3.0f; scene.fog_start = 0.25f; scene.fog_end = 7.5f; scene.fog_density = 0.5f;
+    scene.fog_color = {0.125f, 0.25f, 0.375f};
+    scene.clip_plane = {1.0f, -2.0f, 0.5f, 4.0f};`,
+        },
+        {
+            pin: () => {
+                scene._environmentRotation = -0.25;
+                scene._envTextures = {
+                    lodGenerationScale: 0.375,
+                    sphericalHarmonics: harmonics,
+                };
+                extras.registerEnvSceneUniforms(scene);
+            },
+            native: `scene.state->environment_identity = 1;
+    scene.environment.has_irradiance = true;
+    scene.environment.rotation_y = -0.25f;
+    scene.environment.lod_generation_scale = 0.375f;
+    for (std::size_t i = 0; i < 9; ++i) {
+        const auto lane = [&](std::size_t channel) { return (static_cast<float>(i * 4 + channel) - 18.0f) / 8.0f; };
+        scene.environment.spherical_harmonics[i] = {lane(0), lane(1), lane(2)};
+    }`,
+        },
+    ];
+    for (const floatingOrigin of [false, true]) {
+        delete scene.fog;
+        delete scene.clipPlane;
+        delete scene._environmentRotation;
+        delete scene._envTextures;
+        delete scene._sceneUboContributors;
+        const expected = steps.map(({ pin }) => {
+            pin?.();
+            const data = new Float32Array(92);
+            const engine = {
+                useFloatingOrigin: floatingOrigin,
+                canvas: { width: 256, height: 128 },
+            };
+            _packSceneUniforms(data, engine, scene, camera, 2);
+            for (const contributor of scene._sceneUboContributors ?? [])
+                contributor(data, scene);
+            return Array.from(data);
+        });
+        const body = (header: string): string =>
+            header
+                .replace("#pragma once", "")
+                .replace(/#include <bblite\/upstream\/.*\n/g, "");
+        const lanes = (values: Float32Array): string =>
+            `{${Array.from(values, (value) => `static_cast<float>(${value})`).join(", ")}}`;
+        const output = runGeneratedProgram(
+            native,
+            `scene-block-${floatingOrigin ? "floating" : "fixed"}`,
+            `#include <bblite/runtime.hpp>
+#include <cstdio>
+#undef BBLITE_FLOATING_ORIGIN
+#define BBLITE_FLOATING_ORIGIN ${floatingOrigin ? 1 : 0}
+${body(new SceneUboLowerer(new LoweringContext()).packingHeader())}
+namespace bbl::upstream {
+inline std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { return ${lanes(camera._viewCache)}; }
+inline std::array<float, 16> camera_world_matrix(const CameraRecord&) { return ${lanes(camera.worldMatrix)}; }
+}
+${body(readFileSync("native/src/pal_gpu_scene_pack.hpp", "utf8"))}
+using namespace bbl;
+int main() {
+    Engine engine;
+    Scene scene; scene.engine = &engine;
+    scene.environment.exposure = 1.25f;
+    scene.environment.contrast = 0.75f;
+    scene.environment.tone_mapping_enabled = true;
+    const std::array<float, 16> view_projection ${lanes(camera._vpCache)};
+    const auto write = [&] {
+        std::array<float, 92> block{};
+        pal::pack_scene_block(block, scene, CameraRecord{}, view_projection, 256.0, 128.0);
+        for (std::size_t i = 0; i < block.size(); ++i)
+            std::printf(i == 0 ? "%.17g" : " %.17g", block[i]);
+        std::printf("\\n");
+    };
+    ${steps.map((step) => `${step.native ?? ""}\n    write();`).join("\n    ")}
+}
+`,
+        );
+        assert.deepEqual(
+            output
+                .trim()
+                .split(/\r?\n/)
+                .map((line) => line.split(" ").map(Number)),
+            expected,
+        );
+    }
 });
 
 test("scene pack refuses newly reached unknown pin behavior", () => {

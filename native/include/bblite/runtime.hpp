@@ -723,6 +723,8 @@ struct VolumetricFogRecord {
     std::uint32_t volume_mask_count = 0;
     bool selected_lights_enabled = false;
     std::vector<VolumetricFogLightEntry> selected_lights;
+    /** The selection is one directional light, which then is the fog's sun. */
+    bool selected_sun_alone = false;
     bool clustered_lights_enabled = false;
     double clustered_radiance_scale = 1.0;
     bool clustered_falloff_standard = false;
@@ -746,12 +748,13 @@ struct VolumetricFogRecord {
                clustered_lights_enabled || shadow_controls_enabled;
     }
 
+    /** Whether the volume holds light without its phase, applied at integration: its lights are a sun alone. */
     [[nodiscard]] bool phase_free() const noexcept {
-        if (volumes_enabled || clustered_lights_enabled || selected_lights_enabled)
+        if (!uses_selected_lights())
+            return temporal_reprojection;
+        if (volumes_enabled || clustered_lights_enabled)
             return false;
-        if (shadow_controls_enabled)
-            return true;
-        return has_medium_terms() ? true : temporal_reprojection;
+        return selected_lights_enabled ? selected_sun_alone : sun.has_value();
     }
 };
 
@@ -3209,20 +3212,12 @@ struct LightCookieOptions {
     Vec3d right{1.0, 0.0, 0.0};
     Vec3d up{0.0, 1.0, 0.0};
     std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
-    Color3 color{1.0f, 1.0f, 1.0f};
+    Vec3d color{1.0, 1.0, 1.0};
     bool gamma_space = true;
 };
 
-struct LightCookieRecord {
+struct LightCookieRecord : LightCookieOptions {
     LightHandle light{};
-    StoredTexture texture{};
-    Vec3d position{0.0, 0.0, 0.0};
-    Vec3d right{1.0, 0.0, 0.0};
-    Vec3d up{0.0, 1.0, 0.0};
-    std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
-    Color3 color{1.0f, 1.0f, 1.0f};
-    bool gamma_space = true;
-    bool active = true;
 };
 
 struct FogVolumeOptions {
@@ -9185,6 +9180,10 @@ struct SceneState {
     std::shared_ptr<LinearSceneTasks> linear_scene_tasks{};
     RenderTargetHandle linear_present_source{};
     std::vector<LightCookieHandle> light_cookies{};
+    /** The first enabled cookie installed the pin's `scene._lightCookies`, which stays. */
+    bool light_cookies_enabled = false;
+    /** The enables and disables behind the pin's `_structure`. */
+    std::uint64_t light_cookie_structure = 0;
     js::Callback<bool(PbrTransmissionTransaction)> pbr_transmission_transaction;
     float fog_mode = 0.0f;
     float fog_density = 0.0f;
@@ -9643,12 +9642,39 @@ inline TaskHandle create_depth_pyramid_task(Engine& engine, Scene&,
     return append_frame_task(engine, std::move(task));
 }
 
+/** Whether `target` names the swapchain's render target. */
+[[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
+    const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+    return record && record->swapchain;
+}
+
+/**
+ * Whether `scene` draws over what its surface holds: the first pass of its frame
+ * graph that writes the swapchain loads it (`clear: false`).
+ */
+[[nodiscard]] inline bool scene_loads_surface(const Engine& engine, const Scene& scene) {
+    for (const TaskHandle handle : scene.frame_passes()) {
+        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
+        if (task.kind == FrameTaskKind::render && is_swapchain_target(engine, task.render.target))
+            return !task.render.clear;
+        if (task.kind == FrameTaskKind::copy && is_swapchain_target(engine, task.copy.target))
+            return false;
+        if (task.kind == FrameTaskKind::effect && is_swapchain_target(engine, task.effect.target))
+            return !task.effect.clear;
+        if (task.kind == FrameTaskKind::post_process)
+            for (const PostProcessPassOptions& pass : task.post_process.passes)
+                if (is_swapchain_target(engine, pass.output_target))
+                    return !pass.clear;
+    }
+    return false;
+}
+
 /**
  * Visit the registered scenes whose pixels a frame keeps, in
- * rendering-context order, until `visit` answers false. registerScene leaves
- * a scene clearing its surface unless `createOverlayScene` made it, so each
- * surface keeps its last such scene and the overlays after it that are not
- * suspended. Renderers draw the first as their root.
+ * rendering-context order, until `visit` answers false. A registered scene
+ * clears its surface unless `createOverlayScene` made it or its frame graph
+ * loads the surface, so each surface keeps its last clearing scene and those
+ * after it, without the suspended overlays. Renderers draw the first as their root.
  */
 template <class Visit> void visit_composited_scenes(const Engine& engine, Visit visit) {
     const auto scenes = engine.scenes();
@@ -9659,7 +9685,8 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
         const bool cleared =
             std::any_of(std::next(at), scenes.end(), [&](const std::shared_ptr<Scene>& later) {
                 return later && !later->state->overlay_base &&
-                       scene_on_surface(*later, scene->surface_canvas);
+                       scene_on_surface(*later, scene->surface_canvas) &&
+                       !scene_loads_surface(engine, *later);
             });
         if (!cleared && !visit(scene))
             return;
@@ -9684,12 +9711,6 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
         return true;
     });
     return shown;
-}
-
-/** Whether `target` names the swapchain's render target. */
-[[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
-    const RenderTargetRecord* record = handle_find(engine.render_targets, target);
-    return record && record->swapchain;
 }
 
 /**
@@ -11109,7 +11130,7 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
 void dispose_render_target(Engine& engine, RenderTargetHandle handle);
 
-inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options) {
+inline TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
     (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
     RenderTargetOptions output_desc;
     output_desc.samples = 1;
@@ -11123,6 +11144,7 @@ inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options
     options.output_target = create_render_target(engine, output_desc);
     FrameTaskRecord task;
     task.kind = FrameTaskKind::ssr;
+    task.source_scene = scene.state;
     task.ssr = std::move(options);
     return append_frame_task(engine, std::move(task));
 }
@@ -11468,30 +11490,10 @@ inline std::shared_ptr<LinearSceneTasks> split_linear_scene_tasks(Scene& scene, 
     return stages;
 }
 
-inline LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
-                                             LightCookieOptions options) {
-    (void)handle_at(engine.lights, light);
-    LightCookieRecord record;
-    record.light = light;
-    record.texture = std::move(options.texture);
-    record.position = options.position;
-    record.right = options.right;
-    record.up = options.up;
-    record.uv_rect = options.uv_rect;
-    record.color = options.color;
-    record.gamma_space = options.gamma_space;
-    record.active = true;
-    engine.light_cookies.push_back(std::move(record));
-    const LightCookieHandle handle{static_cast<std::uint32_t>(engine.light_cookies.size() - 1)};
-    scene.state->light_cookies.push_back(handle);
-    return handle;
-}
-
-inline void disable_light_cookie(Engine& engine, Scene& scene, LightCookieHandle cookie) {
-    handle_at(engine.light_cookies, cookie).active = false;
-    auto& list = scene.state->light_cookies;
-    list.erase(std::remove(list.begin(), list.end(), cookie), list.end());
-}
+/** Generated from `enableLightCookie` and `disableLightCookie` (`upstream/src/light_cookie.cpp`). */
+LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
+                                      LightCookieOptions options);
+void disable_light_cookie(Scene& scene, LightCookieHandle cookie);
 
 inline js::TypedArray<std::uint8_t>
 create_fog_volume_noise_data(std::uint32_t size, std::uint32_t frequency, std::uint32_t octaves,
@@ -11605,9 +11607,11 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
     rec.has_distance_fade = options.has_distance_fade;
     rec.distance_fade = options.distance_fade;
     if (options.density_mask_texture) {
-        if (const auto* px = std::get_if<PixelsTexture>(&*options.density_mask_texture)) {
-            rec.density_mask_texture = *px;
-        }
+        const auto* const pixels = std::get_if<PixelsTexture>(&*options.density_mask_texture);
+        if (!pixels || !pixels->depth)
+            throw js::NamedError("TypeError", "Fog volume density masks require a 3D texture and "
+                                              "three-component tiling and offset.");
+        rec.density_mask_texture = *pixels;
     }
     rec.density_mask_tiling = options.density_mask_tiling;
     rec.density_mask_offset = options.density_mask_offset;
@@ -11674,6 +11678,7 @@ inline void enable_volumetric_fog_lights(Engine& engine, VolumetricFogHandle fog
     if (record.selected_lights.size() == 1 &&
         record.selected_lights[0].light.value < engine.lights.size() &&
         engine.lights[record.selected_lights[0].light.value].kind == LightKind::directional) {
+        record.selected_sun_alone = true;
         record.sun = record.selected_lights[0].light;
     }
 }

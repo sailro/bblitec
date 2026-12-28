@@ -267,6 +267,7 @@ import {
     preparedKey,
     type PreparedKeyValue,
     preparedOnce,
+    type FogMaskKey,
     preparedSpelling,
     type Reached,
     reachFeature,
@@ -295,7 +296,6 @@ import {
     generationDocument,
     generationValue,
     type GenerationValue,
-    heldValue,
     isGenerationList,
     isGenerationRecord,
     moduleRelativeAssetUrls,
@@ -305,14 +305,18 @@ import {
     objectUrlArgument,
     possibleExpressions,
     possibleObjectFields,
-    programCallee,
     recordLanes,
     UNKNOWN_AT_GENERATION,
     unview,
+    withPathValues,
 } from "./engine.js";
 import type { IrExpression, IrLocal } from "./model.js";
 import { commitRefusals, refuse, trialRefusals } from "./refusal.js";
+import { closedGenerationValue, closedPropertyOf } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
+
+const LIGHT_COOKIE_PARENT_REFUSAL =
+    "enableLightCookie's parent is not supported: a cookie's rectangle is given in world space here.";
 
 /**
  * Extract a named field from a plain object literal or an `object-members`
@@ -341,7 +345,10 @@ function fogOptionField(
  * from `enableVolumetricFog` options, supporting plain fields, conditionals,
  * and conditional spreads like `...(cond ? {} : { densitySource: cond2 ? a : b })`.
  */
-function collectFogDensityChoices(opts: IrExpression): readonly {
+function collectFogDensityChoices(
+    state: ReachState,
+    opts: IrExpression,
+): readonly {
     readonly shader: string | null;
     readonly uniformFloatCount: number;
 }[] {
@@ -367,7 +374,11 @@ function collectFogDensityChoices(opts: IrExpression): readonly {
             addSpec(null, 0);
             return;
         }
-        const resolved = resolveFogDensitySourceSpec(u, false);
+        const resolved = fogShaderSource(
+            state,
+            u,
+            "enableVolumetricFog densitySource",
+        );
         addSpec(resolved.shader, resolved.uniformFloatCount);
     };
     const direct = fogOptionField(opts, "densitySource");
@@ -439,467 +450,85 @@ function fogVariantSelectorCpp(
     return `[&](bool r, bool t, std::uint32_t s, int d, bool hv) -> std::uint32_t { ${cases} return ${fallback}u; }(${rayCpp}, ${temporalCpp}, ${shadowIdxCpp}, ${densityIdxCpp}, ${hasVolumesCpp})`;
 }
 
-type FogConstBinding =
-    | { readonly kind: "value"; readonly value: unknown }
-    | {
-          readonly kind: "expr";
-          readonly expr: IrExpression;
-          readonly env: FogConstEnv;
-      };
-type FogConstEnv = ReadonlyMap<IrLocal, FogConstBinding>;
-
-const FOG_CONST_UNKNOWN = Symbol("fog-const-unknown");
-
-function callSiteFogEnv(state: ReachState): FogConstEnv {
-    const env = new Map<IrLocal, FogConstBinding>();
-    for (const [local, expr] of state.callSiteArgExprs) {
-        env.set(local, { kind: "expr", expr, env: new Map() });
-    }
-    return env;
-}
-
-function isDefinitelyTruthyFogExpr(
-    expr: IrExpression,
-    env: FogConstEnv,
-    depth = 0,
-): boolean {
-    if (depth > 16) return false;
-    const u = unview(expr);
-    if (
-        u.kind === "object" ||
-        u.kind === "object-members" ||
-        u.kind === "array" ||
-        u.kind === "new" ||
-        u.kind === "new-intrinsic"
-    ) {
-        return true;
-    }
-    if (u.kind === "local") {
-        const bound = env.get(u.local);
-        if (bound?.kind === "expr") {
-            return isDefinitelyTruthyFogExpr(bound.expr, bound.env, depth + 1);
-        }
-        const held = heldValue(u);
-        if (held !== u) return isDefinitelyTruthyFogExpr(held, env, depth + 1);
-        return false;
-    }
-    if (u.kind === "property") {
-        const owner = resolveReturnedObjectWithEnv(u.object, env, depth + 1);
-        const field = objectField(owner.expr, u.name);
-        if (field)
-            return isDefinitelyTruthyFogExpr(field, owner.env, depth + 1);
-        return false;
-    }
-    if (u.kind === "conditional") {
-        const t = evalFogConst(u.test, env, depth + 1);
-        if (t !== FOG_CONST_UNKNOWN) {
-            return isDefinitelyTruthyFogExpr(
-                t ? u.then : u.otherwise,
-                env,
-                depth + 1,
-            );
-        }
-        if (isDefinitelyTruthyFogExpr(u.test, env, depth + 1)) {
-            return isDefinitelyTruthyFogExpr(u.then, env, depth + 1);
-        }
-        return false;
-    }
-    if (u.kind === "call") {
-        const callee = programCallee(u);
-        if (callee) {
-            const childEnv = new Map<IrLocal, FogConstBinding>(env);
-            for (let i = 0; i < callee.parameters.length; i++) {
-                const param = callee.parameters[i]!;
-                const arg = u.arguments[i];
-                if (arg && !arg.spread) {
-                    childEnv.set(param.local, {
-                        kind: "expr",
-                        expr: arg.value,
-                        env,
-                    });
-                }
-            }
-            for (const stmt of callee.body.statements) {
-                if (stmt.kind === "declare" && stmt.initializer) {
-                    childEnv.set(stmt.local, {
-                        kind: "expr",
-                        expr: stmt.initializer,
-                        env: new Map(childEnv),
-                    });
-                } else if (stmt.kind === "return" && stmt.value) {
-                    return isDefinitelyTruthyFogExpr(
-                        stmt.value,
-                        childEnv,
-                        depth + 1,
-                    );
-                }
-            }
-        }
-    }
-    return false;
-}
-
-function evalFogConst(
-    expr: IrExpression,
-    env: FogConstEnv = new Map(),
-    depth = 0,
-): unknown {
-    if (depth > 24) return FOG_CONST_UNKNOWN;
-    const u = unview(expr);
-    if (u.kind === "constant") return u.value;
-    if (u.kind === "local") {
-        const bound = env.get(u.local);
-        if (bound) {
-            return bound.kind === "value"
-                ? bound.value
-                : evalFogConst(bound.expr, bound.env, depth + 1);
-        }
-        const gv = generationValue(u);
-        if (gv !== UNKNOWN_AT_GENERATION) return gv;
-        const held = heldValue(u);
-        if (held !== u) return evalFogConst(held, env, depth + 1);
-        return FOG_CONST_UNKNOWN;
-    }
-    if (u.kind === "unary") {
-        const operand = evalFogConst(u.operand, env, depth + 1);
-        if (operand === FOG_CONST_UNKNOWN) {
-            if (
-                u.operator === "!" &&
-                isDefinitelyTruthyFogExpr(u.operand, env, depth + 1)
-            ) {
-                return false;
-            }
-            return FOG_CONST_UNKNOWN;
-        }
-        if (u.operator === "!") return !operand;
-        if (u.operator === "-") return -Number(operand);
-        if (u.operator === "+") return +Number(operand);
-        return FOG_CONST_UNKNOWN;
-    }
-    if (u.kind === "binary") {
-        const left = evalFogConst(u.left, env, depth + 1);
-        const right = evalFogConst(u.right, env, depth + 1);
-        if (left === FOG_CONST_UNKNOWN || right === FOG_CONST_UNKNOWN) {
-            return FOG_CONST_UNKNOWN;
-        }
-        switch (u.operator) {
-            case "+":
-                return typeof left === "string" || typeof right === "string"
-                    ? `${String(left)}${String(right)}`
-                    : Number(left) + Number(right);
-            case "-":
-                return Number(left) - Number(right);
-            case "*":
-                return Number(left) * Number(right);
-            case "/":
-                return Number(left) / Number(right);
-            case "===":
-                return left === right;
-            case "!==":
-                return left !== right;
-            case "==":
-                return left == right;
-            case "!=":
-                return left != right;
-            case "<":
-                return Number(left) < Number(right);
-            case "<=":
-                return Number(left) <= Number(right);
-            case ">":
-                return Number(left) > Number(right);
-            case ">=":
-                return Number(left) >= Number(right);
-            default:
-                return FOG_CONST_UNKNOWN;
-        }
-    }
-    if (u.kind === "logical") {
-        const left = evalFogConst(u.left, env, depth + 1);
-        if (left === FOG_CONST_UNKNOWN) return FOG_CONST_UNKNOWN;
-        if (u.operator === "&&")
-            return left ? evalFogConst(u.right, env, depth + 1) : left;
-        if (u.operator === "||")
-            return left ? left : evalFogConst(u.right, env, depth + 1);
-        if (u.operator === "??")
-            return left !== null && left !== undefined
-                ? left
-                : evalFogConst(u.right, env, depth + 1);
-        return FOG_CONST_UNKNOWN;
-    }
-    if (u.kind === "conditional") {
-        const test = evalFogConst(u.test, env, depth + 1);
-        if (test !== FOG_CONST_UNKNOWN) {
-            return evalFogConst(test ? u.then : u.otherwise, env, depth + 1);
-        }
-        if (isDefinitelyTruthyFogExpr(u.test, env, depth + 1)) {
-            return evalFogConst(u.then, env, depth + 1);
-        }
-        return FOG_CONST_UNKNOWN;
-    }
-    if (u.kind === "template") {
-        let out = u.strings[0] ?? "";
-        for (let i = 0; i < u.values.length; i++) {
-            const v = evalFogConst(u.values[i]!, env, depth + 1);
-            if (v === FOG_CONST_UNKNOWN) return FOG_CONST_UNKNOWN;
-            out += String(v) + (u.strings[i + 1] ?? "");
-        }
-        return out;
-    }
-    if (u.kind === "property") {
-        const gv = generationValue(u);
-        if (gv !== UNKNOWN_AT_GENERATION) return gv;
-        const resolvedOwner = resolveReturnedObjectWithEnv(
-            u.object,
-            env,
-            depth + 1,
+/**
+ * Runs `run` with the parameters of the volumetric-fog helpers walked per
+ * call site at the arguments of that site (`callSiteArgExprs`): their
+ * values, or the expressions generation knows in part.
+ */
+function atFogCallSite<T>(state: ReachState, run: () => T): T {
+    const values = new Map<IrLocal, GenerationValue>();
+    const literals = new Map<IrLocal, IrExpression>();
+    for (const [local, expression] of state.callSiteArgExprs) {
+        const value = withPathValues(
+            values,
+            () => closedGenerationValue(expression, state.checker),
+            literals,
         );
-        const ownerU = unview(resolvedOwner.expr);
-        if (
-            u.name === "length" &&
-            ownerU.kind === "new-intrinsic" &&
-            (ownerU.name === "Float32Array" ||
-                ownerU.name === "Uint32Array" ||
-                ownerU.name === "Int32Array" ||
-                ownerU.name === "Uint8Array") &&
-            ownerU.arguments[0] &&
-            !ownerU.arguments[0].spread
-        ) {
-            return evalFogConst(
-                ownerU.arguments[0].value,
-                resolvedOwner.env,
-                depth + 1,
-            );
-        }
-        const field = objectField(ownerU, u.name);
-        if (field) {
-            return evalFogConst(field, resolvedOwner.env, depth + 1);
-        }
-        if (ownerU.kind === "object") {
-            return undefined;
-        }
-        const ownerVal = evalFogConst(u.object, env, depth + 1);
-        if (
-            ownerVal !== FOG_CONST_UNKNOWN &&
-            ownerVal !== null &&
-            typeof ownerVal === "object"
-        ) {
-            return (ownerVal as Record<string, unknown>)[u.name];
-        }
-        return FOG_CONST_UNKNOWN;
+        if (value === UNKNOWN_AT_GENERATION) literals.set(local, expression);
+        else values.set(local, value);
     }
-    if (u.kind === "call") {
-        if (
-            ((u.callee.kind === "method" && u.callee.name === "toFixed") ||
-                (u.callee.kind === "intrinsic" &&
-                    u.callee.name === "Number.prototype.toFixed")) &&
-            u.callee.receiver &&
-            u.arguments[0] &&
-            !u.arguments[0].spread
-        ) {
-            const receiver = evalFogConst(u.callee.receiver, env, depth + 1);
-            const digits = evalFogConst(u.arguments[0].value, env, depth + 1);
-            if (typeof receiver === "number" && typeof digits === "number") {
-                return receiver.toFixed(digits);
-            }
-        }
-        const callee = programCallee(u);
-        if (callee) {
-            const childEnv = new Map<IrLocal, FogConstBinding>(env);
-            for (let i = 0; i < callee.parameters.length; i++) {
-                const param = callee.parameters[i]!;
-                const arg = u.arguments[i];
-                if (arg && !arg.spread) {
-                    childEnv.set(param.local, {
-                        kind: "expr",
-                        expr: arg.value,
-                        env,
-                    });
-                } else {
-                    childEnv.set(param.local, {
-                        kind: "value",
-                        value: undefined,
-                    });
-                }
-            }
-            for (const stmt of callee.body.statements) {
-                if (stmt.kind === "declare" && stmt.initializer) {
-                    childEnv.set(stmt.local, {
-                        kind: "expr",
-                        expr: stmt.initializer,
-                        env: new Map(childEnv),
-                    });
-                } else if (stmt.kind === "return" && stmt.value) {
-                    return evalFogConst(stmt.value, childEnv, depth + 1);
-                }
-            }
-        }
-        return FOG_CONST_UNKNOWN;
-    }
-    if (u.kind === "object" || u.kind === "object-members") {
-        return {};
-    }
-    const gv = generationValue(u);
-    return gv !== UNKNOWN_AT_GENERATION ? gv : FOG_CONST_UNKNOWN;
+    return withPathValues(values, run, literals);
 }
 
-/** Unwrap locals, property chains on static object literals, or helper calls returning an object literal, preserving call-site parameter bindings. */
-function resolveReturnedObjectWithEnv(
-    expr: IrExpression,
-    env: FogConstEnv = new Map(),
-    depth = 0,
-): { readonly expr: IrExpression; readonly env: FogConstEnv } {
-    let cur = expr;
-    let curEnv = env;
-    const seen = new Set<IrExpression>();
-    while (!seen.has(cur) && depth < 24) {
-        seen.add(cur);
-        depth++;
-        const unwrapped = unview(cur);
-        if (unwrapped.kind === "local") {
-            const bound = curEnv.get(unwrapped.local);
-            if (bound?.kind === "expr") {
-                cur = bound.expr;
-                curEnv = bound.env;
-                continue;
-            }
-        }
-        const u = heldValue(cur);
-        if (u !== cur) {
-            cur = u;
-            continue;
-        }
-        if (u.kind === "property") {
-            const owner = resolveReturnedObjectWithEnv(u.object, curEnv, depth);
-            const field = objectField(owner.expr, u.name);
-            if (field) {
-                cur = field;
-                curEnv = owner.env;
-                continue;
-            }
-            return { expr: u, env: curEnv };
-        }
-        if (u.kind === "call") {
-            const callee = programCallee(u);
-            if (callee) {
-                const childEnv = new Map<IrLocal, FogConstBinding>(curEnv);
-                for (let i = 0; i < callee.parameters.length; i++) {
-                    const param = callee.parameters[i]!;
-                    const arg = u.arguments[i];
-                    if (arg && !arg.spread) {
-                        childEnv.set(param.local, {
-                            kind: "expr",
-                            expr: arg.value,
-                            env: curEnv,
-                        });
-                    } else {
-                        childEnv.set(param.local, {
-                            kind: "value",
-                            value: undefined,
-                        });
-                    }
-                }
-                for (const stmt of callee.body.statements) {
-                    if (stmt.kind === "declare" && stmt.initializer) {
-                        childEnv.set(stmt.local, {
-                            kind: "expr",
-                            expr: stmt.initializer,
-                            env: new Map(childEnv),
-                        });
-                    } else if (stmt.kind === "return" && stmt.value) {
-                        cur = stmt.value;
-                        curEnv = childEnv;
-                        break;
-                    }
-                }
-                if (cur !== u) continue;
-            }
-        }
-        return { expr: u, env: curEnv };
-    }
-    return { expr: cur, env: curEnv };
+/** The value of `name` of the fog options object `source`, where it has one; refuses one generation does not know. */
+function fogField<T>(
+    state: ReachState,
+    source: IrExpression,
+    name: string,
+    is: (value: GenerationValue) => value is T & GenerationValue,
+    label: string,
+    kind: string,
+): T | undefined {
+    const value = atFogCallSite(state, () =>
+        closedPropertyOf(source, name, state.checker),
+    );
+    if (value === undefined) return undefined;
+    if (value === UNKNOWN_AT_GENERATION || !is(value))
+        return refuse(source.node, `${label} must fold to a constant ${kind}.`);
+    return value;
 }
 
-/** Unwrap locals, property chains on static object literals, or helper calls returning an object literal. */
-function resolveReturnedObject(expr: IrExpression): IrExpression {
-    return resolveReturnedObjectWithEnv(expr).expr;
-}
+const isString = (value: GenerationValue): value is string =>
+    typeof value === "string";
+const isNumber = (value: GenerationValue): value is number =>
+    typeof value === "number";
+const isBoolean = (value: GenerationValue): value is boolean =>
+    typeof value === "boolean";
+const isStringList = (
+    value: GenerationValue,
+): value is readonly string[] & GenerationValue =>
+    isGenerationList(value) && value.every(isString);
 
-function resolveFogDensitySourceSpec(
-    dsField: IrExpression,
-    requireFunctionName: boolean,
-): {
-    readonly shader: string;
-    readonly functionName?: string;
-    readonly includes?: readonly string[];
-    readonly uniformFloatCount: number;
-} {
-    const knownDs = generationValue(dsField);
-    if (
-        isGenerationRecord(knownDs) &&
-        typeof knownDs.shader === "string" &&
-        (!requireFunctionName || typeof knownDs.functionName === "string")
-    ) {
-        const includes = Array.isArray(knownDs.includes)
-            ? knownDs.includes.filter((x): x is string => typeof x === "string")
-            : undefined;
-        return {
-            shader: knownDs.shader,
-            ...(typeof knownDs.functionName === "string"
-                ? { functionName: knownDs.functionName }
-                : {}),
-            ...(includes && includes.length > 0 ? { includes } : {}),
-            uniformFloatCount:
-                typeof knownDs.uniformFloatCount === "number"
-                    ? knownDs.uniformFloatCount
-                    : 0,
-        };
-    }
-    const { expr: obj, env } = resolveReturnedObjectWithEnv(dsField);
-    const shF = objectField(obj, "shader");
-    const fnF = objectField(obj, "functionName");
-    const incF = objectField(obj, "includes");
-    const ufcF = objectField(obj, "uniformFloatCount");
-    const shRaw = shF && generationValue(shF);
-    const shV =
-        typeof shRaw === "string"
-            ? shRaw
-            : shF
-              ? evalFogConst(shF, env)
-              : undefined;
-    const fnRaw = fnF && generationValue(fnF);
-    const fnV =
-        typeof fnRaw === "string"
-            ? fnRaw
-            : fnF
-              ? evalFogConst(fnF, env)
-              : undefined;
-    if (
-        typeof shV !== "string" ||
-        (requireFunctionName && typeof fnV !== "string")
-    ) {
-        refuse(
-            dsField.node,
-            requireFunctionName
-                ? "createFogVolume densitySource requires constant shader and functionName."
-                : "enableVolumetricFog densitySource.shader must fold to a constant WGSL string.",
-        );
-    }
-    const incV = incF && generationValue(incF);
-    const includes = Array.isArray(incV)
-        ? incV.filter((x): x is string => typeof x === "string")
-        : undefined;
-    const ufcRaw = ufcF && generationValue(ufcF);
-    const ufcV =
-        typeof ufcRaw === "number"
-            ? ufcRaw
-            : ufcF
-              ? evalFogConst(ufcF, env)
-              : undefined;
+/** The WGSL and the uniform float count of a fog shader source (`densitySource`, a colour or emission field). */
+function fogShaderSource(
+    state: ReachState,
+    source: IrExpression,
+    label: string,
+): { readonly shader: string; readonly uniformFloatCount: number } {
+    const shader = `${label}.shader`;
     return {
-        shader: shV,
-        ...(typeof fnV === "string" ? { functionName: fnV } : {}),
-        ...(includes && includes.length > 0 ? { includes } : {}),
-        uniformFloatCount: typeof ufcV === "number" ? ufcV : 0,
+        shader:
+            fogField(
+                state,
+                source,
+                "shader",
+                isString,
+                shader,
+                "WGSL string",
+            ) ??
+            refuse(
+                source.node,
+                `${shader} must fold to a constant WGSL string.`,
+            ),
+        uniformFloatCount:
+            fogField(
+                state,
+                source,
+                "uniformFloatCount",
+                isNumber,
+                `${label}.uniformFloatCount`,
+                "number",
+            ) ?? 0,
     };
 }
 
@@ -5181,8 +4810,12 @@ export function reachRenderOperation(
                                 envCubeCpp = ef.cpp;
                             } else if (ef.handle === "gpu-environment") {
                                 useSceneEnvCpp = "true";
-                            } else if (ef.asHandle?.("cube-texture")) {
-                                envCubeCpp = ef.asHandle("cube-texture")!;
+                            } else {
+                                envCubeCpp =
+                                    ef.asHandle?.("cube-texture") ??
+                                    bag.fail(
+                                        "createScreenSpaceReflectionTask requires environment to be a cube texture or a loaded environment.",
+                                    );
                             }
                         }
                         return (
@@ -5357,7 +4990,7 @@ export function reachRenderOperation(
             const opts =
                 argument(call, 2) ??
                 refuse(call.node, "enableVolumetricFog takes its options.");
-            const densityChoices = collectFogDensityChoices(opts);
+            const densityChoices = collectFogDensityChoices(state, opts);
             const singleDensity =
                 densityChoices.length === 1 ? densityChoices[0]! : undefined;
             const densitySourceField = fogOptionField(opts, "densitySource");
@@ -5377,46 +5010,36 @@ export function reachRenderOperation(
                 exponent: 2,
             };
             if (depthMapField) {
-                const knownDm = generationValue(depthMapField);
-                if (
-                    isGenerationRecord(knownDm) &&
-                    (knownDm.kind === "linear" ||
-                        knownDm.kind === "log" ||
-                        knownDm.kind === "power")
-                ) {
-                    depthMapping = {
-                        kind: knownDm.kind,
-                        ...(typeof knownDm.exponent === "number"
-                            ? { exponent: knownDm.exponent }
-                            : {}),
-                        ...(typeof knownDm.offset === "number"
-                            ? { offset: knownDm.offset }
-                            : {}),
-                    };
-                } else {
-                    const obj = resolveReturnedObject(depthMapField);
-                    const kindF = objectField(obj, "kind");
-                    const expF = objectField(obj, "exponent");
-                    const offF = objectField(obj, "offset");
-                    const kindV = kindF && generationValue(kindF);
-                    if (
-                        kindV !== "linear" &&
-                        kindV !== "log" &&
-                        kindV !== "power"
-                    ) {
-                        refuse(
-                            depthMapField.node,
-                            "enableVolumetricFog depthMapping must fold to a constant { kind: 'linear' | 'log' | 'power' }.",
-                        );
-                    }
-                    const expV = expF && generationValue(expF);
-                    const offV = offF && generationValue(offF);
-                    depthMapping = {
-                        kind: kindV,
-                        ...(typeof expV === "number" ? { exponent: expV } : {}),
-                        ...(typeof offV === "number" ? { offset: offV } : {}),
-                    };
-                }
+                const label = "enableVolumetricFog depthMapping";
+                const field = (name: string) =>
+                    fogField(
+                        state,
+                        depthMapField,
+                        name,
+                        isNumber,
+                        `${label}.${name}`,
+                        "number",
+                    );
+                const kind = fogField(
+                    state,
+                    depthMapField,
+                    "kind",
+                    isString,
+                    `${label}.kind`,
+                    "string",
+                );
+                if (kind !== "linear" && kind !== "log" && kind !== "power")
+                    refuse(
+                        depthMapField.node,
+                        `${label} must fold to a constant { kind: 'linear' | 'log' | 'power' }.`,
+                    );
+                const exponent = field("exponent");
+                const offset = field("offset");
+                depthMapping = {
+                    kind,
+                    ...(exponent === undefined ? {} : { exponent }),
+                    ...(offset === undefined ? {} : { offset }),
+                };
                 state.consumedOptions.add(depthMapField);
             }
             const rayDistField = fogOptionField(opts, "rayDistanceSampling");
@@ -5710,44 +5333,11 @@ export function reachRenderOperation(
                 argument(call, 1) ??
                 refuse(call.node, `${name} takes its field options.`);
             const isColor = name === "enableVolumetricFogColorField";
-            let shader: string | undefined;
-            let uniformFloatCount = 0;
-            const knownField = generationValue(fieldArg);
-            if (isGenerationRecord(knownField)) {
-                if (typeof knownField.shader === "string")
-                    shader = knownField.shader;
-                if (typeof knownField.uniformFloatCount === "number")
-                    uniformFloatCount = knownField.uniformFloatCount;
-            } else {
-                const { expr: obj, env } = resolveReturnedObjectWithEnv(
-                    fieldArg,
-                    callSiteFogEnv(state),
-                );
-                const shF = objectField(obj, "shader");
-                const shRaw = shF && generationValue(shF);
-                const shV =
-                    typeof shRaw === "string"
-                        ? shRaw
-                        : shF
-                          ? evalFogConst(shF, env)
-                          : undefined;
-                if (typeof shV === "string") shader = shV;
-                const ufcF = objectField(obj, "uniformFloatCount");
-                const ufcRaw = ufcF && generationValue(ufcF);
-                const ufcV =
-                    typeof ufcRaw === "number"
-                        ? ufcRaw
-                        : ufcF
-                          ? evalFogConst(ufcF, env)
-                          : undefined;
-                if (typeof ufcV === "number") uniformFloatCount = ufcV;
-            }
-            if (!shader) {
-                refuse(
-                    fieldArg.node,
-                    `${name} field.shader must fold to a constant WGSL string.`,
-                );
-            }
+            const { shader, uniformFloatCount } = fogShaderSource(
+                state,
+                fieldArg,
+                `${name} field`,
+            );
             if (uniformFloatCount === 0) {
                 state.consumedOptions.add(fieldArg);
             }
@@ -5949,18 +5539,17 @@ export function reachRenderOperation(
             }
             fogArg.builder.selfShadow = true;
             const opts = argument(call, 1);
-            const surfacesField = opts && objectField(opts, "surfaces");
-            const surfacesRaw =
-                surfacesField !== undefined
-                    ? generationValue(surfacesField)
-                    : undefined;
-            const surfacesVal =
-                typeof surfacesRaw === "boolean"
-                    ? surfacesRaw
-                    : surfacesField !== undefined
-                      ? evalFogConst(surfacesField, callSiteFogEnv(state))
-                      : false;
-            const surfaces = surfacesVal === true;
+            const surfaces =
+                (opts &&
+                    fogField(
+                        state,
+                        opts,
+                        "surfaces",
+                        isBoolean,
+                        `${name} surfaces`,
+                        "boolean",
+                    )) ??
+                false;
             if (surfaces) {
                 state.sceneManifest.recordVolumetricFogSelfShadowSurfaces();
             }
@@ -6068,16 +5657,14 @@ export function reachRenderOperation(
                 argument(call, 0) ??
                 refuse(call.node, "createFogVolume takes its options.");
             const maskField = finalObjectField(opts, "densityMask");
-            let maskKey: Reached | string | undefined;
+            let maskKey: FogMaskKey | undefined;
             if (maskField) {
                 const texField = finalObjectField(maskField, "texture");
                 const texRead = texField && unview(texField);
-                if (texRead?.kind === "local") {
-                    maskKey =
-                        state.values.get(texRead.local) ?? texRead.local.name;
-                } else if (texField) {
-                    maskKey = `mask@${texField.node.pos}`;
-                }
+                maskKey =
+                    texRead?.kind === "local"
+                        ? (state.values.get(texRead.local) ?? texRead.local)
+                        : texRead;
             }
             const dsField = finalObjectField(opts, "densitySource");
             let densitySource:
@@ -6089,14 +5676,32 @@ export function reachRenderOperation(
                   }
                 | undefined;
             if (dsField) {
-                const resolved = resolveFogDensitySourceSpec(dsField, true);
+                const label = "createFogVolume densitySource";
+                const functionName = fogField(
+                    state,
+                    dsField,
+                    "functionName",
+                    isString,
+                    `${label}.functionName`,
+                    "string",
+                );
+                if (functionName === undefined)
+                    refuse(
+                        dsField.node,
+                        `${label} requires a constant functionName.`,
+                    );
+                const includes = fogField(
+                    state,
+                    dsField,
+                    "includes",
+                    isStringList,
+                    `${label}.includes`,
+                    "list of WGSL strings",
+                );
                 densitySource = {
-                    shader: resolved.shader,
-                    functionName: resolved.functionName!,
-                    ...(resolved.includes
-                        ? { includes: resolved.includes }
-                        : {}),
-                    uniformFloatCount: resolved.uniformFloatCount,
+                    ...fogShaderSource(state, dsField, label),
+                    functionName,
+                    ...(includes?.length ? { includes } : {}),
                 };
                 if (densitySource.uniformFloatCount === 0) {
                     state.consumedOptions.add(dsField);
@@ -6293,7 +5898,7 @@ export function reachRenderOperation(
                     "enableVolumetricFogVolumes requires an array literal of known FogVolume handles.",
                 );
             }
-            const masks = new Set<Reached | string>();
+            const masks = new Set<FogMaskKey>();
             const sources: {
                 shader: string;
                 functionName: string;
@@ -6688,6 +6293,13 @@ export function reachRenderOperation(
             } else {
                 state.hasUnknownLightCookieScene = true;
             }
+            const options = argument(call, 2);
+            const parent = options && fogOptionField(options, "parent");
+            if (parent) {
+                const known = generationValue(parent);
+                if (known !== null && known !== undefined)
+                    refuse(parent.node, LIGHT_COOKIE_PARENT_REFUSAL);
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -6707,15 +6319,15 @@ export function reachRenderOperation(
                             `return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(v, "0")), bbl::ir::to_number(bbl::ir::get(v, "1")), bbl::ir::to_number(bbl::ir::get(v, "2"))}; }; ` +
                             `const auto tex = bbl::ir::get(b, "texture"); ` +
                             `if (const auto th = bbl::ir::engine_handle_if<bbl::StoredTexture>(tex)) o.texture = *th; ` +
+                            `else throw std::runtime_error("enableLightCookie's texture is not a texture this engine holds."); ` +
                             `o.position = read_v3(bbl::ir::get(b, "position"), o.position); ` +
                             `o.right = read_v3(bbl::ir::get(b, "right"), o.right); ` +
                             `o.up = read_v3(bbl::ir::get(b, "up"), o.up); ` +
                             `const auto uv = bbl::ir::get(b, "uvRect"); ` +
                             `if (!bbl::ir::is_nullish(uv)) { ` +
                             `o.uv_rect = {bbl::ir::to_number(bbl::ir::get(uv, "0")), bbl::ir::to_number(bbl::ir::get(uv, "1")), bbl::ir::to_number(bbl::ir::get(uv, "2")), bbl::ir::to_number(bbl::ir::get(uv, "3"))}; } ` +
-                            `const auto col = bbl::ir::get(b, "color"); ` +
-                            `if (!bbl::ir::is_nullish(col)) { ` +
-                            `o.color = bbl::Color3{static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "0"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "1"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "2")))}; } ` +
+                            `o.color = read_v3(bbl::ir::get(b, "color"), o.color); ` +
+                            `if (!bbl::ir::is_nullish(bbl::ir::get(b, "parent"))) throw std::runtime_error(${stringLiteral(LIGHT_COOKIE_PARENT_REFUSAL)}); ` +
                             `const auto gs = bbl::ir::get(b, "gammaSpace"); ` +
                             `if (!gs.is<bbl::ir::Undefined>()) o.gamma_space = bbl::ir::truthy(gs); ` +
                             `return o; }())`

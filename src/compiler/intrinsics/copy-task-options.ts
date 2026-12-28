@@ -10,6 +10,7 @@ import { stringLiteral } from "../../cpp-literals.js";
 import {
     type TaskDescriptor,
     type TaskSpellings,
+    viewportCpp,
 } from "./post-process-options.js";
 
 const COPY_TASK_OPTIONS = [
@@ -73,17 +74,12 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
         hasViewport,
         owning,
         cpp: (spellings) => {
-            const viewport = hasViewport
-                ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
-                      .map((field) => spellings.number("viewport", field))
-                      .join(", ")}}`
-                : "bbl::NormalizedViewport{}";
             return (
                 `bbl::CopyTaskOptions{${computed ? spellings.string("name", name) : stringLiteral(name)}, ` +
                 `${spellings.texture("sourceTexture", "copied")}, ` +
                 `${spellings.target("targetTexture")}, ` +
                 `${spellings.target("resolveTexture")}, ` +
-                `${hasViewport ? "true" : "false"}, ${viewport}}`
+                `${viewportCpp(hasViewport, spellings)}}`
             );
         },
     };

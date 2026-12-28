@@ -33,7 +33,8 @@ const overlayRefusals = {
 /**
  * registerScene's overlay hook, the pinned shape of the runtime's
  * composition (runtime.hpp `composited_scenes`): registerScene leaves every
- * scene clearing its surface unless `createOverlayScene` made it. Asserted
+ * scene that `createOverlayScene` did not make to its own frame graph, whose
+ * default render task clears the surface. Asserted
  * for every program, since both renderers draw that composition whether or
  * not one builds an overlay.
  */

@@ -172,6 +172,16 @@ inline std::array<float, 16> light_world_matrix(const LightRecord& light) {
     return narrow_mat4(world);
 }
 
+// The same world at the composition's own double width, for floating origin,
+// which subtracts an eye before narrowing. A parent's world is read as stored.
+inline std::array<double, 16> light_world_matrix_f64(const LightRecord& light) {
+    const auto local = trs_local_matrix(light);
+    if (!light.parent_world_matrix) return local;
+    std::array<double, 16> world{};
+    mat4_multiply_into_f64(world, 0, light.parent_world_matrix(), 0, local, 0);
+    return world;
+}
+
 inline bool outer_transform_is_identity(const MeshRecord& mesh) {
     const auto& position = mesh.outer_position;
     const auto& scale = mesh.outer_scaling;

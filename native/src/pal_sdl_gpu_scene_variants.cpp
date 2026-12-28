@@ -69,6 +69,165 @@ Uint32 fill_variant_vertex_buffers(
 }
 #endif
 
+#if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_MATERIALS
+/** What a draw asks of its variant's pipeline, whichever family composed the variant. */
+struct VariantPipelineState {
+    upstream::RenderPipelineKind kind;
+    /** A caster pass renders standard-Z into the generator's own `depth32float` map. */
+    bool shadow_pass = false;
+    /** The ESM generator whose map the pass writes: its recorded row is the colour format. */
+    std::uint32_t esm_shadow_index = invalid_handle;
+    /** The task an MRT variant draws in. The variant is composed for that task alone, so a
+     *  pipeline keyed by the variant may hold the task's targets. */
+    const FrameTaskRecord* geometry_task = nullptr;
+    std::optional<SDL_GPUSampleCount> task_samples = std::nullopt;
+    std::optional<ShaderTaskTarget> target = std::nullopt;
+    bool alpha_to_coverage = false;
+};
+
+/** What a family composed for one variant. */
+struct VariantStages {
+    std::string vertex;
+    std::string fragment;
+    PinnedStageSlots vertex_slots;
+    PinnedStageSlots fragment_slots;
+    std::vector<SDL_GPUVertexAttribute> attributes;
+    /** Of an MRT variant: how many targets its fragment writes. */
+    std::size_t color_target_count = 0;
+    /** The view writes depth only. */
+    bool no_color_output = false;
+    /** The view is compiled at the pin's alpha mode 0, whatever its kind blends. */
+    bool opaque_view = false;
+};
+
+/** A variant's own inputs, by the pin's names, where this backend's vertex carries them. */
+template <class Row>
+std::vector<SDL_GPUVertexAttribute> variant_attributes(std::span<const Row> rows,
+                                                       const char* family) {
+    std::vector<SDL_GPUVertexAttribute> attributes;
+    attributes.reserve(rows.size());
+    for (const Row& row : rows) {
+        if (!append_variant_attribute(row.name, row.location, attributes)) {
+            gpu_error((std::string(family) + " variant declares an unmapped vertex input '" +
+                       std::string(row.name) + "'.")
+                          .c_str());
+        }
+    }
+    return attributes;
+}
+
+/** Nothing to record about a pipeline just built. */
+struct NoPipelineReceipt {
+    void operator()(SDL_GPUGraphicsPipeline*, const SDL_GPUGraphicsPipelineCreateInfo&) const {}
+};
+
+/**
+ * The pipeline every material family draws a composed variant through. `stages` describes the
+ * variant, under the cache's lock and only when no pipeline is cached for it; `built` receives
+ * a pipeline that joined the cache, under the same lock.
+ */
+template <class Fast, class Stages, class Built = NoPipelineReceipt>
+SDL_GPUGraphicsPipeline*
+variant_pipeline(GpuState& state, std::map<SdlVariantPipelineKey, OwnedSdlPipeline>& cache,
+                 Fast& render_thread_cache, std::size_t variant, std::size_t variant_count,
+                 const VariantPipelineState& draw, const char* family, Stages&& stages,
+                 Built&& built = {}) {
+    const auto color_format = draw.target ? draw.target->color : state.frame_color_format;
+    const auto depth_format =
+        draw.target ? draw.target->depth
+                    : (draw.shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
+    const SdlVariantPipelineKey key{
+        pal::variant_pipeline_key(
+            pal::esm_keyed_variant(variant, variant_count, draw.esm_shadow_index), draw.kind,
+            {draw.shadow_pass, draw.alpha_to_coverage}),
+        draw.target ? draw.target->samples : draw.task_samples.value_or(state.sample_count),
+        color_format, depth_format, pass_depth_compare_op(draw.shadow_pass, draw.target)};
+    const bool render_thread = !bbl::pal::detail::on_native_worker;
+    if (render_thread) {
+        if (const auto fast = render_thread_cache.find(key); fast != render_thread_cache.end())
+            return fast->second;
+    }
+    VariantStages composed;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        if (const auto existing = cache.find(key); existing != cache.end()) {
+            SDL_GPUGraphicsPipeline* result = existing->second.get();
+            if (render_thread)
+                render_thread_cache.emplace(key, result);
+            return result;
+        }
+        composed = stages();
+    }
+    auto vertex_shader = load_shader(state.device, composed.vertex, SDL_GPU_SHADERSTAGE_VERTEX,
+                                     composed.vertex_slots);
+    auto fragment_shader = load_shader(state.device, composed.fragment,
+                                       SDL_GPU_SHADERSTAGE_FRAGMENT, composed.fragment_slots);
+
+    // The kind carries the fixed-function state, decoded once for both
+    // backends: a mirrored node's clockwise winding is part of it.
+    const RenderPipelineKindTraits traits = pipeline_kind_traits(draw.kind);
+    const bool transparent = traits.transparent && !composed.opaque_view;
+    SDL_GPUColorTargetDescription color_target{};
+    color_target.format = color_format;
+#if BBLITE_SHADOWS_ESM
+    if (draw.esm_shadow_index != invalid_handle)
+        color_target.format = esm_caster_color_format(draw.esm_shadow_index);
+#endif
+    if (transparent)
+        color_target.blend_state = blend_state_from(transparent_blend);
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vertex_shader.get();
+    info.fragment_shader = fragment_shader.get();
+    std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
+    const Uint32 vertex_buffer_count =
+        fill_variant_vertex_buffers(composed.attributes, vertex_buffers);
+    info.vertex_input_state = SDL_GPUVertexInputState{
+        vertex_buffers.data(),
+        vertex_buffer_count,
+        composed.attributes.data(),
+        static_cast<Uint32>(composed.attributes.size()),
+    };
+    info.primitive_type = gpu_primitive_type(traits.topology);
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = gpu_cull_mode(traits.cull);
+    info.rasterizer_state.front_face = gpu_front_face(traits.clockwise_front_face);
+    info.rasterizer_state.enable_depth_clip = true;
+    apply_pass_depth_state(info, state, draw.shadow_pass, draw.task_samples, draw.target);
+    // The pin's pipeline owners enable coverage for a flagged material on a
+    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
+    info.multisample_state.enable_alpha_to_coverage = alpha_to_coverage_enabled(
+        draw.alpha_to_coverage, gpu_sample_count_value(info.multisample_state.sample_count));
+    // A depth-only view writes depth whatever the material's own alpha would have said.
+    info.depth_stencil_state.enable_depth_write =
+        (composed.no_color_output || !transparent) && info.target_info.has_depth_stencil_target;
+    info.target_info.color_target_descriptions = composed.no_color_output ? nullptr : &color_target;
+    info.target_info.num_color_targets = composed.no_color_output ? 0 : 1;
+#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_GEOMETRY_VARIANTS > 0
+    std::vector<SDL_GPUColorTargetDescription> geometry_targets;
+    if (draw.geometry_task) {
+        apply_geometry_color_targets(info, geometry_targets, state, *draw.geometry_task,
+                                     composed.color_target_count, family,
+                                     transparent ? &color_target.blend_state : nullptr);
+    }
+#endif
+    OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info),
+                              {state.device}};
+    if (!pipeline)
+        gpu_error(("SDL_CreateGPUGraphicsPipeline " + std::string(family) + " variant").c_str());
+    SDL_GPUGraphicsPipeline* result = nullptr;
+    {
+        std::lock_guard lock(*state.pipeline_cache_mutex);
+        const auto [entry, inserted] = cache.emplace(key, std::move(pipeline));
+        result = entry->second.get();
+        if (inserted)
+            built(result, info);
+    }
+    if (render_thread)
+        render_thread_cache.emplace(key, result);
+    return result;
+}
+#endif
+
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_MATERIALS && BBLITE_SHADOW_RECEIVERS
 const upstream::PinnedShadowBinding*
 shadow_row_for(std::span<const upstream::PinnedShadowBinding> rows, const std::string& name) {
@@ -501,8 +660,8 @@ GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots
 } // namespace
 
 PinnedResource
-pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& name,
-                    [[maybe_unused]] std::size_t variant,
+pinned_resource_for(GpuState& state, [[maybe_unused]] const Scene& scene, const GpuMesh& mesh,
+                    const std::string& name, [[maybe_unused]] std::size_t variant,
                     // Which stage's texture list the name came from, and its index there:
                     // the pair that makes the group-2 fallback below a cached-row index.
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
@@ -597,7 +756,7 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
 #endif
 #if BBLITE_LIGHT_COOKIES
     case K::light_cookie: {
-        const auto [tex, samp] = light_cookie_active_texture(state);
+        const auto [tex, samp] = light_cookie_texture(state, scene);
         return {tex, samp};
     }
 #endif
@@ -722,126 +881,26 @@ pinned_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPi
                         std::uint32_t esm_shadow_index,
                         std::optional<SDL_GPUSampleCount> task_samples,
                         std::optional<ShaderTaskTarget> target, bool alpha_to_coverage) {
-    const std::size_t variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(variant, upstream::pbr_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, alpha_to_coverage});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format =
-        target ? target->depth
-               : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
-    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
-    const auto key = std::make_tuple(
-        variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format, compare_op);
-    const bool render_thread = !bbl::pal::detail::on_native_worker;
-    if (render_thread) {
-        if (const auto fast = state.pinned_pipelines_rt.find(key);
-            fast != state.pinned_pipelines_rt.end()) {
-            return fast->second;
-        }
-    }
-    PinnedStageSlots vertex_slots;
-    PinnedStageSlots fragment_slots;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        const auto existing = state.pinned_pipelines.find(key);
-        if (existing != state.pinned_pipelines.end()) {
-            SDL_GPUGraphicsPipeline* result = existing->second.get();
-            if (render_thread)
-                state.pinned_pipelines_rt.emplace(key, result);
-            return result;
-        }
-        ensure_pinned_slots(state, variant);
-        vertex_slots = state.pinned_vertex_slots[variant];
-        fragment_slots = state.pinned_fragment_slots[variant];
-    }
-    const upstream::PbrVariantEntry& entry = upstream::pbr_variants[variant];
-    const std::string vertex_name = pinned_stage_name(entry.vertex_shader);
-    const std::string fragment_name = pinned_stage_name(entry.fragment_shader);
-    auto vertex_shader =
-        load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
-    auto fragment_shader =
-        load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
-
-    // The variant's own inputs, at the locations it declares them. The names are
-    // the pin's; where each sits in our vertex is this backend's.
-    std::vector<SDL_GPUVertexAttribute> attributes;
-    attributes.reserve(entry.attribute_count);
-    for (std::size_t index = 0; index < entry.attribute_count; ++index) {
-        const upstream::PbrVariantAttribute& input =
-            upstream::pbr_variant_attributes[entry.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, attributes)) {
-            gpu_error(("pinned variant declares an unmapped vertex input '" +
-                       std::string(input.name) + "'.")
-                          .c_str());
-        }
-    }
-
-    // The kind carries the fixed-function state, decoded once for both
-    // backends (`pipeline_kind_traits`). Reading it here rather than
-    // restating per-draw booleans is what keeps a mirrored node's
-    // clockwise winding from being lost.
-    const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    const bool transparent = traits.transparent;
-    SDL_GPUColorTargetDescription color_target{};
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    // An ESM caster variant draws into ONE generator's map, whose recorded
-    // row is the format its PSO must declare.
-    if (esm_shadow_index != invalid_handle) {
-        color_target.format = esm_caster_color_format(esm_shadow_index);
-    }
-#endif
-    if (transparent) {
-        color_target.blend_state = blend_state_from(transparent_blend);
-    }
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
-    const Uint32 vertex_buffer_count = fill_variant_vertex_buffers(attributes, vertex_buffers);
-    info.vertex_input_state = SDL_GPUVertexInputState{
-        vertex_buffers.data(),
-        vertex_buffer_count,
-        attributes.data(),
-        static_cast<Uint32>(attributes.size()),
-    };
-    info.primitive_type = gpu_primitive_type(traits.topology);
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = gpu_cull_mode(traits.cull);
-    info.rasterizer_state.front_face = gpu_front_face(traits.clockwise_front_face);
-    info.rasterizer_state.enable_depth_clip = true;
-    apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
-    // The pin's pipeline owners enable coverage for a flagged material on a
-    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    info.multisample_state.enable_alpha_to_coverage = alpha_to_coverage_enabled(
-        alpha_to_coverage, gpu_sample_count_value(info.multisample_state.sample_count));
-    info.depth_stencil_state.enable_depth_write = entry.no_color_output || !transparent;
-    info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
-    // A depth-only view's fragment writes no colour target, and the pass it
-    // draws in carries none either.
-    info.target_info.color_target_descriptions = entry.no_color_output ? nullptr : &color_target;
-    info.target_info.num_color_targets = entry.no_color_output ? 0 : 1;
-    // A geometry-output MRT variant draws into its task's own attachments,
-    // through the builder all three families share.
-    std::vector<SDL_GPUColorTargetDescription> geometry_targets;
-    if (geometry_task) {
-        apply_geometry_color_targets(info, geometry_targets, state, *geometry_task,
-                                     entry.color_target_count, "pinned",
-                                     transparent ? &color_target.blend_state : nullptr);
-    }
-    OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info),
-                              {state.device}};
-    if (!pipeline)
-        gpu_error("SDL_CreateGPUGraphicsPipeline pinned variant");
-    SDL_GPUGraphicsPipeline* result = nullptr;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        result = state.pinned_pipelines.emplace(key, std::move(pipeline)).first->second.get();
-    }
-    if (render_thread)
-        state.pinned_pipelines_rt.emplace(key, result);
-    return result;
+    return variant_pipeline(state, state.pinned_pipelines, state.pinned_pipelines_rt, variant,
+                            upstream::pbr_variants.size(),
+                            {kind, shadow_pass, esm_shadow_index, geometry_task, task_samples,
+                             target, alpha_to_coverage},
+                            "pinned", [&] {
+                                ensure_pinned_slots(state, variant);
+                                const auto& entry = upstream::pbr_variants[variant];
+                                return VariantStages{
+                                    .vertex = pinned_stage_name(entry.vertex_shader),
+                                    .fragment = pinned_stage_name(entry.fragment_shader),
+                                    .vertex_slots = state.pinned_vertex_slots[variant],
+                                    .fragment_slots = state.pinned_fragment_slots[variant],
+                                    .attributes = variant_attributes(
+                                        std::span(upstream::pbr_variant_attributes)
+                                            .subspan(entry.first_attribute, entry.attribute_count),
+                                        "pinned"),
+                                    .color_target_count = entry.color_target_count,
+                                    .no_color_output = entry.no_color_output,
+                                };
+                            });
 }
 #endif
 
@@ -1305,7 +1364,7 @@ void draw_pinned_variant(
 #endif
 #if BBLITE_LIGHT_COOKIES
         case K::light_cookies: {
-            const auto bytes = light_cookie_active_uniform_bytes(state);
+            const auto bytes = light_cookie_uniform_bytes(state, scene);
             return {bytes.data(), bytes.size()};
         }
 #endif
@@ -1363,16 +1422,16 @@ void draw_pinned_variant(
     const PinnedStageSlots& pinned_vertex = state.pinned_vertex_slots[pinned_variant];
     const PinnedStageSlots& pinned_fragment = state.pinned_fragment_slots[pinned_variant];
     const auto fragment_textures = [&](const std::string& name, std::size_t slot) {
-        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
-                                                            slot, material, pass_matrices, false);
+        const PinnedResource resource = pinned_resource_for(
+            state, scene, mesh, name, pinned_variant, true, slot, material, pass_matrices, false);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
         };
     };
     const auto fragment_storage_textures = [&](const std::string& name, std::size_t slot) {
-        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
-                                                            slot, material, pass_matrices, true);
+        const PinnedResource resource = pinned_resource_for(
+            state, scene, mesh, name, pinned_variant, true, slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1393,7 +1452,7 @@ void draw_pinned_variant(
 #endif
 #if BBLITE_LIGHT_COOKIES
         case K::light_cookies:
-            return light_cookie_active_uniform_buffer(state);
+            return light_cookie_uniform_buffer(state, scene);
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         case K::clustered_light_params:
@@ -1451,7 +1510,7 @@ void draw_pinned_variant(
             return *velocity;
 #endif
         const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, false);
+            state, scene, mesh, name, pinned_variant, false, slot, material, pass_matrices, false);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1459,7 +1518,7 @@ void draw_pinned_variant(
     };
     const auto vertex_storage_textures = [&](const std::string& name, std::size_t slot) {
         const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, false, slot, material, pass_matrices, true);
+            state, scene, mesh, name, pinned_variant, false, slot, material, pass_matrices, true);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1554,134 +1613,43 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in --
                       // the same reason the two material families key theirs on the variant.
-                      [[maybe_unused]] const FrameTaskRecord* geometry_task,
-                      std::size_t geometry_variant, std::optional<ShaderTaskTarget> target) {
-    const std::optional<SDL_GPUSampleCount> task_samples;
-    const bool caster = caster_kind != pal::NodeCasterKind::none;
+                      const FrameTaskRecord* geometry_task, std::size_t geometry_variant,
+                      std::optional<ShaderTaskTarget> target) {
     const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
     const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
-    const std::size_t variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(slot, pal::node_variant_slots(), esm_shadow_index), kind,
-        {shadow_pass});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format =
-        target ? target->depth
-               : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
-    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
-    const auto key = std::make_tuple(
-        variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format, compare_op);
-    const bool render_thread = !bbl::pal::detail::on_native_worker;
-    if (render_thread) {
-        if (const auto fast = state.node_variant_pipelines_rt.find(key);
-            fast != state.node_variant_pipelines_rt.end()) {
-            return fast->second;
-        }
-    }
-    PinnedStageSlots vertex_slots;
-    PinnedStageSlots fragment_slots;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        const auto existing = state.node_variant_pipelines.find(key);
-        if (existing != state.node_variant_pipelines.end()) {
-            SDL_GPUGraphicsPipeline* result = existing->second.get();
-            if (render_thread)
-                state.node_variant_pipelines_rt.emplace(key, result);
-            return result;
-        }
-        ensure_node_slots(state, slot);
-        vertex_slots = state.node_vertex_slots[slot];
-        fragment_slots = state.node_fragment_slots[slot];
-    }
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
-    const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
-    const upstream::NodeVariantStems stems = pal::node_variant_stems(slot);
-    auto vertex_shader = load_shader(state.device, std::string(stems.vertex),
-                                     SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
-    auto fragment_shader = load_shader(state.device, std::string(stems.fragment),
-                                       SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
-    std::vector<SDL_GPUVertexAttribute> attributes;
-    attributes.reserve(view.attribute_count);
-    for (std::size_t index = 0; index < view.attribute_count; ++index) {
-        const upstream::NodeVariantAttribute& input =
-            upstream::node_variant_attributes[view.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, attributes)) {
-            gpu_error(("node variant declares an unmapped vertex input '" +
-                       std::string(input.name) + "'.")
-                          .c_str());
-        }
-    }
-    SDL_GPUColorTargetDescription color_target{};
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    if (caster && esm_shadow_index != invalid_handle) {
-        color_target.format = esm_caster_color_format(esm_shadow_index);
-    }
+    const auto stages = [&] {
+        ensure_node_slots(state, slot);
+        const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
+        const upstream::NodeVariantStems stems = pal::node_variant_stems(slot);
+        VariantStages composed{
+            .vertex = std::string(stems.vertex),
+            .fragment = std::string(stems.fragment),
+            .vertex_slots = state.node_vertex_slots[slot],
+            .fragment_slots = state.node_fragment_slots[slot],
+            .attributes =
+                variant_attributes(std::span(upstream::node_variant_attributes)
+                                       .subspan(view.first_attribute, view.attribute_count),
+                                   "node"),
+            .no_color_output = caster_kind == pal::NodeCasterKind::pcf,
+            // Shadow views force the pin's alpha mode 0, and
+            // `ensureGeometryCompile` passes it.
+            .opaque_view = shadow_pass || caster_kind != pal::NodeCasterKind::none || geometry_view,
+        };
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+        if (geometry_view)
+            composed.color_target_count =
+                upstream::node_geometry_variants[geometry_variant].color_target_count;
 #endif
-    const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    // A geometry view is compiled at the pin's alpha mode 0 whatever the
-    // graph's own blending says (`ensureGeometryCompile` passes it), so its
-    // pipeline neither blends nor drops depth writes.
-    const bool transparent = traits.transparent && !shadow_pass && !caster && !geometry_view;
-    if (transparent) {
-        color_target.blend_state = blend_state_from(transparent_blend);
-    }
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
-    const Uint32 vertex_buffer_count = fill_variant_vertex_buffers(attributes, vertex_buffers);
-    info.vertex_input_state = SDL_GPUVertexInputState{
-        vertex_buffers.data(),
-        vertex_buffer_count,
-        attributes.data(),
-        static_cast<Uint32>(attributes.size()),
+        return composed;
     };
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    // The graph's culling and alpha-combine state, decoded through the same
-    // shared kind table as the other families. Shadow views force the pin's
-    // alpha mode 0 and therefore keep depth writes and no colour blending.
-    // The geometry compile reads the GRAPH's own `backFaceCulling`
-    // (`ensureGeometryCompile`), which is the same fact the plan's node kinds
-    // are bucketed by -- both node cull arms carry it and neither the caster
-    // nor the geometry view changes it -- so all three views read the one
-    // shared kind table rather than a per-view exception.
-    info.rasterizer_state.cull_mode = gpu_cull_mode(traits.cull);
-    info.rasterizer_state.front_face = gpu_front_face(traits.clockwise_front_face);
-    info.rasterizer_state.enable_depth_clip = true;
-    apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
-    info.depth_stencil_state.enable_depth_write = !transparent;
-    info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
-    const bool pcf_caster = caster_kind == pal::NodeCasterKind::pcf;
-    info.target_info.color_target_descriptions = pcf_caster ? nullptr : &color_target;
-    info.target_info.num_color_targets = pcf_caster ? 0 : 1;
+    const auto built = [&]([[maybe_unused]] SDL_GPUGraphicsPipeline* result,
+                           [[maybe_unused]] const SDL_GPUGraphicsPipelineCreateInfo& info) {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-    // The task's own attachments, through the builder the two material
-    // families' MRT arms take, with the family named so a mismatch says
-    // which table was composed against which task. No blend and no
-    // trailing output: a geometry view is compiled at the pin's alpha mode
-    // 0 and `createNodeGeometryMaterialView` refuses `emitColor`.
-    std::vector<SDL_GPUColorTargetDescription> geometry_targets;
-    if (geometry_view) {
-        apply_geometry_color_targets(
-            info, geometry_targets, state, *geometry_task,
-            upstream::node_geometry_variants[geometry_variant].color_target_count, "node", nullptr);
-    }
-#endif
-    OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info),
-                              {state.device}};
-    if (!pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline node variant");
-    }
-    SDL_GPUGraphicsPipeline* result = nullptr;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        const auto [it, inserted] = state.node_variant_pipelines.emplace(key, std::move(pipeline));
-        result = it->second.get();
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-        if (inserted && state.node_capture.capture.enabled()) {
+        if (state.node_capture.capture.enabled()) {
+            const SDL_GPUVertexInputState& inputs = info.vertex_input_state;
+            const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
             NodeGpuPipelineCapture receipt;
             receipt.id = state.node_capture.allocate(result, "node-pipeline");
             receipt.variant = static_cast<std::uint32_t>(variant);
@@ -1698,13 +1666,13 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
             receipt.front_face =
                 info.rasterizer_state.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE ? "ccw"
                                                                                         : "cw";
-            for (std::size_t i = 0; i < attributes.size(); ++i) {
-                const auto& attribute = attributes[i];
-                const auto end = vertex_buffers.begin() + vertex_buffer_count;
-                const auto buffer =
-                    std::find_if(vertex_buffers.begin(), end, [&](const auto& entry) {
-                        return entry.slot == attribute.buffer_slot;
-                    });
+            for (std::size_t i = 0; i < inputs.num_vertex_attributes; ++i) {
+                const auto& attribute = inputs.vertex_attributes[i];
+                const auto* const begin = inputs.vertex_buffer_descriptions;
+                const auto* const end = begin + inputs.num_vertex_buffers;
+                const auto* const buffer = std::find_if(begin, end, [&](const auto& entry) {
+                    return entry.slot == attribute.buffer_slot;
+                });
                 if (buffer == end)
                     throw std::runtime_error("Node attribute has no vertex-buffer layout.");
                 const char* format =
@@ -1719,13 +1687,16 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
             }
             state.node_capture.capture.pipeline(std::move(receipt));
         }
-#else
-        static_cast<void>(inserted);
 #endif
-    }
-    if (render_thread)
-        state.node_variant_pipelines_rt.emplace(key, result);
-    return result;
+    };
+    return variant_pipeline(state, state.node_variant_pipelines, state.node_variant_pipelines_rt,
+                            slot, pal::node_variant_slots(),
+                            {.kind = kind,
+                             .shadow_pass = shadow_pass,
+                             .esm_shadow_index = esm_shadow_index,
+                             .geometry_task = geometry_view ? geometry_task : nullptr,
+                             .target = target},
+                            "node", stages, built);
 }
 
 void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
@@ -2143,124 +2114,27 @@ standard_variant_pipeline(GpuState& state, std::size_t variant, upstream::Render
                           std::uint32_t esm_shadow_index,
                           std::optional<SDL_GPUSampleCount> task_samples,
                           std::optional<ShaderTaskTarget> target, bool alpha_to_coverage) {
-    const std::size_t variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(variant, upstream::standard_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, alpha_to_coverage});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format =
-        target ? target->depth
-               : (shadow_pass ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : state.depth_format);
-    const auto compare_op = pass_depth_compare_op(shadow_pass, target);
-    const auto key = std::make_tuple(
-        variant_key, target ? target->samples : task_samples.value_or(state.sample_count),
-        color_format, depth_format, compare_op);
-    const bool render_thread = !bbl::pal::detail::on_native_worker;
-    if (render_thread) {
-        if (const auto fast = state.standard_variant_pipelines_rt.find(key);
-            fast != state.standard_variant_pipelines_rt.end()) {
-            return fast->second;
-        }
-    }
-    PinnedStageSlots vertex_slots;
-    PinnedStageSlots fragment_slots;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        const auto existing = state.standard_variant_pipelines.find(key);
-        if (existing != state.standard_variant_pipelines.end()) {
-            SDL_GPUGraphicsPipeline* result = existing->second.get();
-            if (render_thread)
-                state.standard_variant_pipelines_rt.emplace(key, result);
-            return result;
-        }
-        ensure_standard_slots(state, variant);
-        vertex_slots = state.standard_vertex_slots[variant];
-        fragment_slots = state.standard_fragment_slots[variant];
-    }
-    const upstream::StandardVariantEntry& entry = upstream::standard_variants[variant];
-    const std::string vertex_name = standard_stage_name(entry.vertex_shader);
-    const std::string fragment_name = standard_stage_name(entry.fragment_shader);
-    auto vertex_shader =
-        load_shader(state.device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
-    auto fragment_shader =
-        load_shader(state.device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fragment_slots);
-    std::vector<SDL_GPUVertexAttribute> attributes;
-    attributes.reserve(entry.attribute_count);
-    for (std::size_t index = 0; index < entry.attribute_count; ++index) {
-        const upstream::StandardVariantAttribute& input =
-            upstream::standard_variant_attributes[entry.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, attributes)) {
-            gpu_error(("standard variant declares an unmapped vertex input '" +
-                       std::string(input.name) + "'.")
-                          .c_str());
-        }
-    }
-    // The same shared decode the PBR sibling reads. The winding is part
-    // of it under the mirrored-mesh opt-in: std-mirrored-support.ts
-    // installs a Standard primitive resolver precisely because this
-    // family has no winding of its own, and a mirrored mesh drawn
-    // counter-clockwise renders inside-out.
-    const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    const bool transparent = traits.transparent;
-    SDL_GPUColorTargetDescription color_target{};
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    // An ESM caster variant draws into ONE generator's map, whose recorded
-    // row is the format its PSO must declare.
-    if (esm_shadow_index != invalid_handle) {
-        color_target.format = esm_caster_color_format(esm_shadow_index);
-    }
-#endif
-    if (transparent) {
-        color_target.blend_state = blend_state_from(transparent_blend);
-    }
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    std::array<SDL_GPUVertexBufferDescription, vertex_streams.size()> vertex_buffers{};
-    const Uint32 vertex_buffer_count = fill_variant_vertex_buffers(attributes, vertex_buffers);
-    info.vertex_input_state = SDL_GPUVertexInputState{
-        vertex_buffers.data(),
-        vertex_buffer_count,
-        attributes.data(),
-        static_cast<Uint32>(attributes.size()),
-    };
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = gpu_cull_mode(traits.cull);
-    info.rasterizer_state.front_face = gpu_front_face(traits.clockwise_front_face);
-    info.rasterizer_state.enable_depth_clip = true;
-    apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
-    // The pin's pipeline owners enable coverage for a flagged material on a
-    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    info.multisample_state.enable_alpha_to_coverage = alpha_to_coverage_enabled(
-        alpha_to_coverage, gpu_sample_count_value(info.multisample_state.sample_count));
-    info.depth_stencil_state.enable_depth_write = entry.no_color_output || !transparent;
-    info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
-    info.target_info.color_target_descriptions = entry.no_color_output ? nullptr : &color_target;
-    info.target_info.num_color_targets = entry.no_color_output ? 0 : 1;
-    // A geometry-output MRT variant draws into its task's own
-    // attachments, exactly as the PBR sibling does and through the same
-    // shared builder.
-    std::vector<SDL_GPUColorTargetDescription> geometry_targets;
-    if (geometry_task) {
-        apply_geometry_color_targets(info, geometry_targets, state, *geometry_task,
-                                     entry.color_target_count, "standard",
-                                     transparent ? &color_target.blend_state : nullptr);
-    }
-    OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info),
-                              {state.device}};
-    if (!pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline standard variant");
-    }
-    SDL_GPUGraphicsPipeline* result = nullptr;
-    {
-        std::lock_guard lock(*state.pipeline_cache_mutex);
-        result =
-            state.standard_variant_pipelines.emplace(key, std::move(pipeline)).first->second.get();
-    }
-    if (render_thread)
-        state.standard_variant_pipelines_rt.emplace(key, result);
-    return result;
+    return variant_pipeline(
+        state, state.standard_variant_pipelines, state.standard_variant_pipelines_rt, variant,
+        upstream::standard_variants.size(),
+        {kind, shadow_pass, esm_shadow_index, geometry_task, task_samples, target,
+         alpha_to_coverage},
+        "standard", [&] {
+            ensure_standard_slots(state, variant);
+            const auto& entry = upstream::standard_variants[variant];
+            return VariantStages{
+                .vertex = standard_stage_name(entry.vertex_shader),
+                .fragment = standard_stage_name(entry.fragment_shader),
+                .vertex_slots = state.standard_vertex_slots[variant],
+                .fragment_slots = state.standard_fragment_slots[variant],
+                .attributes =
+                    variant_attributes(std::span(upstream::standard_variant_attributes)
+                                           .subspan(entry.first_attribute, entry.attribute_count),
+                                       "standard"),
+                .color_target_count = entry.color_target_count,
+                .no_color_output = entry.no_color_output,
+            };
+        });
 }
 
 void draw_standard_variant(

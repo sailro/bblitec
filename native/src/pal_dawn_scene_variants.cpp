@@ -238,11 +238,12 @@ WGPUBindGroup overlay_frame_group(DawnState& state, DawnState::OverlayFrame& ove
 void write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
                                     const CameraRecord& camera, const GeometryTaskOptions& task,
                                     DawnGeometryTask& geometry,
-                                    const std::array<float, 16>& geometry_matrix) {
-    pinned_geometry_frame_group(state);
+                                    const std::array<float, 16>& geometry_matrix,
+                                    WGPUBuffer lights) {
+    geometry_pinned_frame_group(state, geometry, lights);
     const upstream::SceneUniforms scene_block =
         pinned_scene_block(scene, engine, camera, geometry_matrix);
-    DawnGpuDevice{state.queue}.write_buffer(state.pinned_geometry_scene_uniforms, 0, &scene_block,
+    DawnGpuDevice{state.queue}.write_buffer(geometry.pinned_scene_uniforms, 0, &scene_block,
                                             sizeof(scene_block));
     if (!geometry.pinned_geometry_params) {
         WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -390,7 +391,8 @@ state_resource_for(const DawnState& state, upstream::MaterialTextureSource sourc
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PBR_VARIANTS > 0
-PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::string_view name,
+PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scene& scene,
+                                   const DawnMesh& mesh, std::string_view name,
                                    const DawnAreaLightEmission* area_light_emission,
                                    [[maybe_unused]] const MaterialRecord* material,
                                    [[maybe_unused]] const ShaderPassMatrices* pass) {
@@ -445,7 +447,7 @@ PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::
 #endif
 #if BBLITE_LIGHT_COOKIES
     if (name == "lightCookieTexture" || name == "lightCookieSampler") {
-        const auto [view, sampler] = light_cookie_active_texture(state);
+        const auto [view, sampler] = light_cookie_texture(state, scene);
         return PinnedResource{view, sampler};
     }
 #endif
@@ -656,19 +658,95 @@ bool try_bind_volumetric_fog_uniform(DawnState& state, std::string_view name,
 }
 #endif
 
+#if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) &&                                                \
+    (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0)
+/** What a PBR or Standard draw binds that its material does not own. */
+struct SharedDrawBuffers {
+    const DawnMesh& mesh;
+    /** Its ESM caster view names the generator the `shadowParams` block belongs to. */
+    const MaterialRecord* material;
+    WGPUBuffer geometry_params;
+    WGPUBuffer mesh_opacity;
+    const DawnAreaLightEmission* area_light_emission;
+    const DawnGeometryVelocity* velocity;
+};
+
+/** Binds a uniform block or storage buffer of `draw` by the pin's own name for it; false when
+ *  the family owns the binding. */
+bool bind_shared_draw_buffer([[maybe_unused]] DawnState& state, const SharedDrawBuffers& draw,
+                             const upstream::PinnedVariantBinding& binding, const char* family,
+                             WGPUBindGroupEntry& entry) {
+#if BBLITE_GEOMETRY_VELOCITY
+    if (bind_geometry_velocity(draw.velocity, binding, entry))
+        return true;
+#endif
+    if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        if (try_bind_volumetric_fog_uniform(state, binding.name, entry))
+            return true;
+#endif
+#if BBLITE_SHADOWS_ESM
+        if (binding.name == "shadowParams") {
+            entry.buffer = esm_caster_params_buffer(state, draw.material);
+            if (!entry.buffer) {
+                dawn_error("an ESM caster draw reached the encode before its "
+                           "generator's shadow params.");
+            }
+            entry.size = upstream::shadow_params_block_bytes;
+            return true;
+        }
+#endif
+#if BBLITE_RECT_AREA_EMISSION
+        // bindAreaLightEmission's slot block, from the scene snapshot.
+        if (binding.name == upstream::rect_area_emission_slots_block) {
+            bind_area_light_emission_slots(draw.area_light_emission, entry);
+            return true;
+        }
+#endif
+#if BBLITE_MESH_OPACITY
+        if (feature_binding(binding.name) == FeatureBinding::mesh_opacity) {
+            bind_mesh_opacity(draw.mesh_opacity, entry);
+            return true;
+        }
+#endif
+        // The geometry arms' gpUniforms, per task.
+        if (binding.name == "gp" && draw.geometry_params) {
+            entry.buffer = draw.geometry_params;
+            entry.size = sizeof(PinnedGeometryParams);
+            return true;
+        }
+        return false;
+    }
+    if (binding.kind != upstream::PinnedBindingKind::storageBuffer)
+        return false;
+#if BBLITE_GPU_MORPH_STORAGE
+    // The upload loop maintains the deltas and the {count, vertexCount}-headed
+    // weights in the pin's own layout.
+    if (binding.name == "morphDeltas")
+        entry.buffer = draw.mesh.morph_deltas;
+    else if (binding.name == "morph")
+        entry.buffer = draw.mesh.morph_weights;
+#endif
+    if (!entry.buffer) {
+        dawn_error((std::string(family) + " variant declares an unmapped storage buffer '" +
+                    std::string(binding.name) + "'.")
+                       .c_str());
+    }
+    entry.size = WGPU_WHOLE_SIZE;
+    return true;
+}
+#endif
+
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PBR_VARIANTS > 0
-WGPUBindGroup
-build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
-                        WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
-                        WGPUBuffer geometry_params,
-                        [[maybe_unused]] WGPUBuffer mesh_opacity_uniforms,
-                        const DawnAreaLightEmission* area_light_emission,
-                        // The material this group is built for, whose ESM caster view names the
-                        // generator its `shadowParams` block belongs to.
-                        [[maybe_unused]] const MaterialRecord* material,
-                        [[maybe_unused]] const ShaderPassMatrices* pass,
-                        [[maybe_unused]] const DawnGeometryVelocity* velocity) {
+WGPUBindGroup build_pinned_draw_group(
+    DawnState& state, const Scene& scene, DawnMesh& mesh, std::size_t variant,
+    WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms, WGPUBuffer geometry_params,
+    WGPUBuffer mesh_opacity_uniforms, const DawnAreaLightEmission* area_light_emission,
+    // The material this group is built for, whose ESM caster view names the
+    // generator its `shadowParams` block belongs to.
+    [[maybe_unused]] const MaterialRecord* material,
+    [[maybe_unused]] const ShaderPassMatrices* pass, const DawnGeometryVelocity* velocity) {
 #if BBLITE_LOCAL_CUBEMAP
     const auto* local_cubemap = ensure_local_cubemap(state, material);
 #endif
@@ -676,24 +754,14 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
     const std::span<const upstream::PinnedVariantBinding> rows = pbr_variant_rows(variant);
     std::vector<WGPUBindGroupEntry> entries;
     entries.reserve(2 + rows.size());
-    WGPUBindGroupEntry mesh_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    mesh_entry.binding = 0;
-    mesh_entry.buffer = mesh_uniforms;
-    mesh_entry.size = sizeof(upstream::MeshUniforms);
-    WGPUBindGroupEntry material_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    material_entry.binding = 1;
-    material_entry.buffer = material_uniforms;
-    material_entry.size = entry.material_ubo_bytes;
-    append_unclaimed_entries(entries, rows, {mesh_entry, material_entry});
+    append_unclaimed_entries(entries, rows,
+                             {dawn_buffer_entry(0, mesh_uniforms, sizeof(upstream::MeshUniforms)),
+                              dawn_buffer_entry(1, material_uniforms, entry.material_ubo_bytes)});
+    const SharedDrawBuffers shared{
+        mesh, material, geometry_params, mesh_opacity_uniforms, area_light_emission, velocity};
     for (const upstream::PinnedVariantBinding& binding : rows) {
         WGPUBindGroupEntry group_entry = WGPU_BIND_GROUP_ENTRY_INIT;
         group_entry.binding = binding.binding;
-#if BBLITE_GEOMETRY_VELOCITY
-        if (bind_geometry_velocity(velocity, binding, group_entry)) {
-            entries.push_back(group_entry);
-            continue;
-        }
-#endif
 #if BBLITE_LOCAL_CUBEMAP
         if (local_cubemap &&
             (binding.name == "localProbeData" || binding.name == "localProbeGrid")) {
@@ -706,32 +774,15 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
             continue;
         }
 #endif
+        if (bind_shared_draw_buffer(state, shared, binding, "pinned", group_entry)) {
+            entries.push_back(group_entry);
+            continue;
+        }
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
-#if BBLITE_RENDERER_VOLUMETRIC_FOG
-            if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
 #if BBLITE_LIGHT_COOKIES
             if (binding.name == "lightCookies") {
-                group_entry.buffer = light_cookie_active_uniform_buffer(state);
-                group_entry.size = 5376u;
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
-#if BBLITE_SHADOWS_ESM
-            // The ESM caster's own block, from the generator its view was
-            // built for -- the Standard family's arm, for the family that
-            // shares the view's factory.
-            if (binding.name == "shadowParams") {
-                group_entry.buffer = esm_caster_params_buffer(state, material);
-                if (!group_entry.buffer) {
-                    dawn_error("an ESM caster draw reached the encode before its "
-                               "generator's shadow params.");
-                }
-                group_entry.size = upstream::shadow_params_block_bytes;
+                group_entry.buffer = light_cookie_uniform_buffer(state, scene);
+                group_entry.size = upstream::light_cookie_ubo_bytes;
                 entries.push_back(group_entry);
                 continue;
             }
@@ -750,22 +801,6 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
                 continue;
             }
 #endif
-#if BBLITE_RECT_AREA_EMISSION
-            // bindAreaLightEmission's slot block, from the scene snapshot
-            // rather than from this material.
-            if (binding.name == upstream::rect_area_emission_slots_block) {
-                bind_area_light_emission_slots(area_light_emission, group_entry);
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
-#if BBLITE_MESH_OPACITY
-            if (feature_binding(binding.name) == FeatureBinding::mesh_opacity) {
-                bind_mesh_opacity(mesh_opacity_uniforms, group_entry);
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
 #if BBLITE_VAT
             // The pin's 32-byte VAT settings: params then clock, written
             // on the mesh's own buffer by play/update.
@@ -780,41 +815,12 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
                 continue;
             }
 #endif
-            // The geometry arms' gpUniforms, per task.
-            if (binding.name != "gp" || !geometry_params) {
-                dawn_error(("pinned variant declares an unmapped uniform "
-                            "block '" +
-                            std::string(binding.name) + "'.")
-                               .c_str());
-            }
-            group_entry.buffer = geometry_params;
-            group_entry.size = sizeof(PinnedGeometryParams);
-            entries.push_back(group_entry);
-            continue;
+            dawn_error(("pinned variant declares an unmapped uniform block '" +
+                        std::string(binding.name) + "'.")
+                           .c_str());
         }
-        if (binding.kind == upstream::PinnedBindingKind::storageBuffer) {
-            // The morph arms' storage, by the pin's own names. These are the
-            // same buffers the transcribed stage read: the upload loop
-            // maintains the deltas and the {count, vertexCount}-headed
-            // weights in the pin's own layout.
-#if BBLITE_GPU_MORPH_STORAGE
-            if (binding.name == "morphDeltas") {
-                group_entry.buffer = mesh.morph_deltas;
-            } else if (binding.name == "morph") {
-                group_entry.buffer = mesh.morph_weights;
-            }
-#endif
-            if (!group_entry.buffer) {
-                dawn_error(("pinned variant declares an unmapped storage buffer '" +
-                            std::string(binding.name) + "'.")
-                               .c_str());
-            }
-            group_entry.size = WGPU_WHOLE_SIZE;
-            entries.push_back(group_entry);
-            continue;
-        }
-        const PinnedResource resource =
-            pinned_resource_for(state, mesh, binding.name, area_light_emission, material, pass);
+        const PinnedResource resource = pinned_resource_for(state, scene, mesh, binding.name,
+                                                            area_light_emission, material, pass);
         if (binding.kind == upstream::PinnedBindingKind::sampler ||
             binding.kind == upstream::PinnedBindingKind::samplerComparison) {
             group_entry.sampler = resource.sampler;
@@ -841,7 +847,7 @@ DawnDrawState& ensure_pinned_draw_bindings(DawnState& state, DawnMesh& mesh, std
     DawnDrawState& draw_state = mesh.pinned_states.try_emplace(material, state).first->second;
     std::vector<std::uint32_t> allocations;
 #if BBLITE_LIGHT_COOKIES
-    allocations.push_back(static_cast<std::uint32_t>(light_cookie_active_generation(state)));
+    allocations.push_back(light_cookie_generation(state, scene));
 #endif
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     const auto rows = pbr_variant_rows(variant);
@@ -910,8 +916,9 @@ DawnDrawState& ensure_pinned_draw_bindings(DawnState& state, DawnMesh& mesh, std
     draw_state.group_key = variant;
     if (build_group)
         draw_state.group = build_pinned_draw_group(
-            state, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms, nullptr,
-            draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state), record, pass);
+            state, scene, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
+            nullptr, draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state), record,
+            pass);
     return draw_state;
 }
 
@@ -933,7 +940,7 @@ ensure_pinned_geometry_bindings(DawnState& state, DawnMesh& mesh, std::size_t va
         if (stale) {
             wgpuBindGroupRelease(existing->second.group);
             existing->second.group = build_pinned_draw_group(
-                state, mesh, variant, existing->second.mesh_uniforms,
+                state, scene, mesh, variant, existing->second.mesh_uniforms,
                 existing->second.material_uniforms, geometry_params,
                 existing->second.mesh_opacity_uniforms, area_light_emission_of(existing->second),
                 nullptr, nullptr, velocity);
@@ -963,7 +970,7 @@ ensure_pinned_geometry_bindings(DawnState& state, DawnMesh& mesh, std::size_t va
         draw_state.velocity_generation = velocity->generation;
 #endif
     draw_state.group = build_pinned_draw_group(
-        state, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
+        state, scene, mesh, variant, draw_state.mesh_uniforms, draw_state.material_uniforms,
         geometry_params, draw_state.mesh_opacity_uniforms, area_light_emission_of(draw_state),
         nullptr, nullptr, velocity);
     return mesh.pinned_geometry_states.emplace(variant, std::move(draw_state)).first->second;
@@ -993,15 +1000,16 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
     draw_state.material_upload = upload;
 }
 
-void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
-                                const FrameTaskRecord& task, DawnGeometryTask& geometry,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene,
+                                const Engine& engine, const FrameTaskRecord& task,
+                                DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
         for (const upstream::RenderDrawCommand& draw : list->commands) {
             if (draw.item.material_kind != upstream::RenderMaterialKind::pbr) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             pal::PinnedVariantKey geometry_key;
             const std::size_t variant = pinned_variant_for_draw(
@@ -1015,7 +1023,7 @@ void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engi
                                 geometry_key, static_cast<std::size_t>(task.geometry.shader_index)))
                                .c_str());
             }
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
             // The palettes the variant's vertex stage reads, streamed before its
             // group is built, as the colour pass streams them: a task may draw
             // a deforming mesh no colour pass does.
@@ -1147,11 +1155,10 @@ WGPUBindGroup build_standard_draw_group(
     // Bound only when the composed variant declares the extension's block,
     // which is a reflected binding name rather than a compile-time fact --
     // the same shape `geometry_params` takes below.
-    [[maybe_unused]] WGPUBuffer uv_transform_uniforms,
-    [[maybe_unused]] WGPUBuffer mesh_opacity_uniforms,
+    [[maybe_unused]] WGPUBuffer uv_transform_uniforms, WGPUBuffer mesh_opacity_uniforms,
     [[maybe_unused]] WGPUBuffer parallax_uniforms, WGPUBuffer geometry_params,
     StandardRenderViews render_views, const DawnAreaLightEmission* area_light_emission,
-    [[maybe_unused]] const DawnGeometryVelocity* velocity) {
+    const DawnGeometryVelocity* velocity) {
     const WGPUTextureView emissive_render_view = render_views.emissive;
     const WGPUTextureView diffuse_render_view = render_views.diffuse;
     const bool unfilterable_emissive = emissive_render_view != nullptr;
@@ -1160,39 +1167,20 @@ WGPUBindGroup build_standard_draw_group(
     const std::span<const upstream::PinnedVariantBinding> rows = standard_variant_rows(variant);
     std::vector<WGPUBindGroupEntry> entries;
     entries.reserve(2 + rows.size());
-    WGPUBindGroupEntry mesh_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    mesh_entry.binding = 0;
-    mesh_entry.buffer = mesh_uniforms;
-    mesh_entry.size = sizeof(upstream::MeshUniforms);
-    WGPUBindGroupEntry material_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    material_entry.binding = 1;
-    material_entry.buffer = material_uniforms;
-    material_entry.size = upstream::standard_material_ubo_bytes;
-    append_unclaimed_entries(entries, rows, {mesh_entry, material_entry});
+    append_unclaimed_entries(
+        entries, rows,
+        {dawn_buffer_entry(0, mesh_uniforms, sizeof(upstream::MeshUniforms)),
+         dawn_buffer_entry(1, material_uniforms, upstream::standard_material_ubo_bytes)});
+    const SharedDrawBuffers shared{
+        mesh, material, geometry_params, mesh_opacity_uniforms, area_light_emission, velocity};
     for (const upstream::PinnedVariantBinding& binding : rows) {
         WGPUBindGroupEntry group_entry = WGPU_BIND_GROUP_ENTRY_INIT;
         group_entry.binding = binding.binding;
-#if BBLITE_GEOMETRY_VELOCITY
-        if (bind_geometry_velocity(velocity, binding, group_entry)) {
+        if (bind_shared_draw_buffer(state, shared, binding, "standard", group_entry)) {
             entries.push_back(group_entry);
             continue;
         }
-#endif
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
-#if BBLITE_RENDERER_VOLUMETRIC_FOG
-            if (try_bind_volumetric_fog_uniform(state, binding.name, group_entry)) {
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
-#if BBLITE_LIGHT_COOKIES
-            if (binding.name == "lightCookies") {
-                group_entry.buffer = light_cookie_active_uniform_buffer(state);
-                group_entry.size = 5376u;
-                entries.push_back(group_entry);
-                continue;
-            }
-#endif
             if (binding.name == "up") {
                 group_entry.buffer = uv_uniforms;
                 group_entry.size = sizeof(upstream::StandardUvTransformUniforms);
@@ -1200,13 +1188,6 @@ WGPUBindGroup build_standard_draw_group(
             } else if (binding.name == "stdUvTx") {
                 group_entry.buffer = uv_transform_uniforms;
                 group_entry.size = sizeof(upstream::StandardUvTxUniforms);
-#endif
-            } else if (binding.name == "gp" && geometry_params) {
-                group_entry.buffer = geometry_params;
-                group_entry.size = sizeof(PinnedGeometryParams);
-#if BBLITE_MESH_OPACITY
-            } else if (feature_binding(binding.name) == FeatureBinding::mesh_opacity) {
-                bind_mesh_opacity(mesh_opacity_uniforms, group_entry);
 #endif
 #if BBLITE_MATERIAL_STANDARD_PARALLAX
             } else if (binding.name == standard_parallax_block_name) {
@@ -1219,11 +1200,6 @@ WGPUBindGroup build_standard_draw_group(
                 group_entry.buffer = parallax_uniforms;
                 group_entry.size = sizeof(block);
 #endif
-#if BBLITE_RECT_AREA_EMISSION
-            } else if (binding.name == upstream::rect_area_emission_slots_block) {
-                // The scene's emission slot block, as the PBR family binds it.
-                bind_area_light_emission_slots(area_light_emission, group_entry);
-#endif
             } else if (binding.name == "mat") {
                 // The material block, displaced past hand-managed
                 // binding 1 by the morph storage pair.
@@ -1234,36 +1210,12 @@ WGPUBindGroup build_standard_draw_group(
                 // displace binding 0 the same way.
                 group_entry.buffer = mesh_uniforms;
                 group_entry.size = sizeof(upstream::MeshUniforms);
-#if BBLITE_SHADOWS_ESM
-            } else if (binding.name == "shadowParams" &&
-                       esm_caster_params_buffer(state, material)) {
-                group_entry.buffer = esm_caster_params_buffer(state, material);
-                group_entry.size = upstream::shadow_params_block_bytes;
-#endif
             } else {
                 dawn_error(("standard variant declares an unmapped uniform "
                             "block '" +
                             std::string(binding.name) + "'.")
                                .c_str());
             }
-            entries.push_back(group_entry);
-            continue;
-        }
-        if (binding.kind == upstream::PinnedBindingKind::storageBuffer) {
-#if BBLITE_GPU_MORPH_STORAGE
-            if (binding.name == "morphDeltas") {
-                group_entry.buffer = mesh.morph_deltas;
-            } else if (binding.name == "morph") {
-                group_entry.buffer = mesh.morph_weights;
-            }
-#endif
-            if (!group_entry.buffer) {
-                dawn_error(("standard variant declares an unmapped storage "
-                            "buffer '" +
-                            std::string(binding.name) + "'.")
-                               .c_str());
-            }
-            group_entry.size = WGPU_WHOLE_SIZE;
             entries.push_back(group_entry);
             continue;
         }
@@ -1467,7 +1419,8 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
     material_state.material_upload = upload;
 }
 
-void write_standard_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
+void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                  const Scene& scene, const Engine& engine,
                                   const FrameTaskRecord& task, DawnGeometryTask& geometry,
                                   const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
@@ -1475,7 +1428,7 @@ void write_standard_geometry_task(DawnState& state, const Scene& scene, const En
             if (draw.item.material_kind != upstream::RenderMaterialKind::standard) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             const std::size_t variant = standard_variant_for_draw(
                 scene, engine, draw, static_cast<std::size_t>(task.geometry.shader_index));
@@ -1486,7 +1439,7 @@ void write_standard_geometry_task(DawnState& state, const Scene& scene, const En
                             standard_variant_request(scene, engine, draw))
                                .c_str());
             }
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
 #if BBLITE_STANDARD_SKELETON
             if (upstream::standard_variant_skeleton(upstream::standard_variants[variant])) {
                 write_pinned_bone_texture(state, mesh, handle_at(engine.meshes, draw.item.mesh));
@@ -1652,6 +1605,164 @@ void apply_geometry_color_targets(WGPUFragmentState& fragment, WGPUDepthStencilS
 }
 #endif
 
+#if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS
+/** What a draw asks of its variant's pipeline, whichever family composed the variant. */
+struct VariantPipelineState {
+    upstream::RenderPipelineKind kind;
+    std::uint32_t samples = 1;
+    bool has_depth = false;
+    /** A caster pass renders standard-Z into the generator's own `depth32float` map. */
+    bool shadow_pass = false;
+    /** The ESM generator whose map the pass writes: its recorded row is the colour format. */
+    std::uint32_t esm_shadow_index = invalid_handle;
+    /** The task an MRT variant draws in. The variant is composed for that task alone, so a
+     *  pipeline keyed by the variant may hold the task's targets. */
+    const FrameTaskRecord* geometry_task = nullptr;
+    std::optional<DawnTaskTarget> target = std::nullopt;
+    bool alpha_to_coverage = false;
+    /** The layout declares the variant's emissive texture unfilterable. */
+    bool unfilterable_emissive = false;
+};
+
+/** What a family composed for one variant. */
+struct VariantStages {
+    WGPUPipelineLayout layout = nullptr;
+    WGPUShaderModule vertex = nullptr;
+    WGPUShaderModule fragment = nullptr;
+    const char* vertex_entry = "main";
+    const char* fragment_entry = "main";
+    VariantVertexAttributes inputs;
+    /** Of an MRT variant: how many targets its fragment writes. */
+    std::size_t color_target_count = 0;
+    /** The view writes depth only. */
+    bool no_color_output = false;
+    /** The view is compiled at the pin's alpha mode 0, whatever its kind blends. */
+    bool opaque_view = false;
+};
+
+/** A variant's own inputs, by the pin's names, where this backend's vertex carries them. */
+template <class Row>
+VariantVertexAttributes variant_attributes(std::span<const Row> rows, const char* family) {
+    VariantVertexAttributes inputs;
+    inputs.vertex.reserve(rows.size());
+    for (const Row& row : rows) {
+        if (!append_variant_attribute(row.name, row.location, inputs)) {
+            dawn_error((std::string(family) + " variant declares an unmapped vertex input '" +
+                        std::string(row.name) + "'.")
+                           .c_str());
+        }
+    }
+    return inputs;
+}
+
+/** A family's two modules of one variant, loaded once each. */
+void load_variant_modules(DawnState& state, std::vector<WGPUShaderModule>& vertex_modules,
+                          std::vector<WGPUShaderModule>& fragment_modules, std::size_t variant,
+                          std::size_t variant_count, const std::string& vertex,
+                          const std::string& fragment) {
+    if (vertex_modules.size() < variant_count) {
+        vertex_modules.resize(variant_count, nullptr);
+        fragment_modules.resize(variant_count, nullptr);
+    }
+    if (vertex_modules[variant])
+        return;
+    vertex_modules[variant] = load_wgsl_module(state, vertex.c_str());
+    fragment_modules[variant] = load_wgsl_module(state, fragment.c_str());
+}
+
+/** Nothing to record about a pipeline just built. */
+struct NoPipelineReceipt {
+    void operator()(WGPURenderPipeline, const WGPURenderPipelineDescriptor&) const {}
+};
+
+/**
+ * The pipeline every material family draws a composed variant through. `stages` describes the
+ * variant, only when no pipeline is cached for it; `built` receives a pipeline before it joins
+ * the cache.
+ */
+template <class Cache, class Stages, class Built = NoPipelineReceipt>
+WGPURenderPipeline variant_pipeline(DawnState& state, Cache& cache, std::size_t variant,
+                                    std::size_t variant_count, const VariantPipelineState& draw,
+                                    const char* family, Stages&& stages, Built&& built = {}) {
+    const auto color_format = draw.target ? draw.target->color : state.frame_color_format;
+    const auto depth_format = draw.target
+                                  ? draw.target->depth
+                                  : (draw.shadow_pass ? WGPUTextureFormat_Depth32Float
+                                                      : WGPUTextureFormat_Depth24PlusStencil8);
+    const DawnVariantPipelineKey key{
+        pal::variant_pipeline_key(
+            pal::esm_keyed_variant(variant, variant_count, draw.esm_shadow_index), draw.kind,
+            {draw.shadow_pass, draw.has_depth, draw.alpha_to_coverage, draw.unfilterable_emissive}),
+        color_format, draw.has_depth ? depth_format : WGPUTextureFormat_Undefined};
+    auto& pipelines = cache[draw.samples];
+    if (const auto existing = pipelines.find(key); existing != pipelines.end())
+        return existing->second;
+    VariantStages composed = stages();
+    // The kind carries the fixed-function state, decoded once for both
+    // backends: a mirrored node's clockwise winding is part of it.
+    const PipelineKindTraits traits = pipeline_traits(draw.kind);
+    const bool transparent = traits.transparent && !composed.opaque_view;
+    std::array<WGPUVertexBufferLayout, vertex_streams.size()> vertex_layouts{};
+    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    descriptor.layout = composed.layout;
+    descriptor.vertex.module = composed.vertex;
+    descriptor.vertex.entryPoint = string_view(composed.vertex_entry);
+    descriptor.vertex.bufferCount = fill_variant_vertex_layouts(composed.inputs, vertex_layouts);
+    descriptor.vertex.buffers = vertex_layouts.data();
+    descriptor.primitive.topology = traits.topology;
+    descriptor.primitive.stripIndexFormat = traits.strip_index_format;
+    descriptor.primitive.frontFace = traits.front;
+    descriptor.primitive.cullMode = traits.cull;
+    WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
+    apply_pass_depth_state(depth_stencil, draw.shadow_pass, draw.target);
+    // A depth-only view writes depth whatever the material's own alpha would have said.
+    depth_stencil.depthWriteEnabled =
+        !composed.no_color_output && transparent ? WGPUOptionalBool_False : WGPUOptionalBool_True;
+    descriptor.depthStencil = draw.has_depth ? &depth_stencil : nullptr;
+    descriptor.multisample.count = draw.samples;
+    descriptor.multisample.mask = ~0u;
+    // The pin's pipeline owners enable coverage for a flagged material on a
+    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
+    descriptor.multisample.alphaToCoverageEnabled =
+        alpha_to_coverage_enabled(draw.alpha_to_coverage, draw.samples);
+    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
+    color_target.format = color_format;
+#if BBLITE_SHADOWS_ESM
+    if (draw.esm_shadow_index != invalid_handle) {
+        color_target.format = esm_texture_format(
+            upstream::esm_shadow_resources[draw.esm_shadow_index].textures[0].format);
+    }
+#endif
+    WGPUBlendState blend{};
+    if (transparent) {
+        blend = blend_state_from(transparent_blend);
+        color_target.blend = &blend;
+    }
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = composed.fragment;
+    fragment.entryPoint = string_view(composed.fragment_entry);
+    fragment.targetCount = composed.no_color_output ? 0 : 1;
+    fragment.targets = composed.no_color_output ? nullptr : &color_target;
+#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_GEOMETRY_VARIANTS > 0
+    std::vector<WGPUColorTargetState> geometry_targets;
+    if (draw.geometry_task) {
+        apply_geometry_color_targets(fragment, depth_stencil, geometry_targets, state,
+                                     *draw.geometry_task, composed.color_target_count, family,
+                                     transparent ? &blend : nullptr);
+    }
+#endif
+    descriptor.fragment = &fragment;
+    DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
+    if (!pipeline)
+        dawn_error((std::string(family) + " variant pipeline creation failed.").c_str());
+    built(pipeline.get(), descriptor);
+    const auto [entry, inserted] = pipelines.emplace(key, pipeline.get());
+    if (inserted)
+        static_cast<void>(pipeline.release());
+    return entry->second;
+}
+#endif
+
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PBR_VARIANTS > 0
 WGPURenderPipeline
 pinned_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPipelineKind kind,
@@ -1672,122 +1783,38 @@ pinned_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderP
                         // whose factories returned different formats build different pipelines.
                         std::uint32_t esm_shadow_index, std::optional<DawnTaskTarget> target,
                         bool alpha_to_coverage) {
-    const auto variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(variant, upstream::pbr_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, has_depth, alpha_to_coverage});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format = target ? target->depth
-                                     : (shadow_pass ? WGPUTextureFormat_Depth32Float
-                                                    : WGPUTextureFormat_Depth24PlusStencil8);
-    const auto key = std::make_tuple(variant_key, color_format,
-                                     has_depth ? depth_format : WGPUTextureFormat_Undefined);
-    auto& map = state.pinned_variant_pipelines[samples];
-    const auto existing = map.find(key);
-    if (existing != map.end())
-        return existing->second;
-    // The same traits the transcribed pipeline reads, from the same kind. The
-    // winding matters: a mesh whose node matrix mirrors draws through
-    // `pbr_*_none_clockwise`, and hardcoding counter-clockwise here inverted
-    // Scene 168's double-sided faces and Scene 266's negative-scale spheres.
-    // Decoded after the cache lookup, as every sibling builder does: a hit is
-    // every draw past the first, and it needs none of this.
-    const PipelineKindTraits traits = pipeline_traits(kind);
-    if (state.pinned_vertex_modules.size() < upstream::pbr_variants.size()) {
-        state.pinned_vertex_modules.resize(upstream::pbr_variants.size(), nullptr);
-        state.pinned_fragment_modules.resize(upstream::pbr_variants.size(), nullptr);
-    }
-    const upstream::PbrVariantEntry& entry = upstream::pbr_variants[variant];
-    if (!state.pinned_vertex_modules[variant]) {
-        // The deployed module name: generation prefixes the variant stages so
-        // they cannot collide with the scene's own modules.
-        const auto stem = [](std::string_view file) {
-            return "variant-" + std::string(file.substr(0, file.find(".wgsl")));
-        };
-        state.pinned_vertex_modules[variant] =
-            load_wgsl_module(state, stem(entry.vertex_shader).c_str());
-        state.pinned_fragment_modules[variant] =
-            load_wgsl_module(state, stem(entry.fragment_shader).c_str());
-    }
-    // The variant's own inputs, at the locations it declares them. The names
-    // are the pin's; where each sits in our vertex is the PAL's, so a variant
-    // asking for something we do not carry fails by name here.
-    VariantVertexAttributes inputs;
-    inputs.vertex.reserve(entry.attribute_count);
-    for (std::size_t index = 0; index < entry.attribute_count; ++index) {
-        const upstream::PbrVariantAttribute& input =
-            upstream::pbr_variant_attributes[entry.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, inputs)) {
-            dawn_error((std::string("pinned variant declares an unmapped vertex ") + "input '" +
-                        std::string(input.name) + "'.")
-                           .c_str());
-        }
-    }
-    std::array<WGPUVertexBufferLayout, vertex_streams.size()> vertex_layouts{};
-    const std::uint32_t vertex_buffer_count = fill_variant_vertex_layouts(inputs, vertex_layouts);
-
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = pinned_pipeline_layout_for(state, variant);
-    descriptor.vertex.module = state.pinned_vertex_modules[variant];
-    descriptor.vertex.entryPoint = string_view("main");
-    descriptor.vertex.bufferCount = vertex_buffer_count;
-    descriptor.vertex.buffers = vertex_layouts.data();
-    descriptor.primitive.topology = traits.topology;
-    descriptor.primitive.stripIndexFormat = traits.strip_index_format;
-    descriptor.primitive.frontFace = traits.front;
-    descriptor.primitive.cullMode = traits.cull;
-    WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-    apply_pass_depth_state(depth_stencil, shadow_pass, target);
-    // A no-color view draws in the depth-only tasks, which write depth
-    // whatever the material's own alpha would have said.
-    depth_stencil.depthWriteEnabled = !entry.no_color_output && traits.transparent
-                                          ? WGPUOptionalBool_False
-                                          : WGPUOptionalBool_True;
-    descriptor.depthStencil = has_depth ? &depth_stencil : nullptr;
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    // The pin's pipeline owners enable coverage for a flagged material on a
-    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    descriptor.multisample.alphaToCoverageEnabled =
-        alpha_to_coverage_enabled(alpha_to_coverage, samples);
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    // An ESM caster variant draws into ONE generator's map -- the task that
-    // owns this pass names it -- so the format is that generator's own row
-    // rather than an assumption that every ESM map agrees.
-    if (esm_shadow_index != invalid_handle && entry.esm_shadow_output) {
-        color_target.format =
-            esm_texture_format(upstream::esm_shadow_resources[esm_shadow_index].textures[0].format);
-    }
-#endif
-    WGPUBlendState blend{};
-    if (traits.transparent) {
-        blend = blend_state_from(transparent_blend);
-        color_target.blend = &blend;
-    }
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = state.pinned_fragment_modules[variant];
-    fragment.entryPoint = string_view("main");
-    // A depth-only view's fragment writes no colour target, and the pass it
-    // draws in carries none either.
-    fragment.targetCount = entry.no_color_output ? 0 : 1;
-    fragment.targets = entry.no_color_output ? nullptr : &color_target;
-    // A geometry-output MRT variant draws into its task's own attachments,
-    // through the builder all three families share.
-    std::vector<WGPUColorTargetState> geometry_targets;
-    if (geometry_task) {
-        apply_geometry_color_targets(fragment, depth_stencil, geometry_targets, state,
-                                     *geometry_task, entry.color_target_count, "pinned",
-                                     traits.transparent ? &blend : nullptr);
-    }
-    descriptor.fragment = &fragment;
-    DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
-    if (!pipeline)
-        dawn_error("pinned variant pipeline creation failed.");
-    const auto result = map.emplace(key, pipeline.get());
-    if (result.second)
-        (void)pipeline.release();
-    return result.first->second;
+    return variant_pipeline(
+        state, state.pinned_variant_pipelines, variant, upstream::pbr_variants.size(),
+        {.kind = kind,
+         .samples = samples,
+         .has_depth = has_depth,
+         .shadow_pass = shadow_pass,
+         .esm_shadow_index = esm_shadow_index,
+         .geometry_task = geometry_task,
+         .target = target,
+         .alpha_to_coverage = alpha_to_coverage},
+        "pinned", [&] {
+            const auto& entry = upstream::pbr_variants[variant];
+            // The deployed module name: generation prefixes the variant stages so
+            // they cannot collide with the scene's own modules.
+            const auto stem = [](std::string_view file) {
+                return "variant-" + std::string(file.substr(0, file.find(".wgsl")));
+            };
+            load_variant_modules(state, state.pinned_vertex_modules, state.pinned_fragment_modules,
+                                 variant, upstream::pbr_variants.size(), stem(entry.vertex_shader),
+                                 stem(entry.fragment_shader));
+            return VariantStages{
+                .layout = pinned_pipeline_layout_for(state, variant),
+                .vertex = state.pinned_vertex_modules[variant],
+                .fragment = state.pinned_fragment_modules[variant],
+                .inputs =
+                    variant_attributes(std::span(upstream::pbr_variant_attributes)
+                                           .subspan(entry.first_attribute, entry.attribute_count),
+                                       "pinned"),
+                .color_target_count = entry.color_target_count,
+                .no_color_output = entry.no_color_output,
+            };
+        });
 }
 #endif
 
@@ -1803,112 +1830,40 @@ WGPURenderPipeline standard_variant_pipeline(
     // colour format is that generator's own recorded row, so two generators
     // whose factories returned different formats build different pipelines.
     std::uint32_t esm_shadow_index, std::optional<DawnTaskTarget> target, bool alpha_to_coverage) {
-    const auto variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(variant, upstream::standard_variants.size(), esm_shadow_index), kind,
-        {shadow_pass, has_depth, unfilterable_emissive, alpha_to_coverage});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format = target ? target->depth
-                                     : (shadow_pass ? WGPUTextureFormat_Depth32Float
-                                                    : WGPUTextureFormat_Depth24PlusStencil8);
-    const auto key = std::make_tuple(variant_key, color_format,
-                                     has_depth ? depth_format : WGPUTextureFormat_Undefined);
-    auto& map = state.standard_variant_pipelines[samples];
-    const auto existing = map.find(key);
-    if (existing != map.end())
-        return existing->second;
-    // After the lookup, as every sibling builder does: a cache hit is every
-    // draw past the first and needs none of the decode.
-    const PipelineKindTraits traits = pipeline_traits(kind);
-    if (state.standard_vertex_modules.size() < upstream::standard_variants.size()) {
-        state.standard_vertex_modules.resize(upstream::standard_variants.size(), nullptr);
-        state.standard_fragment_modules.resize(upstream::standard_variants.size(), nullptr);
-    }
-    const upstream::StandardVariantEntry& entry = upstream::standard_variants[variant];
-    if (!state.standard_vertex_modules[variant]) {
-        const auto stem = [](std::string_view file) {
-            return "variant-std-" + std::string(file.substr(0, file.find(".wgsl")));
-        };
-        state.standard_vertex_modules[variant] =
-            load_wgsl_module(state, stem(entry.vertex_shader).c_str());
-        state.standard_fragment_modules[variant] =
-            load_wgsl_module(state, stem(entry.fragment_shader).c_str());
-    }
-    VariantVertexAttributes inputs;
-    inputs.vertex.reserve(entry.attribute_count);
-    for (std::size_t index = 0; index < entry.attribute_count; ++index) {
-        const upstream::StandardVariantAttribute& input =
-            upstream::standard_variant_attributes[entry.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, inputs)) {
-            dawn_error((std::string("standard variant declares an unmapped vertex ") + "input '" +
-                        std::string(input.name) + "'.")
-                           .c_str());
-        }
-    }
-    std::array<WGPUVertexBufferLayout, vertex_streams.size()> vertex_layouts{};
-    const std::uint32_t vertex_buffer_count = fill_variant_vertex_layouts(inputs, vertex_layouts);
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = standard_pipeline_layout_for(state, variant, unfilterable_emissive);
-    descriptor.vertex.module = state.standard_vertex_modules[variant];
-    descriptor.vertex.entryPoint = string_view("main");
-    descriptor.vertex.bufferCount = vertex_buffer_count;
-    descriptor.vertex.buffers = vertex_layouts.data();
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    // The winding is the kind's under the mirrored-mesh opt-in: the pin
-    // installs a Standard primitive resolver precisely because this family
-    // has none of its own, and a mirrored mesh drawn counter-clockwise
-    // renders inside-out.
-    descriptor.primitive.frontFace = traits.front;
-    descriptor.primitive.cullMode = traits.cull;
-    WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-    apply_pass_depth_state(depth_stencil, shadow_pass, target);
-    depth_stencil.depthWriteEnabled = !entry.no_color_output && traits.transparent
-                                          ? WGPUOptionalBool_False
-                                          : WGPUOptionalBool_True;
-    descriptor.depthStencil = has_depth ? &depth_stencil : nullptr;
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    // The pin's pipeline owners enable coverage for a flagged material on a
-    // multisampled target (`sig._sampleCount > 1 && resolver(material)`).
-    descriptor.multisample.alphaToCoverageEnabled =
-        alpha_to_coverage_enabled(alpha_to_coverage, samples);
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    // An ESM caster variant draws into ONE generator's map -- the task that
-    // owns this pass names it -- so the format is that generator's own row
-    // rather than an assumption that every ESM map agrees.
-    if ((entry.features & upstream::standard_esm_shadow_output_flag) &&
-        esm_shadow_index != invalid_handle) {
-        color_target.format =
-            esm_texture_format(upstream::esm_shadow_resources[esm_shadow_index].textures[0].format);
-    }
-#endif
-    WGPUBlendState blend{};
-    if (traits.transparent) {
-        blend = blend_state_from(transparent_blend);
-        color_target.blend = &blend;
-    }
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = state.standard_fragment_modules[variant];
-    fragment.entryPoint = string_view("main");
-    fragment.targetCount = entry.no_color_output ? 0 : 1;
-    fragment.targets = entry.no_color_output ? nullptr : &color_target;
-    // The Standard sibling of the pinned MRT assembly above, through the
-    // same shared builder.
-    std::vector<WGPUColorTargetState> geometry_targets;
-    if (geometry_task) {
-        apply_geometry_color_targets(fragment, depth_stencil, geometry_targets, state,
-                                     *geometry_task, entry.color_target_count, "standard",
-                                     traits.transparent ? &blend : nullptr);
-    }
-    descriptor.fragment = &fragment;
-    DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
-    if (!pipeline)
-        dawn_error("standard variant pipeline creation failed.");
-    const auto result = map.emplace(key, pipeline.get());
-    if (result.second)
-        (void)pipeline.release();
-    return result.first->second;
+    return variant_pipeline(
+        state, state.standard_variant_pipelines, variant, upstream::standard_variants.size(),
+        {.kind = kind,
+         .samples = samples,
+         .has_depth = has_depth,
+         .shadow_pass = shadow_pass,
+         .esm_shadow_index = esm_shadow_index,
+         .geometry_task = geometry_task,
+         .target = target,
+         .alpha_to_coverage = alpha_to_coverage,
+         .unfilterable_emissive = unfilterable_emissive},
+        "standard", [&] {
+            const auto& entry = upstream::standard_variants[variant];
+            // The deployed module name: generation prefixes the variant stages so
+            // they cannot collide with the scene's own modules.
+            const auto stem = [](std::string_view file) {
+                return "variant-std-" + std::string(file.substr(0, file.find(".wgsl")));
+            };
+            load_variant_modules(state, state.standard_vertex_modules,
+                                 state.standard_fragment_modules, variant,
+                                 upstream::standard_variants.size(), stem(entry.vertex_shader),
+                                 stem(entry.fragment_shader));
+            return VariantStages{
+                .layout = standard_pipeline_layout_for(state, variant, unfilterable_emissive),
+                .vertex = state.standard_vertex_modules[variant],
+                .fragment = state.standard_fragment_modules[variant],
+                .inputs =
+                    variant_attributes(std::span(upstream::standard_variant_attributes)
+                                           .subspan(entry.first_attribute, entry.attribute_count),
+                                       "standard"),
+                .color_target_count = entry.color_target_count,
+                .no_color_output = entry.no_color_output,
+            };
+        });
 }
 #endif
 
@@ -2050,161 +2005,99 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in.
-                      [[maybe_unused]] const FrameTaskRecord* geometry_task,
-                      std::size_t geometry_variant, std::optional<DawnTaskTarget> target) {
-    const bool caster = caster_kind != pal::NodeCasterKind::none;
+                      const FrameTaskRecord* geometry_task, std::size_t geometry_variant,
+                      std::optional<DawnTaskTarget> target) {
     const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
     const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
-    const auto variant_key = pal::variant_pipeline_key(
-        pal::esm_keyed_variant(slot, pal::node_variant_slots(), esm_shadow_index), kind,
-        {shadow_pass, has_depth});
-    const auto color_format = target ? target->color : state.frame_color_format;
-    const auto depth_format = target ? target->depth
-                                     : (shadow_pass ? WGPUTextureFormat_Depth32Float
-                                                    : WGPUTextureFormat_Depth24PlusStencil8);
-    const auto key = std::make_tuple(variant_key, color_format,
-                                     has_depth ? depth_format : WGPUTextureFormat_Undefined);
-    auto& map = state.node_variant_pipelines[samples];
-    const auto existing = map.find(key);
-    if (existing != map.end())
-        return existing->second;
-    if (state.node_vertex_modules.size() < pal::node_variant_slots()) {
-        state.node_vertex_modules.resize(pal::node_variant_slots(), nullptr);
-        state.node_fragment_modules.resize(pal::node_variant_slots(), nullptr);
-    }
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
-    const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
-    if (!state.node_vertex_modules[slot]) {
-        const upstream::NodeVariantStems stems = pal::node_variant_stems(slot);
+    const auto stages = [&] {
+        const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
         // Both entry points live in one composed module, deployed once
         // under the fragment stem -- the vertex stem is an `alsoStages`
         // declaration carrying only compiled artifacts -- so the vertex
         // handle loads the fragment stem's file too. Two handles stay:
         // the teardown's `release_variant_family` releases one per table.
-        const std::string module_file(stems.fragment);
-        state.node_vertex_modules[slot] = load_wgsl_module(state, module_file);
-        state.node_fragment_modules[slot] = load_wgsl_module(state, module_file);
-    }
-    VariantVertexAttributes inputs;
-    inputs.vertex.reserve(view.attribute_count);
-    for (std::size_t index = 0; index < view.attribute_count; ++index) {
-        const upstream::NodeVariantAttribute& input =
-            upstream::node_variant_attributes[view.first_attribute + index];
-        if (!append_variant_attribute(input.name, input.location, inputs)) {
-            dawn_error((std::string("node variant declares an unmapped vertex ") + "input '" +
-                        std::string(input.name) + "'.")
-                           .c_str());
-        }
-    }
-    std::array<WGPUVertexBufferLayout, vertex_streams.size()> vertex_layouts{};
-    const std::uint32_t vertex_buffer_count = fill_variant_vertex_layouts(inputs, vertex_layouts);
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = node_pipeline_layout_for(state, variant, caster_kind, geometry_variant);
-    descriptor.vertex.module = state.node_vertex_modules[slot];
-    descriptor.vertex.entryPoint = string_view("vs_main");
-    descriptor.vertex.bufferCount = vertex_buffer_count;
-    descriptor.vertex.buffers = vertex_layouts.data();
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    descriptor.primitive.frontFace = dawn_front_face(traits.clockwise_front_face);
-    // A geometry view is compiled at the pin's alpha mode 0 whatever the
-    // graph's own blending says (`ensureGeometryCompile` passes it), so its
-    // pipeline neither blends nor drops depth writes.
-    const bool transparent = traits.transparent && !shadow_pass && !caster && !geometry_view;
-    // The graph's culling and alpha-combine state, decoded through the same
-    // shared kind table as the other families. Shadow views force the pin's
-    // alpha mode 0 and therefore keep depth writes and no colour blending,
-    // and so does the geometry view -- but its culling is still the graph's
-    // own `backFaceCulling`, which is the fact the plan's node kinds are
-    // bucketed by, so all three views read the one table.
-    descriptor.primitive.cullMode = dawn_cull_mode(traits.cull);
-    WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-    apply_pass_depth_state(depth_stencil, shadow_pass, target);
-    depth_stencil.depthWriteEnabled = transparent ? WGPUOptionalBool_False : WGPUOptionalBool_True;
-    descriptor.depthStencil = has_depth ? &depth_stencil : nullptr;
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = color_format;
-#if BBLITE_SHADOWS_ESM
-    // The caster writes ONE generator's map, so the format is that
-    // generator's own recorded row rather than the frame's.
-    if (caster && esm_shadow_index != invalid_handle) {
-        color_target.format =
-            esm_texture_format(upstream::esm_shadow_resources[esm_shadow_index].textures[0].format);
-    }
-#endif
-    WGPUBlendState blend{};
-    if (transparent) {
-        blend = blend_state_from(transparent_blend);
-        color_target.blend = &blend;
-    }
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = state.node_fragment_modules[slot];
-    fragment.entryPoint = string_view("fs_main");
-    const bool pcf_caster = caster_kind == pal::NodeCasterKind::pcf;
-    fragment.targetCount = pcf_caster ? 0 : 1;
-    fragment.targets = pcf_caster ? nullptr : &color_target;
+        const std::string module_file(pal::node_variant_stems(slot).fragment);
+        load_variant_modules(state, state.node_vertex_modules, state.node_fragment_modules, slot,
+                             pal::node_variant_slots(), module_file, module_file);
+        VariantStages composed{
+            .layout = node_pipeline_layout_for(state, variant, caster_kind, geometry_variant),
+            .vertex = state.node_vertex_modules[slot],
+            .fragment = state.node_fragment_modules[slot],
+            .vertex_entry = "vs_main",
+            .fragment_entry = "fs_main",
+            .inputs = variant_attributes(std::span(upstream::node_variant_attributes)
+                                             .subspan(view.first_attribute, view.attribute_count),
+                                         "node"),
+            .no_color_output = caster_kind == pal::NodeCasterKind::pcf,
+            // Shadow views force the pin's alpha mode 0, and
+            // `ensureGeometryCompile` passes it.
+            .opaque_view = shadow_pass || caster_kind != pal::NodeCasterKind::none || geometry_view,
+        };
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-    // The task's own attachments, through the builder the two material
-    // families' MRT arms take. No blend and no trailing output: a geometry
-    // view is compiled at the pin's alpha mode 0 and
-    // `createNodeGeometryMaterialView` refuses `emitColor`.
-    std::vector<WGPUColorTargetState> geometry_targets;
-    if (geometry_view) {
-        apply_geometry_color_targets(
-            fragment, depth_stencil, geometry_targets, state, *geometry_task,
-            upstream::node_geometry_variants[geometry_variant].color_target_count, "node", nullptr);
-    }
+        if (geometry_view)
+            composed.color_target_count =
+                upstream::node_geometry_variants[geometry_variant].color_target_count;
 #endif
-    descriptor.fragment = &fragment;
-    DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
-    if (!pipeline)
-        dawn_error("node variant pipeline creation failed.");
+        return composed;
+    };
+    const auto built = [&]([[maybe_unused]] WGPURenderPipeline result,
+                           [[maybe_unused]] const WGPURenderPipelineDescriptor& descriptor) {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-    if (state.node_capture.capture.enabled()) {
-        NodeGpuPipelineCapture receipt;
-        receipt.id = state.node_capture.allocate(pipeline.get(), "node-pipeline");
-        receipt.variant = static_cast<std::uint32_t>(variant);
-        receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
-        receipt.color_target_count = static_cast<std::uint32_t>(fragment.targetCount);
-        receipt.samples = descriptor.multisample.count;
-        receipt.topology = descriptor.primitive.topology == WGPUPrimitiveTopology_TriangleList
-                               ? "triangle-list"
-                               : "unknown";
-        receipt.cull_mode = descriptor.primitive.cullMode == WGPUCullMode_None   ? "none"
-                            : descriptor.primitive.cullMode == WGPUCullMode_Back ? "back"
-                                                                                 : "front";
-        receipt.front_face = descriptor.primitive.frontFace == WGPUFrontFace_CCW ? "ccw" : "cw";
-        for (std::uint32_t buffer = 0; buffer < vertex_buffer_count; ++buffer) {
-            const auto& layout = vertex_layouts[buffer];
-            for (std::size_t i = 0; i < layout.attributeCount; ++i) {
-                const auto& attribute = layout.attributes[i];
-                const auto begin = upstream::node_variant_attributes.begin() + view.first_attribute;
-                const auto end = begin + view.attribute_count;
-                const auto source = std::find_if(begin, end, [&](const auto& entry) {
-                    return entry.location == attribute.shaderLocation;
-                });
-                if (source == end)
-                    throw std::runtime_error("Node pipeline attribute has no source declaration.");
-                const char* format = attribute.format == WGPUVertexFormat_Float32x2   ? "float32x2"
-                                     : attribute.format == WGPUVertexFormat_Float32x3 ? "float32x3"
-                                     : attribute.format == WGPUVertexFormat_Float32x4 ? "float32x4"
-                                                                                      : "unknown";
-                receipt.attributes.push_back({std::string(source->name), format,
-                                              attribute.shaderLocation, buffer,
-                                              static_cast<std::size_t>(attribute.offset),
-                                              static_cast<std::size_t>(layout.arrayStride)});
+        if (state.node_capture.capture.enabled()) {
+            const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
+            NodeGpuPipelineCapture receipt;
+            receipt.id = state.node_capture.allocate(result, "node-pipeline");
+            receipt.variant = static_cast<std::uint32_t>(variant);
+            receipt.geometry_variant = geometry_view ? static_cast<int>(geometry_variant) : -1;
+            receipt.color_target_count =
+                static_cast<std::uint32_t>(descriptor.fragment->targetCount);
+            receipt.samples = descriptor.multisample.count;
+            receipt.topology = descriptor.primitive.topology == WGPUPrimitiveTopology_TriangleList
+                                   ? "triangle-list"
+                                   : "unknown";
+            receipt.cull_mode = descriptor.primitive.cullMode == WGPUCullMode_None   ? "none"
+                                : descriptor.primitive.cullMode == WGPUCullMode_Back ? "back"
+                                                                                     : "front";
+            receipt.front_face = descriptor.primitive.frontFace == WGPUFrontFace_CCW ? "ccw" : "cw";
+            for (std::uint32_t buffer = 0; buffer < descriptor.vertex.bufferCount; ++buffer) {
+                const auto& layout = descriptor.vertex.buffers[buffer];
+                for (std::size_t i = 0; i < layout.attributeCount; ++i) {
+                    const auto& attribute = layout.attributes[i];
+                    const auto begin =
+                        upstream::node_variant_attributes.begin() + view.first_attribute;
+                    const auto end = begin + view.attribute_count;
+                    const auto source = std::find_if(begin, end, [&](const auto& entry) {
+                        return entry.location == attribute.shaderLocation;
+                    });
+                    if (source == end)
+                        throw std::runtime_error(
+                            "Node pipeline attribute has no source declaration.");
+                    const char* format =
+                        attribute.format == WGPUVertexFormat_Float32x2   ? "float32x2"
+                        : attribute.format == WGPUVertexFormat_Float32x3 ? "float32x3"
+                        : attribute.format == WGPUVertexFormat_Float32x4 ? "float32x4"
+                                                                         : "unknown";
+                    receipt.attributes.push_back({std::string(source->name), format,
+                                                  attribute.shaderLocation, buffer,
+                                                  static_cast<std::size_t>(attribute.offset),
+                                                  static_cast<std::size_t>(layout.arrayStride)});
+                }
             }
+            state.node_capture.capture.pipeline(std::move(receipt));
         }
-        state.node_capture.capture.pipeline(std::move(receipt));
-    }
 #endif
-    const auto [entry, inserted] = map.emplace(key, pipeline.get());
-    if (inserted)
-        static_cast<void>(pipeline.release());
-    return entry->second;
+    };
+    return variant_pipeline(state, state.node_variant_pipelines, slot, pal::node_variant_slots(),
+                            {.kind = kind,
+                             .samples = samples,
+                             .has_depth = has_depth,
+                             .shadow_pass = shadow_pass,
+                             .esm_shadow_index = esm_shadow_index,
+                             .geometry_task = geometry_view ? geometry_task : nullptr,
+                             .target = target},
+                            "node", stages, built);
 }
 
 void fill_node_draw_buffers(DawnState& state, DawnDrawState& draw_state,
@@ -2505,7 +2398,8 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0 &&                    \
     BBLITE_NODE_GEOMETRY_VARIANTS > 0
-void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                              NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists) {
@@ -2514,11 +2408,11 @@ void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks,
             if (draw.item.material_kind != upstream::RenderMaterialKind::node) {
                 continue;
             }
-            if (draw.item_index >= state.meshes.size())
+            if (draw.item_index >= meshes.size())
                 continue;
             const std::size_t geometry_variant = pal::require_node_geometry_variant(
                 draw.item.shader_variant, static_cast<std::size_t>(task.geometry.shader_index));
-            DawnMesh& mesh = state.meshes[draw.item_index];
+            DawnMesh& mesh = meshes[draw.item_index];
             DawnDrawState& draw_state =
                 ensure_node_geometry_draw_buffers(state, mesh, geometry_variant);
             write_node_mesh_block(

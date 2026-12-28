@@ -11,13 +11,13 @@
 #include "pal_webgpu_usage.hpp"
 #include <bblite/features/csm_static_cache.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
-#include <bblite/features/has_post_process.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/live_task_add.hpp>
 #include <bblite/features/render_target_disposal.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 
+#include "pal_dawn_pinned_program.hpp"
 #include "pal_dawn_scene.hpp"
 
 namespace bbl::pal {
@@ -44,29 +44,13 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
     require_executable_frame_tasks(engine);
 #endif
-    if (state.render_targets_version == engine.render_targets_version &&
-        state.render_targets.size() == engine.render_targets.size() &&
-        state.frame_graph_width == width && state.frame_graph_height == height &&
-        !surface_targets_changed(engine, state.render_targets, width, height)) {
-        synchronize_render_target_lifecycles(engine);
+    if (frame_graph_textures_current(state, engine, width, height))
         return;
-    }
     const auto target_plans =
         plan_render_targets(engine, width, height, state.surface_format,
                             [](TextureFormatClass format) { return texture_format(format); });
     state.release_frame_graph_textures(&engine);
-#if BBLITE_SHADOW_RECEIVERS
-    // Every shadow map was just released with the other targets, so the
-    // render gate's "already rendered" sentinels no longer describe a
-    // texture that exists: each generator's next frame must render.
-    state.shadow_refresh.invalidate_rendered_maps();
-#endif
-#if BBLITE_CSM_STATIC_CACHE
-    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
-        if (generator.csm_cache)
-            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
-    }
-#endif
+    invalidate_released_shadow_maps(state, engine);
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
@@ -224,28 +208,7 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
         }
     }
 
-    if (state.geometry_tasks.size() < engine.frame_tasks.size()) {
-        state.geometry_tasks.resize(engine.frame_tasks.size());
-    }
-#if BBLITE_HAS_POST_PROCESS
-    if (state.post_process_tasks.size() < engine.frame_tasks.size()) {
-        state.post_process_tasks.resize(engine.frame_tasks.size());
-    }
-    // Each post-process task keeps one entry per pass it records, sized here
-    // rather than grown from the record path: a composite's chain is known
-    // before a frame starts and its entries own vectors worth not moving.
-    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
-        const FrameTaskRecord& task = engine.frame_tasks[index];
-        // A screen-space task's history copy and composite are ordinary
-        // passes in the same list, recorded by the same pass path.
-        if (task.kind != FrameTaskKind::post_process && task.kind != FrameTaskKind::screen_space) {
-            continue;
-        }
-        if (state.post_process_tasks[index].size() < task.post_process.passes.size()) {
-            state.post_process_tasks[index].resize(task.post_process.passes.size());
-        }
-    }
-#endif
+    size_frame_graph_tasks(state, engine);
 #if BBLITE_HAS_SCREEN_SPACE
     if (state.screen_space_tasks.size() < engine.frame_tasks.size()) {
         state.screen_space_tasks.resize(engine.frame_tasks.size());
@@ -573,28 +536,12 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
 void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
                        const DawnRenderTarget& target) {
     if (!state.depth_copy_pipeline) {
-        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-        wgsl.code = string_view(depth_copy_wgsl);
-        WGPUShaderModuleDescriptor module_descriptor{};
-        module_descriptor.nextInChain = &wgsl.chain;
-        module_descriptor.label = string_view("depth-copy");
-        state.depth_copy_module = wgpuDeviceCreateShaderModule(state.device, &module_descriptor);
-        WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.vertex.module = state.depth_copy_module;
-        descriptor.vertex.entryPoint = string_view("vs");
-        descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-        color_target.format = WGPUTextureFormat_R32Float;
-        WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-        fragment.module = state.depth_copy_module;
-        fragment.entryPoint = string_view("fs");
-        fragment.targetCount = 1;
-        fragment.targets = &color_target;
-        descriptor.fragment = &fragment;
-        state.depth_copy_pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!state.depth_copy_pipeline) {
-            dawn_error("depth copy pipeline creation failed.");
-        }
+        const DawnShaderModule module{load_wgsl_module(state, "depth-copy.frag")};
+        const WGPUTextureFormat format = WGPUTextureFormat_R32Float;
+        state.depth_copy_pipeline =
+            create_dawn_fullscreen_pipeline(state.device, nullptr, module.get(), "vs", "fs", {},
+                                            {&format, 1}, "depth copy pipeline")
+                .release();
     }
     DawnBindGroupLayout layout{wgpuRenderPipelineGetBindGroupLayout(state.depth_copy_pipeline, 0)};
     WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;

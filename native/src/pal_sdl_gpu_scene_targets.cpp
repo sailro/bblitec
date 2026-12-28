@@ -8,7 +8,6 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_pass_camera.hpp"
-#include <bblite/features/csm_static_cache.hpp>
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
@@ -20,6 +19,7 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 
+#include "pal_sdl_gpu_pinned_program.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 namespace bbl::pal {
@@ -138,43 +138,13 @@ void create_transmission_color(GpuState& state) {
 
 #if BBLITE_HAS_PBR_RENDERER
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
-    constexpr const char* source = R"msl(
-#include <metal_stdlib>
-using namespace metal;
-vertex float4 copy_vs(uint i [[vertex_id]]) {
-    return float4(float2(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0), 0, 1);
-}
-fragment float copy_fs(float4 p [[position]], depth2d<float> t [[texture(0)]]) {
-    return t.read(uint2(p.xy));
-}
-)msl";
-    SDL_GPUShaderCreateInfo shader{};
-    shader.code = reinterpret_cast<const Uint8*>(source);
-    shader.code_size = std::strlen(source);
-    shader.format = SDL_GPU_SHADERFORMAT_MSL;
-    shader.entrypoint = "copy_vs";
-    shader.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-    OwnedSdlShader vertex{SDL_CreateGPUShader(device, &shader), {device}};
-    if (!vertex)
-        gpu_error("SDL_CreateGPUShader depth copy vertex");
-    shader.entrypoint = "copy_fs";
-    shader.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-    shader.num_samplers = 1;
-    OwnedSdlShader fragment{SDL_CreateGPUShader(device, &shader), {device}};
-    if (!fragment)
-        gpu_error("SDL_CreateGPUShader depth copy fragment");
-    SDL_GPUColorTargetDescription color{};
-    color.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-    SDL_GPUGraphicsPipelineCreateInfo pipeline{};
-    pipeline.vertex_shader = vertex.get();
-    pipeline.fragment_shader = fragment.get();
-    pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    pipeline.target_info.num_color_targets = 1;
-    pipeline.target_info.color_target_descriptions = &color;
-    OwnedSdlPipeline built{create_sdl_gpu_graphics_pipeline(device, vertex, &pipeline), {device}};
-    if (!built)
-        gpu_error("SDL_CreateGPUGraphicsPipeline depth copy");
-    return built;
+    const PinnedStage vertex =
+        load_pinned_stage(device, "depth-copy.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+    const PinnedStage fragment =
+        load_pinned_stage(device, "depth-copy.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+    return create_sdl_fullscreen_pipeline(device, vertex.shader, fragment.shader, {&format, 1},
+                                          "SDL_CreateGPUGraphicsPipeline depth copy");
 }
 
 void encode_metal_depth_copy(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth,
@@ -303,29 +273,13 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
     require_executable_frame_tasks(engine);
 #endif
-    if (state.render_targets_version == engine.render_targets_version &&
-        state.render_targets.size() == engine.render_targets.size() &&
-        state.frame_graph_width == width && state.frame_graph_height == height &&
-        !surface_targets_changed(engine, state.render_targets, width, height)) {
-        synchronize_render_target_lifecycles(engine);
+    if (frame_graph_textures_current(state, engine, width, height))
         return;
-    }
     const auto target_plans =
         plan_render_targets(engine, width, height, surface_format,
                             [](TextureFormatClass format) { return texture_format(format); });
     release_frame_graph_textures(state, &engine);
-#if BBLITE_SHADOW_RECEIVERS
-    // Every shadow map was just released with the other targets, so the
-    // render gate's "already rendered" sentinels no longer describe a
-    // texture that exists: each generator's next frame must render.
-    state.shadow_refresh.invalidate_rendered_maps();
-#endif
-#if BBLITE_CSM_STATIC_CACHE
-    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
-        if (generator.csm_cache)
-            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
-    }
-#endif
+    invalidate_released_shadow_maps(state, engine);
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
@@ -473,28 +427,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         }
     }
 
-    if (state.geometry_tasks.size() < engine.frame_tasks.size()) {
-        state.geometry_tasks.resize(engine.frame_tasks.size());
-    }
-#if BBLITE_HAS_POST_PROCESS
-    if (state.post_process_tasks.size() < engine.frame_tasks.size()) {
-        state.post_process_tasks.resize(engine.frame_tasks.size());
-    }
-    // Each post-process task keeps one entry per pass it records, sized here
-    // rather than grown from the record path: a composite's chain is known
-    // before a frame starts and its entries own vectors worth not moving.
-    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
-        const FrameTaskRecord& task = engine.frame_tasks[index];
-        // A screen-space task's history copy and composite are ordinary
-        // passes in the same list, recorded by the same pass path.
-        if (task.kind != FrameTaskKind::post_process && task.kind != FrameTaskKind::screen_space) {
-            continue;
-        }
-        if (state.post_process_tasks[index].size() < task.post_process.passes.size()) {
-            state.post_process_tasks[index].resize(task.post_process.passes.size());
-        }
-    }
-#endif
+    size_frame_graph_tasks(state, engine);
     for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
         const FrameTaskRecord& record = engine.frame_tasks[index];
         if (record.kind != FrameTaskKind::geometry)

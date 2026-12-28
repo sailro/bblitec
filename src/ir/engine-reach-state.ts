@@ -475,6 +475,9 @@ export interface CountedLoop {
     readonly iterations: number;
 }
 
+/** What tells the texture of one fog volume's density mask from another's: the value the reach tracks, or where it comes from. */
+export type FogMaskKey = Reached | IrLocal | IrExpression;
+
 /** What the reach knows of a value an engine operation made. */
 export type Reached =
     | { readonly kind: "engine"; readonly samples?: 1 | 4 }
@@ -548,7 +551,7 @@ export type Reached =
     /** A `createFogVolume` handle with its static mask/source metadata. */
     | {
           readonly kind: "fog-volume";
-          readonly maskKey?: Reached | string;
+          readonly maskKey?: FogMaskKey;
           readonly densitySource?: {
               readonly shader: string;
               readonly functionName: string;

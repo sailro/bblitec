@@ -341,6 +341,8 @@ test("registers unique generated scene targets", () => {
             "regression-overlay-post-process",
             "regression-overlay-post-process-single-sample",
             "regression-overlay-gpu-timing",
+            "regression-two-ssr",
+            "regression-cookies",
             "regression-gltf-node-transform-animation",
             "regression-node-local-attributes",
             "scene144",

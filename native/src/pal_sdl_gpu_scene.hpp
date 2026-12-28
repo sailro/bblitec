@@ -59,6 +59,7 @@
 #endif
 #include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
+#include <bblite/upstream/thin_instance_cull.hpp>
 #if BBLITE_MESH_OPACITY
 #include <bblite/upstream/mesh_opacity.hpp>
 #endif
@@ -101,6 +102,9 @@
 #include "pal_gpu_pipeline.hpp"
 #include "pal_sdl_gpu_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#if BBLITE_LIGHT_COOKIES
+#include "pal_gpu_light_cookie.hpp"
+#endif
 #include "pal_scene_synchronize.hpp"
 #include "pal_texture_upload_cache.hpp"
 #include "pal_sdl_gpu_compute_texture.hpp"
@@ -207,31 +211,21 @@ void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camer
     return clockwise ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
 }
 
-/** Local-space bounding sphere `{cx, cy, cz, radius}` from mesh geometry bounds and overrides. */
+/**
+ * Local-space bounding sphere `{cx, cy, cz, radius}`. A geometry's box, folded from its positions,
+ * is read before a bound the scene assigned, which only bounds a mesh without positions.
+ */
 [[nodiscard]] inline bool compute_mesh_local_bounding_sphere(const Engine& engine,
                                                              const MeshRecord& record,
                                                              std::array<float, 4>& out) {
     const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
     if (!bounds.minimum || !bounds.maximum)
         return false;
-    const Vec3 minimum = *bounds.minimum;
-    const Vec3 maximum = *bounds.maximum;
-    if (!std::isfinite(minimum.x) || !std::isfinite(minimum.y) || !std::isfinite(minimum.z) ||
-        !std::isfinite(maximum.x) || !std::isfinite(maximum.y) || !std::isfinite(maximum.z) ||
-        minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z) {
-        return false;
-    }
-    const float cx = minimum.x * 0.5f + maximum.x * 0.5f;
-    const float cy = minimum.y * 0.5f + maximum.y * 0.5f;
-    const float cz = minimum.z * 0.5f + maximum.z * 0.5f;
-    const float dx = maximum.x - cx;
-    const float dy = maximum.y - cy;
-    const float dz = maximum.z - cz;
-    const float radius = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(radius))
-        return false;
-    out = {cx, cy, cz, radius};
-    return true;
+    const Vec3& minimum = *bounds.minimum;
+    const Vec3& maximum = *bounds.maximum;
+    return upstream::compute_thin_cull_local_sphere(
+        upstream::ThinCullBox{{minimum.x, minimum.y, minimum.z}, {maximum.x, maximum.y, maximum.z}},
+        out);
 }
 
 struct SharedShaderGeometry;
@@ -2309,8 +2303,8 @@ GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialReco
  * whatever sat at that index.
  */
 PinnedResource
-pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& name,
-                    [[maybe_unused]] std::size_t variant,
+pinned_resource_for(GpuState& state, [[maybe_unused]] const Scene& scene, const GpuMesh& mesh,
+                    const std::string& name, [[maybe_unused]] std::size_t variant,
                     // Which stage's texture list the name came from, and its index there:
                     // the pair that makes the group-2 fallback below a cached-row index.
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
@@ -3318,10 +3312,9 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
 #endif
 #if BBLITE_LIGHT_COOKIES
 /** Ensure light-cookie GPU state and enqueue parallel compilation of its blit pipeline. */
-void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
+void prepare_light_cookie_pipeline_jobs(GpuState& state,
                                         const std::vector<std::shared_ptr<Scene>>& scenes,
-                                        std::vector<std::function<void()>>& jobs,
-                                        bool include_disabled = false);
+                                        std::vector<std::function<void()>>& jobs);
 /**
  * Pre-create the light-cookie state, upload the cookie sources `scene` binds and allocate the
  * array its first frame copies them into.
@@ -3329,9 +3322,12 @@ void prepare_light_cookie_pipeline_jobs(GpuState& state, const Engine& engine,
 void prewarm_light_cookie_resources(GpuState& state, const Engine& engine, const Scene& scene);
 void prepare_light_cookies(GpuState& state, const Engine& engine, const Scene& scene,
                            SDL_GPUCommandBuffer* command);
-std::pair<SDL_GPUTexture*, SDL_GPUSampler*> light_cookie_active_texture(GpuState& state);
-SDL_GPUBuffer* light_cookie_active_uniform_buffer(GpuState& state);
-std::span<const std::byte> light_cookie_active_uniform_bytes(GpuState& state);
+/** The array and block `scene` binds: its cookies', or a placeholder holding none. */
+std::pair<SDL_GPUTexture*, SDL_GPUSampler*> light_cookie_texture(GpuState& state,
+                                                                 const Scene& scene);
+SDL_GPUBuffer* light_cookie_uniform_buffer(GpuState& state, const Scene& scene);
+std::span<const std::byte> light_cookie_uniform_bytes(GpuState& state, const Scene& scene);
+LightCookieVersions light_cookie_versions(GpuState& state, const Scene& scene);
 #endif
 
 } // namespace sdl_scene

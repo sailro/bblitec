@@ -285,6 +285,10 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
         features: ["light:clustered"],
     },
     {
+        source: "upstream/src/light_cookie.cpp",
+        features: ["light:cookie"],
+    },
+    {
         source: "upstream/src/image_skybox.cpp",
         features: ["background:image-skybox"],
     },

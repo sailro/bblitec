@@ -47,7 +47,6 @@ FrameOptions read_frame_options() {
     options.screenshot_path = environment_variable(capture_output_variables.screenshot);
     options.id_buffer_path = environment_variable(capture_output_variables.id_buffer);
     options.cluster_buffer_path = environment_variable(capture_output_variables.cluster_buffer);
-    options.shader_directory = environment_variable("BBLITE_GPU_SHADER_DIR");
     options.copy_task_filter = environment_variable("BBLITE_COPY_TASK");
     options.render_capture_path = environment_variable(capture_output_variables.render_capture);
 #if !BBLITE_VISUAL_CAPTURE

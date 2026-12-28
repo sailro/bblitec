@@ -37,8 +37,11 @@ export type DeviceMethod =
     | "createPipelineLayout"
     | "createRenderPipeline"
     | "createComputePipeline"
+    | "createComputePipelineAsync"
     | "createBindGroup"
-    | "createCommandEncoder";
+    | "createCommandEncoder"
+    | "pushErrorScope"
+    | "popErrorScope";
 
 type QueueMethod =
     "writeBuffer" | "writeTexture" | "copyExternalImageToTexture" | "submit";
@@ -47,6 +50,7 @@ type EncoderMethod =
     | "beginRenderPass"
     | "beginComputePass"
     | "copyTextureToTexture"
+    | "copyBufferToBuffer"
     | "clearBuffer"
     | "finish";
 type ComputePassMethod =
@@ -349,6 +353,16 @@ interface RecordedComputePipelineDescriptor {
     };
 }
 
+/** One group's layout a pipeline derives from its shaders, the same at each read. */
+function derivedLayout(layouts: Map<number, object>, index: number): object {
+    let layout = layouts.get(index);
+    if (!layout) {
+        layout = {};
+        layouts.set(index, layout);
+    }
+    return layout;
+}
+
 export class RecordedComputePipeline {
     private readonly layouts = new Map<number, object>();
     public constructor(
@@ -356,12 +370,7 @@ export class RecordedComputePipeline {
     ) {}
 
     public getBindGroupLayout(index: number): object {
-        let layout = this.layouts.get(index);
-        if (!layout) {
-            layout = {};
-            this.layouts.set(index, layout);
-        }
-        return layout;
+        return derivedLayout(this.layouts, index);
     }
 }
 
@@ -392,6 +401,14 @@ export type RecordedCommand<S extends DescriptorShapes> =
           readonly size: number;
       }
     | { readonly kind: "copy"; readonly copy: RecordedTextureCopy }
+    | {
+          readonly kind: "copyBuffer";
+          readonly source: RecordedBuffer;
+          readonly sourceOffset: number;
+          readonly destination: RecordedBuffer;
+          readonly destinationOffset: number;
+          readonly size: number;
+      }
     | {
           readonly kind: "upload";
           readonly texture: RecordedTexture;
@@ -431,8 +448,13 @@ export interface RecordedDeviceMethods<S extends DescriptorShapes> {
     createComputePipeline(
         descriptor: RecordedComputePipelineDescriptor,
     ): RecordedComputePipeline;
+    createComputePipelineAsync(
+        descriptor: RecordedComputePipelineDescriptor,
+    ): Promise<RecordedComputePipeline>;
     createBindGroup(descriptor: S["bindGroup"]): S["bindGroup"];
     createCommandEncoder(descriptor?: { readonly label?: string }): object;
+    pushErrorScope(filter: string): void;
+    popErrorScope(): Promise<null>;
 }
 
 /** Everything a device recorded, in call order per kind. */
@@ -837,6 +859,28 @@ export function createRecordingDevice<
                         },
                     });
                 },
+                copyBufferToBuffer: (
+                    source: unknown,
+                    sourceOffset: number,
+                    destination: unknown,
+                    destinationOffset: number,
+                    size: number,
+                ) => {
+                    recordCommand({
+                        kind: "copyBuffer",
+                        source: recordedBuffer(
+                            source,
+                            "a buffer copy's source",
+                        ),
+                        sourceOffset,
+                        destination: recordedBuffer(
+                            destination,
+                            "a buffer copy's destination",
+                        ),
+                        destinationOffset,
+                        size,
+                    });
+                },
                 finish: () => {
                     const buffer = {};
                     if (submittedOrder) {
@@ -955,6 +999,22 @@ export function createRecordingDevice<
     };
     if (contract.queue !== undefined) deviceFields["queue"] = queue;
 
+    const createComputePipeline = (
+        descriptor: RecordedComputePipelineDescriptor,
+    ): RecordedComputePipeline => {
+        const pipeline = new RecordedComputePipeline({
+            ...descriptor,
+            compute: {
+                ...descriptor.compute,
+                ...(descriptor.compute.constants && {
+                    constants: { ...descriptor.compute.constants },
+                }),
+            },
+        });
+        kinds.set(pipeline, "computePipeline");
+        return pipeline;
+    };
+
     const methods: Readonly<Record<DeviceMethod, SurfaceMethod>> = {
         createBuffer: (descriptor: RecordedBufferDescriptor) => {
             const buffer = new RecordedBuffer(descriptor, producer);
@@ -968,13 +1028,21 @@ export function createRecordingDevice<
         },
         createSampler: (descriptor: S["sampler"]) =>
             copied("sampler", samplers, descriptor, "createSampler"),
-        createShaderModule: (descriptor: S["shaderModule"]) =>
-            copied(
+        createShaderModule: (descriptor: S["shaderModule"]) => {
+            const shaderModule = copied(
                 "shaderModule",
                 shaderModules,
                 descriptor,
                 "createShaderModule",
-            ),
+            );
+            // Off the copy's enumerable members, which producers read back
+            // as the descriptor.
+            Object.defineProperty(shaderModule, "getCompilationInfo", {
+                enumerable: false,
+                value: () => Promise.resolve({ messages: [] }),
+            });
+            return shaderModule;
+        },
         createBindGroupLayout: (descriptor: S["bindGroupLayout"]) =>
             copied(
                 "bindGroupLayout",
@@ -997,12 +1065,14 @@ export function createRecordingDevice<
                 "createRenderPipeline",
             );
             // `getBindGroupLayout(i)` of an explicit layout is that layout's
-            // group; kept off the copy's enumerable members, which producers
+            // group, and of an "auto" one the group's own; kept off the copy's enumerable members, which producers
             // read back as the descriptor.
+            const derived = new Map<number, object>();
             Object.defineProperty(pipeline, "getBindGroupLayout", {
                 enumerable: false,
                 value: (index: number): unknown => {
                     const layout = (descriptor as { layout?: unknown }).layout;
+                    if (layout === "auto") return derivedLayout(derived, index);
                     const groups =
                         typeof layout === "object" && layout !== null
                             ? (layout as { bindGroupLayouts?: unknown })
@@ -1023,21 +1093,12 @@ export function createRecordingDevice<
             });
             return pipeline;
         },
-        createComputePipeline: (
+        createComputePipeline,
+        createComputePipelineAsync: (
             descriptor: RecordedComputePipelineDescriptor,
-        ) => {
-            const pipeline = new RecordedComputePipeline({
-                ...descriptor,
-                compute: {
-                    ...descriptor.compute,
-                    ...(descriptor.compute.constants && {
-                        constants: { ...descriptor.compute.constants },
-                    }),
-                },
-            });
-            kinds.set(pipeline, "computePipeline");
-            return pipeline;
-        },
+        ) => Promise.resolve(createComputePipeline(descriptor)),
+        pushErrorScope: () => undefined,
+        popErrorScope: () => Promise.resolve(null),
         createBindGroup: (descriptor: S["bindGroup"]) =>
             copied("bindGroup", bindGroups, descriptor, "createBindGroup"),
         createCommandEncoder: () =>

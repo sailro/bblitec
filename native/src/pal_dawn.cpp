@@ -150,12 +150,7 @@ void fill_base_vertex_attributes(WGPUVertexAttribute* attributes) {
 
 PipelineKindTraits pipeline_traits(upstream::RenderPipelineKind kind) {
     const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    if (traits.family == upstream::RenderMaterialKind::node) {
-        dawn_error("render pipeline arm " + std::to_string(static_cast<int>(kind.arm)) +
-                   " is not implemented yet.");
-    }
     PipelineKindTraits result;
-    result.standard = traits.family == upstream::RenderMaterialKind::standard;
     result.transparent = traits.transparent;
     result.cull = dawn_cull_mode(traits.cull);
     result.front = dawn_front_face(traits.clockwise_front_face);
@@ -307,10 +302,9 @@ DawnPipeline& pipeline_for(DawnState& state, upstream::RenderPipelineKind kind,
     // Every other family draws through its composed variant pipelines;
     // this one builds ShaderMaterial pipelines alone.
     if (!traits.shader) {
-        dawn_error(traits.standard ? "transcribed Standard pipeline requested; the composed "
-                                     "variants own every Standard draw."
-                                   : "transcribed PBR pipeline requested; the composed "
-                                     "variants own every PBR draw.");
+        dawn_error("a ShaderMaterial pipeline was requested for render pipeline arm " +
+                   std::to_string(static_cast<int>(kind.arm)) +
+                   ", whose draws the composed variants own.");
     }
     const upstream::ShaderVariantInfo& shader_info = upstream::shader_variant_info(shader_variant);
     if (!shader_info.draw_reachable)
@@ -2078,10 +2072,10 @@ public:
                         // decides only whether it is written at all.
                         if (pinned_lists_have_pinned_draws(
                                 handle_at(state.render_tasks, handle).draw_lists)) {
-                            write_pinned_geometry_prologue(state, graph_scene, engine,
-                                                           *geometry_pass.camera, task.geometry,
-                                                           handle_at(state.geometry_tasks, handle),
-                                                           geometry_pass.matrices.view_projection);
+                            write_pinned_geometry_prologue(
+                                state, graph_scene, engine, *geometry_pass.camera, task.geometry,
+                                handle_at(state.geometry_tasks, handle),
+                                geometry_pass.matrices.view_projection, graph_lights);
                         }
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0 || BBLITE_GEOMETRY_VELOCITY
@@ -2103,13 +2097,13 @@ public:
                         // each draw's mesh and material blocks against the MRT
                         // variant the selector table keys on this task.
                         write_pinned_geometry_task(
-                            state, graph_scene, engine, task,
+                            state, *pass_meshes, graph_scene, engine, task,
                             handle_at(state.geometry_tasks, handle),
                             handle_at(state.render_tasks, handle).draw_lists);
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0
                         write_standard_geometry_task(
-                            state, graph_scene, engine, task,
+                            state, *pass_meshes, graph_scene, engine, task,
                             handle_at(state.geometry_tasks, handle),
                             handle_at(state.render_tasks, handle).draw_lists);
 #endif
@@ -2117,7 +2111,8 @@ public:
                         // The node family's own MRT arm, third and last: the
                         // view composed for this task, its mesh block and the
                         // group carrying the task's gpUniforms.
-                        write_node_geometry_task(state, node_mesh_blocks, graph_scene, engine, task,
+                        write_node_geometry_task(state, *pass_meshes, node_mesh_blocks, graph_scene,
+                                                 engine, task,
                                                  handle_at(state.geometry_tasks, handle),
                                                  handle_at(state.render_tasks, handle).draw_lists);
 #endif
@@ -2575,7 +2570,9 @@ public:
 
         if (!whole_frame_graph) {
 #if BBLITE_LIGHT_COOKIES
-            prepare_light_cookies(state, engine, scene, encoder);
+            for (const std::shared_ptr<Scene>& cookie_scene : data_.active_registered_scenes)
+                if (cookie_scene)
+                    prepare_light_cookies(state, engine, *cookie_scene, encoder);
 #endif
             write_material_uniforms(render_plan.draw_lists.opaque,
                                     current_frame().frame_pass_matrices);
@@ -3762,7 +3759,7 @@ public:
                                                                     samples, true, &task, false,
                                                                     invalid_handle, geometry_target,
                                                                     draw.item.alpha_to_coverage),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group, mesh.vertices,
                                             pinned_streams, mesh.indices, mesh.index_count);
                                         continue;
@@ -3802,7 +3799,7 @@ public:
                                                 state, variant, draw.pipeline, samples, true, false,
                                                 &task, false, invalid_handle, geometry_target,
                                                 draw.item.alpha_to_coverage),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group, mesh.vertices,
                                             standard_streams, mesh.indices, mesh.index_count);
                                         continue;
@@ -3838,7 +3835,7 @@ public:
                                                 samples, true, false, pal::NodeCasterKind::none,
                                                 invalid_handle, &task, geometry_variant,
                                                 geometry_target),
-                                            bound_pipeline, pinned_geometry_frame_group(state),
+                                            bound_pipeline, geometry.pinned_frame_group,
                                             draw_state_it->second.group,
                                             // A node graph reads the baked
                                             // vertices under the identity world,
@@ -4187,23 +4184,27 @@ public:
                             }
                             continue;
                         }
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        const auto present_linear = [&](RenderTargetHandle linear) {
+                            const RenderTargetRecord& record =
+                                pal::resolve_render_target(engine, linear, target_user);
+                            const DawnRenderTarget& source = pal::resolve_gpu_target(
+                                engine, state.render_targets, linear, target_user);
+                            const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
+                            encode_image_processing(state, encoder, surface_view, graph_scene,
+                                                    source.color_view, present_timestamps.get(),
+                                                    target_sample_count(state, record) > 1);
+                            capture_source = surface_texture.texture;
+                            frame_graph_presented = true;
+                        };
+#endif
                         if (task.kind == FrameTaskKind::linear_image_processing) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                             const RenderTargetHandle linear_handle =
                                 pal::FrameOptions::linear_image_processing_source(engine,
                                                                                   graph_scene);
                             if (linear_handle.value != invalid_handle) {
-                                const RenderTargetRecord& linear_rt_rec =
-                                    pal::resolve_render_target(engine, linear_handle, target_user);
-                                const DawnRenderTarget& linear_source = pal::resolve_gpu_target(
-                                    engine, state.render_targets, linear_handle, target_user);
-                                const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
-                                encode_image_processing(
-                                    state, encoder, surface_view, graph_scene,
-                                    linear_source.color_view, present_timestamps.get(),
-                                    target_sample_count(state, linear_rt_rec) > 1);
-                                capture_source = surface_texture.texture;
-                                frame_graph_presented = true;
+                                present_linear(linear_handle);
                                 continue;
                             }
 #endif
@@ -4212,19 +4213,16 @@ public:
                         }
                         if (task.kind == FrameTaskKind::linear_after_opaque) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            if (graph_scene.state->linear_scene_tasks &&
-                                graph_scene.volumetric_fog) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
+                            const auto stage = pal::linear_stage_targets(engine, graph_scene);
+                            if (stage && graph_scene.volumetric_fog) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, stages.opaque_task);
-                                const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                                    engine, stages.scene_texture, target_user);
-                                const DawnRenderTarget& scene_rt =
-                                    pal::resolve_gpu_target(engine, state.render_targets,
-                                                            stages.scene_texture, target_user);
+                                    handle_at(engine.frame_tasks, stage->owner);
+                                const RenderTargetRecord& rt_rec =
+                                    pal::resolve_render_target(engine, stage->color, target_user);
+                                const DawnRenderTarget& scene_rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, stage->color, target_user);
                                 const DawnRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(opaque_rec.render));
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const fog_cam = task_pass_camera(engine, opaque_rec);
                                 if (fog_cam && scene_rt.color_view && depth_rt.depth_sampled_view) {
                                     record_volumetric_fog_phase(
@@ -4240,27 +4238,18 @@ public:
                         }
                         if (task.kind == FrameTaskKind::volumetric_fog_dust) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            const TaskHandle owner_handle =
-                                graph_scene.state->linear_scene_tasks
-                                    ? graph_scene.state->linear_scene_tasks->opaque_task
-                                    : graph_scene.state->default_render_task_handle;
-                            if (owner_handle.value < engine.frame_tasks.size()) {
+                            if (const auto stage = pal::dust_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& owner_rec =
-                                    handle_at(engine.frame_tasks, owner_handle);
-                                const RenderTargetHandle color_handle =
-                                    graph_scene.state->linear_scene_tasks
-                                        ? graph_scene.state->linear_scene_tasks->scene_texture
-                                        : owner_rec.render.target;
+                                    handle_at(engine.frame_tasks, stage->owner);
                                 const RenderTargetRecord& rt_rec =
-                                    pal::resolve_render_target(engine, color_handle, target_user);
+                                    pal::resolve_render_target(engine, stage->color, target_user);
                                 const DawnRenderTarget& color_rt = pal::resolve_gpu_target(
-                                    engine, state.render_targets, color_handle, target_user);
+                                    engine, state.render_targets, stage->color, target_user);
                                 const DawnRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(owner_rec.render));
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const dust_cam = task_pass_camera(engine, owner_rec);
                                 const auto& owner_rt_state =
-                                    handle_at(state.render_tasks, owner_handle);
+                                    handle_at(state.render_tasks, stage->owner);
                                 if (dust_cam && color_rt.color_view &&
                                     !depth_rt.depth_layer_views.empty() &&
                                     owner_rt_state.pinned_scene_uniforms) {
@@ -4278,22 +4267,18 @@ public:
                             continue;
                         }
                         if (task.kind == FrameTaskKind::linear_transparent) {
-                            if (graph_scene.state->linear_scene_tasks) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
-                                const TaskHandle opaque_handle = stages.opaque_task;
+                            if (const auto stage = pal::linear_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, opaque_handle);
+                                    handle_at(engine.frame_tasks, stage->owner);
                                 const auto& owner_rt_state =
-                                    handle_at(state.render_tasks, opaque_handle);
+                                    handle_at(state.render_tasks, stage->owner);
                                 if (!owner_rt_state.draw_lists.transparent.commands.empty()) {
                                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                                        engine, stages.scene_texture, target_user);
-                                    const DawnRenderTarget& color_rt =
-                                        pal::resolve_gpu_target(engine, state.render_targets,
-                                                                stages.scene_texture, target_user);
+                                        engine, stage->color, target_user);
+                                    const DawnRenderTarget& color_rt = pal::resolve_gpu_target(
+                                        engine, state.render_targets, stage->color, target_user);
                                     const DawnRenderTarget& depth_rt =
-                                        handle_at(state.render_targets,
-                                                  render_task_depth_target(opaque_rec.render));
+                                        handle_at(state.render_targets, stage->depth);
                                     CameraRecord* const trans_cam =
                                         task_pass_camera(engine, opaque_rec);
                                     if (color_rt.color_view &&
@@ -4347,28 +4332,12 @@ public:
                             continue;
                         }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-resolve") {
-                            timing_sequence.passless();
-                            continue;
-                        }
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-present" &&
-                            graph_scene.state->default_render_task_handle.value != invalid_handle) {
-                            const FrameTaskRecord& default_task = handle_at(
-                                engine.frame_tasks, graph_scene.state->default_render_task_handle);
-                            const RenderTargetRecord& default_rt_rec = pal::resolve_render_target(
-                                engine, default_task.render.target, target_user);
-                            const DawnRenderTarget& linear_source =
-                                pal::resolve_gpu_target(engine, state.render_targets,
-                                                        default_task.render.target, target_user);
-                            const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
-                            encode_image_processing(state, encoder, surface_view, graph_scene,
-                                                    linear_source.color_view,
-                                                    present_timestamps.get(),
-                                                    target_sample_count(state, default_rt_rec) > 1);
-                            capture_source = surface_texture.texture;
-                            frame_graph_presented = true;
+                        if (const auto linear = pal::linear_copy(engine, graph_scene, copy);
+                            linear.replaced) {
+                            if (linear.present.value != invalid_handle)
+                                present_linear(linear.present);
+                            else
+                                timing_sequence.passless();
                             continue;
                         }
 #endif
