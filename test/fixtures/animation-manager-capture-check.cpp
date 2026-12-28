@@ -7,7 +7,8 @@
 
 namespace bbl {
 Engine create_engine(EngineOptions) { return {}; }
-void mark_mesh_dirty(Engine&, MeshHandle) {}
+void node_trs_written(Engine&, MeshHandle) {}
+Vec4d node_rotation_quaternion(const Engine&, MeshHandle) { return {0, 0, 0, 1}; }
 void start_engine(Engine& engine) {
     js::collect_cycles();
     assert(engine.animation_frame_once_callbacks.size() == 1);

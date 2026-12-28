@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SplatLowerer } from "../src/lowering/splat-lowerer.js";
 import {
     cppFunction,
@@ -20,11 +21,16 @@ test(
         const output = resolve("artifacts/splat-pal-update");
         const headers = join(output, "bblite/upstream");
         mkdirSync(headers, { recursive: true });
-        const lowerer = new SplatLowerer(new LoweringContext());
+        const context = new LoweringContext();
+        const lowerer = new SplatLowerer(context);
         const geometry = lowerer.lowerGeometry();
         const sort = lowerer.lowerSort();
         writeFileSync(join(headers, "splat_geometry.hpp"), geometry.header);
         writeFileSync(join(headers, "splat_sort.hpp"), sort.header);
+        writeFileSync(
+            join(headers, "pinned_world_transform.hpp"),
+            pinnedWorldTransformHeader(context),
+        );
         writeFileSync(join(output, "splat_sort.cpp"), sort.source);
         const sdl = readFileSync("native/src/pal_sdl_gpu_splat.hpp", "utf8");
         const dawn = readFileSync("native/src/pal_dawn_splat.hpp", "utf8");

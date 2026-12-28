@@ -26,6 +26,7 @@ import { pinnedLookDirectionHeader } from "../src/lowering/pinned-look-direction
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { pinnedNormalizeVec3Header } from "../src/lowering/pinned-normalize-vec3.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { sceneNodeTransformsSource } from "../src/lowering/scene-node-transforms.js";
 import { SplatLowerer } from "../src/lowering/splat-lowerer.js";
@@ -189,6 +190,8 @@ test(
         assert.match(
             runNativeFixture(tools!, "js-callback/scene-node-transform-check", {
                 files: {
+                    "bblite/upstream/pinned_world_transform.hpp":
+                        pinnedWorldTransformHeader(new LoweringContext()),
                     "scene-node-transforms.hpp": `namespace bbl { ${sceneNodeTransformsSource(true)} }`,
                 },
             }),
@@ -643,6 +646,8 @@ test(
             "bblite/upstream/pinned_errors.hpp": pinnedErrorsCpp({
                 empty_splat: pinnedError("splat buffer is empty"),
             }),
+            "bblite/upstream/pinned_world_transform.hpp":
+                pinnedWorldTransformHeader(new LoweringContext()),
         };
         for (const [name, lowered] of [
             ["splat_geometry", lowerer.lowerGeometry()],

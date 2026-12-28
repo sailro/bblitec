@@ -4118,9 +4118,8 @@ ${rotatePoint}
  * The three TRS writes a pinned placement callback performs.
  *
  * A cage handle carries no parent and is positioned directly in world
- * space, so each write is one record store plus a dirty mark -- and the
- * quaternion goes through the setter, which is what selects the quaternion
- * lane over the record's Euler one.
+ * space, so each write is one record store and \`node_trs_written\`; the
+ * quaternion's setter is both.
  */
 void bbox_set_position(
     Engine& engine,
@@ -4129,7 +4128,7 @@ void bbox_set_position(
     double y,
     double z) {
     ${recordAt("engine.meshes", "mesh")}.position = Vec3d{x, y, z};
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 
 void bbox_set_scaling(
@@ -4142,7 +4141,7 @@ void bbox_set_scaling(
         static_cast<float>(x),
         static_cast<float>(y),
         static_cast<float>(z)};
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 
 void bbox_set_rotation(
@@ -5587,9 +5586,6 @@ MeshHandle gizmo_mesh(
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     record.position = position;
     record.scaling = scaling;
-    // Through the setter rather than the field: a quaternion write also
-    // selects the quaternion lane over the record's Euler one, which is
-    // what the world composition reads.
     set_mesh_rotation_quaternion(
         engine,
         mesh,
@@ -5599,7 +5595,6 @@ MeshHandle gizmo_mesh(
             static_cast<float>(rotation[2]),
             static_cast<float>(rotation[3])});
     set_mesh_transform_parent(engine, mesh, parent);
-    mark_mesh_dirty(engine, mesh);
 }
 
 `

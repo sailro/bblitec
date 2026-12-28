@@ -2052,10 +2052,9 @@ ${lowerShaderSystemWriter(this.context)}
 ${lowerShaderSystemBlockFinish(this.context)}js::F32Array get_camera_view_matrix(const CameraRecord& camera);
 js::F32Array get_camera_projection_matrix(const CameraRecord& camera, double aspectRatio);
 js::F32Array get_camera_view_projection_matrix(const CameraRecord& camera, double aspectRatio);
-// One mesh's local matrix, from the pin's own composeTrsLocalMatrix: the
-// always-emitted pinned_world_transform.hpp composition (trs_matrix) over
-// the mesh record, kept as a plain function so a fixture can stand in for
-// it.
+// One mesh's local matrix: the raw matrix setParent kept, else the pin's
+// own composeTrsLocalMatrix, both read by pinned_world_transform.hpp's
+// mesh_node_local. A plain function so a fixture can stand in for it.
 std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh);
 // One mesh's \`worldMatrix\`: its own composition under its parent chain.
 //
@@ -2938,7 +2937,7 @@ ${
 `
         : ""
 }std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh) {
-    return trs_matrix(mesh);
+    return mesh_node_local(mesh);
 }
 
 // The same world at the composition's own double width: the record's TRS in
@@ -2959,7 +2958,7 @@ std::array<double, 16> mesh_world_matrix_f64(
         std::copy(parented.begin(), parented.end(), world.begin());
         return world;
     }
-    const std::array<double, 16> local = trs_local_matrix(mesh);
+    const std::array<double, 16> local = mesh_node_local_f64(mesh);
     if (!mesh.parent_world) return outer_transform_product(mesh, local);
     std::array<double, 16> root{};
     std::copy(mesh.parent_world->begin(), mesh.parent_world->end(), root.begin());

@@ -100,7 +100,7 @@ ${
     record.position = position;
     record.rotation_quaternion = transform_rotation(transform);
     record.has_rotation_quaternion = true;
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 void unregister_physics_viewer_update(PhysicsViewer& viewer) {
     if (!viewer.registered) return;

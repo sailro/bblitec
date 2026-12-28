@@ -206,9 +206,9 @@ void physics_mutate_node(PhysicsWorldHandle world, PhysicsBody body, Operation o
     auto& engine = *physics_world_record(world).engine;
     std::visit([&](const auto& node) {
         if constexpr(std::is_same_v<std::decay_t<decltype(node)>, MeshHandle>) {
-            operation(${recordAt("engine.meshes", "node")}); mark_mesh_dirty(engine, node);
+            operation(${recordAt("engine.meshes", "node")}); node_trs_written(engine, node);
         } else {
-            operation(${recordAt("engine.transform_nodes", "node")}); mark_transform_node_dirty(engine, node);
+            operation(${recordAt("engine.transform_nodes", "node")}); node_trs_written(engine, node);
         }
     }, body.node);
 }

@@ -1,23 +1,13 @@
-import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 /**
- * A `MeshRecord`'s local world matrix, emitted from the pin's own
- * writers: `src/math/quat-euler.ts`'s `eulerXYZToQuatTuple` and
- * `src/math/compose-mat4-into-buffer.ts`'s `composeMat4IntoBuffer`, term for term.
+ * The pin's local TRS composition
+ * (`src/scene/world-matrix-state.ts` `composeTrsLocalMatrixIntoBuffer` over
+ * `src/math/compose-mat4-into-buffer.ts` `composeMat4IntoBuffer`), term for
+ * term, in JS-double width. `pinned-world-transform.ts` emits it once, as
+ * `trs_local_matrix`, for every record that carries the lanes.
  *
- * Four emissions consume it, and they are the places a record's transform
- * has to leave that record as a matrix: the thin-instance parent world the
- * vertex stage reads, the navmesh merge (which multiplies each caster's CPU
- * positions through `mesh.worldMatrix` the way the pinned `_mergeMeshes`
- * does), the shadow caster's AABB corners, and a Gaussian-splat cloud's own
- * world. One home so they cannot drift apart while all claim to be the
- * pin's composition -- which is also why the narrowing tail all four share
- * is emitted here rather than four times.
- *
- * The glTF loader emits a third composition of the same pinned writer
- * (`gltf/matrix-leaves.ts`'s `trs_matrix`), and it is deliberately not
- * this one: it takes a node's TRS as arguments rather than a
- * `MeshRecord`, and accumulates in float where these two accumulate in
- * JS-double width. Converging them would move the loader's bytes.
+ * The glTF loader emits another composition of the same pinned writer
+ * (`gltf/matrix-leaves.ts`'s `trs_matrix`): it takes a node's TRS as
+ * arguments and accumulates in float.
  */
 import ts from "typescript";
 import { LoweringContext } from "./context.js";
@@ -26,30 +16,6 @@ import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
-
-/**
- * The whole emitted body, from the quaternion locals through the last
- * matrix cell, leaving `std::array<double, 16> local` composed and named.
- *
- * It is one string rather than the four fragments it is built from
- * because the frame around them is not a caller's choice: the fragments
- * name `mesh.rotation.x`, `scale_x` and `local[N]` directly, so the
- * declarations and the Euler-versus-quaternion selection that give them
- * meaning only fit one shape. Handing out the fragments would leave that
- * shape written once per consumer — which is the drift this file exists
- * to prevent. A consumer supplies only its own signature and whatever it
- * does with `local` afterwards.
- */
-interface PinnedTrsComposition {
-    composeLocalBody: string;
-    /**
-     * The same composition, narrowed to the `std::array<float, 16>` every
-     * consumer actually wants: `composeLocalBody` leaves `local` at the
-     * pin's own JS-double width, and each consumer used to write the same
-     * sixteen-cell store loop after it.
-     */
-    composeWorldBody: string;
-}
 
 /**
  * Prints one pinned arithmetic expression as C++, renaming identifiers
@@ -61,7 +27,6 @@ function pinnedNumericExpression(
     file: ts.SourceFile,
     expression: ts.Expression,
     rename: ReadonlyMap<string, string>,
-    calls: ReadonlyMap<string, (args: readonly string[]) => string> = new Map(),
 ): string {
     const lowerer = new PinnedNumericLowerer(file, {
         bindings: new Map(
@@ -70,7 +35,7 @@ function pinnedNumericExpression(
                 { cpp, type: "scalar" },
             ]),
         ),
-        calls,
+        calls: new Map(),
     });
     return lowerer.expression(expression);
 }
@@ -99,79 +64,15 @@ function pinnedStoreOffset(
     );
 }
 
+/**
+ * The emitted body, from the quaternion locals through the last matrix
+ * cell, leaving `std::array<double, 16> local` composed and named. Its
+ * quaternion is `rotation_quaternion_of`'s, the record's one rotation
+ * whichever lane was written last.
+ */
 export function pinnedTrsComposition(
     context: LoweringContext,
-    /**
-     * The record the composition reads its TRS out of. A transform node
-     * carries the same lanes a mesh does, because upstream they are one
-     * type: `TransformNode` is a pure alias for `SceneNode`, and
-     * `createTransformNode` delegates to `createSceneNode`.
-     */
-    record = "mesh",
-): PinnedTrsComposition {
-    const euler = context.functionDeclaration(
-        "src/math/quat-euler.ts",
-        "eulerXYZToQuatTuple",
-    );
-    // The half-angle locals, emitted from the pinned initializers with
-    // the Euler parameters renamed to the record's rotation lanes. One
-    // pair table serves this emission and the quaternion products'
-    // rename below.
-    const rotationRename = new Map<string, string>([
-        ["rx", `static_cast<double>(${record}.rotation.x)`],
-        ["ry", `static_cast<double>(${record}.rotation.y)`],
-        ["rz", `static_cast<double>(${record}.rotation.z)`],
-    ]);
-    const eulerLocalNames: readonly (readonly [string, string])[] = [
-        ["cx", "cx"],
-        ["sx_", "sx"],
-        ["cy", "cy"],
-        ["sy_", "sy"],
-        ["cz", "cz"],
-        ["sz_", "sz"],
-    ];
-    const mathCalls = new Map<string, PinnedCallSpelling>();
-    const halfAngleLocals = eulerLocalNames
-        .map(
-            ([pinned, cpp]) =>
-                `        const double ${cpp} = ${pinnedNumericExpression(
-                    euler.file,
-                    context.variableInitializer(euler.declaration, pinned),
-                    rotationRename,
-                    mathCalls,
-                )};\n`,
-        )
-        .join("");
-    const eulerReturn = context.findNodes(
-        euler.declaration,
-        (node): node is ts.ReturnStatement => ts.isReturnStatement(node),
-    )[0];
-    const tuple = eulerReturn?.expression
-        ? context.unwrapExpression(eulerReturn.expression)
-        : undefined;
-    if (
-        !tuple ||
-        !ts.isArrayLiteralExpression(tuple) ||
-        tuple.elements.length !== 4
-    ) {
-        context.contractError(
-            eulerReturn ?? euler.declaration,
-            "Expected the pinned Euler quaternion tuple.",
-        );
-    }
-    const eulerRename = new Map<string, string>(eulerLocalNames);
-    const quaternionSlots = ["qx", "qy", "qz", "qw"];
-    const quaternionProducts = tuple.elements
-        .map(
-            (component, index) =>
-                `        ${quaternionSlots[index]} = ${pinnedNumericExpression(
-                    euler.file,
-                    component,
-                    eulerRename,
-                )};\n`,
-        )
-        .join("");
-
+): string {
     const compose = context.functionDeclaration(
         "src/math/compose-mat4-into-buffer.ts",
         "composeMat4IntoBuffer",
@@ -200,9 +101,9 @@ export function pinnedTrsComposition(
         ["sz", "scale_z"],
     ]);
     const translationStores = new Map<string, string>([
-        ["tx", `${record}.position.x`],
-        ["ty", `${record}.position.y`],
-        ["tz", `${record}.position.z`],
+        ["tx", "mesh.position.x"],
+        ["ty", "mesh.position.y"],
+        ["tz", "mesh.position.z"],
     ]);
     const stores = context.pinnedElementStores(compose.declaration, "dst");
     if (stores.length !== 16) {
@@ -269,7 +170,7 @@ export function pinnedTrsComposition(
                         [
                             `position.${axis}`,
                             {
-                                cpp: `${record}.position.${axis}`,
+                                cpp: `mesh.position.${axis}`,
                                 type: "scalar",
                             },
                         ],
@@ -301,33 +202,14 @@ export function pinnedTrsComposition(
                     : undefined,
         },
     );
-    const composeLocalBody = `    double qx = 0.0;
-    double qy = 0.0;
-    double qz = 0.0;
-    double qw = 1.0;
-    if (${record}.has_rotation_quaternion) {
-        qx = ${record}.rotation_quaternion.x;
-        qy = ${record}.rotation_quaternion.y;
-        qz = ${record}.rotation_quaternion.z;
-        qw = ${record}.rotation_quaternion.w;
-    } else if (
-        ${record}.rotation.x != 0.0f ||
-        ${record}.rotation.y != 0.0f ||
-        ${record}.rotation.z != 0.0f) {
-${halfAngleLocals}\
-${quaternionProducts}\
-    }
-    const double scale_x = ${record}.scaling.x;
-    const double scale_y = ${record}.scaling.y;
-    const double scale_z = ${record}.scaling.z;
+    return `    const Vec4d quaternion = rotation_quaternion_of(mesh);
+    const double qx = quaternion.x;
+    const double qy = quaternion.y;
+    const double qz = quaternion.z;
+    const double qw = quaternion.w;
+    const double scale_x = mesh.scaling.x;
+    const double scale_y = mesh.scaling.y;
+    const double scale_z = mesh.scaling.z;
     std::array<double, 16> local{};
 ${localBody}\n`;
-    return {
-        composeLocalBody,
-        composeWorldBody: `${composeLocalBody}    std::array<float, 16> world{};
-    for (std::size_t cell = 0; cell < 16; ++cell) {
-        world[cell] = static_cast<float>(local[cell]);
-    }
-`,
-    };
 }

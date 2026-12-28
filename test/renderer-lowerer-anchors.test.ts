@@ -116,32 +116,24 @@ test("derives the thin-instance TRS terms from the pinned writers", () => {
     // eye-relative worlds all call it there.
     assert.match(
         plan.source,
-        /std::array<float, 16> mesh_local_matrix\(const MeshRecord& mesh\) \{\n {4}return trs_matrix\(mesh\);/,
+        /std::array<float, 16> mesh_local_matrix\(const MeshRecord& mesh\) \{\n {4}return mesh_node_local\(mesh\);/,
     );
     assert.match(plan.source, /transform_node_world_view\(engine, node\)/);
     assert.match(
         plan.source,
-        /const std::array<double, 16> local = trs_local_matrix\(mesh\);/,
+        /const std::array<double, 16> local = mesh_node_local_f64\(mesh\);/,
     );
     assert.doesNotMatch(plan.source, /const double cx = std::cos/);
     const header = pinnedWorldTransformHeader(new LoweringContext());
     // eulerXYZToQuatTuple's four products, printed from the pinned tuple through
     // the shared translator (double operands, explicit parenthesization).
-    assert.match(
-        header,
-        /qx = \(\(\(sx \* cy\) \* cz\) \+ \(\(cx \* sy\) \* sz\)\);/,
-    );
-    assert.match(
-        header,
-        /qy = \(\(\(cx \* sy\) \* cz\) - \(\(sx \* cy\) \* sz\)\);/,
-    );
-    assert.match(
-        header,
-        /qz = \(\(\(cx \* cy\) \* sz\) \+ \(\(sx \* sy\) \* cz\)\);/,
-    );
-    assert.match(
-        header,
-        /qw = \(\(\(cx \* cy\) \* cz\) - \(\(sx \* sy\) \* sz\)\);/,
+    assert.ok(
+        header.includes(
+            "return {(((sx_ * cy) * cz) + ((cx * sy_) * sz_)), " +
+                "(((cx * sy_) * cz) - ((sx_ * cy) * sz_)), " +
+                "(((cx * cy) * sz_) + ((sx_ * sy_) * cz)), " +
+                "(((cx * cy) * cz) - ((sx_ * sy_) * sz_))};",
+        ),
     );
     // composeMat4IntoBuffer's quaternion basis, printed from the pinned stores.
     assert.match(header, /const double xx = \(qx \* qx\);/);

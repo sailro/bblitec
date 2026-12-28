@@ -33,7 +33,7 @@ MeshHandle create_box(Engine& engine, BoxOptions options) {
     constructions.push_back(options);
     return {index};
 }
-void mark_mesh_dirty(Engine& engine, MeshHandle mesh) {
+void node_trs_written(Engine& engine, MeshHandle mesh) {
     assert(mesh.value < engine.meshes.size());
     ++dirty_writes;
 }

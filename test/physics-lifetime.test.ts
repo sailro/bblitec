@@ -20,3 +20,16 @@ test(
         assert.match(result, /physics-lifetime-check: ok/);
     },
 );
+
+test(
+    "a body reads its node's rotation and bounds as the pin does, and its pose replaces a raw matrix",
+    { skip: !tools },
+    () => {
+        assert.match(
+            runGeneratedPhysicsFixture(tools!, "physics-node-records", [
+                "physics:world",
+            ]),
+            /physics-node-records-check: ok/,
+        );
+    },
+);

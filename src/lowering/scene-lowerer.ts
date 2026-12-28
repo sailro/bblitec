@@ -8,8 +8,7 @@ import {
 import ts from "typescript";
 import { assetRootTransformSource } from "./asset-root-transform.js";
 import { LoweredSource, LoweringContext } from "./context.js";
-import { lowerMat4InvertCpp } from "./pinned-function-lowerer.js";
-import { lowerMat4DecomposeFull } from "./pinned-mat4-decompose.js";
+import { setParentHelpersCpp } from "./set-parent-lowerer.js";
 import {
     sceneNodeTransformsSource,
     sceneNodeTraversalSource,
@@ -39,11 +38,11 @@ const clipPlaneName = "setClipPlane";
 
 /**
  * cloneTransformNode's recursive copy over an import that carries its node
- * hierarchy: every node, the synthetic root included, is copied with its TRS
- * and raw matrix, linked and listed in the source's order, and each wrapper
- * copy hangs under its node's copy.
+ * hierarchy: every node, the synthetic root included, is copied under the
+ * pin's clone name with its TRS and raw matrix, linked and listed in the
+ * source's order, and each wrapper copy hangs under its node's copy.
  */
-function assetHierarchyCloneCpp(): string {
+function assetHierarchyCloneCpp(cloneSuffix: string): string {
     return `
     const TransformNodeHandle source_root_node = source.root_node;
     const std::vector<TransformNodeHandle> source_nodes = source.nodes;
@@ -53,7 +52,7 @@ function assetHierarchyCloneCpp(): string {
             // A copy, not a reference: the factory may grow the node table.
             const TransformNodeRecord original = ${recordAt("engine.transform_nodes", "from")};
             TransformNodeHandle made = create_transform_node(
-                engine, original.name, original.position, original.rotation_quaternion,
+                engine, original.name + "${cloneSuffix}", original.position, original.rotation_quaternion,
                 original.scaling);
             TransformNodeRecord& copy = ${recordAt("engine.transform_nodes", "made")};
             copy.rotation = original.rotation;
@@ -744,17 +743,7 @@ export class SceneLowerer {
         // resolution at all -- so what remains at run time is the flag the
         // per-frame watcher reads.
         const mirroredSource = this.mirroredSource(options);
-        const parentMatrixHelpers = options.parenting
-            ? [
-                  "using upstream::mat4_multiply_into;",
-                  lowerMat4InvertCpp(this.context),
-                  lowerMat4DecomposeFull(this.context),
-              ].join("\n\n")
-            : "";
-        const parentingSource = this.parentingSource(
-            options,
-            parentMatrixHelpers,
-        );
+        const parentingSource = this.parentingSource(options);
         const geometryAccessSource = this.geometryAccessSource(options);
         const fogSource = this.fogSource(options);
         const clipPlaneSource = this.clipPlaneSource(options);
@@ -996,6 +985,44 @@ void mark_transform_node_dirty(
         mark_transform_node_dirty(engine, child, false);
     }${lightChildren ? "\n    mark_parented_lights_dirty(engine, record.parented_lights);" : ""}
 }
+
+// scene-node.ts onWmDirty, which every TRS lane write runs: the write hands
+// a raw local matrix back to the TRS lanes.
+void node_trs_written(Engine& engine, MeshHandle mesh) {
+    ${recordAt("engine.meshes", "mesh")}.local_matrix.reset();
+    mark_mesh_dirty(engine, mesh);
+}
+
+// Over a transform node, unless it is locked, as a loaded glTF \`matrix\`
+// node is until setParent releases it: the write then changes nothing the
+// node composes.
+void node_trs_written(Engine& engine, TransformNodeHandle node) {
+    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
+    if (record.local_matrix_locked) return;
+    record.local_matrix.reset();
+    mark_transform_node_dirty(engine, node);
+}
+
+${(
+    [
+        ["MeshHandle", "meshes"],
+        ["TransformNodeHandle", "transform_nodes"],
+        ["SplatMeshHandle", "splat_meshes"],
+        ["FogVolumeHandle", "fog_volumes"],
+    ] as const
+)
+    .map(
+        ([
+            handle,
+            records,
+        ]) => `Vec3d node_rotation(const Engine& engine, ${handle} node) {
+    return upstream::rotation_of(${recordAt(`engine.${records}`, "node")});
+}
+Vec4d node_rotation_quaternion(const Engine& engine, ${handle} node) {
+    return upstream::rotation_quaternion_of(${recordAt(`engine.${records}`, "node")});
+}`,
+    )
+    .join("\n")}
 `;
     }
 
@@ -1048,9 +1075,6 @@ TransformNodeHandle create_transform_node(
     node.name = std::move(name);
     node.position = position;
     node.rotation_quaternion = rotation_quaternion;
-    // The pin stores the quaternion unconditionally; the record's Euler
-    // lane exists only so one composition serves nodes and meshes alike,
-    // and a node never writes it.
     node.has_rotation_quaternion = true;
     node.scaling = scaling;
     // A node lives as long as a handle to it (\`TransformNodeLease\`); the
@@ -1071,27 +1095,12 @@ TransformNodeHandle create_transform_node(
         slot, generation, js::make_gc_shared<TransformNodeLease>(engine, slot, generation)};
 }
 
-namespace {
-// scene-node.ts onWmDirty, which every TRS lane write runs: the write hands
-// a raw local matrix back to the TRS lanes -- unless the node is locked, as
-// a loaded glTF \`matrix\` node is until setParent releases it, when the
-// write changes nothing the node composes.
-void transform_node_trs_written(
-    Engine& engine,
-    TransformNodeHandle node) {
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    if (record.local_matrix_locked) return;
-    record.local_matrix.reset();
-    mark_transform_node_dirty(engine, node);
-}
-} // namespace
-
 void set_transform_node_position(
     Engine& engine,
     TransformNodeHandle node,
     Vec3d position) {
     ${recordAt("engine.transform_nodes", "node")}.position = position;
-    transform_node_trs_written(engine, node);
+    node_trs_written(engine, node);
 }
 
 void set_transform_node_scaling(
@@ -1099,7 +1108,7 @@ void set_transform_node_scaling(
     TransformNodeHandle node,
     Vec3 scaling) {
     ${recordAt("engine.transform_nodes", "node")}.scaling = scaling;
-    transform_node_trs_written(engine, node);
+    node_trs_written(engine, node);
 }
 
 void set_transform_node_rotation(
@@ -1108,12 +1117,8 @@ void set_transform_node_rotation(
     Vec3 rotation) {
     TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
     record.rotation = rotation;
-    // The pinned Euler proxy writes its quaternion source of truth. The
-    // record expresses that same selection by composing the Euler lane when
-    // this flag is false; pinnedTrsComposition performs eulerXYZToQuatTuple from the
-    // upstream function before the matrix write.
     record.has_rotation_quaternion = false;
-    transform_node_trs_written(engine, node);
+    node_trs_written(engine, node);
 }
 
 void set_transform_node_rotation_quaternion(
@@ -1123,7 +1128,7 @@ void set_transform_node_rotation_quaternion(
     TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
     record.rotation_quaternion = rotation;
     record.has_rotation_quaternion = true;
-    transform_node_trs_written(engine, node);
+    node_trs_written(engine, node);
 }
 
 // The parent SETTER is the pin's own _addChild trigger: it registers the
@@ -1141,28 +1146,9 @@ void set_mesh_transform_parent(
         throw std::runtime_error("Invalid transform-node parent handle " + std::to_string(parent.value) +
             " for mesh " + std::to_string(mesh.value) + " (" + ${recordAt("engine.meshes", "mesh")}.name + ").");
     }
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    if (
-        record.transform_parent.value == parent.value &&
-        record.parent.value >= engine.meshes.size() &&
-        !record.parent_world${options.worldMatrixProviders ? " &&\n        !record.provider_world" : ""}) {
-        return;
-    }
-    unregister_from_parents(engine, record, mesh);${options.worldMatrixProviders ? "\n    clear_mesh_world_matrix_provider(record);" : ""}
-    record.parent = MeshHandle{};
-    record.transform_parent = parent;
-    if (parent.value == invalid_handle) {
-        record.parent_world.reset();
-    }
-    mark_mesh_dirty(engine, mesh);
-    if (parent.value < engine.transform_nodes.size()) {
-        std::vector<MeshHandle>& new_children =
-            ${recordAt("engine.transform_nodes", "parent")}.parented_meshes;
-        if (std::find(new_children.begin(), new_children.end(), mesh) ==
-            new_children.end()) {
-            new_children.push_back(mesh);
-        }
-    }
+    link_mesh_parent(engine, mesh, parent);
+    if (parent.value == invalid_handle)
+        ${recordAt("engine.meshes", "mesh")}.parent_world.reset();
 }
 
 // The same trigger one level up. mark_transform_node_dirty already
@@ -1348,121 +1334,6 @@ void enable_mirrored_meshes(Scene& scene) {
     }
 
     /**
-     * set-parent.ts setParent over a transform-node child, the node's world
-     * preserved exactly: the child's local becomes inverse(parentWorld) *
-     * childWorld through applyLocal, which writes the decomposed TRS, keeps
-     * the exact affine local as the node's raw matrix and releases a
-     * loaded glTF \`matrix\` node's lock. A transform node hangs only under
-     * another transform node here, so the parent is one or none.
-     */
-    private transformNodeReparentSource(): string {
-        return `
-namespace {
-// set-parent.ts applyLocal.
-void apply_transform_node_local(
-    Engine& engine,
-    TransformNodeHandle node,
-    const std::array<float, 16>& local,
-    bool preserve_matrix) {
-    const PinnedParentDecomposed decomposed = pinned_parent_mat4_decompose(local);
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    record.local_matrix.reset();
-    record.local_matrix_locked = false;
-    record.position = Vec3d{
-        decomposed.translation.x, decomposed.translation.y, decomposed.translation.z};
-    record.rotation_quaternion = Vec4{
-        static_cast<float>(decomposed.rotation.x),
-        static_cast<float>(decomposed.rotation.y),
-        static_cast<float>(decomposed.rotation.z),
-        static_cast<float>(decomposed.rotation.w)};
-    record.has_rotation_quaternion = true;
-    record.scaling = Vec3{
-        static_cast<float>(decomposed.scale.x),
-        static_cast<float>(decomposed.scale.y),
-        static_cast<float>(decomposed.scale.z)};
-    if (preserve_matrix) record.local_matrix.emplace(local.begin(), local.end());
-    mark_transform_node_dirty(engine, node);
-}
-
-bool is_transform_node_child(
-    const TransformNodeChild& candidate,
-    const TransformNodeHandle& child) {
-    const auto* node = std::get_if<TransformNodeHandle>(&candidate);
-    return node && *node == child;
-}
-} // namespace
-
-// ${this.context.provenance("src/scene/set-parent.ts", "setParent")}
-void reparent_transform_node(
-    Engine& engine,
-    TransformNodeHandle child,
-    TransformNodeHandle parent) {
-    // 1. The child's world, before either parent link moves.
-    const std::array<float, 16> child_world =
-        upstream::transform_node_world(engine, child);
-    // 2. The link, and the traversal lists kept in step with it.
-    const TransformNodeHandle old_parent =
-        ${recordAt("engine.transform_nodes", "child")}.parent;
-    if (!(old_parent == parent)) {
-        if (old_parent.value < engine.transform_nodes.size()) {
-            auto& old_children = ${recordAt("engine.transform_nodes", "old_parent")}.children;
-            const auto found = std::find_if(
-                old_children.begin(), old_children.end(),
-                [&child](const TransformNodeChild& candidate) {
-                    return is_transform_node_child(candidate, child);
-                });
-            if (found != old_children.end()) old_children.erase(found);
-        }
-        if (parent.value < engine.transform_nodes.size()) {
-            auto& new_children = ${recordAt("engine.transform_nodes", "parent")}.children;
-            if (std::none_of(
-                    new_children.begin(), new_children.end(),
-                    [&child](const TransformNodeChild& candidate) {
-                        return is_transform_node_child(candidate, child);
-                    })) {
-                new_children.emplace_back(child);
-            }
-        }
-    }
-    // 3. No parent: the local is the old world.
-    if (parent.value >= engine.transform_nodes.size()) {
-        TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "child")};
-        if (record.parent.value < engine.transform_nodes.size()) {
-            auto& registered =
-                ${recordAt("engine.transform_nodes", "record.parent")}.parented_nodes;
-            registered.erase(
-                std::remove(registered.begin(), registered.end(), child),
-                registered.end());
-        }
-        record.parent = TransformNodeHandle{};
-        apply_transform_node_local(engine, child, child_world, true);
-        return;
-    }
-    set_transform_node_parent(engine, child, parent);
-    // 4. inverse(parentWorld) * childWorld, or, under a singular parent,
-    // the old world position over the TRS the node already had.
-    const std::optional<std::array<float, 16>> inverse_parent =
-        mat4_invert(upstream::transform_node_world(engine, parent));
-    if (!inverse_parent) {
-        const TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "child")};
-        if (record.local_matrix) {
-            std::array<float, 16> raw{};
-            std::copy_n(record.local_matrix->begin(), 16, raw.begin());
-            apply_transform_node_local(engine, child, raw, false);
-        }
-        set_transform_node_position(
-            engine, child, Vec3d{child_world[12], child_world[13], child_world[14]});
-        return;
-    }
-    // 5. The exact affine local.
-    std::array<float, 16> local{};
-    mat4_multiply_into(local, 0, *inverse_parent, 0, child_world, 0);
-    apply_transform_node_local(engine, child, local, true);
-}
-`;
-    }
-
-    /**
      * world-matrix-state.ts's parent setter over an IWorldMatrixProvider: the
      * object is no node of either table, so the record keeps the program's
      * reads of its two properties and the frame polls the version
@@ -1499,175 +1370,10 @@ void set_mesh_world_matrix_provider(
 `;
     }
 
-    private parentingSource(
-        options: SceneCoreOptions,
-        parentMatrixHelpers: string,
-    ): string {
+    private parentingSource(options: SceneCoreOptions): string {
         return options.parenting
             ? `
 namespace {
-
-${parentMatrixHelpers}
-
-void apply_parent_local(
-    MeshRecord& record,
-    const PinnedParentDecomposed& local) {
-    // An imported record's root edit and loaded parent world stand for the
-    // hierarchy it leaves. Once setParent writes a decomposed local TRS,
-    // they have served the same purpose as the pin's raw local matrix and
-    // must be cleared before the observable TRS becomes authoritative.
-    record.parent_world.reset();
-    record.outer_position = Vec3d{};
-    record.outer_rotation = Vec3d{};
-    record.outer_scaling = {1, 1, 1};
-    record.outer_has_rotation_quaternion = false;
-    record.position = Vec3d{
-        local.translation.x,
-        local.translation.y,
-        local.translation.z};
-    record.rotation = Vec3{};
-    record.rotation_quaternion = Vec4{
-        static_cast<float>(local.rotation.x),
-        static_cast<float>(local.rotation.y),
-        static_cast<float>(local.rotation.z),
-        static_cast<float>(local.rotation.w)};
-    record.has_rotation_quaternion = true;
-    record.scaling = Vec3{
-        static_cast<float>(local.scale.x),
-        static_cast<float>(local.scale.y),
-        static_cast<float>(local.scale.z)};
-}
-
-bool is_mesh_child(
-    MeshHandle candidate,
-    MeshHandle child) {
-    return candidate == child;
-}
-
-bool is_mesh_child(
-    const TransformNodeChild& candidate,
-    MeshHandle child) {
-    const auto* mesh = std::get_if<MeshHandle>(&candidate);
-    return mesh && *mesh == child;
-}
-
-template <typename Children>
-void unlink_child_links(
-    Children& children,
-    std::vector<MeshHandle>& registered,
-    MeshHandle child) {
-    const auto traversal = std::find_if(
-        children.begin(),
-        children.end(),
-        [child](const auto& candidate) {
-            return is_mesh_child(candidate, child);
-        });
-    if (traversal != children.end()) {
-        // setParent removes the first public traversal entry. Explicit
-        // duplicate pushes remain observable, exactly as Array.splice does.
-        children.erase(traversal);
-    }
-    registered.erase(
-        std::remove(registered.begin(), registered.end(), child),
-        registered.end());
-}
-
-template <typename Children>
-void link_child_links(
-    Children& children,
-    std::vector<MeshHandle>& registered,
-    MeshHandle child) {
-    if (
-        std::find_if(
-            children.begin(),
-            children.end(),
-            [child](const auto& candidate) {
-                return is_mesh_child(candidate, child);
-            }) == children.end()) {
-        children.push_back(child);
-    }
-    if (std::find(registered.begin(), registered.end(), child) == registered.end()) {
-        registered.push_back(child);
-    }
-}
-
-void unlink_parent(
-    Engine& engine,
-    MeshHandle child,
-    const MeshRecord& child_record) {
-    if (child_record.transform_parent.value < engine.transform_nodes.size()) {
-        TransformNodeRecord& old_parent =
-            ${recordAt("engine.transform_nodes", "child_record.transform_parent")};
-        unlink_child_links(
-            old_parent.children, old_parent.parented_meshes, child);
-    }
-    if (child_record.parent.value < engine.meshes.size()) {
-        MeshRecord& old_parent = ${recordAt("engine.meshes", "child_record.parent")};
-        unlink_child_links(
-            old_parent.children, old_parent.parented_meshes, child);
-        offer_retired_mesh_slot(engine, child_record.parent);
-    }
-}
-
-void link_parent(
-    Engine& engine,
-    MeshHandle child,
-    MeshHandle parent) {
-    if (parent.value >= engine.meshes.size()) return;
-    MeshRecord& new_parent = ${recordAt("engine.meshes", "parent")};
-    require_live_mesh_parent(new_parent);
-    link_child_links(
-        new_parent.children, new_parent.parented_meshes, child);
-}
-
-void link_parent(
-    Engine& engine,
-    MeshHandle child,
-    TransformNodeHandle parent) {
-    if (parent.value >= engine.transform_nodes.size()) return;
-    TransformNodeRecord& new_parent = ${recordAt("engine.transform_nodes", "parent")};
-    link_child_links(
-        new_parent.children, new_parent.parented_meshes, child);
-}
-
-void apply_preserved_parent_local(
-    Engine& engine,
-    MeshHandle child,
-    const std::array<float, 16>& child_world,
-    const std::optional<std::array<float, 16>>& parent_world) {
-    MeshRecord& child_record = ${recordAt("engine.meshes", "child")};
-    if (!parent_world) {
-        apply_parent_local(
-            child_record,
-            pinned_parent_mat4_decompose(child_world));
-        mark_mesh_dirty(engine, child);
-        return;
-    }
-
-    const std::optional<std::array<float, 16>> inverse_parent =
-        mat4_invert(*parent_world);
-    if (!inverse_parent) {
-        // The pin cannot preserve a full transform beneath a singular
-        // parent. It keeps the new link, clears a raw matrix override, copies
-        // the old world position, and retains the existing rotation/scale.
-        child_record.outer_position = Vec3d{};
-        child_record.outer_rotation = Vec3d{};
-        child_record.outer_scaling = {1, 1, 1};
-        child_record.outer_has_rotation_quaternion = false;
-        child_record.parent_world.reset();
-        child_record.position = Vec3d{
-            child_world[12], child_world[13], child_world[14]};
-        mark_mesh_dirty(engine, child);
-        return;
-    }
-
-    std::array<float, 16> local{};
-    mat4_multiply_into(local, 0, *inverse_parent, 0, child_world, 0);
-    apply_parent_local(
-        child_record,
-        pinned_parent_mat4_decompose(local));
-    mark_mesh_dirty(engine, child);
-}
 
 void require_acyclic_mesh_parent(
     const Engine& engine,
@@ -1684,6 +1390,8 @@ void require_acyclic_mesh_parent(
         cursor = ${recordAt("engine.meshes", "cursor")}.parent;
     }
 }
+
+${setParentHelpersCpp(this.context, { transformNodes: options.transformNodes === true })}
 
 } // namespace
 
@@ -1706,26 +1414,8 @@ void set_mesh_transform_parent(
     if (parent.value >= engine.meshes.size()) {
         throw std::runtime_error("Invalid mesh parent handle.");
     }
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    // The pin's setter returns on an unchanged parent before anything else.
-    if (
-        record.parent.value == parent.value &&
-        record.transform_parent.value >= engine.transform_nodes.size()) {
-        return;
-    }
     require_acyclic_mesh_parent(engine, mesh, parent);
-    require_live_mesh_parent(${recordAt("engine.meshes", "parent")});
-    unregister_from_parents(engine, record, mesh);${options.worldMatrixProviders ? "\n    clear_mesh_world_matrix_provider(record);" : ""}
-    record.transform_parent = TransformNodeHandle{};
-    record.parent = parent;
-    mark_mesh_dirty(engine, mesh);
-    std::vector<MeshHandle>& new_children =
-        ${recordAt("engine.meshes", "parent")}.parented_meshes;
-    if (
-        std::find(new_children.begin(), new_children.end(), mesh) ==
-        new_children.end()) {
-        new_children.push_back(mesh);
-    }
+    link_mesh_parent(engine, mesh, parent);
 }
 
 // \`mesh.children.push(child)\`: the traversal half, the twin of
@@ -1745,63 +1435,21 @@ void push_mesh_child(
     ${recordAt("engine.meshes", "mesh")}.children.emplace_back(child);
 }
 ${options.worldMatrixProviders ? this.worldMatrixProviderSource() : ""}
-// ${this.context.provenance("src/scene/set-parent.ts", "setParent")}
-void set_mesh_parent(
-    Engine& engine,
-    MeshHandle child,
-    MeshHandle parent) {
-    MeshRecord& child_record = ${recordAt("engine.meshes", "child")};
-    // setParent snapshots the old world before touching either parent link.
-    // The local TRS written below therefore preserves the visible transform,
-    // including a mirrored signed scale, across attach and detach.
-    const std::array<float, 16> child_world =
-        upstream::mesh_world_matrix(engine, child_record);
-    const bool link_changed =
-        child_record.parent != parent ||
-        child_record.transform_parent.value < engine.transform_nodes.size()${options.worldMatrixProviders ? " ||\n        static_cast<bool>(child_record.provider_world)" : ""};
-    if (link_changed) {
-        unlink_parent(engine, child, child_record);${options.worldMatrixProviders ? "\n        clear_mesh_world_matrix_provider(child_record);" : ""}
-        child_record.transform_parent = TransformNodeHandle{};
-        child_record.parent = parent;
-        link_parent(engine, child, parent);
-    }
-
-    if (parent.value >= engine.meshes.size()) {
-        apply_preserved_parent_local(
-            engine, child, child_world, std::nullopt);
-        return;
-    }
-
-    const std::array<float, 16> parent_world =
-        upstream::mesh_world_matrix(engine, ${recordAt("engine.meshes", "parent")});
-    apply_preserved_parent_local(
-        engine, child, child_world, parent_world);
+void set_mesh_parent(Engine& engine, MeshHandle child, MeshHandle parent) {
+    set_scene_node_parent(engine, child, parent);
 }
-
-void set_mesh_parent(
-    Engine& engine,
-    MeshHandle child,
-    TransformNodeHandle parent) {
-    MeshRecord& child_record = ${recordAt("engine.meshes", "child")};
-    const std::array<float, 16> child_world =
-        upstream::mesh_world_matrix(engine, child_record);
-    const bool link_changed =
-        child_record.transform_parent.value != parent.value ||
-        child_record.parent.value < engine.meshes.size()${options.worldMatrixProviders ? " ||\n        static_cast<bool>(child_record.provider_world)" : ""};
-    if (link_changed) {
-        unlink_parent(engine, child, child_record);${options.worldMatrixProviders ? "\n        clear_mesh_world_matrix_provider(child_record);" : ""}
-        child_record.parent = MeshHandle{};
-        child_record.transform_parent = parent;
-        link_parent(engine, child, parent);
-    }
-
-    const std::array<float, 16> parent_world =
-        upstream::transform_node_world(engine, parent);
-    apply_preserved_parent_local(
-        engine, child, child_world, parent_world);
+void set_mesh_parent(Engine& engine, MeshHandle child, TransformNodeHandle parent) {
+    set_scene_node_parent(engine, child, parent);
 }
-${options.transformNodes ? this.transformNodeReparentSource() : ""}
-void set_asset_root_parent(
+${
+    options.transformNodes
+        ? `void reparent_transform_node(
+    Engine& engine, TransformNodeHandle child, TransformNodeHandle parent) {
+    set_scene_node_parent(engine, child, parent);
+}
+`
+        : ""
+}void set_asset_root_parent(
     Engine& engine,
     AssetHandle child,
     TransformNodeHandle parent) {
@@ -1818,9 +1466,7 @@ void set_asset_root_parent(
         const TransformNodeRecord& root =
             ${recordAt("engine.transform_nodes", "asset.root_node")};
         asset.root_position = root.position;
-        asset.root_rotation_quaternion = Vec4d{
-            root.rotation_quaternion.x, root.rotation_quaternion.y,
-            root.rotation_quaternion.z, root.rotation_quaternion.w};
+        asset.root_rotation_quaternion = upstream::rotation_quaternion_of(root);
         asset.root_scaling = Vec3d{root.scaling.x, root.scaling.y, root.scaling.z};
         ++asset.root_quaternion_version;
         return;
@@ -1986,7 +1632,7 @@ js::Array<double> mesh_world_matrix_array(
         unlinkedImports
             ? `
     if (imported_hierarchy_unlinked(engine, record.import_owner)) {
-        const std::array<float, 16> local = upstream::trs_matrix(record);
+        const std::array<float, 16> local = upstream::mesh_local_matrix(record);
         return js::Array<double>(local.begin(), local.end());
     }`
             : ""
@@ -2273,9 +1919,19 @@ ${
 }\
 }
 
-// The observable quaternion's setter: the quaternion becomes the rotation
-// source of truth, as the pin's ObservableQuat is, and the world-matrix
-// state's \`markLocalDirty\` pushes through the registered subtree.
+// The Euler proxy's setter and the observable quaternion's: the lane written
+// becomes the record's rotation, which \`rotation_quaternion_of\` and
+// \`rotation_of\` read as either form.
+void set_mesh_rotation(
+    Engine& engine,
+    MeshHandle mesh,
+    Vec3 rotation) {
+    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
+    record.rotation = rotation;
+    record.has_rotation_quaternion = false;
+    node_trs_written(engine, mesh);
+}
+
 void set_mesh_rotation_quaternion(
     Engine& engine,
     MeshHandle mesh,
@@ -2283,7 +1939,7 @@ void set_mesh_rotation_quaternion(
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     record.rotation_quaternion = quaternion;
     record.has_rotation_quaternion = true;
-    mark_mesh_dirty(engine, mesh);
+    node_trs_written(engine, mesh);
 }
 
 namespace {
@@ -2505,7 +2161,7 @@ AssetHandle clone_asset_root(Engine& engine, AssetHandle asset) {
         record.parent = cloned_handle(record.parent);
         for (MeshHandle& child : record.children) child = cloned_handle(child);
         for (MeshHandle& child : record.parented_meshes) child = cloned_handle(child);
-    }${nodeHierarchy ? assetHierarchyCloneCpp() : ""}
+    }${nodeHierarchy ? assetHierarchyCloneCpp(cloneSuffix) : ""}
     const AssetHandle cloned_asset{
         static_cast<std::uint32_t>(engine.assets.size())};
     engine.assets.push_back(std::move(clone));
@@ -2556,6 +2212,8 @@ MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
     record.name += "${cloneSuffix}";
     record.parent = {};
     record.transform_parent = {};
+    record.light_parent = {};
+    clear_mesh_world_matrix_provider(record);
     record.outer_position = {};
     record.outer_rotation = {};
     record.outer_scaling = {1, 1, 1};

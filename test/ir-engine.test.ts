@@ -743,7 +743,7 @@ test("writes a mesh transform component through its owner", () => {
             // A double lane stores the value; a float lane computes in double and rounds once.
             "bbl::handle_at(l1_engine.meshes, l3_box).position.x = 2.0;",
             "bbl::handle_at(l1_engine.meshes, l3_box).scaling.y = static_cast<float>((static_cast<double>(bbl::handle_at(l1_engine.meshes, l3_box).scaling.y) + 0.5));",
-            "bbl::mark_mesh_dirty(l1_engine, l3_box);",
+            "bbl::node_trs_written(l1_engine, l3_box);",
         ],
         { trim: true },
     );
@@ -4248,7 +4248,7 @@ main().catch(console.error);
     // that reads the index: the store and the dirty mark take the mesh.
     assert.match(
         cpp,
-        /const auto (t\d+) = [^\n]*l\d+_meshes[^\n]*;\s*bbl::handle_at\([^;]*, \1\)\.scaling = bbl::Vec3\{-1\.0f, static_cast<float>\([^;]*at[^;]*\), 1\.0f\};\s*bbl::mark_mesh_dirty\(\w+, \1\);/,
+        /const auto (t\d+) = [^\n]*l\d+_meshes[^\n]*;\s*bbl::handle_at\([^;]*, \1\)\.scaling = bbl::Vec3\{-1\.0f, static_cast<float>\([^;]*at[^;]*\), 1\.0f\};\s*bbl::node_trs_written\(\w+, \1\);/,
     );
     buildIrNative(t, "ir-engine-native/receiver-once", cpp, manifest.features);
 });
@@ -4697,7 +4697,7 @@ await startEngine(engine);
     );
     // `p` and `q` are the live vectors of the node read once into a local of
     // its own, read where they are (`inlineEngineAliases`).
-    assert.match(cpp, /\.rotation_quaternion\.w[),]/);
+    assert.match(cpp, /bbl::node_rotation_quaternion\([^;]*?_node\)\.w[),]/);
     assert.match(cpp, /\w+_node\)\.position\.x[ )]/);
     assert.doesNotMatch(cpp, /\w+_p = /);
 });

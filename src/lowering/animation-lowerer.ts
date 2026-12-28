@@ -47,6 +47,17 @@ export class AnimationLowerer {
                           .map((_unused, index) => `value[${index}]`)
                           .join(", ")}};`;
             lines.push(`case PropertyAnimationPath::${lane.native}:`);
+            if (lane.selects) {
+                // A component write keeps the others of the quaternion the
+                // node has, whichever lane holds its rotation.
+                lines.push(
+                    `    if (!${record}.${lane.selects}) {`,
+                    `        const Vec4d current = node_${lane.field}(engine, target.${record});`,
+                    `        ${target} = ${lane.vector}{${components.map((component) => `static_cast<float>(current.${component})`).join(", ")}};`,
+                    `        ${record}.${lane.selects} = true;`,
+                    "    }",
+                );
+            }
             // A lane with no component paths takes the store directly: the
             // resolver can never name one, so a switch over them would be a
             // branch with nothing to select.
@@ -68,9 +79,6 @@ export class AnimationLowerer {
                     '                "Property animation path names no such component.");',
                     "    }",
                 );
-            }
-            if (lane.selects) {
-                lines.push(`    ${record}.${lane.selects} = true;`);
             }
             lines.push("    break;");
         }
@@ -1717,7 +1725,7 @@ ${this.propertyWriterArms("mesh", "        ")}
             throw std::runtime_error(
                 "Property animation path does not belong to a mesh.");
     }
-    mark_mesh_dirty(engine, target.mesh);
+    node_trs_written(engine, target.mesh);
 }
 
 void apply_group_at(

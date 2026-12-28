@@ -270,8 +270,8 @@ export class PhysicsLowerer {
      * every number below is one of the pin's own expressions.
      *
      * Two specializations, and they are the ones the deleted helpers
-     * already made: the optional bound arrays become `MeshBounds::present`
-     * with each `??` taking the pin's own literal, and every component
+     * already made: the optional bound arrays become `MeshLocalBounds`'
+     * two sides, with each `??` taking the pin's own literal, and every component
      * widens to the JavaScript-number double the pin computes in.
      *
      * Every per-case `??` is emitted as its RIGHT arm alone -- the derived
@@ -541,8 +541,8 @@ export class PhysicsLowerer {
         };
         const buildLowerer = new PinnedNumericLowerer(build.file, {
             bindings: new Map<string, PinnedBinding>([
-                ["node.boundMin", { cpp: "box.present", type: "bool" }],
-                ["node.boundMax", { cpp: "box.present", type: "bool" }],
+                ["node.boundMin", { cpp: "box.minimum", type: "bool" }],
+                ["node.boundMax", { cpp: "box.maximum", type: "bool" }],
             ]),
             calls: new Map(),
         });
@@ -574,7 +574,7 @@ export class PhysicsLowerer {
                 .map(
                     (axis, index) =>
                         `${present} ? static_cast<double>(` +
-                        `box.${member}.${axis}) : ` +
+                        `box.${member}->${axis}) : ` +
                         this.context.doubleLiteral(
                             this.context.numericValue(
                                 fallback.elements[index]!,
@@ -650,7 +650,7 @@ struct PinnedSegmentShape {
 };
 
 PinnedShapeBounds pinned_shape_bounds(
-    const MeshBounds& box,
+    const MeshLocalBounds& box,
     const Vec3& scaling, bool apply_node_scale = true) {
     PinnedShapeBounds shape{};
     const double signed_scale_y = ${signedScaleY};
@@ -2310,6 +2310,7 @@ struct ValueHash<upstream::PhysicsBody> {
 #include "bblite/upstream/physics.hpp"
 #include "bblite/upstream/renderer_plan.hpp"
 #include <bblite/upstream/pinned_matrix.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 ${thin ? "#include <bblite/pinned_records.hpp>" : ""}
 ${viewer ? "#include <bblite/pal_physics_debug.hpp>" : ""}
 
@@ -2335,38 +2336,10 @@ PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
     return *world;
 }
 
-/**
- * The pin's \`mesh.boundMin\` / \`mesh.boundMax\`. \`mesh-factories.ts\`
- * fills them from \`computeAabb(positions)\` over the generated vertices,
- * which is the same box the generated factories already record on the
- * geometry -- so the physics shape is sized from the geometry the renderer
- * draws rather than from a second derivation. Scene code may replace either
- * public bound after the factory created it; those object-local overrides
- * replace the corresponding geometry side here just as they do during
- * default-camera framing. A mesh with no geometry has no box, exactly as the
- * pin's optional pair is absent, and each helper falls back to the pin's own
- * literal.
- */
-struct MeshBounds {
-    bool present = false;
-    Vec3 minimum{};
-    Vec3 maximum{};
-};
-
-MeshBounds mesh_bounds(const Engine& engine, const MeshRecord& mesh) {
-    if (mesh.geometry >= engine.geometries.size()) {
-        return MeshBounds{};
-    }
-    const ModelGeometry& geometry = engine.geometries[mesh.geometry];
-    MeshBounds bounds{true, geometry.bounds_min, geometry.bounds_max};
-    apply_mesh_bound_overrides(mesh, bounds.minimum, bounds.maximum);
-    return bounds;
-}
-
 // ${this.context.provenance(
             havokModule,
             buildShapeParams,
-            "typed-array reads specialized onto MeshBounds",
+            "typed-array reads specialized onto MeshLocalBounds",
         )}
 ${shapeParams}
 
@@ -2388,10 +2361,10 @@ struct PhysicsNodePose {
     PhysicsNodeRef node) {
     if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
         const TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "*transform_node")};
-        return PhysicsNodePose{record.position, record.rotation_quaternion};
+        return PhysicsNodePose{record.position, upstream::rotation_quaternion_lane_of(record)};
     }
     const MeshRecord& mesh = ${recordAt("engine.meshes", "std::get<MeshHandle>(node)")};
-    return PhysicsNodePose{mesh.position, mesh.rotation_quaternion};
+    return PhysicsNodePose{mesh.position, upstream::rotation_quaternion_lane_of(mesh)};
 }
 
 [[nodiscard]] const std::string& physics_node_label(
@@ -2423,7 +2396,7 @@ void write_node_pose(
         record.position = position;
         record.rotation_quaternion = rotation;
         record.has_rotation_quaternion = true;
-        mark_transform_node_dirty(engine, *transform_node);
+        node_trs_written(engine, *transform_node);
         return;
     }
     const MeshHandle handle = std::get<MeshHandle>(node);
@@ -2431,7 +2404,7 @@ void write_node_pose(
     mesh.position = position;
     mesh.rotation_quaternion = rotation;
     mesh.has_rotation_quaternion = true;
-    mark_mesh_dirty(engine, handle);
+    node_trs_written(engine, handle);
 }
 
 /** The quaternion half both sync directions read out of a transform. */
@@ -3371,7 +3344,7 @@ PhysicsAggregate create_physics_aggregate(
     PhysicsWorld& world = physics_world_record(handle);
     Engine& engine = *world.engine;
     const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    const MeshBounds bounds = mesh_bounds(engine, record);
+    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
 ${
     thin
         ? `    if (world.thin_enabled) thin_validate(world, physics_node(mesh));

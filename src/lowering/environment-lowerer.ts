@@ -475,18 +475,6 @@ namespace {
 
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
 
-void expand_scene_mesh_bounds(WorldAabb& acc, const Scene& scene, MeshHandle handle) {
-    const MeshRecord& record = ${recordAt("scene.engine->meshes", "handle")};
-    if (record.geometry >= scene.engine->geometries.size()) return;
-    const ModelGeometry& geometry = scene.engine->geometries[record.geometry];
-    WorldAabbMesh mesh;
-    mesh.bound_min = {geometry.bounds_min.x, geometry.bounds_min.y, geometry.bounds_min.z};
-    mesh.bound_max = {geometry.bounds_max.x, geometry.bounds_max.y, geometry.bounds_max.z};
-    mesh.world_matrix = upstream::mesh_world_matrix(*scene.engine, record);
-    read_thin_instance_world_bounds(mesh, record);
-    expand_world_aabb_for_mesh(acc, mesh);
-}
-
 std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
     if (offset + 4 > bytes.size()) {
         throw std::runtime_error("DDS header is truncated.");
@@ -1079,7 +1067,7 @@ ${spec.tail}}
                     [
                         "expandWorldAabbForMesh",
                         ([acc, mesh]) =>
-                            `expand_scene_mesh_bounds(${acc}, scene, ${mesh})`,
+                            `expand_world_aabb_for_mesh(${acc}, world_aabb_mesh(*scene.engine, ${recordAt("scene.engine->meshes", mesh!)}))`,
                     ],
                     ["isFinite", ([value]) => `std::isfinite(${value})`],
                 ]),

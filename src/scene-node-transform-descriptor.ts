@@ -29,7 +29,8 @@ export interface SceneNodeTransformDescriptor {
         | "set_scene_node_rotation_component"
         | "set_scene_node_rotation_quaternion_component"
         | "set_scene_node_scaling_component";
-    meshSetter?: "set_mesh_rotation_quaternion";
+    /** The setter of a mesh lane that is one of the two forms of its rotation. */
+    meshSetter?: "set_mesh_rotation" | "set_mesh_rotation_quaternion";
     /**
      * A light's write of the lane (`createLightBase` gives every light the
      * SceneNode TRS, which `light_world_matrix` composes); a lane without one
@@ -62,6 +63,7 @@ export const SCENE_NODE_TRANSFORMS = [
         transformNodeSetter: "set_transform_node_rotation",
         sceneNodeSetter: "set_scene_node_rotation",
         sceneNodeComponentSetter: "set_scene_node_rotation_component",
+        meshSetter: "set_mesh_rotation",
         assetSetter: "set_asset_root_rotation",
         assetComponentSetter: "set_asset_root_rotation_component",
     },
@@ -103,10 +105,47 @@ export function sceneNodeTransformDescriptor(
 }
 
 /**
- * The native place of a scene node's lane (`node.position`), for an owner
- * of `kind` (`mesh`, `transform-node`, `splat-mesh`, `scene-node`,
- * `asset-root`) held as `owner` in the engine `engine`: its components
- * are read off it.
+ * A lane of a record held in the engine (`mesh`, `transform-node`,
+ * `splat-mesh`, `fog-volume`), as a value its components are read off. The
+ * two rotation lanes are one rotation, read through the owner of the form
+ * the record holds (`node_rotation`, `node_rotation_quaternion`).
+ */
+function recordLaneCpp(
+    records: string,
+    owner: string,
+    engine: string,
+    transform: SceneNodeTransformDescriptor,
+): string {
+    return transform.nativeField === "rotation" ||
+        transform.nativeField === "rotation_quaternion"
+        ? `bbl::node_${transform.nativeField}(${engine}, ${owner})`
+        : `${recordAt(`${engine}.${records}`, owner)}.${transform.nativeField}`;
+}
+
+/**
+ * A lane's vector with one component (`axis`) replaced and the others kept
+ * as `lane` reads them, at the lane's precision.
+ */
+export function laneWithComponentCpp(
+    transform: SceneNodeTransformDescriptor,
+    lane: string,
+    axis: number,
+    replacement: string,
+): string[] {
+    return transform.components.map((component, index) =>
+        index === axis
+            ? replacement
+            : transform.precision === "float"
+              ? `static_cast<float>(${lane}.${component})`
+              : `${lane}.${component}`,
+    );
+}
+
+/**
+ * A scene node's lane (`node.position`), for an owner of `kind` (`mesh`,
+ * `transform-node`, `splat-mesh`, `fog-volume`, `scene-node`,
+ * `asset-root`) held as `owner` in the engine `engine`: its components are
+ * read off it.
  */
 export function sceneNodeVectorCpp(
     kind: string,
@@ -120,7 +159,18 @@ export function sceneNodeVectorCpp(
             : `${recordAt(`${engine}.assets`, owner)}.root_${transform.nativeField}`
         : kind === "scene-node"
           ? `bbl::scene_node_${transform.nativeField}(${engine}, ${owner})`
-          : `${recordAt(`${engine}.${kind === "mesh" ? "meshes" : kind === "splat-mesh" ? "splat_meshes" : kind === "fog-volume" ? "fog_volumes" : "transform_nodes"}`, owner)}.${transform.nativeField}`;
+          : recordLaneCpp(
+                kind === "mesh"
+                    ? "meshes"
+                    : kind === "splat-mesh"
+                      ? "splat_meshes"
+                      : kind === "fog-volume"
+                        ? "fog_volumes"
+                        : "transform_nodes",
+                owner,
+                engine,
+                transform,
+            );
 }
 
 /**
@@ -197,9 +247,8 @@ export function nodeTransformSetCpp(
 /**
  * `mesh.<lane>.set(...)`: the native statements writing a mesh's lane,
  * its components spelled at the lane's precision. A lane with a mesh
- * setter goes through it; another is a record store and the world-matrix
- * state's `markLocalDirty`, pushed through the subtree the parent setter
- * registered.
+ * setter goes through it; another is a record store and what the pin runs
+ * after one (`node_trs_written`).
  */
 export function meshTransformSetCpp(
     transform: SceneNodeTransformDescriptor,
@@ -212,7 +261,7 @@ export function meshTransformSetCpp(
         return [`bbl::${transform.meshSetter}(${engine}, ${mesh}, ${vector});`];
     return [
         `${recordAt(`${engine}.meshes`, mesh)}.${transform.nativeField} = ${vector};`,
-        `bbl::mark_mesh_dirty(${engine}, ${mesh});`,
+        `bbl::node_trs_written(${engine}, ${mesh});`,
     ];
 }
 
@@ -221,8 +270,8 @@ export function meshTransformSetCpp(
  * component (`axis`) of a mesh's lane. A lane with a mesh setter is
  * written whole through it, the component's new value from its current
  * place (`replacement`) and the others kept; another is a store at its
- * place in the mesh record (`store`) and the world-matrix state's
- * `markLocalDirty`. Undefined for an axis the lane has not.
+ * place in the mesh record (`store`) and `node_trs_written`. Undefined for
+ * an axis the lane has not.
  */
 export function meshTransformComponentCpp(
     transform: SceneNodeTransformDescriptor,
@@ -236,28 +285,41 @@ export function meshTransformComponentCpp(
 ): string[] | undefined {
     const component = transform.components[axis];
     if (!component) return undefined;
-    const lane = `${recordAt(`${engine}.meshes`, mesh)}.${transform.nativeField}`;
+    const lane = recordLaneCpp("meshes", mesh, engine, transform);
     if (transform.meshSetter)
-        return [
-            `bbl::${transform.meshSetter}(${engine}, ${mesh}, ${transform.cppType}{` +
-                transform.components
-                    .map((each) =>
-                        each === component
-                            ? value.replacement(`${lane}.${each}`)
-                            : `${lane}.${each}`,
-                    )
-                    .join(", ") +
-                `}, false);`,
-        ];
+        return meshTransformSetCpp(
+            transform,
+            engine,
+            mesh,
+            laneWithComponentCpp(
+                transform,
+                lane,
+                axis,
+                value.replacement(`${lane}.${component}`),
+            ),
+        );
     return [
         `${value.store(`${lane}.${component}`)};`,
-        `bbl::mark_mesh_dirty(${engine}, ${mesh});`,
+        `bbl::node_trs_written(${engine}, ${mesh});`,
     ];
 }
 
-/** The lanes of a splat cloud a store writes: the ones `build_splat_world` composes. */
+/**
+ * The lanes of a splat cloud a store writes, which `build_splat_world`
+ * composes every frame: a store needs no mark. No store writes its
+ * quaternion, so its Euler lane is always the rotation it holds.
+ */
 export const SPLAT_TRANSFORM_LANES: readonly string[] = [
     "position",
     "rotation",
     "scaling",
 ];
+
+/** The native place of a splat cloud's lane a store writes. */
+export function splatTransformPlaceCpp(
+    transform: SceneNodeTransformDescriptor,
+    engine: string,
+    splat: string,
+): string {
+    return `${recordAt(`${engine}.splat_meshes`, splat)}.${transform.nativeField}`;
+}

@@ -9,6 +9,7 @@ import {
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SplatLowerer } from "../src/lowering/splat-lowerer.js";
 import { jsonNumbers, jsonRecords, jsonString } from "./json.js";
 
@@ -22,13 +23,18 @@ for (const shDegree of [0, 1])
             const output = resolve(`artifacts/splat-draw-capture-${shDegree}`);
             const headers = join(output, "bblite/upstream");
             mkdirSync(headers, { recursive: true });
-            const lowerer = new SplatLowerer(new LoweringContext(), shDegree);
+            const context = new LoweringContext();
+            const lowerer = new SplatLowerer(context, shDegree);
             const sort = lowerer.lowerSort();
             writeFileSync(
                 join(headers, "splat_geometry.hpp"),
                 lowerer.lowerGeometry().header,
             );
             writeFileSync(join(headers, "splat_sort.hpp"), sort.header);
+            writeFileSync(
+                join(headers, "pinned_world_transform.hpp"),
+                pinnedWorldTransformHeader(context),
+            );
             writeFileSync(join(output, "sort.cpp"), sort.source);
             const capture = readFileSync(
                 "native/src/pal_render_capture.hpp",

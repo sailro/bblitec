@@ -205,7 +205,7 @@ export function lowerRotationPointerDrag(context: LoweringContext): string {
                         [
                             `rq.${lane}`,
                             {
-                                cpp: `static_cast<double>(node.rotation_quaternion.${lane})`,
+                                cpp: `upstream::rotation_quaternion_of(node).${lane}`,
                                 type: "scalar",
                             },
                         ] as [string, PinnedBinding],

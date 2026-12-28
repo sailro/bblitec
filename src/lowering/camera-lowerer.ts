@@ -902,7 +902,7 @@ CameraHandle create_banked_free_camera(
                     "expandWorldAabbForMesh",
                     (args: readonly string[]) =>
                         `expand_world_aabb_for_mesh(${args[0]}, ` +
-                        `default_camera_world_aabb_mesh(engine, ${args[1]}))`,
+                        `world_aabb_mesh(engine, ${recordAt("engine.meshes", args[1]!)}))`,
                 ],
                 [
                     "isFinite",
@@ -976,31 +976,6 @@ namespace bbl {
 namespace {
 
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
-
-// The Mesh members the framing reads, off the native record: the object-local
-// box its producer set (\`has_bounds\`), and \`mesh.worldMatrix\`. A .babylon
-// mesh has neither bound upstream (load-babylon.ts builds it without them),
-// so it frames nothing unless the scene assigns them. A scene may replace
-// either public bound.
-WorldAabbMesh default_camera_world_aabb_mesh(const Engine& engine, MeshHandle handle) {
-    WorldAabbMesh result{};
-    if (handle.value >= engine.meshes.size()) return result;
-    const MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-    const auto lanes = [](const Vec3& value) {
-        return std::array<float, 3>{value.x, value.y, value.z};
-    };
-    if (mesh.has_bounds && mesh.geometry < engine.geometries.size()) {
-        result.bound_min = lanes(engine.geometries[mesh.geometry].bounds_min);
-        result.bound_max = lanes(engine.geometries[mesh.geometry].bounds_max);
-    }
-    if (const auto min_override = read_mesh_bound_override(mesh.bounds_min_override))
-        result.bound_min = lanes(*min_override);
-    if (const auto max_override = read_mesh_bound_override(mesh.bounds_max_override))
-        result.bound_max = lanes(*max_override);
-    result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
-    read_thin_instance_world_bounds(result, mesh);
-    return result;
-}
 
 } // namespace
 

@@ -230,7 +230,7 @@ test("the mass-properties setter overrides only the terms it is given", () => {
 test("shape parameters are translated from _buildShapeParams", () => {
     assert.match(lowered.source, /havok\.ts#_buildShapeParams/);
     // The prelude: signed root scaling from _rootShapeParams, the
-    // optional bound pair specialized onto `MeshBounds::present` with the
+    // optional bound pair specialized onto `MeshLocalBounds`' sides with the
     // pin's own literal fallback, and the scaled extents from
     // inferPrimitiveShapeParams.
     assert.match(
@@ -247,11 +247,11 @@ test("shape parameters are translated from _buildShapeParams", () => {
     );
     assert.match(
         lowered.source,
-        /shape\.minimum = Vec3d\{box\.present \? static_cast<double>\(box\.minimum\.x\) : -0\.5,/,
+        /shape\.minimum = Vec3d\{box\.minimum \? static_cast<double>\(box\.minimum->x\) : -0\.5,/,
     );
     assert.match(
         lowered.source,
-        /shape\.maximum = Vec3d\{box\.present \? static_cast<double>\(box\.maximum\.x\) : 0\.5,/,
+        /shape\.maximum = Vec3d\{box\.maximum \? static_cast<double>\(box\.maximum->x\) : 0\.5,/,
     );
     assert.match(
         lowered.source,
@@ -377,22 +377,6 @@ test("a prestep type turns pre-step syncing on, as the pin's own body does", () 
     }
 });
 
-test("mesh bounds apply scene-code overrides before sizing an aggregate", () => {
-    const helper = lowered.source.slice(
-        lowered.source.indexOf("MeshBounds mesh_bounds"),
-        lowered.source.indexOf("struct PinnedShapeBounds"),
-    );
-    assert.match(
-        helper,
-        /MeshBounds bounds\{true, geometry\.bounds_min, geometry\.bounds_max\};/,
-    );
-    assert.match(
-        helper,
-        /apply_mesh_bound_overrides\(mesh, bounds\.minimum, bounds\.maximum\);/,
-    );
-    assert.match(helper, /return bounds;/);
-});
-
 test("a body's integrated pose writes the two fields the pin writes", () => {
     // The translation is the record's own width: the pin holds a node's
     // position as three JavaScript numbers, so an integrated pose writes
@@ -415,7 +399,7 @@ test("a body's integrated pose writes the two fields the pin writes", () => {
     const writer = emittedBody("void write_node_pose(");
     assert.match(writer, /mesh\.position = position;/);
     assert.match(writer, /mesh\.rotation_quaternion = rotation;/);
-    assert.match(writer, /mark_mesh_dirty\(engine, handle\);/);
+    assert.match(writer, /node_trs_written\(engine, handle\);/);
     assert.doesNotMatch(lowered.source, /mark_physics_mesh_dirty/);
 });
 

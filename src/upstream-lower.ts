@@ -170,7 +170,6 @@ import { pinnedMat4InvertHeader } from "./lowering/pinned-mat4-invert.js";
 import { pinnedInverseImageProcessingHeader } from "./lowering/pinned-inverse-image-processing.js";
 import { pinnedNormalizeVec3Header } from "./lowering/pinned-normalize-vec3.js";
 import { morphTargetsHeader } from "./lowering/morph-targets-lowerer.js";
-import { pinnedQuaternionHeader } from "./lowering/pinned-euler-proxy.js";
 import { pinnedMat4CreateHeader } from "./lowering/pinned-mat4-create.js";
 import { pinnedLookDirectionHeader } from "./lowering/pinned-look-direction.js";
 import { RendererLowerer } from "./lowering/renderer-lowerer.js";
@@ -1219,16 +1218,7 @@ class GeneratedSourceWriter {
                 pinnedNormalizeVec3Header(context),
             );
         }
-        if (features.includes("math:quaternion")) {
-            this.tree.write(
-                "upstream/include/bblite/upstream/pinned_quaternion.hpp",
-                pinnedQuaternionHeader(context),
-            );
-        }
-        if (
-            features.includes("math:mat4-invert") ||
-            features.includes("renderer:ssr")
-        ) {
+        if (features.includes("renderer:ssr")) {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),

@@ -216,6 +216,7 @@ int main() {
         geometry.bounds_max = {extent, extent, extent};
         bbl::MeshRecord record;
         record.geometry = bbl::store_geometry_record(engine, std::move(geometry));
+        record.has_bounds = true;
         return bbl::store_mesh_record(engine, std::move(record));
     };
     const auto caster = stored(2.0f), plain = stored(1.0f);

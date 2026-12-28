@@ -893,7 +893,7 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             ? "#include <bblite/upstream/picking_ray.hpp>\n"
             : "") +
         (features.includes("math:quaternion")
-            ? "#include <bblite/upstream/pinned_quaternion.hpp>\n"
+            ? "#include <bblite/upstream/pinned_world_transform.hpp>\n"
             : "") +
         (features.includes("math:mat4-create")
             ? "#include <bblite/upstream/pinned_mat4_create.hpp>\n"

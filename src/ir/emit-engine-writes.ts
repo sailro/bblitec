@@ -147,12 +147,14 @@ import {
 } from "../lowering/web-platform-schema.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import {
+    laneWithComponentCpp,
     meshTransformComponentCpp,
     meshTransformSetCpp,
     nodeTransformSetCpp,
     sceneNodeComponentCpp,
     sceneNodeTransformDescriptor,
     sceneNodeVectorCpp,
+    splatTransformPlaceCpp,
     SPLAT_TRANSFORM_LANES,
 } from "../scene-node-transform-descriptor.js";
 import {
@@ -1500,17 +1502,31 @@ export function emitEngineVectorComponentWrite(
         transform?.components.findIndex((each) => each === component) ?? -1;
     if (object.handle === "fog-volume" && transform && axis_ >= 0) {
         const number = spellDouble(value, vector);
+        const lane = sceneNodeVectorCpp(
+            "fog-volume",
+            object.cpp,
+            engine(),
+            transform,
+        );
         const result =
             operator === undefined
                 ? number
-                : `(static_cast<double>(${sceneNodeVectorCpp("fog-volume", object.cpp, engine(), transform)}.${component}) ${arithmetic(operator, node)} ${number})`;
-        const cast =
-            transform.precision === "float"
-                ? `static_cast<float>(${result})`
-                : result;
-        return [
-            `bbl::set_fog_volume_${transform.nativeField}_component(${engine()}, ${object.cpp}, ${axis_}u, ${cast});`,
-        ];
+                : `(static_cast<double>(${lane}.${component}) ${arithmetic(operator, node)} ${number})`;
+        const statement = nodeTransformSetCpp(
+            transform,
+            "fog-volume",
+            engine(),
+            object.cpp,
+            laneWithComponentCpp(
+                transform,
+                lane,
+                axis_,
+                transform.precision === "float"
+                    ? `static_cast<float>(${result})`
+                    : result,
+            ),
+        );
+        if (statement) return [statement];
     }
     const node_ =
         object.handle === "scene-node"
@@ -1568,7 +1584,7 @@ export function emitEngineVectorComponentWrite(
         SPLAT_TRANSFORM_LANES.includes(vector) &&
         transform.components.some((each) => each === component)
     ) {
-        const place = `${sceneNodeVectorCpp("splat-mesh", object.cpp, engine(), transform)}.${component}`;
+        const place = `${splatTransformPlaceCpp(transform, engine(), object.cpp)}.${component}`;
         const number = spellDouble(value, vector);
         return [
             `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,

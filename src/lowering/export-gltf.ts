@@ -34,6 +34,7 @@ export function lowerExportGltf(context: LoweringContext): LoweredSource {
 #include <bblite/pal_image.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -121,27 +122,9 @@ bool is_identity_rotation(const std::array<double, 4>& q, double eps = kOmitEpsi
            nearly_equal_4(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0, -1.0, eps);
 }
 
-std::array<double, 4> euler_to_quat(double rx, double ry, double rz) {
-    const double sr = std::sin(rz * 0.5);
-    const double cr = std::cos(rz * 0.5);
-    const double sp = std::sin(rx * 0.5);
-    const double cp = std::cos(rx * 0.5);
-    const double sy = std::sin(ry * 0.5);
-    const double cy = std::cos(ry * 0.5);
-    return {
-        cy * sp * cr + sy * cp * sr,
-        sy * cp * cr - cy * sp * sr,
-        cy * cp * sr - sy * sp * cr,
-        cy * cp * cr + sy * sp * sr,
-    };
-}
-
-std::array<double, 4> node_quaternion(const Vec3& euler, const Vec4& quat, bool has_quat) {
-    if (has_quat || (euler.x == 0.0f && euler.y == 0.0f && euler.z == 0.0f))
-        return {static_cast<double>(quat.x), static_cast<double>(quat.y),
-                static_cast<double>(quat.z), static_cast<double>(quat.w)};
-    return euler_to_quat(static_cast<double>(euler.x), static_cast<double>(euler.y),
-                         static_cast<double>(euler.z));
+template <typename Record> std::array<double, 4> node_quaternion(const Record& record) {
+    const Vec4d quaternion = upstream::rotation_quaternion_of(record);
+    return {quaternion.x, quaternion.y, quaternion.z, quaternion.w};
 }
 
 bool needs_winding_flip(int authored_sign, bool convert) {
@@ -1034,7 +1017,7 @@ bool is_loader_root(const Engine& engine, NodeKey key) {
     const TransformNodeRecord& tn = engine.transform_nodes[key.index];
     if (!tn.gltf_scaffolding_root || tn.local_matrix.has_value())
         return false;
-    const auto q = node_quaternion(tn.rotation, tn.rotation_quaternion, tn.has_rotation_quaternion);
+    const auto q = node_quaternion(tn);
     return nearly_equal_3(tn.position.x, tn.position.y, tn.position.z, 0.0, 0.0, 0.0,
                           kOmitEpsilon) &&
            nearly_equal_4(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0, 1.0, kOmitEpsilon) &&
@@ -1046,7 +1029,7 @@ bool is_identity_trs(const Engine& engine, NodeKey key) {
     if (key.is_mesh) {
         const MeshRecord& m = engine.meshes[key.index];
         const auto q =
-            node_quaternion(m.rotation, m.rotation_quaternion, m.has_rotation_quaternion);
+            node_quaternion(m);
         return nearly_equal_3(m.position.x, m.position.y, m.position.z, 0.0, 0.0, 0.0,
                               kOmitEpsilon) &&
                is_identity_rotation(q) &&
@@ -1099,7 +1082,7 @@ bool can_fold_mesh(const Engine& engine, NodeKey child, std::optional<NodeKey> f
     if (!child.is_mesh)
         return false;
     const MeshRecord& m = engine.meshes[child.index];
-    if (!m.children.empty() || extras.contains(child) || !is_identity_trs(engine, child))
+    if (m.local_matrix || !m.children.empty() || extras.contains(child) || !is_identity_trs(engine, child))
         return false;
     if (!first)
         return true;
@@ -1143,29 +1126,24 @@ std::optional<std::size_t> export_node(ExportContext& ctx, NodeKey key, bool con
         }
     }
 
-    if (key.is_mesh) {
-        const MeshRecord& m = ctx.engine.meshes[key.index];
-        write_trs(out, convert, m.position,
-                  node_quaternion(m.rotation, m.rotation_quaternion, m.has_rotation_quaternion),
-                  m.scaling);
-    } else {
-        const TransformNodeRecord& tn = ctx.engine.transform_nodes[key.index];
-        if (tn.local_matrix) {
-            json mat = json::array();
-            for (std::size_t i = 0; i < 16; ++i) {
-                const std::size_t row = i & 3u;
-                const std::size_t col = i >> 2u;
-                const double v = static_cast<double>((*tn.local_matrix)[i]);
-                mat.push_back(convert && ((row == 0) != (col == 0)) ? -v : v);
-            }
-            out["matrix"] = std::move(mat);
-        } else {
-            write_trs(
-                out, convert, tn.position,
-                node_quaternion(tn.rotation, tn.rotation_quaternion, tn.has_rotation_quaternion),
-                tn.scaling);
+    const auto write_transform = [&](const auto& node) {
+        if (!node.local_matrix) {
+            write_trs(out, convert, node.position, node_quaternion(node), node.scaling);
+            return;
         }
-    }
+        json mat = json::array();
+        for (std::size_t i = 0; i < 16; ++i) {
+            const std::size_t row = i & 3u;
+            const std::size_t col = i >> 2u;
+            const double v = static_cast<double>((*node.local_matrix)[i]);
+            mat.push_back(convert && ((row == 0) != (col == 0)) ? -v : v);
+        }
+        out["matrix"] = std::move(mat);
+    };
+    if (key.is_mesh)
+        write_transform(ctx.engine.meshes[key.index]);
+    else
+        write_transform(ctx.engine.transform_nodes[key.index]);
 
     if (!contributors.empty()) {
         json primitives = json::array();
