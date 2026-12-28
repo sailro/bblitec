@@ -3164,7 +3164,7 @@ console.log(makeOpts(true, 0.5), makeOpts(false, 0.5));
     );
 });
 
-test("reads native-value dictionaries via record_find as optional<undefined, V> instead of throwing record_get", () => {
+test("reads native-value dictionaries via record_find as optional<undefined, V>", () => {
     const source = `
 type TradeTable = Record<string, readonly string[]>;
 const SCOPE = Object.freeze({
@@ -3201,7 +3201,6 @@ console.log(
         fileName: resolve("dictionary-native-record-find.ts"),
     });
     assert.match(emitted.cpp, /bbl::ir::record_find\(/);
-    assert.doesNotMatch(emitted.cpp, /bbl::ir::record_get\(/);
 
     // Unchecked struct-array field and tuple reads keep unboxed local/return types.
     const structReadSource = `

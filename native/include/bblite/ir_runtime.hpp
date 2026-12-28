@@ -5864,14 +5864,6 @@ template <typename V>
     return native_map_find(record, key);
 }
 
-/** A native dictionary's `object[key]` its type says is present: refused where absent. */
-template <typename V>
-[[nodiscard]] V record_get(const js::Dictionary<std::string, V>& record, const std::string& key) {
-    if (!record.has(key))
-        throw Unsupported("A native dictionary's key '" + key + "' is absent.");
-    return native_map_get(record, key);
-}
-
 /** A native dictionary's `object[key] = value`: an own property, never the prototype's setter. */
 template <typename V>
 void record_set(js::Dictionary<std::string, V> record, const std::string& key, V value) {

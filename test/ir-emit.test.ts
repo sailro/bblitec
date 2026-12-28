@@ -5131,7 +5131,6 @@ console.log(
         fileName: "native-dictionary-missing-keys.ts",
     });
     assert.match(cpp, /bbl::ir::record_find\(/);
-    assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
     return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
 });
 
