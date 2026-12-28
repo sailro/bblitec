@@ -2952,18 +2952,6 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::vector<std::uint8_t> next_pointer_states;
             std::vector<std::uint32_t> active_pointer_indices;
             std::shared_ptr<const std::vector<std::uint8_t>> pointer_states;
-            const auto canvas_at = [&](double x, double y) -> UiElementHandle {
-                for (std::size_t index = 0;
-                     index < display.ui_elements.size() && index < layout->elements.size();
-                     ++index) {
-                    const auto& box = layout->elements[index].rectangle;
-                    if (display.ui_elements[index].external_gpu_canvas && x >= box.left &&
-                        y >= box.top && x < box.left + box.width && y < box.top + box.height)
-                        return {static_cast<std::uint32_t>(index),
-                                display.ui_elements[index].generation};
-                }
-                return {};
-            };
             UiElementHandle pointer_capture{};
             // The canvas a primary press last reached holds keyboard focus, as the pinned
             // controls' tabindex lets a pressed canvas take it; a press elsewhere takes it
@@ -3492,8 +3480,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         const auto key = std::pair{event.tfinger.touchID, event.tfinger.fingerID};
                         auto found = touch_captures.find(key);
                         if (event.type == SDL_EVENT_FINGER_DOWN && reaches_canvas) {
-                            const auto target = canvas_at(event.tfinger.x * layout->width,
-                                                          event.tfinger.y * layout->height);
+                            const auto target = ui_rml_hit_canvas(*ui);
                             if (target.value != invalid_handle)
                                 found = touch_captures.insert_or_assign(key, target).first;
                         }
@@ -3542,13 +3529,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     if (!layout)
                         continue;
                     auto target = display.pointer_lock_canvas.value_or(pointer_capture);
-                    if (target.value == invalid_handle) {
-                        // Layout boxes are in the drawable's pixels.
-                        const double to_drawable =
-                            display.canvas_window_to_client_scale * layout->pixel_ratio;
-                        const auto [x, y] = mouse_position(event);
-                        target = canvas_at(x * to_drawable, y * to_drawable);
-                    }
+                    if (target.value == invalid_handle)
+                        target = ui_rml_hit_canvas(*ui);
                     if (target.value == invalid_handle || target.value >= layout->elements.size())
                         continue;
                     if (down) {

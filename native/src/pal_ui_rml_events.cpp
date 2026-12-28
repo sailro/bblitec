@@ -753,7 +753,10 @@ static bool process_ui_wheel(UiRmlRuntime& runtime, Rml::Element* hover,
                                               RmlSDL::GetKeyModifierState());
 }
 
+UiElementHandle ui_rml_hit_canvas(const UiRmlRuntime& runtime) { return runtime.hit_canvas; }
+
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
+    runtime.hit_canvas = {};
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
         runtime.update_density_ratio();
         return true;
@@ -865,14 +868,16 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     }();
     auto* pointer_target =
         pointer_position ? runtime.context->GetElementAtPoint(*pointer_position) : nullptr;
-    const auto is_canvas_target = [&](Rml::Element* candidate) {
-        const auto target = runtime.event_targets.find(candidate);
-        return target != runtime.event_targets.end() &&
-               target->second.kind == DomEventTargetKind::Element &&
-               target->second.element < runtime.engine.ui_elements.size() &&
-               runtime.engine.ui_elements[target->second.element].external_gpu_canvas;
+    const auto find_hit_canvas = [&]() -> UiElementHandle {
+        const auto target = runtime.event_targets.find(pointer_target);
+        if (target == runtime.event_targets.end() ||
+            target->second.kind != DomEventTargetKind::Element ||
+            target->second.element >= runtime.engine.ui_elements.size() ||
+            !runtime.engine.ui_elements[target->second.element].external_gpu_canvas)
+            return {};
+        return ui_element_handle_at(runtime.engine, target->second.element);
     };
-    bool canvas_target = is_canvas_target(pointer_target);
+    runtime.hit_canvas = find_hit_canvas();
     runtime.default_prevented = false;
     Rml::Element* previous_focus = runtime.context->GetFocusElement();
     const bool replay_key = (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
@@ -907,7 +912,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
                                           static_cast<int>(std::lround(pointer_position->y)),
                                           RmlSDL::GetKeyModifierState());
         pointer_target = runtime.context->GetElementAtPoint(*pointer_position);
-        canvas_target = is_canvas_target(pointer_target);
+        runtime.hit_canvas = find_hit_canvas();
     }
     // A press of any button moves focus. RmlUi moves it for the primary one alone.
     if (runtime.pressing && event.button.button != SDL_BUTTON_LEFT) {
@@ -945,6 +950,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     // the scene's camera input. Its canceled defaults still remain canceled.
     // Conversely, a non-canvas UI overlay element (excluding root html/body) occludes
     // the canvas behind it even when RmlUi itself did not stop propagation (e.g. a <div>).
+    const bool canvas_target = runtime.hit_canvas.value != invalid_handle;
     if (pointer_position && pointer_target && !canvas_target) {
         const auto& tag = pointer_target->GetTagName();
         if (tag != "html" && tag != "body" && tag != "#root")

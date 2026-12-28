@@ -3232,6 +3232,8 @@ struct UiRmlRuntime {
     bool media_themes_changed = false;
     UiMediaDevice media_device{};
     bool default_prevented = false;
+    /** The GPU canvas under the pointer of the event last handled. */
+    UiElementHandle hit_canvas;
     bool projecting = false;
     bool native_focus_pending = false;
     // Focus only signals a pending chain change; click resolves its target dynamically via event_targets.
