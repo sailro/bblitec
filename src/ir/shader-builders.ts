@@ -616,16 +616,7 @@ function withClosedLiteral<T extends GenerationValue>(
         try {
             const value = follow(held);
             return value === UNKNOWN_AT_GENERATION ||
-                readsAsDeclared(
-                    read.local,
-                    path
-                        .slice(1)
-                        .reduceRight<GenerationValue>(
-                            (inner, name) => ({ [name]: inner }),
-                            value,
-                        ),
-                    path[0],
-                )
+                readsAsDeclared(read.local, value, ...path)
                 ? value
                 : UNKNOWN_AT_GENERATION;
         } finally {

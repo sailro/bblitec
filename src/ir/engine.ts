@@ -530,7 +530,7 @@ export function engineStage(
     // each call site passes: a pass that changed the program records them
     // again for the next ones.
     const recordValues = (): void => {
-        recordLocalInitializers(program);
+        recordLocalInitializers(program, checker);
         recordParameterArguments(program, checker);
     };
     // A page without an engine runs on the window's document: a program
@@ -615,7 +615,7 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker, !pageRealm);
     // Once the folds and the settled awaits took theirs.
     hoistNestedAwaits(program, checker);
-    recordLocalInitializers(program);
+    recordLocalInitializers(program, checker);
     // A settled frame yield's promise is gone: its executor's functions too.
     const settledAwaits = [
         ...helpers,
@@ -976,6 +976,8 @@ export function leavesObjects(
 interface LiteralStore {
     readonly object: IrExpression;
     readonly name: string | undefined;
+    /** The type of the key of an indexed store. */
+    readonly key?: ts.Type;
 }
 
 export function literalStores(program: IrProgram): readonly LiteralStore[] {
@@ -1284,24 +1286,40 @@ let changedLiterals = new WeakSet<IrLocal>();
 interface LiteralWrites {
     /** The property names they write; undefined where one may write any. */
     readonly names: ReadonlySet<string> | undefined;
-    /** Whether one writes a key only the run knows of an object that is no array. */
-    readonly keyed: boolean;
+    /** The kinds of the values they write under a key only the run knows, of objects that are no arrays. */
+    readonly keyed: ReadonlySet<ValueKind>;
+    /** Those of `keyed` written other than through the local that holds the object's own literal. */
+    readonly aliased: ReadonlySet<ValueKind>;
+    /** The locals whose own literal such a store changes: every read of it goes through them. */
+    readonly keyedLocals: ReadonlySet<IrLocal>;
+    /** The declared types of the property `name` of a type's members; undefined where one does not declare it. */
+    readonly declared: (
+        types: readonly ts.Type[],
+        name: string,
+    ) => readonly ts.Type[] | undefined;
     /** The kinds of the elements of the arrays they change. */
     readonly elements: ReadonlySet<ValueKind>;
 }
 let literalWrites: LiteralWrites = {
     names: undefined,
-    keyed: true,
+    keyed: new Set(["unknown"]),
+    aliased: new Set(["unknown"]),
+    keyedLocals: new Set(),
+    declared: () => undefined,
     elements: new Set(["unknown"]),
 };
 
 function literalWritesOf(
     names: ReadonlySet<string> | undefined,
     stores: readonly LiteralStore[],
+    checker: ts.TypeChecker,
 ): LiteralWrites {
     const elements = new Set<ValueKind>();
-    let keyed = false;
-    for (const { object, name } of stores)
+    const keyed = new Set<ValueKind>();
+    const aliased = new Set<ValueKind>();
+    const keyedLocals = new Set<IrLocal>();
+    const written = names && new Set(names);
+    for (const { object, name, key } of stores)
         for (const member of presentMembers(object.type)) {
             const library = libraryName(member) ?? "";
             if (
@@ -1314,10 +1332,46 @@ function literalWritesOf(
             if (element && !member.getStringIndexType())
                 for (const each of valueKinds(element)) elements.add(each);
             else if (kind === "unknown") elements.add(kind);
-            if (name === undefined && (!element || member.getStringIndexType()))
-                keyed = true;
+            const values = member.getStringIndexType();
+            if (name !== undefined || (element && !values)) continue;
+            const keys = key && literalKeys(key);
+            if (keys) {
+                for (const each of keys) written?.add(each);
+                continue;
+            }
+            const target = unview(object);
+            const owner =
+                target.kind === "local" &&
+                heldValue(target).kind === "object" &&
+                target.local;
+            if (owner) keyedLocals.add(owner);
+            const kinds = values
+                ? valueKinds(values)
+                : new Set<ValueKind>(["unknown"]);
+            for (const each of kinds) {
+                keyed.add(each);
+                if (!owner) aliased.add(each);
+            }
         }
-    return { names, keyed, elements };
+    const declared: LiteralWrites["declared"] = (types, name) => {
+        const properties = types
+            .flatMap((type) => presentMembers(type))
+            .map((member) => checker.getPropertyOfType(member, name));
+        return properties.every((property) => property !== undefined)
+            ? properties.map((property) => checker.getTypeOfSymbol(property))
+            : undefined;
+    };
+    return { names: written, keyed, aliased, keyedLocals, elements, declared };
+}
+
+/** The names a key's type allows, where it is a literal type or a union of them. */
+function literalKeys(type: ts.Type): readonly string[] | undefined {
+    const members = type.isUnion() ? type.types : [type];
+    return members.every(
+        (member) => member.isStringLiteral() || member.isNumberLiteral(),
+    )
+        ? members.map((member) => String(member.value))
+        : undefined;
 }
 
 /** Whether no store of the program can reach an object or array generation read off a literal (`literalWrites`), at any depth. */
@@ -1341,7 +1395,7 @@ function unwrittenValue(value: GenerationValue): boolean {
         );
     return (
         names !== undefined &&
-        !keyed &&
+        keyed.size === 0 &&
         Object.entries(value).every(
             ([name, each]) => !names.has(name) && unwrittenValue(each),
         )
@@ -1349,33 +1403,67 @@ function unwrittenValue(value: GenerationValue): boolean {
 }
 
 /**
+ * Whether no store of the program can change what `path` reads of a literal
+ * of `type` (`literalWrites`): `value`, through the records its other names
+ * hold. A store under a key only the run knows reaches the properties
+ * declared to hold a kind it writes: an optional one holds `undefined`.
+ */
+function unwrittenPath(
+    type: ts.Type,
+    path: readonly string[],
+    value: GenerationValue,
+): boolean {
+    const { names, aliased, declared } = literalWrites;
+    if (!unwrittenValue(value)) return false;
+    if (!path.every((name) => names?.has(name) === false)) return false;
+    if (aliased.size === 0) return true;
+    if (aliased.has("unknown")) return false;
+    let types: readonly ts.Type[] = [type];
+    for (const name of path) {
+        const next = declared(types, name);
+        const kinds = next?.flatMap((each) => [...valueKinds(each)]);
+        if (
+            !next ||
+            !kinds?.length ||
+            kinds.some((kind) => kind === "unknown" || aliased.has(kind))
+        )
+            return false;
+        types = next;
+    }
+    return true;
+}
+
+/**
  * Whether the run reads of the literal a local holds from its start what
- * generation does: `value`, the whole of it or, for a `name`, that
- * property. A primitive, a decoded document (which no run reads, so none
+ * generation does: `value`, the whole of it or what the names of `path` read
+ * of it. A primitive, a decoded document (which no run reads, so none
  * changes), a literal of primitives, or of records of them, no read of the
- * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the program can
- * reach (`unwrittenValue`).
+ * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the
+ * program can reach (`unwrittenPath`).
  */
 export function readsAsDeclared(
     local: IrLocal,
     value: GenerationValue,
-    name?: string,
+    ...path: readonly string[]
 ): boolean {
     const nested = typeof value === "object" && value !== null;
-    if (name === undefined && !nested) return true;
+    if (path.length === 0 && !nested) return true;
     if (nested && documentObjects.has(value)) return true;
     if (wholeLiterals.has(local)) return true;
     if (
         readOnlyLiterals.has(local) &&
-        (name === undefined
+        (path.length === 0
             ? holdsFields(value) ||
               (isGenerationList(value) &&
                   value.every((each) => holdsFields(each)) &&
                   writesElements(local))
-            : !nested)
+            : path.length === 1 && !nested)
     )
         return true;
-    return unwrittenValue(name === undefined ? value : { [name]: value });
+    return (
+        !literalWrites.keyedLocals.has(local) &&
+        unwrittenPath(local.type, path, value)
+    );
 }
 
 /** Whether a value generation knows is a primitive, or an array or a record of primitives. */
@@ -1476,7 +1564,7 @@ function typeWritten(
                 (keyed
                     ? names === undefined ||
                       names.size > 0 ||
-                      literalWrites.keyed
+                      literalWrites.keyed.size > 0
                     : elements.has("unknown") ||
                       [...valueKinds(element)].some((kind) =>
                           elements.has(kind),
@@ -2467,7 +2555,10 @@ export function storedInputTypes(
     return storedTypes.get(local) ?? [];
 }
 
-function recordLocalInitializers(program: IrProgram): void {
+function recordLocalInitializers(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
     knownArgumentCache = new WeakMap();
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
@@ -2500,8 +2591,12 @@ function recordLocalInitializers(program: IrProgram): void {
     // a local, at any depth, changes its literal.
     const stores: LiteralStore[] = [];
     const stored = new Set<IrLocal>();
-    const storeThrough = (value: IrExpression, name?: string): void => {
-        stores.push({ object: value, name });
+    const storeThrough = (
+        value: IrExpression,
+        name?: string,
+        key?: ts.Type,
+    ): void => {
+        stores.push({ object: value, name, ...(key && { key }) });
         let object = unview(value);
         for (;;) {
             const found = iterationElementTaker(object, "find");
@@ -2563,6 +2658,9 @@ function recordLocalInitializers(program: IrProgram): void {
                         writeTarget.object,
                         writeTarget.kind === "property"
                             ? writeTarget.name
+                            : undefined,
+                        writeTarget.kind === "element"
+                            ? writeTarget.index.type
                             : undefined,
                     );
                 if (
@@ -2839,6 +2937,7 @@ function recordLocalInitializers(program: IrProgram): void {
     literalWrites = literalWritesOf(
         assignsAny ? undefined : writtenFields,
         stores,
+        checker,
     );
     for (const { local, value } of typeAssigns) {
         let types = storedTypes.get(local);
@@ -4472,7 +4571,7 @@ function foldCompressedJson(
                 return documentConstant(expression, passed);
             });
         // What a fold replaced, locals were declared with.
-        if (changed) recordLocalInitializers(program);
+        if (changed) recordLocalInitializers(program, checker);
     }
     if (folded.length === 0) return false;
     dropUnreachedFunctions(program, folded);

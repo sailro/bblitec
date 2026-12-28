@@ -102,6 +102,49 @@ test("a fog density shader is the one its function returns", () => {
     );
 });
 
+/** A gust in a local, in a program that also runs `stores` on objects of its own. */
+const keyedStores = (stores: string): string[] =>
+    densityOf(
+        `interface Gust { densitySource: { shader: string; uniformFloatCount?: number }; }
+        function gust(): Gust {
+            return { densitySource: { shader: ${body('"0.8"')}, uniformFloatCount: 4 } };
+        }
+        const made = gust();
+        const names = ["one", "two"];
+        ${stores}`,
+        "made.densitySource",
+    );
+
+test("a store under a computed key leaves the shaders it cannot reach", () => {
+    assert.deepEqual(
+        keyedStores(
+            `const open: Record<string, boolean> = JSON.parse("{}");
+            for (const name of names) open[name] = Math.random() > 0.5;
+            const levels = Object.fromEntries(names.map((name) => [name, Math.random()]));
+            const bloom = { weight: 1, kernel: 2 };
+            for (const field of ["weight", "kernel"] as const) bloom[field] = Math.random();
+            console.log(open, levels, bloom);`,
+        ),
+        ["0.8"],
+    );
+});
+
+test("a store under a computed key that may reach a shader refuses it", () => {
+    for (const stores of [
+        // The key's type names the property.
+        `for (const name of ["shader", "other"] as const)
+            (made.densitySource as { shader: string; other?: string })[name] = String(Math.random());`,
+        // Any key, of a value the property may hold.
+        `const texts: Record<string, string> = JSON.parse("{}");
+        for (const name of names) texts[name] = String(Math.random());
+        console.log(texts);`,
+    ])
+        assert.throws(
+            () => keyedStores(stores),
+            /densitySource\.shader must fold to a constant WGSL string/,
+        );
+});
+
 test("a fog density shader the run decides is refused", () => {
     assert.throws(
         () =>
