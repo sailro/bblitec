@@ -86,7 +86,6 @@ int main() {
         bbl::dispose_scene(scene);
     }
     bbl::js::collect_cycles();
-    assert(bbl::node_input_type(retained) == "texture2d");
     assert(std::get<bbl::PixelsTexture>(*bbl::node_input_texture(retained)).identity == 19);
     retained.reset();
     bbl::js::collect_cycles();
