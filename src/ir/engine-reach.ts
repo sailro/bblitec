@@ -1099,7 +1099,6 @@ function reachOnce(
                     canvasReadbackFunctions: new Set(
                         state.bakedReadbacks.producers,
                     ),
-                    options: {},
                     assets: state.assets,
                     sceneManifest: state.sceneManifest,
                     ui: { styles: state.uiStyles },

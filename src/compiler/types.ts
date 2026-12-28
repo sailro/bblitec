@@ -2751,11 +2751,6 @@ export type Feature =
     | "data:locale"
     /** BigInt values and BigInt64/BigUint64 arrays: brings js_bigint.hpp. */
     | "data:bigint"
-    /** Symbol values: brings js_symbol.hpp. */
-    | "data:symbol"
-    | "data:crypto"
-    /** Tagged template string arrays: brings js_template.hpp. */
-    | "data:tagged-template"
     /** Web Storage: the durable per-user key/value store behind `localStorage`. */
     | "storage:local"
     /** Web Storage: the session key/value store behind `sessionStorage`, in process memory. */
@@ -2778,8 +2773,6 @@ export interface ResolvedCompileOptions extends DeploymentOptions {
     workers?: WorkerCompilation;
     /** Reached navigation makes location.search observable across reloads. */
     runtimeLocationSearch?: boolean;
-    /** A reached constructed promise can end a synchronous activation at its await. */
-    pendingActivations?: boolean;
     fileName: string;
     title: string;
     width: number;

@@ -441,9 +441,6 @@ export const featureSources: Record<Feature, string[]> = {
     // Header-only value families: a scene includes each header only when
     // its lowering reaches the family.
     "data:bigint": [],
-    "data:symbol": [],
-    "data:crypto": [],
-    "data:tagged-template": [],
     // Web Storage's platform half. `localStorage` has no Babylon
     // declaration behind it, so like the frame conductor's timers it is a
     // PAL service -- and its own translation unit, so every other
@@ -724,9 +721,6 @@ interface MainCppProjection {
     imageDecodeReached: boolean;
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
-    continuationStorageReached?: boolean;
-    /** A reached constructed promise can end a synchronous activation at its await. */
-    pendingActivations?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
@@ -746,8 +740,6 @@ export type MainIncludeProjection = Pick<
     | "imageDecodeReached"
     | "runtimeMeshProfiles"
     | "jsRandomReached"
-    | "continuationStorageReached"
-    | "pendingActivations"
     | "throwReached"
     | "postProcessCompositeCount"
     | "screenSpaceTaskCount"
@@ -909,15 +901,6 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
         (features.includes("data:bigint")
             ? "#include <bblite/js_bigint.hpp>\n"
             : "") +
-        (features.includes("data:symbol")
-            ? "#include <bblite/js_symbol.hpp>\n"
-            : "") +
-        (features.includes("data:crypto")
-            ? "#include <bblite/js_crypto.hpp>\n"
-            : "") +
-        (features.includes("data:tagged-template")
-            ? "#include <bblite/js_template.hpp>\n"
-            : "") +
         (features.includes("data:json") && features.includes("input:dom")
             ? "#include <bblite/pal_custom_events.hpp>\n#include <bblite/pal_synthetic_events.hpp>\n"
             : "") +
@@ -1022,7 +1005,7 @@ ${(
     .filter(([feature]) => features.includes(feature))
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
-${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
+#include <bblite/pal.hpp>
 ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>
@@ -1039,7 +1022,6 @@ ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""
 export function standaloneMainCpp(options: {
     readonly body: string;
     readonly extraction?: boolean;
-    readonly pendingActivations?: boolean;
 }): string {
     return `
 int main(${options.extraction ? "int argc, char** argv" : ""}) {
@@ -1055,7 +1037,7 @@ ${
 }\
 ${options.body}
         return 0;
-    }${options.pendingActivations ? ' catch (const bbl::js::PendingActivation&) {\n        std::cerr << "Babylon Lite native error: the entry awaited a constructed promise still pending, which the synchronous lowering cannot resume.\\n";\n        return 1;\n    }' : ""} catch (...) {
+    } catch (...) {
         return bbl::report_uncaught_error(std::current_exception());
     }
 }
