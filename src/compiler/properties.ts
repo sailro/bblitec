@@ -2846,43 +2846,45 @@ export function cameraRecordField(property: string): string | undefined {
     return stored && !stored.optional ? stored.field : undefined;
 }
 
-/** A camera property's native record field. */
-export interface CameraRecordField {
+/** A primitive property's native field, in the record its owner's handle names. */
+export interface RecordFieldRow {
     readonly field: string;
-    /** Absent until written (`std::optional`): a limit. */
+    readonly value: "number" | "boolean" | "string";
+    /** Absent until written (`std::optional`): a camera's limit, a task's gate. */
     readonly optional: boolean;
 }
 
-let cachedCameraRecordFields:
-    ReadonlyMap<string, CameraRecordField> | undefined;
-
-function getCameraRecordFields(): ReadonlyMap<string, CameraRecordField> {
-    if (!cachedCameraRecordFields) {
-        const fields = new Map<string, CameraRecordField>();
-        for (const rule of getPropertyRules()) {
-            const field = "record" in rule ? rule.record?.[1] : undefined;
-            if (
-                rule.owner !== "camera" ||
-                field === undefined ||
-                rule.property === "worldMatrixVersion"
-            )
-                continue;
-            const optional =
-                "nativeOptionalScalar" in rule &&
-                rule.nativeOptionalScalar !== undefined;
-            if (!fields.has(rule.property))
-                fields.set(rule.property, { field, optional });
-        }
-        cachedCameraRecordFields = fields;
+/** The record field the primitive `owner.property` is, where a field rule claims one. */
+export function recordFieldRow(
+    owner: EngineObjectKind,
+    property: string,
+): RecordFieldRow | undefined {
+    for (const rule of propertyRulesOf(owner, property)) {
+        if (!("record" in rule) || !rule.record) continue;
+        const scalar =
+            "nativeOptionalScalar" in rule
+                ? rule.nativeOptionalScalar
+                : undefined;
+        const value = scalar
+            ? scalar === "bool"
+                ? "boolean"
+                : "number"
+            : fieldPrimitive(owner, property);
+        if (value)
+            return {
+                field: rule.record[1],
+                value,
+                optional: scalar !== undefined,
+            };
     }
-    return cachedCameraRecordFields;
+    return undefined;
 }
 
-/** The native record field a camera property stores into, with whether it may be absent. */
-export function cameraRecordRule(
-    property: string,
-): CameraRecordField | undefined {
-    return getCameraRecordFields().get(property);
+/** The record field a camera property stores into, with whether it may be absent. */
+export function cameraRecordRule(property: string): RecordFieldRow | undefined {
+    return property === "worldMatrixVersion"
+        ? undefined
+        : recordFieldRow("camera", property);
 }
 
 /** The modifier keys keyboard, mouse and touch events report (`bbl::PlatformModifierKeys`). */

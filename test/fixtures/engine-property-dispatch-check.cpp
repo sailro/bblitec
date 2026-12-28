@@ -31,6 +31,14 @@ template <class Run> std::string refusal(Run run) {
     return "";
 }
 
+void refuses_read(const Value& object, std::string_view key) {
+    assert(refusal([&] { static_cast<void>(read(object, key)); }).find(key) != std::string::npos);
+}
+
+bool has(const Value& object, std::string_view key) {
+    return has_property(object, Value(std::string(key)));
+}
+
 /** Asserts that writing `key` refuses, naming it. */
 void refuses_write(const Value& object, std::string_view key, const Value& value) {
     assert(refusal([&] { write(object, key, value); }).find(key) != std::string::npos);
@@ -148,6 +156,70 @@ void check_camera(Engine& engine) {
     engine.cameras[0].target.y = 5.0;
     assert(to_number(read(target, "y")) == 5.0);
     refuses_write(target, "x", Value(4.0));
+
+    engine.cameras[0].near_plane = 0.25;
+    engine.cameras[0].far_plane = 50.0;
+    assert(to_number(read(camera, "nearPlane")) == 0.25);
+    assert(to_number(read(camera, "farPlane")) == 50.0);
+    refuses_read(camera, "near");
+    assert(has(camera, "alpha") && has(camera, "nearPlane") && !has(camera, "minZ"));
+    // A free camera orbits nothing: it has no `alpha`.
+    record.kind = CameraKind::free;
+    engine.cameras.push_back(record);
+    const Value free_camera = box_engine(CameraHandle{1});
+    assert(is_nullish(read(free_camera, "alpha")) && !has(free_camera, "alpha"));
+    assert(has(free_camera, "inertia"));
+}
+
+/** A light's member is the one its kind's typed store writes; another kind has none. */
+void check_light_kinds(Engine& engine) {
+    const auto add = [&](LightKind kind) {
+        LightRecord record;
+        record.kind = kind;
+        engine.lights.push_back(record);
+        return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
+    };
+    const Value red = make_array({Value(1.0), Value(0.0), Value(0.0)});
+    const LightHandle sky = add(LightKind::hemispheric);
+    const Value hemispheric = box_engine(sky);
+    write(hemispheric, "diffuseColor", red);
+    assert(engine.lights[sky.value].diffuse_color.g == 0.0);
+    assert(to_number(read(read(hemispheric, "diffuseColor"), "0")) == 1.0);
+    write(hemispheric, "groundColor", red);
+    for (const std::string_view key : {"diffuse", "specular", "range", "exponent"}) {
+        assert(is_nullish(read(hemispheric, key)) && !has(hemispheric, key));
+        refuses_write(hemispheric, key, red);
+    }
+
+    const LightHandle cone = add(LightKind::spot);
+    const Value spot = box_engine(cone);
+    // A plain field: only an accessor's store moves the pin's light version.
+    write(spot, "intensity", Value(3.0));
+    write(spot, "exponent", Value(8.0));
+    write(spot, "range", Value(12.0));
+    write(spot, "diffuse", red);
+    assert(engine.lights[cone.value].exponent == 8.0f && engine.lights[cone.value].range == 12.0f);
+    assert(engine.lights[cone.value].parameter_version == 0.0);
+    refuses_write(spot, "groundColor", red);
+    refuses_write(spot, "angle", Value(1.0));
+
+    const Value area = box_engine(add(LightKind::rect_area));
+    assert(to_number(read(area, "intensity")) == 1.0 && has(area, "width") && !has(spot, "width"));
+    refuses_write(area, "intensity", Value(-1.0));
+    refuses_write(area, "direction", red);
+}
+
+/** A task's gates are its typed ones. */
+void check_task(Engine& engine) {
+    engine.frame_tasks.emplace_back();
+    const Value task = box_engine(TaskHandle{0});
+    assert(is_nullish(read(task, "executionEnabled")));
+    write(task, "executionEnabled", Value(false));
+    assert(engine.frame_tasks[0].execution_enabled == false);
+    write(task, "executionEnabled", Value());
+    assert(!engine.frame_tasks[0].execution_enabled.has_value());
+    write(task, "enabled", Value(false));
+    assert(!engine.frame_tasks[0].render_enabled && !truthy(read(task, "enabled")));
 }
 
 void check_engine_and_light(StoredEngine& engine) {
@@ -197,6 +269,8 @@ int main() {
     check_plugins(*engine);
     check_camera(*engine);
     check_engine_and_light(engine);
+    check_light_kinds(*engine);
+    check_task(*engine);
     check_material_object(*engine);
     std::cout << "ok\n";
 }
