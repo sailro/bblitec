@@ -46,6 +46,7 @@ import {
     writePackageReceipt,
 } from "./package-output.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
+import { MAC_ARCHITECTURES, shippingBuildDirectory } from "./scene-trees.js";
 import { readShippingProfile } from "./shipping-profile.js";
 import {
     compiledBackend,
@@ -120,7 +121,7 @@ interface DesktopPackageReceipt {
     previousZipBytes: number | null;
     smokeFrameLimit: number;
     smokeExit: number;
-    architectures: string[];
+    architectures: readonly string[];
     smokeArchitecture: string;
     buildDirectories: string[];
 }
@@ -135,7 +136,7 @@ interface Host {
     graphicsApi: string;
     gpuDriver: string;
     exeExtension: string;
-    architectures: string[];
+    architectures: readonly string[];
     architectureToken: string;
     triplets: string[];
     newline: string;
@@ -164,7 +165,7 @@ function host(platform: ShippingPlatform): Host {
                 graphicsApi: "Metal",
                 gpuDriver: "metal",
                 exeExtension: "",
-                architectures: ["x86_64", "arm64"],
+                architectures: MAC_ARCHITECTURES,
                 architectureToken: "universal",
                 triplets: ["x64-osx", "arm64-osx"],
                 newline: "\n",
@@ -613,7 +614,7 @@ export function validateDesktopBuilds(
                   resolve(
                       root,
                       options.arm64BuildDirectory ??
-                          `native/build-${scene}-min-sdl-arm64`,
+                          shippingBuildDirectory(scene, "arm64"),
                   ),
               ]
             : []),
@@ -947,7 +948,10 @@ async function main(): Promise<void> {
         scene,
         buildDirectory:
             parsed.values.get("--build-directory") ??
-            `native/build-${scene}-min-sdl${target === "darwin" ? "-x86_64" : ""}`,
+            shippingBuildDirectory(
+                scene,
+                target === "darwin" ? "x86_64" : undefined,
+            ),
         ...(arm64 !== undefined ? { arm64BuildDirectory: arm64 } : {}),
         ...(expectBackend !== undefined ? { expectBackend } : {}),
         outputRoot: parsed.values.get("--output") ?? "artifacts/releases",

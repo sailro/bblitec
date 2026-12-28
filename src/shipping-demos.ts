@@ -38,6 +38,11 @@ import {
     writeJsonRecord,
 } from "./tooling/records.js";
 import { runLoggedProcess } from "./tooling/logged-process.js";
+import {
+    MAC_ARCHITECTURES,
+    type MacArchitecture,
+    shippingBuildDirectory,
+} from "./scene-trees.js";
 import { shippingPlatform, type ShippingPlatform } from "./package-demo.js";
 import {
     writeShippingProfile,
@@ -65,7 +70,7 @@ export function selectShippingScenes(
 export interface ShippingScene extends ShippingFeatures {
     id: string;
     platform: ShippingPlatform;
-    macArchitecture?: "x86_64" | "arm64" | undefined;
+    macArchitecture?: MacArchitecture | undefined;
     triplet: string;
     name: string;
     output: string;
@@ -85,7 +90,7 @@ export function shippingPlan(
     const profiles = new Map<string, VcpkgManifestInstall>();
     const manifestHash = vcpkgManifestHash();
     const architectures =
-        platform === "darwin" ? (["x86_64", "arm64"] as const) : [undefined];
+        platform === "darwin" ? MAC_ARCHITECTURES : [undefined];
     const scenes = inputs.flatMap(({ scene, reached }) =>
         architectures.map((macArchitecture) => {
             const triplet =
@@ -132,7 +137,7 @@ export function shippingPlan(
                 output: resolve(root, scene.output),
                 buildDirectory: resolve(
                     root,
-                    `native/build-${scene.id}-min-sdl${suffix}`,
+                    shippingBuildDirectory(scene.id, macArchitecture),
                 ),
                 installedDirectory,
                 sdlDirectory: resolve(

@@ -10,6 +10,7 @@ import { isRecord, isString } from "../json-fields.js";
  */
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { Feature } from "../compiler/types.js";
 import {
     binaryCarriesStamp,
     comparePayload,
@@ -67,6 +68,17 @@ export function readCompiledSceneManifest(
         adaptations,
         ...(value.canvasReadyGate ? { canvasReadyGate: true } : {}),
     };
+}
+
+/** Whether a generated tree reaches `feature`; a tree not generated yet reaches none. */
+export function compiledSceneReaches(
+    outputDirectory: string,
+    feature: Feature,
+): boolean {
+    return (
+        existsSync(resolve(outputDirectory, "manifest.json")) &&
+        readCompiledSceneManifest(outputDirectory).features.includes(feature)
+    );
 }
 
 /** Where each asset of the generated tree came from (a URL or a corpus path), as packages credit them. */

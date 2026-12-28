@@ -77,11 +77,7 @@ import {
     seekBracketPlan,
     type ScenePose,
 } from "./tooling/artifacts.js";
-import {
-    compiledBackend,
-    NATIVE_BACKENDS,
-    type CompiledBackend,
-} from "./tooling/backends.js";
+import type { CompiledBackend } from "./tooling/backends.js";
 import { readCheckSpec } from "./tooling/check-spec.js";
 import { runCheck } from "./tooling/check-run.js";
 import { runObserve } from "./tooling/observe-run.js";
@@ -93,6 +89,7 @@ import {
     toolIdentity,
 } from "./tooling/records.js";
 import {
+    compiledSceneReaches,
     formatAdaptations,
     formatFeatureActivation,
     formatProvenance,
@@ -152,6 +149,11 @@ import {
     scenes,
     type SceneDefinition,
 } from "./scene-registry.js";
+import {
+    buildTreeOwnership,
+    ownedGeneratedDirectories,
+    twinTree,
+} from "./scene-trees.js";
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
 import { verifyStatus } from "./verify-status.js";
@@ -418,7 +420,7 @@ async function compileScenes(
                     startedAt,
                     durationMs: Date.now() - startedAt,
                 });
-                if (!sceneUsesNativeFeature(scene, "physics:viewer"))
+                if (!compiledSceneReaches(scene.output, "physics:viewer"))
                     recordGeneration(scene, arguments_, startedAt);
             }),
         { completed: "compiled" },
@@ -427,7 +429,7 @@ async function compileScenes(
     // Keep native bootstrap builds serialized; the ordinary compile pool remains
     // independent and no renderer or physics frame runs during this stage.
     for (const scene of stale.filter((scene) =>
-        sceneUsesNativeFeature(scene, "physics:viewer"),
+        compiledSceneReaches(scene.output, "physics:viewer"),
     )) {
         const generation = generations.get(scene.id)!;
         const specializedAt = Date.now();
@@ -450,29 +452,15 @@ async function compileScenes(
  * compiled without the pinned parity query (`--search`), so the branch the
  * corpus source takes for a live page — a running physics world, an
  * animating manager, a spawning emitter — is the branch the native run
- * takes. It lands in `generated/<id>-live` and builds into
- * `native/build-<id>-live-release`, both of which `clean --orphans`
- * recognises as owned. An interaction check declares `twin: true` to run
- * against it.
+ * takes. It lands in its own trees (`twinTree`). An interaction check
+ * declares `twin: true` to run against it.
  */
 function twinScene(scene: SceneDefinition): SceneDefinition {
-    if (scene.parity === undefined) {
-        return {
-            ...scene,
-            id: `${scene.id}-live`,
-            output: `generated/${scene.id}-live`,
-            buildDirectory: `native/build-${scene.id}-live-release`,
-        };
-    }
+    const twin = { ...scene, ...twinTree(scene.id) };
+    if (scene.parity === undefined) return twin;
     const { referenceSearch, ...parity } = scene.parity;
     void referenceSearch;
-    return {
-        ...scene,
-        id: `${scene.id}-live`,
-        output: `generated/${scene.id}-live`,
-        buildDirectory: `native/build-${scene.id}-live-release`,
-        parity,
-    };
+    return { ...twin, parity };
 }
 
 /** `process` for a twin: generate, compile shaders, build — each stage
@@ -483,14 +471,14 @@ async function processTwin(
 ): Promise<void> {
     requireDevelopmentPreflight({
         browser: false,
-        labSound: sceneUsesNativeFeature(twin, "audio:engine"),
-        rmlUi: sceneUsesNativeFeature(twin, "ui:rml"),
+        labSound: compiledSceneReaches(twin.output, "audio:engine"),
+        rmlUi: compiledSceneReaches(twin.output, "ui:rml"),
         shaders: true,
     });
     await compileScenes([twin]);
     if (
         requireDrawAttribution &&
-        !sceneUsesNativeFeature(twin, "renderer:scene")
+        !compiledSceneReaches(twin.output, "renderer:scene")
     ) {
         throw new Error("Draw attribution requires the scene renderer.");
     }
@@ -503,8 +491,8 @@ async function specializePhysicsDebugGeometry(
 ): Promise<void> {
     requireDevelopmentPreflight({
         browser: false,
-        labSound: sceneUsesNativeFeature(scene, "audio:engine"),
-        rmlUi: sceneUsesNativeFeature(scene, "ui:rml"),
+        labSound: compiledSceneReaches(scene.output, "audio:engine"),
+        rmlUi: compiledSceneReaches(scene.output, "ui:rml"),
         shaders: false,
     });
     await buildScenes([scene]);
@@ -622,7 +610,7 @@ async function parity(
         const audioScenes: SceneDefinition[] = [];
         const parallelScenes: SceneDefinition[] = [];
         for (const scene of measured) {
-            (sceneUsesNativeFeature(scene, "audio:engine")
+            (compiledSceneReaches(scene.output, "audio:engine")
                 ? audioScenes
                 : parallelScenes
             ).push(scene);
@@ -780,10 +768,12 @@ async function build(idOrSource: string): Promise<void> {
     const selected = idOrSource === "all" ? scenes : [resolveScene(idOrSource)];
     const reachesAudio =
         idOrSource === "all" ||
-        selected.some((scene) => sceneUsesNativeFeature(scene, "audio:engine"));
+        selected.some((scene) =>
+            compiledSceneReaches(scene.output, "audio:engine"),
+        );
     const reachesUi =
         idOrSource === "all" ||
-        selected.some((scene) => sceneUsesNativeFeature(scene, "ui:rml"));
+        selected.some((scene) => compiledSceneReaches(scene.output, "ui:rml"));
     requireDevelopmentPreflight({
         browser: false,
         labSound: reachesAudio,
@@ -791,16 +781,6 @@ async function build(idOrSource: string): Promise<void> {
         shaders: false,
     });
     await buildScenes(selected);
-}
-
-function sceneUsesNativeFeature(
-    scene: SceneDefinition,
-    feature: string,
-): boolean {
-    const features = resolve(scene.output, "features.cmake");
-    return (
-        existsSync(features) && readFileSync(features, "utf8").includes(feature)
-    );
 }
 
 /** A positive-integer environment override, rejected loudly if malformed. */
@@ -2292,8 +2272,9 @@ async function runValidate(
         browser: true,
         labSound:
             scene === undefined ||
-            sceneUsesNativeFeature(scene, "audio:engine"),
-        rmlUi: scene === undefined || sceneUsesNativeFeature(scene, "ui:rml"),
+            compiledSceneReaches(scene.output, "audio:engine"),
+        rmlUi:
+            scene === undefined || compiledSceneReaches(scene.output, "ui:rml"),
         shaders: true,
     });
     const selectedScenes = scene ? [scene] : scenes;
@@ -2689,10 +2670,7 @@ async function runSurvey(entry: string, parsed: ParsedFlags): Promise<void> {
  * sweep or a deregistered scene leaves trees nothing will ever build
  * again, and the shader sweep still processes the generated strays. The
  * ownership rule is the registry's, extended by the trees the registry
- * implies: a scene's `buildDirectory` and `output`; its check twin
- * (`generated/<id>-live`, `native/build-<id>-live-release`); and its
- * shipping trees (`native/build-<id>-min-sdl|-min-dawn`, the packaging
- * input `docs/development.md` names). `--all` additionally removes the
+ * implies (`scene-trees.ts`). `--all` additionally removes the
  * OWNED build trees (a full native rebuild); owned `generated/`
  * directories are never touched — they are compiler output, not build
  * state.
@@ -2805,31 +2783,6 @@ const isDllFile = (name: string): boolean =>
 const VCPKG_HASHED_DIRECTORY = /^.+-([0-9a-f]{12})$/;
 
 /**
- * Whether `treePath` under `nativeRoot` belongs to a registered scene:
- * either directly listed in `ownedBuilds` (desktop default, check twin,
- * shipping, or per-backend suffix) or an active Android/iOS cross-build
- * (`native/build-<id>-android-<variant>`, `native/build-<id>-ios-<variant>`).
- */
-export function isOwnedBuildTree(
-    treePath: string,
-    nativeRoot: string,
-    ownedBuilds: ReadonlySet<string>,
-    sceneIds: readonly string[],
-): boolean {
-    const resolvedTree = resolve(treePath);
-    if (ownedBuilds.has(resolvedTree)) return true;
-    if (dirname(resolvedTree) !== resolve(nativeRoot)) return false;
-    const name = basename(resolvedTree);
-    return sceneIds.some(
-        (sceneId) =>
-            (name.startsWith(`build-${sceneId}-android-`) &&
-                name.length > `build-${sceneId}-android-`.length) ||
-            (name.startsWith(`build-${sceneId}-ios-`) &&
-                name.length > `build-${sceneId}-ios-`.length),
-    );
-}
-
-/**
  * Top-level `dist-*` directories left behind by interrupted or alternate
  * builds. Never includes `dist` itself, links/junctions, or any tree
  * containing the currently running script.
@@ -2927,37 +2880,9 @@ function runClean(options: CleanOptions): void {
         removed += 1;
     };
     const nativeRoot = resolve("native");
-    const sceneIds = scenes.map((scene) => scene.id);
-    const ownedBuilds = new Set(
-        scenes.map((scene) => resolve(scene.buildDirectory)),
-    );
-    for (const scene of scenes) {
-        for (const suffix of [
-            "live-release",
-            "attribution-release",
-            "min-sdl",
-            "min-dawn",
-        ]) {
-            ownedBuilds.add(resolve(nativeRoot, `build-${scene.id}-${suffix}`));
-        }
-    }
-    for (const directory of [...ownedBuilds]) {
-        for (const backend of NATIVE_BACKENDS) {
-            ownedBuilds.add(
-                compiledBuildDirectory(directory, compiledBackend(backend)),
-            );
-        }
-    }
-    const ownsBuildTree = (tree: string): boolean =>
-        isOwnedBuildTree(tree, nativeRoot, ownedBuilds, sceneIds);
+    const ownsBuildTree = buildTreeOwnership(scenes);
     const generatedRoot = resolve("generated");
-    const ownedGenerated = new Set(
-        scenes.map((scene) => resolve(scene.output)),
-    );
-    for (const scene of scenes)
-        ownedGenerated.add(resolve(generatedRoot, `${scene.id}-live`));
-    for (const scene of scenes)
-        ownedGenerated.add(resolve(generatedRoot, `${scene.id}-attribution`));
+    const ownedGenerated = ownedGeneratedDirectories(scenes);
     const artifactsRoot = resolve("artifacts");
     const unownedArtifacts = existsSync(artifactsRoot)
         ? readdirSync(artifactsRoot, { withFileTypes: true })

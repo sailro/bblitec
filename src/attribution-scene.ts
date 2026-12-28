@@ -1,20 +1,18 @@
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { SceneDefinition } from "./scene-registry.js";
+import { attributionTree } from "./scene-trees.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
 
 /** An instrumented build with the source scene's pose and independent outputs. */
 export function attributionScene(scene: SceneDefinition): SceneDefinition {
     if (!scene.parity)
         throw new Error(`Scene '${scene.id}' has no parity definition.`);
-    const id = `${scene.id}-attribution`;
-    const output = `generated/${id}`;
+    const tree = attributionTree(scene.id);
     const outputDirectory = artifactDirectory("parity-attribution", scene.id);
     return {
         ...scene,
-        id,
-        output,
-        buildDirectory: `native/build-${id}-release`,
+        ...tree,
         parity: {
             ...scene.parity,
             outputDirectory,
@@ -23,7 +21,7 @@ export function attributionScene(scene: SceneDefinition): SceneDefinition {
                 path: join(outputDirectory, "reference.png"),
             },
             attribution: {
-                specialization: `${output}/upstream/gltf-specialization.json`,
+                specialization: `${tree.output}/upstream/gltf-specialization.json`,
                 drawIds: true,
                 triangleClusters: true,
             },

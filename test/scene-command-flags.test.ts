@@ -5,7 +5,6 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { parseParityArguments } from "../src/parity-scene.js";
 import {
-    isOwnedBuildTree,
     strayDistDirectories,
     supersededVcpkgInstalls,
 } from "../src/scene-command.js";
@@ -398,52 +397,6 @@ test("mergeFlagSpecs and flagsOutsideSpec drive multi-mode flag grammars from on
         "--module",
         "--uniforms",
     ]);
-});
-
-test("isOwnedBuildTree recognizes active Android and iOS build trees for registered scenes", () => {
-    const nativeRoot = resolve("native");
-    const ownedBuilds = new Set([resolve(nativeRoot, "build-scene1-release")]);
-    const sceneIds = ["scene1"];
-    assert.equal(
-        isOwnedBuildTree(
-            resolve(nativeRoot, "build-scene1-release"),
-            nativeRoot,
-            ownedBuilds,
-            sceneIds,
-        ),
-        true,
-    );
-    assert.equal(
-        isOwnedBuildTree(
-            resolve(nativeRoot, "build-scene1-android-arm64-v8a"),
-            nativeRoot,
-            ownedBuilds,
-            sceneIds,
-        ),
-        true,
-    );
-    assert.equal(
-        isOwnedBuildTree(
-            resolve(nativeRoot, "build-scene1-ios-iphonesimulator-arm64-dawn"),
-            nativeRoot,
-            ownedBuilds,
-            sceneIds,
-        ),
-        true,
-    );
-    for (const orphan of [
-        resolve(nativeRoot, "build-scene1-android-"),
-        resolve(nativeRoot, "build-scene1-ios-"),
-        resolve(nativeRoot, "build-scene10-android-arm64-v8a"),
-        resolve(nativeRoot, "build-unknown-ios-iphoneos-arm64-dawn"),
-        resolve("other", "build-scene1-android-arm64-v8a"),
-    ]) {
-        assert.equal(
-            isOwnedBuildTree(orphan, nativeRoot, ownedBuilds, sceneIds),
-            false,
-            orphan,
-        );
-    }
 });
 
 test("strayDistDirectories finds stray dist-* directories while skipping dist, links and the active script tree", (t) => {
