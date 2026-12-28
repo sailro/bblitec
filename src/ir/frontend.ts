@@ -243,6 +243,8 @@ interface FunctionState {
     thisLocal: IrLocal | undefined;
     /** Where that local's declaration goes: after a derived constructor's `super(...)`. */
     thisAt: number;
+    /** The local holding the function's `arguments`, declared first on its first read. */
+    argumentsLocal: IrLocal | undefined;
 }
 
 const BINARY_OPERATORS: readonly IrBinaryOperator[] = [
@@ -1120,7 +1122,14 @@ class Frontend {
         parent: FunctionState | undefined,
     ): FunctionState {
         if (parent) this.enclosing.set(ir, parent.ir);
-        return { ir, parent, pending: [], thisLocal: undefined, thisAt: 0 };
+        return {
+            ir,
+            parent,
+            pending: [],
+            thisLocal: undefined,
+            thisAt: 0,
+            argumentsLocal: undefined,
+        };
     }
 
     /**
@@ -1277,17 +1286,18 @@ class Frontend {
         type: ts.Type,
         parameter = false,
         key?: ts.Node,
+        state = this.current,
     ): IrLocal {
         const local: IrLocal = {
             id: this.nextLocal++,
             name,
             type,
             declaration,
-            function: this.current.ir,
+            function: state.ir,
             captured: false,
             reassigned: false,
         };
-        if (!parameter) this.current.ir.locals.push(local);
+        if (!parameter) state.ir.locals.push(local);
         if (key) this.locals.set(key, local);
         return local;
     }
@@ -3511,21 +3521,8 @@ class Frontend {
         if (declaration && ts.isEnumDeclaration(declaration))
             this.fail(node, "a const enum read as a value", node.text);
         // The checker's own `arguments` binding declares nothing.
-        if (!symbol?.declarations?.length && node.text === "arguments") {
-            if (
-                this.current.parent !== undefined &&
-                !ts.isArrowFunction(this.current.ir.declaration) &&
-                this.current.ir.parameters.some((parameter) => parameter.rest)
-            )
-                return this.at(node, {
-                    kind: "array",
-                    elements: this.current.ir.parameters.map((parameter) => ({
-                        value: this.read(parameter.local, node),
-                        spread: parameter.rest,
-                    })),
-                });
-            this.fail(node, "the arguments object");
-        }
+        if (!symbol?.declarations?.length && node.text === "arguments")
+            return this.argumentsObject(node);
         // So does its `globalThis`: the global object.
         if (!symbol?.declarations?.length && node.text === "globalThis")
             return this.at(node, this.globalRead(node, "globalThis"));
@@ -3568,16 +3565,14 @@ class Frontend {
         if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
         if (!owner.thisLocal) {
-            const local: IrLocal = {
-                id: this.nextLocal++,
-                name: "this",
-                type: this.checker.getTypeAtLocation(node),
-                declaration: owner.ir.declaration,
-                function: owner.ir,
-                captured: false,
-                reassigned: false,
-            };
-            owner.ir.locals.push(local);
+            const local = this.newLocal(
+                "this",
+                owner.ir.declaration,
+                this.checker.getTypeAtLocation(node),
+                false,
+                undefined,
+                owner,
+            );
             owner.ir.body.statements.splice(owner.thisAt, 0, {
                 kind: "declare",
                 local,
@@ -3586,6 +3581,60 @@ class Frontend {
             owner.thisLocal = local;
         }
         return this.read(owner.thisLocal, node);
+    }
+
+    /**
+     * `arguments`: one array of what the call passed, made before the body
+     * runs, an arrow function's that of the function around it. Only a rest
+     * parameter tells the values past the declared parameters, and no
+     * parameter a call may leave out.
+     */
+    private argumentsObject(node: ts.Identifier): IrExpression {
+        let owner = this.current;
+        while (owner.parent && ts.isArrowFunction(owner.ir.declaration))
+            owner = owner.parent;
+        const { parameters } = owner.ir;
+        if (!owner.parent || !parameters.some(({ rest }) => rest))
+            this.fail(node, "the arguments object");
+        if (
+            parameters.some(
+                ({ local: { declaration } }) =>
+                    ts.isParameter(declaration) &&
+                    (declaration.questionToken ?? declaration.initializer),
+            )
+        )
+            this.fail(
+                node,
+                "the arguments object of a function with an optional parameter",
+            );
+        if (!owner.argumentsLocal) {
+            const local = this.newLocal(
+                "arguments",
+                node,
+                this.checker.getTypeAtLocation(node),
+                false,
+                undefined,
+                owner,
+            );
+            owner.ir.body.statements.unshift({
+                kind: "declare",
+                local,
+                initializer: this.at(node, {
+                    kind: "array",
+                    elements: parameters.map(({ local: passed, rest }) => ({
+                        value: this.at(
+                            node,
+                            { kind: "local", local: passed },
+                            passed.type,
+                        ),
+                        spread: rest,
+                    })),
+                }),
+            });
+            owner.thisAt++;
+            owner.argumentsLocal = local;
+        }
+        return this.read(owner.argumentsLocal, node);
     }
 
     private arguments(elements: readonly ts.Expression[]): IrArgument[] {

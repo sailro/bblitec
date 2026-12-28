@@ -804,6 +804,18 @@ test("refuses what it does not lower, at the construct's site", () => {
             25,
         ],
         [
+            "function f(a: number): number { return arguments.length + a; }",
+            "the arguments object",
+            1,
+            40,
+        ],
+        [
+            "function f(a = 1, ...b: number[]): number { return arguments.length + a + b.length; }",
+            "the arguments object of a function with an optional parameter",
+            1,
+            52,
+        ],
+        [
             "const enum E { A }\nconst e = E;",
             "a const enum read as a value",
             2,

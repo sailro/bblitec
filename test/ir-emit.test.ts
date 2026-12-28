@@ -6597,3 +6597,23 @@ console.log(Tight.half(), Tight.sum(), Tight.max, Object.hasOwn(Tight, "max"));`
     const { cpp } = compileIrSource(source, { fileName: "static-this.ts" });
     return expectNodeOutput(t, "static-this", cpp, source);
 });
+
+test("keeps what a function writes to its `arguments`, as Node does", (t) => {
+    const source = `function r(...a: number[]): number { arguments[0] = 9; return (arguments[0] as number) + a[0]!; }
+console.log(r(1));
+function first(x: number, ...rest: number[]): string { x = 5; rest[0] = 6; arguments[1]++; return [x, rest[0], arguments[0], arguments[1], arguments.length].join(); }
+console.log(first(1, 2, 3));
+function grown(...values: unknown[]): string { arguments[0] = "text"; arguments[1] += 1; return String(arguments[0]) + arguments[1] + values.length; }
+console.log(grown(1, 2));
+function same(...values: number[]): boolean { const held = arguments; held[0] = 4; return held === arguments && arguments[0] === 4 && values[0] === 1; }
+console.log(same(1));
+function inner(...values: number[]): number[] { const read = () => { arguments[0] = arguments[0] * 2; return arguments[0] as number; }; return [read(), read(), values[0]!]; }
+console.log(inner(3).join());
+class K { total: number; constructor(...parts: number[]) { arguments[0] = 10; this.total = arguments[0] + parts.length; } add(...more: number[]): number { return Array.from(arguments as ArrayLike<number>).reduce((a, b) => a + b, this.total) + more.length; } }
+console.log(new K(1, 2).total, new K().add(1, 2));
+const spread = (...all: number[]): number => all.length;
+function pass(...v: number[]): number { return spread(...(arguments as unknown as number[]), v.length); }
+console.log(pass(1, 2, 3));`;
+    const { cpp } = compileIrSource(source, { fileName: "arguments.ts" });
+    return expectNodeOutput(t, "arguments", cpp, source);
+});
