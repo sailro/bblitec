@@ -15,6 +15,8 @@ import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { babylonLoaderCpp } from "../src/lowering/templates/babylon-loader-cpp.js";
+import { CUBE_FACE_SUFFIXES } from "../src/cube-face-suffixes.js";
 
 test("unknown texture descriptor and side effects refuse at their source", () => {
     assert.throws(
@@ -371,4 +373,32 @@ int main() {
         source,
     ]);
     execFileSync(executable, [], { cwd: directory, stdio: "pipe" });
+});
+
+test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () => {
+    const source = babylonLoaderCpp("test provenance", undefined, {
+        bakeLocalMatrix: "",
+        materialProperties: "",
+        textureSlots: "",
+        cubeTexture: "",
+        cubeFaceExtension: ".face",
+        fileTextureLoad: "",
+        submeshDefaults: "",
+        hierarchy: "",
+        meshConstruction: "",
+        sceneData: "",
+        materialMaps: "",
+    });
+    assert.match(
+        source,
+        new RegExp(
+            `constexpr std::array<const char\\*, ${CUBE_FACE_SUFFIXES.length}> suffixes\\{`,
+        ),
+    );
+    for (const suffix of CUBE_FACE_SUFFIXES) {
+        assert.ok(
+            source.includes(`"${suffix}.face"`),
+            `expected babylonLoaderCpp to emit cubemap face suffix "${suffix}.face"`,
+        );
+    }
 });

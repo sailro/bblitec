@@ -23,7 +23,9 @@ import {
     readCacheConfiguration,
     readCacheSnapshot,
     sameCachePath,
+    parseNinjaRerunDependencies,
 } from "../src/build-stamp.js";
+import { cmakePath } from "./cmake-script.js";
 
 function scratchRepository(): string {
     const root = mkdtempSync(join(tmpdir(), "bblitec-stamp-"));
@@ -444,4 +446,112 @@ test("uses CMake's generation marker rather than the cache mtime", (t) => {
     assert.equal(generatorWouldReconfigure(build, generated, root), true);
     rmSync(marker);
     assert.equal(generatorWouldReconfigure(build, generated, root), true);
+});
+
+test("the reconfigure dependencies are read off build.ninja", () => {
+    const ninja = [
+        "build build.ninja: RERUN_CMAKE C$:/repo/native/CMakeLists.txt $",
+        "  C$:/repo/native/backend-sources.cmake C$:/with$ space/features.cmake",
+        "  pool = console",
+    ].join("\n");
+    assert.deepEqual(parseNinjaRerunDependencies(ninja), [
+        "C:/repo/native/CMakeLists.txt",
+        "C:/repo/native/backend-sources.cmake",
+        "C:/with space/features.cmake",
+    ]);
+});
+
+test("a missing ccache, a missing cache entry, a newer dependency or a newer generated source reconfigures", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-reconfig-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const buildDir = join(root, "build");
+    const genDir = join(root, "generated");
+    const cacheDir = join(root, "cache");
+    const nativeDir = join(root, "native");
+    mkdirSync(join(buildDir, "CMakeFiles"), { recursive: true });
+    mkdirSync(join(genDir, "upstream/src"), { recursive: true });
+    mkdirSync(join(cacheDir, "sources"), { recursive: true });
+    mkdirSync(join(nativeDir, "patches"), { recursive: true });
+
+    const ccacheBin = join(root, "ccache.exe");
+    const cachedUnit = join(cacheDir, "sources", "mod-0123456789abcdef.cpp");
+    const genCpp = join(genDir, "upstream/src/mod.cpp");
+    const rerunDep = join(nativeDir, "extra.cmake");
+    const checkCache = join(buildDir, "CMakeFiles", "cmake.check_cache");
+    writeFileSync(ccacheBin, "stub");
+    writeFileSync(cachedUnit, "int x;\n");
+    writeFileSync(genCpp, "int x;\n");
+    writeFileSync(rerunDep, "# dep\n");
+    writeFileSync(join(nativeDir, "CMakeLists.txt"), "project(x)\n");
+    writeFileSync(join(nativeDir, "patches/manifest.json"), "{}\n");
+    writeFileSync(checkCache, "# marker\n");
+
+    const buildNinja = join(buildDir, "build.ninja");
+    writeFileSync(
+        join(buildDir, "CMakeCache.txt"),
+        [
+            "BBLITE_NATIVE_CACHE:BOOL=ON",
+            `BBLITE_NATIVE_CACHE_DIR:PATH=${cmakePath(cacheDir)}`,
+            `BBLITE_CCACHE:FILEPATH=${cmakePath(ccacheBin)}`,
+        ].join("\n") + "\n",
+    );
+    const ninjaEsc = (p: string): string => cmakePath(p).replace(":", "$:");
+    writeFileSync(
+        buildNinja,
+        [
+            `build build.ninja: RERUN_CMAKE ${ninjaEsc(rerunDep)}`,
+            `build mod.obj: CXX ${ninjaEsc(cachedUnit)}`,
+        ].join("\n") + "\n",
+    );
+
+    // Push all inputs into the past relative to cmake.check_cache.
+    const past = new Date(Date.now() - 60_000);
+    for (const file of [
+        ccacheBin,
+        cachedUnit,
+        genCpp,
+        rerunDep,
+        join(nativeDir, "CMakeLists.txt"),
+        join(nativeDir, "patches/manifest.json"),
+    ])
+        utimesSync(file, past, past);
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(checkCache, future, future);
+    utimesSync(buildNinja, future, future);
+
+    // Baseline: nothing triggers reconfigure.
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
+    // 1. Newer generated .cpp under native cache triggers reconfigure.
+    const newer = new Date(Date.now() + 20_000);
+    utimesSync(genCpp, newer, newer);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
+    utimesSync(genCpp, past, past);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
+    // 2. Newer RERUN_CMAKE dependency triggers reconfigure.
+    utimesSync(rerunDep, newer, newer);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
+    utimesSync(rerunDep, past, past);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
+    // 3. Missing referenced cache entry in build.ninja triggers reconfigure.
+    rmSync(cachedUnit);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
+    writeFileSync(cachedUnit, "int x;\n");
+    utimesSync(cachedUnit, past, past);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
+    // A cached copy also has to move when a source is rewritten with an old mtime.
+    const configured = new Date(Date.now() - 10_000);
+    utimesSync(checkCache, configured, configured);
+    writeFileSync(genCpp, "int y;\n");
+    utimesSync(genCpp, past, past);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
+    utimesSync(checkCache, future, future);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), false);
+
+    // 4. Missing BBLITE_CCACHE binary triggers reconfigure.
+    rmSync(ccacheBin);
+    assert.equal(generatorWouldReconfigure(buildDir, genDir, root), true);
 });

@@ -1565,3 +1565,45 @@ fn sampleViewDepth(uv: vec2f, level: f32) -> f32 {
         );
     },
 );
+
+test(
+    "offline DXIL compilation runs in parallel and compiles identical HLSL once across directories",
+    { skip: !tools.cmake || !tools.dxc },
+    async (t) => {
+        const root = mkdtempSync(join(tmpdir(), "bblite-dxc-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        const dirA = join(root, "scene-a", "upstream", "shaders");
+        const dirB = join(root, "scene-b", "upstream", "shaders");
+        mkdirSync(dirA, { recursive: true });
+        mkdirSync(dirB, { recursive: true });
+        // Identical HLSL across both scenes + one unique HLSL in scene-b.
+        const sharedHlsl =
+            "float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n";
+        const uniqueHlsl =
+            "float4 main() : SV_Target0 { return float4(1.0, 0.0, 0.0, 1.0); }\n";
+        writeFileSync(join(dirA, "mesh.fragment.hlsl"), sharedHlsl);
+        writeFileSync(join(dirB, "mesh.fragment.hlsl"), sharedHlsl);
+        writeFileSync(join(dirB, "extra.fragment.hlsl"), uniqueHlsl);
+
+        const result = await compileOfflineShaders({
+            directories: [dirA, dirB],
+            repositoryRoot: root,
+            target: "d3d12",
+            tools: {
+                dxc: tools.dxc,
+                bbliteTint: undefined,
+                cmake: tools.cmake,
+            },
+            cold: true,
+        });
+        assert.equal(result.directoriesCompiled, 2);
+        assert.equal(result.compiled, 2);
+        assert.equal(result.reused, 1);
+        const dxilA = readFileSync(join(dirA, "mesh.fragment.dxil"));
+        const dxilB = readFileSync(join(dirB, "mesh.fragment.dxil"));
+        const dxilExtra = readFileSync(join(dirB, "extra.fragment.dxil"));
+        assert.equal(dxilA.subarray(0, 4).toString("ascii"), "DXBC");
+        assert.deepEqual(dxilA, dxilB);
+        assert.equal(dxilExtra.subarray(0, 4).toString("ascii"), "DXBC");
+    },
+);

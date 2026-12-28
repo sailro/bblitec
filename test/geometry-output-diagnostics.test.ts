@@ -21,6 +21,10 @@ import {
     withEnvironment,
 } from "../src/tooling/native-run.js";
 import { compiledBuildDirectory } from "../src/build-options.js";
+import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { diagnosticVertexWgsl } from "../src/shader-builtins-standard.js";
+import { findRepositoryRoot } from "../src/upstream-source.js";
 
 test("measured runs select coexisting backend builds without modifying their payloads", async () => {
     const root = mkdtempSync(join(tmpdir(), "bblite-backends-"));
@@ -188,4 +192,73 @@ test("the executable chain is explicit, then BBLITE_NATIVE_EXE, then the build",
             process.env.BBLITE_NATIVE_EXE = previous;
         }
     }
+});
+
+const root = findRepositoryRoot();
+
+const readRepo = (relativePath: string): string =>
+    readFileSync(join(root, relativePath), "utf8");
+
+test("the diagnostic vertex stage is emitted for ID diagnostics only and binds storage bones and eight influences", () => {
+    const lowerer = new RendererLowerer(new LoweringContext());
+    const withoutDiagnostics = lowerer.lowerShaders({
+        shaderPrograms: [],
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+    });
+    assert.equal(
+        withoutDiagnostics.some((f) =>
+            f.output.includes("pbr.vert.native.wgsl"),
+        ),
+        false,
+    );
+    assert.equal(
+        withoutDiagnostics.some((f) =>
+            f.output.includes("diagnostic.vert.native.wgsl"),
+        ),
+        false,
+    );
+
+    const withDiagnostics = lowerer.lowerShaders({
+        shaderPrograms: [],
+        idDiagnostics: true,
+        geometryOutputTasks: [],
+        gpuDeformation: true,
+        morphStorage: true,
+    });
+    assert.equal(
+        withDiagnostics.some((f) => f.output.includes("pbr.vert.native.wgsl")),
+        false,
+    );
+    assert.equal(
+        withDiagnostics.some(
+            (f) => f.output === "upstream/shaders/diagnostic.vert.native.wgsl",
+        ),
+        true,
+    );
+
+    const wgsl = diagnosticVertexWgsl(true, false, true);
+    assert.match(
+        wgsl,
+        /@group\(0\)\s+@binding\(0\)\s+var<storage,\s*read>\s+boneMatrices:\s+array<mat4x4<f32>>;/,
+    );
+    assert.match(wgsl, /@location\(8\)\s+joints:\s+vec4<u32>/);
+    assert.match(wgsl, /@location\(9\)\s+weights:\s+vec4<f32>/);
+    assert.match(wgsl, /@location\(10\)\s+joints1:\s+vec4<u32>/);
+    assert.match(wgsl, /@location\(11\)\s+weights1:\s+vec4<f32>/);
+    assert.doesNotMatch(wgsl, /morphPosition0|morphNormal0|morphTangent0/);
+
+    const dawnScene = readRepo("native/src/pal_dawn_scene.hpp");
+    const dawnCpp = readRepo("native/src/pal_dawn.cpp");
+    const sdlCpp = readRepo("native/src/pal_sdl_gpu.cpp");
+    assert.match(dawnScene, /"diagnostic\.vert"/);
+    assert.match(dawnCpp, /"diagnostic\.vert"/);
+    assert.match(sdlCpp, /"diagnostic\.vert"/);
+    assert.doesNotMatch(dawnScene, /"pbr\.vert"/);
+    assert.doesNotMatch(dawnCpp, /"pbr\.vert"/);
+    assert.doesNotMatch(sdlCpp, /"pbr\.vert"/);
+    assert.match(dawnCpp, /joint_indices1/);
+    assert.match(dawnCpp, /weights1/);
+    assert.match(sdlCpp, /joint_indices1/);
+    assert.match(sdlCpp, /weights1/);
 });

@@ -167,3 +167,29 @@ test(
         assert.deepEqual(JSON.parse(second ?? ""), ["--parallel", "8"]);
     },
 );
+
+test("the Windows dependency builders use the MSVC Ninja toolchain, /GL and content-hashed package ABIs", () => {
+    const toolsMod = readFileSync("tools/bblite-tools.psm1", "utf8");
+    assert.match(toolsMod, /function Get-WindowsSdkLayout/);
+    assert.match(toolsMod, /function Get-MsvcNinjaToolchain/);
+    assert.match(toolsMod, /function Reset-MismatchedCMakeGenerator/);
+    assert.match(toolsMod, /function Use-WindowsNinjaToolchain/);
+    for (const scriptName of [
+        "tools/build-sdl-min.ps1",
+        "tools/build-labsound.ps1",
+        "tools/build-dawn-min.ps1",
+        "tools/build-rmlui.ps1",
+    ]) {
+        const text = readFileSync(scriptName, "utf8");
+        assert.match(text, /Use-WindowsNinjaToolchain/, scriptName);
+    }
+    const sdlMin = readFileSync("tools/build-sdl-min.ps1", "utf8");
+    assert.match(sdlMin, /CMAKE_C_FLAGS_MINSIZEREL=.*\/GL/);
+    assert.match(sdlMin, /CMAKE_CXX_FLAGS_MINSIZEREL=.*\/GL/);
+    const prep = readFileSync("tools/prepare-shipping-dependency.ps1", "utf8");
+    assert.match(prep, /'dawn'/);
+    assert.match(prep, /\$pkg-abi=/);
+    assert.match(prep, /vcpkg_abi_info\.txt/);
+    assert.match(prep, /Where-Object \{ \$_ -ne 'FreetypeRoot' \}/);
+    assert.match(prep, /Assert-PatchIdentity/);
+});
