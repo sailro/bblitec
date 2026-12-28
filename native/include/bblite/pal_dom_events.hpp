@@ -572,7 +572,6 @@ template <typename Event>
 [[nodiscard]] inline PlatformMouseEvent window_pagehide_event() {
     auto event = dom_event(PlatformMouseEvent{}, "pagehide", {DomEventTarget::window()});
     event.dom->target_override = DomEventTarget::document();
-    event.dom->persisted = false;
     event.dom->composed = false;
     return event;
 }
@@ -591,13 +590,6 @@ template <typename Invoke> void dispatch_page_lifecycle(Engine& engine, Invoke&&
         return;
     for (const auto& event : {window_beforeunload_event(), window_pagehide_event()})
         engine.dom_input->pointer.dispatch(event, invoke, &engine);
-}
-
-template <typename Event> [[nodiscard]] js::Nullable<bool> dom_event_persisted(const Event& event) {
-    const auto persisted = dom_event_state(event).persisted;
-    if (!persisted.has_value())
-        return std::nullopt;
-    return *persisted;
 }
 
 inline void dispatch_dom_pointer(Engine& engine, const PlatformMouseEvent& event) {

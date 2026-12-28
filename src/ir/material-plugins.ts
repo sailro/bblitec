@@ -521,7 +521,7 @@ export function appendedMaterialPlugins(
     const [first, ...rest] = array.elements;
     if (!first || !ts.isSpreadElement(first)) return undefined;
     // The list spread is the material's own, or nothing in its place.
-    const spread = yieldedOperands(first.expression, unwrapExpression).map(
+    const spread = yieldedOperands(first.expression).map(
         ({ operand }) => operand,
     );
     const holds = (operand: ts.Expression): boolean => {
@@ -905,7 +905,8 @@ function pluginMemberIsStored(
                 else if (target.kind === "element") {
                     const key = generationValue(target.index);
                     stored =
-                        (key === UNKNOWN_AT_GENERATION
+                        (key === UNKNOWN_AT_GENERATION ||
+                        (typeof key === "object" && key !== null)
                             ? !holdsOnly(target.index.type, ["number"])
                             : String(key) === member) &&
                         mayBePlugin(target.object);

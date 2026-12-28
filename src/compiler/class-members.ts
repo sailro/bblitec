@@ -133,14 +133,16 @@ function recordImplementation<T extends ts.FunctionLikeDeclaration>(
     }
 }
 
-/** The local class an `extends` clause names, or the clause when it names something else. */
+/**
+ * The local class an `extends` clause names, or the clause when it names
+ * something else; undefined without a clause or for a standard error class.
+ */
 function resolveHeritage(
     checker: ts.TypeChecker,
     declaration: ts.ClassLikeDeclaration,
 ):
     | { base: ts.ClassLikeDeclaration }
     | { unsupported: ts.ExpressionWithTypeArguments }
-    | {}
     | undefined {
     const heritage = classBaseExpression(declaration);
     if (!heritage) return undefined;
@@ -150,7 +152,7 @@ function resolveHeritage(
         declaredInDefaultLibrary(symbol) &&
         ERROR_CONSTRUCTORS.has(symbol.name)
     )
-        return {};
+        return undefined;
     const base = localClassOfSymbol(symbol);
     return base &&
         !base.getSourceFile().isDeclarationFile &&

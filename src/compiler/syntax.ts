@@ -53,12 +53,9 @@ export function expressionHasEffects(expression: ts.Expression): boolean {
 interface UnwrapOptions {
     /**
      * Strip `await` as well. Only a reader that already knows the awaited
-     * value lands where the expression sits asks for this — the static
-     * evaluator, which records each stripped `await` through `onAwait` so
-     * the frame boundary it names is not lost.
+     * value lands where the expression sits asks for this.
      */
     readonly await?: boolean;
-    readonly onAwait?: (expression: ts.AwaitExpression) => void;
 }
 
 /**
@@ -177,22 +174,8 @@ export function unwrapExpression(
     options?: UnwrapOptions,
 ): ts.Expression {
     let current = expression;
-    while (isExpressionWrapper(current, options)) {
-        if (ts.isAwaitExpression(current)) options?.onAwait?.(current);
-        current = current.expression;
-    }
+    while (isExpressionWrapper(current, options)) current = current.expression;
     return current;
-}
-
-interface ClimbOptions {
-    /**
-     * Also climb out of an operand whose value its parent yields
-     * ({@link operandYield}); `"objects"` only where an object passes, not
-     * out of `&&`'s left operand.
-     */
-    readonly branches?: boolean | "objects";
-    /** Also climb out of an `await`, for a reader of the settled value. */
-    readonly await?: boolean;
 }
 
 /**
@@ -293,9 +276,8 @@ export interface YieldedOperand {
  */
 export function yieldedOperands(
     expression: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
 ): readonly YieldedOperand[] {
-    const node = unwrap(expression);
+    const node = unwrapExpression(expression);
     const operands = ts.isConditionalExpression(node)
         ? [node.whenTrue, node.whenFalse]
         : ts.isBinaryExpression(node) && isOperandSelection(node)
@@ -305,7 +287,7 @@ export function yieldedOperands(
     return operands.flatMap((operand) => {
         const passed = operandYield(node, operand);
         if (!passed) return [];
-        return yieldedOperands(operand, unwrap).flatMap((inner) => {
+        return yieldedOperands(operand).flatMap((inner) => {
             const classes = new Set(
                 [...inner.classes].filter((kind) => passed.has(kind)),
             );
@@ -319,52 +301,28 @@ export function yieldedOperands(
 /** The operands whose objects (truthy values) an expression can yield. */
 export function valueOperands(
     expression: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
 ): readonly ts.Expression[] {
-    return yieldedOperands(expression, unwrap).flatMap((entry) =>
+    return yieldedOperands(expression).flatMap((entry) =>
         entry.classes.has("truthy") ? [entry.operand] : [],
     );
 }
 
 /**
  * The outermost node around `node` that yields its value: past the wrappers
- * around it and, with `branches`, the parents {@link operandYield} names.
+ * around it.
  */
-export function outermostWrapper(
-    node: ts.Expression,
-    options?: ClimbOptions,
-): ts.Expression;
-export function outermostWrapper(
-    node: ts.Node,
-    options?: ClimbOptions,
-): ts.Node;
-export function outermostWrapper(
-    node: ts.Node,
-    options: ClimbOptions = {},
-): ts.Node {
+export function outermostWrapper(node: ts.Expression): ts.Expression;
+export function outermostWrapper(node: ts.Node): ts.Node;
+export function outermostWrapper(node: ts.Node): ts.Node {
     let current = node;
     for (
         let parent = current.parent;
         // A source file has no parent.
-        parent !== undefined &&
-        (isExpressionWrapper(parent, options) ||
-            climbsOperand(parent, current, options.branches));
+        parent !== undefined && isExpressionWrapper(parent);
         parent = current.parent
     )
         current = parent;
     return current;
-}
-
-function climbsOperand(
-    parent: ts.Node,
-    operand: ts.Node,
-    branches: ClimbOptions["branches"],
-): boolean {
-    const yielded = branches ? operandYield(parent, operand) : undefined;
-    return (
-        yielded !== undefined &&
-        (branches !== "objects" || yielded.has("truthy"))
-    );
 }
 
 /** A callback the lowering inlines per call: a local function's name or a function literal. */
@@ -671,21 +629,15 @@ export function valueUse(value: ts.Expression): ValueUse {
  *
  * The unwrap has to run BETWEEN chain steps, not only once: `(a as X).b[i]`
  * roots at `a`. Every mutation walk in this compiler depends on that, so
- * the loop lives here once; a caller whose unwrap records what it strips
- * (the static evaluator's, which notes each `await`) passes its own.
+ * the loop lives here once.
  */
-function rootExpression(
-    expression: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
-    isRoot?: (access: MemberAccess) => boolean,
-): ts.Expression {
-    let current = unwrap(expression);
+function rootExpression(expression: ts.Expression): ts.Expression {
+    let current = unwrapExpression(expression);
     while (
-        (ts.isPropertyAccessExpression(current) ||
-            ts.isElementAccessExpression(current)) &&
-        !isRoot?.(current)
+        ts.isPropertyAccessExpression(current) ||
+        ts.isElementAccessExpression(current)
     ) {
-        current = unwrap(current.expression);
+        current = unwrapExpression(current.expression);
     }
     return current;
 }

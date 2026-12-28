@@ -413,13 +413,11 @@ export function uiSelectorSequenceIsConditional(
 /**
  * A selector sequence as C++. A nested selector list (`:not`, `:is`,
  * `:has`) is its own statement: MSVC's front end is exponential in the
- * nesting depth of one initializer. `capturing` lets those statements read
- * the enclosing function's locals, which `quote` may name.
+ * nesting depth of one initializer.
  */
 export function uiSelectorSequenceCpp(
     steps: readonly UiSelectorStep[],
     quote: (value: string) => string,
-    capturing = false,
 ): string {
     const locals: string[] = [];
     const sequence = (steps: readonly UiSelectorStep[]): string =>
@@ -443,7 +441,7 @@ export function uiSelectorSequenceCpp(
     };
     const top = sequence(steps);
     return locals.length
-        ? `[${capturing ? "&" : ""}] { ${locals.join(" ")} return std::vector<bbl::UiSelectorStep>${top}; }()`
+        ? `[] { ${locals.join(" ")} return std::vector<bbl::UiSelectorStep>${top}; }()`
         : top;
 }
 

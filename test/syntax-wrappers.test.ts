@@ -77,11 +77,8 @@ test("a wrapper chain lists what lies under an expression", () => {
     ]);
 });
 
-test("climbing reaches the consumer, past await only when asked", () => {
+test("climbing reaches the consumer, or the await around it", () => {
     const file = parse("async function f() { use(await (load() as P)); }");
     const call = identifier(file, "load").parent;
     assert.ok(ts.isAwaitExpression(outermostWrapper(call).parent));
-    assert.ok(
-        ts.isCallExpression(outermostWrapper(call, { await: true }).parent),
-    );
 });

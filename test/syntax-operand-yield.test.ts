@@ -4,7 +4,6 @@ import ts from "typescript";
 import {
     choosesOperand,
     isOperandSelection,
-    outermostWrapper,
     valueOperands,
     yieldedOperands,
 } from "../src/compiler/syntax.js";
@@ -93,32 +92,4 @@ test("selection and choice are distinct questions", () => {
     assert.ok(!choosesOperand(node("(f(), a)")));
     assert.ok(!isOperandSelection(node("a + b")));
     assert.ok(!isOperandSelection(expression("x ??= make()")));
-});
-
-test("climbing to the consumer passes objects only where an object can pass", () => {
-    const file = ts.createSourceFile(
-        "probe.ts",
-        "use(ready && make()); use(cache ?? make()); use(make() && ready);",
-        ts.ScriptTarget.Latest,
-        true,
-    );
-    const makes: ts.CallExpression[] = [];
-    const visit = (node: ts.Node): void => {
-        if (
-            ts.isCallExpression(node) &&
-            ts.isIdentifier(node.expression) &&
-            node.expression.text === "make"
-        )
-            makes.push(node);
-        ts.forEachChild(node, visit);
-    };
-    visit(file);
-    const consumers = makes.map((call) => {
-        const parent = outermostWrapper(call, { branches: "objects" }).parent;
-        return ts.isCallExpression(parent) ? "argument" : "operand";
-    });
-    // `make() && ready` only tests the object it does not yield.
-    assert.deepEqual(consumers, ["argument", "argument", "operand"]);
-    const climbed = outermostWrapper(makes[2]!, { branches: true }).parent;
-    assert.ok(ts.isCallExpression(climbed));
 });

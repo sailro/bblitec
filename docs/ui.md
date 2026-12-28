@@ -22,7 +22,7 @@ before implementing: a source refusal does not mean RmlUi lacks the feature.
 - **`matchMedia`**: `resolution` alone, or `and` of stylesheet-admitted `@media` features (px viewport width/height bounds, reduced-motion, hover, pointer) with change listeners; other queries/payloads refuse.
 - **Observers**: `MutationObserver` supports attribute notifications (incl. `classList`), static filters, `subtree`, `disconnect` (records and child lists refuse). `ResizeObserver` entries are unavailable.
 - **`location`**: deployment query reads fold to constants; same-document `location.assign` recreates the realm preserving durable storage; other documents throw `NotSupportedError`.
-- **Lifecycle & events**: `visibilitychange` tracks hide/show. Top-level window (`parent`/`top`/`frames` = `window`); `message` receives only program-dispatched events (`MessageEvent` members read `undefined`). `beforeunload` then `pagehide` (`persisted=false`, no prompt) run before realm cleanup (worker realms refuse). `error` and `unhandledrejection` listeners supported; `rejectionhandled` unsupported.
+- **Lifecycle & events**: `visibilitychange` tracks hide/show. Top-level window (`parent`/`top`/`frames` = `window`); `message` receives only program-dispatched events (`MessageEvent` members read `undefined`). `beforeunload` then `pagehide` (no prompt; a read of `persisted` refuses) run before realm cleanup (worker realms refuse). `error` and `unhandledrejection` listeners supported; `rejectionhandled` unsupported.
 
 ## DOM and events
 
