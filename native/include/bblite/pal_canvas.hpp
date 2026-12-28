@@ -242,8 +242,7 @@ offscreen_canvas_convert_to_blob(const std::shared_ptr<OffscreenCanvas>& canvas,
         const auto rows = static_cast<int>(OffscreenCanvas::rendering_dimension(height));
         std::vector<std::uint8_t> pixels;
         if (const auto* bitmap = canvas->bitmap_2d()) {
-            const auto composed =
-                compose_canvas_image_data(*bitmap, no_canvas_source, 0.0, 0.0, columns, rows);
+            const auto composed = compose_canvas_image_data(*bitmap, 0.0, 0.0, columns, rows);
             pixels.assign(composed.data.data(), composed.data.data() + composed.data.size());
         } else {
             pixels.assign(static_cast<std::size_t>(columns) * rows * 4, 0);

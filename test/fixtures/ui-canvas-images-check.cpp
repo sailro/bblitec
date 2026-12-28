@@ -305,14 +305,10 @@ int main() try {
             check(throws([&] { ui_canvas_draw_image(engine, canvas, broken, 0, 0); },
                          "InvalidStateError"),
                   "a broken image");
-            // A path draw cannot be read back.
-            ui_canvas_begin_path(engine, canvas);
-            ui_canvas_move_to(engine, canvas, 0, 0);
-            ui_canvas_line_to(engine, canvas, 4, 0);
-            ui_canvas_line_to(engine, canvas, 0, 4);
-            ui_canvas_fill(engine, canvas);
+            // A text draw cannot be read back.
+            ui_canvas_fill_text(engine, canvas, "text", 0, 4);
             check(throws([&] { ui_canvas_get_image_data(engine, canvas, 0, 0, 1, 1); }, ""),
-                  "a path readback refuses");
+                  "a text readback refuses");
             loop.post([&] {
                 check(ui_image_complete(engine, revoked) &&
                           ui_image_natural_width(engine, revoked) == 0,

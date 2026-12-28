@@ -50,8 +50,7 @@ UI_FIXTURE(ui_canvas_rectangle) {
     canvas.width = 20;
     canvas.height = 10;
     canvas.drawing.fill_style = "#abc";
-    canvas.path = {{2, 3}, {6, 7}};
-    canvas.path_closed = true;
+    canvas.path = {{{{2, 3}, {6, 7}}, true}};
     canvas.drawing.line_width = 3.0;
     retain_canvas_fill_rect(canvas, 8, 7, -10, -4, true);
     assert(canvas.draws.size() == 1);
@@ -60,8 +59,12 @@ UI_FIXTURE(ui_canvas_rectangle) {
     assert(first.destination_x == 0 && first.destination_y == 3);
     assert(first.destination_width == 8 && first.destination_height == 4);
     assert(first.color == "#abc");
-    assert(canvas.path.size() == 2 && canvas.path[0].x == 2 && canvas.path[1].y == 7);
-    assert(canvas.path_closed && canvas.drawing.line_width == 3.0);
+    const auto path_kept = [&] {
+        const auto& path = canvas.path;
+        return path.size() == 1 && path[0].closed && path[0].points.size() == 2 &&
+               path[0].points[0].x == 2 && path[0].points[1].y == 7;
+    };
+    assert(path_kept() && canvas.drawing.line_width == 3.0);
     retain_canvas_fill_rect(canvas, 0, 0, 20, 10, false);
     assert(canvas.draws.size() == 2); // Translucent full fills preserve prior content.
     retain_canvas_fill_rect(canvas, 0, 0, 19.9, 10, true);
@@ -71,7 +74,7 @@ UI_FIXTURE(ui_canvas_rectangle) {
         retain_canvas_fill_rect(canvas, 5, 3, 2, 2, true);
         assert(canvas.draws.size() == 2);
     }
-    assert(canvas.path.size() == 2 && canvas.path_closed && canvas.drawing.line_width == 3.0);
+    assert(path_kept() && canvas.drawing.line_width == 3.0);
     canvas.drawing.transform.a = -2;
     canvas.drawing.transform.d = 2;
     retain_canvas_fill_rect(canvas, -4, 1, 2, 2, true);
@@ -93,8 +96,9 @@ UI_FIXTURE(ui_canvas_rectangle) {
     canvas.drawing.transform = {0, 1, -1, 0, 10, 0};
     retain_canvas_fill_rect(canvas, 1, 2, 4, 3, true);
     const auto& turned = canvas.draws.back();
-    assert(turned.kind == UiElementRecord::CanvasDrawCommand::Kind::Fill && turned.closed);
-    assert(turned.points.size() == 4 && turned.color == "#abc");
+    assert(turned.kind == UiElementRecord::CanvasDrawCommand::Kind::Fill);
+    assert(turned.points.size() == 4 && turned.contour_ends == std::vector<std::size_t>{4} &&
+           turned.color == "#abc");
     assert(turned.points[0].x == 8 && turned.points[0].y == 1);
     assert(turned.points[2].x == 5 && turned.points[2].y == 5);
     assert(canvas_length_scale({2, 0, 0, 4, 0, 0}) == 3);
@@ -117,11 +121,8 @@ UI_FIXTURE(ui_canvas_rectangle) {
     for (const auto& draw : canvas.draws)
         area += draw.destination_width * draw.destination_height;
     assert(canvas.draws.size() == 7 && area == 200 - 16 - 16 + 4);
-    canvas.path = {{12, 1}, {14, 1}, {13, 3}};
-    UiElementRecord::CanvasDrawCommand triangle;
-    triangle.kind = UiElementRecord::CanvasDrawCommand::Kind::Fill;
-    triangle.points = canvas.path;
-    canvas.draws.push_back(triangle);
+    canvas.path = {{{{12, 1}, {14, 1}, {13, 3}}, false}};
+    canvas.draws.push_back(canvas_fill_draw(canvas.path, "#abc"));
     bool refused = false;
     try {
         retain_canvas_clear_rect(canvas, 13, 0, 4, 4);

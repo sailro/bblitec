@@ -210,7 +210,7 @@ public:
                 current.premultiplied
                     ? held
                     : canvas_bitmap(DecodedImage{held->width, held->height, held->pixels});
-        return {{}, current.drawn, width(), height()};
+        return current.drawn;
     }
 
     [[nodiscard]] const void* get() const noexcept { return state_.get(); }

@@ -142,8 +142,7 @@ inline Value make_image_data(const Value& first, double second, const Value& thi
 }
 
 inline Value offscreen_image_data(const Value& context, double x, double y, double w, double h) {
-    const auto img =
-        pal::compose_canvas_image_data(offscreen_state(context), pal::no_canvas_source, x, y, w, h);
+    const auto img = pal::compose_canvas_image_data(offscreen_state(context), x, y, w, h);
     return image_data_record(typed_value(js::U8CArray(img.data.buffer())), img.width, img.height);
 }
 
@@ -155,9 +154,6 @@ inline void offscreen_put_image_data(const Value& context, const Value& image, d
         return;
     pal::OffscreenCanvas::rendering_dimension(static_cast<std::uint64_t>(canvas.width));
     pal::OffscreenCanvas::rendering_dimension(static_cast<std::uint64_t>(canvas.height));
-    // Draws overlay the backing store; discard what the incoming pixels replace.
-    if (!canvas.draws.empty())
-        pal::retain_canvas_clear_rect(canvas, js::to_int32(x), js::to_int32(y), width, height);
     pal::put_canvas_image_data(canvas, js::typed_array_bytes(data), width, height, x, y);
 }
 

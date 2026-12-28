@@ -24,10 +24,6 @@ template <typename Job> static void run_ui_native_batch(std::size_t count, const
 }
 
 UiRenderRecorder::~UiRenderRecorder() {
-    for (const auto& [key, cached] : retained_canvas_textures) {
-        static_cast<void>(key);
-        ReleaseTexture(cached.handle);
-    }
     for (const auto& [key, cached] : canvas_bitmap_textures) {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
@@ -813,35 +809,6 @@ Rml::TextureHandle UiRenderRecorder::canvas_bitmap_texture(
         GenerateTexture(bitmap->pixels, Rml::Vector2i{bitmap->width, bitmap->height});
     if (texture)
         canvas_bitmap_textures.insert_or_assign(bitmap.get(), CanvasBitmapTexture{bitmap, texture});
-    return texture;
-}
-
-Rml::TextureHandle
-UiRenderRecorder::retained_canvas_texture(UiElementHandle handle,
-                                          const UiElementRecord::CanvasState& canvas) {
-    const std::uint32_t width = static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.width)));
-    const std::uint32_t height =
-        static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.height)));
-    if (width == 0 || height == 0 ||
-        canvas.pixels.size() != static_cast<std::size_t>(width) * height * 4) {
-        return {};
-    }
-    auto found = retained_canvas_textures.find(handle.value);
-    if (found != retained_canvas_textures.end() &&
-        found->second.revision == canvas.pixel_revision && found->second.width == width &&
-        found->second.height == height) {
-        return found->second.handle;
-    }
-    if (found != retained_canvas_textures.end()) {
-        ReleaseTexture(found->second.handle);
-        retained_canvas_textures.erase(found);
-    }
-    const Rml::TextureHandle texture = GenerateTexture(
-        canvas.pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-    if (texture) {
-        retained_canvas_textures.emplace(
-            handle.value, RetainedCanvasTexture{texture, canvas.pixel_revision, width, height});
-    }
     return texture;
 }
 

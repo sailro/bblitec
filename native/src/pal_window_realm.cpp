@@ -1012,11 +1012,6 @@ std::vector<UiElementRef> for_display(const std::vector<UiElementRef>& elements)
         named.push_back(for_display(element));
     return named;
 }
-UiElementRecord::CanvasState for_display(UiElementRecord::CanvasState canvas) {
-    for (auto& draw : canvas.draws)
-        draw.source.lease.reset();
-    return canvas;
-}
 
 inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source,
                                                    ListenerNames& names) {
@@ -1058,7 +1053,7 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
     native.computed_transform_requested = source.computed_transform_requested;
     native.computed_custom_properties = source.computed_custom_properties;
     if (source.canvas)
-        native.canvas.ensure() = for_display(*source.canvas);
+        native.canvas.ensure() = *source.canvas;
     native.external_gpu_canvas = source.external_gpu_canvas;
     native.attached_to_root = source.attached_to_root;
     native.pointer_states = source.pointer_states;
@@ -1118,7 +1113,7 @@ std::unique_ptr<DocumentSnapshot> snapshot_document(
                 if (record.text_revision > *text_since)
                     updates.push_back({handle, record.text});
                 if (record.canvas && record.canvas->draw_revision > canvas_since)
-                    snapshot->canvas_updates.push_back({handle, for_display(*record.canvas)});
+                    snapshot->canvas_updates.push_back({handle, *record.canvas});
             }
         }
         return snapshot;

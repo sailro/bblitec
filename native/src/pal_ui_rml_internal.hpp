@@ -1105,8 +1105,8 @@ struct UiCachedCanvasDraw {
     /** A text's face, which owns its texture, and the face's version that made it. */
     Rml::FontFaceHandle text_face;
     int text_face_version = 0;
-    std::size_t source_draw_index = 0;
-    bool is_blit = false;
+    /** The pixels a blit draws. */
+    std::shared_ptr<const UiElementRecord::CanvasBitmap> bitmap;
     bool nearest_sampling = false;
 };
 
@@ -1443,9 +1443,6 @@ public:
     Rml::TextureHandle
     canvas_bitmap_texture(const std::shared_ptr<const UiElementRecord::CanvasBitmap>& bitmap);
 
-    Rml::TextureHandle retained_canvas_texture(UiElementHandle handle,
-                                               const UiElementRecord::CanvasState& canvas);
-
     void ReleaseGeometry(Rml::CompiledGeometryHandle handle) override;
 
     Rml::TextureHandle LoadTexture(Rml::Vector2i& texture_dimensions,
@@ -1568,12 +1565,6 @@ private:
     std::unordered_map<std::string, PredecodedTexture> predecoded_textures;
     std::unordered_map<std::string, std::size_t> live_texture_sources;
 
-    struct RetainedCanvasTexture {
-        Rml::TextureHandle handle{};
-        std::uint64_t revision = 0;
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
-    };
     struct CanvasBitmapTexture {
         std::weak_ptr<const UiElementRecord::CanvasBitmap> bitmap;
         Rml::TextureHandle handle{};
@@ -1693,7 +1684,6 @@ private:
     UiClipScratch clip_scratch;
     std::vector<UiBlurKernel> blur_kernels;
     bool clip_mask_enabled = false;
-    std::unordered_map<std::uint32_t, RetainedCanvasTexture> retained_canvas_textures;
     std::unordered_map<const UiElementRecord::CanvasBitmap*, CanvasBitmapTexture>
         canvas_bitmap_textures;
     /** The engine canvases that have not painted yet. */
@@ -2413,10 +2403,9 @@ struct UiRmlRuntime {
 
     void render_canvas(UiElementHandle handle, Rml::Element& element);
 
-    bool render_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
-                            Rml::Vector2f canvas_offset, double scale_x, double scale_y,
-                            std::vector<UiCachedCanvasDraw>* cache_out = nullptr,
-                            std::size_t source_draw_index = 0);
+    /** Adds a text's geometry to the canvas's cached draws, in its faces' textures. */
+    void cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
+                           double scale_y, std::vector<UiCachedCanvasDraw>& cache);
 
     void invalidate_gradient_text() {
         gradient_text_full_dirty = true;
