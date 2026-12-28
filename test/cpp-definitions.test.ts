@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { pinnedEffectVariantsHeader } from "../src/pinned-effect-cpp.js";
@@ -143,4 +143,42 @@ int main(){
         ]);
         assert.equal(execFileSync(exe, { encoding: "utf8" }), "");
     }
+});
+
+test("the compute texture helpers have one definition across the units that call them", () => {
+    const output = resolve("artifacts/test-cpp-definitions/compute-textures");
+    emitUpstreamGenerated(output, [
+        "core",
+        "backend:sdl",
+        "compute:storage-texture",
+        "compute:texture-mipmaps",
+        "environment:sky-atmosphere",
+        "environment:procedural-sky",
+    ]);
+    const root = join(output, "upstream");
+    const files = readdirSync(root, { recursive: true, encoding: "utf8" })
+        .filter((file) => /\.[ch]pp$/.test(file))
+        .map((file) => readFileSync(join(root, file), "utf8"));
+    for (const helper of [
+        "compute_texture_sample_type",
+        "compute_texture_sampler_type",
+        "compute_texture_render_mips",
+        "resolve_compute_texture_sample_type",
+        "acquire_gpu_texture_source",
+        "release_gpu_texture_source",
+    ])
+        assert.equal(
+            files.reduce(
+                (count, text) =>
+                    count +
+                    [
+                        ...text.matchAll(
+                            new RegExp(`\\w (?:sky_)?${helper}\\([^;{]*\\) \\{`, "g"),
+                        ),
+                    ].length,
+                0,
+            ),
+            1,
+            helper,
+        );
 });

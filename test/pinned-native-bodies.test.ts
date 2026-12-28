@@ -13,6 +13,7 @@ import { lowerComputeDispatch } from "../src/lowering/compute-dispatch-lowerer.j
 import { lowerComputeFrameGraph } from "../src/lowering/compute-frame-graph-lowerer.js";
 import { lowerComputeTaskExecution } from "../src/lowering/compute-task-execution-lowerer.js";
 import { lowerComputeTask } from "../src/lowering/compute-task-lowerer.js";
+import { computeTextureSamplingHeader } from "../src/lowering/compute-texture-descriptor.js";
 import { lowerComputeTextureMipmaps } from "../src/lowering/compute-texture-mipmaps-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerDeviceRecovery } from "../src/lowering/device-recovery-lowerer.js";
@@ -283,6 +284,10 @@ test(
         assert.equal(
             runNativeFixture(tools!, "compute-texture-mipmaps-check", {
                 flags: [...OFFSCREEN_FLAGS, "/DBBLITE_GPU_TASK_TIMING=1"],
+                files: {
+                    "bblite/upstream/compute_texture_sampling.hpp":
+                        computeTextureSamplingHeader(context),
+                },
                 prelude: [
                     lowerComputeTextureMipmaps(context).source,
                     lowerComputeFrameGraph(context).source,
