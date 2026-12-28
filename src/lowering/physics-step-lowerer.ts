@@ -1,7 +1,11 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
+import {
+    absentBinding,
+    type PinnedBinding,
+    type PinnedNumericLowerer,
+} from "./pinned-numeric-lowerer.js";
 import {
     bodyMembers,
     physicsTypeBindings,
@@ -76,6 +80,19 @@ ${body}
 }`;
 }
 
+/** `holdAnimatedBody(hknp, handle)`: the current pose as the next target. */
+export function holdAnimatedBodyCpp([, handle]: readonly string[]): string {
+    return `pal::physics_body_set_target_transform(${handle}, pal::physics_body_get_transform(${handle}))`;
+}
+
+/** `console.warn(message)`, on the diagnostic stream. */
+export function consoleWarnCpp(
+    lowerer: PinnedNumericLowerer,
+    call: ts.CallExpression,
+): string {
+    return `std::fprintf(stderr, "%s\\n", (${lowerer.stringExpression(call.arguments[0]!)}).c_str());`;
+}
+
 /**
  * `submitPrestep` and `settleAnimatedPrestep`: a node pose submitted as a
  * teleport or as an ACTION target. The PAL's setters report no failure, so
@@ -126,11 +143,7 @@ export function lowerPhysicsPrestepSubmission(
             ],
         ]);
     const calls = new Map<string, (args: readonly string[]) => string>([
-        [
-            "holdAnimatedBody",
-            ([, handle]) =>
-                `pal::physics_body_set_target_transform(${handle}, pal::physics_body_get_transform(${handle}))`,
-        ],
+        ["holdAnimatedBody", holdAnimatedBodyCpp],
         [
             "settleAnimatedPrestep",
             (args) => `settle_animated_prestep(${args.join(", ")})`,
@@ -202,9 +215,7 @@ export function lowerPhysicsPrestepSubmission(
                     sameSource(call.expression, "console.warn") &&
                     call.arguments.length === 1
                 )
-                    return [
-                        `${indent}std::fprintf(stderr, "%s\\n", (${lowerer.stringExpression(call.arguments[0]!)}).c_str());`,
-                    ];
+                    return [indent + consoleWarnCpp(lowerer, call)];
                 return undefined;
             },
         });

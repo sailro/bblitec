@@ -664,8 +664,14 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
         `expected thin_teleport to throw ${teleportDisabledError}`,
     );
     const thinSync = emittedBody("bool thin_sync(", thinLowered.source);
-    assert.match(thinSync, /if \(rejected && !state->warned\)/);
-    assert.match(thinSync, /std::fprintf\(\s*stderr,\s*"Physics sync for/);
+    assert.match(
+        thinSync,
+        /if \([^\n]*rejection[^\n]* && [^\n]*!\(state->warned\)[^\n]*\) \{/,
+    );
+    assert.match(
+        thinSync,
+        /std::fprintf\(stderr, "%s\\n", [^\n]*Physics sync for/,
+    );
     const thinTeleport = emittedBody("bool thin_teleport(", thinLowered.source);
     assert.ok(
         thinTeleport.includes(teleportRangeError.slice(1)),
