@@ -14562,7 +14562,7 @@ class ProgramEmitter {
                         write: (value) =>
                             typed || alternatives
                                 ? `bbl::js::${typed ? "typed_array_write" : "number_index_write"}(${holder.cpp}, ${key}, ${value});`
-                                : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_index(${key})) = ${value};`,
+                                : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_write_index(${key})) = ${value};`,
                         held: elements,
                         absentRead: this.nativeElement(
                             holder.cpp,

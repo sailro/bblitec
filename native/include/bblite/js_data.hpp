@@ -6248,6 +6248,16 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
                                                           : std::numeric_limits<std::size_t>::max();
 }
 
+/**
+ * The position `array[index] = value` writes, of an index nothing proved. A key that is no
+ * array index names a property, which an array of native elements has no place for: it throws.
+ */
+[[nodiscard]] inline std::size_t array_write_index(double index) {
+    if (const auto position = try_array_index(4294967295u, index)) [[likely]]
+        return *position;
+    throw std::runtime_error("Array index write out of range: " + number_to_string(index) + ".");
+}
+
 // `array.splice(index, 1)` — remove one element and shift the tail down,
 // the removal form the reached subset compiles (the particle sweep, a
 // graph's native task list).
@@ -6440,7 +6450,7 @@ inline void number_index_write(std::variant<Containers...>& values, double index
             if constexpr (requires { held.store(std::size_t{}, {}); })
                 typed_array_write(held, index, value);
             else
-                array_index_write(held, array_index(index)) = value;
+                array_index_write(held, array_write_index(index)) = value;
         },
         values);
 }
