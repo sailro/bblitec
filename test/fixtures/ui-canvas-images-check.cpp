@@ -78,6 +78,7 @@ int main() try {
     const auto from_blob = ui_create_element(engine, "img");
     const auto revoked = ui_create_element(engine, "img");
     const auto from_data = ui_create_element(engine, "img");
+    const auto translucent = ui_create_element(engine, "img");
     const auto url = js::create_object_url(
         engine, js::Blob::from_bytes(pal::read_binary_file(asset_path("frame.png")), "image/png"));
     const auto src = js::object_url_string(url);
@@ -90,10 +91,10 @@ int main() try {
         ui_set_attribute(engine, from_blob, "src", src);
         ui_set_attribute(engine, versioned, "src", "/frame.png?v=2#top");
         // The scheme, the type and `;base64` ignore case; parameters may precede the last.
-        const auto data_url =
-            "DATA:image/PNG;name=frame;BASE64," +
-            js::bytes_to_base64(pal::read_binary_file(asset_path("frame.png")));
+        const auto data_url = "DATA:image/PNG;name=frame;BASE64," +
+                              js::bytes_to_base64(pal::read_binary_file(asset_path("frame.png")));
         ui_set_attribute(engine, from_data, "src", data_url);
+        ui_set_attribute(engine, translucent, "src", "translucent.png");
         // An image still loading draws nothing.
         ui_canvas_draw_image(engine, canvas, image, 0, 0);
         check(ui_element(engine, canvas).canvas->draws.empty(), "a loading image draws nothing");
@@ -281,6 +282,39 @@ int main() try {
                                   }),
                       "the retained image paints after object URL revocation");
                 check(ui_get_attribute(engine, from_blob, "src") == src, "the DOM keeps its URL");
+            }
+
+            // An image, its draw and the same ImageData premultiply alike, rounding to nearest.
+            {
+                const auto premultiplied = [&](std::span<const std::uint8_t> pixels,
+                                               const char* message) {
+                    check(pixels.size() == 256 * 256 * 4, message);
+                    for (int alpha = 0; alpha < 256; ++alpha)
+                        for (int value = 0; value < 256; ++value) {
+                            const auto* pixel = &pixels[(alpha * 256 + value) * 4];
+                            check(pixel[0] == (value * alpha + 127) / 255 && pixel[2] == alpha &&
+                                      pixel[3] == alpha,
+                                  message);
+                        }
+                };
+                const auto decoded = pal::decode_image(std::span<const std::uint8_t>(
+                    pal::read_binary_file(asset_path("translucent.png"))));
+                const auto large = ui_create_element(engine, "canvas");
+                ui_canvas_set_width(engine, large, 256);
+                ui_canvas_set_height(engine, large, 256);
+                ui_canvas_put_image_data(engine, large, std::span(decoded.rgba), 256, 256, 0, 0);
+                premultiplied(ui_element(engine, large).canvas->pixels, "ImageData premultiplies");
+                ui_canvas_draw_image(engine, large, translucent, 0, 0);
+                premultiplied(ui_element(engine, large).canvas->draws.back().bitmap->pixels,
+                              "an image draw premultiplies");
+                ui_append_to_root(engine, translucent);
+                pal::UiRmlRuntime runtime(engine, window, 320, 240);
+                const auto& frame = pal::record_ui_rml_frame(runtime, 320, 240);
+                const auto texture = std::ranges::find_if(
+                    frame.textures, [](const auto& t) { return t.width == 256; });
+                check(texture != frame.textures.end() && texture->rgba, "the image's texture");
+                premultiplied(*texture->rgba, "a painted image premultiplies");
+                ui_remove(engine, translucent);
             }
 
             // clearRect cannot cut an image draw; a full clear drops everything.

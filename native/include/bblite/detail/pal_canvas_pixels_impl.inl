@@ -309,26 +309,20 @@ BBLITE_CANVAS_INLINE void put_canvas_image_data(UiElementRecord::CanvasState& ca
         clear_canvas_area(canvas,
                           {static_cast<double>(dx), static_cast<double>(dy),
                            static_cast<double>(dx + width), static_cast<double>(dy + height)});
-    for (int y = 0; y < height; ++y) {
-        const auto target_y = dy + y;
-        if (target_y < 0 || target_y >= target_height)
-            continue;
-        for (int x = 0; x < width; ++x) {
-            const auto target_x = dx + x;
-            if (target_x < 0 || target_x >= target_width)
-                continue;
-            const std::size_t source_offset = (static_cast<std::size_t>(y) * width + x) * 4;
-            const std::size_t target_offset =
-                (static_cast<std::size_t>(target_y) * target_width + target_x) * 4;
-            const std::uint8_t alpha = source[source_offset + 3];
-            canvas.pixels[target_offset] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset]) * alpha / 255);
-            canvas.pixels[target_offset + 1] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 1]) * alpha / 255);
-            canvas.pixels[target_offset + 2] = static_cast<std::uint8_t>(
-                static_cast<unsigned>(source[source_offset + 2]) * alpha / 255);
-            canvas.pixels[target_offset + 3] = alpha;
-        }
+    // The columns and rows of the source that land on the canvas.
+    const long long left = std::max(0ll, -dx);
+    const long long right = std::min<long long>(width, target_width - dx);
+    const long long top = std::max(0ll, -dy);
+    const long long bottom = std::min<long long>(height, target_height - dy);
+    if (left >= right)
+        return;
+    const auto row_bytes = static_cast<std::size_t>(right - left) * 4;
+    for (long long y = top; y < bottom; ++y) {
+        const auto row = source.subspan(static_cast<std::size_t>(y * width + left) * 4, row_bytes);
+        const auto offset = static_cast<std::size_t>((dy + y) * target_width + dx + left) * 4;
+        const auto target = std::span(canvas.pixels).subspan(offset, row_bytes);
+        std::ranges::copy(row, target.begin());
+        premultiply_image_alpha(target);
     }
 }
 

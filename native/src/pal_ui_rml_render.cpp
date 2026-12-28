@@ -1001,20 +1001,7 @@ static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
     if (mask_tint) {
         tint_mask(pixels, *mask_tint);
     } else {
-        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
-            const int alpha = pixels[offset + 3];
-            if (alpha == 255)
-                continue;
-            if (alpha == 0) {
-                pixels[offset] = 0;
-                pixels[offset + 1] = 0;
-                pixels[offset + 2] = 0;
-                continue;
-            }
-            pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
-            pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
-            pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
-        }
+        premultiply_image_alpha(pixels);
     }
     return true;
 }
