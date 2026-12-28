@@ -43,6 +43,8 @@ export function helperDataValue(
         return `bbl::ir::nullable_tuple(${data.cpp})`;
     if (type.inner.kind === "handle")
         return `bbl::ir::nullable_engine(${data.cpp})`;
+    if (["boolean", "number", "string"].includes(type.inner.kind))
+        return `bbl::ir::optional_scalar(${data.cpp})`;
     if (type.inner.kind === "vector" && type.inner.element.kind === "number")
         return `bbl::ir::optional_number_array(${data.cpp})`;
     if (type.inner.kind === "f32array" || type.inner.kind === "u32array")

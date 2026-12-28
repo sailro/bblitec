@@ -1183,9 +1183,6 @@ export function emitEngineWrite(
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${engine()}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;
     }
-    if (object.handle === "gpu-texture" && name === "destroy") {
-        return `static_cast<void>(${value.cpp});`;
-    }
     // A field its helper answers itself (`helperStoreCpp`).
     const helperStore = object.handle && helperStoreCpp(object.handle, name);
     if (helperStore?.value === "boolean")

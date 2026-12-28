@@ -20883,6 +20883,84 @@ console.log(mat.vertexSource.includes("@vertex fn mainVertex"), mat.fragmentSour
     );
 });
 
+test("reads a material's own members off its record, and refuses a GPU texture's it does not hold", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, createShaderMaterial, createStandardMaterial, getFrameGraph, registerScene, setShaderUniform, startEngine, type ShaderMaterial } from "babylon-lite";
+interface Slots { _uniformValues: Map<string, { value: Float32Array }>; _textureSlots: Map<string, unknown>; _uniformVersion: number; _resourceVersion: number; _uboVersion: number }
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const mat: ShaderMaterial = createShaderMaterial({
+    vertexSource: "struct Out { @builtin(position) position: vec4<f32> };\\n@vertex fn mainVertex(input: VertexInput) -> Out { var o: Out; o.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0); return o; }",
+    fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4<f32> { return shaderUniforms.tint; }",
+    attributes: ["position"],
+    uniforms: ["worldViewProjection", { name: "tint", type: "vec4<f32>" }],
+    samplers: [],
+});
+setShaderUniform(mat, "tint", [1, 0, 0, 1]);
+const slots = mat as unknown as ShaderMaterial & Slots;
+const standard = createStandardMaterial() as unknown as ShaderMaterial;
+console.log(standard.needAlphaBlending, standard.depthWrite);
+console.log(slots._uniformValues.size, slots._textureSlots.size, standard.uniformDecls === undefined);
+console.log(slots._uniformVersion, slots._resourceVersion, slots._uboVersion);
+await registerScene(scene);
+console.log((getFrameGraph(scene) as unknown as { _tasks: unknown[] })._tasks.length);
+await startEngine(engine);
+`,
+        { fileName: "material-member-reads.ts" },
+    );
+    const logs = cpp
+        .split("\n")
+        .filter((line) => line.includes("console_erased("));
+    assert.match(logs[0]!, /shader_material_alpha_blending\(/);
+    assert.match(logs[0]!, /shader_material_depth_write\(/);
+    assert.doesNotMatch(logs[0]!, /alpha_mode|shader_depth_write\b/);
+    assert.match(logs[1]!, /shader_uniform_slots_value\(/);
+    assert.match(logs[1]!, /shader_texture_slots_value\(/);
+    assert.match(logs[1]!, /shader_uniform_decls_value\(/);
+    assert.match(logs[2]!, /shader_uniform_version_value\(/);
+    assert.match(logs[2]!, /shader_resource_version_value\(/);
+    assert.match(logs[2]!, /material_ubo_version_value\(/);
+    assert.match(cpp, /frame_graph_tasks_value\(/);
+    assert.ok(manifest.features.includes("material:shader-slot-maps"));
+    buildIrNative(
+        t,
+        "ir-engine-native/material-member-reads",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                shaderPrograms: manifest.customShaderPrograms,
+            },
+        },
+    );
+
+    for (const [use, refused] of [
+        [
+            "console.log(gpu.label);",
+            /The engine property label of a gpu-texture is not spelled yet/,
+        ],
+        [
+            "const free = gpu.destroy; free();",
+            /The engine property destroy of a gpu-texture is not spelled yet/,
+        ],
+        ["gpu.destroy = () => undefined;", /destroy/],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `import { createEngine, createRenderTexture2D, type Texture2D } from "babylon-lite";
+const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+const texture: Texture2D = createRenderTexture2D(engine, 4, 4);
+const gpu = texture.texture;
+${use}
+`,
+                    { fileName: "gpu-texture-members.ts" },
+                ),
+            refused,
+        );
+});
+
 test("scene.surface.canvas falls back to engine.ir_realm_canvas when surface_canvas is unset", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

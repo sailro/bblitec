@@ -4269,18 +4269,6 @@ struct ShaderViewSlots {
 
 enum class ShaderDeclarationList : std::uint8_t;
 
-/**
- * A slot object the program read out of a ShaderMaterial's `_textureSlots`
- * or `_storageBufferSlots`: the identity of the record holding it and the
- * material slot it is, which a view installing it aliases.
- */
-struct ShaderSlotRead {
-    std::weak_ptr<const void> identity;
-    MaterialHandle material;
-    ShaderDeclarationList list;
-    std::uint32_t slot = invalid_handle;
-};
-
 struct ShaderMaterialMeta {
     struct UniformDecl {
         std::string name;
@@ -6563,8 +6551,6 @@ struct Engine {
     std::vector<MaterialRecord> materials;
     /** Retired material slots `store_material_record` reuses. */
     std::vector<std::uint32_t> free_material_slots;
-    /** The ShaderMaterial slot objects the program read and still holds (`register_shader_slot_read`). */
-    std::vector<ShaderSlotRead> shader_slot_reads;
     /** Source materials `enableMaterialTracking` installed observable colors on. */
     std::vector<MaterialHandle> tracked_materials;
     /** Meshes a world-matrix provider parents (`MeshRecord::provider_world`). */

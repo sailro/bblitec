@@ -2693,6 +2693,13 @@ export function materialPluginsStore(
     });
 }
 
+/** A ShaderMaterial's slot maps, whose slots the run reads off its record. */
+const SHADER_SLOT_MAPS: ReadonlySet<string> = new Set([
+    "_uniformValues",
+    "_textureSlots",
+    "_storageBufferSlots",
+]);
+
 export function reachMemberFeature(
     state: ReachState,
     value: IrExpression,
@@ -2723,9 +2730,13 @@ export function reachMemberFeature(
             value.name === "storageBufferDecls" ||
             value.name === "attributes" ||
             value.name === "vertexSource" ||
-            value.name === "fragmentSource")
-    )
+            value.name === "fragmentSource" ||
+            SHADER_SLOT_MAPS.has(value.name))
+    ) {
         reachFeature(state, "material:shader-declaration-lists", value.node);
+        if (SHADER_SLOT_MAPS.has(value.name))
+            reachFeature(state, "material:shader-slot-maps", value.node);
+    }
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

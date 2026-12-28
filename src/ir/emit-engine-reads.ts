@@ -62,6 +62,25 @@ import type { IrExpression } from "./model.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 
+/**
+ * A ShaderMaterial's own members, by the runtime function answering each off
+ * its record: `undefined` for a material of another family.
+ */
+const SHADER_MATERIAL_READS: ReadonlyMap<string, string> = new Map([
+    ["uniformDecls", "shader_uniform_decls_value"],
+    ["storageBufferDecls", "shader_storage_buffer_decls_value"],
+    ["samplerDecls", "shader_sampler_decls_value"],
+    ["attributes", "shader_attributes_value"],
+    ["vertexSource", "shader_vertex_source_value"],
+    ["fragmentSource", "shader_fragment_source_value"],
+    ["_uniformValues", "shader_uniform_slots_value"],
+    ["_textureSlots", "shader_texture_slots_value"],
+    ["_storageBufferSlots", "shader_storage_buffer_slots_value"],
+    ["_uniformVersion", "shader_uniform_version_value"],
+    ["_resourceVersion", "shader_resource_version_value"],
+    ["_uboVersion", "material_ubo_version_value"],
+]);
+
 /** Spells `key in object` on a handle-held object (`EngineEmission.inTest`). */
 export function emitEngineInTest(
     options: EngineEmissionOptions,
@@ -442,88 +461,20 @@ export function emitEngineRead(
             value: true,
         };
     }
-    if (object.handle === "material" && name === "needAlphaBlending") {
+    const shaderRead =
+        object.handle === "material"
+            ? SHADER_MATERIAL_READS.get(name)
+            : undefined;
+    if (shaderRead)
         return {
-            cpp: `bool(${recordAt(`${engine()}.materials`, object.cpp)}.alpha_mode == bbl::MaterialAlphaMode::blend)`,
-            primitive: "boolean",
+            cpp: `bbl::ir::${shaderRead}(${engine()}, ${object.cpp})`,
+            value: true,
         };
-    }
-    if (object.handle === "material" && name === "depthWrite") {
-        return {
-            cpp: `${recordAt(`${engine()}.materials`, object.cpp)}.shader_depth_write`,
-            primitive: "boolean",
-        };
-    }
-    if (object.handle === "material") {
-        const rec = recordAt(`${engine()}.materials`, object.cpp);
-        if (name === "uniformDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->uniform_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "storageBufferDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "type"}); for (const auto& d : m.shader_meta->storage_buffer_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.type)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "samplerDecls") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"name", "sampleType", "viewDimension"}); for (const auto& d : m.shader_meta->sampler_decls) out.push_back(bbl::ir::make_object(s, {bbl::ir::Value(d.name), bbl::ir::Value(d.sample_type), bbl::ir::Value(d.view_dimension)})); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "attributes") {
-            return {
-                cpp: `[&](const bbl::MaterialRecord& m) { bbl::ir::Array<bbl::ir::Value> out; if (m.shader_meta) { for (const auto& a : m.shader_meta->attributes) out.push_back(bbl::ir::Value(a)); } return bbl::ir::Value(out); }(${rec})`,
-                value: true,
-            };
-        }
-        if (name === "vertexSource") {
-            return {
-                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->vertex_source : std::string{})`,
-                primitive: "string",
-            };
-        }
-        if (name === "fragmentSource") {
-            return {
-                cpp: `(${rec}.shader_meta ? ${rec}.shader_meta->fragment_source : std::string{})`,
-                primitive: "string",
-            };
-        }
-        if (
-            name === "_uniformValues" ||
-            name === "_storageBufferSlots" ||
-            name === "_textureSlots"
-        ) {
-            return { cpp: "bbl::ir::make_map()", value: true };
-        }
-        if (
-            name === "_uniformVersion" ||
-            name === "_resourceVersion" ||
-            name === "_uboVersion"
-        ) {
-            return {
-                cpp: `static_cast<double>(${rec}.ubo_version)`,
-                primitive: "number",
-            };
-        }
-    }
     if (object.handle === "texture" && name === "texture") {
         return {
             cpp: `bbl::stored_texture_gpu_texture(${engine()}, ${object.cpp})`,
             handle: "gpu-texture",
         };
-    }
-    if (object.handle === "gpu-texture") {
-        if (name === "label")
-            return { cpp: 'std::string("")', primitive: "string" };
-        if (name === "destroy")
-            return {
-                cpp: "bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); })))",
-                value: true,
-            };
     }
     if (object.handle === "gpu-device" && name === "limits") {
         return {
@@ -547,7 +498,10 @@ export function emitEngineRead(
         };
     }
     if (object.handle === "frame-graph" && name === "_tasks") {
-        return { cpp: "bbl::ir::make_array({})", value: true };
+        return {
+            cpp: `bbl::ir::frame_graph_tasks_value(${object.cpp})`,
+            value: true,
+        };
     }
     if (object.handle === "mesh") {
         const rec = recordAt(`${engine()}.meshes`, object.cpp);
