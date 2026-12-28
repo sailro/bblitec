@@ -5017,6 +5017,8 @@ struct BoneRecord {
 struct SkeletonRecord {
     std::uint32_t asset = invalid_handle;
     std::vector<BoneHandle> bones;
+    /** `Skeleton._byName`: the bone each name answers. */
+    std::unordered_map<std::string, BoneHandle> bones_by_name;
 };
 
 /**
