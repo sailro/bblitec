@@ -280,13 +280,6 @@ export interface RuntimeShaderDefault {
     readonly lifted: boolean;
 }
 
-/**
- * A scene-local shader material's program from options generation knows
- * (`reachSceneShaderProgram`); the options
- * the reach does not follow yet (samplers, external textures, storage
- * buffers, an explicit blend) refuse.
- */
-
 /** Whether evaluating `expression` reads any property whose type declares a getter, or an element / super property. */
 function mayInvokeGetter(
     checker: ts.TypeChecker,
@@ -327,6 +320,11 @@ function refuseChangedOptions(
             );
 }
 
+/**
+ * A scene-local shader material's program (`reachSceneShaderProgram`) from
+ * options generation knows, its samplers, external textures, storage
+ * buffers and blend among them.
+ */
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -858,8 +856,8 @@ export function selectedMaterial(
 
 /**
  * A `createEffectWrapper` descriptor's record from a descriptor generation
- * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
- * custom vertex stage refuse.
+ * knows (`effectWrapperRecord`, `effectBindings`), its blend among it; a
+ * custom vertex stage refuses.
  */
 export function effectWrapperDescriptor(
     value: IrExpression,
@@ -2547,12 +2545,7 @@ export function namedTargets(
     );
 }
 
-/**
- * A render target's descriptor generation knows
- * (`renderTargetOptionsCpp` over the shared tables): fixed
- * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
- * named or the engine's own (`engine.format`), a depth format.
- */
+/** The spellings of what only the run knows of a render target's descriptor. */
 export interface RenderTargetRuntimeSpellings {
     readonly extent?: (name: "width" | "height") => string | undefined;
     readonly runtimeSize?: (
@@ -2563,6 +2556,13 @@ export interface RenderTargetRuntimeSpellings {
     readonly colorFormat?: () => string;
 }
 
+/**
+ * A render target's descriptor generation knows
+ * (`renderTargetOptionsCpp` over the shared tables): fixed
+ * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
+ * named or the engine's own (`engine.format`), a depth format. `runTime`
+ * spells the parts only the run knows.
+ */
 export function renderTargetDescriptor(
     state: ReachState,
     bag: IrExpression,

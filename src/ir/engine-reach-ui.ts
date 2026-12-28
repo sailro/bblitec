@@ -145,16 +145,11 @@ function creationTag(expression: IrExpression): string | undefined {
 }
 
 /**
- * The tag of the element a field holds where every store of a field of
- * that name, anywhere in the program, is a plain store of a creation of it
- * (`this._style = document.createElement("style")`) or of no element
- * (`null`, `undefined`), whose text store throws as the browser's does;
- * undefined otherwise.
- */
-/**
- * Pre-index, in a single pass over `program`, every property name whose stores
- * all create one element tag (ignoring `null`/`undefined`), replacing per-site
- * whole-program scans (`O(N^2)` → `O(N)`).
+ * The tag of the element each field holds, by the field's name, where every
+ * store of a field of that name, anywhere in the program, is a plain store
+ * of a creation of it (`this._style = document.createElement("style")`) or
+ * of no element (`null`, `undefined`), whose text store throws as the
+ * browser's does.
  */
 function buildFieldElementTags(
     program: IrProgram,
@@ -1625,11 +1620,6 @@ export function fetchedBytesFiles(
     return call && state.fetchedFiles.get(call);
 }
 
-/**
- * Post-walk DOM and UI lowering passes: created `<style>` elements, known
- * style attributes, `innerHTML` markup lowering, gamepad member checks,
- * `instanceof` DOM checks, and host-page markup binding.
- */
 /** The document's URL with the query generation starts it at. */
 function generationHref(options: ReachState["options"]): string {
     return deploymentLocation(
@@ -1661,6 +1651,11 @@ export function navigatesToAnotherQuery(state: ReachState): boolean {
     });
 }
 
+/**
+ * Post-walk DOM and UI lowering passes: created `<style>` elements, known
+ * style attributes, `innerHTML` markup lowering, gamepad member checks,
+ * `instanceof` DOM checks, and host-page markup binding.
+ */
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
