@@ -210,11 +210,6 @@ private:
     return index == 0u ? files.first : BrowserFileHandle{};
 }
 
-/** An indexed missing file is undefined; selected handles own their immutable bytes. */
-[[nodiscard]] inline Nullable<BrowserFileHandle> optional_file(BrowserFileHandle file) {
-    return file ? Nullable<BrowserFileHandle>{std::move(file)} : Nullable<BrowserFileHandle>{};
-}
-
 [[nodiscard]] inline const BrowserFileRecord& browser_file_record(const BrowserFileHandle& handle) {
     if (!handle)
         throw std::runtime_error("Native File handle is absent.");
@@ -225,23 +220,9 @@ private:
     return browser_file_record(handle).display_name;
 }
 
-[[nodiscard]] inline double file_size(const BrowserFileHandle& handle) {
-    return static_cast<double>(browser_file_record(handle).bytes.size());
-}
-
 [[nodiscard]] inline std::string_view file_bytes(const BrowserFileHandle& handle) {
     const BrowserFileRecord& file = browser_file_record(handle);
     return {reinterpret_cast<const char*>(file.bytes.data()), file.bytes.size()};
-}
-
-[[nodiscard]] inline std::string file_text(const BrowserFileHandle& handle) {
-    return decode_utf8_removing_bom(file_bytes(handle));
-}
-
-/** File.arrayBuffer(): a fresh buffer holding the snapshot's bytes, as read. */
-[[nodiscard]] inline ArrayBuffer file_array_buffer(const BrowserFileHandle& handle) {
-    const std::vector<std::uint8_t>& bytes = browser_file_record(handle).bytes;
-    return ArrayBuffer(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
 }
 
 [[nodiscard]] inline const BrowserFileRecord& browser_file_record(const Engine& engine,
@@ -639,12 +620,6 @@ inline void activate_file_element(Engine& engine, UiElementHandle handle) {
 /** `blob.arrayBuffer()`: a fresh buffer over a copy of the bytes. */
 [[nodiscard]] inline Promise<ArrayBuffer> blob_array_buffer(const Blob& blob) {
     return Promise<ArrayBuffer>::resolved(ArrayBuffer(std::vector<std::uint8_t>(blob.bytes())));
-}
-
-/** `blob.bytes()`: a fresh Uint8Array over a copy of the bytes. */
-[[nodiscard]] inline Promise<U8Array> blob_bytes(const Blob& blob) {
-    return Promise<U8Array>::resolved(
-        U8Array(ArrayBuffer(std::vector<std::uint8_t>(blob.bytes()))));
 }
 
 } // namespace bbl::js
