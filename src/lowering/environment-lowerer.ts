@@ -7,6 +7,7 @@ import {
     COLOR_CHANNEL_HELPERS_CPP,
     lowerShPrescaleCpp,
 } from "./gltf-lowerer.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
     lowerWorldAabbHelpers,
@@ -455,6 +456,7 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
                     : undefined,
             )}
 #include <bblite/js_data.hpp>
+#include <bblite/little_endian.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 ${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/environment_defaults.hpp>
@@ -487,17 +489,6 @@ void expand_scene_mesh_bounds(WorldAabb& acc, const Scene& scene, MeshHandle han
     expand_world_aabb_for_mesh(acc, mesh);
 }
 
-std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("DDS header is truncated.");
-    }
-    return
-        static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
-
 // The DDS cube a background skybox draws from, as both entry points read
 // it: src/material/pbr/background-dds-skybox.ts uploads the container's own
 // mip chain, so what the record keeps is the header that upload walks.
@@ -507,13 +498,15 @@ void read_dds_skybox(
     environment.skybox_texture.bytes =
         pal::read_binary_file(skybox_url);
     const std::vector<std::uint8_t>& dds = environment.skybox_texture.bytes;
-    if (dds.size() < 128 || read_u32(dds, 0) != 0x20534444u) {
+    const LittleEndianWords words{dds, "DDS header is truncated."};
+    if (dds.size() < 128 || words.u32(0) != 0x20534444u)
         throw std::runtime_error("Background skybox is not a valid DDS file.");
-    }
-    environment.skybox_width = read_u32(dds, 16);
-    environment.skybox_mip_count = std::max(read_u32(dds, 28), 1u);
-    environment.skybox_data_offset =
-        read_u32(dds, 84) == 808540228u ? 148u : 128u;
+${this.lowerDdsCubeHeader()}
+    if (width < 1)
+        throw std::runtime_error("Background skybox is not a valid DDS file.");
+    environment.skybox_width = static_cast<std::uint32_t>(width);
+    environment.skybox_mip_count = static_cast<std::uint32_t>(mipCount);
+    environment.skybox_data_offset = static_cast<std::uint32_t>(dataOffset);
     environment.has_skybox = true;
     environment.background_enabled_by_default = true;
     environment.skybox_uses_environment = false;
@@ -630,6 +623,50 @@ ${DEFERRED_SCENE_SIZE_CPP}
      * those is a claim about the pin that the emitted body depends on, so
      * each is checked here rather than assumed.
      */
+    /** The size, mip count and data offset `loadDdsCube` reads from the header words. */
+    private lowerDdsCubeHeader(): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            DDS_SKYBOX_BACKGROUND_MODULE,
+            "loadDdsCube",
+        );
+        const header = this.context.variableInitializer(declaration, "header");
+        if (!sameSource(header, "new I32(buf, 0, 32)")) {
+            this.context.contractError(
+                header,
+                "Expected loadDdsCube to read the header as 32 leading words.",
+            );
+        }
+        const names = ["width", "mipCount", "dataOffset"];
+        const statements = declaration.body!.statements.filter(
+            (statement) =>
+                ts.isVariableStatement(statement) &&
+                statement.declarationList.declarations.some(
+                    ({ name }) =>
+                        ts.isIdentifier(name) && names.includes(name.text),
+                ),
+        );
+        if (statements.length !== names.length) {
+            this.context.contractError(
+                declaration,
+                `Expected loadDdsCube to declare ${names.join(", ")}.`,
+            );
+        }
+        return lowerPinnedBody(file, statements, {
+            calls: new Map(),
+            bindings: new Map<string, PinnedBinding>([
+                [
+                    "header",
+                    {
+                        cpp: "words",
+                        type: "i32",
+                        indexedRead: (owner, index) =>
+                            `static_cast<std::int32_t>(${owner}.u32(static_cast<std::size_t>(${index}) * 4))`,
+                    },
+                ],
+            ]),
+        });
+    }
+
     private readDdsBackgroundContract(): { sceneSizeCall: string } {
         const { file, declaration } = this.context.functionDeclaration(
             DDS_BACKGROUND_MODULE,
@@ -737,7 +774,6 @@ ${DEFERRED_SCENE_SIZE_CPP}
             symbolName,
             provenanceExtra:
                 "src/loader-env/load-dds-env.ts#computeSH is compiled into the package by src/dds-packager.ts",
-            prefix: "package",
             label: "DDS",
             functionName: "load_dds_environment",
             optionsType: "DdsEnvironmentOptions",
@@ -830,7 +866,6 @@ ${DEFERRED_SCENE_SIZE_CPP}
             symbolName,
             provenanceExtra:
                 "src/loader-hdr/hdr-parser.ts#parseRGBE,computeSHFromEquirect and src/loader-hdr/hdr-ibl-pipeline.ts",
-            prefix: "hdr",
             label: "HDR",
             functionName: "load_hdr_environment",
             optionsType: "HdrEnvironmentOptions",
@@ -875,8 +910,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
         modulePath: string;
         symbolName: string;
         provenanceExtra: string;
-        /** The helper prefix and the message label the loader spells. */
-        prefix: string;
+        /** The source a refusal names. */
         label: string;
         functionName: string;
         optionsType: string;
@@ -888,7 +922,6 @@ ${DEFERRED_SCENE_SIZE_CPP}
         /** The state the loader leaves past the identity bump. */
         tail: string;
     }): LoweredSource {
-        const { prefix, label } = spec;
         const defaultsInclude = spec.includeDefaults
             ? "#include <bblite/upstream/environment_defaults.hpp>\n"
             : "";
@@ -904,97 +937,21 @@ ${DEFERRED_SCENE_SIZE_CPP}
                 spec.symbolName,
                 spec.provenanceExtra,
             )}
+#include <bblite/environment_package.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 ${defaultsInclude}
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <stdexcept>
+#include <utility>
 
 namespace bbl {
-namespace {
-
-std::uint32_t ${prefix}_u32(
-    const std::vector<std::uint8_t>& bytes,
-    std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("Compiled ${label} package is truncated.");
-    }
-    return
-        static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
-
-float ${prefix}_f32(
-    const std::vector<std::uint8_t>& bytes,
-    std::size_t offset) {
-    const std::uint32_t bits = ${prefix}_u32(bytes, offset);
-    float result = 0.0f;
-    static_assert(sizeof(result) == sizeof(bits));
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
-}
-
-} // namespace
 
 void ${spec.functionName}(
     Scene& scene,
     ${spec.optionsType} options) {
     const std::vector<std::uint8_t> bytes =
         pal::read_binary_file(options.environment_url);
-    static constexpr std::array<std::uint8_t, 8> magic{
-        0x42, 0x42, 0x4c, 0x48, 0x44, 0x52, 0x31, 0x00};
-    if (
-        bytes.size() < 124 ||
-        !std::equal(magic.begin(), magic.end(), bytes.begin())) {
-        throw std::runtime_error("Invalid compiled ${label} environment package.");
-    }
-    const std::uint32_t width = ${prefix}_u32(bytes, 8);
-    const std::uint32_t mip_count = ${prefix}_u32(bytes, 12);
-    if (width == 0 || mip_count == 0) {
-        throw std::runtime_error("Compiled ${label} environment has invalid dimensions.");
-    }
 ${spec.beforeState}    EnvironmentState environment = scene.environment;
-${applyDefaults}    environment.has_irradiance = true;
-    for (std::size_t coefficient = 0; coefficient < 9; ++coefficient) {
-        environment.spherical_harmonics[coefficient] = Color3{
-            ${prefix}_f32(bytes, 16 + coefficient * 12),
-            ${prefix}_f32(bytes, 20 + coefficient * 12),
-            ${prefix}_f32(bytes, 24 + coefficient * 12),
-        };
-    }
-    environment.specular_width = width;
-    environment.specular_mip_count = mip_count;
-    environment.specular_rgba16f = true;
-    environment.specular_faces.clear();
-    environment.specular_faces.reserve(
-        static_cast<std::size_t>(mip_count) * 6);
-    std::size_t offset = 124;
-    for (std::uint32_t mip = 0; mip < mip_count; ++mip) {
-        const std::uint32_t size = std::max(width >> mip, 1u);
-        const std::size_t byte_size =
-            static_cast<std::size_t>(size) * size * 8;
-        for (std::uint32_t face = 0; face < 6; ++face) {
-            if (offset + byte_size > bytes.size()) {
-                throw std::runtime_error(
-                    "Compiled ${label} environment pixel data is truncated.");
-            }
-            TextureData data;
-            data.bytes.assign(
-                bytes.begin() + static_cast<std::ptrdiff_t>(offset),
-                bytes.begin() +
-                    static_cast<std::ptrdiff_t>(offset + byte_size));
-            environment.specular_faces.push_back(std::move(data));
-            offset += byte_size;
-        }
-    }
-    if (offset != bytes.size()) {
-        throw std::runtime_error(
-            "Compiled ${label} environment has trailing pixel data.");
-    }
+${applyDefaults}    read_environment_package(bytes, "${spec.label}", environment);
 ${spec.brdf}    scene.environment = std::move(environment);
     scene.state->environment_identity = next_scene_uniform_object_identity();
 ${spec.tail}}

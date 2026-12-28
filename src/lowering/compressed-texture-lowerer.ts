@@ -3,6 +3,7 @@
 import ts from "typescript";
 import { containsPinnedErrorMessage } from "./pinned-error.js";
 import { LoweredSource, LoweringContext } from "./context.js";
+import { snakeCase } from "../cpp-literals.js";
 import { compressedTextureFormat as layout } from "../compressed-texture-format.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { textureSamplerStateCpp } from "../pinned-address-modes.js";
@@ -949,11 +950,10 @@ CompressedTexture read_compressed_texture(
             )}
 #include <bblite/upstream/compressed_texture.hpp>
 
+#include <bblite/compressed_package.hpp>
 #include <bblite/pal.hpp>
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
+#include <utility>
 
 namespace bbl::upstream {
 namespace {
@@ -964,27 +964,24 @@ ${magic
     .join("\n")}
 };
 
-std::uint32_t read_u32(
-    std::span<const std::uint8_t> bytes,
-    std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("KTX: read past end of file");
-    }
-    return static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
-
-std::string hex(std::uint32_t value) {
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string text;
-    do {
-        text.insert(text.begin(), digits[value & 0xfu]);
-        value >>= 4;
-    } while (value != 0);
-    return "0x" + text;
-}
+constexpr CompressedPackageLayout package_layout{
+${(
+    [
+        "headerBytes",
+        "glFormat",
+        "width",
+        "height",
+        "mipCount",
+        "mipBytes",
+        "mipOffset",
+        "mipLength",
+        "mipWidth",
+        "mipHeight",
+    ] as const
+)
+    .map((field) => `    .${snakeCase(field)} = ${layout[field]},`)
+    .join("\n")}
+};
 
 } // namespace
 
@@ -1001,38 +998,11 @@ namespace {
 CompressedTexture parse_compressed_texture(
     std::shared_ptr<const void> owner,
     std::span<const std::uint8_t> bytes) {
-    CompressedTexture texture;
-    texture.storage = std::move(owner);
-    if (bytes.size() < ${layout.headerBytes} ||
-        !std::equal(package_magic.begin(), package_magic.end(), bytes.begin())) {
-        throw std::runtime_error("Compressed texture: invalid packaged header");
-    }
-    const auto gl_format = read_u32(bytes, ${layout.glFormat});
-    const auto* format = compressed_format_for_gl(gl_format);
-    if (!format) throw std::runtime_error("Compressed texture: unknown format " + hex(gl_format));
-    texture.format = format->gpu_format;
-    texture.width = read_u32(bytes, ${layout.width});
-    texture.height = read_u32(bytes, ${layout.height});
-    const auto levels = read_u32(bytes, ${layout.mipCount});
-    if (!levels || levels > (bytes.size() - ${layout.headerBytes}) / ${layout.mipBytes}) {
-        throw std::runtime_error("Compressed texture: invalid mip table");
-    }
-    const std::size_t table_end = ${layout.headerBytes} + static_cast<std::size_t>(levels) * ${layout.mipBytes};
-    texture.mips.reserve(levels);
-    for (std::uint32_t level = 0; level < levels; ++level) {
-        const std::size_t entry = ${layout.headerBytes} + static_cast<std::size_t>(level) * ${layout.mipBytes};
-        const auto offset = read_u32(bytes, entry + ${layout.mipOffset});
-        const auto length = read_u32(bytes, entry + ${layout.mipLength});
-        if (offset < table_end || offset > bytes.size() || length > bytes.size() - offset) {
-            throw std::runtime_error("Compressed texture: mip data exceeds payload");
-        }
-        texture.mips.push_back({read_u32(bytes, entry + ${layout.mipWidth}),
-            read_u32(bytes, entry + ${layout.mipHeight}),
-            bytes.subspan(offset, length), {}});
-        auto& mip = texture.mips.back();
+    return read_compressed_package(
+        std::move(owner), bytes, package_magic, package_layout, compressed_format_for_gl,
+        [](CompressedMipLevel& mip, const CompressedFormatInfo* format) {
 ${this.lowerMipCopy()}
-    }
-    return texture;
+        });
 }
 
 } // namespace

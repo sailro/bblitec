@@ -31,6 +31,7 @@ export function lowerExportGltf(context: LoweringContext): LoweredSource {
         ].join(", "),
     );
     const source = `// ${provenance}
+#include <bblite/little_endian.hpp>
 #include <bblite/pal_image.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
@@ -1222,13 +1223,6 @@ std::optional<std::size_t> export_node(ExportContext& ctx, NodeKey key, bool con
     return index;
 }
 
-void write_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xFFu));
-}
-
 } // namespace
 
 std::vector<std::uint8_t> export_scene_as_glb_bytes(Scene& scene) {
@@ -1353,14 +1347,14 @@ std::vector<std::uint8_t> export_scene_as_glb_bytes(Scene& scene) {
 
     std::vector<std::uint8_t> glb;
     glb.reserve(total_len);
-    write_u32_le(glb, kGlbMagic);
-    write_u32_le(glb, kGlbVersion);
-    write_u32_le(glb, total_len);
-    write_u32_le(glb, json_len);
-    write_u32_le(glb, kChunkJson);
+    append_u32_le(glb, kGlbMagic);
+    append_u32_le(glb, kGlbVersion);
+    append_u32_le(glb, total_len);
+    append_u32_le(glb, json_len);
+    append_u32_le(glb, kChunkJson);
     glb.insert(glb.end(), json_text.begin(), json_text.end());
-    write_u32_le(glb, bin_len);
-    write_u32_le(glb, kChunkBin);
+    append_u32_le(glb, bin_len);
+    append_u32_le(glb, kChunkBin);
     glb.insert(glb.end(), ctx.buffers.bin.begin(), ctx.buffers.bin.end());
     return glb;
 }

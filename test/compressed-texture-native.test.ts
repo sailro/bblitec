@@ -127,6 +127,7 @@ test(
             "compressed-copy-plans",
             `
 #include <bblite/upstream/compressed_texture.hpp>
+#include <bblite/compressed_package.hpp>
 #include <cassert>
 ${bodies.join("\n")}
 int main() {
