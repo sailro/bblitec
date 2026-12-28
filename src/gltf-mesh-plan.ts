@@ -1365,7 +1365,7 @@ export async function recordMeshPlan(
                 ? packSourceAnimationBindings(
                       recording.terminal,
                       meshes,
-                      nodeMap,
+                      nodes.length,
                       packer,
                   )
                 : null;
@@ -1381,7 +1381,7 @@ export async function recordMeshPlan(
                     nodeMap,
                 ),
                 meshes,
-                nodeMap,
+                nodes.length,
                 packer,
             );
         }

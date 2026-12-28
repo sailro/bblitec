@@ -8,8 +8,6 @@ import { pinnedModuleTextUrl } from "./pinned-shader-composer.js";
 import { transpileForBrowser } from "./typescript-transpile.js";
 
 export interface GltfAnimationBindings {
-    /** Source replay ordinals, which can differ from extraction's actual node ownership. */
-    nodeMeshes: Array<{ node: number; meshes: number[] }>;
     skeletons: Array<{
         meshes: number[];
         joints: number[];
@@ -17,12 +15,9 @@ export interface GltfAnimationBindings {
         invMeshWorld: number;
     }>;
     morphs: Array<{ meshes: number[]; node: number; count: number }>;
-    nodeTargets: Array<number | null>;
-    excludedNodes: number[];
 }
 
 interface SourceBindings {
-    nodeToMeshIndices: Map<number, number[]>;
     skeletons: Array<{
         jointNodes: number[];
         inverseBindMatrices: Float32Array;
@@ -41,8 +36,6 @@ interface SourceBindings {
             RecordedMeshDeformation["morphTargets"]
         >;
     }>;
-    nodeTargets: readonly (object | undefined)[];
-    excludedNodeIndices: Set<number>;
 }
 
 export interface SourceAnimationBindings {
@@ -185,7 +178,7 @@ export function gltfAnimationBindingsSourceUrl(
     }
     const source =
         `${sourceText}\nexport function __animationBindings(${names.join(", ")}) {\n${body}\n` +
-        "return {nodeToMeshIndices, skeletons, morphBindings, nodeTargets, excludedNodeIndices};\n}";
+        "return {skeletons, morphBindings};\n}";
     return pinnedModuleTextUrl(
         "loader-gltf/gltf-animation.js",
         transpileForBrowser(source, module),
@@ -196,12 +189,9 @@ export function gltfAnimationBindingsSourceUrl(
 export function packSourceAnimationBindings(
     result: SourceBindings,
     meshes: RecordedMeshDeformation[],
-    nodes: readonly (object | undefined)[],
+    nodeCount: number,
     packer: GltfGeometryPacker,
 ): GltfAnimationBindings {
-    const nodeIndices = new Map(
-        nodes.flatMap((node, index) => (node ? [[node, index] as const] : [])),
-    );
     const skeletonOwners = new Map<object, number[]>(),
         morphOwners = new Map<object, number[]>();
     meshes.forEach((mesh, index) => {
@@ -220,10 +210,6 @@ export function packSourceAnimationBindings(
         values.length === length &&
         values.every(Number.isFinite);
     const plan: GltfAnimationBindings = {
-        nodeMeshes: [...result.nodeToMeshIndices].map(([node, slots]) => ({
-            node,
-            meshes: slots,
-        })),
         skeletons: result.skeletons.map((binding) => {
             const owners = skeletonOwners.get(binding.runtimeSkeleton);
             if (
@@ -232,7 +218,7 @@ export function packSourceAnimationBindings(
                 binding.boneMatrices !== binding.runtimeSkeleton.boneMatrices ||
                 binding.boneCount !== binding.runtimeSkeleton.boneCount ||
                 binding.jointNodes.length !== binding.boneCount ||
-                !areGltfIndices(binding.jointNodes, nodes.length) ||
+                !areGltfIndices(binding.jointNodes, nodeCount) ||
                 !finiteFloat32(
                     binding.inverseBindMatrices,
                     binding.boneCount * 16,
@@ -270,21 +256,11 @@ export function packSourceAnimationBindings(
                 count: binding.targetCount,
             };
         }),
-        nodeTargets: Array.from(result.nodeTargets, (node) => {
-            if (node === undefined) return null;
-            const index = nodeIndices.get(node);
-            if (index === undefined)
-                throw new Error(
-                    "Unrepresented source animation node target identity.",
-                );
-            return index;
-        }),
-        excludedNodes: [...result.excludedNodeIndices],
     };
     return readAnimationBindings(
         plan,
         meshes.length,
-        nodes.length,
+        nodeCount,
         packer.accessors.length,
     );
 }
@@ -296,32 +272,8 @@ export function readAnimationBindings(
     accessorCount: number,
 ): GltfAnimationBindings {
     const plan = asObject(value);
-    if (
-        !plan ||
-        !Array.isArray(plan.nodeMeshes) ||
-        !Array.isArray(plan.skeletons) ||
-        !Array.isArray(plan.morphs) ||
-        !Array.isArray(plan.nodeTargets) ||
-        !plan.nodeTargets.every(
-            (node) =>
-                node === null ||
-                (asIndex(node) !== undefined && node < nodeCount),
-        ) ||
-        !areGltfIndices(plan.excludedNodes, nodeCount)
-    )
+    if (!plan || !Array.isArray(plan.skeletons) || !Array.isArray(plan.morphs))
         throw new Error("Invalid packaged glTF animation targets.");
-    const nodeMeshes = plan.nodeMeshes.map((value) => {
-        const entry = asObject(value),
-            node = asIndex(entry?.node);
-        if (
-            !entry ||
-            node === undefined ||
-            node >= nodeCount ||
-            !areGltfIndices(entry.meshes, Number.MAX_SAFE_INTEGER)
-        )
-            throw new Error("Invalid packaged glTF animation replay ordinals.");
-        return { node, meshes: entry.meshes };
-    });
     const skeletons = plan.skeletons.map((value) => {
         const entry = asObject(value),
             inverseBindMatrices = asIndex(entry?.inverseBindMatrices),
@@ -362,10 +314,7 @@ export function readAnimationBindings(
         return { meshes: entry.meshes, node, count };
     });
     return {
-        nodeMeshes,
         skeletons,
         morphs,
-        nodeTargets: plan.nodeTargets as Array<number | null>,
-        excludedNodes: plan.excludedNodes,
     };
 }

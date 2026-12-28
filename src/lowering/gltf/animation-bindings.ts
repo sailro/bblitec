@@ -13,11 +13,8 @@ struct GltfAnimationMorphBinding {
     std::size_t count = 0;
 };
 struct GltfAnimationBindingPlan {
-    std::vector<std::pair<std::size_t, std::vector<std::size_t>>> node_meshes;
     std::vector<GltfAnimationSkeletonBinding> skeletons;
     std::vector<GltfAnimationMorphBinding> morphs;
-    std::vector<std::size_t> node_targets;
-    std::vector<std::size_t> excluded_nodes;
 };
 template<class ReadMatrices>
 GltfAnimationBindingPlan read_gltf_animation_bindings(const ts::JsonValue& source,
@@ -36,11 +33,6 @@ GltfAnimationBindingPlan read_gltf_animation_bindings(const ts::JsonValue& sourc
         });
         return slots;
     };
-    required(source, "nodeMeshes").for_each_element([&](const ts::JsonValue& entry) {
-        const auto node = unsigned_value(required(entry, "node"));
-        if (node >= node_count) throw std::runtime_error("Invalid glTF animation replay node.");
-        result.node_meshes.emplace_back(node, indices(required(entry, "meshes"), std::numeric_limits<std::size_t>::max()));
-    });
     required(source, "skeletons").for_each_element([&](const ts::JsonValue& entry) {
         GltfAnimationSkeletonBinding binding;
         binding.meshes = indices(required(entry, "meshes"), mesh_count);
@@ -54,12 +46,6 @@ GltfAnimationBindingPlan read_gltf_animation_bindings(const ts::JsonValue& sourc
         if (node >= node_count) throw std::runtime_error("Invalid glTF animation morph node.");
         result.morphs.push_back({indices(required(entry, "meshes"), mesh_count), node, unsigned_value(required(entry, "count"))});
     });
-    required(source, "nodeTargets").for_each_element([&](const ts::JsonValue& value) {
-        const auto node = value.is_null() ? std::numeric_limits<std::size_t>::max() : unsigned_value(value);
-        if (!value.is_null() && node >= node_count) throw std::runtime_error("Invalid glTF animation node target.");
-        result.node_targets.push_back(node);
-    });
-    result.excluded_nodes = indices(required(source, "excludedNodes"), node_count);
     return result;
 }
 `;
