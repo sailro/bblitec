@@ -144,6 +144,8 @@ import {
 } from "../compiler/values/model.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
+    bagOptions,
+    optionCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
     BENT_NORMALS_ORDER_REFUSAL,
@@ -414,13 +416,17 @@ function collectFogDensityChoices(
     return [{ shader: null, uniformFloatCount: 0 }];
 }
 
-/** The C++ number of an options field `read` finds, or a fallback's where the options hold none. */
-const optionalNumbers =
-    (read: (field: string) => SpelledField | undefined) =>
-    (field: string, fallback: string): string => {
-        const held = read(field);
-        return held ? spelledNumber(held, field) : fallback;
-    };
+/** A frame-graph task's `name` option as a `std::string`, or the pin's default. */
+function taskNameCpp(
+    bag: SpelledField,
+    operation: string,
+    absent: string,
+): string {
+    return bagOptions(bag, operation).text(
+        "name",
+        `std::string(${stringLiteral(absent)})`,
+    );
+}
 
 function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
     return filter === "esm"
@@ -446,8 +452,7 @@ function fogVariantSelectorCpp(
                 `if (r == ${v.ray ? "true" : "false"} && t == ${v.temporal ? "true" : "false"} && s == ${shadowFilterIndex(v.shadow)}u && d == ${v.densityIndex} && hv == ${v.hasVolumes ? "true" : "false"}) return ${v.programId}u;`,
         )
         .join(" ");
-    const fallback = variants[0]?.programId ?? 0;
-    return `[&](bool r, bool t, std::uint32_t s, int d, bool hv) -> std::uint32_t { ${cases} return ${fallback}u; }(${rayCpp}, ${temporalCpp}, ${shadowIdxCpp}, ${densityIdxCpp}, ${hasVolumesCpp})`;
+    return `[&](bool r, bool t, std::uint32_t s, int d, bool hv) -> std::uint32_t { ${cases} throw std::runtime_error("No volumetric fog shader is composed for the options and the sun's shadow this fog has."); }(${rayCpp}, ${temporalCpp}, ${shadowIdxCpp}, ${densityIdxCpp}, ${hasVolumesCpp})`;
 }
 
 /**
@@ -494,6 +499,10 @@ const isNumber = (value: GenerationValue): value is number =>
     typeof value === "number";
 const isBoolean = (value: GenerationValue): value is boolean =>
     typeof value === "boolean";
+const isOneOf =
+    <const T extends string>(...choices: readonly T[]) =>
+    (value: GenerationValue): value is T =>
+        (choices as readonly GenerationValue[]).includes(value);
 const isStringList = (
     value: GenerationValue,
 ): value is readonly string[] & GenerationValue =>
@@ -1931,12 +1940,12 @@ export function reachRenderOperation(
                     preparedKey(name, typed, argument(call, 3) !== undefined),
                     (_engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const offset = argument(call, 3)
-                            ? (at(3).number?.() ??
-                              at(3).fail(
-                                  "A storage buffer update's byte offset is a number here.",
-                              ))
-                            : "0.0";
+                        const offset = optionCpp(
+                            operands[3],
+                            "number",
+                            "0.0",
+                            "A storage buffer update's byte offset",
+                        );
                         const boxed =
                             at(2).boxed?.() ??
                             at(2).fail("Storage data is held as a value here.");
@@ -2679,13 +2688,10 @@ export function reachRenderOperation(
                     preparedKey(name, "file"),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const level = at(2).field?.("level");
                         return spellEngineOperation(reached, engine, [
                             at(0).cpp,
                             spellTexture(at(1).cpp),
-                            level
-                                ? `static_cast<float>(${spelledNumber(level, "A lightmap's level")})`
-                                : "1.0f",
+                            `static_cast<float>(${optionCpp(at(2).field?.("level"), "number", "1.0", "A lightmap's level")})`,
                         ]);
                     },
                     { textureStorage: "file" },
@@ -3873,13 +3879,12 @@ export function reachRenderOperation(
                             table && url
                                 ? `(bbl::js::is_object_url(${url}) ? ${contentPath} : ${packagedAssetLookupCpp(table, url)})`
                                 : contentPath;
-                        const srgb = argument(call, 2)
-                            ? (at(2).boolean?.() ??
-                              refuse(
-                                  call.node,
-                                  "loadKtx2Texture2D's srgb is a boolean here.",
-                              ))
-                            : "false";
+                        const srgb = optionCpp(
+                            operands[2],
+                            "boolean",
+                            "false",
+                            "loadKtx2Texture2D's srgb",
+                        );
                         return realmLoadCpp(
                             `bbl::pal::load_realm_ktx2_texture(${engine}, ${path}, ${srgb})`,
                         );
@@ -4592,16 +4597,10 @@ export function reachRenderOperation(
             return undefined;
         }
         case "prefilterCubeTexture": {
-            const opts = argument(call, 2);
-            const gammaField = opts && objectField(opts, "gammaSpace");
-            const gammaValue = gammaField
-                ? generationValue(gammaField)
-                : undefined;
-            const gammaSpace = gammaValue === false ? "false" : "true";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, gammaSpace),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const cube = at(1);
@@ -4612,6 +4611,12 @@ export function reachRenderOperation(
                                   cube.fail(
                                       "prefilterCubeTexture requires a CubeTexture.",
                                   ));
+                        const gammaSpace = operands[2]
+                            ? bagOptions(operands[2], name).boolean(
+                                  "gammaSpace",
+                                  "true",
+                              )
+                            : "true";
                         return `bbl::prefilter_cube_texture(${engine}, ${cubeCpp}, ${gammaSpace})`;
                     },
                     { features: ["texture:prefilter-cube"] },
@@ -4620,35 +4625,16 @@ export function reachRenderOperation(
             return undefined;
         }
         case "createDepthPyramid": {
-            const opts =
-                argument(call, 1) ??
-                refuse(call.node, "createDepthPyramid takes its options.");
-            const reduceField = objectField(opts, "reduce");
-            const reduceValue = reduceField
-                ? generationValue(reduceField)
-                : "max";
-            const reduceCpp =
-                reduceValue === "nearestFarthest"
-                    ? "bbl::DepthPyramidReduce::nearest_farthest"
-                    : reduceValue === "min"
-                      ? "bbl::DepthPyramidReduce::min"
-                      : "bbl::DepthPyramidReduce::max";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, reduceCpp),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
-                        const bag = at(1);
-                        const wf = bag.field?.("width");
-                        const hf = bag.field?.("height");
-                        const w = wf
-                            ? `static_cast<std::uint32_t>(std::max(1.0, ${spelledNumber(wf, "width")}))`
-                            : "1u";
-                        const h = hf
-                            ? `static_cast<std::uint32_t>(std::max(1.0, ${spelledNumber(hf, "height")}))`
-                            : "1u";
-                        return `bbl::create_depth_pyramid(${engine}, ${w}, ${h}, ${reduceCpp})`;
+                        const options = bagOptions(at(1), name);
+                        const size = (field: "width" | "height"): string =>
+                            `static_cast<std::uint32_t>(std::max(1.0, ${options.number(field, "1.0")}))`;
+                        return `bbl::create_depth_pyramid(${engine}, ${size("width")}, ${size("height")}, bbl::depth_pyramid_reduce(${options.text("reduce", 'std::string("max")')}))`;
                     },
                     { features: ["renderer:depth-pyramid"] },
                 ),
@@ -4656,20 +4642,12 @@ export function reachRenderOperation(
             return undefined;
         }
         case "createDepthPyramidTask": {
-            const opts =
-                argument(call, 2) ??
-                refuse(call.node, "createDepthPyramidTask takes its options.");
             for (const feature of frameGraphTaskFeatures(true))
                 reachFeature(state, feature, call.node);
-            const nameField = objectField(opts, "name");
-            const taskName =
-                nameField && typeof generationValue(nameField) === "string"
-                    ? (generationValue(nameField) as string)
-                    : "depth-pyramid";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const scene = at(1).cpp;
@@ -4682,18 +4660,16 @@ export function reachRenderOperation(
                                   bag.fail(
                                       "createDepthPyramidTask requires pyramid.",
                                   ));
-                        const srcField = bag.field?.("source");
-                        const srcBoxed = srcField?.boxed?.();
-                        if (!srcBoxed)
+                        const source =
+                            bag.field?.("source")?.boxed?.() ??
                             bag.fail(
                                 "createDepthPyramidTask requires source callback.",
                             );
-                        const resolvedSource = renderTextureValueCpp(
-                            `bbl::ir::call(${srcBoxed}, bbl::ir::Value(), {})`,
-                        );
+                        // Each frame reads the source it builds from (`read_depth_pyramid_sources`).
+                        const readSource = `bbl::js::make_closure(std::tuple<bbl::ir::Value>{${source}}, [](auto& held) -> std::optional<bbl::RenderTextureRef> { return ${optionalRenderTextureValueCpp("bbl::ir::call(std::get<0>(held), bbl::ir::Value(), {})")}; })`;
                         return (
                             `bbl::create_depth_pyramid_task(${engine}, ${scene}, ` +
-                            `bbl::DepthPyramidTaskOptions{${stringLiteral(taskName)}, ${pyrCpp}, ${resolvedSource}})`
+                            `bbl::DepthPyramidTaskOptions{${taskNameCpp(bag, name, "depth-pyramid")}, ${pyrCpp}, ${readSource}, {}})`
                         );
                     },
                     { features: ["renderer:depth-pyramid"] },
@@ -4734,15 +4710,10 @@ export function reachRenderOperation(
                     "createScreenSpaceReflectionTask reflectivityTexture",
                     { sampling: "color" },
                 );
-            const nameField = objectField(opts, "name");
-            const taskName =
-                nameField && typeof generationValue(nameField) === "string"
-                    ? (generationValue(nameField) as string)
-                    : "screen-space-reflections";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
@@ -4763,9 +4734,7 @@ export function reachRenderOperation(
                                 `createScreenSpaceReflectionTask ${field} is not a render texture.`,
                             );
                         };
-                        const optNum = optionalNumbers((field) =>
-                            bag.field?.(field),
-                        );
+                        const { number: optNum } = bagOptions(bag, name);
                         const pyrField = bag.field?.("depthPyramid");
                         const pyrCpp =
                             pyrField?.handle === "depth-pyramid"
@@ -4783,14 +4752,10 @@ export function reachRenderOperation(
                                       "createScreenSpaceReflectionTask requires camera.",
                                   ));
                         const maxRoughness = optNum("maxRoughness", "0.6");
-                        const roughnessFadeStart = bag.field?.(
+                        const roughnessFadeStart = optNum(
                             "roughnessFadeStart",
-                        )
-                            ? spelledNumber(
-                                  bag.field("roughnessFadeStart")!,
-                                  "roughnessFadeStart",
-                              )
-                            : `std::min(0.4, ${maxRoughness})`;
+                            `std::min(0.4, ${maxRoughness})`,
+                        );
                         let envCubeCpp = "bbl::CubeTextureHandle{}";
                         let useSceneEnvCpp = "false";
                         const ef = bag.field?.("environment");
@@ -4809,7 +4774,7 @@ export function reachRenderOperation(
                         }
                         return (
                             `bbl::create_ssr_task(${engine}, ${scene}, bbl::SsrTaskOptions{` +
-                            `${stringLiteral(taskName)}, ${texCpp("sourceTexture")}, ` +
+                            `${taskNameCpp(bag, name, "screen-space-reflections")}, ${texCpp("sourceTexture")}, ` +
                             `${pyrCpp}, ${texCpp("normalTexture")}, ${texCpp("reflectivityTexture")}, ` +
                             `${camCpp}, bbl::RenderTargetHandle{}, true, ` +
                             `${optNum("maxDistance", "100.0")}, ` +
@@ -4843,20 +4808,23 @@ export function reachRenderOperation(
                 );
             for (const feature of frameGraphTaskFeatures(true))
                 reachFeature(state, feature, call.node);
-            const nameField = objectField(opts, "name");
-            const taskName =
-                nameField && typeof generationValue(nameField) === "string"
-                    ? (generationValue(nameField) as string)
-                    : "generate-mipmaps";
             const filterField = objectField(opts, "filter");
             const tentFilter =
                 filterField !== undefined &&
-                engineConstantName(filterField) === "tentMipmapFilter";
+                generationValue(filterField) !== undefined;
+            if (
+                tentFilter &&
+                engineConstantName(filterField) !== "tentMipmapFilter"
+            )
+                refuse(
+                    filterField.node,
+                    "createGenerateMipMapsTask's filter is tentMipmapFilter or omitted here.",
+                );
             if (filterField) state.consumedOptions.add(filterField);
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName, tentFilter),
+                    preparedKey(name, tentFilter),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
@@ -4871,7 +4839,7 @@ export function reachRenderOperation(
                                   ));
                         return (
                             `bbl::create_generate_mipmaps_task(${engine}, ${scene}, ` +
-                            `bbl::GenerateMipMapsTaskOptions{${stringLiteral(taskName)}, ${targetCpp}, ${tentFilter ? "true" : "false"}})`
+                            `bbl::GenerateMipMapsTaskOptions{${taskNameCpp(bag, name, "generate-mipmaps")}, ${targetCpp}, ${tentFilter ? "true" : "false"}})`
                         );
                     },
                     { features: ["renderer:ssr"] },
@@ -4904,15 +4872,10 @@ export function reachRenderOperation(
                     "createScreenSpaceReflectionCompositeTask specularTexture",
                     { sampling: "color" },
                 );
-            const nameField = objectField(opts, "name");
-            const taskName =
-                nameField && typeof generationValue(nameField) === "string"
-                    ? (generationValue(nameField) as string)
-                    : "screen-space-reflection-composite";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
@@ -4946,14 +4909,14 @@ export function reachRenderOperation(
                             ? texCpp("colorTexture")
                             : `${recordAt(`${engine}.frame_tasks`, reflCpp)}.ssr.source_texture`;
                         const specCpp = texCpp("specularTexture");
-                        const strengthField = bag.field?.("strength");
-                        const strengthCpp = strengthField
-                            ? spelledNumber(strengthField, "strength")
-                            : "1.0";
+                        const strengthCpp = bagOptions(bag, name).number(
+                            "strength",
+                            "1.0",
+                        );
                         return (
                             `bbl::create_ssr_composite_task(${engine}, ${scene}, [&]() { ` +
                             `bbl::SsrCompositeTaskOptions o; ` +
-                            `o.name = ${stringLiteral(taskName)}; ` +
+                            `o.name = ${taskNameCpp(bag, name, "screen-space-reflection-composite")}; ` +
                             `o.reflections_task = ${reflCpp}; ` +
                             `o.color_texture = ${colorCpp}; ` +
                             `o.specular_texture = ${specCpp}; ` +
@@ -5081,6 +5044,10 @@ export function reachRenderOperation(
                     sunShadowChoices = [sunShadowType];
                 }
             }
+            const sunIdentity =
+                sunReached?.kind === "light"
+                    ? sunReached.value.lightIdentity
+                    : undefined;
             const builder: VolumetricFogReachBuilder = {
                 programId: -1,
                 depthMapping,
@@ -5090,10 +5057,11 @@ export function reachRenderOperation(
                 densityUniformFloatCount,
                 densitySampleExpression: null,
                 sunShadowType,
-                ...(sunReached?.kind === "light" &&
-                sunReached.value.lightIdentity
-                    ? { sunIdentity: sunReached.value.lightIdentity }
-                    : {}),
+                ...(sunIdentity
+                    ? { sunIdentity }
+                    : sunField && generationValue(sunField) !== undefined
+                      ? { sunUnknown: true as const }
+                      : {}),
                 selfShadow: false,
                 farField: false,
                 shadowControls: false,
@@ -5149,21 +5117,11 @@ export function reachRenderOperation(
                                     `bbl::ir::truthy(${bag.arms.condition.boxed?.() ?? bag.arms.condition.cpp})`;
                                 return `(${cond} ? ${spellArm(bag.arms.then)} : ${spellArm(bag.arms.otherwise)})`;
                             }
-                            const getField = (field: string) =>
-                                bag.field?.(field);
-                            const optNum = optionalNumbers(getField);
-                            const optBool = (
-                                field: string,
-                                fallback: string,
-                            ) => {
-                                const f = getField(field);
-                                return f
-                                    ? (f.boolean?.() ??
-                                          f.fail(
-                                              `enableVolumetricFog ${field} must be boolean.`,
-                                          ))
-                                    : fallback;
-                            };
+                            const {
+                                field: getField,
+                                number: optNum,
+                                boolean: optBool,
+                            } = bagOptions(bag, name);
                             const optColor3 = (
                                 field: string,
                                 fallback: string,
@@ -5218,7 +5176,7 @@ export function reachRenderOperation(
                                     `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
                                     `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
                                     `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
-                                    `o.max_distance = ${optNum("maxDistance", "100.0")}; ` +
+                                    `o.max_distance = ${optNum("maxDistance", `bbl::default_volumetric_fog_distance(${engine}, ${scene})`)}; ` +
                                     `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
                                     `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
                                     `o.depth_mapping_kind = ${dmKindCpp}; ` +
@@ -5282,7 +5240,7 @@ export function reachRenderOperation(
                                 `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
                                 `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
                                 `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
-                                `o.max_distance = ${optNum("maxDistance", "100.0")}; ` +
+                                `o.max_distance = ${optNum("maxDistance", `bbl::default_volumetric_fog_distance(${engine}, ${scene})`)}; ` +
                                 `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
                                 `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
                                 `o.depth_mapping_kind = ${dmKindCpp}; ` +
@@ -5389,9 +5347,7 @@ export function reachRenderOperation(
                         }
                         const ufcField =
                             fieldOperand?.field?.("uniformFloatCount");
-                        const ufcCpp = ufcField
-                            ? `static_cast<std::uint32_t>(${spelledNumber(ufcField, "uniformFloatCount")})`
-                            : `${uniformFloatCount}u`;
+                        const ufcCpp = `static_cast<std::uint32_t>(${optionCpp(ufcField, "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`;
                         return isColor
                             ? `bbl::enable_volumetric_fog_color_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`
                             : `bbl::enable_volumetric_fog_emission_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`;
@@ -5418,20 +5374,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const darkF = bag?.field?.("shadowDarkening");
-                        const hardF = bag?.field?.("shadowHardness");
-                        const intF = bag?.field?.("shadowedRayIntensity");
-                        const darkCpp = darkF
-                            ? spelledNumber(darkF, "shadowDarkening")
-                            : "0.0";
-                        const hardCpp = hardF
-                            ? spelledNumber(hardF, "shadowHardness")
-                            : "0.0";
-                        const intCpp = intF
-                            ? spelledNumber(intF, "shadowedRayIntensity")
-                            : "1.0";
-                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${darkCpp}, ${hardCpp}, ${intCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${number("shadowDarkening", "0.0")}, ${number("shadowHardness", "0.0")}, ${number("shadowedRayIntensity", "1.0")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5467,12 +5411,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const intensityField = bag?.field?.("intensity");
-                        const intensityCpp = intensityField
-                            ? spelledNumber(intensityField, "intensity")
-                            : "1.0";
-                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${intensityCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${number("intensity", "1.0")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5496,16 +5436,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const maxOpField = bag?.field?.("maxOpacity");
-                        const skyDistField = bag?.field?.("skyDistance");
-                        const maxOpCpp = maxOpField
-                            ? spelledNumber(maxOpField, "maxOpacity")
-                            : "1.0";
-                        const skyDistCpp = skyDistField
-                            ? spelledNumber(skyDistField, "skyDistance")
-                            : "std::numeric_limits<double>::infinity()";
-                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${maxOpCpp}, ${skyDistCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${number("maxOpacity", "1.0")}, ${number("skyDistance", "std::numeric_limits<double>::infinity()")})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5544,27 +5476,8 @@ export function reachRenderOperation(
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const resField = bag?.field?.("resolution");
-                        const extField = bag?.field?.("extent");
-                        const strField = bag?.field?.("strength");
-                        const surfField = bag?.field?.("surfaces");
-                        const resCpp = resField
-                            ? `static_cast<std::uint32_t>(${spelledNumber(resField, "resolution")})`
-                            : "64u";
-                        const extCpp = extField
-                            ? spelledNumber(extField, "extent")
-                            : "40.0";
-                        const strCpp = strField
-                            ? spelledNumber(strField, "strength")
-                            : "1.0";
-                        const surfCpp = surfField
-                            ? (surfField.boolean?.() ??
-                              (surfField.boxed
-                                  ? `bbl::ir::truthy(${surfField.boxed()})`
-                                  : surfField.cpp))
-                            : "false";
-                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${resCpp}, ${extCpp}, ${strCpp}, ${surfCpp})`;
+                        const { number } = bagOptions(operands[1], name);
+                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, static_cast<std::uint32_t>(${number("resolution", "64.0")}), ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
                     },
                     {
                         features: ["renderer:volumetric-fog"],
@@ -5579,9 +5492,7 @@ export function reachRenderOperation(
                 preparedCall(preparedKey(name), (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const bag = at(0);
-                    const optNum = optionalNumbers((field) =>
-                        bag.field?.(field),
-                    );
+                    const { number: optNum } = bagOptions(bag, name);
                     return (
                         `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
                         `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
@@ -5705,27 +5616,11 @@ export function reachRenderOperation(
                                 `return o; }())`
                             );
                         }
-                        const optStr = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f
-                                ? (f.text?.() ??
-                                      f.fail(
-                                          `createFogVolume ${field} must be a string.`,
-                                      ))
-                                : fallback;
-                        };
-                        const optNum = optionalNumbers((field) =>
-                            bag.field?.(field),
-                        );
-                        const optBool = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f
-                                ? (f.boolean?.() ??
-                                      f.fail(
-                                          `createFogVolume ${field} must be boolean.`,
-                                      ))
-                                : fallback;
-                        };
+                        const {
+                            number: optNum,
+                            boolean: optBool,
+                            text: optStr,
+                        } = bagOptions(bag, name);
                         const optVec3 = (
                             field: string,
                             fallback: string,
@@ -5744,27 +5639,16 @@ export function reachRenderOperation(
                                 ),
                             ).join(", ")}}`;
                         };
-                        const maxD = bag.field?.("maxDensity");
                         const densityCpp = optNum("density", "0.0");
-                        const maxDensityCpp = maxD
-                            ? spelledNumber(maxD, "maxDensity")
-                            : densityCpp;
+                        const maxDensityCpp = optNum("maxDensity", densityCpp);
                         const fadeField = bag.field?.("distanceFade");
                         const fadeCpp = fadeField
                             ? `bbl::set_fog_volume_options_distance_fade(o, ${fadeField.cpp});`
                             : "";
                         const boundsField = bag.field?.("bounds");
-                        let boundsCpp = "";
-                        if (boundsField) {
-                            const minF = boundsField.field?.("min");
-                            const maxF = boundsField.field?.("max");
-                            if (minF && maxF) {
-                                boundsCpp =
-                                    `o.has_bounds = true; ` +
-                                    `o.bounds_min = bbl::Vec3{${runtimeColor3Lanes(minF, () => minF.fail("FogVolume bounds.min must be a 3-tuple.")).join(", ")}}; ` +
-                                    `o.bounds_max = bbl::Vec3{${runtimeColor3Lanes(maxF, () => maxF.fail("FogVolume bounds.max must be a 3-tuple.")).join(", ")}};`;
-                            }
-                        }
+                        const boundsCpp = boundsField
+                            ? `bbl::set_fog_volume_options_bounds(o, ${boundsField.boxed?.() ?? boundsField.cpp});`
+                            : "";
                         const maskBag = bag.field?.("densityMask");
                         let maskCpp = "";
                         if (maskBag) {
@@ -5967,21 +5851,26 @@ export function reachRenderOperation(
                         `enableVolumetricFogLights does not support light kind '${kind ?? "unknown"}'.`,
                     );
                 }
-                const falloffField = objectField(el.value, "falloff");
-                const falloffVal =
-                    falloffField && generationValue(falloffField);
                 const falloff =
-                    falloffVal === "physical" ? "physical" : "standard";
+                    fogField(
+                        state,
+                        el.value,
+                        "falloff",
+                        isOneOf("standard", "physical"),
+                        "enableVolumetricFogLights entry.falloff",
+                        "'standard' or 'physical'",
+                    ) ?? "standard";
                 const sgIndex =
                     lightReached.value.lightIdentity?.shadowGeneratorIndex;
-                const shadowsField = objectField(el.value, "shadows");
-                const shadowsVal = shadowsField
-                    ? generationValue(shadowsField)
-                    : undefined;
                 const shadowsEnabled =
-                    typeof shadowsVal === "boolean"
-                        ? shadowsVal
-                        : sgIndex !== undefined;
+                    fogField(
+                        state,
+                        el.value,
+                        "shadows",
+                        isBoolean,
+                        "enableVolumetricFogLights entry.shadows",
+                        "boolean",
+                    ) ?? sgIndex !== undefined;
                 const shadowType: "none" | "esm" | "pcf" | "csm" =
                     shadowsEnabled && sgIndex !== undefined
                         ? state.sceneManifest.shadowGeneratorFilter(sgIndex)
@@ -6049,10 +5938,17 @@ export function reachRenderOperation(
                 );
             }
             const optsArg = argument(call, 2);
-            const falloffField = optsArg && objectField(optsArg, "falloff");
-            const falloffVal = falloffField && generationValue(falloffField);
-            const falloff: "gltf" | "standard" =
-                falloffVal === "standard" ? "standard" : "gltf";
+            const falloff =
+                (optsArg &&
+                    fogField(
+                        state,
+                        optsArg,
+                        "falloff",
+                        isOneOf("gltf", "standard"),
+                        "enableVolumetricFogClusteredLights falloff",
+                        "'gltf' or 'standard'",
+                    )) ??
+                "gltf";
             fogArg.builder.clusteredLights = {
                 hasSpots: containerArg.state.hasSpots,
                 falloff,
@@ -6065,10 +5961,11 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
                         const containerCpp = at(1).cpp;
-                        const optsOp = operands[2];
-                        const rsField = optsOp?.field?.("radianceScale");
-                        const rsCpp = rsField
-                            ? spelledNumber(rsField, "radianceScale")
+                        const rsCpp = operands[2]
+                            ? bagOptions(operands[2], name).number(
+                                  "radianceScale",
+                                  "1.0",
+                              )
                             : "1.0";
                         return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
                     },
@@ -6128,15 +6025,10 @@ export function reachRenderOperation(
                     srcField,
                     "createMsaaResolveTask sourceTexture",
                 );
-            const nameField = objectField(opts, "name");
-            const taskName =
-                nameField && typeof generationValue(nameField) === "string"
-                    ? (generationValue(nameField) as string)
-                    : "msaa-resolve";
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, taskName),
+                    preparedKey(name),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
@@ -6149,24 +6041,14 @@ export function reachRenderOperation(
                                   bag.fail(
                                       "createMsaaResolveTask requires sourceTexture.",
                                   ));
-                        const nameF = bag.field?.("name");
-                        const nameCpp = nameF
-                            ? (nameF.text?.() ??
-                              (nameF.boxed
-                                  ? `bbl::ir::to_string(${nameF.boxed()})`
-                                  : stringLiteral(taskName)))
-                            : stringLiteral(taskName);
-                        const depthF = bag.field?.("depth");
-                        const depthCpp = depthF
-                            ? (depthF.boolean?.() ??
-                              (depthF.boxed
-                                  ? `bbl::ir::truthy(${depthF.boxed()})`
-                                  : depthF.cpp))
-                            : "false";
+                        const depthCpp = bagOptions(bag, name).boolean(
+                            "depth",
+                            "false",
+                        );
                         return (
                             `bbl::create_msaa_resolve_task(${engine}, ${scene}, [&]() { ` +
                             `bbl::MsaaResolveTaskOptions o; ` +
-                            `o.name = ${nameCpp}; ` +
+                            `o.name = ${taskNameCpp(bag, name, "msaa-resolve")}; ` +
                             `o.source_texture = ${srcCpp}; ` +
                             `o.resolve_depth = ${depthCpp}; ` +
                             `return o; }())`
@@ -6193,16 +6075,13 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
                         const bag = operands[1];
-                        const nameF = bag?.field?.("name");
-                        const nameCpp = nameF
-                            ? (nameF.text?.() ??
-                              (nameF.boxed
-                                  ? `bbl::ir::to_string(${nameF.boxed()})`
-                                  : stringLiteral("volumetric-fog-dust")))
+                        const nameCpp = bag
+                            ? taskNameCpp(bag, name, "volumetric-fog-dust")
                             : stringLiteral("volumetric-fog-dust");
-                        const optNum = optionalNumbers((field) =>
-                            bag?.field?.(field),
-                        );
+                        const optNum = (field: string, absent: string) =>
+                            bag
+                                ? bagOptions(bag, name).number(field, absent)
+                                : absent;
                         const driftF = bag?.field?.("drift");
                         const driftCpp = driftF
                             ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +

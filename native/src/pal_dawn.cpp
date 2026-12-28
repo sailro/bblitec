@@ -4058,19 +4058,22 @@ public:
 #endif
 #if BBLITE_HAS_DEPTH_PYRAMID
                         if (task.kind == FrameTaskKind::depth_pyramid) {
+                            if (!task.depth_pyramid.source) {
+                                timing_sequence.passless();
+                                continue;
+                            }
+                            const RenderTextureRef source = *task.depth_pyramid.source;
                             WGPUTextureView depth_v = nullptr;
                             std::uint32_t dw = width;
                             std::uint32_t dh = height;
-                            if (task.depth_pyramid.source.source ==
-                                RenderTextureSource::render_target) {
+                            if (source.source == RenderTextureSource::render_target) {
                                 const DawnRenderTarget& rt = pal::resolve_gpu_target(
-                                    engine, state.render_targets, task.depth_pyramid.source.target,
-                                    target_user);
+                                    engine, state.render_targets, source.target, target_user);
                                 depth_v = rt.depth_sampled_view;
                                 dw = rt.width;
                                 dh = rt.height;
                             } else {
-                                depth_v = task_depth_view(task.depth_pyramid.source);
+                                depth_v = task_depth_view(source);
                             }
                             record_depth_pyramid_task(state, engine, handle, encoder, depth_v, dw,
                                                       dh, timing_sequence);

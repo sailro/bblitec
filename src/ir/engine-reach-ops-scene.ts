@@ -131,6 +131,7 @@ import {
     gltfRealmLoadCpp,
     madeMaterialFacts,
     nullablePhysicsFieldCpp,
+    optionCpp,
     PHYSICS_CHILD_PLACEMENT_REFUSAL,
     PHYSICS_CONSTRAINT_LIMIT,
     PHYSICS_CONSTRAINT_OPTIONS,
@@ -168,7 +169,6 @@ import {
 import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import {
-    nullablePhysicsLaneCpp,
     physicsShapeParametersCpp,
     SHAPE_PARAMETERS,
 } from "../physics-shape-parameters.js";
@@ -669,11 +669,11 @@ function textRenderableOptionsCpp(
             );
         } else if (name === "opacity" || name === "order")
             statements.push(
-                `options.${name} = ${field.number?.() ?? fail(value.node, `Text renderable ${name} is a number.`)};`,
+                `options.${name} = ${optionCpp(field, "number", `options.${name}`, `Text renderable ${name}`)};`,
             );
         else if (name === "ignoreDepth")
             statements.push(
-                `options.ignore_depth = ${field.boolean?.() ?? fail(value.node, "Text renderable ignoreDepth is a boolean.")};`,
+                `options.ignore_depth = ${optionCpp(field, "boolean", "options.ignore_depth", "Text renderable ignoreDepth")};`,
             );
         else
             fail(
@@ -726,15 +726,9 @@ function checkVectorLiteral(options: IrExpression, name: string): void {
 
 /** `createPhysicsAggregate`'s options at run time (`physicsAggregateOptionsCpp`). */
 function physicsAggregateOptionsFromBag(bag: SpelledField): string {
-    const number = (name: string) => {
-        const field = bag.field?.(name);
-        return nullablePhysicsLaneCpp(
-            "number",
-            field && spelledNumber(field, name),
-        );
-    };
+    const number = (name: string) =>
+        nullablePhysicsFieldCpp(bag.field?.(name), "number", name);
     const mass = bag.field?.("mass");
-    const asleep = bag.field?.("startAsleep");
     // A shape the program built (`createPhysicsShape`), which the
     // aggregate's body takes instead of one from its geometry.
     const shape = bag.field?.("shape");
@@ -748,10 +742,12 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
         restitution: number("restitution"),
         ...(shape ? { shape: shape.cpp } : {}),
         geometry: physicsGeometryLanes(bag),
-        startAsleep: asleep
-            ? (asleep.boolean?.() ??
-              asleep.fail("startAsleep is a boolean here."))
-            : "false",
+        startAsleep: optionCpp(
+            bag.field?.("startAsleep"),
+            "boolean",
+            "false",
+            "startAsleep",
+        ),
     });
 }
 
@@ -1958,18 +1954,14 @@ export function operation(
                         const at = spelledOperand(call, name, operands);
                         const field = (key: string) =>
                             options ? at(2).field?.(key) : undefined;
-                        const number = (key: string): string => {
-                            const value = field(key);
-                            return value
-                                ? (value.number?.() ??
-                                      value.fail(
-                                          SPRITE_ATLAS_FROM_FRAMES.refusals.numeric(
-                                              key,
-                                          ),
-                                      ))
-                                : "std::nullopt";
-                        };
-                        const premultiplied = field("premultipliedAlpha");
+                        const number = (key: string): string =>
+                            optionCpp(
+                                field(key),
+                                "number",
+                                "std::optional<double>{}",
+                                key,
+                                (value) => `std::optional<double>{${value}}`,
+                            );
                         const capacity = field("capacityPx")?.lanes?.(2);
                         const list =
                             at(1).boxed?.() ??
@@ -2018,13 +2010,14 @@ export function operation(
                                         typeof sampling === "string"
                                             ? `std::string(${stringLiteral(sampling)})`
                                             : "std::nullopt",
-                                    premultiplied: premultiplied
-                                        ? (premultiplied.boolean?.() ??
-                                          premultiplied.fail(
-                                              SPRITE_ATLAS_FROM_FRAMES.refusals
-                                                  .premultiplied,
-                                          ))
-                                        : "std::nullopt",
+                                    premultiplied: optionCpp(
+                                        field("premultipliedAlpha"),
+                                        "boolean",
+                                        "std::optional<bool>{}",
+                                        "premultipliedAlpha",
+                                        (value) =>
+                                            `std::optional<bool>{${value}}`,
+                                    ),
                                     capacity: capacity
                                         ? SPRITE_ATLAS_FROM_FRAMES.capacityCpp([
                                               capacity[0]!,
@@ -3122,18 +3115,14 @@ export function operation(
                         POLYHEDRON.cpp(
                             engine,
                             typeof type === "number" ? type : undefined,
-                            (name) => {
-                                const field = spelled?.field?.(name);
-                                if (!field) return undefined;
-                                return (
-                                    (name === "flat"
-                                        ? field.boolean?.()
-                                        : field.number?.()) ??
-                                    field.fail(
-                                        `createPolyhedron's ${name} is not held as a ${name === "flat" ? "boolean" : "number"} here.`,
-                                    )
-                                );
-                            },
+                            (name, absent, given) =>
+                                optionCpp(
+                                    spelled?.field?.(name),
+                                    name === "flat" ? "boolean" : "number",
+                                    absent,
+                                    `createPolyhedron's ${name}`,
+                                    given,
+                                ),
                         ),
                 ),
             );

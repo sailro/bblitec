@@ -51,7 +51,9 @@ inline void destroy_engine_device(Engine& engine) {
     if (engine.device_recovery) {
         engine.device_recovery->disposed = true;
         engine.device_recovery->registrations.clear();
-        engine.device_recovery->error_listeners.clear();
+        // An error's dispatch may be what disposes the engine: its lists stay, emptied.
+        for (auto& [generation, listeners] : engine.device_recovery->error_listeners)
+            listeners.clear();
     }
 #if BBLITE_WORKERS
     // The Window owns the shared transport. This engine releases its lease;

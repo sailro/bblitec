@@ -378,6 +378,10 @@ export interface EngineProgram {
     readonly flatMarkup: (
         store: IrExpression,
     ) => Extract<StoreSpelling, { kind: "lowered-flat" }> | undefined;
+    /** The value generation composed a plugin's WGSL with for this read (its `folded-read` spelling). */
+    readonly foldedRead: (
+        read: IrExpression,
+    ) => Extract<StoreSpelling, { kind: "folded-read" }> | undefined;
     /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
     readonly factoredCallKey?: (call: IrExpression) => string | undefined;
     /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
@@ -1343,19 +1347,70 @@ function engineObjectLabel(kind: EngineObjectKind): string {
     return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
 }
 
-/** Whether `statement` reads or assigns `local`, the functions it holds aside. */
+/** Whether `statement` names `local` (`namedLocals`). */
 function readsLocal(statement: IrStatement, local: IrLocal): boolean {
     let reads = false;
     walker((expression) => {
-        if (
-            (expression.kind === "local" && expression.local === local) ||
-            (expression.kind === "assign" &&
-                expression.target.kind === "local" &&
-                expression.target.local === local)
-        )
-            reads = true;
+        reads ||= namedLocals(expression).includes(local);
     }).block({ statements: [statement] });
     return reads;
+}
+
+/** The locals an expression names itself: read, stored, or reached by the function it makes or calls. */
+function namedLocals(expression: IrExpression): readonly IrLocal[] {
+    switch (expression.kind) {
+        case "local":
+            return [expression.local];
+        case "assign":
+        case "update":
+            return expression.target.kind === "local"
+                ? [expression.target.local]
+                : [];
+        case "closure":
+            return expression.function.captures;
+        case "call":
+            return expression.callee.kind === "function"
+                ? expression.callee.function.captures
+                : [];
+        default:
+            return [];
+    }
+}
+
+/**
+ * The locals a clause of a `switch` in `fn` declares that its other
+ * clauses name: every clause shares one scope.
+ */
+function clauseSharedLocals(fn: IrFunction): readonly IrLocal[] {
+    const shared: IrLocal[] = [];
+    walkFunction(
+        fn,
+        () => undefined,
+        (statement) => {
+            if (statement.kind !== "switch") return;
+            const clauses = statement.cases.map(({ test, body }) => {
+                const named = new Set<IrLocal>();
+                const walk = walker((expression) => {
+                    for (const local of namedLocals(expression))
+                        named.add(local);
+                });
+                if (test) walk.expression(test);
+                walk.block(body);
+                return { body, named };
+            });
+            for (const clause of clauses)
+                for (const each of clause.body.statements)
+                    if (
+                        each.kind === "declare" &&
+                        clauses.some(
+                            (other) =>
+                                other !== clause && other.named.has(each.local),
+                        )
+                    )
+                        shared.push(each.local);
+        },
+    );
+    return shared;
 }
 
 /** The constant an expression is, seen through views. */
@@ -2171,6 +2226,8 @@ class ProgramEmitter {
     private readonly inlineLeaves = new Map<IrFunction, boolean>();
     private readonly capturedValues = new Map<IrLocal, boolean>();
     private readonly capturingFunctions = new Map<IrLocal, IrFunction[]>();
+    /** The locals several clauses of a `switch` name (`clauseSharedLocals`). */
+    private readonly clauseShared = new Set<IrLocal>();
     /** The string locals each function reads through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Map<IrFunction, Set<IrLocal>>();
     /** The typed-array locals held as values whose elements a native handle reads and writes, each with its C++ element type (`findTypedHandles`). */
@@ -2258,6 +2315,8 @@ class ProgramEmitter {
                     this.bindingIds.set(local, `${fn.id}_${slot++}`);
             }
             this.functionNames.set(fn, functionCppName(fn));
+            for (const local of clauseSharedLocals(fn))
+                this.clauseShared.add(local);
             for (const captured of fn.captures) {
                 let list = this.capturingFunctions.get(captured);
                 if (!list) this.capturingFunctions.set(captured, (list = []));
@@ -4686,9 +4745,8 @@ class ProgramEmitter {
                 },
             };
         }
-        // An object literal with spreads (`{ srgb, ...REPEAT }`): a field
-        // the members after it leave as it is, read alone where those run
-        // no code (an options bag reads the others at generation).
+        // An object literal with spreads (`{ srgb, ...REPEAT }`): the field
+        // of the last member that has it, read alone.
         if (
             object.kind === "object-members" &&
             object.members[0]?.kind !== "spread" &&
@@ -4703,29 +4761,38 @@ class ProgramEmitter {
                 expression,
                 boxed,
                 field: (name: string) => {
-                    let index = -1;
-                    for (const [at, member] of object.members.entries())
-                        if (
-                            member.kind === "field" &&
-                            object.layout.fields[member.field]!.name === name
-                        )
-                            index = at;
-                    const member = object.members[index];
-                    const later = object.members.slice(index + 1);
-                    return member?.kind === "field" &&
-                        later.every(
-                            (each) =>
-                                each.kind === "spread" &&
-                                !this.expressionHasEffects(each.value) &&
-                                !generationValueHas(each.value, name),
-                        )
-                        ? this.engineOperand(
-                              member.value,
-                              scope,
-                              bindings,
-                              bindEffects,
-                          )
-                        : undefined;
+                    const operand = (value: IrExpression): EngineOperand =>
+                        this.engineOperand(value, scope, bindings, bindEffects);
+                    for (const member of [...object.members].reverse()) {
+                        if (member.kind === "field") {
+                            if (
+                                object.layout.fields[member.field]!.name ===
+                                name
+                            )
+                                return operand(member.value);
+                            continue;
+                        }
+                        if (member.kind !== "spread") return undefined;
+                        const given = member.value.type.getProperty(name);
+                        if (!given || !generationValueHas(member.value, name))
+                            continue;
+                        const source =
+                            !(given.flags & ts.SymbolFlags.Optional) &&
+                            !this.expressionHasEffects(member.value)
+                                ? operand(member.value)
+                                : undefined;
+                        const read = (source?.field ?? source?.record?.field)?.(
+                            name,
+                        );
+                        return (
+                            read ??
+                            refuse(
+                                member.value.node,
+                                `The option '${name}' of a value a spread copies after others is not read here.`,
+                            )
+                        );
+                    }
+                    return undefined;
                 },
             };
         const copied = copiedObjectFields(object);
@@ -5230,10 +5297,16 @@ class ProgramEmitter {
                                     const opt = optionalOf(fieldHeld);
                                     if (opt && !keys) {
                                         const v = this.temporary();
-                                        return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)])} : ${absent}; }(${read})`;
+                                        return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}; }(${read})`;
                                     }
                                     if (!opt && !keys && fieldHeld === "number")
-                                        return presentFn([read]);
+                                        return presentFn(
+                                            [read],
+                                            this.boxed(
+                                                { cpp: read, held: fieldHeld },
+                                                expression.node,
+                                            ),
+                                        );
                                     return this.orAbsent(
                                         this.boxed(
                                             { cpp: read, held: fieldHeld },
@@ -8218,7 +8291,7 @@ class ProgramEmitter {
      */
     private orAbsent(
         boxed: string,
-        present: (lanes: readonly string[]) => string,
+        present: (lanes: readonly string[], value: string) => string,
         absent: string,
         keys?: readonly string[],
     ): string {
@@ -8229,7 +8302,7 @@ class ProgramEmitter {
                       `bbl::ir::to_number(bbl::ir::get(${value}, ${stringLiteral(key)}, ${this.cache("PropertyCache")}))`,
               )
             : [`bbl::ir::to_number(${value})`];
-        return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes)}; }(${boxed})`;
+        return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes, value)}; }(${boxed})`;
     }
 
     /**
@@ -8434,10 +8507,10 @@ class ProgramEmitter {
         );
     }
 
-    /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
+    /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures, or the clauses of its `switch`, reach. */
     private celled(local: IrLocal): boolean {
         return (
-            local.captured &&
+            (local.captured || this.clauseShared.has(local)) &&
             !this.globals.has(local) &&
             !this.isEngineLocal(local) &&
             !this.capturedValue(local)
@@ -10596,16 +10669,29 @@ class ProgramEmitter {
         return lines;
     }
 
+    /** The creations of the cells of the locals `block` declares that `admits` admits. */
+    private declaredCells(
+        block: IrBlock,
+        admits: (local: IrLocal) => boolean = () => true,
+    ): string[] {
+        return block.statements.flatMap((statement) =>
+            statement.kind === "declare" &&
+            this.celled(statement.local) &&
+            admits(statement.local)
+                ? [this.declaration(statement.local, undefined)]
+                : [],
+        );
+    }
+
     /**
      * A block's statements, the cells of the captured locals it declares
      * created first: a closure may name a binding its block declares later,
      * or its own (a recursive arrow), and a loop body's are fresh each turn.
      */
     private blockStatements(block: IrBlock, scope: Scope): string[] {
-        const cells = block.statements.flatMap((statement) =>
-            statement.kind === "declare" && this.celled(statement.local)
-                ? [this.declaration(statement.local, undefined)]
-                : [],
+        const cells = this.declaredCells(
+            block,
+            (local) => !this.clauseShared.has(local),
         );
         // What follows spells a block's statements in continuations.
         const spelled = (statements: readonly IrStatement[]): string[] =>
@@ -10632,11 +10718,7 @@ class ProgramEmitter {
             const body = statement.body.statements;
             const guard = this.temporary();
             const completion = this.temporary();
-            const bodyCells = body.flatMap((each) =>
-                each.kind === "declare" && this.celled(each.local)
-                    ? [this.declaration(each.local, undefined)]
-                    : [],
-            );
+            const bodyCells = this.declaredCells(statement.body);
             return [
                 ...cells,
                 ...spelled(block.statements.slice(0, -1)),
@@ -11639,7 +11721,8 @@ class ProgramEmitter {
     /**
      * `switch`: the case tests run in order until one is strictly equal,
      * then every body from the matched case (or `default`) on, as cases
-     * fall through.
+     * fall through. The cells of the locals its clauses share are created
+     * first.
      */
     private switchStatement(
         statement: IrStatement & { kind: "switch" },
@@ -11665,11 +11748,29 @@ class ProgramEmitter {
         const defaultIndex = statement.cases.findIndex(
             (clause) => clause.test === undefined,
         );
+        const hoisted = statement.cases
+            .flatMap((clause) => clause.body.statements)
+            .find(
+                (each) =>
+                    each.kind === "declare" &&
+                    this.clauseShared.has(each.local) &&
+                    ts.isFunctionDeclaration(each.local.declaration),
+            );
+        if (hoisted?.kind === "declare")
+            refuse(
+                hoisted.local.declaration,
+                "A function one clause of a switch declares and another reads as a value is not spelled yet.",
+            );
         return this.withTarget(scope, "switch", statement.label, (target) => [
             ...this.braced([
                 this.evaluatedOnce("auto", value, discriminant.cpp, {
                     isConst: true,
                 }),
+                ...statement.cases.flatMap((clause) =>
+                    this.declaredCells(clause.body, (local) =>
+                        this.clauseShared.has(local),
+                    ),
+                ),
                 `std::size_t ${selected} = ${defaultIndex < 0 ? statement.cases.length : defaultIndex};`,
                 ...(tests.length === 0 ? [] : [tests.join(" else ")]),
                 ...statement.cases.flatMap((clause, index) => [
@@ -12357,8 +12458,23 @@ class ProgramEmitter {
         return `native_${struct}`;
     }
 
-    /** The expression's C++ as it is naturally held. */
+    /** The expression's C++ as it is naturally held; one a fold took a value for is compared with it (`folded-read`). */
     private natural(
+        expression: IrExpression,
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const folded = this.engineProgram?.foldedRead(expression);
+        const spelled = this.spellNatural(expression, kind, scope);
+        return folded
+            ? {
+                  cpp: `bbl::ir::folded_read<${folded.fold}>(${this.convertSpelled(spelled, "number", expression.node)}, ${numberLiteral(folded.value)})`,
+                  held: "number",
+              }
+            : spelled;
+    }
+
+    private spellNatural(
         expression: IrExpression,
         kind: Held,
         scope: Scope,

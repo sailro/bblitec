@@ -136,16 +136,6 @@ export interface RenderTargetSignature {
     readonly samples: 1 | 4 | undefined;
 }
 
-/**
- * What an IR engine program reaches: its features (with their first sites)
- * and its scene composition, recorded through their owners
- * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
- * `compileAdaptations`) as the program runs its engine operations, in
- * order. The operations' facts
- * (features, scene mesh kinds, material families, light kinds) and scene
- * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
- * operations' (`src/engine-operations.ts`).
- */
 /** One runtime uniform written onto a derived `ShaderMaterial` view (e.g. from a runtime parameter). */
 export interface ShaderViewRuntimeUniform {
     readonly name: string;
@@ -174,6 +164,16 @@ export interface ShaderViewDerivation {
     readonly entries: readonly ShaderViewDerivationEntry[];
 }
 
+/**
+ * What an IR engine program reaches: its features (with their first sites)
+ * and its scene composition, recorded through their owners
+ * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
+ * `compileAdaptations`) as the program runs its engine operations, in
+ * order. The operations' facts
+ * (features, scene mesh kinds, material families, light kinds) and scene
+ * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
+ * operations' (`src/engine-operations.ts`).
+ */
 export interface EngineReach {
     readonly features: Set<Feature>;
     readonly featureSites: Map<Feature, string>;
@@ -956,6 +956,8 @@ export interface VolumetricFogReachBuilder {
     densitySampleExpression: string | null;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
     sunIdentity?: ObjectFacts["lightIdentity"];
+    /** Set where the run chooses the sun: any light the scene has. */
+    sunUnknown?: true;
     selfShadow: boolean;
     farField: boolean;
     shadowControls: boolean;
@@ -1622,6 +1624,8 @@ export class ReachState {
     readonly taskTargets: Map<IrExpression, TaskTarget>;
     readonly pickInputs = new Map<IrExpression, Set<string>>();
     readonly keyedStores: Map<IrExpression, readonly KeyedStore[]>;
+    /** The plugin stores whose fold took a value for a read (`folded-read`), each at its fold's index. */
+    readonly checkedFolds: IrExpression[] = [];
     /** Whether a live pure-2D binding draws from the seeded JS generator. */
     jsRandomReached: boolean;
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
@@ -1902,11 +1906,11 @@ export class ReachState {
         ts.Symbol,
         Map<string, readonly IrExpression[] | undefined>
     >;
-    /** What each set site stored, under the key generation knew, on every walk that reached it. */
     /** Shader program variant names reached at each material expression (for view side tables). */
     readonly materialExprVariants: Map<IrExpression, Set<string>>;
     /** Derived `ShaderMaterial` view dispatch tables populated by `lowerShaderMaterialViews`. */
     readonly shaderViewDerivations: Map<IrFunction, ShaderViewDerivation>;
+    /** What each set site stored, under the key generation knew, on every walk that reached it. */
     readonly mapSetValues: Map<
         IrExpression,
         {
@@ -1922,11 +1926,7 @@ export class ReachState {
     walkedIterations: number;
     /** How many enclosing walks repeat what is walked now: a counted loop's iterations, a function followed per call. */
     severalPaths: number;
-    /**
-     * Whether nothing changes the length of the array a local holds: each
-     * read of it an element read or a `length` read no store targets, or a
-     * `for...of`'s iterable.
-     */
+    /** The targets of the program's stores (`lengthKept`). */
     storeTargets: Set<object> | undefined;
     materialArrays: boolean | undefined;
     stored: Set<IrLocal> | undefined;

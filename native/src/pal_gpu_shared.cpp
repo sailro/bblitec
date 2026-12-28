@@ -2378,7 +2378,13 @@ bool geometry_depth_is_borrowed(const Engine& engine, std::size_t task) {
 }
 
 bool geometry_depth_is_sampled(const Engine& engine, std::size_t task) {
-    return geometry_depth_read(engine, task, false);
+    // The pin refuses a multisampled depth where the pyramid reads it.
+    return geometry_depth_read(engine, task, false) ||
+           (engine.frame_tasks[task].geometry.samples == 1 &&
+            std::any_of(engine.frame_tasks.begin(), engine.frame_tasks.end(),
+                        [](const FrameTaskRecord& record) {
+                            return record.kind == FrameTaskKind::depth_pyramid;
+                        }));
 }
 
 const EffectTextureSlot& effect_texture_slot(const EffectWrapperRecord& wrapper,

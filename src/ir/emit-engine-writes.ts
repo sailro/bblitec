@@ -104,6 +104,7 @@ import {
 import type { ObjectFacts } from "../compiler/types.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     animationGroupMaskCpp,
     CHILD_PUSH,
     includedMeshesDefinition,
@@ -174,6 +175,7 @@ import {
     type EngineOperand,
     type EngineSpelled,
 } from "./emit-engine-args.js";
+import { volumetricFogDustField } from "./emit-engine-reads.js";
 import {
     ENGINE_MEMBER_DISPATCH,
     isSceneNodeHandle,
@@ -437,22 +439,30 @@ export function emitEngineWrite(
         object.handle === "material" &&
         name === ENGINE_MEMBER_DISPATCH.plugins &&
         spelling?.kind === STORE_SPELLING_KIND.materialPlugins
-    )
-        return spelling.signature < 0
-            ? `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`
-            : spelling.members.length === 0
-              ? materialPluginsAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                )
-              : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                    spelling.members,
-                    "plugin_list",
-                )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
+    ) {
+        if (spelling.signature < 0)
+            return `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`;
+        const check =
+            spelling.checked === undefined
+                ? ""
+                : `bbl::ir::check_folded_reads<${spelling.checked}>(); `;
+        return (
+            check +
+            (spelling.members.length === 0
+                ? materialPluginsAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                  )
+                : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                      spelling.members,
+                      "plugin_list",
+                  )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`)
+        );
+    }
     // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
     // store (`meshIdsDefinition`; the engine reach refuses an id
     // written after a set resolved).
@@ -552,27 +562,9 @@ export function emitEngineWrite(
         if (options.realm && name === "kernel") {
             return `{ static_cast<void>(${object.cpp}); static_cast<void>(${spellDouble(value, name)}); throw std::runtime_error("Runtime bloom kernel changes require dynamic blur shader recompilation."); }`;
         }
-        const typeName =
-            object.expression.type.aliasSymbol?.name ??
-            object.expression.type.getSymbol()?.name;
-        if (typeName === "VolumetricFogDustTask") {
-            const rec = `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
-            const dustNum: Record<string, string> = {
-                count: "count",
-                radius: "radius",
-                size: "size",
-                intensity: "intensity",
-                turbulence: "turbulence",
-                twinkle: "twinkle",
-                timeScale: "time_scale",
-                time: "time",
-            };
-            const field = dustNum[name];
-            if (field) return `${rec}.${field} = ${spellDouble(value, name)};`;
-            if (name === "drift") {
-                return `${rec}.drift = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
-            }
-        }
+        const dust = volumetricFogDustField(object, name, engine);
+        if (dust)
+            return `${dust.location} = ${dust.vector ? spellArgument({ kind: "vec3", precision: "double" }, value, name) : spellDouble(value, name)};`;
     }
     // An SSAO record's setting, or a task's normal input: none, an
     // attachment, or a choice only run time makes.
@@ -756,8 +748,7 @@ export function emitEngineWrite(
     // A property group's time, the field its manager's next tick reads.
     if (
         object.handle === "property-animation-group" &&
-        name === ENGINE_MEMBER_DISPATCH.currentTime &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.currentTime
     )
         return propertyGroupCurrentTimeCpp(
             object.cpp,
@@ -822,8 +813,7 @@ export function emitEngineWrite(
     // or a mesh's dynamic parent / IWorldMatrixProvider (`set_mesh_parent_value`).
     if (
         PARENT_STORE.isChild(object.handle) &&
-        name === ENGINE_MEMBER_DISPATCH.parent &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.parent
     ) {
         const isNull = generationValue(value.expression) === null;
         const row = PARENT_STORE.row(
@@ -1046,8 +1036,6 @@ export function emitEngineWrite(
                 node,
                 "An engine's maxDevicePixelRatio is stored in an application realm, whose DOM canvas it sizes.",
             );
-        if (operator !== undefined)
-            return refuse(node, "maxDevicePixelRatio takes a plain store.");
         return `${surfaceMaxPixelRatioStoreCpp(
             object.cpp,
             spellDouble(value, name),
@@ -1063,8 +1051,6 @@ export function emitEngineWrite(
             ? MESH_PRIMITIVE_RECORD_FIELDS[name]
             : undefined;
     if (primitiveField) {
-        if (operator !== undefined)
-            return refuse(node, `Mesh.${name} takes a plain store.`);
         const arms = (expression: IrExpression): IrExpression[] => {
             const read = unview(expression);
             return read.kind === "conditional"
@@ -1175,12 +1161,13 @@ export function emitEngineWrite(
     if (object.handle === "mesh" && name === "renderOnTop") {
         return `${recordAt(`${engine()}.meshes`, object.cpp)}.render_on_top = ${recordBoolean(value, name, node)};`;
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record")) {
-        const field =
-            name === "dispose" ? "dispose_override" : "record_override";
-        const valCpp = value.boxed ? value.boxed() : value.cpp;
-        return `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.${field} = bbl::ir::void_callback(${valCpp});`;
-    }
+    if (object.handle === "task" && (name === "dispose" || name === "record"))
+        return FRAME_TASK_METHODS.storeCpp(
+            engine(),
+            object.cpp,
+            name,
+            value.boxed?.() ?? value.cpp,
+        );
     if (object.handle === "task" && name === "scissor") {
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${engine()}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;
@@ -1770,18 +1757,6 @@ export function emitEngineVectorSet(
             object.cpp,
             components(transform.components.length, transform.precision),
         );
-    const kind =
-        object.handle === "light" ? lightKind(object.expression) : undefined;
-    const setter = kind && lightSetter({ lightKind: kind }, vector, "vector");
-    if (setter)
-        return [
-            lightSetterCpp(
-                setter,
-                engine(),
-                object.cpp,
-                `bbl::Vec3{${components(3, "float").join(", ")}}`,
-            ),
-        ];
     // A text renderable's transform record, through its pinned
     // setter; the arguments run first.
     const textTransform =

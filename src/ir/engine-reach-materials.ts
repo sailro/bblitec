@@ -64,6 +64,7 @@ import {
 } from "../compiler/intrinsics/material-options.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
 import {
+    descriptorOptions,
     decidePostProcessComposite,
     decidePostProcessTask,
     type TaskDescriptor,
@@ -279,13 +280,6 @@ export interface RuntimeShaderDefault {
     readonly lifted: boolean;
 }
 
-/**
- * A scene-local shader material's program from options generation knows
- * (`reachSceneShaderProgram`); the options
- * the reach does not follow yet (samplers, external textures, storage
- * buffers, an explicit blend) refuse.
- */
-
 /** Whether evaluating `expression` reads any property whose type declares a getter, or an element / super property. */
 function mayInvokeGetter(
     checker: ts.TypeChecker,
@@ -326,6 +320,11 @@ function refuseChangedOptions(
             );
 }
 
+/**
+ * A scene-local shader material's program (`reachSceneShaderProgram`) from
+ * options generation knows, its samplers, external textures, storage
+ * buffers and blend among them.
+ */
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -857,8 +856,8 @@ export function selectedMaterial(
 
 /**
  * A `createEffectWrapper` descriptor's record from a descriptor generation
- * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
- * custom vertex stage refuse.
+ * knows (`effectWrapperRecord`, `effectBindings`), its blend among it; a
+ * custom vertex stage refuses.
  */
 export function effectWrapperDescriptor(
     value: IrExpression,
@@ -2546,12 +2545,7 @@ export function namedTargets(
     );
 }
 
-/**
- * A render target's descriptor generation knows
- * (`renderTargetOptionsCpp` over the shared tables): fixed
- * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
- * named or the engine's own (`engine.format`), a depth format.
- */
+/** The spellings of what only the run knows of a render target's descriptor. */
 export interface RenderTargetRuntimeSpellings {
     readonly extent?: (name: "width" | "height") => string | undefined;
     readonly runtimeSize?: (
@@ -2562,6 +2556,13 @@ export interface RenderTargetRuntimeSpellings {
     readonly colorFormat?: () => string;
 }
 
+/**
+ * A render target's descriptor generation knows
+ * (`renderTargetOptionsCpp` over the shared tables): fixed
+ * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
+ * named or the engine's own (`engine.format`), a depth format. `runTime`
+ * spells the parts only the run knows.
+ */
 export function renderTargetDescriptor(
     state: ReachState,
     bag: IrExpression,
@@ -2979,6 +2980,26 @@ export function postProcessCall(
     };
 }
 
+/** The options `customPostProcessCall` reads; `descriptorOptions` refuses any other. */
+const CUSTOM_POST_PROCESS_OPTIONS: ReadonlySet<string> = new Set([
+    "name",
+    "sourceTexture",
+    "sourceSamplingMode",
+    "targetTexture",
+    "alphaMode",
+    "viewport",
+    "clear",
+    "fragmentWGSL",
+    "uniformWGSL",
+    "uniformByteLength",
+    "writeUniforms",
+    "extraTextureWGSL",
+    "extraTextures",
+    "vertexOutputWGSL",
+    "vertexMainWGSL",
+    "fragmentWrapperWGSL",
+]);
+
 /**
  * `createCustomPostProcessTask(config, engine, scene?)`: records a custom
  * post-process pass whose WGSL is composed by the pinned `post-process-task.js`
@@ -2998,6 +3019,11 @@ export function customPostProcessCall(
     reachFeature(state, "renderer:post-process", call.node);
     const descriptor = reachedTaskDescriptor(options, (value, enumName) =>
         pinnedEnumArgument(state, value, enumName),
+    );
+    descriptorOptions(
+        descriptor,
+        { module: "src/post-process/custom.ts", factory: name },
+        CUSTOM_POST_PROCESS_OPTIONS,
     );
     const sourceField = objectField(options, "sourceTexture");
     if (!sourceField) refuse(call.node, `${name} requires sourceTexture.`);

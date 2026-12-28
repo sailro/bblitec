@@ -390,6 +390,27 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
                         Value(gpu_default_limits.max_buffer_size)});
 }
 
+/** `device.addEventListener("uncapturederror", listener, options)`, its event `gpu_error_event`'s. */
+inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener,
+                                   const Value& options = Value()) {
+    const std::size_t identity = listener_identity(listener);
+    with_optional_abort_signal(
+        options,
+        [&] {
+            bbl::add_gpu_error_listener(
+                device, identity,
+                js::Callback<void(const std::string&)>(
+                    event_callback<std::string>(listener, &gpu_error_event)),
+                listener_option_once(options));
+        },
+        [device, identity] { bbl::remove_gpu_error_listener(device, identity); });
+}
+
+/** `device.removeEventListener("uncapturederror", listener)`. */
+inline void remove_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener) {
+    bbl::remove_gpu_error_listener(device, listener_identity(listener));
+}
+
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
 inline void remember_engine_canvas(const Engine& engine, UiElementRef canvas) {
     engine.ir_realm_canvas = std::move(canvas);
@@ -665,15 +686,126 @@ struct MeshGpu {
 };
 
 /**
- * A skinned mesh's `skeleton` as the program sees it: present and truthy
- * while the mesh carries its live skeleton; its fields are the engine's, a
- * dynamic read of which is `Unsupported`.
+ * A mesh's attach record as the program sees it, its `skeleton` (`Vat`
+ * false) or its `vat`: present and truthy while the mesh carries it. Its
+ * second influence pair is null, as native vertices carry four influences;
+ * its other fields are the engine's, a dynamic read of which is
+ * `Unsupported`.
  */
-struct MeshSkeleton {
+template <bool Vat> struct MeshAttachRecord {
     MeshHandle mesh;
-    [[nodiscard]] bool operator==(const MeshSkeleton&) const = default;
+    [[nodiscard]] bool operator==(const MeshAttachRecord&) const = default;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
 };
+using MeshSkeleton = MeshAttachRecord<false>;
+using MeshVat = MeshAttachRecord<true>;
+
+namespace detail {
+/**
+ * The program's object for an engine record's fields `keys`: accessors, each
+ * reading and writing the record `owner` names through `Read` and `Write`.
+ */
+template <typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_object(const Owner& owner, std::span<const std::string_view> keys, Read,
+                                Write) {
+    using Environment = std::tuple<Owner, std::size_t>;
+    Value object = make_literal();
+    for (std::size_t index = 0; index < keys.size(); ++index)
+        define_accessor(
+            object, keys[index],
+            Value(Function(js::make_closure(Environment{owner, index},
+                                            [](auto& environment, Value, Args) -> Value {
+                                                const auto& [at, field] = environment;
+                                                return Read{}(at, field);
+                                            }))),
+            Value(Function(js::make_closure(Environment{owner, index},
+                                            [](auto& environment, Value, Args arguments) -> Value {
+                                                const auto& [at, field] = environment;
+                                                Write{}(at, field, argument(arguments, 0));
+                                                return Value();
+                                            }))));
+    return object;
+}
+
+/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all. */
+template <std::size_t count, typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+    static constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
+    Value vector = live_object(owner, std::span(axes).first(count), read, write);
+    detail::add_property(
+        **vector.get_if<ObjectRef>(), "set",
+        Value(Function(js::make_closure(std::tuple<Owner>{owner},
+                                        [](auto& environment, Value self, Args arguments) -> Value {
+                                            for (std::size_t axis = 0; axis < count; ++axis)
+                                                Write{}(std::get<0>(environment), axis,
+                                                        argument(arguments, axis));
+                                            return self;
+                                        }))),
+        false, nullptr);
+    return vector;
+}
+} // namespace detail
+
+/** Numbers an engine record holds read as an array: a copy, frozen, as a change to it reaches no record. */
+[[nodiscard]] inline Value record_numbers(std::initializer_list<double> values) {
+    Array<Value> numbers;
+    for (const double value : values)
+        numbers.push_back(Value(value));
+    return object_freeze(Value(std::move(numbers)));
+}
+
+/** A camera's `target`, `position` or `upVector` read whole: its lanes are the camera's own. */
+[[nodiscard]] inline Value camera_vector_value(Engine& engine, CameraHandle camera,
+                                               Vec3d CameraRecord::* vector) {
+    static constexpr std::array<double Vec3d::*, 3> axes{&Vec3d::x, &Vec3d::y, &Vec3d::z};
+    return detail::live_vector<3>(
+        std::tuple{WeakEngine{engine}, camera, vector},
+        [](const auto& owner, std::size_t axis) {
+            const auto& [stored, handle, field] = owner;
+            return Value(handle_at(stored->cameras, handle).*field.*axes[axis]);
+        },
+        [](const auto& owner, std::size_t axis, const Value& value) {
+            const auto& [stored, handle, field] = owner;
+            write_camera_vector_component(handle_at(stored->cameras, handle), field, axes[axis],
+                                          to_number(value));
+        });
+}
+
+/**
+ * `scene.imageProcessing` read whole: its fields are the scene's own. The
+ * shaders are composed from its tone mapping, which a store through this
+ * object cannot change.
+ */
+[[nodiscard]] inline Value image_processing_value(const Scene& scene) {
+    static constexpr std::array<std::string_view, 4> keys{"exposure", "contrast",
+                                                          "toneMappingEnabled", "toneMapping"};
+    constexpr auto read = [](const std::shared_ptr<SceneState>& state, std::size_t field) -> Value {
+        const EnvironmentState& environment = state->environment;
+        switch (field) {
+        case 0:
+            return Value(static_cast<double>(environment.exposure));
+        case 1:
+            return Value(static_cast<double>(environment.contrast));
+        case 2:
+            return Value(environment.tone_mapping_enabled);
+        default:
+            return environment.tone_mapping.empty() ? Value() : Value(environment.tone_mapping);
+        }
+    };
+    return detail::live_object(
+        scene.state, keys, read,
+        [](const std::shared_ptr<SceneState>& state, std::size_t field, const Value& value) {
+            EnvironmentState& environment = state->environment;
+            if (field == 0)
+                environment.exposure = static_cast<float>(to_number(value));
+            else if (field == 1)
+                environment.contrast = static_cast<float>(to_number(value));
+            else if (!strict_equals(decltype(read){}(state, field), value))
+                throw Unsupported(
+                    "A tone mapping stored through a name of a scene's imageProcessing: store it "
+                    "on scene.imageProcessing itself.");
+        });
+}
 
 #if BBLITE_SCENE_NODE_TRANSFORMS
 namespace detail {
@@ -685,49 +817,21 @@ template <typename Lane> [[nodiscard]] double lane_component(const Lane& lane, s
     return static_cast<double>(axis == 0 ? lane.x : axis == 1 ? lane.y : lane.z);
 }
 
-/**
- * The program's object for a node's lane: its components (`x`, `y`, `z`, a quaternion's
- * `w`) accessors reading the lane through `Read` and writing it through `Write`.
- */
+/** The program's object for a node's lane, read through `Read` and written through `Write`. */
 template <auto Read, auto Write>
 [[nodiscard]] Value lane_object(Engine& engine, const SceneNodeHandle& node) {
     using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
     using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
-    using Environment = std::tuple<WeakEngine, SceneNodeHandle, std::size_t>;
-    constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
-    const WeakEngine weak_engine{engine};
-    Value lane = make_literal();
-    for (std::size_t axis = 0; axis < count; ++axis)
-        define_accessor(
-            lane, axes[axis],
-            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
-                                            [](auto& environment, Value, Args) -> Value {
-                                                const auto& [owner, at, index] = environment;
-                                                return Value(
-                                                    lane_component(Read(*owner, at), index));
-                                            }))),
-            Value(Function(js::make_closure(Environment{weak_engine, node, axis},
-                                            [](auto& environment, Value, Args arguments) -> Value {
-                                                const auto& [owner, at, index] = environment;
-                                                Write(*owner, at, index,
-                                                      static_cast<Component>(
-                                                          to_number(argument(arguments, 0))));
-                                                return Value();
-                                            }))));
-    detail::add_property(
-        **lane.get_if<ObjectRef>(), "set",
-        Value(Function(js::make_closure(std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
-                                        [](auto& environment, Value self, Args arguments) -> Value {
-                                            const auto& [owner, at] = environment;
-                                            for (std::size_t axis = 0; axis < count; ++axis)
-                                                Write(*owner, at, axis,
-                                                      static_cast<Component>(
-                                                          to_number(argument(arguments, axis))));
-                                            return self;
-                                        }))),
-        false, nullptr);
-    return lane;
+    return live_vector<count>(
+        std::tuple{WeakEngine{engine}, node},
+        [](const auto& owner, std::size_t axis) {
+            return Value(lane_component(Read(*std::get<0>(owner), std::get<1>(owner)), axis));
+        },
+        [](const auto& owner, std::size_t axis, const Value& value) {
+            Write(*std::get<0>(owner), std::get<1>(owner), axis,
+                  static_cast<Component>(to_number(value)));
+        });
 }
 } // namespace detail
 
@@ -1227,6 +1331,31 @@ struct PluginSamplerNames {
     const char* sampler;
 };
 
+/** `material.plugins`: undefined for a material without plugins; a list, which generation composed, is not held. */
+[[nodiscard]] inline Value material_plugins_value(const Engine& engine, MaterialHandle material) {
+    if (material_plugin_signature(engine, material) != 0)
+        throw std::runtime_error("Reading back a material's plugins is not supported natively.");
+    return Value();
+}
+
+/** Whether each read that the plugin fold `Fold` took a value for gave the run that value. */
+template <std::size_t Fold> inline bool folded_reads_hold = true;
+
+/** A read whose value generation composed a plugin's WGSL with, `folded`: the run's, compared with it. */
+template <std::size_t Fold> [[nodiscard]] double folded_read(double value, double folded) {
+    if (value != folded)
+        folded_reads_hold<Fold> = false;
+    return value;
+}
+
+/** Before the plugin list of `Fold` is attached: its WGSL holds the values the reads gave. */
+template <std::size_t Fold> void check_folded_reads() {
+    if (!folded_reads_hold<Fold>)
+        throw std::runtime_error(
+            "A material plugin's WGSL was composed for the window size and the camera "
+            "fov the program was generated with; this run reads others.");
+}
+
 /**
  * The textures a material plugin binds, added to `material` after its list's
  * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called
@@ -1414,15 +1543,26 @@ inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::
     o.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
 }
 
+/** A fog volume option's three numbers. */
+[[nodiscard]] inline Vec3 fog_volume_option_vec3(const ir::Value& v) {
+    const auto lanes = ir::tuple_numbers(v, 3);
+    return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                static_cast<float>(lanes[2])};
+}
+
+/** A custom fog volume's `bounds`, none where nullish. */
+inline void set_fog_volume_options_bounds(FogVolumeOptions& o, const ir::Value& bounds) {
+    o.has_bounds = !ir::is_nullish(bounds);
+    if (!o.has_bounds)
+        return;
+    o.bounds_min = fog_volume_option_vec3(ir::get(bounds, "min"));
+    o.bounds_max = fog_volume_option_vec3(ir::get(bounds, "max"));
+}
+
 /** Populate `FogVolumeOptions` from a dynamic/spread JS options object at runtime. */
 inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir::Value& b) {
     if (ir::is_nullish(b))
         return;
-    auto read_vec3 = [](const ir::Value& v) -> Vec3 {
-        const auto lanes = ir::tuple_numbers(v, 3);
-        return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                    static_cast<float>(lanes[2])};
-    };
     auto read_color3 = [](const ir::Value& v) -> Color3 {
         const auto lanes = ir::tuple_numbers(v, 3);
         return Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
@@ -1433,7 +1573,7 @@ inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir
     if (const auto v = ir::get(b, "shape"); !ir::is_nullish(v))
         o.shape = ir::to_string(v);
     if (const auto v = ir::get(b, "size"); !ir::is_nullish(v))
-        o.size = read_vec3(v);
+        o.size = fog_volume_option_vec3(v);
     if (const auto v = ir::get(b, "space"); !ir::is_nullish(v))
         o.space = ir::to_string(v);
     if (const auto v = ir::get(b, "enabled"); !ir::is_nullish(v))
@@ -1455,25 +1595,17 @@ inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir
         o.blend_mode = ir::to_string(v);
     if (const auto v = ir::get(b, "distanceFade"); !ir::is_nullish(v))
         set_fog_volume_options_distance_fade(o, v);
-    if (const auto bounds = ir::get(b, "bounds"); !ir::is_nullish(bounds)) {
-        const auto mn = ir::get(bounds, "min");
-        const auto mx = ir::get(bounds, "max");
-        if (!ir::is_nullish(mn) && !ir::is_nullish(mx)) {
-            o.has_bounds = true;
-            o.bounds_min = read_vec3(mn);
-            o.bounds_max = read_vec3(mx);
-        }
-    }
+    set_fog_volume_options_bounds(o, ir::get(b, "bounds"));
     if (const auto mask = ir::get(b, "densityMask"); !ir::is_nullish(mask)) {
         const auto tex = ir::get(mask, "texture");
         if (!ir::is_nullish(tex)) {
             o.density_mask_texture = ir::unbox_engine<StoredTexture>(tex, "a Texture3D");
             if (const auto til = ir::get(mask, "tiling"); !ir::is_nullish(til))
-                o.density_mask_tiling = read_vec3(til);
+                o.density_mask_tiling = fog_volume_option_vec3(til);
             else
                 o.density_mask_tiling = Vec3{1.0f, 1.0f, 1.0f};
             if (const auto off = ir::get(mask, "offset"); !ir::is_nullish(off))
-                o.density_mask_offset = read_vec3(off);
+                o.density_mask_offset = fog_volume_option_vec3(off);
             else
                 o.density_mask_offset = Vec3{0.0f, 0.0f, 0.0f};
         }

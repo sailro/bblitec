@@ -36,8 +36,8 @@ import {
 
 /**
  * A chain of two or more plain stores (`a.x = b.y = v`), each to a local
- * or a member reached through locals, `this` and named members (whose
- * reference reads no code): its places, outermost first, and its value.
+ * or a member reached through locals, `this` and named members: its
+ * places, outermost first, and its value.
  */
 function assignmentChain(
     expression: ts.Expression,
@@ -917,22 +917,16 @@ class Frontend {
         for (const exported of this.checker.getExportsOfModule(symbol)) {
             const target = aliasTarget(this.checker, exported);
             if (!(target.flags & ts.SymbolFlags.Value)) continue;
-            const declaration = target.valueDeclaration;
-            if (declaration && ts.isExportAssignment(declaration)) {
-                const local = this.locals.get(declaration);
-                if (!local)
-                    this.fail(
-                        node,
-                        "a module export that is no named binding",
-                        exported.name,
-                    );
+            const local = this.defaultExport(node, exported);
+            if (local) {
                 fields.push({
                     name: exported.name,
                     type: this.checker.getTypeOfSymbol(target),
                 });
-                values.push(this.read(local, declaration));
+                values.push(this.read(local, node));
                 continue;
             }
+            const declaration = target.valueDeclaration;
             const name = declaration && ts.getNameOfDeclaration(declaration);
             if (!name || !ts.isIdentifier(name))
                 this.fail(
@@ -1463,13 +1457,12 @@ class Frontend {
     ): boolean {
         if (seen.has(binding)) return true;
         seen.add(binding);
+        if (this.writesBinding(binding)) return false;
         const names = (node: ts.Node): boolean =>
             ts.isIdentifier(node) &&
             valueSymbolOf(this.checker, node)?.valueDeclaration === binding;
         for (const node of sourceFileNodes(container.getSourceFile())) {
             if (node.pos < container.pos || node.end > container.end) continue;
-            if (writeSites(node).some((site) => names(site.target)))
-                return false;
             if (!ts.isIdentifier(node) || !isValueReference(node)) continue;
             if (!names(node)) continue;
             if (node.getStart() < at.end) return false;
@@ -1661,16 +1654,8 @@ class Frontend {
         } else if (ts.isExportAssignment(statement)) {
             if (statement.isExportEquals)
                 this.fail(statement, "a CommonJS export assignment");
-            const inner = unwrapExpression(statement.expression);
-            const existing = ts.isIdentifier(inner)
-                ? (() => {
-                      const decl = valueSymbolOf(
-                          this.checker,
-                          inner,
-                      )?.valueDeclaration;
-                      return decl ? this.locals.get(decl) : undefined;
-                  })()
-                : undefined;
+            const binding = this.exportedBinding(statement);
+            const existing = binding && this.locals.get(binding);
             if (existing) {
                 this.locals.set(statement, existing);
             } else {
@@ -1717,17 +1702,114 @@ class Frontend {
             );
             return;
         }
-        // A chain of plain stores (`a.x = b.y = v`) to places whose
-        // references read no code: the value held once, then stored
-        // innermost first, as the chain stores it.
+        // A chain of plain stores (`a.x = b.y = v`) to places it leaves
+        // where they are: the value held once, then stored innermost first,
+        // as the chain stores it.
         const chain = assignmentChain(expression);
-        if (chain) {
+        if (chain && this.chainKeepsPlaces(chain)) {
             const held = this.temporary(this.expression(chain.value), out);
             for (const target of chain.targets.reverse())
                 this.assignPattern(target, this.read(held, chain.value), out);
             return;
         }
         out.push({ kind: "expression", value: this.expression(expression) });
+    }
+
+    /**
+     * Whether each target of a chain of stores names the same place after
+     * the value and the stores inside it ran as before them, when
+     * JavaScript evaluates it: nothing its object is read through is an
+     * accessor, a place one of those stores writes, or one code they run
+     * may write.
+     */
+    private chainKeepsPlaces(
+        chain: NonNullable<ReturnType<typeof assignmentChain>>,
+    ): boolean {
+        const accessor = (node: ts.Node): boolean =>
+            ts.isPropertyAccessExpression(node) &&
+            ((accessedPropertySymbol(this.checker, node)?.flags ?? 0) &
+                ts.SymbolFlags.Accessor) !==
+                0;
+        const runsCode =
+            expressionHasEffects(chain.value) ||
+            someAnalysisNode(chain.value, accessor, {
+                functions: "skip",
+                types: "skip",
+            });
+        return chain.targets.every((target, index) => {
+            const inner = chain.targets.slice(index + 1).map(skipParentheses);
+            const written = runsCode || inner.some(accessor);
+            const stays = (node: ts.Expression): boolean => {
+                const read = skipParentheses(node);
+                if (ts.isIdentifier(read)) {
+                    const binding = valueSymbolOf(this.checker, read);
+                    return (
+                        !binding?.valueDeclaration ||
+                        !this.writesBinding(binding.valueDeclaration) ||
+                        (!written &&
+                            !inner.some(
+                                (store) =>
+                                    ts.isIdentifier(store) &&
+                                    store.text === read.text,
+                            ))
+                    );
+                }
+                if (!ts.isPropertyAccessExpression(read)) return true;
+                const name = read.name.text;
+                return (
+                    !accessor(read) &&
+                    !inner.some(
+                        (store) =>
+                            ts.isPropertyAccessExpression(store) &&
+                            store.name.text === name,
+                    ) &&
+                    // The program writes a library object's member by its name.
+                    (!written ||
+                        (declaredIn(
+                            accessedPropertySymbol(this.checker, read),
+                            "babylon",
+                            "dom",
+                        ) &&
+                            !this.writtenMembers().has(name))) &&
+                    stays(read.expression)
+                );
+            };
+            const place = skipParentheses(target);
+            return (
+                !ts.isPropertyAccessExpression(place) || stays(place.expression)
+            );
+        });
+    }
+
+    /** The members the program stores to by name. */
+    private writtenMembers(): ReadonlySet<string> {
+        return (this.writtenMemberNames ??= new Set(
+            this.program
+                .getSourceFiles()
+                .filter(loweredSourceFile)
+                .flatMap((file) =>
+                    [...sourceFileNodes(file)].flatMap((node) =>
+                        writeSites(node).flatMap(({ target }) =>
+                            ts.isPropertyAccessExpression(target)
+                                ? [target.name.text]
+                                : [],
+                        ),
+                    ),
+                ),
+        ));
+    }
+    private writtenMemberNames: ReadonlySet<string> | undefined;
+
+    /** Whether code of its file writes `binding` after its declaration. */
+    private writesBinding(binding: ts.Declaration): boolean {
+        return [...sourceFileNodes(binding.getSourceFile())].some((node) =>
+            writeSites(node).some(
+                ({ target }) =>
+                    ts.isIdentifier(target) &&
+                    valueSymbolOf(this.checker, target)?.valueDeclaration ===
+                        binding,
+            ),
+        );
     }
 
     private variables(
@@ -3521,7 +3603,9 @@ class Frontend {
             return this.constant(node, undefined);
         const symbol = valueSymbolOf(this.checker, node);
         const declaration = symbol?.valueDeclaration;
-        const local = declaration && this.locals.get(declaration);
+        const local =
+            this.defaultExport(node, declaredSymbol(this.checker, node)) ??
+            (declaration && this.locals.get(declaration));
         if (local) {
             // A read in the source has the checker's type there, narrowing
             // included, but for one that may find the variable unset.
@@ -3625,6 +3709,42 @@ class Frontend {
             ts.isPropertyDeclaration(parent) ||
             ts.isArrayLiteralExpression(parent)
         );
+    }
+
+    /**
+     * The local holding the value of the `export default` that `symbol`,
+     * a name `node` reads, stands for through its imports and re-exports;
+     * undefined for another name.
+     */
+    private defaultExport(
+        node: ts.Node,
+        symbol: ts.Symbol | undefined,
+    ): IrLocal | undefined {
+        if (!symbol) return undefined;
+        const declaration = (
+            (symbol.flags & ts.SymbolFlags.Alias) !== 0
+                ? aliasChain(this.checker, symbol)
+                : [symbol]
+        )
+            .flatMap((each) => each.declarations ?? [])
+            .find(ts.isExportAssignment);
+        if (!declaration || !loweredSourceFile(declaration.getSourceFile()))
+            return undefined;
+        const local = this.locals.get(declaration);
+        if (!local && this.exportedBinding(declaration) === undefined)
+            this.fail(node, "a default export read before its module runs");
+        return local;
+    }
+
+    /** The binding an `export default` of a name exports as it is: one nothing writes after its declaration. */
+    private exportedBinding(
+        statement: ts.ExportAssignment,
+    ): ts.Declaration | undefined {
+        const name = unwrapExpression(statement.expression);
+        const binding = ts.isIdentifier(name)
+            ? valueSymbolOf(this.checker, name)?.valueDeclaration
+            : undefined;
+        return binding && !this.writesBinding(binding) ? binding : undefined;
     }
 
     /**

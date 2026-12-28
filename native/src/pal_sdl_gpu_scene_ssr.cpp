@@ -690,12 +690,12 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
         if (task.disposed || task.slot_retired || !frame_task_executes(task))
             continue;
 #if BBLITE_HAS_DEPTH_PYRAMID
-        if (task.kind == FrameTaskKind::depth_pyramid &&
+        if (task.kind == FrameTaskKind::depth_pyramid && task.depth_pyramid.source &&
             task.depth_pyramid.pyramid.value < engine.depth_pyramids.size()) {
             std::uint32_t src_w = fg_width;
             std::uint32_t src_h = fg_height;
-            if (task.depth_pyramid.source.source == RenderTextureSource::render_target) {
-                const RenderTargetHandle th = task.depth_pyramid.source.target;
+            if (task.depth_pyramid.source->source == RenderTextureSource::render_target) {
+                const RenderTargetHandle th = task.depth_pyramid.source->target;
                 if (th.value >= engine.render_targets.size() ||
                     th.value >= state.render_targets.size() ||
                     engine.render_targets[th.value].retired)

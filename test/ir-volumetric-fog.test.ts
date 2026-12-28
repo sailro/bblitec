@@ -3,14 +3,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
 
-/** The fog manifest of a scene whose module holds `declarations` and whose fog is `enable`. */
-function fogManifest(declarations: string, enable: string): string {
+/** The compiled scene whose module holds `declarations` and whose fog is `enable`. */
+function fogScene(declarations: string, enable: string) {
     const source = `
         import {
-            addToScene, createArcRotateCamera, createDirectionalLight, createEngine,
-            createFogVolume, createSceneContext, createSphere, createTexture3DFromData,
-            enableVolumetricFog, enableVolumetricFogColorField,
-            enableVolumetricFogSelfShadowing, enableVolumetricFogVolumes,
+            addToScene, createArcRotateCamera, createClusteredLightContainer,
+            createDirectionalLight, createEngine, createFogVolume,
+            createPcfDirectionalShadowGenerator, createPointLight, createSceneContext,
+            createSphere, createTexture3DFromData, enableVolumetricFog,
+            enableVolumetricFogClusteredLights, enableVolumetricFogColorField,
+            enableVolumetricFogLights, enableVolumetricFogSelfShadowing,
+            enableVolumetricFogVolumes,
             registerSceneWithShadowSupport, startEngine,
         } from "babylon-lite";
         ${declarations}
@@ -28,10 +31,12 @@ function fogManifest(declarations: string, enable: string): string {
             await startEngine(engine);
         }
         main();`;
-    return JSON.stringify(
-        compileIrSource(source, { fileName: "fog.ts" }).manifest,
-    );
+    return compileIrSource(source, { fileName: "fog.ts" });
 }
+
+/** The fog manifest of `fogScene`. */
+const fogManifest = (declarations: string, enable: string): string =>
+    JSON.stringify(fogScene(declarations, enable).manifest);
 
 const densityOf = (declarations: string, density: string): string[] => [
     ...new Set(
@@ -197,4 +202,88 @@ test("a fog option read from what the run decides is refused", () => {
             ),
         /depthMapping\.exponent must fold to a constant number/,
     );
+});
+
+test("a fog whose sun the run chooses selects the shader of that light's shadow", () => {
+    const { cpp, manifest } = fogScene(
+        "",
+        `const moon = createDirectionalLight([1, -1, 0], 1);
+         addToScene(scene, moon);
+         sun.shadowGenerator = createPcfDirectionalShadowGenerator(engine, sun, {});
+         enableVolumetricFog(scene, engine, { density: 0.1, sun: Math.random() > 0.5 ? sun : moon });`,
+    );
+    const shadows = [
+        ...JSON.stringify(manifest).matchAll(/"sunShadowType":"(\w+)"/g),
+    ].map((match) => match[1]);
+    assert.deepEqual([...new Set(shadows)].sort(), ["none", "pcf"]);
+    assert.match(cpp, /bbl::light_shadow_filter_index\(/);
+    assert.match(cpp, /throw std::runtime_error\("No volumetric fog shader/);
+});
+
+test("a fog option that chooses a shader is one generation knows", () => {
+    const light = `const lamp = createPointLight([0, 1, 0], 1);
+        addToScene(scene, lamp);
+        const some = Math.random() > 0.5;
+        const fog = enableVolumetricFog(scene, engine, medium);`;
+    for (const [option, refusal] of [
+        ['falloff: some ? "physical" : "standard"', /entry\.falloff must fold/],
+        ["shadows: some", /entry\.shadows must fold/],
+    ] as const)
+        assert.throws(
+            () =>
+                fogScene(
+                    "",
+                    `${light} enableVolumetricFogLights(fog, [{ light: lamp, ${option} }]);`,
+                ),
+            refusal,
+        );
+    assert.throws(
+        () =>
+            fogScene(
+                "",
+                `${light}
+                 const cluster = createClusteredLightContainer([lamp]);
+                 addToScene(scene, cluster);
+                 enableVolumetricFogClusteredLights(fog, cluster, { falloff: some ? "gltf" : "standard" });`,
+            ),
+        /Lights falloff must fold/,
+    );
+});
+
+test("a fog reads the options the run gives, its distance from the camera by default", () => {
+    const { cpp } = fogScene(
+        `type Bounds = { min: [number, number, number]; max: [number, number, number] };
+         const boxes: Bounds[] = [
+             { min: [0, 0, 0], max: [1, 1, 1] },
+             { min: [0, 0, 0], max: [2, 2, 2] },
+         ];`,
+        `enableVolumetricFogVolumes(enableVolumetricFog(scene, engine, { density: 0.1 }), [
+             createFogVolume({
+                 density: 1,
+                 shape: "custom",
+                 bounds: boxes[Math.floor(Math.random() * 2)]!,
+                 densitySource: { functionName: "one", shader: "fn one(p:vec3f)->f32{return 1.0;}" },
+             }),
+         ]);`,
+    );
+    assert.match(cpp, /bbl::set_fog_volume_options_bounds\(o, [^;]*boxes/);
+    assert.match(
+        cpp,
+        /o\.max_distance = bbl::default_volumetric_fog_distance\(/,
+    );
+    // Options that copy a value read its fields too.
+    const copied = (options: string): string =>
+        fogScene(
+            "",
+            `const thin = { density: 0.2 + Math.random(), height: 1 };
+             enableVolumetricFog(scene, engine, ${options});`,
+        ).cpp;
+    for (const options of [
+        "{ ...thin, maxDensity: 2 }",
+        "{ density: 1, maxDensity: 2, ...thin }",
+    ])
+        assert.match(
+            copied(options),
+            /o\.density = [^;]*density[^;]*; o\.height = [^;]*height[^;]*;.* o\.max_density = 2\.0;/,
+        );
 });

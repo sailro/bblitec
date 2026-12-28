@@ -208,6 +208,9 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         }
         return std::nullopt;
     }
+    if (object.get_if<MeshSkeleton>() || object.get_if<MeshVat>())
+        return key == "joints1Buffer" || key == "weights1Buffer" ? std::optional(Value(Null{}))
+                                                                 : std::nullopt;
     if (const auto* gti = object.get_if<GpuTextureIdentity>()) {
         if (key == "format")
             return Value(std::string(gti->texels ? "rgba32float" : "rgba8unorm"));
@@ -508,8 +511,9 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 const MaterialHandle next{static_cast<std::uint32_t>(engine->materials.size() - 1)};
                 each_own_property(value, {}, [&](const std::string& prop, const Value& prop_val) {
                     if (!material_set(*engine, next, prop, prop_val))
-                        throw Unsupported("A mesh's material given as an object with the property '" +
-                                          prop + "'.");
+                        throw Unsupported(
+                            "A mesh's material given as an object with the property '" + prop +
+                            "'.");
                 });
                 handle_at(engine->meshes, *mesh).material = next;
                 return true;

@@ -451,6 +451,27 @@ function sums(a: number, b: number) {
     document.body.appendChild(box);
 }
 sums(12, 3);
+function presence(stored: boolean) {
+    const early = document.createElement("div");
+    if (early.querySelector(".late") !== null) throw new Error("markup found before its store");
+    early.innerHTML = '<b class="late">late</b>';
+    const cleared = document.createElement("div");
+    cleared.innerHTML = '<b class="gone">gone</b>';
+    cleared.innerHTML = "";
+    if (cleared.querySelector(".gone") !== null || cleared.querySelectorAll(".gone").length !== 0)
+        throw new Error("cleared markup found");
+    const chosen = document.createElement("div");
+    if (stored) chosen.innerHTML = '<b class="some">some</b>';
+    const found = chosen.querySelector(".some");
+    if ((found !== null) !== stored || chosen.querySelector(".none") !== null)
+        throw new Error("conditional markup");
+    if (found) {
+        found.className = "none";
+        if (chosen.querySelector(".none") !== found) throw new Error("changed class");
+    }
+}
+presence(false);
+presence(true);
 globalThis.close();`,
         { fileName: "choices.ts" },
     );
@@ -1750,10 +1771,16 @@ function apply(css: string, side: boolean) {
 }
 apply(".a{color:red}.c{color:green}", true);
 apply(".b{color:blue}", false);
-apply(String(calls), true);
 console.log(calls);
 globalThis.close();`;
     const { cpp } = compileIrSource(source, { fileName: "styles.ts" });
+    assert.throws(
+        () =>
+            compileIrSource(source + "\napply(String(calls), true);", {
+                fileName: "styles.ts",
+            }),
+        /A <style> element's text is a sheet generation knows here/,
+    );
     assert.equal(cpp.match(/bbl::ui_clear_style_rules\(/g)?.length, 2);
     assert.equal(cpp.match(/bbl::ui_add_class_style\(/g)?.length, 3);
     assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
@@ -1792,9 +1819,7 @@ void ui_set_text(Engine&, UiElementHandle h, std::string text) {
                 "1:1a1c1.a{color:red}.c{color:green}",
                 "4:4b4.b{color:blue}",
                 "3:3b3.b{color:blue}",
-                "52", // Unrecognized text still reaches the setter, with no rule changes.
-                "5:5b5.b{color:blue}",
-                "3",
+                "2",
             ]);
         },
     );
@@ -2956,8 +2981,8 @@ const url = URL.createObjectURL(new Blob(["bytes"]));
     assert.deepEqual(codecs("console.log(url); URL.revokeObjectURL(url);"), []);
 });
 
-test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
-    const { cpp } = compileIrSource(
+test("registers image load/error handlers and listeners and reads natural dimensions and canvas image data", (t) => {
+    const { cpp, manifest } = compileIrSource(
         engineProgram(`    const img = document.createElement("img");
     let loaded = 0;
     const onErr = () => {
@@ -2967,6 +2992,8 @@ test("registers image load/error listeners and reads natural dimensions and canv
         loaded = img.naturalWidth + img.naturalHeight;
     };
     img.onerror = onErr;
+    img.addEventListener("load", onErr);
+    img.onload = null;
     const buffer = document.createElement("canvas");
     const ctx = buffer.getContext("2d");
     if (ctx) {
@@ -2975,11 +3002,46 @@ test("registers image load/error listeners and reads natural dimensions and canv
     }`),
         { fileName: "image-load-and-pixels.ts" },
     );
-    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "load",/);
-    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "error",/);
+    // A handler is one slot, which each store replaces and null empties.
+    assert.equal(
+        cpp.match(/bbl::set_dom_pointer_handler\([^;]*, "load",/g)?.length,
+        2,
+    );
+    assert.match(cpp, /bbl::set_dom_pointer_handler\([^;]*, "error",/);
+    assert.equal(cpp.match(/bbl::on_dom_pointer\([^;]*, "load",/g)?.length, 1);
     assert.match(cpp, /bbl::ui_image_natural_width\(/);
     assert.match(cpp, /bbl::ui_image_natural_height\(/);
     assert.match(cpp, /bbl::ui_canvas_get_image_data\(/);
+    buildIrNative(
+        t,
+        "ir-browser-native/image-handlers",
+        cpp,
+        manifest.features,
+        { flags: HEADLESS_REALM_FLAGS },
+    );
+});
+
+test("a media element's members are its video's", () => {
+    const compile = (body: string): string =>
+        compileIrSource(
+            engineProgram(`    const video = document.createElement("video");
+    const media: HTMLMediaElement = video;
+${body}`),
+            { fileName: "media-members.ts" },
+        ).cpp;
+    const cpp =
+        compile(`    const quiet = (each: HTMLMediaElement): void => { each.muted = true; };
+    media.loop = true;
+    quiet(media);
+    console.log(media.loop, media.duration, media.muted);`);
+    assert.match(cpp, /bbl::ui_set_boolean_attribute\([^;]*, "loop", true\)/);
+    assert.match(cpp, /bbl::ui_video_set_muted\(/);
+    assert.match(cpp, /quiet_NaN\(\)/);
+    for (const name of ["volume", "currentTime"])
+        assert.throws(
+            () => compile(`    media.${name} = 0.5;`),
+            /writes are not lowered: a video element without a decoder/,
+        );
 });
 
 test("spells window storage listeners reading StorageEvent fields", () => {

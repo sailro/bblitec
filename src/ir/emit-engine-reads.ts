@@ -26,6 +26,7 @@ import { textLayerPositionCpp } from "../compiler/text-surface.js";
 import { nullability } from "../compiler/type-facts.js";
 import { doubleLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     optionalRenderTextureBoxedCpp,
     publishedTextureValueCpp,
 } from "../engine-operations.js";
@@ -81,6 +82,45 @@ const SHADER_MATERIAL_READS: ReadonlyMap<string, string> = new Map([
     ["_uboVersion", "material_ubo_version_value"],
 ]);
 
+/** A record's colour or vector read as the program's array (`bbl::ir::record_numbers`). */
+function recordNumbersCpp(place: string, lanes: "rgb" | "xyz"): string {
+    return `bbl::ir::record_numbers({${[...lanes].map((lane) => `static_cast<double>(${place}.${lane})`).join(", ")}})`;
+}
+
+/** The numbers of a volumetric fog dust task, by its record's fields. */
+const VOLUMETRIC_FOG_DUST_NUMBERS: Readonly<Record<string, string>> = {
+    count: "count",
+    radius: "radius",
+    size: "size",
+    intensity: "intensity",
+    turbulence: "turbulence",
+    twinkle: "twinkle",
+    timeScale: "time_scale",
+    time: "time",
+};
+
+/** Where a volumetric fog dust task keeps `name`: a number, or a vector. */
+export function volumetricFogDustField(
+    object: EngineOperand,
+    name: string,
+    engine: () => string,
+): { readonly location: string; readonly vector: boolean } | undefined {
+    const type = object.expression.type;
+    if (
+        (type.aliasSymbol?.name ?? type.getSymbol()?.name) !==
+        "VolumetricFogDustTask"
+    )
+        return undefined;
+    const vector = name === "drift";
+    const field = vector ? name : VOLUMETRIC_FOG_DUST_NUMBERS[name];
+    return field === undefined
+        ? undefined
+        : {
+              location: `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust.${field}`,
+              vector,
+          };
+}
+
 /** Spells `key in object` on a handle-held object (`EngineEmission.inTest`). */
 export function emitEngineInTest(
     options: EngineEmissionOptions,
@@ -132,14 +172,14 @@ export function emitEngineRead(
         name === ENGINE_MEMBER_DISPATCH.imageProcessing
     )
         return {
-            cpp: `[&](const auto& env) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"exposure", "contrast", "toneMappingEnabled", "toneMapping"}); return bbl::ir::make_object(shape, {bbl::ir::Value(static_cast<double>(env.exposure)), bbl::ir::Value(static_cast<double>(env.contrast)), bbl::ir::Value(env.tone_mapping_enabled), env.tone_mapping.empty() ? bbl::ir::Value() : bbl::ir::Value(env.tone_mapping)}); }(${object.cpp}.environment)`,
+            cpp: `bbl::ir::image_processing_value(${object.cpp})`,
             value: true,
         };
     if (object.handle === "camera") {
         const cameraVector = cameraVectorField(name);
         if (cameraVector)
             return {
-                cpp: `[&](const auto& v) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z"}); return bbl::ir::make_object(shape, {bbl::ir::Value(static_cast<double>(v.x)), bbl::ir::Value(static_cast<double>(v.y)), bbl::ir::Value(static_cast<double>(v.z))}); }(${recordAt(`${engine()}.cameras`, object.cpp)}.${cameraVector})`,
+                cpp: `bbl::ir::camera_vector_value(${engine()}, ${object.cpp}, &bbl::CameraRecord::${cameraVector})`,
                 value: true,
             };
     }
@@ -167,7 +207,7 @@ export function emitEngineRead(
         if (vfSetting.value === "color3") {
             const ref = `${recordAt(`${engine()}.volumetric_fogs`, object.cpp)}.${vfSetting.field}`;
             return {
-                cpp: `bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${ref}.r)), bbl::ir::Value(static_cast<double>(${ref}.g)), bbl::ir::Value(static_cast<double>(${ref}.b))})`,
+                cpp: recordNumbersCpp(ref, "rgb"),
                 value: true,
             };
         }
@@ -186,20 +226,20 @@ export function emitEngineRead(
         const ref = `${recordAt(`${engine()}.fog_volumes`, object.cpp)}.${fvSetting.field}`;
         if (fvSetting.value === "color3") {
             return {
-                cpp: `bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${ref}.r)), bbl::ir::Value(static_cast<double>(${ref}.g)), bbl::ir::Value(static_cast<double>(${ref}.b))})`,
+                cpp: recordNumbersCpp(ref, "rgb"),
                 value: true,
             };
         }
         if (fvSetting.value === "vec3") {
             return {
-                cpp: `bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${ref}.x)), bbl::ir::Value(static_cast<double>(${ref}.y)), bbl::ir::Value(static_cast<double>(${ref}.z))})`,
+                cpp: recordNumbersCpp(ref, "xyz"),
                 value: true,
             };
         }
         if (fvSetting.value === "distance-fade") {
             const rec = recordAt(`${engine()}.fog_volumes`, object.cpp);
             return {
-                cpp: `(${rec}.has_distance_fade ? bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${rec}.distance_fade[0])), bbl::ir::Value(static_cast<double>(${rec}.distance_fade[1]))}) : bbl::ir::Value(bbl::js::Null{}))`,
+                cpp: `(${rec}.has_distance_fade ? bbl::ir::record_numbers({${rec}.distance_fade[0], ${rec}.distance_fade[1]}) : bbl::ir::Value(bbl::js::Null{}))`,
                 value: true,
             };
         }
@@ -211,7 +251,7 @@ export function emitEngineRead(
     if (object.handle === "fog-volume" && name === "densityMask") {
         const rec = recordAt(`${engine()}.fog_volumes`, object.cpp);
         return {
-            cpp: `[&](const bbl::FogVolumeRecord& v) { if (!v.density_mask_texture.has_value()) return bbl::ir::Value(); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"tiling", "offset"}); return bbl::ir::make_object(s, {bbl::ir::make_array({bbl::ir::Value(static_cast<double>(v.density_mask_tiling.x)), bbl::ir::Value(static_cast<double>(v.density_mask_tiling.y)), bbl::ir::Value(static_cast<double>(v.density_mask_tiling.z))}), bbl::ir::make_array({bbl::ir::Value(static_cast<double>(v.density_mask_offset.x)), bbl::ir::Value(static_cast<double>(v.density_mask_offset.y)), bbl::ir::Value(static_cast<double>(v.density_mask_offset.z))})}); }(${rec})`,
+            cpp: `[&](const bbl::FogVolumeRecord& v) { if (!v.density_mask_texture.has_value()) return bbl::ir::Value(); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"tiling", "offset"}); return bbl::ir::object_freeze(bbl::ir::make_object(s, {${recordNumbersCpp("v.density_mask_tiling", "xyz")}, ${recordNumbersCpp("v.density_mask_offset", "xyz")}})); }(${rec})`,
             value: true,
         };
     }
@@ -238,7 +278,7 @@ export function emitEngineRead(
     if (object.handle === "light-cookie" && name === "color") {
         const ref = `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color`;
         return {
-            cpp: `bbl::ir::Value::array({bbl::ir::Value::number(${ref}.x), bbl::ir::Value::number(${ref}.y), bbl::ir::Value::number(${ref}.z)})`,
+            cpp: recordNumbersCpp(ref, "xyz"),
             value: true,
         };
     }
@@ -260,13 +300,18 @@ export function emitEngineRead(
                   : "ground_color";
         const ref = `${recordAt(`${engine()}.lights`, object.cpp)}.${field}`;
         return {
-            cpp: `bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${ref}.r)), bbl::ir::Value(static_cast<double>(${ref}.g)), bbl::ir::Value(static_cast<double>(${ref}.b))})`,
+            cpp: recordNumbersCpp(ref, "rgb"),
             value: true,
         };
     }
-    if (object.handle === "material" && name === "plugins") {
-        return { cpp: "bbl::ir::Value()", value: true };
-    }
+    if (object.handle === "material" && name === "plugins")
+        return {
+            cpp:
+                spelling?.kind === STORE_SPELLING_KIND.appendedPlugins
+                    ? "bbl::ir::Value()"
+                    : `bbl::ir::material_plugins_value(${engine()}, ${object.cpp})`,
+            value: true,
+        };
     if (isSceneNodeHandle(object.handle) && name === "metadata") {
         return {
             cpp:
@@ -283,30 +328,11 @@ export function emitEngineRead(
                 primitive: "number",
             };
         }
-        const typeName =
-            object.expression.type.aliasSymbol?.name ??
-            object.expression.type.getSymbol()?.name;
-        if (typeName === "VolumetricFogDustTask") {
-            const rec = `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
-            const dustNum: Record<string, string> = {
-                count: "count",
-                radius: "radius",
-                size: "size",
-                intensity: "intensity",
-                turbulence: "turbulence",
-                twinkle: "twinkle",
-                timeScale: "time_scale",
-                time: "time",
-            };
-            const field = dustNum[name];
-            if (field) return { cpp: `${rec}.${field}`, primitive: "number" };
-            if (name === "drift") {
-                return {
-                    cpp: `bbl::ir::make_array({bbl::ir::Value(static_cast<double>(${rec}.drift.x)), bbl::ir::Value(static_cast<double>(${rec}.drift.y)), bbl::ir::Value(static_cast<double>(${rec}.drift.z))})`,
-                    value: true,
-                };
-            }
-        }
+        const dust = volumetricFogDustField(object, name, engine);
+        if (dust)
+            return dust.vector
+                ? { cpp: recordNumbersCpp(dust.location, "xyz"), value: true }
+                : { cpp: dust.location, primitive: "number" };
     }
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoNormal)
         return {
@@ -507,25 +533,22 @@ export function emitEngineRead(
         const rec = recordAt(`${engine()}.meshes`, object.cpp);
         if (name === "vat") {
             return {
-                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.has_vat) return bbl::ir::Value(); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({"joints1Buffer"}); return bbl::ir::make_object(s, {bbl::ir::Value(bbl::js::Null{})}); }(${rec})`,
+                cpp: `(${rec}.has_vat ? bbl::ir::box_engine(bbl::ir::MeshVat{${object.cpp}}) : bbl::ir::Value())`,
                 value: true,
             };
         }
         if (name === "skeleton") {
             return {
-                cpp: `[&](const bbl::MeshRecord& m) -> bbl::ir::Value { if (!m.skeleton_attached) return bbl::ir::Value(bbl::js::Null{}); static const bbl::ir::Shape& s = bbl::ir::Shape::literal({}); return bbl::ir::make_object(s, {}); }(${rec})`,
+                cpp: `(${rec}.skeleton_attached ? bbl::ir::box_engine(bbl::ir::MeshSkeleton{${object.cpp}}) : bbl::ir::Value(bbl::js::Null{}))`,
                 value: true,
             };
         }
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record")) {
-        const field =
-            name === "dispose" ? "dispose_override" : "record_override";
+    if (object.handle === "task" && (name === "dispose" || name === "record"))
         return {
-            cpp: `[&](const bbl::FrameTaskRecord& t) -> bbl::ir::Value { return t.${field} ? bbl::ir::callback_value(t.${field}) : bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Args) -> bbl::ir::Value { return bbl::ir::Value(); }))); }(${recordAt(`${engine()}.frame_tasks`, object.cpp)})`,
+            cpp: FRAME_TASK_METHODS.readCpp(engine(), object.cpp, name),
             value: true,
         };
-    }
     if (
         object.handle === "vat-bake" &&
         (name === "boneMatrices" || name === "boneOrigins")
@@ -555,7 +578,7 @@ export function emitEngineRead(
         }
         if (name === "position" || name === "diffuse" || name === "direction") {
             return {
-                cpp: `[&](const auto& v) { return bbl::ir::make_array({bbl::ir::Value(v[0]), bbl::ir::Value(v[1]), bbl::ir::Value(v[2])}); }(bbl::clustered_light_at(${engine()}, ${object.cpp}).${name})`,
+                cpp: `[&](const auto& v) { return bbl::ir::record_numbers({v[0], v[1], v[2]}); }(bbl::clustered_light_at(${engine()}, ${object.cpp}).${name})`,
                 value: true,
             };
         }

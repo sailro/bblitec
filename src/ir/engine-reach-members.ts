@@ -97,6 +97,7 @@ import {
 import type { AssetMeshWalk } from "../compiler/types.js";
 import { writable } from "../compiler/writable.js";
 import {
+    FRAME_TASK_METHODS,
     engineOperation,
     FRAME_GRAPH_CONTEXT,
     GPU_ERROR_LISTENER,
@@ -219,7 +220,7 @@ import {
     helperReadHandle,
     presentEngineHandleKind,
 } from "./storage.js";
-import { walkFunction } from "./walk.js";
+import { walker, walkFunction } from "./walk.js";
 
 /**
  * The clone the pin's container of one entity holds,
@@ -2167,15 +2168,50 @@ export function assetRootWrite(
         refuse(value.node, SET_PARENT.staleRootRefusal);
 }
 
+/** The reads a fold of plugin WGSL took a value for, each with that value. */
+type FoldedReads = ReadonlyMap<IrExpression, number>;
+
+/** The number the program's one store of `fov` to the camera local `camera` gives it, if generation knows it. */
+function onlyFovStored(
+    state: ReachState,
+    camera: IrExpression,
+    assumed: Map<IrExpression, number>,
+    depth: number,
+): number | undefined {
+    const holder = unview(camera);
+    if (holder.kind !== "local") return undefined;
+    const stores: (IrExpression & { kind: "assign" })[] = [];
+    for (const fn of state.program.functions)
+        walkFunction(fn, (each) => {
+            if (
+                each.kind !== "assign" ||
+                each.target.kind !== "property" ||
+                each.target.name !== "fov"
+            )
+                return;
+            const target = unview(each.target.object);
+            if (target.kind === "local" && target.local === holder.local)
+                stores.push(each);
+        });
+    const [store] = stores;
+    if (!store || stores.length > 1 || store.operator !== undefined)
+        return undefined;
+    const value = resolveExecutedPluginArg(state, store.value, assumed, depth);
+    return typeof value === "number" ? value : undefined;
+}
+
 /**
  * Resolves a call argument for closed-realm `MaterialPlugin` folding
  * (`tryFoldExecutedMaterialPlugins`): static values, object/array literals,
- * un-reassigned locals, arithmetic over resolved numbers, known canvas/camera
- * properties, and pure helper calls (e.g. URL builders or vector alignment).
+ * un-reassigned locals, arithmetic over resolved numbers, and pure helper
+ * calls (e.g. URL builders or vector alignment). A canvas's size is the
+ * window's, a camera's `fov` the one value the program stores to it: each
+ * joins `assumed`, which the run checks (`FoldedReads`).
  */
 function resolveExecutedPluginArg(
     state: ReachState,
     expression: IrExpression,
+    assumed: Map<IrExpression, number>,
     depth = 0,
 ): unknown {
     if (depth > 12) return UNKNOWN_AT_GENERATION;
@@ -2187,7 +2223,7 @@ function resolveExecutedPluginArg(
             if (u.local.reassigned) return UNKNOWN_AT_GENERATION;
             const init = localInitializer(u.local);
             return init
-                ? resolveExecutedPluginArg(state, init, depth + 1)
+                ? resolveExecutedPluginArg(state, init, assumed, depth + 1)
                 : UNKNOWN_AT_GENERATION;
         }
         case "array": {
@@ -2197,6 +2233,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     elem.value,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2212,6 +2249,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     fieldExpr,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2229,43 +2267,23 @@ function resolveExecutedPluginArg(
                 libraryName(nonNullObjectType.getSymbol()) ===
                     "HTMLCanvasElement"
             ) {
-                if (u.name === "width") return 1280;
-                if (u.name === "height") return 720;
+                if (u.name === "width" || u.name === "height") {
+                    const size = state.options[u.name];
+                    assumed.set(u, size);
+                    return size;
+                }
             }
             if (handle === "camera" && u.name === "fov") {
-                const target = unview(u.object);
-                if (target.kind === "local") {
-                    for (const fn of state.program.functions) {
-                        let found: unknown = UNKNOWN_AT_GENERATION;
-                        walkFunction(fn, (expr) => {
-                            if (
-                                expr.kind === "assign" &&
-                                expr.operator === undefined &&
-                                expr.target.kind === "property" &&
-                                expr.target.name === "fov" &&
-                                unview(expr.target.object).kind === "local" &&
-                                (
-                                    unview(
-                                        expr.target.object,
-                                    ) as IrExpression & {
-                                        kind: "local";
-                                    }
-                                ).local === target.local
-                            ) {
-                                const v = resolveExecutedPluginArg(
-                                    state,
-                                    expr.value,
-                                    depth + 1,
-                                );
-                                if (typeof v === "number") found = v;
-                            }
-                        });
-                        if (found !== UNKNOWN_AT_GENERATION) return found;
-                    }
-                }
-                return 0.8;
+                const fov = onlyFovStored(state, u.object, assumed, depth + 1);
+                if (fov !== undefined) assumed.set(u, fov);
+                return fov ?? UNKNOWN_AT_GENERATION;
             }
-            const base = resolveExecutedPluginArg(state, u.object, depth + 1);
+            const base = resolveExecutedPluginArg(
+                state,
+                u.object,
+                assumed,
+                depth + 1,
+            );
             if (
                 base !== UNKNOWN_AT_GENERATION &&
                 typeof base === "object" &&
@@ -2280,6 +2298,7 @@ function resolveExecutedPluginArg(
             const operand = resolveExecutedPluginArg(
                 state,
                 u.operand,
+                assumed,
                 depth + 1,
             );
             if (typeof operand === "number") {
@@ -2289,8 +2308,18 @@ function resolveExecutedPluginArg(
             return UNKNOWN_AT_GENERATION;
         }
         case "binary": {
-            const left = resolveExecutedPluginArg(state, u.left, depth + 1);
-            const right = resolveExecutedPluginArg(state, u.right, depth + 1);
+            const left = resolveExecutedPluginArg(
+                state,
+                u.left,
+                assumed,
+                depth + 1,
+            );
+            const right = resolveExecutedPluginArg(
+                state,
+                u.right,
+                assumed,
+                depth + 1,
+            );
             if (typeof left === "number" && typeof right === "number") {
                 switch (u.operator) {
                     case "+":
@@ -2332,6 +2361,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     arg.value,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2370,7 +2400,8 @@ function tryFoldExecutedMaterialPlugins(
               readonly value: unknown;
           }
         | undefined,
-): FoldedMaterialPlugins | undefined {
+): (FoldedMaterialPlugins & { readonly reads: FoldedReads }) | undefined {
+    const assumed = new Map<IrExpression, number>();
     // Find the innermost IrFunction containing this `material.plugins = ...` store.
     const targetFile = value.node.getSourceFile();
     let enclosing: IrFunction | undefined;
@@ -2453,7 +2484,7 @@ function tryFoldExecutedMaterialPlugins(
             args.push(glb.value as ExecutedArgument);
             continue;
         }
-        const resolved = resolveExecutedPluginArg(state, arg.value);
+        const resolved = resolveExecutedPluginArg(state, arg.value, assumed);
         if (resolved !== UNKNOWN_AT_GENERATION) {
             args.push(resolved as ExecutedArgument);
             continue;
@@ -2535,11 +2566,35 @@ function tryFoldExecutedMaterialPlugins(
     ) {
         return undefined;
     }
-    return foldExecutedMaterialPlugins(
+    const folded = foldExecutedMaterialPlugins(
         materialCollector.plugins,
         value.node,
         family,
     );
+    return folded && { ...folded, reads: assumed };
+}
+
+/**
+ * The reads a fold took a value for (`FoldedReads`), each recorded for the
+ * run to compare, and the index the store checks them under; undefined
+ * for a fold that took none.
+ */
+function recordFoldedReads(
+    state: ReachState,
+    store: IrExpression,
+    reads: FoldedReads,
+): number | undefined {
+    if (reads.size === 0) return undefined;
+    const { checkedFolds } = state;
+    if (!checkedFolds.includes(store)) checkedFolds.push(store);
+    const fold = checkedFolds.indexOf(store);
+    for (const [read, value] of reads)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.foldedRead,
+            fold,
+            value,
+        });
+    return fold;
 }
 
 /**
@@ -2588,8 +2643,20 @@ export function materialPluginsStore(
             node,
             "A plugin list grown from the material's own is not reached yet.",
         );
+    if (appended) {
+        const list = unview(value.value);
+        const own = list.kind === "array" ? list.elements[0]?.value : undefined;
+        if (own)
+            walker((each) => {
+                if (each.kind === "property" && each.name === "plugins")
+                    state.storeSpellings.set(each, {
+                        kind: STORE_SPELLING_KIND.appendedPlugins,
+                    });
+            }).expression(own);
+    }
     let plugins: ReturnType<typeof foldMaterialPluginList>;
     let members: ReturnType<typeof runTimePluginMembers>;
+    let checked: number | undefined;
     if (appended) {
         try {
             const foldedAppended = foldMaterialPluginElements(
@@ -2636,6 +2703,7 @@ export function materialPluginsStore(
                         ],
                     };
                     members = runTimePluginMembers(executed);
+                    checked = recordFoldedReads(state, value, executed.reads);
                 } else {
                     state.storeSpellings.set(value, {
                         kind: STORE_SPELLING_KIND.materialPlugins,
@@ -2692,6 +2760,7 @@ export function materialPluginsStore(
             plugins,
         ),
         members,
+        ...(checked === undefined ? {} : { checked }),
     });
 }
 
@@ -2717,6 +2786,39 @@ export function reachMemberFeature(
         );
         if (holder && isLibraryNodeHandle(holder))
             reachFeature(state, LIBRARY_NODE_PARENT.feature, value.node);
+    }
+    // A field of a mesh's attach record (`bbl::ir::MeshAttachRecord`).
+    if (value.kind === "property") {
+        const record = unview(value.object);
+        if (
+            record.kind === "property" &&
+            (record.name === "skeleton" || record.name === "vat") &&
+            engineHandleKind(record.object.type) === "mesh" &&
+            value.name !== "joints1Buffer" &&
+            value.name !== "weights1Buffer"
+        )
+            return refuse(
+                value.node,
+                `A mesh's ${record.name} is tested for presence here; its ${value.name} is not read natively.`,
+            );
+    }
+    // A frame task's own `record` or `dispose` (`FRAME_TASK_METHODS`).
+    const taskMethod =
+        value.kind === "call" && value.callee.kind === "method"
+            ? ([value.callee.receiver, value.callee.name, "call"] as const)
+            : value.kind === "assign" && value.target.kind === "property"
+              ? ([value.target.object, value.target.name, "store"] as const)
+              : value.kind === "property"
+                ? ([value.object, value.name, "read"] as const)
+                : undefined;
+    if (taskMethod && engineHandleKind(taskMethod[0].type) === "task") {
+        const [{ type }, name, use] = taskMethod;
+        const owner = FRAME_TASK_METHODS.owner(type, name, use);
+        if (owner === "refused")
+            return refuse(value.node, FRAME_TASK_METHODS.refusal);
+        if (owner)
+            for (const feature of FRAME_TASK_METHODS.features[owner])
+                reachFeature(state, feature, value.node);
     }
     // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
     if (pixelsTextureUpload(value))
@@ -2890,7 +2992,8 @@ export function reachMemberFeature(
     else if (
         value.kind === "call" &&
         value.callee.kind === "method" &&
-        value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener &&
+        (value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener ||
+            value.callee.name === ENGINE_METHOD_DISPATCH.removeEventListener) &&
         helperReadHandle(value.callee.receiver) === "gpu-device"
     )
         reachFeature(state, GPU_ERROR_LISTENER.feature, value.node);

@@ -70,6 +70,8 @@ import {
     spriteRendererClearColor,
 } from "./lowering/pinned-factory-defaults.js";
 import ts from "typescript";
+import { isPinnedType } from "./compiler/data-types.js";
+import { presentMembers } from "./compiler/type-facts.js";
 import {
     doubleLiteral,
     floatLiteral,
@@ -286,10 +288,11 @@ export interface SpelledField {
     /**
      * A value its type admits undefined for, bound once: `absent` where
      * it is nullish (the pin's `??`), else `present` of its lanes (the
-     * value as a number, or its `keys`' ToNumber).
+     * value as a number, or its `keys`' ToNumber) and of the value itself,
+     * a `bbl::ir::Value`.
      */
     readonly orAbsent?: (
-        present: (lanes: readonly string[]) => string,
+        present: (lanes: readonly string[], value: string) => string,
         absent: string,
         keys?: readonly string[],
     ) => string;
@@ -327,17 +330,18 @@ export interface SpelledField {
 }
 
 /**
- * `device.addEventListener("uncapturederror", listener)` on the engine's
- * GPU device: the one event the native device reports, its feature, and
- * the native registration over a `std::function<void(const std::string&)>`
- * listener of the error's message.
+ * `addEventListener` and `removeEventListener` of `uncapturederror` on the
+ * engine's GPU device: the one event the native device reports, its
+ * feature, and the native calls over the program's values.
  */
 export const GPU_ERROR_LISTENER = {
     event: "uncapturederror",
     feature: "engine:device-recovery",
     refusal: "Only GPU uncapturederror listeners are represented.",
-    cpp: (device: string, listener: string): string =>
-        `bbl::add_gpu_error_listener(${device}, ${listener})`,
+    addCpp: (device: string, args: readonly string[]): string =>
+        `bbl::ir::add_gpu_error_listener(${[device, ...args].join(", ")})`,
+    removeCpp: (device: string, listener: string): string =>
+        `bbl::ir::remove_gpu_error_listener(${device}, ${listener})`,
 } as const;
 
 /**
@@ -592,11 +596,13 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
     const maximum = options.field?.("maxDistance");
     if (maximum)
         fields.push(
-            `.max_distance = ${nullablePhysicsLaneCpp("number", maximum.isNull ? undefined : spelledNumber(maximum, "maxDistance"))}`,
+            `.max_distance = ${nullablePhysicsFieldCpp(maximum.isNull ? undefined : maximum, "number", "maxDistance")}`,
         );
     const collision = options.field?.("collision");
     if (collision)
-        fields.push(`.collision = ${spelledBoolean(collision, "collision")}`);
+        fields.push(
+            `.collision = ${optionCpp(collision, "boolean", "false", "collision")}`,
+        );
     return fields.join(", ");
 }
 
@@ -819,11 +825,15 @@ export const POLYHEDRON = {
     optionsRefusal: "Reached polyhedra name their type, size and flatness.",
     typeRefusal:
         "A polyhedron's type selects a pinned table row at generation, so it must be a compile-time number.",
-    /** The native call: `type` generation knows (undefined unnamed), each other option's spelling (undefined unnamed). */
+    /** The native call: `type` generation knows (undefined unnamed), each other option's spelling, `given` that value, or `absent` where the run gives none. */
     cpp: (
         engine: string,
         type: number | undefined,
-        option: (name: PolyhedronSpelledOption) => string | undefined,
+        option: (
+            name: PolyhedronSpelledOption,
+            absent: string,
+            given?: (value: string) => string,
+        ) => string,
     ): string => {
         const pinned = (local: string): number =>
             pinnedMeshOptionDefault(
@@ -835,21 +845,30 @@ export const POLYHEDRON = {
         const preset = pinnedPolyhedron(
             named < 0 || named >= pinnedPolyhedronCount() ? 0 : named,
         );
-        const size = option("size");
+        // Read once, as each axis takes it.
+        const size = option(
+            "size",
+            "std::optional<double>{}",
+            (value) => `std::optional<double>{${value}}`,
+        );
         const axis = (name: "sizeX" | "sizeY" | "sizeZ"): string =>
-            option(name) ?? size ?? doubleLiteral(pinned(name));
-        const flat =
-            option("flat") ??
+            option(
+                name,
+                `polyhedron_size.value_or(${doubleLiteral(pinned(name))})`,
+            );
+        const flat = option(
+            "flat",
             String(
                 pinnedMeshOptionFlag(
                     "src/mesh/create-polyhedron.ts",
                     "createPolyhedronData",
                     "flat",
                 ),
-            );
+            ),
+        );
         const rows = (table: readonly (readonly number[])[]): string =>
             `{${table.map((row) => `{${row.map((value) => doubleLiteral(value)).join(", ")}}`).join(", ")}}`;
-        return `bbl::create_polyhedron(${engine}, bbl::PolyhedronOptions{${axis("sizeX")}, ${axis("sizeY")}, ${axis("sizeZ")}, ${flat}, ${rows(preset.vertex)}, ${rows(preset.face)}})`;
+        return `bbl::create_polyhedron(${engine}, [&](const std::optional<double> polyhedron_size) { return bbl::PolyhedronOptions{${axis("sizeX")}, ${axis("sizeY")}, ${axis("sizeZ")}, ${flat}, ${rows(preset.vertex)}, ${rows(preset.face)}}; }(${size}))`;
     },
 } as const;
 
@@ -1061,8 +1080,10 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
                                               `${name}'s maxDistance`,
                                           )
                                         : each === "shouldHitTriggers"
-                                          ? spelledBoolean(
+                                          ? optionCpp(
                                                 value,
+                                                "boolean",
+                                                "false",
                                                 `${name}'s shouldHitTriggers`,
                                             )
                                           : `bbl::Vec3d{${lanes(value, ["x", "y", "z"]).join(", ")}}`,
@@ -1759,35 +1780,38 @@ export interface TypedBagSpec {
     readonly nonNull?: true;
 }
 
+/** Stores the field of a typed bag's struct `o` the `bbl::ir::Value` `v` holds, where it holds one. */
+export function typedBagStoreCpp(field: TypedBagField, v: string): string {
+    const target = `o.${field.cpp}`;
+    let assign: string;
+    if (typeof field.kind === "string") {
+        assign =
+            field.kind === "bool"
+                ? `${target} = bbl::ir::truthy(${v});`
+                : field.kind === "number"
+                  ? `${target} = bbl::ir::to_number(${v});`
+                  : field.kind === "string"
+                    ? `${target} = bbl::ir::to_string(${v});`
+                    : field.kind === "vec3"
+                      ? `${target} = bbl::ir::vec3_point<bbl::Vec3d>(${v});`
+                      : `${target} = bbl::ir::vec4_point<bbl::Vec4d>(${v});`;
+    } else if (field.kind.kind === "handle") {
+        assign = `${target} = bbl::ir::unbox_engine<${engineObjectCppType(field.kind.handle)}>(${v}, ${stringLiteral(field.kind.label)});`;
+    } else {
+        assign = field.kind.assign(v, target);
+    }
+    if (field.presentFlag) assign = `${assign} o.${field.presentFlag} = true;`;
+    return field.required
+        ? assign
+        : `if (!bbl::ir::is_nullish(${v})) { ${assign} }`;
+}
+
 /** Spells a runtime `bbl::ir::Value` options bag into a C++ struct per `spec`. */
 export function typedBagCpp(boxed: string, spec: TypedBagSpec): string {
-    const reads = spec.fields.map((field, i) => {
-        const v = `f${i}`;
-        const target = `o.${field.cpp}`;
-        let assign: string;
-        if (typeof field.kind === "string") {
-            assign =
-                field.kind === "bool"
-                    ? `${target} = bbl::ir::truthy(${v});`
-                    : field.kind === "number"
-                      ? `${target} = bbl::ir::to_number(${v});`
-                      : field.kind === "string"
-                        ? `${target} = bbl::ir::to_string(${v});`
-                        : field.kind === "vec3"
-                          ? `${target} = bbl::ir::vec3_point<bbl::Vec3d>(${v});`
-                          : `${target} = bbl::ir::vec4_point<bbl::Vec4d>(${v});`;
-        } else if (field.kind.kind === "handle") {
-            assign = `${target} = bbl::ir::unbox_engine<${engineObjectCppType(field.kind.handle)}>(${v}, ${stringLiteral(field.kind.label)});`;
-        } else {
-            assign = field.kind.assign(v, target);
-        }
-        if (field.presentFlag)
-            assign = `${assign} o.${field.presentFlag} = true;`;
-        const read = `bbl::ir::PropertyCache c${i}; const bbl::ir::Value ${v} = bbl::ir::get(v, ${stringLiteral(field.ts)}, c${i});`;
-        return field.required
-            ? `${read} ${assign}`
-            : `${read} if (!bbl::ir::is_nullish(${v})) { ${assign} }`;
-    });
+    const reads = spec.fields.map(
+        (field, i) =>
+            `bbl::ir::PropertyCache c${i}; const bbl::ir::Value f${i} = bbl::ir::get(v, ${stringLiteral(field.ts)}, c${i}); ${typedBagStoreCpp(field, `f${i}`)}`,
+    );
     if (spec.nullable) {
         return `([](const bbl::ir::Value& v) -> bbl::js::Nullable<${spec.struct}> { if (bbl::ir::is_nullish(v)) return std::nullopt; ${spec.struct} o{}; ${reads.join(" ")} return o; }(${boxed}))`;
     }
@@ -2620,6 +2644,54 @@ export const RENDER_TASK_MESH_REFRESH = {
 } as const;
 
 /**
+ * A frame task's own `record` and `dispose`. An effect task's are methods
+ * the scene reads, replaces and calls (`effect_task_method`), through the
+ * base `Task` type too, whose kind the native call checks; a render task's
+ * `dispose` is called only.
+ */
+export const FRAME_TASK_METHODS = {
+    /** Which of them `type` has here, `use` a call of the task's method, a read or a store. */
+    owner: (
+        type: ts.Type,
+        name: string,
+        use: "call" | "read" | "store",
+    ): "effect" | "render" | "refused" | undefined => {
+        if (name !== "dispose" && name !== "record") return undefined;
+        const named = (...types: string[]): boolean =>
+            presentMembers(type).every((member) => isPinnedType(member, types));
+        return named("EffectRenderTask", "Task")
+            ? "effect"
+            : named("RenderTask") && name === "dispose" && use === "call"
+              ? "render"
+              : "refused";
+    },
+    refusal:
+        "A frame task's record and dispose are an effect render task's here, and a render task's dispose, called.",
+    features: {
+        effect: ["frame-graph:task-method-slots"],
+        render: ["frame-graph:task-disposal", "frame-graph:target-disposal"],
+    } satisfies Record<string, readonly Feature[]>,
+    readCpp: (engine: string, task: string, name: string): string =>
+        `bbl::ir::callback_value(bbl::effect_task_method(${engine}, ${task}, ${name === "dispose"}))`,
+    storeCpp: (
+        engine: string,
+        task: string,
+        name: string,
+        method: string,
+    ): string =>
+        `bbl::set_effect_task_method(${engine}, ${task}, ${name === "dispose"}, bbl::ir::void_callback(${method}));`,
+    callCpp: (
+        owner: "effect" | "render",
+        engine: string,
+        task: string,
+        name: string,
+    ): string =>
+        owner === "render"
+            ? `bbl::dispose_render_task(${engine}, ${task});`
+            : `bbl::effect_task_method(${engine}, ${task}, ${name === "dispose"})();`,
+} as const;
+
+/**
  * `enableCsmStaticCache(engine, generator, options)`
  * (src/shadow/enable-csm-static-cache.ts): the pin rejects its promise
  * rather than throwing, so the native call returns the rejection, which
@@ -3143,11 +3215,73 @@ const COMPUTE_LABEL_OPTIONS: EngineArgument = {
             options.fail("its options are an object literal here."))
             if (name !== "label") options.fail("its options are a label.");
         const label = options.field?.("label");
-        return label
-            ? `std::optional<std::string>(${spelledText(label, "Its label")})`
-            : "std::optional<std::string>()";
+        return optionCpp(
+            label,
+            "string",
+            "std::optional<std::string>()",
+            "Its label",
+            (text) => `std::optional<std::string>(${text})`,
+        );
     },
 };
+
+/**
+ * An option of a bag as its native form, `given` that value where it
+ * needs a wrapper, or `absent` where the run gives none (the pin's `??`).
+ */
+export function optionCpp(
+    option: SpelledField | undefined,
+    form: "number" | "boolean" | "string",
+    absent: string,
+    what: string,
+    given: (value: string) => string = (value) => value,
+): string {
+    if (!option) return absent;
+    const spell = {
+        number: spelledNumber,
+        boolean: spelledBoolean,
+        string: spelledText,
+    }[form];
+    return option.orAbsent
+        ? option.orAbsent(
+              (lanes, value) =>
+                  given(
+                      form === "number"
+                          ? lanes[0]!
+                          : `bbl::ir::${form === "boolean" ? "truthy" : "to_string"}(${value})`,
+                  ),
+              absent,
+          )
+        : given(spell(option, what));
+}
+
+/**
+ * The options a call's argument `bag` holds, each read at run time, those
+ * of a value the bag copies (`{ ...defaults, height }`) included; refuses
+ * a bag no field of which is spelled. A call without a bag gives none.
+ */
+export function bagOptions(bag: SpelledField | undefined, operation: string) {
+    const field = (name: string): SpelledField | undefined => {
+        if (!bag) return undefined;
+        if (bag.field) return bag.field(name);
+        const { copied } = bag;
+        if (!copied)
+            return bag.fail(`${operation}'s options are held as a value here.`);
+        return copied.names.includes(name)
+            ? copied.field(name)
+            : bagOptions(copied.source(), operation).field(name);
+    };
+    const reader =
+        (form: "number" | "boolean" | "string") =>
+        (name: string, absent: string): string =>
+            optionCpp(field(name), form, absent, `${operation} ${name}`);
+    return {
+        field,
+        number: reader("number"),
+        boolean: reader("boolean"),
+        text: reader("string"),
+    };
+}
 
 /**
  * A compute binding declaration's options (`COMPUTE_BINDING_DECL`), an
@@ -5450,16 +5584,15 @@ function gizmoOptionsFromBag(
     return members.map((option) => {
         const value = options?.field?.(option.name);
         const what = `${factory}'s ${option.name}`;
-        return gizmoOptionCpp(
-            option,
-            value &&
-                (option.kind === "color3"
-                    ? vec3dFromField(value, what)
-                    : option.kind === "number"
-                      ? spelledNumber(value, what)
-                      : (value.boolean?.() ??
-                        value.fail(`${what} is a boolean here.`))),
-        );
+        if (option.kind !== "color3")
+            return optionCpp(
+                value,
+                option.kind === "number" ? "number" : "boolean",
+                gizmoOptionCpp(option, undefined),
+                what,
+                (given) => gizmoOptionCpp(option, given),
+            );
+        return gizmoOptionCpp(option, value && vec3dFromField(value, what));
     });
 }
 
@@ -6360,12 +6493,7 @@ export function textLayerOptionsCpp(options: SpelledField): string {
                 `Text layer option '${name}' is not represented.`,
             );
         statements.push(
-            `${target} = ${
-                kind === "boolean"
-                    ? (value.boolean?.() ??
-                      value.fail(`Text layer ${name} is a boolean here.`))
-                    : spelledNumber(value, `Text layer ${name}`)
-            };`,
+            `${target} = ${optionCpp(value, kind, target, `Text layer ${name}`)};`,
         );
     }
     return `[&]() { bbl::TextLayerOptions options; ${statements.join(" ")} return options; }()`;
@@ -7703,9 +7831,13 @@ export const ENGINE_OPERATIONS = operations({
                 boxedFields: ["offMeshConnections"],
                 spell: (options) => {
                     const params = navMeshBuildParamsFromBag(options, true);
-                    const flag = options.field?.("doNotReverseIndices")
-                        ? (options.field("doNotReverseIndices")!.boolean?.() ??
-                          `bbl::ir::truthy(${options.field("doNotReverseIndices")!.cpp})`)
+                    const flag = options.field
+                        ? optionCpp(
+                              options.field("doNotReverseIndices"),
+                              "boolean",
+                              "false",
+                              "doNotReverseIndices",
+                          )
                         : options.names !== undefined
                           ? "false"
                           : `([](const bbl::ir::Value& v) -> bool { bbl::ir::PropertyCache c; const bbl::ir::Value f = bbl::ir::get(v, "doNotReverseIndices", c); const auto* b = f.get_if<bool>(); return b && *b; }(${options.boxed?.() ?? `bbl::ir::Value(${options.cpp})`}))`;
@@ -9236,10 +9368,12 @@ export const ENGINE_OPERATIONS = operations({
                         return options.fail(
                             HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS_REFUSAL,
                         );
-                    const teleport = options.field?.("teleport");
-                    return teleport
-                        ? spelledBoolean(teleport, "A flag")
-                        : "true";
+                    return optionCpp(
+                        options.field?.("teleport"),
+                        "boolean",
+                        "true",
+                        "A flag",
+                    );
                 },
             },
         ],
@@ -10691,12 +10825,13 @@ export const ENGINE_OPERATIONS = operations({
                                 options.fail(EXTRUDE_SHAPE.requiredRefusal),
                             `createExtrudeShape's ${name}`,
                         );
-                    const number = (name: "scale" | "rotation"): string => {
-                        const field = options.field?.(name);
-                        return field
-                            ? spelledNumber(field, `its ${name}`)
-                            : EXTRUDE_SHAPE.defaultOf(name);
-                    };
+                    const number = (name: "scale" | "rotation"): string =>
+                        optionCpp(
+                            options.field?.(name),
+                            "number",
+                            EXTRUDE_SHAPE.defaultOf(name),
+                            `its ${name}`,
+                        );
                     return [
                         path("shape"),
                         path("path"),
@@ -12263,10 +12398,12 @@ export const ENGINE_OPERATIONS = operations({
                             options.fail(
                                 "enableSprite2DYSort takes defaultBias.",
                             );
-                    const bias = options.field?.("defaultBias");
-                    return bias
-                        ? spelledNumber(bias, "A Y-sort's default bias")
-                        : "";
+                    return optionCpp(
+                        options.field?.("defaultBias"),
+                        "number",
+                        "0.0",
+                        "A Y-sort's default bias",
+                    );
                 },
             },
         ],

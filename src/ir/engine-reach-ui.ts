@@ -51,7 +51,6 @@ import {
     uiMarkupChunks,
     uiMarkupElements,
     uiMarkupHole,
-    uiMarkupMatches,
     uiMarkupQuery,
     type UiStaticMarkupContext,
     type UiStaticMarkupNode,
@@ -75,7 +74,12 @@ import {
 } from "../host-page-parser.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { uiSelectorId } from "../ui-selector.js";
-import { childCollectionKeys, domViewOf, elementTypeTag } from "./emit-dom.js";
+import {
+    childCollectionKeys,
+    domViewOf,
+    elementTypeTag,
+    storedArmsCpp,
+} from "./emit-dom.js";
 import {
     functionCppName,
     STORE_SPELLING_KIND,
@@ -141,16 +145,11 @@ function creationTag(expression: IrExpression): string | undefined {
 }
 
 /**
- * The tag of the element a field holds where every store of a field of
- * that name, anywhere in the program, is a plain store of a creation of it
- * (`this._style = document.createElement("style")`) or of no element
- * (`null`, `undefined`), whose text store throws as the browser's does;
- * undefined otherwise.
- */
-/**
- * Pre-index, in a single pass over `program`, every property name whose stores
- * all create one element tag (ignoring `null`/`undefined`), replacing per-site
- * whole-program scans (`O(N^2)` → `O(N)`).
+ * The tag of the element each field holds, by the field's name, where every
+ * store of a field of that name, anywhere in the program, is a plain store
+ * of a creation of it (`this._style = document.createElement("style")`) or
+ * of no element (`null`, `undefined`), whose text store throws as the
+ * browser's does.
  */
 function buildFieldElementTags(
     program: IrProgram,
@@ -472,8 +471,8 @@ function pageElementId(expression: IrExpression): string | undefined {
  * `lowerUiStaticMarkup`, its elements numbered per
  * owner: the local holding an element from its creation, never
  * reassigned. A query of such an owner whose one store is all the content
- * the program gives it finds the markup's elements at generation
- * (`bbl::ui_query_markup`): they are not
+ * the program gives it looks for the markup's elements where the run has
+ * stored them (`uiQueryMarkupCpp`): they are not
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
  * another element query refuses in a program storing markup. A link's
@@ -662,8 +661,6 @@ function reachInnerMarkup(
             stores: number;
             nextId: number;
             roots: readonly UiStaticMarkupNode[];
-            /** Whether a run chooses its markup among several. */
-            chosen: boolean;
         }
     >();
     // Determine whether this realm program performs general element queries
@@ -828,7 +825,6 @@ function reachInnerMarkup(
                             stores: (known?.stores ?? 0) + 1,
                             nextId: lowered.nextId,
                             roots: [...lowered.roots],
-                            chosen: false,
                         });
                     loweredHolders.push(store.target.object);
                     const operands = parsedOperands.get(store);
@@ -892,7 +888,6 @@ function reachInnerMarkup(
                         stores: (known?.stores ?? 0) + 1,
                         nextId,
                         roots,
-                        chosen: alternatives.length > 1,
                     });
                 loweredHolders.push(store.target.object);
                 storeSpellings.set(store, {
@@ -1088,7 +1083,6 @@ function reachInnerMarkup(
             )
                 return;
             const call = expression;
-            const name = expression.callee.name;
             refusalUnit(
                 call.node,
                 () => {
@@ -1143,28 +1137,11 @@ function reachInnerMarkup(
                             call.node,
                             `Retained UI querySelector selector '${selector}' is not lowered.`,
                         );
-                    const nodes = uiMarkupElements(markup.roots).filter(
-                        (node) => uiMarkupMatches(node, query),
-                    );
-                    const all = name.endsWith("All");
-                    if (!all && nodes.length === 0)
-                        refuse(
-                            call.node,
-                            `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
-                        );
-                    storeSpellings.set(
-                        call,
-                        markup.chosen
-                            ? {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: uiMarkupElements(markup.roots),
-                                  query,
-                              }
-                            : {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: all ? nodes : nodes.slice(0, 1),
-                              },
-                    );
+                    storeSpellings.set(call, {
+                        kind: STORE_SPELLING_KIND.markupQuery,
+                        nodes: uiMarkupElements(markup.roots),
+                        query,
+                    });
                 },
                 () => undefined,
             );
@@ -1643,11 +1620,6 @@ export function fetchedBytesFiles(
     return call && state.fetchedFiles.get(call);
 }
 
-/**
- * Post-walk DOM and UI lowering passes: created `<style>` elements, known
- * style attributes, `innerHTML` markup lowering, gamepad member checks,
- * `instanceof` DOM checks, and host-page markup binding.
- */
 /** The document's URL with the query generation starts it at. */
 function generationHref(options: ReachState["options"]): string {
     return deploymentLocation(
@@ -1679,6 +1651,11 @@ export function navigatesToAnotherQuery(state: ReachState): boolean {
     });
 }
 
+/**
+ * Post-walk DOM and UI lowering passes: created `<style>` elements, known
+ * style attributes, `innerHTML` markup lowering, gamepad member checks,
+ * `instanceof` DOM checks, and host-page markup binding.
+ */
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
@@ -2011,15 +1988,11 @@ export function reachUiPostPasses(state: ReachState): {
                                           found.add(direct);
                                           continue;
                                       }
-                                      for (const alt of urlStringsOf(
-                                          state,
-                                          arg,
-                                      ) ?? [])
-                                          found.add(alt);
+                                      const known = urlStringsOf(state, arg);
+                                      if (!known) return undefined;
+                                      for (const alt of known) found.add(alt);
                                   }
-                                  return found.size > 0
-                                      ? [...found]
-                                      : undefined;
+                                  return [...found];
                               })())
                             : undefined;
                     if (!sheets || sheets.length === 0)
@@ -2042,11 +2015,21 @@ export function reachUiPostPasses(state: ReachState): {
                     state.storeSpellings.set(expression, {
                         kind: STORE_SPELLING_KIND.styleSheet,
                         dynamic: true,
-                        statements: (engine, element) =>
-                            loweredSheets.map(
-                                ({ source, lowered }, index) =>
-                                    `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                        statements: (engine, element) => [
+                            storedArmsCpp(
+                                "bbl_css",
+                                loweredSheets.map(({ source, lowered }) => ({
+                                    source,
+                                    body: state.uiStyles
+                                        .uiStyleSheetCpp(
+                                            engine,
+                                            element,
+                                            lowered,
+                                        )
+                                        .join(" "),
+                                })),
                             ),
+                        ],
                     });
                 },
                 () => undefined,

@@ -29,6 +29,7 @@ anything not listed here must match it.
 | Packaged URL inference | 256 candidates; uncertain mutations, dynamic queries, traversal and encoded separators refuse |
 | Environment | Secure context; `navigator.onLine` refuses, `deviceMemory` is 8, `userAgentData` is `undefined`; one `performance.timeOrigin` per process |
 | Compute limits | Dawn queries device limits; SDL_GPU uses 256-byte uniform offsets |
+| GPU errors | A device failure throws from the call or frame it is of, then reaches `uncapturederror` listeners; error scopes hold none and resolve null |
 | GPU task timing | Dawn times on passes; SDL_GPU at source pass boundaries; omitted passes are untimed |
 | GPU frame timing | SDL_GPU writes the frame timestamps outside passes; Dawn in empty marker passes (the pin dispatches one workgroup) |
 | Scene registration | `registerScene` settles without the pin's intermediate awaits (builders, preloads, async pipeline preparation) |

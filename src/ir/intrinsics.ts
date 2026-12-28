@@ -120,12 +120,7 @@ import {
     canvas2DMethod,
 } from "../compiler/canvas-2d.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
-import {
-    uiQueryMarkupAmongCpp,
-    uiQueryMarkupCpp,
-    type UiMarkupElement,
-    type UiMarkupQuery,
-} from "../compiler/ui-static-markup.js";
+import { uiQueryMarkupCpp } from "../compiler/ui-static-markup.js";
 import type { MarkupQuerySpelling } from "./engine-reach.js";
 import { authoredMarkupCpp, type AuthoredSpelling } from "./emit-dom.js";
 import {
@@ -2306,49 +2301,30 @@ function uiRows(): [string, Speller][] {
         }
         return `bbl::parse_ui_selector_list(${spelling.string(argument!)})`;
     };
-    /** An element of the receiver's known markup (`uiQueryMarkupCpp`). */
-    const markupElement = (
+    /** A query of the receiver's known markup (`uiQueryMarkupCpp`). */
+    const queryMarkup = (
         call: IntrinsicCall,
         spelling: IntrinsicSpelling,
-        node: UiMarkupElement,
+        markup: MarkupQuerySpelling,
+        all: boolean,
     ): string =>
         uiQueryMarkupCpp(
             domEngine(spelling),
             element(call.receiver, spelling, "A query's element"),
-            node,
-            cppStringLiteral,
-        );
-    /** A query of the receiver's markup a run chooses (`uiQueryMarkupAmongCpp`). */
-    const markupAmong = (
-        call: IntrinsicCall,
-        spelling: IntrinsicSpelling,
-        nodes: readonly UiMarkupElement[],
-        markupQuery: UiMarkupQuery,
-        all: boolean,
-    ): string =>
-        uiQueryMarkupAmongCpp(
-            domEngine(spelling),
-            element(call.receiver, spelling, "A query's element"),
-            nodes,
-            markupQuery,
+            markup.nodes,
+            markup.query,
             all,
             cppStringLiteral,
         );
-    /** The first element a query matches under `root` (the document's `{}`), or null; in the receiver's known markup, its element. */
+    /** The first element a query matches under `root` (the document's `{}`), or null; in the receiver's known markup, its first present. */
     const query =
         (root: "document" | "receiver", closest = false): Speller =>
         (call, spelling) => {
             const markup = spelling.markupQuery();
-            if (markup?.query)
-                return {
-                    cpp: `bbl::ir::optional_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
-                    held: heldOptional("null", heldHandle("ui-element")),
-                };
-            const [found] = markup?.nodes ?? [];
-            return found
+            return markup
                 ? {
-                      cpp: markupElement(call, spelling, found),
-                      held: heldHandle("ui-element"),
+                      cpp: `bbl::ir::optional_engine(${queryMarkup(call, spelling, markup, false)})`,
+                      held: heldOptional("null", heldHandle("ui-element")),
                   }
                 : unmarkedQuery(root, closest)(call, spelling);
         };
@@ -2379,15 +2355,9 @@ function uiRows(): [string, Speller][] {
         (root: "document" | "receiver"): Speller =>
         (call, spelling) => {
             const markup = spelling.markupQuery();
-            if (markup?.query)
-                return {
-                    cpp: `bbl::ir::engine_array(${markupAmong(call, spelling, markup.nodes, markup.query, true)})`,
-                    held: "value",
-                };
-            const found = markup?.nodes;
-            return found
+            return markup
                 ? {
-                      cpp: `bbl::ir::engine_array(bbl::js::Array<bbl::UiElementRef>{${found.map((node) => markupElement(call, spelling, node)).join(", ")}})`,
+                      cpp: `bbl::ir::engine_array(${queryMarkup(call, spelling, markup, true)})`,
                       held: "value",
                   }
                 : unmarkedQueryAll(root)(call, spelling);

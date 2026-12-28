@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { compileIrSource } from "../src/ir/compile.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { EffectLowerer } from "../src/lowering/effect-lowerer.js";
+import { lowerFrameGraphTaskBuild } from "../src/lowering/frame-graph-task-build.js";
+import { GeometryOutputLowerer } from "../src/lowering/geometry-output-lowerer.js";
+import { RenderTargetLowerer } from "../src/lowering/render-target-lowerer.js";
+import { lowerSceneDisposalCallbacks } from "../src/lowering/scene-disposal.js";
+import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import { pinnedEffectVariantsHeader } from "../src/pinned-effect-cpp.js";
+import { DEFAULT_UPSTREAM_EMIT_OPTIONS } from "../src/upstream-lower.js";
+import {
+    buildIrNative,
+    cppFunction,
+    optionalNativeFixtureTools,
+    runGeneratedProgram,
+} from "./native-fixture.js";
+
+/** A program with an effect task `effectTask`, a render task `renderTask` and a copy task `copyTask`, then `body`. */
+function taskProgram(body: string) {
+    return compileIrSource(
+        `
+import { addTask, createCopyToTextureTask, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTarget, createRenderTask, createSceneContext, registerScene, startEngine, type Task } from "@babylonjs/lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine, { defaultRenderTask: false });
+const target = createRenderTarget({ lbl: "output", format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } });
+const copied = createRenderTarget({ lbl: "copied", format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } });
+const effect = createEffectWrapper(engine, { name: "flat", fragmentWGSL: "@fragment fn effectFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}" });
+const effectTask = createEffectRenderTask({ name: "flat", effect, target }, engine, scene);
+const renderTask = createRenderTask({ name: "scene", rt: target, clr: true }, engine, scene);
+const copyTask = createCopyToTextureTask({ name: "copy", sourceTexture: target, targetTexture: copied }, engine, scene);
+${body}
+addTask(scene, effectTask);
+addTask(scene, renderTask);
+addTask(scene, copyTask);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "task-methods.ts" },
+    );
+}
+
+test("an effect task's record and dispose are the task's own, a render task's dispose releases it", (t) => {
+    const { cpp, manifest } = taskProgram(`
+function wrap(task: Task): void {
+    const record = task.record.bind(task);
+    task.record = () => { record(); };
+    const dispose = task.dispose;
+    task.dispose = () => { dispose(); };
+}
+wrap(effectTask);
+effectTask.record();
+effectTask.dispose();
+renderTask.dispose();`);
+    for (const each of [
+        /bbl::ir::callback_value\(bbl::effect_task_method\([^;]*, false\)\)/,
+        /bbl::ir::callback_value\(bbl::effect_task_method\([^;]*, true\)\)/,
+        /bbl::set_effect_task_method\([^;]*, false, /,
+        /bbl::set_effect_task_method\([^;]*, true, /,
+        /bbl::effect_task_method\([^;]*, false\)\(\);/,
+        /bbl::effect_task_method\([^;]*, true\)\(\);/,
+        /bbl::dispose_render_task\(/,
+    ])
+        assert.match(cpp, each);
+    for (const feature of [
+        "frame-graph:task-method-slots",
+        "frame-graph:task-disposal",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    buildIrNative(t, "ir-engine-native/task-methods", cpp, manifest.features, {
+        emit: {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            effects: manifest.effects,
+        },
+    });
+});
+
+test("the record and dispose of a task without native ones refuse", () => {
+    for (const use of [
+        "const dispose = renderTask.dispose; dispose();",
+        "renderTask.record();",
+        "copyTask.dispose();",
+        "copyTask.dispose = () => undefined;",
+    ])
+        assert.throws(
+            () => taskProgram(use),
+            /A frame task's record and dispose are an effect render task's here/,
+            use,
+        );
+});
+
+test("an effect task's replaced record runs at each build and its replaced dispose with the scene's", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native compiler unavailable");
+        return;
+    }
+    const context = new LoweringContext();
+    const factory = new EffectLowerer(context).lowerFactory({
+        taskMethodSlots: true,
+    }).source;
+    const scene = new SceneLowerer(context).lowerCore({
+        taskMethodSlots: true,
+        liveTaskAdd: true,
+    }).source;
+    const geometry = new GeometryOutputLowerer(context).lowerTaskRecords()
+        .source;
+    const variants = pinnedEffectVariantsHeader("fixture", [
+        { family: "effect", name: "flat", fragment: "", bindings: [] },
+        {
+            family: "effect",
+            name: "sample",
+            fragment: "",
+            bindings: [
+                {
+                    name: "input",
+                    binding: 0,
+                    kind: "texture",
+                    uniformBytes: 0,
+                    texture: -1,
+                },
+            ],
+        },
+    ]);
+    const directory = resolve("artifacts/effect-task-methods");
+    mkdirSync(join(directory, "include/bblite/upstream"), { recursive: true });
+    writeFileSync(
+        join(directory, "include/bblite/upstream/effect_variants.hpp"),
+        variants.header,
+    );
+    runGeneratedProgram(
+        tools,
+        "effect-task-methods",
+        `
+#include <bblite/runtime.hpp>
+#include <bblite/js_data.hpp>
+#include <bblite/upstream/effect_variants.hpp>
+#include <cassert>
+${variants.definitions}
+${factory}
+${new RenderTargetLowerer(context, { disposal: true }).lower().source}
+namespace bbl {
+${[
+    "FrameTaskRecord& task_record(",
+    "void add_task(Scene&",
+    "void add_task_at_start(Scene&",
+    "TaskHandle create_render_task(",
+    "TaskHandle create_copy_to_texture_task(",
+]
+    .map((signature) => cppFunction(geometry, signature))
+    .join("\n")}
+${[
+    "void require_scene_engine(",
+    "Scene create_scene_context(Engine&",
+    "void add_live_task(",
+    "void unregister_scene(",
+    "void erase_mesh_material_scene(",
+    "bool unregister_mesh_material_scene(",
+    "void retire_scene_shadow_states(",
+]
+    .map((signature) => cppFunction(scene, signature))
+    .join("\n")}
+${lowerSceneDisposalCallbacks(context)}
+${cppFunction(scene, "void dispose_scene(")}
+${lowerFrameGraphTaskBuild(context, "(void)scene; (void)task;", { effect: true }, true)}
+Engine create_engine(EngineOptions options) { Engine engine; engine.options = options; return engine; }
+}
+int main() {
+    bbl::Engine engine;
+    auto scene = bbl::create_scene_context(engine);
+    const auto effect = bbl::create_effect_wrapper(engine, 1u);
+    const auto target = bbl::create_render_target(engine, {});
+    const auto task = bbl::create_effect_render_task(engine, {"sample", effect, target});
+    bbl::add_task(scene, task);
+    const auto original = bbl::effect_task_method(engine, task, false);
+    bool refused = false;
+    try { original(); } catch (const std::runtime_error&) { refused = true; }
+    assert(refused); // A bound original must validate missing bindings even without taskBuild.
+    int calls = 0;
+    bbl::set_effect_task_method(engine, task, false, bbl::js::Callback<void()>([&] {
+        ++calls;
+        if (calls == 1)
+            for (int index = 0; index < 100; ++index)
+                (void)bbl::append_frame_task(engine, bbl::FrameTaskRecord{});
+        bbl::set_effect_texture(engine, effect, "input", bbl::SolidTexture{});
+        original();
+    }));
+    engine.frame_tasks[task.value].disposed = true;
+    bbl::build_frame_graph_task(scene, task);
+    assert(calls == 1 && !engine.frame_tasks[task.value].disposed &&
+           engine.frame_tasks[task.value].record_state == bbl::FrameTaskRecordState::recorded);
+    engine.rendering_contexts.push_back("scene", std::make_shared<bbl::Scene>(scene));
+    bbl::rebuild_canvas_task_targets(engine);
+    assert(calls == 2);
+    const auto dispose = bbl::effect_task_method(engine, task, true);
+    int stopped = 0;
+    bbl::set_effect_task_method(engine, task, true, bbl::js::Callback<void()>([&] { dispose(); ++stopped; }));
+    bbl::dispose_scene(scene);
+    assert(stopped == 1 && engine.frame_tasks[task.value].disposed && engine.render_targets[target.value].retired);
+    bbl::dispose_scene(scene);
+    assert(stopped == 1);
+    bbl::FrameTaskRecord other;
+    other.kind = bbl::FrameTaskKind::copy;
+    const auto wrong = bbl::append_frame_task(engine, std::move(other));
+    refused = false;
+    try { (void)bbl::effect_task_method(engine, wrong, false); }
+    catch (const std::runtime_error&) { refused = true; }
+    assert(refused);
+}
+`,
+        {
+            flags: ["/Gy", `/I${join(directory, "include")}`],
+            timeoutMs: 10000,
+            expectedOutput: "",
+        },
+    );
+});

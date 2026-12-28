@@ -832,6 +832,11 @@ function reachOnce(
                 );
         });
     for (const builder of state.volumetricFogs) {
+        if (builder.sunUnknown) {
+            const recorded = state.sceneManifest.shadowFiltersForLight();
+            if (recorded.length > 0)
+                builder.sunShadowChoices = ["none", ...recorded];
+        }
         if (builder.sunShadowType === "none" && builder.sunIdentity) {
             const recorded = state.sceneManifest.shadowFiltersForLight(
                 builder.sunIdentity,

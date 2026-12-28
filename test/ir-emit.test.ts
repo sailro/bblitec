@@ -120,6 +120,155 @@ console.log(run({ count: () => 2 }), run(ops));
     });
 });
 
+test("a default export of a name holds its value then, a `let` written later included", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "default-export-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "count.ts"),
+        "let count = 1;\nexport default count;\nexport { count as live };\nexport function bump(): void { count++; }",
+    );
+    writeFileSync(
+        join(root, "kept.ts"),
+        "const kept = { n: 1 };\nexport default kept;\nexport function bumpKept(): void { kept.n = 2; }",
+    );
+    writeFileSync(
+        join(root, "again.ts"),
+        'export { default as again } from "./count";',
+    );
+    const { cpp } = compileIrSource(
+        `
+import count, { bump, live } from "./count";
+import kept, { bumpKept } from "./kept";
+import { again } from "./again";
+import * as module from "./count";
+bump();
+bumpKept();
+const read = (): number => count;
+console.log(count, live, kept.n, again, module.default, read());
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/default-export", cpp, {
+        expectedOutput: "1 2 2 1 1 1\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
+});
+
+test("a chain of stores evaluates each place before the stores inside it, as Node does", (t) => {
+    const source = `
+interface Item { v: number; next: Item | null }
+class Queue {
+    head: Item;
+    tail: Item;
+    constructor() { this.head = this.tail = { v: 0, next: null }; }
+    push(v: number): void {
+        const item: Item = { v, next: null };
+        this.tail.next = this.tail = item;
+    }
+}
+const queue = new Queue();
+for (const v of [1, 2, 3]) queue.push(v);
+const seen: number[] = [];
+for (let at: Item | null = queue.head; at && seen.length < 9; at = at.next) seen.push(at.v);
+console.log(seen.join());
+
+interface Box { n: number; x?: Box; y?: Box }
+let a: Box = { n: 1 };
+const first = a;
+a.x = a = { n: 2 };
+console.log(first.x === a, a.x === undefined);
+
+const b: Box = { n: 3 };
+const other: Box = { n: 4 };
+const second = a;
+a.x = b.y = a = other;
+console.log(second.x === other, b.y === other, other.x === undefined);
+
+const swap = (): Box => { a = b; return { n: 5 }; };
+a.x = b.x = swap();
+console.log(other.x?.n, b.x?.n, a === b);
+
+let reads = 0;
+class Held {
+    box: Box = { n: 6 };
+    get item(): Box { reads++; return this.box; }
+    set item(box: Box) { this.box = { n: 7 }; box.n++; }
+}
+const held = new Held();
+const kept = held.box;
+held.box.x = held.item = { n: 8 };
+console.log(kept.x?.n, held.box.x === undefined, reads);
+b.x = held.item.y = held.box.x = { n: 10 };
+console.log(b.x.n, held.box.y === b.x, held.box.x === b.x, reads);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "store-chain.ts" });
+    return expectNodeOutput(t, "store-chain", cpp, source);
+});
+
+test("the clauses of a switch share their scope, as Node does", (t) => {
+    const source = `
+function fall(k: number): string {
+    let s = "";
+    const held: (() => string)[] = [];
+    switch (k) {
+        case 0:
+            let y = 1;
+            const label = "k" + k;
+            held.push(() => label + y);
+            s += y;
+        case 1:
+            y = 5;
+            s += y;
+            if (k === 0) held.push(() => label + (y += 1));
+            break;
+        default: {
+            let y = 9;
+            s += y;
+        }
+    }
+    return s + held.map((read) => read()).join();
+}
+console.log(fall(0), fall(2));
+try { console.log(fall(1)); } catch (error) { console.log((error as Error).name, (error as Error).message); }
+function own(k: number): number {
+    switch (k) {
+        case 0: { let y = 1; return y; }
+        case 1: let y = 2; y++; return y;
+        case 2: return twice(k);
+        default: return -1;
+    }
+    function twice(n: number): number { return 2 * n; }
+}
+console.log(own(0), own(1), own(2), own(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "switch-scope.ts" });
+    return expectNodeOutput(t, "switch-scope", cpp, source);
+});
+
+test("a function value of one switch clause that another reads refuses", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `
+function pick(k: number): () => number {
+    switch (k) {
+        case 0:
+            function one(): number { return 1; }
+        default:
+            return one;
+    }
+}
+console.log(pick(1)());
+`,
+                { fileName: "switch-function.ts" },
+            ),
+        /A function one clause of a switch declares and another reads as a value/,
+    );
+});
+
 test("a program string that spells native code leaves the declarations as another string does", (t) => {
     const directory = resolve("artifacts/ir-emit");
     mkdirSync(directory, { recursive: true });

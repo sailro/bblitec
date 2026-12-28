@@ -3977,6 +3977,226 @@ ${push}
     );
 });
 
+test("an option the run leaves undefined takes the pin's default", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createGeospatialCamera({ planetRadius: 10 });
+    scene.camera = camera;
+    const fog = enableVolumetricFog(scene, engine, { density: 0.1 });
+    interface Options { size?: number; flat?: boolean; milliseconds?: number }
+    const points = [{ x: 0, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }];
+    const make = (o: Options): void => {
+        addToScene(scene, createPolyhedron(engine, { type: 1, sizeX: o.milliseconds, size: o.size, flat: o.flat }));
+        addToScene(scene, createExtrudeShape(engine, { shape: points, path: points, scale: o.size }));
+        enableVolumetricFogFarField(fog, { maxOpacity: o.size });
+        attachGeospatialControls(camera, canvas, scene, { doubleTapAnimationDurationMs: o.milliseconds });
+    };
+    const list: Options[] = [{}, { size: 2, flat: false, milliseconds: 3 }];
+    for (const o of list) make(o);`,
+            {
+                imports: [
+                    "addToScene",
+                    "attachGeospatialControls",
+                    "createExtrudeShape",
+                    "createGeospatialCamera",
+                    "createPolyhedron",
+                    "enableVolumetricFog",
+                    "enableVolumetricFogFarField",
+                ],
+            },
+        ),
+        { fileName: "undefined-options.ts" },
+    );
+    assert.doesNotMatch(cpp, /present_optional\(/);
+    const given = (absent: string, coerce: string) =>
+        String.raw`\[&\]\(const bbl::ir::Value& (\w+)\) \{ return bbl::ir::is_nullish\(\1\) \? ${absent} : ${coerce}\(\1\); \}`;
+    const number = (absent: string) =>
+        new RegExp(given(absent, "bbl::ir::to_number"));
+    // `sizeX ?? size ?? 1` and `flat ?? true` of createPolyhedronData.
+    assert.match(cpp, number(String.raw`polyhedron_size\.value_or\(1\.0\)`));
+    assert.match(cpp, new RegExp(given("true", "bbl::ir::truthy")));
+    // The extrusion's scale and the far field's opacity.
+    assert.match(cpp, number(String.raw`1\.0`));
+    buildIrNative(
+        t,
+        "ir-engine-native/undefined-options",
+        cpp,
+        manifest.features,
+    );
+});
+
+test("a custom post-process task refuses an option its native pass lacks", () => {
+    const task = (options: string) =>
+        compileIrSource(
+            engineProgram(
+                `    const target = (samples: number) => createRenderTarget({ format: "rgba8unorm", samples, size: { width: 64, height: 64 } });
+    addTask(scene, createCustomPostProcessTask({ sourceTexture: target(1), targetTexture: target(1), fragmentWGSL: "fn applyPostProcess(color: vec4f, uv: vec2f) -> vec4f { return color; }", ${options} }, engine, scene));`,
+                {
+                    imports: [
+                        "addTask",
+                        "createCustomPostProcessTask",
+                        "createRenderTarget",
+                    ],
+                },
+            ),
+            { fileName: "custom-post-process.ts" },
+        );
+    assert.throws(
+        () => task("resolveTexture: target(1)"),
+        /createCustomPostProcessTask option 'resolveTexture' requires a native post-process resolve attachment/,
+    );
+    task("resolveTexture: null");
+});
+
+test("a material's plugins read as undefined only where it has none", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `
+import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine, type MaterialPlugin } from "@babylonjs/lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const half: MaterialPlugin = { name: "half", getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: "color=color*0.5;" } : null) };
+    const gains = { gain: 0.5 };
+    const gain: MaterialPlugin = {
+        name: "gain",
+        getUniforms: () => ({ ubo: [{ name: "gain", type: "f32" }] }),
+        writeUbo: (data, offsets) => { data[offsets.get("gain")! / 4] = gains.gain; },
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: "color=color*material.gain;" } : null),
+    };
+    const material = createPbrMaterial({ plugins: [half] });
+    material.plugins = [...(material.plugins ?? []), gain];
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    console.log(material.plugins?.length);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "plugin-reads.ts" },
+    );
+    // The append attaches its plugin, the first of the list it builds, to the material's own.
+    assert.match(
+        cpp,
+        /set_material_plugins\([^;]*\); bbl::ir::add_material_plugin_writer\([^;]*, bbl::ir::element\(plugin_list, 0\.0\)\);/,
+    );
+    assert.equal(cpp.match(/bbl::ir::material_plugins_value\(/g)?.length, 1);
+    buildIrNative(t, "ir-engine-native/plugin-reads", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+});
+
+test("plugin WGSL folded with the canvas size and the camera fov is checked against the run's", (t) => {
+    const compile = (cameraStores: string) =>
+        compileIrSource(
+            `
+import { addToScene, createBox, createEngine, createFreeCamera, createPbrMaterial, createSceneContext, registerScene, startEngine, type MaterialPlugin, type PbrMaterialProps } from "@babylonjs/lite";
+function install(material: PbrMaterialProps, values: readonly number[]): void {
+    const parts: string[] = [];
+    for (const value of values) parts.push(value.toFixed(4));
+    const text = parts.join(",");
+    const plugin: MaterialPlugin = {
+        name: "sized",
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: \`color=color*vec3f(\${text});\` } : null),
+    };
+    material.plugins = [...(material.plugins ?? []), plugin];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
+    ${cameraStores}
+    scene.camera = camera;
+    const material = createPbrMaterial({});
+    install(material, [canvas.width, canvas.height, camera.fov]);
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+            { fileName: "sized-plugin.ts", width: 800, height: 400 },
+        );
+    const { cpp, manifest } = compile("camera.fov = 0.5;");
+    assert.match(
+        JSON.stringify(manifest.scenePbrMaterials),
+        /vec3f\(800\.0000,400\.0000,0\.5000\)/,
+    );
+    for (const value of ["800\\.0", "400\\.0", "0\\.5"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::folded_read<0>\\([^;]*?, ${value}\\)`),
+        );
+    assert.match(
+        cpp,
+        /bbl::ir::check_folded_reads<0>\(\); bbl::set_material_plugins\(/,
+    );
+    buildIrNative(t, "ir-engine-native/sized-plugin", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+    // A fov the program stores twice is not one value.
+    assert.match(
+        compile("camera.fov = 0.5; camera.fov = 0.6;").cpp,
+        /Runtime-generated MaterialPlugin WGSL is not supported natively/,
+    );
+});
+
+test("an engine record read whole is the record's own object, or a frozen copy of its numbers", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const light = createHemisphericLight([0, 1, 0], 1);
+    addToScene(scene, light);
+    const spot = createSpotLight([0, 5, 0], [0, -1, 0], 1, 2, 1);
+    addToScene(scene, spot);
+    const cookie = enableLightCookie(scene, spot, { texture: createSolidTexture2D(engine, 1, 1, 1, 1), position: [0, 5, 0], right: [1, 0, 0], up: [0, 0, 1] });
+    const move = (to: { x: number }): void => { to.x = 3; };
+    const target = camera.target;
+    move(target);
+    const processing = scene.imageProcessing;
+    processing.exposure = 2;
+    const ground = light.groundColor;
+    const tint = cookie.color;
+    console.log(ground[1], tint[0]);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createHemisphericLight",
+                    "createSolidTexture2D",
+                    "createSpotLight",
+                    "enableLightCookie",
+                ],
+            },
+        ),
+        { fileName: "record-views.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::camera_vector_value\(\w+, [^;]*, &bbl::CameraRecord::target\)/,
+    );
+    assert.match(cpp, /bbl::ir::image_processing_value\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::record_numbers\(\{static_cast<double>\([^;]*ground_color\.r\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::record_numbers\(\{static_cast<double>\([^;]*light_cookies[^;]*\.color\.x\)/,
+    );
+    buildIrNative(t, "ir-engine-native/record-views", cpp, manifest.features);
+});
+
 test("spells a colour's and a camera target's lanes at run time where generation does not know them", () => {
     const source = (color: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";
@@ -8126,6 +8346,180 @@ test("spells a right-handed program's container entities as scene nodes, its roo
     );
 });
 
+test("a frame-graph task's options are read at run time, a depth pyramid's source each frame", (t) => {
+    const program = (filter: string): string =>
+        engineProgram(
+            `    const some = Math.random() > 0.5;
+    const chosen: { name?: string; reduce?: "min" } = some ? { name: "x" } : { reduce: "min" };
+    const color = createSurfaceRenderTargetTexture(engine, { lbl: "color", format: "rgba16float", samples: 1, size: engine }).rt;
+    const geometry = createGeometryRendererTask({ name: "geometry", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }], targetTexture: color, targetTextureClearColor: scene.clearColor }, engine, scene);
+    const first = createDepthPyramid(engine, { width: 1, height: 1, reduce: some ? "min" : "max" });
+    const second = createDepthPyramid(engine, { width: 1, height: 1, reduce: chosen.reduce });
+    addTask(scene, geometry);
+    addTask(scene, createDepthPyramidTask(engine, scene, { name: chosen.name, pyramid: first, source: () => (some ? geometry.geometryDepthTexture : null) }));
+    addTask(scene, createDepthPyramidTask(engine, scene, { pyramid: second, source: () => geometry.geometryDepthTexture }));
+    const mips = createMipMappedRenderTarget({ lbl: "mips", format: "rgba16float", samples: 1, size: engine });
+    addTask(scene, createGenerateMipMapsTask({ name: some ? "a" : "b", targetTexture: mips, filter: ${filter} }, engine, scene));
+    const cube = prefilterCubeTexture(engine, await loadCubeTexture(engine, "https://www.babylonjs.com/Scenes/hillvalley/cubmap_hhv"), { gammaSpace: some });
+    canvas.dataset.cube = String(cube !== null);
+`,
+            {
+                imports: [
+                    "addTask",
+                    "createDepthPyramid",
+                    "createDepthPyramidTask",
+                    "createGenerateMipMapsTask",
+                    "createGeometryRendererTask",
+                    "createMipMappedRenderTarget",
+                    "createSurfaceRenderTargetTexture",
+                    "GeometryTextureType",
+                    "loadCubeTexture",
+                    "prefilterCubeTexture",
+                    "tentMipmapFilter",
+                ],
+            },
+        );
+    const { cpp, manifest } = compileIrSource(program("tentMipmapFilter"), {
+        fileName: "frame-graph-options.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::depth_pyramid_reduce\(\[&\]\(\) -> std::string \{ if/,
+    );
+    assert.match(cpp, /is_nullish\((\w+)\) \? std::string\("max"\)/);
+    assert.match(cpp, /is_nullish\((\w+)\) \? std::string\("depth-pyramid"\)/);
+    assert.match(
+        cpp,
+        /DepthPyramidTaskOptions\{[^;]*bbl::js::make_closure\(std::tuple<bbl::ir::Value>/,
+    );
+    assert.match(
+        cpp,
+        /bbl::GenerateMipMapsTaskOptions\{\[&\]\(\) -> std::string/,
+    );
+    assert.doesNotMatch(cpp, /prefilter_cube_texture\([^;]*, (true|false)\)/);
+    buildIrNative(
+        t,
+        "ir-engine-native/frame-graph-options",
+        cpp,
+        manifest.features,
+        { flags: HEADLESS_REALM_FLAGS },
+    );
+    assert.throws(
+        () =>
+            compileIrSource(program("some ? tentMipmapFilter : undefined"), {
+                fileName: "frame-graph-options.ts",
+            }),
+        /createGenerateMipMapsTask's filter is tentMipmapFilter or omitted here/,
+    );
+});
+
+test("a frame callback makes a mipmap task and a screen-space task, reached once at their sites", () => {
+    const { manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const target = createRenderTarget({ lbl: "scene", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: engine });
+    canvas.addEventListener("click", () => {
+        const mips = createMipMappedRenderTarget({ lbl: "mips", format: "rgba16float", samples: 1, size: engine });
+        addTask(scene, createGenerateMipMapsTask({ targetTexture: mips }, engine, scene));
+        addTask(scene, createScreenSpaceContactShadowsPostProcessTask({ name: "contact", sourceTexture: target, camera, lightDirection: { x: 0, y: -1, z: 0 } }, engine, scene));
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    canvas.dataset.ready = "true";
+`,
+            {
+                imports: [
+                    "addTask",
+                    "createArcRotateCamera",
+                    "createGenerateMipMapsTask",
+                    "createMipMappedRenderTarget",
+                    "createRenderTarget",
+                    "createScreenSpaceContactShadowsPostProcessTask",
+                ],
+            },
+        ),
+        { fileName: "tasks-in-a-callback.ts" },
+    );
+    assert.equal(manifest.screenSpaceTasks.length, 1);
+});
+
+test("a mesh's skeleton and vat are tested for presence, their other members refused", (t) => {
+    const program = (body: string): string =>
+        engineProgram(`    const mesh = createBox(engine, 1);\n${body}`, {
+            imports: ["createBox"],
+        });
+    const { cpp, manifest } = compileIrSource(
+        program(`    const vat = mesh.vat;
+    document.title = String(mesh.skeleton ? 1 : 0) + (vat ? 1 : 0) + (vat?.joints1Buffer === null) + (mesh.skeleton?.weights1Buffer === null);
+`),
+        { fileName: "attach-records.ts" },
+    );
+    assert.match(cpp, /\.has_vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
+    buildIrNative(
+        t,
+        "ir-engine-native/attach-records",
+        cpp,
+        manifest.features,
+        {},
+    );
+    for (const [record, member] of [
+        ["skeleton", "boneCount"],
+        ["skeleton", "boneMatrices"],
+        ["vat", "boneCount"],
+        ["vat", "settingsBuffer"],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    program(
+                        `    document.title = String(mesh.${record}?.${member});\n`,
+                    ),
+                    { fileName: "attach-records.ts" },
+                ),
+            new RegExp(
+                `A mesh's ${record} is tested for presence here; its ${member} is not read natively`,
+            ),
+        );
+});
+
+test("a GPU device's error listener is removed by its function, and its error scopes are statements or null promises", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`
+    const device = engine._device;
+    const events = new AbortController();
+    const failed = (event: GPUUncapturedErrorEvent): void => {
+        canvas.dataset.error = event.error.message;
+    };
+    device.addEventListener("uncapturederror", failed, { once: true, signal: events.signal });
+    device.removeEventListener("uncapturederror", failed);
+    device.pushErrorScope("validation");
+    device.pushErrorScope("validation");
+    device.popErrorScope();
+    void device.popErrorScope().then((error) => {
+        canvas.dataset.scope = String(error?.message);
+    });
+`),
+        { fileName: "gpu-error-scopes.ts" },
+    );
+    const added =
+        /bbl::ir::add_gpu_error_listener\((.+?), (bbl::ir::\w*\(?\w+\)?|\w+), (.+)\);/.exec(
+            cpp,
+        );
+    assert.ok(added, cpp);
+    assert.ok(
+        cpp.includes(
+            `bbl::ir::remove_gpu_error_listener(${added[1]}, ${added[2]});`,
+        ),
+    );
+    assert.ok(manifest.features.includes("engine:device-recovery"));
+    buildIrNative(
+        t,
+        "ir-engine-native/gpu-error-scopes",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
     const source = (
         event: string,
@@ -8149,11 +8543,7 @@ main().catch(console.error);
     const { cpp, manifest } = compile("uncapturederror");
     assert.match(
         cpp,
-        /bbl::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)[^;]*, bbl::ir::event_callback<std::string>\(/,
-    );
-    assert.match(
-        cpp,
-        /\[\]\(const std::string& (\w+)\) \{ return bbl::ir::gpu_error_event\(\1\); \}/,
+        /bbl::ir::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)/,
     );
     assert.doesNotMatch(cpp, /call_method\([^;]*"addEventListener"/);
     assert.ok(manifest.features.includes("engine:device-recovery"));
@@ -11933,7 +12323,7 @@ main().catch(console.error);
     });
     for (const pattern of [
         // The pinned row of type 3, its flatness the factory's default.
-        /bbl::create_polyhedron\(\w+, bbl::PolyhedronOptions\{0\.8, 0\.8, 0\.8, (?:true|false), \{\{/,
+        /bbl::create_polyhedron\(\w+, [^;]*bbl::PolyhedronOptions\{(?:polyhedron_size\.value_or\(1\.0\), ){3}(?:true|false), \{\{[^;]*; \}\(std::optional<double>\{0\.8\}\)\)/,
         // The rotation unnamed: the factory's own default.
         /bbl::create_extrude_shape\(\w+, bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_square\), bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_path\), 1\.0, [\d.]+\)/,
         /bbl::create_ribbon\(\w+, bbl::RibbonOptions\{bbl::ir::vec3_lists<bbl::Vec3d>\([^;]*\), false, false\}\)/,
@@ -12326,7 +12716,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::create_sprite_atlas_from_frames\([^;]*, frames, bbl::SpriteAtlasPackOptions\{std::nullopt, 64\.0, std::nullopt, std::nullopt, std::nullopt\}\)/,
+        /bbl::create_sprite_atlas_from_frames\([^;]*, frames, bbl::SpriteAtlasPackOptions\{std::optional<double>\{\}, std::optional<double>\{64\.0\}, std::nullopt, std::optional<bool>\{\}, std::nullopt\}\)/,
     );
     assert.match(
         cpp,
@@ -15973,6 +16363,33 @@ test("builds markup of form controls as retained elements, and reads the locatio
     assert.match(cpp, /bbl::pal::window_location_search\(/);
 });
 
+test("a <style> element's text is one of the sheets generation knows, any other throwing", () => {
+    const program = (sheet: string): string =>
+        engineProgram(`
+    const add = (css: string): void => {
+        const style = document.createElement("style");
+        style.textContent = css;
+        document.head.appendChild(style);
+    };
+    add(".a { color: red; }");
+    add(${sheet});
+`);
+    const { cpp } = compileIrSource(program('".b { color: blue; }"'), {
+        fileName: "style-sheets.ts",
+    });
+    assert.match(
+        cpp,
+        /if \(bbl_css == "\.a \{ color: red; \}"\) \{[^}]*\} else if \(bbl_css == "\.b \{ color: blue; \}"\) \{[^}]*\} else throw std::logic_error\(/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(program('localStorage.getItem("css") ?? ""'), {
+                fileName: "style-sheets.ts",
+            }),
+        /A <style> element's text is a sheet generation knows here/,
+    );
+});
+
 test("runs a host page's startup script at its script element, in a window application", () => {
     const { cpp, manifest } = compileIrSource(
         STARTUP_ENTRY,
@@ -16014,8 +16431,13 @@ test("runs a host page's startup script at its script element, in a window appli
         cpp,
         /bbl::ui_set_inner_rml\([^;]*"<div class=\\"ring\\" data-bbl-node=\\"0\\"><\/div><div class=\\"text\\" data-bbl-node=\\"1\\">Loading<\/div>"\)/,
     );
-    assert.match(cpp, /bbl::ui_query_markup\([^;]*1u, "div"\)/);
-    assert.match(cpp, /bbl::ui_query_markup\([^;]*0u, "div"\)/);
+    for (const each of ["text", "ring"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::ui_query_markup_first\\([^;]*\\{0u, "div"\\}, \\{1u, "div"\\}[^;]*::Class, "${each}", ""`,
+            ),
+        );
     assert.match(
         cpp,
         /bbl::ui_set_inner_rml\([^;]*"<span data-bbl-node=\\"0\\">Error<\/span>"\)/,
@@ -16068,9 +16490,9 @@ panel(${stack});
     });
     // Each markup the store may set, a superset of the run's: a reassigned
     // local holds any value written to it.
-    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
-        (match) => match[1]!.replace(/\\"/g, '"'),
-    );
+    const arms = [
+        ...cpp.matchAll(/if \(stored == "([^;]*?)"\) \{ return "/g),
+    ].map((match) => match[1]!.replace(/\\"/g, '"'));
     assert.ok(
         arms.includes(
             '<div class="choices stacked"><button class="go">Apply</button><button class="cancel">Apply</button></div>',
@@ -16122,9 +16544,9 @@ document.body.append(root);
 `,
         { fileName: "markup-loop.ts" },
     );
-    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
-        (match) => match[1]!.replace(/\\"/g, '"'),
-    );
+    const arms = [
+        ...cpp.matchAll(/if \(stored == "([^;]*?)"\) \{ return "/g),
+    ].map((match) => match[1]!.replace(/\\"/g, '"'));
     // Each element's markup, within the superset of each field's strings.
     assert.ok(
         arms.includes('<div>a</div><span class="key">1</span>'),

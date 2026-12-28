@@ -177,6 +177,16 @@ export type StoreSpelling =
           readonly kind: "material-plugins";
           readonly signature: number;
           readonly members: readonly RunTimePluginMember[];
+          /** The `folded-read`s the list was folded with, which the store checks. */
+          readonly checked?: number;
+      }
+    /** A material's own `plugins` spread at the head of the list appended to it: its run-time members stay on the material. */
+    | { readonly kind: "appended-plugins" }
+    /** A read whose `value` generation composed the WGSL of the fold `fold` with: the run's is compared with it. */
+    | {
+          readonly kind: "folded-read";
+          readonly fold: number;
+          readonly value: number;
       }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
@@ -249,14 +259,13 @@ export type StoreSpelling =
           readonly alternatives: readonly string[];
       }
     /**
-     * A query of an element's known markup: the lowered elements it finds,
-     * in document order; where a run chooses the markup, every element of
-     * its alternatives, which `query` tests at run time.
+     * A query of an element's known markup: every element the markup, or
+     * its alternatives, may hold, which `query` tests at run time.
      */
     | {
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
-          readonly query?: UiMarkupQuery;
+          readonly query: UiMarkupQuery;
       }
     /** A run-time fetch's packaged candidates, spelled over the URL it selects by (`packagedFetchCpp`). */
     | {
@@ -325,6 +334,8 @@ export const STORE_SPELLING_KIND = {
     trackedLayerField: "tracked-layer-field",
     textureUv: "texture-uv",
     materialPlugins: "material-plugins",
+    appendedPlugins: "appended-plugins",
+    foldedRead: "folded-read",
     styleAttribute: "style-attribute",
     imageSource: "image-source",
     styleSheet: "style-sheet",
@@ -409,6 +420,7 @@ export const ENGINE_METHOD_DISPATCH = {
     createSampler: "createSampler",
     createView: "createView",
     disable: "disable",
+    removeEventListener: "removeEventListener",
     set: "set",
     setInstances: "setInstances",
     updateData: "updateData",

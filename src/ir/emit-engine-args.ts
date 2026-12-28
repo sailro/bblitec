@@ -19,6 +19,7 @@ import {
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementCpp,
     typedBagCpp,
+    typedBagStoreCpp,
     VAT_HANDLE,
     type BagCallback,
     type EngineArgument,
@@ -658,17 +659,14 @@ function typedArrayProviderCpp(
         : `bbl::ir::typed_array_callback<${cpp}>(${provider.boxed?.() ?? provider.cpp})`;
 }
 
-/**
- * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
- * the program's function, called with each error as the event record it
- * reads (`bbl::ir::gpu_error_event`).
- */
+/** The engine's GPU device's `uncapturederror` listener, added or removed (`GPU_ERROR_LISTENER`). */
 export function gpuErrorListenerCpp(
     device: EngineOperand,
     args: readonly EngineOperand[],
+    removing: boolean,
     node: ts.Node,
 ): string {
-    const [event, listener] = args;
+    const [event, listener, options] = args;
     if (
         (args.length !== 2 && args.length !== 3) ||
         !event ||
@@ -676,14 +674,15 @@ export function gpuErrorListenerCpp(
         generationValue(event.expression) !== GPU_ERROR_LISTENER.event
     )
         return refuse(node, GPU_ERROR_LISTENER.refusal);
-    return `${GPU_ERROR_LISTENER.cpp(
-        device.cpp,
-        recordListenerCpp(
-            listener,
-            "std::string",
-            (message) => `bbl::ir::gpu_error_event(${message})`,
-        ),
-    )};`;
+    const value = (operand: EngineOperand): string =>
+        operand.boxed?.() ?? operand.cpp;
+    // A removal's options name the capture phase, which a device has not.
+    return removing
+        ? `${GPU_ERROR_LISTENER.removeCpp(device.cpp, value(listener))};`
+        : `${GPU_ERROR_LISTENER.addCpp(
+              device.cpp,
+              [listener, ...(options ? [options] : [])].map(value),
+          )};`;
 }
 
 /** A compound store's arithmetic operator; refuses another. */
@@ -932,6 +931,13 @@ export function spellArgument(
                     const f = fieldReader(field.ts);
                     if (!f || generationValue(f.expression) === undefined)
                         continue;
+                    // One the run may leave undefined takes the pin's default there.
+                    if (f.orAbsent && f.boxed) {
+                        stores.push(
+                            `{ const bbl::ir::Value given = ${f.boxed()}; ${typedBagStoreCpp(field, "given")} }`,
+                        );
+                        continue;
+                    }
                     const target = `o.${field.cpp}`;
                     let assign: string | undefined;
                     if (field.kind === "bool")
@@ -1295,9 +1301,15 @@ function optionSpellings(
             continue;
         }
         const form = options.forms[name];
+        const read = operand.field?.(name);
+        if (read?.orAbsent)
+            return refuse(
+                node,
+                `${operation}'s ${name} may be undefined; it is present here.`,
+            );
         const number =
             form === "number" || form === "float" || form === "double"
-                ? operand.field?.(name)?.onceNumber?.()
+                ? read?.onceNumber?.()
                 : undefined;
         if (number === undefined)
             return refuse(

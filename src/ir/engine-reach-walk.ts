@@ -50,10 +50,12 @@ import { unionMembers } from "../compiler/type-facts.js";
 import type { CompileAsset } from "../compiler/types.js";
 import {
     ANIMATION_GROUP_MASK_FEATURE,
+    ENGINE_OPERATIONS,
     type EngineArgument,
     engineOperation,
     type EngineOperation,
 } from "../engine-operations.js";
+import { isScreenSpaceIntrinsic } from "../pinned-screen-space.js";
 import {
     postProcessComposite,
     postProcessEffect,
@@ -3119,6 +3121,102 @@ function nativeParticleSystem(
     );
 }
 
+/** Names of the engine operations' table, each checked to be one. */
+function operationNames(
+    ...names: readonly (keyof typeof ENGINE_OPERATIONS)[]
+): ReadonlySet<string> {
+    return new Set(names);
+}
+
+/** The setters of a scene's volumetric fog. */
+const VOLUMETRIC_FOG_SETUPS = [
+    "enableVolumetricFogColorField",
+    "enableVolumetricFogEmissionField",
+    "enableVolumetricFogEnvironmentAmbient",
+    "enableVolumetricFogFarField",
+    "enableVolumetricFogSelfShadowing",
+    "enableVolumetricFogShadowControls",
+    "enableVolumetricFogVolumes",
+    "enableVolumetricFogLights",
+    "enableVolumetricFogClusteredLights",
+    "enableVolumetricFogTransparency",
+] as const;
+
+/** The setups of a scene, each reached once at its site. */
+const SCENE_SETUPS = operationNames(
+    ...VOLUMETRIC_FOG_SETUPS,
+    "enableVolumetricFog",
+    "createFogVolume",
+    "enablePcfReceiverPlaneBias",
+    "enableLinearStandardMaterials",
+);
+
+/**
+ * The frame-graph creations and attachments reached whole where they
+ * run at most once in place (`runsOnceInPlace`), as the scene setups are.
+ */
+const RUN_ONCE_IN_PLACE: ReadonlySet<string> = new Set([
+    ...SCENE_SETUPS,
+    ...operationNames(
+        "createGeometryRendererTask",
+        "createSsaoTask",
+        "createDepthPyramidTask",
+        "createScreenSpaceReflectionTask",
+        "createScreenSpaceReflectionCompositeTask",
+        "createGenerateMipMapsTask",
+        "createRenderTarget",
+        "createRenderTargetTexture",
+        "createSurfaceRenderTargetTexture",
+        "createMipMappedRenderTarget",
+        "enableScreenSpaceReflectionReducedResolution",
+        "enablePbrSsao",
+        "createCopyToTextureTask",
+        "addTask",
+        "addTaskAtStart",
+    ),
+]);
+
+/** The operations a realm program's function reaches once at its site. */
+const REALM_SITES = operationNames(
+    "createEngine",
+    "loadGltf",
+    "setPbrSkybox",
+    "setPbrUnlit",
+    "setPbrEmissive",
+    "createTexture2DFromPixels",
+    "createTexture3DFromPixels",
+    "createFogVolumeDensityTexture",
+    "createFogVolumeNoiseData",
+    "loadKtx2Texture2D",
+    "loadTexture2D",
+    "createRenderTarget",
+    "createRenderTargetTexture",
+    "createSurfaceRenderTargetTexture",
+    "createMipMappedRenderTarget",
+    "createRenderTask",
+    "createGeometryRendererTask",
+    "createEffectWrapper",
+    "createUniformEffectWrapper",
+    "createEffectRenderer",
+    "getOrCreateSampler",
+    "createCopyToTextureTask",
+    "createDepthResolveTask",
+    "createDepthPyramidTask",
+    "createGenerateMipMapsTask",
+    "createEffectRenderTask",
+    "addTaskAfter",
+    "addTaskBefore",
+    "addMeshToTask",
+    "splitLinearSceneTasks",
+    "createMsaaResolveTask",
+    "createVolumetricFogDustTask",
+    "enableLightCookie",
+    "enableThinInstanceGpuCulling",
+    "enableCsmStaticCache",
+    "loadEnvironment",
+    "createVatBakeResults",
+);
+
 /**
  * How an engine operation reaches out of run order: `whole`, as in run
  * order, where it records nothing per call (`recordsNothingPerCall`, a
@@ -3236,36 +3334,8 @@ function outOfOrderReach(
             sceneTypedArgument) ||
         // Frame-graph task creation and attachment under an in-place `if`
         // outside any loop runs at most once, recording that branch's task.
-        ((name === "createGeometryRendererTask" ||
-            name === "createSsaoTask" ||
-            name === "createDepthPyramidTask" ||
-            name === "createScreenSpaceReflectionTask" ||
-            name === "createScreenSpaceReflectionCompositeTask" ||
-            name === "createGenerateMipMapsTask" ||
-            name === "enableVolumetricFog" ||
-            name === "enableVolumetricFogColorField" ||
-            name === "enableVolumetricFogEmissionField" ||
-            name === "enableVolumetricFogEnvironmentAmbient" ||
-            name === "enableVolumetricFogFarField" ||
-            name === "enableVolumetricFogSelfShadowing" ||
-            name === "enableVolumetricFogShadowControls" ||
-            name === "enableVolumetricFogVolumes" ||
-            name === "enableVolumetricFogLights" ||
-            name === "enableVolumetricFogClusteredLights" ||
-            name === "enableVolumetricFogTransparency" ||
-            name === "createFogVolume" ||
-            name === "enablePcfReceiverPlaneBias" ||
-            name === "enableLinearStandardMaterials" ||
-            name === "createRenderTarget" ||
-            name === "createRenderTargetTexture" ||
-            name === "createSurfaceRenderTargetTexture" ||
-            name === "createMipMappedRenderTarget" ||
-            name === "enableScreenSpaceReflectionReducedResolution" ||
+        ((RUN_ONCE_IN_PLACE.has(name) ||
             name === "createCustomPostProcessTask" ||
-            name === "enablePbrSsao" ||
-            name === "createCopyToTextureTask" ||
-            name === "addTask" ||
-            name === "addTaskAtStart" ||
             postProcessEffect(name) !== undefined ||
             postProcessComposite(name) !== undefined) &&
             runsOnceInPlace(state, call)) ||
@@ -3296,72 +3366,19 @@ function outOfOrderReach(
         // it: its topology where the reach knows the scene, else none
         // (`registerSceneTopology`); a generation step on it (a
         // material plugin opt-in) composes as in run order.
-        ((name === "createEngine" ||
-            name === "loadGltf" ||
-            name === "setPbrSkybox" ||
-            name === "setPbrUnlit" ||
-            name === "setPbrEmissive" ||
-            name === "createTexture2DFromPixels" ||
-            name === "createTexture3DFromPixels" ||
-            name === "createFogVolumeDensityTexture" ||
-            name === "createFogVolumeNoiseData" ||
-            name === "loadKtx2Texture2D" ||
-            name === "loadTexture2D" ||
-            name === "createRenderTarget" ||
-            name === "createRenderTargetTexture" ||
-            name === "createSurfaceRenderTargetTexture" ||
-            name === "createMipMappedRenderTarget" ||
-            name === "createRenderTask" ||
-            name === "createGeometryRendererTask" ||
-            name === "createEffectWrapper" ||
-            name === "createUniformEffectWrapper" ||
-            name === "createEffectRenderer" ||
-            name === "getOrCreateSampler" ||
-            name === "createBloomPostProcessTask" ||
-            name === "createScreenSpaceGlobalIlluminationPostProcessTask" ||
-            name === "createCopyToTextureTask" ||
-            name === "createDepthResolveTask" ||
-            name === "createDepthPyramidTask" ||
-            name === "createGenerateMipmapsTask" ||
-            name === "createEffectRenderTask" ||
+        ((REALM_SITES.has(name) ||
+            isScreenSpaceIntrinsic(name) ||
             postProcessEffect(name) !== undefined ||
-            postProcessComposite(name) !== undefined ||
-            name === "addTaskAfter" ||
-            name === "addTaskBefore" ||
-            name === "addMeshToTask" ||
-            name === "splitLinearSceneTasks" ||
-            name === "createMsaaResolveTask" ||
-            name === "createVolumetricFogDustTask" ||
-            name === "enableLightCookie" ||
-            name === "enableThinInstanceGpuCulling" ||
-            name === "enableCsmStaticCache" ||
-            name === "loadEnvironment" ||
-            name === "createVatBakeResults") &&
+            postProcessComposite(name) !== undefined) &&
             state.facts.realm) ||
         name === "setDracoBaseUrl" ||
         name === "setMeshoptBaseUrl" ||
         ((name === "registerScene" ||
             name === "registerSceneWithShadowSupport" ||
-            name === "enableMaterialPlugins" ||
-            name === "enableVolumetricFog" ||
-            name === "enableVolumetricFogColorField" ||
-            name === "enableVolumetricFogEmissionField" ||
-            name === "enableVolumetricFogEnvironmentAmbient" ||
-            name === "enableVolumetricFogFarField" ||
-            name === "enableVolumetricFogSelfShadowing" ||
-            name === "enableVolumetricFogShadowControls" ||
-            name === "enableVolumetricFogVolumes" ||
-            name === "enableVolumetricFogLights" ||
-            name === "enableVolumetricFogClusteredLights" ||
-            name === "enableVolumetricFogTransparency" ||
-            name === "createFogVolume" ||
-            name === "enablePcfReceiverPlaneBias" ||
-            name === "enableLinearStandardMaterials" ||
-            name === "enableSceneTransmission") &&
-            (sceneTypedArgument ||
-                (name !== "registerScene" &&
-                    name !== "registerSceneWithShadowSupport" &&
-                    name !== "enableMaterialPlugins"))) ||
+            name === "enableMaterialPlugins") &&
+            sceneTypedArgument) ||
+        name === "enableSceneTransmission" ||
+        SCENE_SETUPS.has(name) ||
         (name === "addToScene" &&
             (entity?.kind === "light" ||
                 (entity === undefined &&
@@ -3476,26 +3493,11 @@ function parametersOf(fn: IrFunction): ReadonlySet<IrLocal> {
     return new Set(fn.parameters.map((parameter) => parameter.local));
 }
 
-/**
- * An engine operation out of run order (`outOfOrderReach`): one that
- * records nothing per call as in run order; a construction by a
- * factory with a runtime profile through the run-time consequences
- * (`constructAtRunTime`), a mesh drawing through
- * its profile (`runtimeMeshes`); any other refuses.
- */
-const VOLUMETRIC_FOG_MODIFIER_OPS = new Set<string>([
-    "enableVolumetricFogColorField",
-    "enableVolumetricFogEmissionField",
-    "enableVolumetricFogEnvironmentAmbient",
-    "enableVolumetricFogFarField",
-    "enableVolumetricFogSelfShadowing",
-    "enableVolumetricFogShadowControls",
-    "enableVolumetricFogVolumes",
-    "enableVolumetricFogLights",
-    "enableVolumetricFogClusteredLights",
-    "enableVolumetricFogTransparency",
+/** The operations whose options a program function's call sites give. */
+const VOLUMETRIC_FOG_MODIFIER_OPS = operationNames(
+    ...VOLUMETRIC_FOG_SETUPS,
     "createVolumetricFogDustTask",
-]);
+);
 
 function reachUnorderedVolumetricFogHelper(
     state: ReachState,
@@ -3535,6 +3537,13 @@ function reachUnorderedVolumetricFogHelper(
     }
 }
 
+/**
+ * An engine operation out of run order (`outOfOrderReach`): one that
+ * records nothing per call as in run order; a construction by a
+ * factory with a runtime profile through the run-time consequences
+ * (`constructAtRunTime`), a mesh drawing through
+ * its profile (`runtimeMeshes`); any other refuses.
+ */
 function constructAt(
     state: ReachState,
     name: string,
