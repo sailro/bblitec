@@ -4,6 +4,7 @@ import {
     floatLiteral,
 } from "./cpp-literals.js";
 import { variantBindings } from "./pinned-pbr-variant-cpp.js";
+import { nativeBlendFactor } from "./lowering/pinned-blend-table.js";
 import { nativeDepthCompare } from "./lowering/pinned-depth-state.js";
 import {
     composeTextPipeline,
@@ -159,11 +160,8 @@ export function textPipelineHeader(
             return name;
         });
         const blend = target[0]!.blend;
-        const factor = (value: string) => {
-            if (!["one", "src-alpha", "one-minus-src-alpha"].includes(value))
-                throw new Error(`Unsupported text blend factor '${value}'.`);
-            return `BlendFactor::${value.replaceAll("-", "_")}`;
-        };
+        const factor = (value: string) =>
+            `BlendFactor::${nativeBlendFactor(value)}`;
         if (
             blend &&
             (blend.color.operation !== "add" || blend.alpha.operation !== "add")
