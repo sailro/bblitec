@@ -3729,7 +3729,10 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ["requestIdleCallback", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
     [
         "Symbol.iterator",
-        () => ({ cpp: 'std::string("@@iterator")', held: "string" }),
+        () => ({
+            cpp: "bbl::ir::Value(bbl::js::Symbol::iterator())",
+            held: "value",
+        }),
     ],
     [
         "AudioContext",
@@ -8803,7 +8806,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [value] = plainArguments(call, spelling, 0, 1);
             return {
-                cpp: value ? spelling.string(value) : "std::string()",
+                cpp: !value
+                    ? "std::string()"
+                    : value.held === "value"
+                      ? `bbl::ir::string_call(${value.cpp})`
+                      : spelling.string(value),
                 held: "string",
             };
         },
@@ -9236,11 +9243,40 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Symbol",
         (call, spelling) => {
-            const [desc] = plainArguments(call, spelling, 0, 1);
-            const descCpp = desc ? spelling.string(desc) : 'std::string("")';
+            const [description] = plainArguments(call, spelling, 0, 1);
             return {
-                cpp: `[](const std::string& d) -> bbl::ir::Value { static std::uint64_t next_sym = 1; return bbl::ir::Value(std::string("__sym_") + std::to_string(next_sym++) + "_" + d); }(${descCpp})`,
+                cpp: `bbl::ir::make_symbol(${description ? spelling.convert(description, "value") : "bbl::ir::Value()"})`,
                 held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.for",
+        (call, spelling) => {
+            const [key] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::Value(bbl::js::Symbol::registered(${spelling.string(key!)}))`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.keyFor",
+        (call, spelling) => {
+            const [symbol] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::symbol_key_for(${spelling.convert(symbol!, "value")})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Symbol.prototype.toString",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::symbol_of(${receiver(call, spelling, "value")}).to_string()`,
+                held: "string",
             };
         },
     ],

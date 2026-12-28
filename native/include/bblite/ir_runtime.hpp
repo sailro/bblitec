@@ -22,6 +22,7 @@
 #include <bblite/js_json.hpp>
 #include <bblite/js_promise.hpp>
 #include <bblite/js_realm_state.hpp>
+#include <bblite/js_symbol.hpp>
 #include <bblite/shared_tables.hpp>
 #include <bblite/uncaught_error.hpp>
 
@@ -489,6 +490,7 @@ public:
         Function = 8,
         BigInt = 9,
         EngineObject = 10,
+        Symbol = 11,
     };
 
     Value() noexcept : empty_{}, tag_(Tag::Undefined) {}
@@ -505,6 +507,7 @@ public:
           tag_(Tag::Object) {}
     explicit Value(Array<Value> value) : array_(std::move(value)), tag_(Tag::Array) {}
     explicit Value(EngineObject value) : engine_(std::move(value)), tag_(Tag::EngineObject) {}
+    explicit Value(js::Symbol value) : symbol_(std::move(value)), tag_(Tag::Symbol) {}
     explicit Value(Function value)
         : function_(present(std::move(value), "A function value without its function.")),
           tag_(Tag::Function) {}
@@ -590,6 +593,8 @@ public:
             return tag_ == Tag::BigInt ? &bigint_ : nullptr;
         } else if constexpr (std::is_same_v<T, EngineObject>) {
             return tag_ == Tag::EngineObject ? &engine_ : nullptr;
+        } else if constexpr (std::is_same_v<T, js::Symbol>) {
+            return tag_ == Tag::Symbol ? &symbol_ : nullptr;
         } else {
             static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::get_if<T> alternative.");
         }
@@ -618,6 +623,8 @@ public:
             return tag_ == Tag::BigInt;
         else if constexpr (std::is_same_v<T, EngineObject>)
             return tag_ == Tag::EngineObject;
+        else if constexpr (std::is_same_v<T, js::Symbol>)
+            return tag_ == Tag::Symbol;
         else
             static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::is<T> alternative.");
     }
@@ -649,6 +656,8 @@ public:
             return std::forward<Visitor>(visitor)(bigint_);
         case Tag::EngineObject:
             return std::forward<Visitor>(visitor)(engine_);
+        case Tag::Symbol:
+            return std::forward<Visitor>(visitor)(symbol_);
         }
         std::abort();
     }
@@ -698,6 +707,8 @@ public:
             return left.bigint_ == right.bigint_;
         case Tag::EngineObject:
             return left.engine_ == right.engine_;
+        case Tag::Symbol:
+            return left.symbol_ == right.symbol_;
         }
         return false;
     }
@@ -744,6 +755,9 @@ private:
         case Tag::EngineObject:
             new (&engine_) EngineObject(other.engine_);
             return;
+        case Tag::Symbol:
+            new (&symbol_) js::Symbol(other.symbol_);
+            return;
         default:
             return;
         }
@@ -787,6 +801,11 @@ private:
             other.engine_.~EngineObject();
             other.tag_ = Tag::Undefined;
             return;
+        case Tag::Symbol:
+            new (&symbol_) js::Symbol(std::move(other.symbol_));
+            other.symbol_.~Symbol();
+            other.tag_ = Tag::Undefined;
+            return;
         default:
             return;
         }
@@ -815,6 +834,9 @@ private:
             return;
         case Tag::EngineObject:
             engine_.~EngineObject();
+            return;
+        case Tag::Symbol:
+            symbol_.~Symbol();
             return;
         default:
             return;
@@ -882,6 +904,7 @@ private:
         Function function_;
         BigInt bigint_;
         EngineObject engine_;
+        js::Symbol symbol_;
     };
     Tag tag_;
 };
@@ -1736,6 +1759,8 @@ struct KeyHash {
                 return std::hash<std::size_t>{}(held.identity());
             else if constexpr (std::is_same_v<Held, EngineObject>)
                 return held.hash();
+            else if constexpr (std::is_same_v<Held, js::Symbol>)
+                return std::hash<js::Symbol>{}(held);
             else
                 return 4u + static_cast<std::size_t>(key.tag());
         });
@@ -2538,6 +2563,8 @@ namespace detail {
             return "object";
         else if constexpr (std::is_same_v<Held, Array<Value>>)
             return "array";
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            return "symbol";
         else
             return "function";
     });
@@ -3242,6 +3269,8 @@ namespace detail {
             return js::number_from_string(held);
         else if constexpr (std::is_same_v<Held, BigInt>)
             throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            throw js::NamedError("TypeError", "Cannot convert a Symbol value to a number");
         else {
             // A Date's number is its time value (`valueOf`).
             if constexpr (std::is_same_v<Held, ObjectRef>)
@@ -3350,10 +3379,18 @@ inline std::optional<Value> own_primitive(const Value& value,
             return given ? to_string(*given) : "[object Object]";
         } else if constexpr (std::is_same_v<Held, Array<Value>>)
             return array_join(held);
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            throw js::NamedError("TypeError", "Cannot convert a Symbol value to a string");
         else
             throw Unsupported("A function's string form is its source text, which this runtime "
                               "does not keep.");
     });
+}
+
+/** `String(value)`: ToString, but a symbol's text. */
+[[nodiscard]] inline std::string string_call(const Value& value) {
+    const auto* symbol = value.get_if<js::Symbol>();
+    return symbol ? symbol->to_string() : to_string(value);
 }
 
 [[nodiscard]] inline std::string to_string(double value) { return js::number_to_string(value); }
@@ -4312,9 +4349,9 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
     "toSorted",  "toSpliced",  "unshift",        "values",
     "with",      "constructor"};
 
-/** Whether a property's key is a well-known symbol's, spelled as the compiler spells it. */
+/** Whether a property's key is a symbol's: one the program made, or a well-known one as the compiler spells it. */
 [[nodiscard]] inline bool is_symbol_key(std::string_view key) {
-    return key == "@@iterator" || key == "@@asyncIterator";
+    return js::Symbol::is_key(key) || key == "@@iterator" || key == "@@asyncIterator";
 }
 
 /** What reading an element slot gives: a hole reads undefined. */
@@ -4649,6 +4686,13 @@ namespace detail {
             "a bigint", {"toString", "toLocaleString", "valueOf", "constructor"}, key);
     if (object.is<bool>())
         return detail::prototype_read("a boolean", {"toString", "valueOf", "constructor"}, key);
+    if (const auto* symbol = object.get_if<js::Symbol>()) {
+        if (key == "description") {
+            const auto description = symbol->description();
+            return description.has_value() ? Value(*description) : Value();
+        }
+        return detail::prototype_read("a symbol", {"toString", "valueOf", "constructor"}, key);
+    }
     return detail::prototype_read("a number",
                                   {"toExponential", "toFixed", "toLocaleString", "toPrecision",
                                    "toString", "valueOf", "constructor"},
@@ -4938,8 +4982,32 @@ inline void set_field(const Value& object, const Shape& shape, std::uint32_t slo
     set(object, key, value, miss_cache, strictness);
 }
 
-/** A property key: its string. */
-[[nodiscard]] inline std::string property_key(const Value& key) { return to_string(key); }
+/** `Symbol(description)`: a new symbol. */
+[[nodiscard]] inline Value make_symbol(const Value& description) {
+    return Value(js::Symbol::create(description.is<Undefined>()
+                                        ? js::Nullable<std::string>()
+                                        : js::Nullable<std::string>(to_string(description))));
+}
+
+/** The symbol `value` is, a TypeError where it is none. */
+[[nodiscard]] inline const js::Symbol& symbol_of(const Value& value) {
+    const auto* symbol = value.get_if<js::Symbol>();
+    if (!symbol)
+        throw js::NamedError("TypeError", type_name(value) + " is not a symbol");
+    return *symbol;
+}
+
+/** `Symbol.keyFor(symbol)`. */
+[[nodiscard]] inline Value symbol_key_for(const Value& symbol) {
+    const auto key = symbol_of(symbol).registry_key();
+    return key.has_value() ? Value(*key) : Value();
+}
+
+/** A property key: its string, or the text a symbol's properties are held under. */
+[[nodiscard]] inline std::string property_key(const Value& key) {
+    const auto* symbol = key.get_if<js::Symbol>();
+    return symbol ? symbol->key() : to_string(key);
+}
 
 namespace detail {
 // A numeric property name of a typed array never creates an ordinary
@@ -6176,13 +6244,18 @@ namespace detail {
 /** What the handler's trap `name` answers of the target and `arguments`; none where it has none. */
 template <typename... Arguments>
 [[nodiscard]] std::optional<Value> call_trap(const std::pair<Value, Value>& proxied,
-                                             std::string_view name, Arguments&&... arguments) {
+                                             std::string_view name, std::string_view key,
+                                             Arguments&&... arguments) {
     const auto& [target, handler] = proxied;
     PropertyCache cache;
     const Value trap = get(handler, name, cache);
     if (!trap.is<Function>())
         return std::nullopt;
-    return call(trap, handler, Args{target, std::forward<Arguments>(arguments)...});
+    if (js::Symbol::is_key(key))
+        throw Unsupported("A Proxy's `" + std::string(name) + "` trap given a symbol key.");
+    const Value given =
+        key == "@@iterator" ? Value(js::Symbol::iterator()) : Value(std::string(key));
+    return call(trap, handler, Args{target, given, std::forward<Arguments>(arguments)...});
 }
 } // namespace detail
 
@@ -6190,7 +6263,7 @@ template <typename... Arguments>
 [[nodiscard]] inline bool has_property(const Value& object, const Value& key) {
     const std::string name = property_key(key);
     if (const auto* proxied = detail::proxied(object)) {
-        const auto answered = detail::call_trap(*proxied, "has", Value(name));
+        const auto answered = detail::call_trap(*proxied, "has", name);
         return answered ? truthy(*answered) : has_property(proxied->first, key);
     }
     if (const auto* reference = object.get_if<ObjectRef>()) {
@@ -6202,6 +6275,11 @@ template <typename... Arguments>
             return true;
         if (name == "name" && detail::library_error_class(target.shape->owner()))
             return true;
+        if (name == "@@iterator") {
+            const auto* collection = std::get_if<Collection>(&target.internal);
+            if ((collection && !collection->weak()) || detail::typed_numbers_of(target.internal))
+                return true;
+        }
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
@@ -6211,7 +6289,7 @@ template <typename... Arguments>
             return true;
         const auto& members = detail::array_prototype_members;
         return std::find(members.begin(), members.end(), name) != members.end() ||
-               js::object_prototype_has_property(name);
+               name == "@@iterator" || js::object_prototype_has_property(name);
     }
     if (const auto* function = object.get_if<Function>())
         if (const Value* own = detail::function_own_properties(*function))
@@ -6826,8 +6904,7 @@ namespace detail {
     if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
         if (proxy->pair) {
             const Value& real_target = proxy->pair->first;
-            if (auto answered =
-                    call_trap(*proxy->pair, "get", Value(std::string(key)), real_target))
+            if (auto answered = call_trap(*proxy->pair, "get", key, real_target))
                 return answered;
             PropertyCache tc;
             return get(real_target, key, tc);
@@ -6847,8 +6924,7 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
     if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
         if (proxy->pair) {
             const Value& real_target = proxy->pair->first;
-            if (const auto answered =
-                    call_trap(*proxy->pair, "set", Value(std::string(key)), value, real_target)) {
+            if (const auto answered = call_trap(*proxy->pair, "set", key, value, real_target)) {
                 if (!truthy(*answered))
                     throw js::NamedError("TypeError",
                                          "'set' on proxy: trap returned falsish for property '" +
@@ -9339,8 +9415,7 @@ inline void define_rest(const Value& rest, const Value& source,
 inline bool remove(const Value& object, std::string_view key,
                    Strictness strictness = Strictness::strict) {
     if (const auto* proxied = detail::proxied(object)) {
-        const auto answered =
-            detail::call_trap(*proxied, "deleteProperty", Value(std::string(key)));
+        const auto answered = detail::call_trap(*proxied, "deleteProperty", key);
         if (!answered)
             return remove(proxied->first, key, strictness);
         if (!truthy(*answered))
@@ -11094,13 +11169,14 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     return false;
 }
 
-/** `Object.entries` (`values` alone with `values_only`): each enumerable own key's value, read. */
+/** `Object.entries` (`values` alone with `values_only`): each enumerable own string key's value, read. */
 [[nodiscard]] inline Value object_entries(const Value& value, bool values_only = false) {
     Array<Value> result;
     if (is_nullish(value))
         js::throw_nullish_access("Cannot convert undefined or null to object");
     each_own_property(value, {}, [&](const std::string& key, const Value& member) {
-        result.push_back(values_only ? member : Value(Array<Value>{Value(key), member}));
+        if (!detail::is_symbol_key(key))
+            result.push_back(values_only ? member : Value(Array<Value>{Value(key), member}));
     });
     return Value(std::move(result));
 }
@@ -11266,7 +11342,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 detail::dynamic_engine_object("JSON form");
             open.pop_back();
         } else if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
-                             std::is_same_v<Held, Hole>)
+                             std::is_same_v<Held, js::Symbol> || std::is_same_v<Held, Hole>)
             writer.null_value(); // An array slot; an object member is skipped before.
         else {
             const void* identity = nullptr;
@@ -11287,7 +11363,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     }
                 const auto write_member = [&](const std::string& key, const Value& current) {
                     const Value member = json_input(current, [&] { return key; });
-                    if (member.is<Undefined>() || member.is<Function>())
+                    if (member.is<Undefined>() || member.is<Function>() || member.is<js::Symbol>())
                         return;
                     writer.key(key);
                     json_value(writer, member, open);
@@ -11822,7 +11898,7 @@ template <typename T> [[nodiscard]] T read_native(const Value& value, const char
 [[nodiscard]] inline std::optional<std::string> json_stringify_optional(const Value& value,
                                                                         double indent = 0) {
     const Value input = detail::json_input(value, [] { return std::string(); });
-    if (input.is<Undefined>() || input.is<Function>())
+    if (input.is<Undefined>() || input.is<Function>() || input.is<js::Symbol>())
         return std::nullopt;
     js::JsonWriter writer(static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
     std::vector<const void*> open;
@@ -12215,6 +12291,8 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
         return *boolean ? "true" : "false";
     if (const auto* bigint = value.get_if<BigInt>())
         return bigint->to_string() + "n";
+    if (const auto* symbol = value.get_if<js::Symbol>())
+        return symbol->to_string();
     if (value.is<Undefined>())
         return "undefined";
     if (value.is<Null>())

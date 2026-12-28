@@ -119,6 +119,7 @@ import {
     forwardedCallShape,
     isLibraryStatic,
     namedMember,
+    type NamedMember,
     resolvedSymbol,
     valueSymbolOf,
     isBabylonModule,
@@ -173,7 +174,7 @@ import { isRuntimeImport } from "../module-imports.js";
 import { BrowserHelperErasure } from "./browser-helpers.js";
 import { walkFunction } from "./walk.js";
 import { overwrittenDefinitions } from "./effects.js";
-import { fieldNameOf, ITERATOR_FIELD } from "./model.js";
+import { fieldNameOf, isProgramSymbolKey, ITERATOR_FIELD } from "./model.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -3642,6 +3643,12 @@ class Frontend {
         return made;
     }
 
+    /** The member an access names: none by a symbol the program makes, whose key only the run time knows. */
+    private namedMember(node: ts.Node): NamedMember | undefined {
+        const member = namedMember(this.checker, node);
+        return member && isProgramSymbolKey(member.name) ? undefined : member;
+    }
+
     private access(
         node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     ): IrExpression {
@@ -3690,7 +3697,7 @@ class Frontend {
             return this.identifier(node.name);
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
-        const members = (at: ts.Node) => namedMember(this.checker, at);
+        const members = (at: ts.Node) => this.namedMember(at);
         const enumValue = enumMemberConstant(this.checker, node);
         if (enumValue !== undefined) return this.constant(node, enumValue);
         // `import.meta.url`: natively a module's URL is the package's public
@@ -3836,7 +3843,7 @@ class Frontend {
         if (isMemberAccess(node)) {
             if (node.expression.kind === ts.SyntaxKind.SuperKeyword)
                 this.fail(node, "a `super` member access");
-            const member = namedMember(this.checker, node);
+            const member = this.namedMember(node);
             const irClass = this.namedClass(node.expression);
             const found =
                 irClass && member && this.staticMember(irClass, member.name);
@@ -4211,7 +4218,7 @@ class Frontend {
                 },
                 optional,
             };
-        const member = namedMember(this.checker, callee);
+        const member = this.namedMember(callee);
         if (!member) {
             if (!ts.isElementAccessExpression(callee))
                 this.fail(
