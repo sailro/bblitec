@@ -12,12 +12,9 @@
  *
  * So what this lowerer emits is the pinned module's own logic:
  *
- * - the step gate `_fixedDeltaMs > 0 ? _fixedDeltaMs : deltaMs`, the
- *   non-finite/non-positive rejection, and the `Math.min(stepMs,
- *   MAX_STEP_MS) / 1000` clamp -- each read out of `_stepWorld` rather than
- *   restated, so a bump that moves the ceiling moves what is emitted;
- * - the pre-step / step / post-step / after-step ORDER, which is the whole
- *   observable contract of a frame;
+ * - `_stepWorld` whole -- the step gate, the clamp and the pre-step / step
+ *   / post-step / after-step ORDER -- with `worldStepSeconds` and the
+ *   prestep submission (`physics-step-lowerer.ts`);
  * - `createPhysicsAggregate`'s own ordering (shape, body, shape assignment,
  *   material, then mass) and its `?? 0.2` friction/restitution defaults;
  * - the shape sizing `_buildShapeParams` derives from the mesh's own bound
@@ -62,7 +59,13 @@ import { lowerPhysicsViewer } from "./physics-viewer-lowerer.js";
 import { lowerPhysicsConstraints } from "./physics-constraint-lowerer.js";
 import { lowerPhysicsGravity } from "./physics-gravity-lowerer.js";
 import { lowerPhysicsHeightfield } from "./physics-heightfield-lowerer.js";
+import { lowerPhysicsMassProperties } from "./physics-mass-lowerer.js";
 import { lowerPhysicsThinInstances } from "./physics-thin-instance-lowerer.js";
+import {
+    lowerPhysicsPrestepSubmission,
+    lowerPhysicsStepSeconds,
+    lowerPhysicsWorldStep,
+} from "./physics-step-lowerer.js";
 import {
     lowerPhysicsAfterStep,
     lowerPhysicsCollisionInfo,
@@ -1025,37 +1028,10 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         readonly [string, readonly string[]]
     > = [
         [
-            "_stepWorld",
-            [
-                // The step gate: which delta, and the tunnelling clamp.
-                "world._fixedDeltaMs > 0 ? world._fixedDeltaMs : deltaMs",
-                "!Number.isFinite(stepMs) || stepMs <= 0",
-                "Math.min(stepMs, MAX_STEP_MS) / 1000",
-                // Which bodies each phase touches; the template restates
-                // the pre-step gate and dynamic post-step gate --
-                // DISABLED skips, and only an ANIMATED (kinematic) or
-                // explicitly pre-stepped body syncs.
-                "b._prestepType !== PhysicsPrestepType.DISABLED",
-                "b._prestepType !== PhysicsPrestepType.DISABLED && " +
-                    "(b.motionType === (PhysicsMotionType.ANIMATED as number) " +
-                    "|| b._preStep)",
-                "b.motionType === (PhysicsMotionType.DYNAMIC as number)",
-            ],
-        ],
-        [
             "setPhysicsBodyPrestepType",
             [
                 "type === PhysicsPrestepType.ACTION",
                 "type !== PhysicsPrestepType.DISABLED",
-            ],
-        ],
-        [
-            "submitPrestep",
-            [
-                "body._prestepType === PhysicsPrestepType.TELEPORT",
-                "isNativePose(pose)",
-                "hknp.HP_Body_SetQTransform(handle, pose)",
-                "hknp.HP_Body_SetTargetQTransform(handle, pose)",
             ],
         ],
         [
@@ -1141,12 +1117,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         readonly [string, readonly string[]]
     > = [
         [
-            // The four phases of a frame. A reordering is invisible in
-            // every single expression and changes every frame.
-            "_stepWorld",
-            ["_syncNodeToBody", "HP_World_Step", "_syncBodyToNode"],
-        ],
-        [
             // Upstream comments this ordering because it is observable:
             // mass derives from the shape, so a mass written before the
             // shape is attached reads a different inertia tensor.
@@ -1178,9 +1148,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 ? massModule
                 : symbolName === "nativeMotionType"
                   ? bodyStateModule
-                  : symbolName === "submitPrestep"
-                    ? nativePoseModule
-                    : havokModule;
+                  : havokModule;
         return this.context.functionDeclaration(module, symbolName).declaration;
     }
 
@@ -1399,26 +1367,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
     private static readonly inventoryContracts: ReadonlyArray<
         readonly [string, string, readonly string[]]
     > = [
-        [
-            "_stepWorld",
-            "the emitted step_world restates the whole body",
-            [
-                // Disposal cancels queued step callbacks.
-                "if statement",
-                // const { _hknp, _hkWorld, _bodies } = world;
-                "variable statement",
-                // const stepMs = <fixed-or-live gate>;
-                "variable statement",
-                // the non-finite / non-positive rejection
-                "if statement",
-                // const dt = <MAX_STEP_MS clamp>;
-                "variable statement",
-                // the floating-origin / single-world step branch
-                "if statement",
-                // the after-step hooks (run after both branches)
-                "if statement",
-            ],
-        ],
         [
             "createPhysicsAggregate",
             "create_physics_aggregate restates its four phases, calling the " +
@@ -2419,7 +2367,7 @@ void write_node_pose(
 
 ${physicsNativePose}
 
-/** \`_syncBodyToNode\`: the integrated pose written back onto the node. */
+${lowerPhysicsMassProperties(this.context)}
 ${thin?.helpers ?? ""}
 void physics_release_native_body([[maybe_unused]] PhysicsWorld& world, pal::PhysicsBodyHandle handle) {
 ${
@@ -2431,6 +2379,7 @@ ${
 }
 ${events}
 ${afterStep}
+/** \`_syncBodyToNode\`: the integrated pose written back onto the node. */
 void sync_body_to_node(Engine& engine, const PhysicsBody& body) {
 ${
     thin
@@ -2451,69 +2400,27 @@ ${
         transform_rotation(transform));
 }
 
-/** \`submitPrestep\` ACTION arm: check range and native pose, hold ANIMATED on failure, warn once. */
-void submit_action_prestep(
-    const Engine& engine,
-    PhysicsBody& body,
-    const pal::PhysicsTransform& transform,
-    std::optional<double> region_limit = std::nullopt) {
-    const double x = transform.position[0];
-    const double y = transform.position[1];
-    const double z = transform.position[2];
-    const bool outside_region =
-        region_limit.has_value() &&
-        ((x * x + y * y + z * z) > (*region_limit * *region_limit));
-    if (!outside_region && physics_is_native_pose(transform)) {
-        pal::physics_body_set_target_transform(body.handle, transform);
-        body.action_velocity_pending = body.motion_type == PhysicsMotionType::ANIMATED;
-        body.action_rejected_warned = false;
-        return;
-    }
-    if (body.motion_type == PhysicsMotionType::ANIMATED) {
-        body.action_velocity_pending = false;
-        pal::physics_body_set_target_transform(
-            body.handle, pal::physics_body_get_transform(body.handle));
-    }
-    if (!body.action_rejected_warned) {
-        body.action_rejected_warned = true;
-        const char* reason = outside_region
-            ? "lies outside its floating-origin region and was ignored; use PhysicsPrestepType.TELEPORT or setPhysicsBodyTransform to move it across regions"
-            : "was rejected; Havok requires a Float32-representable position and a unit quaternion";
-        std::fprintf(
-            stderr,
-            "ACTION target for \\"%s\\" %s.\\n",
-            physics_node_label(engine, body.node).c_str(),
-            reason);
-    }
-}
+${lowerPhysicsPrestepSubmission(this.context, motionTypes, prestepTypes)}
 
-/** \`_syncNodeToBody\` / \`submitPrestep\`. */
-void sync_node_to_body(
-    const Engine& engine,
-    PhysicsBody& body,
-    bool as_target) {
+/**
+ * \`_syncNodeToBody\`. The submission is installed by the first ACTION
+ * upstream; until then a body is a TELEPORT one with no drive to retire, for
+ * which \`submit_prestep\` is the plain transform write.
+ */
+void sync_node_to_body(const Engine& engine, PhysicsBody& body) {
 ${
     thin
         ? `    auto& world = *body.owner.lock();
-    if (as_target ? thin_target(world, body) : thin_to(world, body)) return;
+    if (body.prestep_type == PhysicsPrestepType::ACTION ? thin_target(world, body) : thin_to(world, body)) return;
 `
         : ""
 }
     const PhysicsNodePose pose = physics_node_pose(engine, body.node);
-    const pal::PhysicsTransform transform{
+    submit_prestep(engine, body, pal::PhysicsTransform{
         {pose.position.x, pose.position.y, pose.position.z},
         {pose.rotation.x, pose.rotation.y,
          pose.rotation.z, pose.rotation.w},
-    };
-    if (as_target) {
-        submit_action_prestep(engine, body, transform);
-    } else {
-        pal::physics_body_set_transform(body.handle, transform);
-        if (body.motion_type == PhysicsMotionType::ANIMATED && body.action_velocity_pending) {
-            body.action_velocity_pending = false;
-            pal::physics_body_set_target_transform(body.handle, pal::physics_body_get_transform(body.handle));
-        }
-    }
+    });
 }
 
 ${
@@ -2524,97 +2431,8 @@ ${floatingOriginFunctionsCpp(this.context, motionTypes, prestepTypes)}
 
 `
         : ""
-}/**
- * \`worldStepSeconds\`. The effective step every physics caller agrees on,
- * derived live from the same three sources the pin reads in the same
- * order -- the world's own fixed step, then the scene's, then the
- * engine's last delta -- under the pin's finite/positive gate and
- * MAX_STEP_MS clamp. It is derived rather than remembered because a
- * caller can reach it before the first step, which is exactly where a
- * remembered step is still zero and the scene's own fixed delta is not.
- */
-[[nodiscard]] double world_step_seconds(const PhysicsWorld& world) {
-    const double step_ms =
-        world.fixed_delta_ms > 0.0
-            ? world.fixed_delta_ms
-            : (world.scene != nullptr && world.scene->fixed_delta_ms > 0.0
-                   ? world.scene->fixed_delta_ms
-                   : world.engine_delta_ms);
-    if (!std::isfinite(step_ms) || step_ms <= 0.0) {
-        return 0.0;
-    }
-    return std::min(step_ms, physics_max_step_ms) / 1000.0;
-}
-
-/**
- * \`_stepWorld\`. The gate, the clamp and the four phases are the pinned
- * module's, and generation fails if any of them moves: the lowerer's
- * \`shapeContracts\` row for _stepWorld holds the three expressions, its
- * \`orderContracts\` row holds the phase order, and its
- * \`inventoryContracts\` row holds the statement count that would
- * otherwise hide an added arm.
- */
-void step_world(PhysicsWorld& world, double delta_ms) {
-    if (world.disposed) return;
-    const double step_ms =
-        world.fixed_delta_ms > 0.0 ? world.fixed_delta_ms : delta_ms;
-    if (!std::isfinite(step_ms) || step_ms <= 0.0) {
-        return;
-    }
-    const double dt = std::min(step_ms, physics_max_step_ms) / 1000.0;
-    const bool profile = pal::physics_cpu_profile_enabled();
-    using ProfileClock = std::chrono::steady_clock;
-    const auto started = profile ? ProfileClock::now() : ProfileClock::time_point{};
-    // Not the pin's: the engine record carries no _currentDelta, and this
-    // is where the renderer's delta reaches the physics layer. Recorded
-    // raw, so world_step_seconds applies the pin's own gate and clamp to
-    // it rather than reading a number that already went through them.
-    world.engine_delta_ms = delta_ms;
-    ProfileClock::time_point solved{};
-${
-    floatingOrigin
-        ? `    if (world.fo) {
-        fo_step_world(world, dt);
-        solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
-    } else `
-        : "    "
-}{
-        Engine& engine = *world.engine;
-        for (PhysicsBody& body : world.bodies) {
-            if (body.prestep_type != PhysicsPrestepType::DISABLED &&
-                (body.motion_type == PhysicsMotionType::ANIMATED ||
-                 body.pre_step)) {
-                sync_node_to_body(
-                    engine,
-                    body,
-                    body.prestep_type == PhysicsPrestepType::ACTION);
-            }
-        }
-
-        pal::physics_world_step(world.handle, dt);
-        solved = profile ? ProfileClock::now() : ProfileClock::time_point{};
-
-        for (const PhysicsBody& body : world.bodies) {
-            if (body.motion_type == PhysicsMotionType::DYNAMIC) {
-                sync_body_to_node(engine, body);
-            }
-        }
-    }
-    const auto synchronized = profile ? ProfileClock::now() : ProfileClock::time_point{};
-    physics_dispatch_after_step(world, dt);
-    if (profile) {
-        static thread_local unsigned long long frame = 0;
-        if (frame++ % 30 == 0) {
-            const auto finished = ProfileClock::now();
-            std::fprintf(stderr, "[cpu][physics-source] frame=%llu step_ms=%.3f sync_ms=%.3f after_ms=%.3f events=%zu\\n",
-                frame - 1,
-                std::chrono::duration<double, std::milli>(solved - started).count(),
-                std::chrono::duration<double, std::milli>(synchronized - solved).count(),
-                std::chrono::duration<double, std::milli>(finished - synchronized).count(),
-                pal::physics_world_collision_events(world.handle).size());
-        }
-    }
-}
+}${lowerPhysicsStepSeconds(this.context)}
+${lowerPhysicsWorldStep(this.context, motionTypes, prestepTypes, floatingOrigin)}
 
 }  // namespace
 
@@ -2857,12 +2675,8 @@ ${
     }`
         : ""
 }
-    pal::PhysicsMassProperties properties =
-        pal::physics_shape_build_mass_properties(
-            live.shape.handle, mass);
-    // setPhysicsBodyMass preserves the shape-derived tensor and overrides
-    // only the mass scalar.
-    properties.mass = mass;
+    const auto properties =
+        physics_native_mass_properties(live.handle, PhysicsMassPropertyOverrides{.mass = mass}, mass);
 ${
     thin
         ? `    thin_for_each(world, live.handle, [&](auto native_handle) {
@@ -2885,25 +2699,7 @@ ${
     }`
         : ""
 }
-    // \`buildMassProperties\`: the shape's own centre, tensor and
-    // principal-axis frame, which every override below replaces one term
-    // of. The mass reaches the build because Bullet derives a tensor from
-    // a mass where Havok derives one from a density and scales its own
-    // per-unit-mass term by the mass scalar afterwards -- the same
-    // absolute tensor, asked for the other way round.
-    const double mass = overrides.mass ? *overrides.mass : pal::physics_shape_default_mass(live.shape.handle);
-    pal::PhysicsMassProperties properties =
-        pal::physics_shape_build_mass_properties(
-            live.shape.handle, mass);
-    properties.mass = mass;
-    if (overrides.center_of_mass) {
-        const Vec3d& center = *overrides.center_of_mass;
-        properties.center_of_mass = {center.x, center.y, center.z};
-    }
-    if (overrides.inertia) {
-        const Vec3d& inertia = *overrides.inertia;
-        properties.inertia = {inertia.x * mass, inertia.y * mass, inertia.z * mass};
-    }
+    const auto properties = physics_native_mass_properties(live.handle, overrides, 1.0);
 ${
     thin
         ? `    thin_for_each(world, live.handle, [&](auto native_handle) {
@@ -3242,7 +3038,7 @@ ${
         } else {
             pal::physics_world_add_body(
                 world.handle, body.handle, starts_asleep);
-            sync_node_to_body(engine, body, false);
+            sync_node_to_body(engine, body);
         }
     } catch (...) {
         if (body.region) {
@@ -3253,7 +3049,7 @@ ${
 `
         : `        pal::physics_world_add_body(
             world.handle, body.handle, starts_asleep);
-        sync_node_to_body(engine, body, false);
+        sync_node_to_body(engine, body);
     } catch (...) {
         pal::physics_world_remove_body(world.handle, body.handle);
 `

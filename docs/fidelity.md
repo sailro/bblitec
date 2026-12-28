@@ -65,7 +65,7 @@ anything not listed here must match it.
   `rgba16float` store rounds toward zero.
 - Draco/meshopt decoding and KTX2 transcoding run at packaging; KTX2 transcodes only to BC/ASTC (an ETC2 browser can
   pick other bytes).
-- Native Euler/quaternion storage differs from the pin's rotation proxy; mixed writes are bounded.
+- Native records keep the rotation lane written last, a quaternion at float width, and derive the other form on read.
 - Replacing a material wrapper does not retarget an old pointer writer. CPU-only VAT seeks upload nothing.
 - Native texture recreation can reset TAA history the browser kept.
 - A depth-resolve task's build refusals throw at its first execute, where its record (registration,

@@ -3402,7 +3402,7 @@ export class PinnedNumericLowerer {
      * `+` over strings, or `join` over a string array. Numeric operands use
      * JavaScript's number formatting after their arithmetic is evaluated.
      */
-    protected stringExpression(expression: ts.Expression): string {
+    public stringExpression(expression: ts.Expression): string {
         const node = unwrapExpression(expression);
         if (ts.isStringLiteralLike(node)) {
             return `std::string(${stringLiteral(node.text)})`;

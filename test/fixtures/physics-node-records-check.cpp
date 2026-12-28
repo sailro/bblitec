@@ -83,6 +83,25 @@ int main() {
         std::printf("a mesh without bounds: shape mass %.9g, a unit box has %.9g\n", mass, unit);
         ++failures;
     }
+    // A body with no shape has no tensor to derive: setPhysicsBodyMass gives
+    // it the isotropic one, stated per unit mass, and the properties form a
+    // unit mass and inertia.
+    const auto isotropic = [](const PhysicsBody& body, double expected_mass, double expected_inertia,
+                              const char* what) {
+        const auto properties = pal::physics_body_get_mass_properties(body.handle);
+        if (std::abs(properties.mass - expected_mass) <= 1e-6 &&
+            std::abs(properties.inertia[1] - expected_inertia) <= 1e-6)
+            return;
+        std::printf("%s without a shape: mass %.9g, inertia %.9g\n", what, properties.mass,
+                    properties.inertia[1]);
+        ++failures;
+    };
+    const auto bare =
+        create_physics_body(world, physics_node(MeshHandle{0}), PhysicsMotionType::DYNAMIC, false);
+    set_physics_body_mass(world, bare, 3);
+    isotropic(bare, 3, 9, "setPhysicsBodyMass");
+    set_physics_body_mass_properties(world, bare, {});
+    isotropic(bare, 1, 1, "setPhysicsBodyMassProperties");
     if (failures)
         return 1;
     std::cout << "physics-node-records-check: ok\n";

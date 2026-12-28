@@ -53,6 +53,7 @@ int main() {
     engine.meshes.emplace_back();
     engine.meshes.back().position = {2, 3, 4};
     engine.meshes.back().rotation_quaternion = {0, 0.6f, 0, 0.8f};
+    engine.meshes.back().has_rotation_quaternion = true;
     engine.meshes.back().scaling = {2, 3, 4};
     auto body =
         create_physics_body(world, physics_node(MeshHandle{0}), PhysicsMotionType::STATIC, false);
