@@ -132,23 +132,6 @@ template <class T> [[nodiscard]] std::shared_ptr<T> error_instance(const js::Err
     return js::error_object<std::shared_ptr<T>>(error);
 }
 
-/** The numbers a spread of a number list passes, read when the spread evaluates. */
-template <class T>
-[[nodiscard]] std::vector<double> spread_numbers(const js::TypedArray<T>& values) {
-    std::vector<double> result;
-    result.reserve(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index)
-        result.push_back(static_cast<double>(values.load(index)));
-    return result;
-}
-template <std::size_t N>
-[[nodiscard]] std::vector<double> spread_numbers(const js::Tuple<N>& values) {
-    return std::vector<double>(values.begin(), values.end());
-}
-[[nodiscard]] inline std::vector<double> spread_numbers(const js::Array<double>& values) {
-    return std::vector<double>(values.begin(), values.end());
-}
-
 /**
  * `[...a, b, ...c]`: a fresh array, its parts appended in source order
  * straight into the array it returns (no source can alias an array that
