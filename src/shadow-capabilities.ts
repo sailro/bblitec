@@ -7,10 +7,6 @@
  * Every `#if` nesting decision in the PALs rests on that containment, so all
  * five are computed here and the header is written from them, rather than as
  * separate expressions over the same inputs.
- *
- * `feature-activation.ts` checks its own inventory against this record. That
- * comparison means something only while the two stay different derivations,
- * so its rows spell their reasons from the reached features directly.
  */
 import type { Feature } from "./compiler/types.js";
 
@@ -128,11 +124,8 @@ export function shadowCapabilities(
 }
 
 /**
- * The two node counts every caller derives, from the composed graphs.
- *
- * Stated once because two files ask for them -- the emitter that writes the
- * defines and the activation inventory that checks what they say -- and a
- * pair derived twice is a pair that can drift while both self-checks pass.
+ * The node counts the shadow defines and the unsupported-combination table
+ * read, from the composed graphs.
  */
 export function nodeShadowInputs(
     nodeVariants: readonly {

@@ -15,6 +15,10 @@ import { featureSources } from "../src/compiler/output-projection.js";
 import { generatedSourceRules } from "../src/generated-sources.js";
 import { featureMacrosOf } from "../src/feature-macros.js";
 import {
+    renderCapabilities,
+    renderCapabilitiesHeader,
+} from "../src/render-capabilities.js";
+import {
     featureActivationRows,
     inventoriedRuntimeFeatures,
     type FeatureActivationInputs,
@@ -91,14 +95,7 @@ function emitOptions(
         standardLightLists: false,
         imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
         ...overrides,
     };
 }
@@ -262,9 +259,6 @@ function dispersiveInputs(): FeatureActivationInputs {
             ),
         }),
         emit: emitOptions({
-            iridescence: true,
-            dispersion: true,
-
             transmission: true,
             pinnedVariants: variants(2, {
                 fragmentKey: "ibl|iridescence|refraction",
@@ -328,17 +322,10 @@ function everythingOnInputs(): FeatureActivationInputs {
             // Derived the way cli-generate.ts derives it: the feature list above
             // includes mesh:thin-instance-colors, so the emitted define is
             // on and the new capability row's cross-check must agree.
-            gpuInstanceColors: true,
             punctualLights: true,
             // The arms as the CLI derives them: the union over the composed
             // variants, which the entries below carry in their keys and
             // bindings so the rows' second reading agrees.
-            clearcoat: true,
-            sheen: true,
-            iridescence: true,
-            dispersion: true,
-            specularGlossiness: true,
-            occlusionUv2: true,
             assetLightNodes: { count: 4, asset: "a.glb" },
             pinnedVariants: variants(7, {
                 fragmentKey: "ibl|clearcoat-IRNX|sheen|iridescence|refraction",
@@ -592,20 +579,6 @@ test("capability rows carry the composed set's activation", () => {
     assert.match(iridescence.upstreamProvenance, /gltf-ext-iridescence\.ts/);
     assert.ok(iridescence.consumers.includes("render_capabilities.hpp"));
 
-    // The same arm reached from scene source names the reach beside the
-    // composition, and the composition is still what activates it.
-    const sceneCoat = named(
-        featureActivationRows({
-            ...dispersiveInputs(),
-            features: [...dispersiveInputs().features, "material:iridescence"],
-        }),
-        "BBLITE_MATERIAL_IRIDESCENCE",
-    );
-    assert.match(
-        sceneCoat.activatedBy,
-        /scene source reached material:iridescence/,
-    );
-
     // The transmission define reports the composed refraction fragment
     // only: the scene never reached scene transmission.
     const transmission = named(rows, "BBLITE_RENDERER_TRANSMISSION");
@@ -650,6 +623,22 @@ test("metallic-reflectance maps follow composition for both asset and source mat
     }
 });
 
+test("a translucency-only scene compiles the thickness map without the grab", () => {
+    const rows = featureActivationRows({
+        ...familyInputs(),
+        emit: emitOptions({
+            pinnedVariants: variants(1, {
+                fragmentWgsl:
+                    "@group(1) @binding(2) var thicknessTexture_: texture_2d<f32>;\n" +
+                    "@group(1) @binding(3) var thicknessSampler_: sampler;",
+            }),
+        }),
+    });
+    assert.equal(named(rows, "BBLITE_MATERIAL_THICKNESS_MAP").active, true);
+    assert.equal(named(rows, "BBLITE_MATERIAL_TRANSMISSION_MAP").active, false);
+    assert.equal(named(rows, "BBLITE_RENDERER_TRANSMISSION").active, false);
+});
+
 test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
     // (iv) Active: a composed variant binds the pair, and the emitted
     // arm agrees.
@@ -658,8 +647,6 @@ test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
         ...inputs,
         emit: emitOptions({
             ...inputs.emit,
-            specularGlossiness: true,
-            occlusionUv2: true,
             pinnedVariants: variants(1, {
                 fragmentWgsl: specGlossAndOcclusionUv2Bindings,
             }),
@@ -679,17 +666,6 @@ test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
     );
     assert.equal(inactive.active, false);
     assert.match(inactive.activatedBy, /metallic-roughness\s+path/);
-
-    // An emitted arm no composed variant binds is the drift the checked
-    // row refuses: the define would allocate a slot nothing reads.
-    assert.throws(
-        () =>
-            featureActivationRows({
-                ...inputs,
-                emit: emitOptions({ ...inputs.emit, specularGlossiness: true }),
-            }),
-        /BBLITE_MATERIAL_SPEC_GLOSS/,
-    );
 });
 
 test("composition and refusal rows report this scene's facts", () => {
@@ -745,12 +721,16 @@ function sourceFiles(
 
 /**
  * Every `#define BBLITE_*` a generated tree can carry, by the emitter that
- * writes it. The emitters are the authority: scanning them is scanning
- * every tree at once, before any is generated, and holds for the pair
- * metallicReflectanceCapabilityDefines emits and the derived expressions.
+ * writes it: the capability units, and the defines other emitters spell in
+ * their own source.
  */
 function emittedDefines(): Map<string, string> {
-    const defines = new Map<string, string>();
+    const defines = new Map<string, string>(
+        renderCapabilities([], emitOptions()).map(({ define }) => [
+            define,
+            join("src", "render-capabilities.ts"),
+        ]),
+    );
     for (const file of sourceFiles("src", [".ts"])) {
         for (const match of readFileSync(file, "utf8").matchAll(
             /#define (BBLITE_[A-Z0-9_]+)/g,
@@ -784,9 +764,41 @@ test("every emitted BBLITE_ define has a capability row", () => {
                 (row) => row.name === define && row.mechanism === "capability",
             ),
             `${emitter} can emit ${define} with no capability row; add it ` +
-                "to capabilityRows in src/feature-activation.ts",
+                "to renderCapabilities in src/render-capabilities.ts",
         );
     }
+});
+
+test("the capability header and the inventory state one value per define", () => {
+    for (const inputs of [
+        scene33Inputs(),
+        dispersiveInputs(),
+        everythingOnInputs(),
+        familyInputs(),
+    ]) {
+        const rows = featureActivationRows(inputs);
+        const header = renderCapabilitiesHeader(
+            renderCapabilities(inputs.features, inputs.emit),
+        );
+        const plain = [
+            ...header.matchAll(/^#define (BBLITE_\w+) (\d+)$/gm),
+        ].map(([, define, value]) => [define!, Number(value) > 0] as const);
+        assert.ok(plain.length > 40);
+        for (const [define, on] of plain)
+            assert.equal(named(rows, define).active, on, define);
+    }
+});
+
+test("the harmonic degree and payload count are written as numbers", () => {
+    const inputs = familyInputs();
+    const header = renderCapabilitiesHeader(
+        renderCapabilities(inputs.features, {
+            ...inputs.emit,
+            splatSh: { degree: 3, textureCount: 3, base: "", wgsl: "" },
+        }),
+    );
+    assert.match(header, /^#define BBLITE_SPLAT_SH 3$/m);
+    assert.match(header, /^#define BBLITE_SPLAT_SH_TEXTURES 3$/m);
 });
 
 test("every emitted BBLITE_ define has a reader", () => {
@@ -859,21 +871,17 @@ test("an unmapped manifest feature surfaces as the 'none' drift row", () => {
     assert.equal(drifted.active, true);
 });
 
-test("a merge that stops matching its recorded reasons fails loudly", () => {
-    const inputs = scene33Inputs();
-    // The emitted define says clearcoat, but no composed variant spliced
-    // the fragment: the emit options and the composed set have drifted
-    // apart, which must refuse rather than publish a wrong row.
+test("an emitted capability its plan gives no reason for fails loudly", () => {
+    // The emit option says the scene transmits while the activation plan
+    // decided it does not: refuse rather than publish a row without a reason.
+    const inputs = familyInputs();
     assert.throws(
         () =>
             featureActivationRows({
                 ...inputs,
-                emit: emitOptions({
-                    ...inputs.emit,
-                    clearcoat: true,
-                }),
+                emit: emitOptions({ ...inputs.emit, transmission: true }),
             }),
-        /BBLITE_MATERIAL_CLEARCOAT/,
+        /BBLITE_RENDERER_TRANSMISSION/,
     );
 });
 
@@ -992,15 +1000,6 @@ test("emit-option rows cover the sprite, effect and particle options", () => {
     assert.equal(palette.active, true);
     assert.match(palette.activatedBy, /per-bone\s+texture/);
     assert.match(palette.upstreamProvenance, /gltf-feature-skeleton\.ts/);
-
-    // The derived colour-lane option cross-checks its feature, like its
-    // capability twin.
-    const colors = named(
-        featureActivationRows(everythingOnInputs()),
-        "gpuInstanceColors",
-    );
-    assert.equal(colors.active, true);
-    assert.match(colors.activatedBy, /mesh:thin-instance-colors/);
 
     // The inactive arms on a scene that reaches none of the families.
     const off = featureActivationRows(scene33Inputs());

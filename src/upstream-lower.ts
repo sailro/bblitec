@@ -240,7 +240,11 @@ import type {
     EffectManifest,
     SpriteCustomShaderManifest,
 } from "./compiler/types.js";
-import { nodeShadowInputs, shadowCapabilities } from "./shadow-capabilities.js";
+import {
+    renderCapabilities,
+    renderCapabilitiesHeader,
+} from "./render-capabilities.js";
+import { nodeShadowInputs } from "./shadow-capabilities.js";
 import {
     refusalReachedFrom,
     refuseGeneration,
@@ -649,22 +653,7 @@ export interface UpstreamEmitOptions {
     standardLightLists: boolean;
     imageBasedLighting: boolean;
     gpuInstancing: boolean;
-    /**
-     * The mesh carries a per-instance RGBA stream (`setThinInstanceColors`)
-     * and a material reads it, which widens the instance vertex layout by
-     * the lane the pin's own thin-instance module appends.
-     */
-    gpuInstanceColors: boolean;
     punctualLights: boolean;
-    /**
-     * The arms the scene's composed PBR variants carry -- the union of
-     * `PinnedRenderableVariant.arms` over every composed variant, glTF and
-     * scene-code alike (`unionArms`). The capability defines and the
-     * texture-slot rows are derived from these, so an arm the pin composes
-     * is an arm the build carries, and nothing else is.
-     */
-    clearcoat: boolean;
-    sheen: boolean;
     /**
      * The pin's own composed PBR variants. Emitted into the deployed shader
      * directory so the offline path compiles them for SDL_GPU and Dawn reads
@@ -743,13 +732,6 @@ export interface UpstreamEmitOptions {
     /** The bits for meshes created past the static table, when one value
      *  covers every scene-code builder; undefined refuses them. */
     runtimeMeshFeatures?: number;
-    iridescence: boolean;
-    /** A composed variant replaces metallic-roughness with spec-gloss. */
-    specularGlossiness: boolean;
-    /** A composed variant refracts with the pin's chromatic dispersion. */
-    dispersion: boolean;
-    /** A composed variant binds the dedicated uv2 occlusion pair. */
-    occlusionUv2: boolean;
 }
 
 /**
@@ -885,29 +867,6 @@ const spriteCoreAdditionalProvenance = [
         symbolName: "setAlphaToCoverage",
     },
 ] as const;
-
-/** The optional single-slot material maps, each keyed on its composed binding. */
-export function metallicReflectanceCapabilityDefines(
-    pbrBindingNames: ReadonlySet<string>,
-): string {
-    return (
-        `#define BBLITE_MATERIAL_TRANSMISSION_MAP ${
-            pbrBindingNames.has("refractionMapTexture") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_THICKNESS_MAP ${
-            pbrBindingNames.has("thicknessTexture_") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_METALLIC_REFLECTANCE_MAP ${
-            pbrBindingNames.has("metallicReflectanceMap") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_REFLECTANCE_MAP ${
-            pbrBindingNames.has("reflectanceMap") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_ANISOTROPY_MAP ${pbrBindingNames.has("anisotropyTexture_") ? 1 : 0}\n` +
-        `#define BBLITE_MATERIAL_TRANSLUCENCY_COLOR_MAP ${pbrBindingNames.has("translucencyColorTexture_") ? 1 : 0}\n` +
-        `#define BBLITE_MATERIAL_TRANSLUCENCY_INTENSITY_MAP ${pbrBindingNames.has("translucencyIntensityTexture_") ? 1 : 0}`
-    );
-}
 
 /** The declaration one emitted module carries into `composition.json`. */
 function shaderDeclaration(
@@ -1133,19 +1092,9 @@ class GeneratedSourceWriter {
             },
             options.featureSites,
         );
-        const shadows = shadowCapabilities(shadowInputs);
         const nodeEsmCasters = shadowInputs.nodeEsmCasters > 0;
         const nodePcfCasters = (shadowInputs.nodePcfCasters ?? 0) > 0;
-        this.emitRenderCapabilities(
-            transmission,
-            features,
-            options,
-            gpuMorphStorage,
-            composedMaterials,
-            pbrBindingNames,
-            shadows,
-            nodeGeometryViewList,
-        );
+        this.emitRenderCapabilities(features, options);
         // The pin's own depth convention, read from its declaration rather
         // than typed here. Emitted for every scene: a sprite-only scene
         // registers no SceneContext and so has no render plan, but its
@@ -1271,9 +1220,9 @@ class GeneratedSourceWriter {
                     transmission,
                     transmissionMap: composedMaterials.transmissionMap,
                     thicknessMap: composedMaterials.thicknessMap,
-                    clearcoat: options.clearcoat,
-                    sheen: options.sheen,
-                    iridescence: options.iridescence,
+                    clearcoat: composedMaterials.clearcoat,
+                    sheen: composedMaterials.sheen,
+                    iridescence: composedMaterials.iridescence,
                     lightmap: composedMaterials.lightmap,
                     bentNormal: composedMaterials.bentNormal,
                     metallicReflectanceMap:
@@ -1284,8 +1233,8 @@ class GeneratedSourceWriter {
                         composedMaterials.translucencyColorMap,
                     translucencyIntensityMap:
                         composedMaterials.translucencyIntensityMap,
-                    specularGlossiness: options.specularGlossiness,
-                    occlusionUv2: options.occlusionUv2,
+                    specularGlossiness: composedMaterials.specularGlossiness,
+                    occlusionUv2: composedMaterials.occlusionUv2,
                     standardBump: composedMaterials.standardBump,
                     standardReflection: composedMaterials.standardReflection,
                     parallaxOcclusion: composedMaterials.parallaxOcclusion,
@@ -2491,14 +2440,8 @@ ${lowerThinInstanceSync(context)}
     }
 
     private emitRenderCapabilities(
-        transmission: boolean,
-        features: string[],
+        features: readonly string[],
         options: UpstreamEmitOptions,
-        gpuMorphStorage: boolean,
-        composedMaterials: ReturnType<typeof composedMaterialCapabilities>,
-        pbrBindingNames: ReadonlySet<string>,
-        shadows: ReturnType<typeof shadowCapabilities>,
-        nodeGeometryViewList: ReturnType<typeof nodeGeometryVariants>,
     ): void {
         // Every PAL names light kinds (selection, capture), so the table's
         // spelling is emitted for every scene, lit or not.
@@ -2508,183 +2451,7 @@ ${lowerThinInstanceSync(context)}
         );
         this.tree.write(
             "upstream/include/bblite/upstream/render_capabilities.hpp",
-            `#pragma once
-
-#define BBLITE_RENDERER_TRANSMISSION ${transmission ? 1 : 0}
-
-// Large-world rendering. This port bakes a mesh's TRS into its vertices,
-// which at far-from-origin coordinates quantizes them before anything can
-// recover the remainder -- so a floating-origin scene keeps LOCAL vertices,
-// as the pin always does, and reaches the vertex stage through an
-// eye-relative world matrix instead. The offset is the active camera's
-// world translation, subtracted in double before the single float store.
-#define BBLITE_FLOATING_ORIGIN ${
-                features.includes("renderer:floating-origin") ? 1 : 0
-            }
-
-#define BBLITE_GPU_DEFORMATION ${options.gpuDeformation ? 1 : 0}
-// The pin's projection is deployed only when a pick can reach a live pose.
-#define BBLITE_DEFORM_PICKING ${options.pickingShaders?.deform?.length ? 1 : 0}
-#define BBLITE_GPU_MORPH_STORAGE ${gpuMorphStorage ? 1 : 0}
-// Storage lifetime is compiled only when a deployed projection reads morphs.
-#define BBLITE_DEFORM_PICKING_MORPH ${options.pickingShaders?.deform?.some((variant) => variant.morph) ? 1 : 0}
-// A baked mesh picks through its VAT pose where a GPU pick reaches one.
-#define BBLITE_VAT_PICKING ${options.pickingShaders?.vat?.length ? 1 : 0}
-// A pick reaching a \`discard\` rule draws through the rule's composed modules.
-#define BBLITE_PICK_DISCARD ${options.pickingShaders?.discard?.length ? 1 : 0}
-#define BBLITE_GPU_INSTANCING ${options.gpuInstancing ? 1 : 0}
-#define BBLITE_GPU_INSTANCE_COLORS ${options.gpuInstanceColors ? 1 : 0}
-// Baked vertex animation. Reached at bakeVat, which is the pin's own
-// dynamic-import trigger for the whole chunk: a scene that never bakes
-// compiles neither the bake nor the per-mesh VAT texture behind it.
-// The instanced half is separate because only a scene that ALSO thin-
-// instances the baked mesh allocates the per-instance params texture.
-#define BBLITE_VAT ${features.includes("mesh:vat") ? 1 : 0}
-#define BBLITE_VAT_INSTANCES ${features.includes("mesh:vat-instances") ? 1 : 0}
-#define BBLITE_MATERIAL_CLEARCOAT ${options.clearcoat ? 1 : 0}
-#define BBLITE_MATERIAL_SHEEN ${options.sheen ? 1 : 0}
-#define BBLITE_MATERIAL_IRIDESCENCE ${options.iridescence ? 1 : 0}
-// The lightmap slot serves composed PBR lmTexture and Standard lT bindings.
-#define BBLITE_MATERIAL_LIGHTMAP ${composedMaterials.lightmap ? 1 : 0}
-#define BBLITE_MATERIAL_BENT_NORMAL ${composedMaterials.bentNormal ? 1 : 0}
-${metallicReflectanceCapabilityDefines(pbrBindingNames)}
-#define BBLITE_MATERIAL_SPEC_GLOSS ${options.specularGlossiness ? 1 : 0}
-#define BBLITE_MATERIAL_OCCLUSION_UV2 ${options.occlusionUv2 ? 1 : 0}
-#define BBLITE_MATERIAL_STANDARD_BUMP ${composedMaterials.standardBump ? 1 : 0}
-
-#define BBLITE_MATERIAL_STANDARD_REFLECTION ${composedMaterials.standardReflection ? 1 : 0}
-// The parallax occlusion height slot, and the Standard extension's own block.
-#define BBLITE_MATERIAL_PARALLAX_OCCLUSION ${composedMaterials.parallaxOcclusion ? 1 : 0}
-#define BBLITE_MATERIAL_STANDARD_PARALLAX ${composedMaterials.standardParallaxParams ? 1 : 0}
-// The shadow family: the generator's own resources and the composed
-// receiver arms. Reached by the scene's own generator factory, which is
-// where upstream keeps its shadow scheduling code out of an ordinary
-// bundle too -- but every define is a CONJUNCTION of that reach with a
-// composed family, because the receiver fragment is composed per family
-// and a scene composing no variant of a family compiles none of its
-// shadow code even having reached a generator. The reach alone gates only
-// the generator records, through BBLITE_HAS_SHADOWS (feature-macros.ts).
-// The ESM generator's own half: four textures and a separable blur. A
-// CONJUNCTION for the same reason the define below is -- every site that
-// reads it is Standard-family code (the caster's own material view, the
-// receiver's group-2 rows), so a scene reaching the filter with no Standard
-// variant compiles none of it.
-#define BBLITE_SHADOWS_ESM ${shadows.esm ? 1 : 0}
-#define BBLITE_STANDARD_SHADOWS ${shadows.standard ? 1 : 0}
-// The PBR family's own half of the receiver, gated the same way: both
-// families wrap one pinned shadow core, so a scene reaching the filter
-// compiles the receiver code for whichever families composed a variant.
-#define BBLITE_PBR_SHADOWS ${shadows.pbr ? 1 : 0}
-// The node family's half. Not a receiver bind path like the two above: a
-// node receiver's three bindings per light continue the GRAPH's own group 1
-// and its factor is mixed by the meshU.receivesShadow lane, so what this
-// gates is the generator half below and the caster's second module.
-#define BBLITE_NODE_SHADOWS ${shadows.node ? 1 : 0}
-// The GENERATOR half, which is family-free: the maps, the samplers, the
-// receiver UBOs, the caster pass, the standard-Z depth state and their
-// release path exist whenever a scene reaches a generator AND some family
-// composes a receiver to sample it. Written as the UNION of the family
-// defines rather than as a third expression over the same inputs, so the
-// containment every #if nesting decision depends on is syntactic rather
-// than three derivations happening to agree -- and a family added above
-// joins by appearing here.
-#define BBLITE_SHADOW_RECEIVERS \
-    (BBLITE_STANDARD_SHADOWS || BBLITE_PBR_SHADOWS || BBLITE_NODE_SHADOWS)
-// The pin's background renderables, drawn from pinned_backgrounds.hpp's
-// arm table: the ground, the DDS, .env and solid skyboxes and the image
-// skybox a scene reached.
-#define BBLITE_PINNED_BACKGROUNDS ${(options.pinnedBackgrounds?.length ?? 0) > 0 ? 1 : 0}
-// The pin's TAA task: a composed post-process composite whose jitter,
-// history and scene-UBO blocks frame_graph_post_process.hpp carries.
-#define BBLITE_HAS_TAA ${
-                options.postProcessComposites.some(
-                    (composite) => composite.taa !== undefined,
-                )
-                    ? 1
-                    : 0
-            }
-
-// A Gaussian cloud whose packaged container carried spherical harmonics.
-// The pin's own fork is on the PARSE result (attachParsedSplat tests
-// parsed.sh && parsed.shDegree > 0) and pulls in a second pipeline module
-// entirely: the SH one binds N more rgba32uint payload textures the VERTEX
-// stage textureLoads, and its UBO carries the eye position the view
-// direction is built from. Degree zero is a cloud with none, which is
-// every other splat scene -- and then not one byte of this compiles.
-#define BBLITE_SPLAT_SH ${options.splatSh?.degree ?? 0}
-// The payloads that degree's layout appends at binding 6, from the pin's
-// own SH_TEXTURE_COUNT table rather than a ceiling division retyped here.
-#define BBLITE_SPLAT_SH_TEXTURES ${options.splatSh?.textureCount ?? 0}
-
-// Presence gates; runtime counts come from the external variant tables.
-#define BBLITE_PBR_VARIANTS ${(options.pinnedVariants?.length ?? 0) > 0 ? 1 : 0}
-#define BBLITE_LOCAL_CUBEMAP ${features.includes("material:local-cubemap") ? 1 : 0}
-// A scene can draw under area lighting: the per-scene area lane of every
-// variant key, and the two LTC texture-sampler pairs its composed PBR and
-// Standard variants bind from the decoded tables.
-#define BBLITE_RECT_AREA_LIGHTS ${reachedRectAreaLightings(features) ? 1 : 0}
-// A scene can draw under the textured area lighting: the emission array,
-// sampler and slot block, bound from the scene's emission snapshot.
-#define BBLITE_RECT_AREA_EMISSION ${reachedRectAreaLightings(features)?.includes("textured") ? 1 : 0}
-
-// The Standard family's composed variants, the same way. Zero until the
-// scene composes them, which also skips standard_variants.hpp.
-#define BBLITE_STANDARD_VARIANTS ${
-                (options.pinnedStandardVariants?.length ?? 0) > 0 ? 1 : 0
-            }
-#define BBLITE_STANDARD_PLUGIN_TEXTURES ${
-                options.standardPluginBindings?.some((list) => list.length > 0)
-                    ? 1
-                    : 0
-            }
-// The Standard skeleton hook standard_variants.hpp carries, and the colour
-// alpha feature word renderer_plan.hpp carries: each is emitted exactly when
-// its define is 1.
-#define BBLITE_STANDARD_SKELETON ${
-                features.includes("material:standard-skeleton") &&
-                (options.pinnedStandardVariants?.length ?? 0) > 0
-                    ? 1
-                    : 0
-            }
-#define BBLITE_STANDARD_VERTEX_ALPHA ${
-                features.includes("renderer:scene") &&
-                features.includes("mesh:vertex-alpha")
-                    ? 1
-                    : 0
-            }
-
-// The node graphs the pin's own emitter compiled for this scene. Zero
-// until one is parsed, which also skips node_variants.hpp.
-#define BBLITE_NODE_VARIANTS ${(options.nodeVariants?.length ?? 0) > 0 ? 1 : 0}
-
-// The geometry-output views those graphs composed, one per (graph, task).
-// A third module of the same graph, emitted from its own
-// GeometryTextureOutputBlock terminal, so its vertex inputs, texture pairs
-// and uniform block are the geometry emit's own. Zero until a node graph
-// meets a geometry-renderer task, which also skips the whole
-// node_geometry_variants table inside node_variants.hpp -- so both PALs
-// gate their MRT arm on this rather than on the graph count.
-#define BBLITE_NODE_GEOMETRY_VARIANTS ${nodeGeometryViewList.length > 0 ? 1 : 0}
-
-// Whether any draw goes through Babylon Lite's own group scheme: group 0
-// the per-pass scene and lights blocks, group 1 the per-draw ones. The
-// three composed families share that frame state, so the code building it
-// is reached by their disjunction rather than by any one of them.
-#define BBLITE_PINNED_MATERIALS (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_VARIANTS > 0)
-
-// The two material families alone: the thin-instance arm and the geometry
-// contract. A node graph binds the frame state above and resolves its
-// textures through the same scene-owned pairs, but reaches none of this, so
-// the two are separate questions and a reader can tell which one an #if is
-// asking.
-#define BBLITE_PINNED_MATERIAL_VARIANTS (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0)
-
-// Which families draw into a geometry-output task. All three compose an MRT
-// arm, but each does so only where its own variants exist, so the geometry
-// pass's shared frame state -- the task's view-projection and the gpUniforms
-// block built from it -- is reached by their disjunction.
-#define BBLITE_GEOMETRY_TASK_FAMILIES (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_GEOMETRY_VARIANTS > 0)
-`,
+            renderCapabilitiesHeader(renderCapabilities(features, options)),
         );
     }
 
@@ -4880,14 +4647,7 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     standardLightLists: false,
     imageBasedLighting: false,
     gpuInstancing: false,
-    gpuInstanceColors: false,
     punctualLights: false,
-    clearcoat: false,
-    sheen: false,
-    iridescence: false,
-    specularGlossiness: false,
-    dispersion: false,
-    occlusionUv2: false,
 };
 
 export function emitUpstreamGenerated(

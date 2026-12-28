@@ -1605,19 +1605,10 @@ export async function generate(
         transmission: activationPlan.transmission.value,
         imageBasedLighting: assetJoin.imageBasedLight,
         gpuInstancing,
-        gpuInstanceColors: result.manifest.features.includes(
-            "mesh:thin-instance-colors",
-        ),
         // The lights the asset's executed light plan registers, not the
         // extension's declaration: a declared light no node instances
         // creates nothing upstream.
         punctualLights: assetJoin.assetLightNodes !== undefined,
-        // The arms the composed set carries, read off the composition
-        // itself: a glTF material's, a scene-code material's and a caster
-        // view's variants all report through `pinnedVariantArms`, so what
-        // the pin spliced is what the defines and the slot table declare.
-        clearcoat: composedArms.clearcoat,
-        sheen: composedArms.sheen,
         pinnedVariants,
         ...(nodeVariants.length > 0 ? { nodeVariants } : {}),
         ...(standardComposition !== undefined
@@ -1649,10 +1640,6 @@ export async function generate(
         ...(meshProfiles ? { meshProfiles } : {}),
         ...(gltfContainerProfiles ? { gltfContainerProfiles } : {}),
         ...(runtimeMeshFeatures !== undefined ? { runtimeMeshFeatures } : {}),
-        iridescence: composedArms.iridescence,
-        specularGlossiness: composedArms.specularGlossiness,
-        dispersion: composedArms.dispersion,
-        occlusionUv2: composedArms.occlusionUv2,
     };
     const generatedSources = emitUpstreamGenerated(
         outputPath,

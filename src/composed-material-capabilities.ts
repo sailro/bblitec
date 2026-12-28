@@ -6,9 +6,7 @@
 // slot and loader flag that depends on "does this scene draw X" is a fact
 // about that composed set: which extension fragments the pin spliced (the
 // variant's fragment key) and which group-1 resources the composed stages
-// bind (their binding names). Reading both here, once, is what keeps the
-// header emitter and the activation inventory on one derivation instead of
-// a per-asset predicate re-typed beside a scene-source reach.
+// bind (their binding names).
 import { variantBindings } from "./pinned-pbr-variant-cpp.js";
 
 /** A composed stage pair, whichever family produced it. */
