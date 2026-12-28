@@ -148,11 +148,10 @@ struct DawnState {
     WGPURenderPipeline depth_copy_pipeline = nullptr, image_processing_pipeline = nullptr,
                        image_processing_single_pipeline = nullptr,
                        transmission_grab_pipeline = nullptr;
-    WGPUShaderModule depth_copy_module = nullptr, depth_only_module = nullptr,
-                     blit_fragment_module = nullptr, blit_vertex_module = nullptr,
-                     image_processing_module = nullptr, image_processing_single_module = nullptr,
-                     transmission_grab_module = nullptr, pbr_module = nullptr,
-                     vertex_module = nullptr;
+    WGPUShaderModule depth_only_module = nullptr, blit_fragment_module = nullptr,
+                     blit_vertex_module = nullptr, image_processing_module = nullptr,
+                     image_processing_single_module = nullptr, transmission_grab_module = nullptr,
+                     pbr_module = nullptr, vertex_module = nullptr;
     WGPUBindGroup image_processing_group = nullptr, pinned_geometry_frame_group = nullptr,
                   pinned_frame_group = nullptr;
     WGPUBuffer image_processing_params = nullptr, pinned_geometry_scene_uniforms = nullptr,

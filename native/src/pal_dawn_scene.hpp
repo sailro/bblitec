@@ -1296,7 +1296,6 @@ struct DawnState : DawnDevice {
 #endif
     WGPUShaderModule blit_vertex_module = nullptr;
     WGPUShaderModule blit_fragment_module = nullptr;
-    WGPUShaderModule depth_copy_module = nullptr;
     WGPURenderPipeline depth_copy_pipeline = nullptr;
     // Blit pipelines keyed by target (format, samples).
     std::map<std::pair<WGPUTextureFormat, std::uint32_t>, WGPURenderPipeline> blit_pipelines;
@@ -1996,9 +1995,6 @@ struct DawnState : DawnDevice {
         }
         if (depth_copy_pipeline) {
             wgpuRenderPipelineRelease(depth_copy_pipeline);
-        }
-        if (depth_copy_module) {
-            wgpuShaderModuleRelease(depth_copy_module);
         }
         if (blit_fragment_module) {
             wgpuShaderModuleRelease(blit_fragment_module);
@@ -3541,15 +3537,6 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
 // direct D3D12 depth SRV (r = depth, g/b = 0, a = 1). Pure PAL
 // mechanics: WebGPU cannot bind a depth view where the generated
 // shader expects a filterable float texture.
-constexpr const char* depth_copy_wgsl =
-    "@group(0)@binding(0)var t:texture_depth_2d;\n"
-    "struct V{@builtin(position)p:vec4f};\n"
-    "@vertex fn vs(@builtin(vertex_index)i:u32)->V{let "
-    "p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i];return "
-    "V(vec4f(p,0,1));}\n"
-    "@fragment fn fs(v:V)->@location(0)vec4f{return "
-    "vec4f(textureLoad(t,vec2u(v.p.xy),0),0,0,1);}";
-
 void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
                        const DawnRenderTarget& target);
 

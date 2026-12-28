@@ -20,6 +20,7 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 
+#include "pal_sdl_gpu_pinned_program.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 namespace bbl::pal {
@@ -138,43 +139,13 @@ void create_transmission_color(GpuState& state) {
 
 #if BBLITE_HAS_PBR_RENDERER
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
-    constexpr const char* source = R"msl(
-#include <metal_stdlib>
-using namespace metal;
-vertex float4 copy_vs(uint i [[vertex_id]]) {
-    return float4(float2(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0), 0, 1);
-}
-fragment float copy_fs(float4 p [[position]], depth2d<float> t [[texture(0)]]) {
-    return t.read(uint2(p.xy));
-}
-)msl";
-    SDL_GPUShaderCreateInfo shader{};
-    shader.code = reinterpret_cast<const Uint8*>(source);
-    shader.code_size = std::strlen(source);
-    shader.format = SDL_GPU_SHADERFORMAT_MSL;
-    shader.entrypoint = "copy_vs";
-    shader.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-    OwnedSdlShader vertex{SDL_CreateGPUShader(device, &shader), {device}};
-    if (!vertex)
-        gpu_error("SDL_CreateGPUShader depth copy vertex");
-    shader.entrypoint = "copy_fs";
-    shader.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-    shader.num_samplers = 1;
-    OwnedSdlShader fragment{SDL_CreateGPUShader(device, &shader), {device}};
-    if (!fragment)
-        gpu_error("SDL_CreateGPUShader depth copy fragment");
-    SDL_GPUColorTargetDescription color{};
-    color.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-    SDL_GPUGraphicsPipelineCreateInfo pipeline{};
-    pipeline.vertex_shader = vertex.get();
-    pipeline.fragment_shader = fragment.get();
-    pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    pipeline.target_info.num_color_targets = 1;
-    pipeline.target_info.color_target_descriptions = &color;
-    OwnedSdlPipeline built{create_sdl_gpu_graphics_pipeline(device, vertex, &pipeline), {device}};
-    if (!built)
-        gpu_error("SDL_CreateGPUGraphicsPipeline depth copy");
-    return built;
+    const PinnedStage vertex =
+        load_pinned_stage(device, "depth-copy.vert", SDL_GPU_SHADERSTAGE_VERTEX);
+    const PinnedStage fragment =
+        load_pinned_stage(device, "depth-copy.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+    return create_sdl_fullscreen_pipeline(device, vertex.shader, fragment.shader, {&format, 1},
+                                          "SDL_CreateGPUGraphicsPipeline depth copy");
 }
 
 void encode_metal_depth_copy(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPUTexture* depth,

@@ -18,6 +18,7 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 
+#include "pal_dawn_pinned_program.hpp"
 #include "pal_dawn_scene.hpp"
 
 namespace bbl::pal {
@@ -536,28 +537,12 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
 void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
                        const DawnRenderTarget& target) {
     if (!state.depth_copy_pipeline) {
-        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-        wgsl.code = string_view(depth_copy_wgsl);
-        WGPUShaderModuleDescriptor module_descriptor{};
-        module_descriptor.nextInChain = &wgsl.chain;
-        module_descriptor.label = string_view("depth-copy");
-        state.depth_copy_module = wgpuDeviceCreateShaderModule(state.device, &module_descriptor);
-        WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.vertex.module = state.depth_copy_module;
-        descriptor.vertex.entryPoint = string_view("vs");
-        descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-        color_target.format = WGPUTextureFormat_R32Float;
-        WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-        fragment.module = state.depth_copy_module;
-        fragment.entryPoint = string_view("fs");
-        fragment.targetCount = 1;
-        fragment.targets = &color_target;
-        descriptor.fragment = &fragment;
-        state.depth_copy_pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!state.depth_copy_pipeline) {
-            dawn_error("depth copy pipeline creation failed.");
-        }
+        const DawnShaderModule module{load_wgsl_module(state, "depth-copy.frag")};
+        const WGPUTextureFormat format = WGPUTextureFormat_R32Float;
+        state.depth_copy_pipeline =
+            create_dawn_fullscreen_pipeline(state.device, nullptr, module.get(), "vs", "fs", {},
+                                            {&format, 1}, "depth copy pipeline")
+                .release();
     }
     DawnBindGroupLayout layout{wgpuRenderPipelineGetBindGroupLayout(state.depth_copy_pipeline, 0)};
     WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
