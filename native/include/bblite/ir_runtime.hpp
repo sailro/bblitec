@@ -4549,10 +4549,10 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
 }
 
 namespace detail {
-/** A property an object's internal slot answers: a typed array's elements and length, a Map's size. */
-[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key);
-/** A write an object's internal slot takes (a typed array's element); false where it takes none. */
-inline bool internal_set(Object& target, std::string_view key, const Value& value);
+/** A property the internal slot of `object` answers: a typed array's elements and length, a Map's size. */
+[[nodiscard]] inline std::optional<Value> internal_get(const Value& object, std::string_view key);
+/** A write the internal slot of `object` takes (a typed array's element); false where it takes none. */
+inline bool internal_set(const Value& object, std::string_view key, const Value& value);
 /** A typed array's element count. */
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers);
 /** The class a function value is, if it is one. */
@@ -4630,7 +4630,7 @@ namespace detail {
             }
         }
         if (target.internal.index() != 0)
-            if (auto answered = detail::internal_get(target, key)) {
+            if (auto answered = detail::internal_get(object, key)) {
                 if (key == shared::accessor_keys::typed::kLength && !target.dictionary &&
                     detail::typed_numbers_of(target.internal))
                     cache.record({target.shape, nullptr, 0, 0, PropertyCache::Kind::typed_length});
@@ -4936,7 +4936,7 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
             }
             return;
         }
-        if (target.internal.index() != 0 && detail::internal_set(target, key, value))
+        if (target.internal.index() != 0 && detail::internal_set(object, key, value))
             return;
         if (const auto* accessor = find_accessor(target.shape->owner(), key)) {
             detail::write_class_accessor(object, *accessor, value);
@@ -6288,7 +6288,7 @@ template <typename... Arguments>
         if (const auto* numbers = detail::typed_numbers_of(target.internal))
             if (const auto index = detail::index_key(name))
                 return *index < detail::typed_length(*numbers);
-        if (target.internal.index() != 0 && detail::internal_get(target, name))
+        if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
         if (name == "name" && detail::library_error_class(target.shape->owner()))
             return true;
@@ -6895,8 +6895,55 @@ namespace detail {
     return typed.buffer;
 }
 
-[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key) {
+/**
+ * `key` of a proxy, or of the proxy its target is: its `get` trap's answer, or its target's
+ * property. A trap is given, and a getter runs on, the proxy that was read.
+ */
+[[nodiscard]] inline Value proxy_get(const std::pair<Value, Value>& pair, std::string_view key,
+                                     const Value& receiver) {
+    if (auto answered = call_trap(pair, "get", key, receiver))
+        return *std::move(answered);
+    const Value target = pair.first;
+    if (const auto* inner = proxied(target))
+        return proxy_get(*inner, key, receiver);
+    if (const auto* reference = target.get_if<ObjectRef>()) {
+        const Object& object = **reference;
+        if (const auto* accessor = find_accessor(object.shape->owner(), key))
+            return read_class_accessor(receiver, *accessor);
+        if (const auto slot = object.shape->find(key))
+            return own_value(receiver, object, *slot);
+    }
+    return get(target, key);
+}
+
+/** `proxy[key] = value`, as `proxy_get` reads. */
+inline void proxy_set(const std::pair<Value, Value>& pair, std::string_view key, const Value& value,
+                      const Value& receiver) {
+    if (const auto answered = call_trap(pair, "set", key, value, receiver)) {
+        if (!truthy(*answered))
+            throw js::NamedError("TypeError",
+                                 "'set' on proxy: trap returned falsish for property '" +
+                                     std::string(key) + "'");
+        return;
+    }
+    const Value target = pair.first;
+    if (const auto* inner = proxied(target))
+        return proxy_set(*inner, key, value, receiver);
+    if (const auto* reference = target.get_if<ObjectRef>()) {
+        const Object& object = **reference;
+        if (const auto* accessor = find_accessor(object.shape->owner(), key))
+            return write_class_accessor(receiver, *accessor, value);
+        if (const auto slot = object.shape->find(key);
+            slot && object.shape->properties()[*slot].accessor)
+            return write_accessor(receiver, key, object.slots[*slot], value, Strictness::strict);
+    }
+    PropertyCache cache;
+    set(target, key, value, cache);
+}
+
+[[nodiscard]] inline std::optional<Value> internal_get(const Value& object, std::string_view key) {
     namespace keys = shared::accessor_keys;
+    const Object& target = **object.get_if<ObjectRef>();
     if (const auto* numbers = detail::typed_numbers_of(target.internal)) {
         if (const auto index = index_key(key))
             return typed_element(*numbers, static_cast<double>(*index));
@@ -6932,16 +6979,8 @@ namespace detail {
             return Value(regexp->flags.find(flag) != std::string::npos);
         return std::nullopt;
     }
-    if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
-        if (proxy->pair) {
-            const Value& real_target = proxy->pair->first;
-            if (auto answered = call_trap(*proxy->pair, "get", key, real_target))
-                return answered;
-            PropertyCache tc;
-            return get(real_target, key, tc);
-        }
-        return Value();
-    }
+    if (const auto* pair = proxied(object))
+        return proxy_get(*pair, key, object);
     if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal)) {
         if (key == keys::array_buffer::kByteLength)
             return Value(static_cast<double>(buffer->byte_length()));
@@ -6951,22 +6990,12 @@ namespace detail {
     return std::nullopt;
 }
 
-inline bool internal_set(Object& target, std::string_view key, const Value& value) {
-    if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
-        if (proxy->pair) {
-            const Value& real_target = proxy->pair->first;
-            if (const auto answered = call_trap(*proxy->pair, "set", key, value, real_target)) {
-                if (!truthy(*answered))
-                    throw js::NamedError("TypeError",
-                                         "'set' on proxy: trap returned falsish for property '" +
-                                             std::string(key) + "'");
-                return true;
-            }
-            PropertyCache tc;
-            set(real_target, key, value, tc);
-        }
+inline bool internal_set(const Value& object, std::string_view key, const Value& value) {
+    if (const auto* pair = proxied(object)) {
+        proxy_set(*pair, key, value, object);
         return true;
     }
+    Object& target = **object.get_if<ObjectRef>();
     if (const auto* regexp = std::get_if<RegExpState>(&target.internal)) {
         if (key != shared::accessor_keys::regexp::kLastIndex)
             return false;
@@ -11058,6 +11087,26 @@ struct PropertyDescriptor {
     return desc;
 }
 
+/** The descriptor a proxy's trap is given: an object of the fields present. */
+[[nodiscard]] inline Value descriptor_object(const PropertyDescriptor& desc) {
+    const Value object = make_literal();
+    const auto field = [&](std::string_view name, const std::optional<Value>& held) {
+        PropertyCache cache;
+        if (held)
+            set(object, name, *held, cache);
+    };
+    const auto flag = [&](std::string_view name, std::optional<bool> held) {
+        field(name, held ? std::optional<Value>(Value(*held)) : std::nullopt);
+    };
+    field("value", desc.value);
+    flag("writable", desc.writable);
+    field("get", desc.getter);
+    field("set", desc.setter);
+    flag("enumerable", desc.enumerable);
+    flag("configurable", desc.configurable);
+    return object;
+}
+
 inline void define_own_property(const Value& target, const std::string& name,
                                 const PropertyDescriptor& desc) {
     if (const auto* engine_object = target.get_if<EngineObject>()) {
@@ -11074,6 +11123,16 @@ inline void define_own_property(const Value& target, const std::string& name,
     const auto reject = [&]() {
         throw js::NamedError("TypeError", "Cannot redefine property: " + name);
     };
+    if (const auto* pair = proxied(target)) {
+        const auto answered = call_trap(*pair, "defineProperty", name, descriptor_object(desc));
+        if (!answered)
+            return define_own_property(pair->first, name, desc);
+        if (!truthy(*answered))
+            throw js::NamedError("TypeError",
+                                 "'defineProperty' on proxy: trap returned falsish for property '" +
+                                     name + "'");
+        return;
+    }
     if (const auto* numbers = typed_values(target)) {
         const auto key = typed_property_key(name);
         if (key.numeric) {
@@ -13574,7 +13633,16 @@ inline std::string base64_encode(const std::string& input) { return js::string_t
 
 inline std::string base64_decode(const std::string& input) { return js::string_from_base64(input); }
 
+/** `new Proxy(target, handler)`: a handler with a trap nothing here runs is refused. */
 inline Value make_proxy(Value target, Value handler) {
+    if (!is_object_like(target) || !is_object_like(handler))
+        throw js::NamedError("TypeError",
+                             "Cannot create proxy with a non-object as target or handler");
+    for (const std::string_view trap :
+         {"ownKeys", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "isExtensible",
+          "preventExtensions", "apply", "construct"})
+        if (!is_nullish(get(handler, trap)))
+            throw Unsupported("A Proxy's `" + std::string(trap) + "` trap is not represented.");
     static const Class proxy_class{"Proxy", nullptr, {}, {}, nullptr, {}};
     return detail::make_builtin(proxy_class, ProxyState{std::make_shared<std::pair<Value, Value>>(
                                                  std::move(target), std::move(handler))});

@@ -53,11 +53,24 @@ void check_function_members() {
     }));
 }
 
+/** A handler with a trap nothing runs. */
+void check_proxy_traps() {
+    for (const char* trap :
+         {"ownKeys", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "isExtensible",
+          "preventExtensions", "apply", "construct"}) {
+        const Value handler = make_literal();
+        PropertyCache cache;
+        set(handler, trap, function_value(), cache);
+        assert(refuses(trap, [&] { static_cast<void>(make_proxy(make_literal(), handler)); }));
+    }
+}
+
 } // namespace
 
 int main() {
     const js::RealmScope realm;
     check_function_members();
+    check_proxy_traps();
     std::cout << "ok\n";
     return 0;
 }

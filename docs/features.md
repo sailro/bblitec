@@ -43,7 +43,7 @@ Rules:
 | Functions | `call`, `apply`, `bind` |
 | Errors | `Error`, `TypeError`, `RangeError`, `AggregateError`, `DOMException`, `Error` subclasses |
 | URL | `URL`, `URLSearchParams` (`get`/`has`/`set`/`delete`/`toString`), `URL.createObjectURL`/`revokeObjectURL`, `AbortController`, `AbortSignal.throwIfAborted` |
-| Reflection | `Proxy`, `WeakRef` |
+| Reflection | `Proxy` (`get`, `set`, `has`, `deleteProperty`, `defineProperty` traps; a handler with another refuses), `WeakRef` |
 | Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView`, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, array iteration and search methods, `copyWithin`, `fill`, `join`, `reverse`, `set`, `slice`, `sort`, `subarray`) |
 
 - Array methods run on receivers of no static type (`JSON.parse(text).list.push(x)`), without a `thisArg`.
