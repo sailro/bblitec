@@ -694,7 +694,7 @@ test("speed builds drop what nothing reaches without folding, and round with SSE
         /\$<\$<CONFIG:Release,RelWithDebInfo>:\/OPT:REF;\/OPT:NOICF;\/INCREMENTAL:NO>/,
     );
     // Folding would give identical one-byte type tags one address.
-    assert.doesNotMatch(block, /\/OPT:ICF/);
+    assert.doesNotMatch(block.replace(/#.*$/gm, ""), /\/OPT:ICF/);
     assert.match(
         block,
         /CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND\s+CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"\)[\s\S]*\/clang:-msse4\.1>/,

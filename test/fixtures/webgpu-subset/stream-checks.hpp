@@ -543,7 +543,7 @@ project_and_sort(Library& library, const std::shared_ptr<bbl::SplatStreamGpuStat
     pending->projection = floats(projection.projection.data(), 16);
     pending->width = projection.width;
     pending->height = projection.height;
-    pending->near = projection.near;
+    pending->near_ = projection.near;
     auto& device = library.device();
     const auto encoder = device.create_command_encoder({std::string("frame")});
     bbl::splat_stream_gpu_detail::record_projection_and_sort(state, pass, pending, encoder);

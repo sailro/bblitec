@@ -132,6 +132,7 @@ test(
         writeFileSync(
             source,
             `
+#include <bblite/render_plan_types.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <cassert>
