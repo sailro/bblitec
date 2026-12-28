@@ -1015,6 +1015,9 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
         UiElementRef child;
         if (child_svg && is_retained_svg_tag(svg_tag)) {
+#if !BBLITE_UI_INLINE_SVG
+            throw std::runtime_error("innerHTML holds SVG no markup text of the program writes.");
+#endif
             child = ui_create_svg_element(engine, svg_tag);
         } else {
             child = ui_create_element(engine, lower_tag);
@@ -1322,6 +1325,10 @@ std::string ui_document_url(std::string url, std::string_view deployment) {
         return url;
     }
     return url;
+}
+
+bool ui_holds_markup(std::string_view text) {
+    return text.find_first_of("<&") != std::string_view::npos;
 }
 
 std::string ui_escape_rml(std::string_view text) {

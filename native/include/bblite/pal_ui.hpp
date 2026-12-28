@@ -214,6 +214,8 @@ void ui_set_boolean_attribute(Engine& engine, UiElementHandle element, std::stri
                               bool present);
 bool ui_toggle_attribute(Engine& engine, UiElementHandle element, std::string name,
                          std::optional<bool> force = std::nullopt);
+/** Whether a text of a markup may hold a tag or a character reference of its own. */
+bool ui_holds_markup(std::string_view text);
 std::string ui_escape_rml(std::string_view text);
 /**
  * A URL as a packaged document names its file: an absolute URL on `deployment`'s origin is its

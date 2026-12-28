@@ -38,6 +38,7 @@ import {
     createsFormControls,
     parseAuthoredMarkup,
     svgCreationFeatures,
+    svgCreationRefusal,
     SVG_NAMESPACE,
     type UiAuthoredMarkupNode,
 } from "../compiler/ui-authored-markup.js";
@@ -111,6 +112,7 @@ import {
     withoutPathValues,
 } from "./engine.js";
 import { IR_DOCUMENT_ROOTS } from "./intrinsics.js";
+import { markupFree } from "./markup-text.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refusalUnit, refuse } from "./refusal.js";
 import { closedCallValue, closedGenerationValue } from "./shader-builders.js";
@@ -119,7 +121,7 @@ import {
     STRING_ALTERNATIVE_LIMIT,
     stringAlternatives,
 } from "./string-alternatives.js";
-import { walker, walkFunction } from "./walk.js";
+import { walkFunction } from "./walk.js";
 
 /**
  * The tag, in lower case, of the element a local never reassigned holds
@@ -617,6 +619,30 @@ function reachInnerMarkup(
         ...[...adjacentMarkups.values()].flatMap((each) => each ?? []),
         ...[...flats].map(([store, flat]) => fragment(store, flat.source)),
     ]);
+    // The operands of each flat markup that stand in its text and may hold
+    // markup of their own (`markupFree`): a run whose operands do parses the
+    // whole markup.
+    const parsedOperands = new Map(
+        [...flats].flatMap(([store, flat]) => {
+            const operands: number[] = [];
+            const visit = (nodes: readonly HtmlFragmentNode[]): void => {
+                for (const node of nodes)
+                    if (node.tag !== undefined) visit(node.children ?? []);
+                    else if (node.text !== undefined)
+                        for (const chunk of uiMarkupChunks(node.text))
+                            if (
+                                typeof chunk === "number" &&
+                                !markupFree(
+                                    flat.substitutions[chunk]!,
+                                    alternativesOf,
+                                )
+                            )
+                                operands.push(chunk);
+            };
+            visit(parseHtmlFragment(fragment(store, flat.source)));
+            return operands.length > 0 ? [[store, operands] as const] : [];
+        }),
+    );
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
         return read.kind === "local" &&
@@ -683,9 +709,22 @@ function reachInnerMarkup(
             });
         }
     }
+    // The owners a query walks, whose markup is one of the two forms on every run.
+    const queriedOwners = new Set<IrLocal>();
+    if (parsedOperands.size > 0)
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                const owner =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    ELEMENT_QUERIES.has(expression.callee.name) &&
+                    expression.callee.receiver
+                        ? ownerOf(expression.callee.receiver)
+                        : undefined;
+                if (owner) queriedOwners.add(owner);
+            });
     const reachRuntimeInnerHtmlFeatures = (
         store: IrExpression & { kind: "assign" },
-        svg: boolean,
     ): void => {
         const ctx = lowering(store, 0);
         const visit = (nodes: readonly HtmlFragmentNode[]): void => {
@@ -718,26 +757,26 @@ function reachInnerMarkup(
         }
         const flat = flats.get(store);
         if (flat) visit(parseHtmlFragment(fragment(store, flat.source)));
-        let hasSvg = svg;
-        let hasSvgImage = false;
-        const scanText = (text: string): void => {
-            if (
-                /<(?:svg|path|rect|circle|line|ellipse|polyline|polygon|text|image)[\s/>]/i.test(
-                    text,
-                )
-            )
-                hasSvg = true;
-            if (/<image[\s/>]/i.test(text)) hasSvgImage = true;
+        // The operands may hold any markup the program writes: each SVG tag
+        // its texts open.
+        if (flat && !parsedOperands.has(store)) return;
+        const openedTags = (text: string): void => {
+            for (const [, tag] of text.matchAll(/<([a-z]+)/gi))
+                if (!svgCreationRefusal(SVG_NAMESPACE, tag!.toLowerCase()))
+                    svgCreationFeatures(tag!.toLowerCase()).forEach((feature) =>
+                        ctx.reachFeature(feature),
+                    );
         };
-        walker((expr) => {
-            if (expr.kind === "constant" && typeof expr.value === "string")
-                scanText(expr.value);
-            else if (expr.kind === "template") {
-                for (const s of expr.strings) scanText(s);
-            }
-        }).expression(store.value);
-        if (hasSvg) ctx.reachFeature("ui:inline-svg");
-        if (hasSvgImage) ctx.reachFeature("ui:svg-image");
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "constant" &&
+                    typeof expression.value === "string"
+                )
+                    openedTags(expression.value);
+                else if (expression.kind === "template")
+                    expression.strings.forEach(openedTags);
+            });
     };
     for (const store of stores)
         refusalUnit(
@@ -760,7 +799,7 @@ function reachInnerMarkup(
                 }
                 const svg = svgStores.has(store);
                 const spellRuntime = () => {
-                    reachRuntimeInnerHtmlFeatures(store, svg);
+                    reachRuntimeInnerHtmlFeatures(store);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.runtimeInnerHtml,
                     });
@@ -769,6 +808,9 @@ function reachInnerMarkup(
                 if (
                     needsRetainedTree ||
                     svg ||
+                    (owner &&
+                        parsedOperands.has(store) &&
+                        queriedOwners.has(owner)) ||
                     (owner && collectionOwners.has(owner)) ||
                     (location.realm && !flat && knownMarkup === undefined)
                 ) {
@@ -789,10 +831,20 @@ function reachInnerMarkup(
                             chosen: false,
                         });
                     loweredHolders.push(store.target.object);
+                    const operands = parsedOperands.get(store);
+                    if (operands) reachRuntimeInnerHtmlFeatures(store);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.loweredFlat,
                         chunks: uiMarkupChunks(lowered.rml),
                         substitutions: flat.substitutions,
+                        ...(operands
+                            ? {
+                                  parsed: {
+                                      operands,
+                                      chunks: uiMarkupChunks(flat.source),
+                                  },
+                              }
+                            : {}),
                     });
                     return;
                 }

@@ -3416,6 +3416,80 @@ globalThis.close();
     });
 });
 
+test("innerHTML parses a run-time text that may hold markup, and escapes one that cannot", (t) => {
+    const store = (setup: string, markup: string) =>
+        compileIrSource(
+            `${setup}
+const host = document.createElement("div");
+document.body.appendChild(host);
+host.innerHTML = ${markup};`,
+            { fileName: "runtime-markup.ts" },
+        );
+    const icon = "<svg width='4' height='4'><rect width='4' height='4'/></svg>";
+    for (const [setup, markup, svg] of [
+        [
+            `function icon(n: number): string { return "${icon}" + n; }`,
+            "icon(Math.random())",
+            true,
+        ],
+        [
+            `const ICONS: Record<string, string> = { a: "${icon}", b: "<b>x</b>" };`,
+            'ICONS[Math.random() > 0.5 ? "a" : "b"]!',
+            true,
+        ],
+        [
+            `const parts: string[] = [];
+parts.push("${icon}");
+if (Math.random() > 0.5) parts.push("<b>x</b>");`,
+            'parts.join("")',
+            true,
+        ],
+        [
+            'const name = localStorage.getItem("name") ?? "you";',
+            '"<b>" + name + "</b>"',
+            false,
+        ],
+    ] as const) {
+        const { cpp, manifest } = store(setup, markup);
+        assert.match(
+            cpp,
+            /if \(bbl::ui_holds_markup\(markup_text_0\)\) bbl::ui_set_inner_html\(.*; else bbl::ui_set_inner_rml\(/,
+            markup,
+        );
+        assert.equal(manifest.features.includes("ui:inline-svg"), svg, markup);
+    }
+    for (const [setup, markup] of [
+        ["", '"<b>" + Math.random() + "</b>"'],
+        [
+            "const ms = (n: number): string => `${n.toFixed(1)} ms`;",
+            "`<b>${ms(performance.now())}</b>`",
+        ],
+        ["", '"<b>" + String(performance.now()).slice(0, 4) + "</b>"'],
+    ] as const)
+        assert.match(
+            store(setup, markup).cpp,
+            /^(?!.*ui_holds_markup).*bbl::ui_set_inner_rml\(.*bbl::ui_escape_rml\(/m,
+            markup,
+        );
+    runWindowUi(
+        t,
+        "ui-runtime-markup",
+        compileIrSource(
+            `function show(id: string, markup: string): void {
+    const host = document.createElement("div");
+    host.id = id;
+    document.body.appendChild(host);
+    host.innerHTML = "<b>" + markup + "</b>";
+}
+const now = performance.now();
+show("plain", now >= 0 ? "plain" : String(now));
+show("parsed", now >= 0 ? "<i>a</i> &amp; b" : String(now));
+globalThis.close();`,
+            { fileName: "runtime-markup-window.ts" },
+        ).cpp,
+    );
+});
+
 test("static innerHTML form controls own state, listeners, label activation and maxlength", (t) => {
     const { cpp, manifest } = compileIrSource(
         `

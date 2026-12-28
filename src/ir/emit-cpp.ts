@@ -271,6 +271,7 @@ import {
     functionCppName,
     STORED_ENGINE_CPP,
     STORED_ENGINE_HANDLE_CPP,
+    type StoreSpelling,
 } from "./engine-dispatch.js";
 import { childCollectionKeys, domViewOf } from "./emit-dom.js";
 import {
@@ -288,6 +289,7 @@ import {
     statelessFunction,
 } from "./effects.js";
 import {
+    uiSetInnerHtmlCpp,
     uiSetInnerRmlCpp,
     uiSetAttributeCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
@@ -366,13 +368,9 @@ export interface EngineProgram {
         ShaderViewDerivation
     >;
     /** An `innerHTML` or `cssText` store of a flat string the reach lowered (its `lowered-flat` spelling). */
-    readonly flatMarkup: (store: IrExpression) =>
-        | {
-              readonly style?: true;
-              readonly chunks: readonly (string | number)[];
-              readonly substitutions: readonly IrExpression[];
-          }
-        | undefined;
+    readonly flatMarkup: (
+        store: IrExpression,
+    ) => Extract<StoreSpelling, { kind: "lowered-flat" }> | undefined;
     /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
     readonly factoredCallKey?: (call: IrExpression) => string | undefined;
     /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
@@ -6246,7 +6244,18 @@ class ProgramEmitter {
                       rml,
                   )
                 : uiSetInnerRmlCpp(engine, "markup_element", rml);
-            return `{ ${this.evaluatedOnce("auto", "markup_element", element.cpp, { isConst: true })} ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${store}; }`;
+            const parsed = flat.parsed;
+            const stored = parsed
+                ? `if (${parsed.operands
+                      .map(
+                          (operand) =>
+                              `bbl::ui_holds_markup(${texts[operand]!.name})`,
+                      )
+                      .join(
+                          " || ",
+                      )}) ${uiSetInnerHtmlCpp(engine, "markup_element", jsConcat(parsed.chunks.map((chunk) => (typeof chunk === "string" ? stringLiteral(chunk) : texts[chunk]!.name))))}; else ${store};`
+                : `${store};`;
+            return `{ ${this.evaluatedOnce("auto", "markup_element", element.cpp, { isConst: true })} ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${stored} }`;
         }
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).

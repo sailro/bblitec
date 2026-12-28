@@ -26,6 +26,7 @@ import {
     uiSetCheckedCpp,
     uiSetSelectedCpp,
     uiSetDeclaredAttributeCpp,
+    uiSetInnerHtmlCpp,
     uiSetInnerRmlCpp,
     uiSetTextCpp,
     uiSetTabIndexCpp,
@@ -1056,7 +1057,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         name === "innerHTML" &&
         spelling?.kind === STORE_SPELLING_KIND.runtimeInnerHtml
     )
-        return `bbl::ui_set_inner_html(${engine}, ${object.cpp}, ${text()});`;
+        return `${uiSetInnerHtmlCpp(engine, object.cpp, text())};`;
     if (name === "innerHTML" && lowered !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
     if (
