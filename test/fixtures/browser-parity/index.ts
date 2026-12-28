@@ -1,0 +1,13 @@
+import { lines } from "./log.js";
+import { markup } from "./markup.js";
+
+// Every line this program logs is Chromium's as well: the test runs it in both.
+async function main(): Promise<void> {
+    markup();
+    const log = document.createElement("div");
+    log.id = "log";
+    log.textContent = lines.join("\n");
+    document.body.replaceChildren(log);
+    globalThis.close();
+}
+void main();

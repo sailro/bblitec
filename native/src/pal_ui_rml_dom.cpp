@@ -2,6 +2,7 @@
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/workers.hpp>
 #include "pal_ui_rml_internal.hpp"
+#include "pal_html_fragment.hpp"
 #include "pal_input_focus.hpp"
 
 namespace bbl {
@@ -220,10 +221,16 @@ UiElementRef ui_create_compiled_script(Engine& engine) {
     return handle;
 }
 
+namespace {
+bool is_retained_svg_tag(std::string_view tag) {
+    return tag == "svg" || tag == "path" || tag == "rect" || tag == "circle" || tag == "line" ||
+           tag == "ellipse" || tag == "polyline" || tag == "polygon" || tag == "text" ||
+           tag == "textPath" || tag == "image";
+}
+} // namespace
+
 UiElementRef ui_create_svg_element(Engine& engine, std::string_view tag) {
-    if (tag != "svg" && tag != "path" && tag != "rect" && tag != "circle" && tag != "line" &&
-        tag != "ellipse" && tag != "polyline" && tag != "polygon" && tag != "text" &&
-        tag != "textPath" && tag != "image")
+    if (!is_retained_svg_tag(tag))
         throw std::runtime_error("Unsupported retained SVG tag.");
     const auto handle = ui_create_element(engine, tag);
     ui_element(engine, handle).svg_namespace = true;
@@ -852,90 +859,10 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
     mark_ui_record_changed(engine, element);
 }
 
-namespace {
-
-std::string decode_html_entities(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (std::size_t i = 0; i < input.size();) {
-        if (input[i] != '&') {
-            out.push_back(input[i++]);
-            continue;
-        }
-        const auto semi = input.find(';', i + 1);
-        if (semi == std::string_view::npos || semi - i > 12) {
-            out.push_back(input[i++]);
-            continue;
-        }
-        const std::string_view ent = input.substr(i + 1, semi - i - 1);
-        if (ent == "amp") {
-            out.push_back('&');
-        } else if (ent == "lt") {
-            out.push_back('<');
-        } else if (ent == "gt") {
-            out.push_back('>');
-        } else if (ent == "quot") {
-            out.push_back('"');
-        } else if (ent == "apos") {
-            out.push_back('\'');
-        } else if (const std::string_view named = pal::ui_named_html_entity(ent); !named.empty()) {
-            out.append(named);
-        } else if (ent.size() >= 2 && ent[0] == '#') {
-            std::uint32_t cp = 0;
-            bool ok = false;
-            if (ent[1] == 'x' || ent[1] == 'X') {
-                ok = ent.size() > 2;
-                for (std::size_t k = 2; ok && k < ent.size(); ++k) {
-                    const char c = ent[k];
-                    if (c >= '0' && c <= '9')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(c - '0');
-                    else if (c >= 'a' && c <= 'f')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'a');
-                    else if (c >= 'A' && c <= 'F')
-                        cp = (cp << 4) | static_cast<std::uint32_t>(10 + c - 'A');
-                    else
-                        ok = false;
-                }
-            } else {
-                ok = true;
-                for (std::size_t k = 1; ok && k < ent.size(); ++k) {
-                    const char c = ent[k];
-                    if (c >= '0' && c <= '9')
-                        cp = cp * 10u + static_cast<std::uint32_t>(c - '0');
-                    else
-                        ok = false;
-                }
-            }
-            if (ok && cp > 0 && cp <= 0x10FFFFu) {
-                js::unicode_case::append_utf8(out, static_cast<char32_t>(cp));
-            } else {
-                out.append(input.substr(i, semi - i + 1));
-            }
-        } else {
-            out.append(input.substr(i, semi - i + 1));
-        }
-        i = semi + 1;
-    }
-    return out;
-}
-
-bool is_html_void_tag(std::string_view lower_tag) {
-    return lower_tag == "area" || lower_tag == "base" || lower_tag == "br" || lower_tag == "col" ||
-           lower_tag == "embed" || lower_tag == "hr" || lower_tag == "img" ||
-           lower_tag == "input" || lower_tag == "link" || lower_tag == "meta" ||
-           lower_tag == "param" || lower_tag == "source" || lower_tag == "track" ||
-           lower_tag == "wbr";
-}
-
-bool is_retained_svg_tag(std::string_view tag) {
-    return tag == "svg" || tag == "path" || tag == "rect" || tag == "circle" || tag == "line" ||
-           tag == "ellipse" || tag == "polyline" || tag == "polygon" || tag == "text" ||
-           tag == "textPath" || tag == "image";
-}
-
-} // namespace
-
 void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html) {
+    const auto& host = ui_element(engine, element);
+    const auto nodes =
+        pal::HtmlFragmentParser::parse(html, host.tag, host.svg_namespace || host.tag == "svg");
     {
         UiElementRecord& record = ui_element(engine, element);
         (void)ui_prepare_content_replacement(engine, record);
@@ -945,145 +872,37 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         record.text.clear();
         mark_ui_record_changed(engine, element);
     }
-    if (html.empty())
-        return;
-
-    struct Frame {
-        UiElementHandle handle;
-        std::string lower_tag;
-        bool svg = false;
-    };
-    const auto& root_rec = ui_element(engine, element);
-    std::vector<Frame> stack;
-    stack.push_back(
-        {element, js::string_lower(root_rec.tag), root_rec.svg_namespace || root_rec.tag == "svg"});
-
-    std::size_t pos = 0;
-    const std::size_t n = html.size();
-    while (pos < n) {
-        const auto lt = html.find('<', pos);
-        if (lt == std::string_view::npos) {
-            const std::string text = decode_html_entities(html.substr(pos));
-            if (!text.empty())
-                ui_append_text(engine, stack.back().handle, text);
-            break;
-        }
-        if (lt > pos) {
-            const std::string text = decode_html_entities(html.substr(pos, lt - pos));
-            if (!text.empty())
-                ui_append_text(engine, stack.back().handle, text);
-        }
-        if (html.substr(lt).starts_with("<!--")) {
-            const auto end = html.find("-->", lt + 4);
-            ui_element(engine, stack.back().handle).omits_comments = true;
-            pos = end == std::string_view::npos ? n : end + 3;
-            continue;
-        }
-        if (lt + 1 < n && html[lt + 1] == '/') {
-            const auto gt = html.find('>', lt + 2);
-            if (gt == std::string_view::npos)
-                break;
-            std::string_view raw_close = html.substr(lt + 2, gt - (lt + 2));
-            while (!raw_close.empty() && (raw_close.back() == ' ' || raw_close.back() == '\t' ||
-                                          raw_close.back() == '\n' || raw_close.back() == '\r'))
-                raw_close.remove_suffix(1);
-            const std::string close_tag = js::string_lower(std::string(raw_close));
-            for (std::size_t k = stack.size(); k > 1; --k) {
-                if (stack[k - 1].lower_tag == close_tag) {
-                    stack.resize(k - 1);
-                    break;
-                }
-            }
-            pos = gt + 1;
-            continue;
-        }
-        // Opening tag
-        std::size_t cur = lt + 1;
-        while (cur < n &&
-               (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' || html[cur] == '\r'))
-            ++cur;
-        const std::size_t name_start = cur;
-        while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
-               html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
-            ++cur;
-        if (cur == name_start) {
-            pos = lt + 1;
-            continue;
-        }
-        const std::string_view raw_tag = html.substr(name_start, cur - name_start);
-        const std::string lower_tag = js::string_lower(std::string(raw_tag));
-        const bool child_svg = stack.back().svg || lower_tag == "svg";
-        std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
-        UiElementRef child;
-        if (child_svg && is_retained_svg_tag(svg_tag)) {
-#if !BBLITE_UI_INLINE_SVG
-            throw std::runtime_error("innerHTML holds SVG no markup text of the program writes.");
-#endif
-            child = ui_create_svg_element(engine, svg_tag);
-        } else {
-            child = ui_create_element(engine, lower_tag);
-            if (child_svg)
-                ui_element(engine, child).svg_namespace = true;
-        }
-        bool self_closing = false;
-        while (cur < n) {
-            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                               html[cur] == '\r'))
-                ++cur;
-            if (cur >= n)
-                break;
-            if (html[cur] == '>') {
-                ++cur;
-                break;
-            }
-            if (html[cur] == '/' && cur + 1 < n && html[cur + 1] == '>') {
-                self_closing = true;
-                cur += 2;
-                break;
-            }
-            const std::size_t a_start = cur;
-            while (cur < n && html[cur] != '=' && html[cur] != ' ' && html[cur] != '\t' &&
-                   html[cur] != '\n' && html[cur] != '\r' && html[cur] != '/' && html[cur] != '>')
-                ++cur;
-            if (cur == a_start) {
-                ++cur;
+    const auto fill = [&](const auto& self, UiElementHandle parent,
+                          const pal::HtmlNode& node) -> void {
+        if (node.comments)
+            ui_element(engine, parent).omits_comments = true;
+        for (const std::size_t index : node.children) {
+            const pal::HtmlNode& source = nodes[index];
+            if (source.tag.empty()) {
+                ui_append_text(engine, parent, source.text);
                 continue;
             }
-            const std::string_view raw_attr = html.substr(a_start, cur - a_start);
-            const std::string attr_name =
-                child_svg ? std::string(raw_attr) : js::string_lower(std::string(raw_attr));
-            std::string attr_val;
-            while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                               html[cur] == '\r'))
-                ++cur;
-            if (cur < n && html[cur] == '=') {
-                ++cur;
-                while (cur < n && (html[cur] == ' ' || html[cur] == '\t' || html[cur] == '\n' ||
-                                   html[cur] == '\r'))
-                    ++cur;
-                if (cur < n && (html[cur] == '"' || html[cur] == '\'')) {
-                    const char quote = html[cur++];
-                    const std::size_t v_start = cur;
-                    while (cur < n && html[cur] != quote)
-                        ++cur;
-                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
-                    if (cur < n)
-                        ++cur;
-                } else {
-                    const std::size_t v_start = cur;
-                    while (cur < n && html[cur] != ' ' && html[cur] != '\t' && html[cur] != '\n' &&
-                           html[cur] != '\r' && html[cur] != '>')
-                        ++cur;
-                    attr_val = decode_html_entities(html.substr(v_start, cur - v_start));
-                }
+            UiElementRef child;
+            if (source.svg && is_retained_svg_tag(source.tag)) {
+#if !BBLITE_UI_INLINE_SVG
+                throw std::runtime_error(
+                    "innerHTML holds SVG no markup text of the program writes.");
+#endif
+                child = ui_create_svg_element(engine, source.tag);
+            } else {
+                child = ui_create_element(engine, source.tag);
+                ui_element(engine, child).svg_namespace = source.svg;
             }
-            ui_set_attribute(engine, child, attr_name, std::move(attr_val));
+            // The scripts of parsed markup never run.
+            if (source.tag == "script")
+                ui_element(engine, child).script_started = true;
+            for (const auto& [name, value] : source.attributes)
+                ui_set_attribute(engine, child, name, value);
+            static_cast<void>(ui_append_child(engine, parent, child));
+            self(self, child, source);
         }
-        (void)ui_append_child(engine, stack.back().handle, child);
-        if (!self_closing && (child_svg || !is_html_void_tag(lower_tag)))
-            stack.push_back({child, lower_tag, child_svg});
-        pos = cur;
-    }
+    };
+    fill(fill, element, nodes.front());
 }
 
 namespace {
@@ -1580,6 +1399,16 @@ void ui_set_max_length(Engine& engine, UiElementHandle element, double value) {
 
 std::string ui_tag_name(Engine& engine, UiElementHandle element) {
     return ui_element(engine, element).tag;
+}
+
+std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    std::string name = record.tag;
+    if (!record.svg_namespace && name != "#text")
+        for (char& character : name)
+            if (character >= 'a' && character <= 'z')
+                character = static_cast<char>(character - 'a' + 'A');
+    return name;
 }
 
 void ui_set_declared_attribute(Engine& engine, UiElementHandle element,

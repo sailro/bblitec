@@ -160,21 +160,12 @@ js::Array<UiElementRef> ui_query_markup_all(Engine&, UiElementHandle,
                                             std::initializer_list<UiMarkupNode>,
                                             const UiSelectorTest&);
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
-/** The element's lowercase tag name (e.g. "div", "img", "#text"). */
+/** The element's DOM `localName` (e.g. "div", "textPath"), or "#text". */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
 /** The type IDL value, including input and button keyword defaults. */
 std::string ui_element_type(Engine& engine, UiElementHandle element);
-/** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
-[[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
-    std::string tag = ui_tag_name(engine, element);
-    if (!tag.empty() && tag.front() != '#') {
-        for (char& ch : tag) {
-            if (ch >= 'a' && ch <= 'z')
-                ch = static_cast<char>(ch - 'a' + 'A');
-        }
-    }
-    return tag;
-}
+/** The DOM `tagName`/`nodeName`: the name in ASCII uppercase, an SVG element's and `#text` as is. */
+[[nodiscard]] std::string ui_upper_tag_name(Engine& engine, UiElementHandle element);
 /** A URL-reflecting attribute: its value parsed against `base`, the value if that fails, else "". */
 std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::string_view name,
                                  std::string_view base);

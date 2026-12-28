@@ -59,11 +59,12 @@ int main() {
         assert(text_content(*projected) == "a\xE2\x80\x99"
                                            "b\xE2\x80\x94"
                                            "c");
-        ui_set_inner_rml(engine, markup, "<span>&ldquo;new&rdquo;&nbsp;&copy;&hellip;</span>");
+        ui_set_inner_rml(engine, markup,
+                         "<span>&ldquo;new&rdquo;&nbsp;&copy;&hellip;&Eacute;&LT;</span>");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(runtime.projected_elements.at(markup.value).element == projected);
         assert(text_content(*projected) ==
-               "\xE2\x80\x9Cnew\xE2\x80\x9D\xC2\xA0\xC2\xA9\xE2\x80\xA6");
+               "\xE2\x80\x9Cnew\xE2\x80\x9D\xC2\xA0\xC2\xA9\xE2\x80\xA6\xC3\x89<");
         ui_set_text(engine, markup, "literal &rsquo; <span> &mdash;");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(text_content(*projected) == "literal &rsquo; <span> &mdash;");

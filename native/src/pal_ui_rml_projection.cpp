@@ -2,6 +2,7 @@
 #include <bblite/features/has_image_decoder.hpp>
 #include <bblite/features/ui_inline_svg.hpp>
 #include <bblite/features/ui_svg_images.hpp>
+#include "pal_html_entities.hpp"
 #include "pal_ui_packaged_mirror.hpp"
 #include "pal_ui_rml_internal.hpp"
 #if BBLITE_UI_INLINE_SVG
@@ -45,16 +46,25 @@ std::string inline_svg_images(std::string markup) {
     return markup;
 }
 
-/** Expand HTML named entities that RmlUi's XML-oriented RML parser lacks. */
+/** Expands the named references that RmlUi's XML-oriented RML parser lacks. */
 std::string normalize_html_entities_for_rml(std::string_view markup) {
-    std::string normalized(markup);
-    for (const auto& [name, utf8] : pal::ui_html_named_entities) {
-        std::string entity;
-        entity.reserve(name.size() + 2);
-        entity.push_back('&');
-        entity.append(name);
-        entity.push_back(';');
-        replace_all(normalized, entity, utf8);
+    std::string normalized;
+    normalized.reserve(markup.size());
+    for (std::size_t at = 0; at < markup.size();) {
+        if (markup[at] == '&') {
+            const std::size_t end = markup.find_first_of(";&<", at + 1);
+            if (end != std::string_view::npos && markup[end] == ';') {
+                const auto name = markup.substr(at + 1, end - at - 1);
+                const auto reference = pal::html_named_reference(name);
+                // An apostrophe can delimit the attribute it stands in; EncodeRml leaves it.
+                if (reference.length && name != "apos") {
+                    normalized += Rml::StringUtilities::EncodeRml(std::string(reference.text));
+                    at = end + 1;
+                    continue;
+                }
+            }
+        }
+        normalized += markup[at++];
     }
     return pal::ui_normalize_emoji_presentation(std::move(normalized));
 }

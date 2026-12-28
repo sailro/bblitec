@@ -1014,32 +1014,6 @@ inline bool ascii_istarts_with(std::string_view text, std::string_view prefix) {
     return true;
 }
 
-/** Shared non-XML HTML named entities (entity name without `&` / `;` -> UTF-8 bytes). */
-inline constexpr std::array<std::pair<std::string_view, std::string_view>, 13>
-    ui_html_named_entities{{
-        {"nbsp", "\xC2\xA0"},
-        {"ndash", "\xE2\x80\x93"},
-        {"mdash", "\xE2\x80\x94"},
-        {"lsquo", "\xE2\x80\x98"},
-        {"rsquo", "\xE2\x80\x99"},
-        {"ldquo", "\xE2\x80\x9C"},
-        {"rdquo", "\xE2\x80\x9D"},
-        {"hellip", "\xE2\x80\xA6"},
-        {"bull", "\xE2\x80\xA2"},
-        {"middot", "\xC2\xB7"},
-        {"copy", "\xC2\xA9"},
-        {"reg", "\xC2\xAE"},
-        {"times", "\xC3\x97"},
-    }};
-
-inline std::string_view ui_named_html_entity(std::string_view name) {
-    for (const auto& [entity, utf8] : ui_html_named_entities) {
-        if (entity == name)
-            return utf8;
-    }
-    return {};
-}
-
 struct ProjectedUiStyleSource {
     std::string private_declarations;
     std::string public_declarations;

@@ -4,8 +4,12 @@
 // define `window_host::presented(presentation)`, which pushes the fixture's
 // gestures as the display presents (counted from the first presentation after
 // the document is live). The program's `log` element text, read on its realm
-// as the page hides, is `window_host::final_log`.
+// as the page hides, is `window_host::final_log`. A program that needs more
+// presentations than WINDOW_HOST_FRAMES before it closes defines that too.
 #pragma once
+#ifndef WINDOW_HOST_FRAMES
+#define WINDOW_HOST_FRAMES "400"
+#endif
 #include "pal_ui_rml.cpp"
 #include "window-frame-clock-fixture.hpp"
 #include <cassert>
@@ -92,7 +96,7 @@ std::string environment_variable(const char* name) {
     if (key == "BBLITE_TEST_PASS")
         return "1";
     if (key == "BBLITE_MAX_FRAMES")
-        return "400";
+        return WINDOW_HOST_FRAMES;
     return {};
 }
 double performance_milliseconds() { return 0; }
