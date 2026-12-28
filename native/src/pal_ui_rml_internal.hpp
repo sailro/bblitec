@@ -488,16 +488,6 @@ inline void mark_ui_changed(Engine& engine, const UiElementRecord& record) {
     mark_ui_changed(engine, record.tag == "style");
 }
 
-#if BBLITE_HAS_BROWSER_FILE
-inline void release_browser_file_subtree(Engine& engine, UiElementHandle element) {
-    UiElementRecord& record = ui_element(engine, element);
-    record.selected_file = {};
-    for (const UiElementHandle child : record.children) {
-        release_browser_file_subtree(engine, child);
-    }
-}
-#endif
-
 /** Invoke `callback(token)` for each ASCII whitespace-delimited token in `text`. */
 template <typename Callback>
 inline void for_each_whitespace_token(std::string_view text, Callback&& callback) {

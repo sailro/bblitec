@@ -1983,9 +1983,6 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     const bool replaces_markup = ui_prepare_content_replacement(engine, record);
     bool style_changed = false;
     for (const UiElementHandle child : record.children) {
-#if BBLITE_HAS_BROWSER_FILE
-        release_browser_file_subtree(engine, child);
-#endif
         if (!style_changed && ui_subtree_has_style(engine, child))
             style_changed = true;
         ui_element(engine, child).parent = {};
@@ -2025,9 +2022,6 @@ void ui_remove(Engine& engine, UiElementHandle element) {
     const bool changed = record.parent.value != invalid_handle || record.attached_to_root;
     if (!changed)
         return;
-#if BBLITE_HAS_BROWSER_FILE
-    release_browser_file_subtree(engine, element);
-#endif
     bool style_changed = ui_subtree_has_style(engine, element);
     const auto previous_parent = record.parent;
     if (previous_parent.value != invalid_handle) {
