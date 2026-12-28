@@ -804,7 +804,9 @@ test(
         });
         assert.equal(noJson.vcpkgFeatures.includes("json"), false);
         for (const jsonFeature of [
+            "export:gltf",
             "loader:gltf",
+            "loader:gltf-runtime",
             "loader:babylon",
             "environment:env",
             "data:json",
@@ -1068,10 +1070,10 @@ test("BD-8: shippingPlan shares rmlUiDirectory across codec profiles, preserves 
     const shippingDemosSrc = readFileSync("src/shipping-demos.ts", "utf8");
     assert.doesNotMatch(shippingDemosSrc, /JSON_RUNTIME_FEATURES/);
     const nativeCmake = readFileSync("native/CMakeLists.txt", "utf8");
-    assert.doesNotMatch(
+    assert.match(
         nativeCmake,
-        /list\(APPEND VCPKG_MANIFEST_FEATURES "json"\)/,
-        "native/CMakeLists.txt must not duplicate VCPKG_MANIFEST_FEATURES json selection",
+        /if\("json" IN_LIST BBLITE_DEPENDENCIES\)\s*find_package\(nlohmann_json/,
+        "native/CMakeLists.txt links the dependencies dependency-features.cmake selected",
     );
     assert.match(
         nativeCmake,

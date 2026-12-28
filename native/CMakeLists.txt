@@ -51,6 +51,7 @@ option(BBLITE_VISUAL_CAPTURE "Build screenshot and render-state capture" ${BBLIT
 option(BBLITE_CHECKED_HANDLES "Name the call site in native record handle refusals" OFF)
 
 include("${CMAKE_CURRENT_LIST_DIR}/dependency-features.cmake")
+set(BBLITE_DEPENDENCIES "${BBLITE_DEPENDENCIES}" CACHE INTERNAL "vcpkg.json features this build links")
 
 # A scene reaching a subsystem against a trimmed SDL that omitted it would
 # fail late and opaquely. The builder records capabilities explicitly; load
@@ -562,12 +563,12 @@ if(SDL3_FOUND AND BBLITE_REQUIRED_IMAGE_CODECS)
     endif()
 endif()
 
-if("text:layout" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("text-layout" IN_LIST BBLITE_DEPENDENCIES)
     find_package(harfbuzz CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE harfbuzz::harfbuzz)
 endif()
 
-if("data:locale" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("locale" IN_LIST BBLITE_DEPENDENCIES)
     if(WIN32)
         target_link_libraries(bblite_features INTERFACE icu)
     else()
@@ -576,7 +577,7 @@ if("data:locale" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if("platform:http" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("http" IN_LIST BBLITE_DEPENDENCIES)
     if(WIN32)
         target_link_libraries(bblite_features INTERFACE winhttp)
     else()
@@ -585,7 +586,7 @@ if("platform:http" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("compression" IN_LIST BBLITE_DEPENDENCIES)
     find_package(ZLIB REQUIRED)
     target_link_libraries(bblite_features INTERFACE ZLIB::ZLIB)
     find_package(libdeflate CONFIG REQUIRED)
@@ -603,12 +604,12 @@ else()
     target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=0)
 endif()
 
-if("platform:meshopt" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("meshopt" IN_LIST BBLITE_DEPENDENCIES)
     find_package(meshoptimizer CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE meshoptimizer::meshoptimizer)
 endif()
 
-if("storage:indexeddb" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("indexeddb" IN_LIST BBLITE_DEPENDENCIES)
     find_package(unofficial-sqlite3 CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE unofficial::sqlite3::sqlite3)
 endif()
@@ -737,7 +738,7 @@ endif()
 # The solver is reached only through `bblite/pal_physics.hpp`, whose
 # implementation is one translation unit the feature list selects
 # (`featureSources`). Nothing generated names Bullet.
-if("physics:world" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("physics" IN_LIST BBLITE_DEPENDENCIES)
     find_package(Bullet CONFIG REQUIRED)
     target_compile_definitions(bblite_features INTERFACE BT_THREADSAFE=1)
     if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
@@ -754,20 +755,20 @@ endif()
 # `bblite/pal_navigation.hpp`, whose implementation is one translation
 # unit the feature list selects (`featureSources`). Nothing generated
 # names Recast.
-if("navigation:recast" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("navigation" IN_LIST BBLITE_DEPENDENCIES)
     find_package(recastnavigation CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE
             RecastNavigation::Recast
             RecastNavigation::Detour
     )
-    if("navigation:crowd" IN_LIST BBLITE_RUNTIME_FEATURES)
+    if("navigation-crowd" IN_LIST BBLITE_DEPENDENCIES)
         target_link_libraries(bblite_features INTERFACE RecastNavigation::DetourCrowd)
     endif()
     # The tile-cache arm's own dependency: the two RecastDemo files the
     # overlay port builds into a library from the same pinned commit. Only
     # a scene that asked for obstacles links it, which is the same fact
     # that decided which build call was emitted.
-    if("navigation:tile-cache" IN_LIST BBLITE_RUNTIME_FEATURES)
+    if("navigation-tile-cache" IN_LIST BBLITE_DEPENDENCIES)
         target_link_libraries(bblite_features INTERFACE RecastNavigation::DetourTileCache RecastNavigation::RecastNavigationTileCache
         )
     endif()
@@ -859,14 +860,7 @@ if("audio:engine" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if(
-    "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:babylon" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "environment:env" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "data:json" IN_LIST BBLITE_RUNTIME_FEATURES
-)
+if("json" IN_LIST BBLITE_DEPENDENCIES)
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE nlohmann_json::nlohmann_json)
     find_package(yyjson CONFIG REQUIRED)
