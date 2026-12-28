@@ -37,14 +37,13 @@ int main() {
     target.kind = PropertyAnimationTargetKind::camera;
     target.index = 0;
     const auto manager = create_animation_manager(engine);
-    const auto clip = create_property_animation_clip(
-        "alpha",
-        {{PropertyAnimationPath::camera_alpha,
-          PropertyAnimationComponent::whole_lane,
-          PropertyAnimationInterpolation::linear,
-          false,
-          {{0, {0}}, {1, {8}}}}},
-        60);
+    const auto clip = create_property_animation_clip("alpha",
+                                                     {{PropertyAnimationPath::camera_alpha,
+                                                       PropertyAnimationComponent::whole_lane,
+                                                       PropertyAnimationInterpolation::linear,
+                                                       false,
+                                                       {{0, {0}}, {1, {8}}}}},
+                                                     60);
     create_property_animation_group(manager, engine, {target}, clip, {0, 1, 1, false});
     update_animation_manager(manager, engine, 250);
     assert(camera.alpha == 2);

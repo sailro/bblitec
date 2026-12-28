@@ -8,9 +8,7 @@
 #include <string>
 
 namespace bbl::pal {
-DecodedImage decode_image(std::span<const std::uint8_t>) {
-    std::abort();
-}
+DecodedImage decode_image(std::span<const std::uint8_t>) { std::abort(); }
 } // namespace bbl::pal
 
 using namespace bbl;
@@ -31,10 +29,11 @@ int failures = 0;
     return upstream::transform_node_world(engine, std::get<TransformNodeHandle>(node));
 }
 
-[[maybe_unused]] void same_world(const std::array<float, 16>& actual, const std::array<double, 16>& expected,
-                const char* what) {
+[[maybe_unused]] void same_world(const std::array<float, 16>& actual,
+                                 const std::array<double, 16>& expected, const char* what) {
     for (std::size_t cell = 0; cell < 16; ++cell)
-        near(actual[cell], expected[cell], (std::string(what) + "[" + std::to_string(cell) + "]").c_str());
+        near(actual[cell], expected[cell],
+             (std::string(what) + "[" + std::to_string(cell) + "]").c_str());
 }
 
 [[maybe_unused]] void same_name(const std::string& actual, const char* expected) {
@@ -53,7 +52,8 @@ int failures = 0;
 }
 
 /** `setParent(child, parent)` over whichever records the nodes are; none detaches. */
-[[maybe_unused]] void reparent(Engine& engine, const SceneNodeHandle& child, const SceneNodeHandle* parent) {
+[[maybe_unused]] void reparent(Engine& engine, const SceneNodeHandle& child,
+                               const SceneNodeHandle* parent) {
     if (const auto* mesh = std::get_if<MeshHandle>(&child)) {
         if (!parent)
             set_mesh_parent(engine, *mesh, MeshHandle{});
@@ -68,8 +68,7 @@ int failures = 0;
                                    : TransformNodeHandle{});
 }
 
-template <typename Read>
-[[maybe_unused]] void refused(const Read& read, const char* what) {
+template <typename Read> [[maybe_unused]] void refused(const Read& read, const char* what) {
     try {
         read();
     } catch (const std::out_of_range&) {

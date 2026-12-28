@@ -1634,10 +1634,10 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
             return std::array<float, 3>{value.x, value.y, value.z};
         };
         const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
-        auto local_min = bounds.minimum ? lanes(*bounds.minimum)
-                                        : upstream::shadow_caster_bounds_fallback_min;
-        auto local_max = bounds.maximum ? lanes(*bounds.maximum)
-                                        : upstream::shadow_caster_bounds_fallback_max;
+        auto local_min =
+            bounds.minimum ? lanes(*bounds.minimum) : upstream::shadow_caster_bounds_fallback_min;
+        auto local_max =
+            bounds.maximum ? lanes(*bounds.maximum) : upstream::shadow_caster_bounds_fallback_max;
         // A deformation stage's box replaces the mesh's own bounds, those
         // scene code assigned included (`updateShadowMesh`).
         if (record.geometry < engine.geometries.size()) {

@@ -6,7 +6,9 @@
 namespace bbl {
 static int mesh_dirty = 0, node_dirty = 0, asset_writes = 0;
 void node_trs_written(Engine&, MeshHandle) { ++mesh_dirty; }
-Vec3d node_rotation(const Engine& e, MeshHandle h) { return upstream::rotation_of(e.meshes[h.value]); }
+Vec3d node_rotation(const Engine& e, MeshHandle h) {
+    return upstream::rotation_of(e.meshes[h.value]);
+}
 Vec3d node_rotation(const Engine& e, TransformNodeHandle h) {
     return upstream::rotation_of(e.transform_nodes[h.value]);
 }
@@ -62,8 +64,11 @@ void set_asset_root_rotation(Engine& e, AssetHandle h, Vec3d p) {
     ++asset_writes;
 }
 Vec3d asset_root_rotation(Engine& e, AssetHandle h) { return e.assets[h.value].root_rotation; }
-void set_asset_root_scaling(Engine& e, AssetHandle h, Vec3d value) { e.assets[h.value].root_scaling = value; }
-void set_asset_root_scaling_component(Engine& e, AssetHandle h, std::size_t component, double value) {
+void set_asset_root_scaling(Engine& e, AssetHandle h, Vec3d value) {
+    e.assets[h.value].root_scaling = value;
+}
+void set_asset_root_scaling_component(Engine& e, AssetHandle h, std::size_t component,
+                                      double value) {
     axis(e.assets[h.value].root_scaling, component) = value;
 }
 void set_asset_root_rotation_quaternion(Engine& e, AssetHandle h, Vec4d value) {

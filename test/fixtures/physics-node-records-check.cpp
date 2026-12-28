@@ -45,8 +45,9 @@ int main() {
     engine.meshes[0].rotation.z = 0.5f;
     engine.transform_nodes.emplace_back();
     engine.transform_nodes[0].rotation.z = 0.5f;
-    turned(create_physics_body(world, physics_node(MeshHandle{0}), PhysicsMotionType::STATIC, false),
-           "mesh");
+    turned(
+        create_physics_body(world, physics_node(MeshHandle{0}), PhysicsMotionType::STATIC, false),
+        "mesh");
     turned(create_physics_body(world, PhysicsNodeRef{TransformNodeHandle{0, 0, nullptr}},
                                PhysicsMotionType::STATIC, false),
            "transform node");
@@ -77,8 +78,8 @@ int main() {
     engine.meshes[2].geometry = 0;
     const double mass = pal::physics_shape_default_mass(
         create_physics_aggregate(world, MeshHandle{2}, PhysicsShapeType::BOX, {}).shape.handle);
-    const double unit =
-        pal::physics_shape_default_mass(pal::physics_shape_create_box({0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1}));
+    const double unit = pal::physics_shape_default_mass(
+        pal::physics_shape_create_box({0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1}));
     if (std::abs(mass - unit) > 1e-6 * unit) {
         std::printf("a mesh without bounds: shape mass %.9g, a unit box has %.9g\n", mass, unit);
         ++failures;
@@ -86,8 +87,8 @@ int main() {
     // A body with no shape has no tensor to derive: setPhysicsBodyMass gives
     // it the isotropic one, stated per unit mass, and the properties form a
     // unit mass and inertia.
-    const auto isotropic = [](const PhysicsBody& body, double expected_mass, double expected_inertia,
-                              const char* what) {
+    const auto isotropic = [](const PhysicsBody& body, double expected_mass,
+                              double expected_inertia, const char* what) {
         const auto properties = pal::physics_body_get_mass_properties(body.handle);
         if (std::abs(properties.mass - expected_mass) <= 1e-6 &&
             std::abs(properties.inertia[1] - expected_inertia) <= 1e-6)
