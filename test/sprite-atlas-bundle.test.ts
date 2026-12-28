@@ -21,7 +21,7 @@ import {
     recordGeneration,
 } from "../src/generation-stamp.js";
 
-const directory = resolve(".cache", "sprite-atlas-bundle-test");
+const directory = resolve("artifacts", "sprite-atlas-bundle-test");
 const source = resolve(directory, "atlas.ts");
 const sibling = resolve(directory, "color.ts");
 const bundlePath = resolve(directory, "bundle.json");
@@ -203,12 +203,12 @@ test("only closed repository-relative module imports are admitted", () => {
     const identity = spriteAtlasSourceIdentity(source, "makeAtlas");
     assert.ok(
         spriteAtlasRequestPaths(identity).includes(
-            "/.cache/sprite-atlas-bundle-test/color",
+            "/artifacts/sprite-atlas-bundle-test/color",
         ),
     );
     assert.ok(
         spriteAtlasRequestPaths(identity).includes(
-            "/.cache/sprite-atlas-bundle-test/color.js",
+            "/artifacts/sprite-atlas-bundle-test/color.js",
         ),
     );
     writeFileSync(

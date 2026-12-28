@@ -86,7 +86,7 @@ test("spells the geometry task path quartet once for writer and reader", () => {
 });
 
 test("a cached impostor reference is evidence only for its pose, pin and module", () => {
-    const directory = resolve(".cache", "geometry-staleness");
+    const directory = resolve("artifacts", "geometry-staleness");
     mkdirSync(directory, { recursive: true });
     const reference = join(directory, "albedo-lite.png");
     const meta = join(directory, "albedo-lite.meta.json");

@@ -38,7 +38,7 @@ import { tmpdir } from "node:os";
 // kinds of output that may move without invalidating the tree (the shader
 // compiler's products and the build stamp pair a hit rewrites).
 
-const root = resolve(".cache", "generation-stamp-test");
+const root = resolve("artifacts", "generation-stamp-test");
 const scene = {
     id: "generation-stamp-probe",
     output: resolve(root, "generated"),
@@ -62,7 +62,7 @@ beforeEach(() => {
     writeFileSync(
         resolve(scene.output, "manifest.json"),
         JSON.stringify({
-            inputs: [".cache/generation-stamp-test/probe.ts"],
+            inputs: ["artifacts/generation-stamp-test/probe.ts"],
         }),
     );
     writeFileSync(resolve(scene.output, "main.cpp"), "int main() {}\n");

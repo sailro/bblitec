@@ -678,8 +678,8 @@ test("registered reference queries belong to measurement environments", () => {
 });
 
 test("derives defaults for an unregistered scene source", () => {
-    const source = ".cache/adhoc-scene.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/adhoc-scene.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         const scene = resolveScene(source);
@@ -736,9 +736,9 @@ test("an HTML page is a scene source hosting the entry it names", () => {
             documentMarkers: true,
         },
     );
-    const page = ".cache/adhoc-page.html";
-    mkdirSync(".cache", { recursive: true });
-    writeFileSync(".cache/adhoc-page.ts", "export {};\n");
+    const page = "artifacts/adhoc-page.html";
+    mkdirSync("artifacts", { recursive: true });
+    writeFileSync("artifacts/adhoc-page.ts", "export {};\n");
     writeFileSync(
         page,
         '<!doctype html><script type="module" src="./adhoc-page.ts"></script>\n',
@@ -746,11 +746,11 @@ test("an HTML page is a scene source hosting the entry it names", () => {
     try {
         const scene = resolveScene(page);
         assert.equal(scene.id, "adhoc-page");
-        assert.equal(scene.source, ".cache/adhoc-page.ts");
+        assert.equal(scene.source, "artifacts/adhoc-page.ts");
         assert.deepEqual(scene.page, { path: page });
     } finally {
         rmSync(page, { force: true });
-        rmSync(".cache/adhoc-page.ts", { force: true });
+        rmSync("artifacts/adhoc-page.ts", { force: true });
     }
 });
 
@@ -791,8 +791,8 @@ test("an ad-hoc page outside the repository keeps its site root and public direc
 });
 
 test("rejects ad-hoc sources that collide with registered scene ids", () => {
-    const source = ".cache/scene10.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/scene10.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         assert.throws(
@@ -806,15 +806,15 @@ test("rejects ad-hoc sources that collide with registered scene ids", () => {
 
 test("requires explicit recapture for missing curated references", () => {
     const scene = getScene("scene10");
-    const missing = resolve(".cache", "missing-curated-reference.png");
+    const missing = resolve("artifacts", "missing-curated-reference.png");
     assert.throws(
         () => validateReferenceCapture(scene, missing, false),
         /Curated reference is missing/,
     );
     assert.doesNotThrow(() => validateReferenceCapture(scene, missing, true));
 
-    const source = ".cache/reference-policy-adhoc.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/reference-policy-adhoc.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         const adHoc = resolveScene(source);

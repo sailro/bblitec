@@ -168,7 +168,7 @@ test("is disabled under the test runner and BBLITE_BAKE_CACHE=0", () => {
 });
 
 test("hashes a module's transitive relative imports, and refuses an unresolvable closure", () => {
-    const directory = resolve(".cache", "bake-closure");
+    const directory = resolve("artifacts", "bake-closure");
     mkdirSync(directory, { recursive: true });
     const entry = join(directory, "closure-entry.ts");
     const sibling = join(directory, "closure-sibling.ts");

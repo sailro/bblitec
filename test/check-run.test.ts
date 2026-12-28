@@ -68,7 +68,7 @@ test("Window trace parsing separates capture and replay progress from canvas seq
 });
 
 test("runs an offline check's plugins and records the verdict in its report", async () => {
-    const pluginDirectory = resolve(".cache", "check-run-test");
+    const pluginDirectory = resolve("artifacts", "check-run-test");
     mkdirSync(pluginDirectory, { recursive: true });
     const passing = resolve(pluginDirectory, "passing.mjs");
     const failing = resolve(pluginDirectory, "failing.mjs");
@@ -132,7 +132,7 @@ test("runs an offline check's plugins and records the verdict in its report", as
 test("a measured run refuses a missing executable and names its stamp beside its outputs", () => {
     assert.throws(
         () =>
-            runMeasured(resolve(".cache", "no-such-bblite_native.exe"), {
+            runMeasured(resolve("artifacts", "no-such-bblite_native.exe"), {
                 frame: 0,
             }),
         /Native executable not found/,

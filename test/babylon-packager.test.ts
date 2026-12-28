@@ -11,7 +11,7 @@ import test from "node:test";
 import { packageBabylon } from "../src/babylon-packager.js";
 
 test("packages Babylon scene textures beside rewritten JSON", async () => {
-    const root = resolve(".cache/babylon-packager-test");
+    const root = resolve("artifacts/babylon-packager-test");
     const sourceDirectory = resolve(root, "source");
     const destination = resolve(root, "output/scene/scene.babylon");
     rmSync(root, { recursive: true, force: true });

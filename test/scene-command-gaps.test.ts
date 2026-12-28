@@ -192,7 +192,7 @@ test("stability at a seeked pose suppresses the golden columns and says why", ()
 });
 
 test("capture meta round-trips its provenance and stays readable to the seek reader", () => {
-    const directory = resolve(".cache", "capture-meta-roundtrip");
+    const directory = resolve("artifacts", "capture-meta-roundtrip");
     mkdirSync(directory, { recursive: true });
     const path = join(directory, "capture-meta.json");
     try {
