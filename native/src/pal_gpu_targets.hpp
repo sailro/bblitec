@@ -53,8 +53,9 @@ namespace bbl::pal {
 bool geometry_depth_is_borrowed(const Engine& engine, std::size_t task);
 /**
  * Whether a task samples a geometry task's depth (`visit_task_textures`),
- * as SSAO does through a depth-only view: the attachment is then the pin's
- * `depth32float` and is stored.
+ * as SSAO does through a depth-only view, or may: a depth pyramid's
+ * `source()` names any single-sampled one in any frame. The attachment is
+ * then the pin's `depth32float` and is stored.
  */
 bool geometry_depth_is_sampled(const Engine& engine, std::size_t task);
 
@@ -314,7 +315,7 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
                 return true;
             break;
         case FrameTaskKind::depth_pyramid:
-            if (ref_reads_target(next.depth_pyramid.source))
+            if (next.depth_pyramid.source && ref_reads_target(*next.depth_pyramid.source))
                 return true;
             break;
         case FrameTaskKind::ssr:
@@ -326,7 +327,8 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
                 const FrameTaskRecord& candidate = handle_at(engine.frame_tasks, pyramid_handle);
                 if (candidate.kind == FrameTaskKind::depth_pyramid &&
                     candidate.depth_pyramid.pyramid == next.ssr.depth_pyramid &&
-                    ref_reads_target(candidate.depth_pyramid.source))
+                    candidate.depth_pyramid.source &&
+                    ref_reads_target(*candidate.depth_pyramid.source))
                     return true;
             }
             break;

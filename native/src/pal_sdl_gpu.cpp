@@ -6528,18 +6528,20 @@ public:
 #endif
 #if BBLITE_HAS_DEPTH_PYRAMID
                         if (task.kind == FrameTaskKind::depth_pyramid) {
+                            if (!task.depth_pyramid.source) {
+                                timing_sequence.passless();
+                                continue;
+                            }
+                            const RenderTextureRef source = *task.depth_pyramid.source;
                             SDL_GPUTexture* depth_tex =
-                                task.depth_pyramid.source.source ==
-                                        RenderTextureSource::render_target
-                                    ? target_texture(task.depth_pyramid.source.target, true, true)
-                                    : task_depth_texture(task.depth_pyramid.source);
+                                source.source == RenderTextureSource::render_target
+                                    ? target_texture(source.target, true, true)
+                                    : task_depth_texture(source);
                             std::uint32_t dw = width;
                             std::uint32_t dh = height;
-                            if (task.depth_pyramid.source.source ==
-                                RenderTextureSource::render_target) {
+                            if (source.source == RenderTextureSource::render_target) {
                                 const GpuRenderTarget& rt = pal::resolve_gpu_target(
-                                    engine, state.render_targets, task.depth_pyramid.source.target,
-                                    target_user);
+                                    engine, state.render_targets, source.target, target_user);
                                 dw = rt.width;
                                 dh = rt.height;
                             }

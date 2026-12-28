@@ -1505,15 +1505,26 @@ inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::
     o.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
 }
 
+/** A fog volume option's three numbers. */
+[[nodiscard]] inline Vec3 fog_volume_option_vec3(const ir::Value& v) {
+    const auto lanes = ir::tuple_numbers(v, 3);
+    return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                static_cast<float>(lanes[2])};
+}
+
+/** A custom fog volume's `bounds`, none where nullish. */
+inline void set_fog_volume_options_bounds(FogVolumeOptions& o, const ir::Value& bounds) {
+    o.has_bounds = !ir::is_nullish(bounds);
+    if (!o.has_bounds)
+        return;
+    o.bounds_min = fog_volume_option_vec3(ir::get(bounds, "min"));
+    o.bounds_max = fog_volume_option_vec3(ir::get(bounds, "max"));
+}
+
 /** Populate `FogVolumeOptions` from a dynamic/spread JS options object at runtime. */
 inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir::Value& b) {
     if (ir::is_nullish(b))
         return;
-    auto read_vec3 = [](const ir::Value& v) -> Vec3 {
-        const auto lanes = ir::tuple_numbers(v, 3);
-        return Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                    static_cast<float>(lanes[2])};
-    };
     auto read_color3 = [](const ir::Value& v) -> Color3 {
         const auto lanes = ir::tuple_numbers(v, 3);
         return Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
@@ -1524,7 +1535,7 @@ inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir
     if (const auto v = ir::get(b, "shape"); !ir::is_nullish(v))
         o.shape = ir::to_string(v);
     if (const auto v = ir::get(b, "size"); !ir::is_nullish(v))
-        o.size = read_vec3(v);
+        o.size = fog_volume_option_vec3(v);
     if (const auto v = ir::get(b, "space"); !ir::is_nullish(v))
         o.space = ir::to_string(v);
     if (const auto v = ir::get(b, "enabled"); !ir::is_nullish(v))
@@ -1546,25 +1557,17 @@ inline void populate_fog_volume_options_from_value(FogVolumeOptions& o, const ir
         o.blend_mode = ir::to_string(v);
     if (const auto v = ir::get(b, "distanceFade"); !ir::is_nullish(v))
         set_fog_volume_options_distance_fade(o, v);
-    if (const auto bounds = ir::get(b, "bounds"); !ir::is_nullish(bounds)) {
-        const auto mn = ir::get(bounds, "min");
-        const auto mx = ir::get(bounds, "max");
-        if (!ir::is_nullish(mn) && !ir::is_nullish(mx)) {
-            o.has_bounds = true;
-            o.bounds_min = read_vec3(mn);
-            o.bounds_max = read_vec3(mx);
-        }
-    }
+    set_fog_volume_options_bounds(o, ir::get(b, "bounds"));
     if (const auto mask = ir::get(b, "densityMask"); !ir::is_nullish(mask)) {
         const auto tex = ir::get(mask, "texture");
         if (!ir::is_nullish(tex)) {
             o.density_mask_texture = ir::unbox_engine<StoredTexture>(tex, "a Texture3D");
             if (const auto til = ir::get(mask, "tiling"); !ir::is_nullish(til))
-                o.density_mask_tiling = read_vec3(til);
+                o.density_mask_tiling = fog_volume_option_vec3(til);
             else
                 o.density_mask_tiling = Vec3{1.0f, 1.0f, 1.0f};
             if (const auto off = ir::get(mask, "offset"); !ir::is_nullish(off))
-                o.density_mask_offset = read_vec3(off);
+                o.density_mask_offset = fog_volume_option_vec3(off);
             else
                 o.density_mask_offset = Vec3{0.0f, 0.0f, 0.0f};
         }

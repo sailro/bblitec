@@ -211,7 +211,8 @@ void visit_task_textures(const FrameTaskRecord& task, Sampled&& sampled, Attache
             sampled(*task.ssao.velocity);
         return;
     case FrameTaskKind::depth_pyramid:
-        sampled(task.depth_pyramid.source);
+        if (task.depth_pyramid.source)
+            sampled(*task.depth_pyramid.source);
         return;
     case FrameTaskKind::ssr:
         sampled(task.ssr.source_texture);

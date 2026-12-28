@@ -2238,7 +2238,10 @@ struct DepthPyramidRecord {
 struct DepthPyramidTaskOptions {
     std::string name = "depth-pyramid";
     DepthPyramidHandle pyramid{};
-    RenderTextureRef source{};
+    /** The program's `source()`, which each frame calls; none skips the frame's build. */
+    js::Callback<std::optional<RenderTextureRef>()> read_source;
+    /** What `read_source` gave the frame (`read_depth_pyramid_sources`). */
+    std::optional<RenderTextureRef> source{};
 };
 
 struct SsrTaskOptions {
@@ -9467,6 +9470,13 @@ inline CubeTextureHandle prefilter_cube_texture(Engine& engine, CubeTextureHandl
     return handle;
 }
 
+/** The pin's `reduce` option: any other name reduces as `max`. */
+[[nodiscard]] inline DepthPyramidReduce depth_pyramid_reduce(std::string_view name) {
+    return name == "nearestFarthest" ? DepthPyramidReduce::nearest_farthest
+           : name == "min"           ? DepthPyramidReduce::min
+                                     : DepthPyramidReduce::max;
+}
+
 inline DepthPyramidHandle create_depth_pyramid(Engine& engine, std::uint32_t width,
                                                std::uint32_t height, DepthPyramidReduce reduce) {
     DepthPyramidRecord record;
@@ -9485,6 +9495,28 @@ inline TaskHandle create_depth_pyramid_task(Engine& engine, Scene&,
     task.kind = FrameTaskKind::depth_pyramid;
     task.depth_pyramid = std::move(options);
     return append_frame_task(engine, std::move(task));
+}
+
+/**
+ * Each executed depth-pyramid task's `source()`, read once after the frame's
+ * callbacks and before anything plans the frame's passes by it.
+ */
+inline void read_depth_pyramid_sources(Engine& engine) {
+    // The program's functions may register scenes or add tasks: copies are walked.
+    const auto scenes = engine.scenes();
+    for (const auto& scene : scenes) {
+        if (!scene)
+            continue;
+        const std::vector<TaskHandle> tasks = scene->frame_passes();
+        for (const TaskHandle handle : tasks) {
+            const FrameTaskRecord* task = handle_find(engine.frame_tasks, handle);
+            if (!task || task->kind != FrameTaskKind::depth_pyramid || !frame_task_executes(*task))
+                continue;
+            const auto read = task->depth_pyramid.read_source;
+            auto source = read();
+            handle_at(engine.frame_tasks, handle).depth_pyramid.source = std::move(source);
+        }
+    }
 }
 
 /** Whether `target` names the swapchain's render target. */
@@ -10948,6 +10980,13 @@ inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task)
         record.ssr.reduced_scale = 0.5;
     }
     return task;
+}
+
+/** The pin's `maxDistance` default: the scene camera's far plane, at most 100. */
+[[nodiscard]] inline double default_volumetric_fog_distance(const Engine& engine,
+                                                            const Scene& scene) {
+    const CameraRecord* camera = handle_find(engine.cameras, scene.camera);
+    return camera ? (std::min)(camera->far_plane, 100.0) : 100.0;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,

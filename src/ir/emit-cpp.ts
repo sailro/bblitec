@@ -4717,9 +4717,8 @@ class ProgramEmitter {
                 },
             };
         }
-        // An object literal with spreads (`{ srgb, ...REPEAT }`): a field
-        // the members after it leave as it is, read alone where those run
-        // no code (an options bag reads the others at generation).
+        // An object literal with spreads (`{ srgb, ...REPEAT }`): the field
+        // of the last member that has it, read alone.
         if (
             object.kind === "object-members" &&
             object.members[0]?.kind !== "spread" &&
@@ -4734,29 +4733,38 @@ class ProgramEmitter {
                 expression,
                 boxed,
                 field: (name: string) => {
-                    let index = -1;
-                    for (const [at, member] of object.members.entries())
-                        if (
-                            member.kind === "field" &&
-                            object.layout.fields[member.field]!.name === name
-                        )
-                            index = at;
-                    const member = object.members[index];
-                    const later = object.members.slice(index + 1);
-                    return member?.kind === "field" &&
-                        later.every(
-                            (each) =>
-                                each.kind === "spread" &&
-                                !this.expressionHasEffects(each.value) &&
-                                !generationValueHas(each.value, name),
-                        )
-                        ? this.engineOperand(
-                              member.value,
-                              scope,
-                              bindings,
-                              bindEffects,
-                          )
-                        : undefined;
+                    const operand = (value: IrExpression): EngineOperand =>
+                        this.engineOperand(value, scope, bindings, bindEffects);
+                    for (const member of [...object.members].reverse()) {
+                        if (member.kind === "field") {
+                            if (
+                                object.layout.fields[member.field]!.name ===
+                                name
+                            )
+                                return operand(member.value);
+                            continue;
+                        }
+                        if (member.kind !== "spread") return undefined;
+                        const given = member.value.type.getProperty(name);
+                        if (!given || !generationValueHas(member.value, name))
+                            continue;
+                        const source =
+                            !(given.flags & ts.SymbolFlags.Optional) &&
+                            !this.expressionHasEffects(member.value)
+                                ? operand(member.value)
+                                : undefined;
+                        const read = (source?.field ?? source?.record?.field)?.(
+                            name,
+                        );
+                        return (
+                            read ??
+                            refuse(
+                                member.value.node,
+                                `The option '${name}' of a value a spread copies after others is not read here.`,
+                            )
+                        );
+                    }
+                    return undefined;
                 },
             };
         const copied = copiedObjectFields(object);
@@ -5261,10 +5269,16 @@ class ProgramEmitter {
                                     const opt = optionalOf(fieldHeld);
                                     if (opt && !keys) {
                                         const v = this.temporary();
-                                        return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)])} : ${absent}; }(${read})`;
+                                        return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}; }(${read})`;
                                     }
                                     if (!opt && !keys && fieldHeld === "number")
-                                        return presentFn([read]);
+                                        return presentFn(
+                                            [read],
+                                            this.boxed(
+                                                { cpp: read, held: fieldHeld },
+                                                expression.node,
+                                            ),
+                                        );
                                     return this.orAbsent(
                                         this.boxed(
                                             { cpp: read, held: fieldHeld },
@@ -8249,7 +8263,7 @@ class ProgramEmitter {
      */
     private orAbsent(
         boxed: string,
-        present: (lanes: readonly string[]) => string,
+        present: (lanes: readonly string[], value: string) => string,
         absent: string,
         keys?: readonly string[],
     ): string {
@@ -8260,7 +8274,7 @@ class ProgramEmitter {
                       `bbl::ir::to_number(bbl::ir::get(${value}, ${stringLiteral(key)}, ${this.cache("PropertyCache")}))`,
               )
             : [`bbl::ir::to_number(${value})`];
-        return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes)}; }(${boxed})`;
+        return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes, value)}; }(${boxed})`;
     }
 
     /**

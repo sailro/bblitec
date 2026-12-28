@@ -286,10 +286,11 @@ export interface SpelledField {
     /**
      * A value its type admits undefined for, bound once: `absent` where
      * it is nullish (the pin's `??`), else `present` of its lanes (the
-     * value as a number, or its `keys`' ToNumber).
+     * value as a number, or its `keys`' ToNumber) and of the value itself,
+     * a `bbl::ir::Value`.
      */
     readonly orAbsent?: (
-        present: (lanes: readonly string[]) => string,
+        present: (lanes: readonly string[], value: string) => string,
         absent: string,
         keys?: readonly string[],
     ) => string;
@@ -3149,6 +3150,57 @@ const COMPUTE_LABEL_OPTIONS: EngineArgument = {
             : "std::optional<std::string>()";
     },
 };
+
+/** An option of a bag as its native form, or `absent` where the run gives none (the pin's `??`). */
+export function optionCpp(
+    option: SpelledField | undefined,
+    form: "number" | "boolean" | "string",
+    absent: string,
+    what: string,
+): string {
+    if (!option) return absent;
+    const spell = {
+        number: spelledNumber,
+        boolean: spelledBoolean,
+        string: spelledText,
+    }[form];
+    return option.orAbsent
+        ? option.orAbsent(
+              (lanes, value) =>
+                  form === "number"
+                      ? lanes[0]!
+                      : `bbl::ir::${form === "boolean" ? "truthy" : "to_string"}(${value})`,
+              absent,
+          )
+        : spell(option, what);
+}
+
+/**
+ * The options a call's argument `bag` holds, each read at run time, those
+ * of a value the bag copies (`{ ...defaults, height }`) included; refuses
+ * a bag no field of which is spelled.
+ */
+export function bagOptions(bag: SpelledField, operation: string) {
+    const field = (name: string): SpelledField | undefined => {
+        if (bag.field) return bag.field(name);
+        const { copied } = bag;
+        if (!copied)
+            return bag.fail(`${operation}'s options are held as a value here.`);
+        return copied.names.includes(name)
+            ? copied.field(name)
+            : bagOptions(copied.source(), operation).field(name);
+    };
+    const reader =
+        (form: "number" | "boolean" | "string") =>
+        (name: string, absent: string): string =>
+            optionCpp(field(name), form, absent, `${operation} ${name}`);
+    return {
+        field,
+        number: reader("number"),
+        boolean: reader("boolean"),
+        text: reader("string"),
+    };
+}
 
 /**
  * A compute binding declaration's options (`COMPUTE_BINDING_DECL`), an

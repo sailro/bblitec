@@ -337,6 +337,28 @@ test(
 );
 
 test(
+    "a depth-pyramid task reads its source each frame it executes",
+    { skip: !tools },
+    () => {
+        const shared = readFileSync("native/src/pal_gpu_shared.cpp", "utf8");
+        runNativeFixture(tools!, "depth-pyramid-source-check", {
+            flags: ["/Inative/src"],
+            prelude: [
+                "#include <algorithm>",
+                '#include "pal_gpu_target_lifetimes.hpp"',
+                "namespace bbl::pal {",
+                ...[
+                    "bool geometry_depth_read(",
+                    "bool geometry_depth_is_sampled(",
+                    "bool geometry_depth_is_borrowed(",
+                ].map((signature) => cppFunction(shared, signature)),
+                "}",
+            ].join("\n"),
+        });
+    },
+);
+
+test(
     "native recovery keeps callback snapshots, identities, failure and disposal state",
     { skip: !tools },
     () => {

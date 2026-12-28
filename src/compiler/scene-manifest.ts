@@ -1120,13 +1120,15 @@ export class SceneManifestRecorder {
     }
 
     /** All shadow filter kinds recorded for a given light identity (in reach order, deduplicated). */
+    /** The filters of a light's shadow generators, or of every light's. */
     public shadowFiltersForLight(
-        lightIdentity: NonNullable<ObjectFacts["lightIdentity"]>,
+        lightIdentity?: NonNullable<ObjectFacts["lightIdentity"]>,
     ): readonly ("esm" | "pcf" | "csm")[] {
         const filters = new Set<"esm" | "pcf" | "csm">();
         for (let i = 0; i < this.shadowGenerators.length; ++i) {
             const generator = this.shadowGenerators[i];
-            if (generator?.lightIdentity !== lightIdentity) continue;
+            if (lightIdentity && generator?.lightIdentity !== lightIdentity)
+                continue;
             const f = this.shadowGeneratorFilter(i);
             if (f !== "none") filters.add(f);
         }

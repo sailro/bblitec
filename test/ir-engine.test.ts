@@ -8173,6 +8173,73 @@ test("spells a right-handed program's container entities as scene nodes, its roo
     );
 });
 
+test("a frame-graph task's options are read at run time, a depth pyramid's source each frame", (t) => {
+    const program = (filter: string): string =>
+        engineProgram(
+            `    const some = Math.random() > 0.5;
+    const chosen: { name?: string; reduce?: "min" } = some ? { name: "x" } : { reduce: "min" };
+    const color = createSurfaceRenderTargetTexture(engine, { lbl: "color", format: "rgba16float", samples: 1, size: engine }).rt;
+    const geometry = createGeometryRendererTask({ name: "geometry", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }], targetTexture: color, targetTextureClearColor: scene.clearColor }, engine, scene);
+    const first = createDepthPyramid(engine, { width: 1, height: 1, reduce: some ? "min" : "max" });
+    const second = createDepthPyramid(engine, { width: 1, height: 1, reduce: chosen.reduce });
+    addTask(scene, geometry);
+    addTask(scene, createDepthPyramidTask(engine, scene, { name: chosen.name, pyramid: first, source: () => (some ? geometry.geometryDepthTexture : null) }));
+    addTask(scene, createDepthPyramidTask(engine, scene, { pyramid: second, source: () => geometry.geometryDepthTexture }));
+    const mips = createMipMappedRenderTarget({ lbl: "mips", format: "rgba16float", samples: 1, size: engine });
+    addTask(scene, createGenerateMipMapsTask({ name: some ? "a" : "b", targetTexture: mips, filter: ${filter} }, engine, scene));
+    const cube = prefilterCubeTexture(engine, await loadCubeTexture(engine, "https://www.babylonjs.com/Scenes/hillvalley/cubmap_hhv"), { gammaSpace: some });
+    canvas.dataset.cube = String(cube !== null);
+`,
+            {
+                imports: [
+                    "addTask",
+                    "createDepthPyramid",
+                    "createDepthPyramidTask",
+                    "createGenerateMipMapsTask",
+                    "createGeometryRendererTask",
+                    "createMipMappedRenderTarget",
+                    "createSurfaceRenderTargetTexture",
+                    "GeometryTextureType",
+                    "loadCubeTexture",
+                    "prefilterCubeTexture",
+                    "tentMipmapFilter",
+                ],
+            },
+        );
+    const { cpp, manifest } = compileIrSource(program("tentMipmapFilter"), {
+        fileName: "frame-graph-options.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::depth_pyramid_reduce\(\[&\]\(\) -> std::string \{ if/,
+    );
+    assert.match(cpp, /is_nullish\((\w+)\) \? std::string\("max"\)/);
+    assert.match(cpp, /is_nullish\((\w+)\) \? std::string\("depth-pyramid"\)/);
+    assert.match(
+        cpp,
+        /DepthPyramidTaskOptions\{[^;]*bbl::js::make_closure\(std::tuple<bbl::ir::Value>/,
+    );
+    assert.match(
+        cpp,
+        /bbl::GenerateMipMapsTaskOptions\{\[&\]\(\) -> std::string/,
+    );
+    assert.doesNotMatch(cpp, /prefilter_cube_texture\([^;]*, (true|false)\)/);
+    buildIrNative(
+        t,
+        "ir-engine-native/frame-graph-options",
+        cpp,
+        manifest.features,
+        { flags: HEADLESS_REALM_FLAGS },
+    );
+    assert.throws(
+        () =>
+            compileIrSource(program("some ? tentMipmapFilter : undefined"), {
+                fileName: "frame-graph-options.ts",
+            }),
+        /createGenerateMipMapsTask's filter is tentMipmapFilter or omitted here/,
+    );
+});
+
 test("a GPU device's error listener is removed by its function, and its error scopes are statements or null promises", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`

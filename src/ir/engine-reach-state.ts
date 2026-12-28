@@ -956,6 +956,8 @@ export interface VolumetricFogReachBuilder {
     densitySampleExpression: string | null;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
     sunIdentity?: ObjectFacts["lightIdentity"];
+    /** Set where the run chooses the sun: any light the scene has. */
+    sunUnknown?: true;
     selfShadow: boolean;
     farField: boolean;
     shadowControls: boolean;

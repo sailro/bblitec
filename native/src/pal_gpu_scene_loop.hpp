@@ -6,6 +6,7 @@
 
 #include <bblite/features/compute_frame_graph.hpp>
 #include <bblite/features/frame_post_submit.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
 #include <bblite/features/has_text.hpp>
 #include <bblite/features/has_ui.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
@@ -188,6 +189,9 @@ template <class Frame, class AfterTiming, class OnUiUpdate>
 inline void begin_scene_frame_systems(Engine& engine, [[maybe_unused]] Frame& frame,
                                       AfterTiming&& after_timing,
                                       [[maybe_unused]] OnUiUpdate&& on_ui_update) {
+#if BBLITE_HAS_DEPTH_PYRAMID
+    read_depth_pyramid_sources(engine);
+#endif
     begin_gpu_task_timing_frame(engine);
     after_timing();
 #if BBLITE_FRAME_POST_SUBMIT
