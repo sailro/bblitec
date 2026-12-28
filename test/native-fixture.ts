@@ -316,7 +316,6 @@ const nativeFixtureBuildOptions: ReadonlyMap<string, string> = new Map([
     ["BBLITE_HAS_DAWN", "0"],
     ["BBLITE_DAWN_DXC", "0"],
     ["BBLITE_HAS_YYJSON", "0"],
-    ["BBLITE_HAS_LIBDEFLATE", "0"],
     ["BT_THREADSAFE", "1"],
 ]);
 const nativeFixtureReach: FeatureMacroReach = {
@@ -526,9 +525,6 @@ export function nativeFixtureArguments(
     const linksYyjson = arguments_.some((argument) =>
         /(?:^|[\\/])yyjson\.lib$/i.test(argument),
     );
-    const linksLibdeflate = arguments_.some((argument) =>
-        /(?:^|[\\/])deflate(?:static)?\.lib$/i.test(argument),
-    );
     const extraLibs: string[] = [];
     if (!compileOnly) {
         if (
@@ -538,17 +534,6 @@ export function nativeFixtureArguments(
         ) {
             const yyjsonLib = join(nativeFixtureVcpkgRoot, "lib/yyjson.lib");
             if (existsSync(yyjsonLib)) extraLibs.push(yyjsonLib);
-        }
-        if (
-            !linksLibdeflate &&
-            defined.has("BBLITE_HAS_LIBDEFLATE") &&
-            defined.get("BBLITE_HAS_LIBDEFLATE") !== "0"
-        ) {
-            const deflateLib = [
-                join(nativeFixtureVcpkgRoot, "lib/deflate.lib"),
-                join(nativeFixtureVcpkgRoot, "lib/deflatestatic.lib"),
-            ].find((candidate) => existsSync(candidate));
-            if (deflateLib) extraLibs.push(deflateLib);
         }
     }
     const clang = isClangCl(tools);
@@ -563,8 +548,6 @@ export function nativeFixtureArguments(
             .filter(([name]) => !defined.has(name))
             .map(([name, value]) => {
                 if (name === "BBLITE_HAS_YYJSON" && linksYyjson)
-                    return `/D${name}=1`;
-                if (name === "BBLITE_HAS_LIBDEFLATE" && linksLibdeflate)
                     return `/D${name}=1`;
                 return `/D${name}=${value}`;
             }),

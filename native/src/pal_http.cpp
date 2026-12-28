@@ -138,16 +138,11 @@ std::wstring wide(const std::string& value) {
     return std::move(*result);
 }
 
-std::string narrow(const wchar_t* value, int length) {
-    if (length == 0)
-        return {};
-    const auto count = WideCharToMultiByte(CP_UTF8, 0, value, length, nullptr, 0, nullptr, nullptr);
-    if (!count)
+std::string narrow(std::wstring_view value) {
+    auto result = wide_to_utf8(value);
+    if (!result)
         throw std::runtime_error("HTTP text conversion failed.");
-    std::string result(static_cast<std::size_t>(count), '\0');
-    if (!WideCharToMultiByte(CP_UTF8, 0, value, length, result.data(), count, nullptr, nullptr))
-        throw std::runtime_error("HTTP text conversion failed.");
-    return result;
+    return std::move(*result);
 }
 
 [[noreturn]] void transport_failure(DWORD error) {
@@ -282,7 +277,7 @@ std::shared_ptr<HttpHeaderList> raw_headers(HINTERNET request) {
     require(WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF,
                                 WINHTTP_HEADER_NAME_BY_INDEX, buffer.data(), &length,
                                 WINHTTP_NO_HEADER_INDEX));
-    const auto text = narrow(buffer.data(), static_cast<int>(length / sizeof(wchar_t)));
+    const auto text = narrow({buffer.data(), length / sizeof(wchar_t)});
     std::string_view rest(text);
     bool status_line = true;
     while (!rest.empty()) {
@@ -375,8 +370,7 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
         throw std::runtime_error("HTTP response has no URL.");
     std::vector<wchar_t> final_url(url_length / sizeof(wchar_t) + 1);
     require(WinHttpQueryOption(state.handle, WINHTTP_OPTION_URL, final_url.data(), &url_length));
-    head.url = narrow(final_url.data(),
-                      static_cast<int>(std::char_traits<wchar_t>::length(final_url.data())));
+    head.url = narrow(final_url.data());
     head.headers = raw_headers(state.handle);
     exchange.deliver_head(std::move(head));
     for (;;) {

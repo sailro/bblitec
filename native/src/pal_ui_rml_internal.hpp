@@ -1862,15 +1862,6 @@ struct UiRmlRuntime {
         }
     }
 
-    template <typename Callback> void for_each_active_style_rule(Callback&& callback) const {
-        for_each_active_style_element([&callback](std::uint32_t style_index,
-                                                  const UiElementRecord& record) {
-            for (std::size_t rule_index = 0; rule_index < record.style_rules.size(); ++rule_index) {
-                callback(style_index, rule_index, record.style_rules[rule_index]);
-            }
-        });
-    }
-
     bool style_media_matches(UiOrientation orientation, const UiViewportBounds& viewport,
                              const UiMediaCondition& media) const;
     bool style_rule_media_matches(const UiStyleRule& rule) const;
