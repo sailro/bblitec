@@ -5587,11 +5587,19 @@ template <typename Replacement>
 }
 
 /**
- * The number an integer's digits name. Radix 10 and the powers of two round
- * once, to even; another radix is accumulated in parts of 32 bits, whose
- * rounding is the one browsers give.
+ * The number an integer's digits name. Ten digits are exact in every radix
+ * (36^10 < 2^53). Of more, radix 10 and the powers of two round once, to
+ * even; another radix is accumulated in parts of 32 bits, whose rounding is
+ * the one browsers give.
  */
 [[nodiscard]] inline double digits_value(std::string_view digits, int radix) {
+    if (digits.size() <= 10) {
+        std::uint64_t value = 0;
+        for (const char each : digits)
+            value = value * static_cast<std::uint64_t>(radix) +
+                    static_cast<std::uint64_t>(radix_digit(each));
+        return static_cast<double>(value);
+    }
     if (radix == 10)
         return std::strtod(std::string(digits).c_str(), nullptr);
     if (std::has_single_bit(static_cast<unsigned>(radix))) {
