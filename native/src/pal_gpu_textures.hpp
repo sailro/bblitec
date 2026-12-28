@@ -50,10 +50,8 @@ void require_dds_skybox(const EnvironmentState& environment);
 
 /**
  * Whether the compiled environment carries a complete specular cube: a
- * nonzero extent and mip count, and one face per (mip, face) cell. Moved
- * verbatim from the two scene renderers' upload paths; what each backend
- * does WITHOUT one stays deliberately its own (SDL uploads fallback faces,
- * Dawn keeps its startup fallback cube).
+ * nonzero extent and mip count, and one face per (mip, face) cell. Without
+ * one, SDL uploads fallback faces and Dawn keeps its startup fallback cube.
  */
 #endif
 

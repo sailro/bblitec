@@ -190,13 +190,11 @@ inline const std::vector<std::uint32_t>& mesh_gpu_indices(const ModelGeometry& g
  * What identifies one immutable shader-geometry upload in a backend cache.
  *
  * The cache exists so short-lived custom-shader meshes that repeat one
- * geometry -- particles, falling blocks, mob parts -- share a buffer. It
- * used to keep a CPU copy of every cached geometry to compare against,
- * which for a streaming voxel world meant a copy of every chunk mesh held
- * for the whole time the mesh was drawn, hundreds of megabytes that never
- * matched anything. A 64-bit content hash beside the two counts is the
- * identity now; the bytes are kept only for a small geometry, where an
- * exact compare confirms the hash and where sharing actually happens.
+ * geometry -- particles, falling blocks, mob parts -- share a buffer. A
+ * 64-bit content hash beside the two counts is the identity; the bytes are
+ * kept only for a small geometry, where an exact compare confirms the hash,
+ * because a copy of every chunk mesh of a streaming voxel world would take
+ * hundreds of megabytes.
  */
 struct SharedGeometryIdentity {
     std::size_t vertex_count = 0;

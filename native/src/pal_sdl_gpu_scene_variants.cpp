@@ -1837,8 +1837,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
         const auto shader_textures = mesh_shader_textures(mesh);
         // The prefix is stripped once rather than re-concatenated onto every
         // candidate: this runs per declared name, per stage, per draw, per
-        // frame, and building the comparison strings there allocated three
-        // times a binding.
+        // frame, and building the comparison strings there would allocate.
         std::string_view declared(name);
         const bool prefixed = declared.starts_with("nodeTex_") ? (declared.remove_prefix(8), true)
                               : declared.starts_with("nodeSamp_")

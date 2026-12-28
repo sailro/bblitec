@@ -2420,10 +2420,6 @@ void write_float_texture(WGPUQueue queue, WGPUTexture texture, const float* data
 WGPUTexture upload_reflection_cube(DawnState& state,
                                    const std::array<TextureData, 6>& texture_data);
 
-// create_texture_sampler moved to pal_dawn_shared.hpp so the sprite pass
-// derives its atlas sampler from the record the same way (it used to
-// hardcode a descriptor beside this translation).
-
 // Upload the environment cubemap exactly as the browser does: rgba16f
 // faces with pre-baked mips, uploaded unflipped (the SDL_GPU vertical
 // reversal is an SDL-only adaptation).
@@ -2687,8 +2683,7 @@ inline WGPUBindGroup geometry_pinned_frame_group(DawnState& state, DawnGeometryT
  * owns it (the PBR writer when that family is compiled, the Standard
  * writer otherwise): the task's scene block, its gpUniforms
  * buffer — previous-frame view-projection beside the camera near/far —
- * and the previous view-projection tracking. Both writers used to carry
- * this sequence verbatim.
+ * and the previous view-projection tracking.
  */
 [[maybe_unused]] void
 write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
