@@ -59,7 +59,7 @@ interface MaintainedPatch {
     upstream: {
         state: UpstreamState;
         link?: string;
-        /** An upstream issue or pull request someone else opened about the same change. */
+        /** Another upstream issue or pull request about the same change. */
         related?: string;
         retire?: string;
     };
