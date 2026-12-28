@@ -30,6 +30,9 @@
 #include "pal_gpu_materials.hpp"
 #include "pal_gpu_shadows.hpp"
 #include "pal_gpu_scene_blocks.hpp"
+#if BBLITE_PINNED_MATERIALS || BBLITE_HAS_BILLBOARDS
+#include "pal_gpu_scene_pack.hpp"
+#endif
 #if BBLITE_EXTERNAL_RENDERABLES
 #include "pal_external_renderables.hpp"
 #include "pal_pass_camera.hpp"
@@ -1751,96 +1754,22 @@ std::vector<TaskHandle> take_moved_task_lists([[maybe_unused]] ShadowRefreshStat
 upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& engine,
                                            const CameraRecord& camera,
                                            const std::array<float, 16>& view_projection) {
+    static_assert(std::is_trivially_copyable_v<upstream::SceneUniforms>);
+    std::array<float, sizeof(upstream::SceneUniforms) / sizeof(float)> lanes{};
+    pack_scene_block(lanes, scene, camera, view_projection, engine.options.width,
+                     engine.options.height);
     upstream::SceneUniforms scene_block{};
-    scene_block.viewProjection = view_projection;
-    // The pin's fragment reads the view direction from `vEyePosition`, and its
-    // reflection path from `view`. Both come from the camera the pass renders
-    // with, the same one `build_pbr_uniforms` reads.
-#if BBLITE_FLOATING_ORIGIN
-    const Vec3d fo_offset = floating_origin_offset(scene, engine);
-    const Vec3d fo_camera_eye = upstream::arc_rotate_eye_position(camera);
-#else
-    const std::array<upstream::CameraMatrixScalar, 16> camera_world =
-        upstream::camera_world_matrix(camera);
-#endif
-    scene_block.vEyePosition = {
-#if BBLITE_FLOATING_ORIGIN
-        // `writePassSceneUBO` writes `cameraWorld - offset` under floating
-        // origin, and the offset IS this camera's world position -- so the
-        // eye sits at the origin of the same frame the mesh worlds and the
-        // view translation were put in. Written as the difference rather
-        // than as zero because a render task drawing through a second
-        // camera is relative to the scene camera, not to itself.
-        // Both sides are the camera's own F64 world translation, so the
-        // steady-state eye is exactly zero -- reading the left side off the
-        // narrowed float world instead would leave half an ULP of the
-        // large coordinate behind.
-        static_cast<float>(fo_camera_eye.x - fo_offset.x),
-        static_cast<float>(fo_camera_eye.y - fo_offset.y),
-        static_cast<float>(fo_camera_eye.z - fo_offset.z),
-#else
-        static_cast<float>(camera_world[12]),
-        static_cast<float>(camera_world[13]),
-        static_cast<float>(camera_world[14]),
-#endif
-        1.0f,
-    };
-    scene_block.view = upstream::build_camera_view_matrix(camera);
-    scene_block.envRotationY = scene.environment.rotation_y;
-    // `vImageInfos` is documented in the pin's own declaration as
-    // exposureLinear, contrast, lodGenerationScale, toneMappingEnabled.
-    scene_block.vImageInfos = {
-        scene.environment.exposure,
-        scene.environment.contrast,
-        scene.environment.lod_generation_scale,
-        // The pin's executeRenderTaskLinear stamps its negative flag over
-        // toneMappingEnabled while a transmission scene's retargeted linear
-        // passes run; every composed fragment and background arm then skips
-        // its processing tail (`if(scene.vImageInfos.w>=0.0)`) and the
-        // trailing image-processing pass applies it once. The captured
-        // browser block carries the same -1 (scene30 buffer#1).
-        scene.linear_scene_color_enabled()
-            ? ((scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled)
-                   ? -2.0f
-                   : upstream::pinned_linear_tone_mapping)
-        : scene.environment.tone_mapping_enabled ? 1.0f
-                                                 : 0.0f,
-    };
-    scene_block.vFogInfos = {
-        scene.fog_mode,
-        scene.fog_start,
-        scene.fog_end,
-        scene.fog_density,
-    };
-    // `_packSceneUniforms` writes the canvas size into the block's two spare
-    // lanes -- `vFogColor.w` and `_envPad0` -- for every scene, and a node
-    // graph's ScreenSizeBlock is what reads them back. The size is the
-    // engine's configured one, which is what `eng.canvas` reports.
-    scene_block.vFogColor = {
-        scene.fog_color.r,
-        scene.fog_color.g,
-        scene.fog_color.b,
-        static_cast<float>(engine.options.width),
-    };
-    scene_block._envPad0 = static_cast<float>(engine.options.height);
-    // `writeClipPlaneUbo`, the scene-UBO contributor `setClipPlane`
-    // registers. A scene that never clips carries the zero vector, which
-    // is the same distance the pin's unwritten lanes produce.
-    scene_block.clipPlane = {
-        scene.clip_plane.x,
-        scene.clip_plane.y,
-        scene.clip_plane.z,
-        scene.clip_plane.w,
-    };
-    const std::array<std::array<float, 4>*, 9> harmonics{
-        &scene_block.vSphericalL00, &scene_block.vSphericalL1_1, &scene_block.vSphericalL10,
-        &scene_block.vSphericalL11, &scene_block.vSphericalL2_2, &scene_block.vSphericalL2_1,
-        &scene_block.vSphericalL20, &scene_block.vSphericalL21,  &scene_block.vSphericalL22,
-    };
-    for (std::size_t index = 0; index < harmonics.size(); ++index) {
-        const Color3& band = scene.environment.spherical_harmonics[index];
-        *harmonics[index] = {band.r, band.g, band.b, 0.0f};
-    }
+    std::memcpy(static_cast<void*>(&scene_block), lanes.data(), sizeof(scene_block));
+    // `executeRenderTaskLinear` stamps its negative flag over
+    // `toneMappingEnabled` while the scene draws into linear colour: every
+    // composed fragment and background arm then skips its processing tail
+    // (`if(scene.vImageInfos.w>=0.0)`), which the image-processing pass
+    // applies once.
+    if (scene.linear_scene_color_enabled())
+        scene_block.vImageInfos[3] =
+            scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled
+                ? -2.0f
+                : upstream::pinned_linear_tone_mapping;
     return scene_block;
 }
 #endif

@@ -63,6 +63,7 @@ import {
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
 import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
+import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
 import {
@@ -1176,6 +1177,10 @@ class GeneratedSourceWriter {
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_matrix.hpp",
             pinnedMatrixHeader(context),
+        );
+        this.tree.write(
+            "upstream/include/bblite/upstream/pinned_scene_pack.hpp",
+            new SceneUboLowerer(context).packingHeader(),
         );
         this.tree.write(
             "upstream/include/bblite/upstream/pinned_texture.hpp",
