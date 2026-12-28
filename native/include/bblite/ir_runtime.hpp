@@ -5540,7 +5540,7 @@ inline void require_every_element_mapped(std::size_t mapped, std::size_t size) {
 } // namespace detail
 
 /** A dynamic array's `map` whose results native code holds. */
-template <typename F> auto native_map(const Value& array, F&& callback);
+template <typename F> auto native_map(const Value array, F&& callback);
 
 template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
     return js::array_map(std::move(values), callback);
@@ -8018,9 +8018,9 @@ template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed);
 
 /** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
 template <typename T>
-[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T>& values,
-                                                 const Value& callback,
-                                                 const Value& receiver = Value()) {
+[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T> values,
+                                                 const Value callback,
+                                                 const Value receiver = Value()) {
     js::TypedArray<T> out(values.size());
     const Value source = typed_value(values);
     for (std::size_t index = 0; index < values.size(); ++index) {
@@ -8467,9 +8467,10 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
         typed_numbers(typed, "slice"));
 }
 
+// As `array_map` and the others: a call's receiver and callback are held as they were passed.
 /** `typed.map(callback, thisArg)`: a new typed array of the same class. */
-[[nodiscard]] inline Value typed_map(const Value& typed, const Value& callback,
-                                     const Value& receiver = Value()) {
+[[nodiscard]] inline Value typed_map(const Value typed, const Value callback,
+                                     const Value receiver = Value()) {
     const auto& reference = typed_object(typed);
     return std::visit(
         [&](const auto& values) {
@@ -8487,7 +8488,7 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
 }
 
 /** `typed.reduce(callback, initial)` / `reduceRight`. */
-[[nodiscard]] inline Value typed_reduce(const Value& typed, const Value& callback, bool right,
+[[nodiscard]] inline Value typed_reduce(const Value typed, const Value callback, bool right,
                                         std::optional<Value> initial) {
     return std::visit(
         [&](const auto& values) -> Value {
@@ -8513,7 +8514,7 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
 
 namespace detail {
 template <typename Step>
-void typed_each(const Value& typed, const char* name, const Value& callback, const Value& receiver,
+void typed_each(const Value typed, const char* name, const Value callback, const Value receiver,
                 Step step) {
     std::visit(
         [&](const auto& values) {
@@ -8582,8 +8583,8 @@ inline void typed_for_each(const Value& typed, const Value& callback,
 }
 
 /** `typed.filter(callback, thisArg)`. */
-[[nodiscard]] inline Value typed_filter(const Value& typed, const Value& callback,
-                                        const Value& receiver = Value()) {
+[[nodiscard]] inline Value typed_filter(const Value typed, const Value callback,
+                                        const Value receiver = Value()) {
     const auto& reference = typed_object(typed);
     return std::visit(
         [&](const auto& values) -> Value {
@@ -8691,7 +8692,7 @@ template <typename T, typename Project>
 }
 
 /** `Array.from(iterable, map)`. */
-[[nodiscard]] inline Value array_from(const Value& iterable, const Value& map = Value()) {
+[[nodiscard]] inline Value array_from(const Value& iterable, const Value map = Value()) {
     return Value(native_from_value<Value>(iterable, [&](const Value& value, double index) {
         return map.is<Undefined>() ? value : call(map, Value(), Args{value, Value(index)});
     }));
@@ -9913,7 +9914,7 @@ template <typename Fn>
     return array_map(array, detail::called_in(array, callback));
 }
 
-template <typename F> auto native_map(const Value& array, F&& callback) {
+template <typename F> auto native_map(const Value array, F&& callback) {
     const auto values = detail::list_view(array);
     const auto size = values.size();
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
@@ -13459,7 +13460,7 @@ inline std::string& document_title() {
 }
 
 /** `typed.sort(compare)`: the typed array. */
-inline Value typed_sort(const Value& receiver, const Value& compare_fn) {
+inline Value typed_sort(const Value receiver, const Value compare_fn) {
     std::visit(
         [&](auto& typed) {
             if (!compare_fn.is<Function>()) {
