@@ -10576,6 +10576,22 @@ ShaderSlotOwner<Record> shader_slot_owner(EngineRef& engine, Record& material,
 }
 
 /**
+ * Whether the owner of a shader sampler slot (`shader_slot_owner`) fills it
+ * from a render target or a CSM receiver, which each draw binds, rather
+ * than from an uploaded image.
+ */
+inline bool shader_slot_binds_per_draw(const MaterialRecord& owner, std::size_t slot) {
+    if (slot < owner.shader_render_textures.size() && owner.shader_render_textures[slot])
+        return true;
+#if BBLITE_SHADOWS_CSM
+    return slot < owner.shader_csm_textures.size() &&
+           owner.shader_csm_textures[slot].value != invalid_handle;
+#else
+    return false;
+#endif
+}
+
+/**
  * A shader material's `shader_texture_version` or `shader_resource_version`
  * as its uploads read it: a view's follows its own changes and its source's.
  */

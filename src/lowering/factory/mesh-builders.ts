@@ -114,6 +114,39 @@ interface MeshBuilderAssertions {
     };
 }
 
+/** The C++ expressions of the streams a builder hands to its mesh. */
+interface MeshStreamsCpp {
+    readonly positions: string;
+    readonly normals: string;
+    readonly indices: string;
+    readonly uvs: string;
+}
+
+/** The fields of the `PinnedMeshData` most builders fill. */
+const pinnedMeshDataStreams: MeshStreamsCpp = {
+    positions: "data.positions",
+    normals: "data.normals",
+    indices: "data.indices",
+    uvs: "data.uvs",
+};
+
+/** The statement that ends a builder: the mesh of its streams. */
+function meshFromDataCpp(
+    nameCpp: string,
+    streams: MeshStreamsCpp = pinnedMeshDataStreams,
+): string {
+    return `    return create_mesh_from_data(
+        engine,
+        ${nameCpp},
+        ${streams.positions},
+        ${streams.normals},
+        ${streams.indices},
+        ${streams.uvs},
+        {},
+        {},
+        {});`;
+}
+
 /**
  * The mesh-builder half of the factory unit: the pinned CreateBox /
  * CreateGround / CreateSphere / CreateTorus / CreateCylinder family and
@@ -124,6 +157,17 @@ interface MeshBuilderAssertions {
  */
 export class MeshBuilderLowerer {
     public constructor(protected readonly context: LoweringContext) {}
+
+    /** `meshFromDataCpp` under the name the pinned factory gives its mesh. */
+    private pinnedFactoryMeshCpp(
+        factory: string,
+        streams?: MeshStreamsCpp,
+    ): string {
+        return meshFromDataCpp(
+            `"${this.context.pinnedFactoryMeshName(factory)}"`,
+            streams,
+        );
+    }
 
     /**
      * @param features - what the scene reached. Every builder below is
@@ -341,16 +385,7 @@ ${polyhedronBuilderBody}
 MeshHandle create_polyhedron(Engine& engine, PolyhedronOptions options) {
     PinnedMeshData data =
         pinned_create_polyhedron_data(std::move(options));
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createPolyhedron")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createPolyhedron")}
 }
 `;
         // `len` and `sub`, the two vector helpers `createRibbonData`
@@ -748,16 +783,7 @@ ${discBuilderBody}
 
 MeshHandle create_disc(Engine& engine, DiscOptions options) {
     PinnedMeshData data = pinned_create_disc_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createDisc")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createDisc")}
 }
 `;
         return discFactory;
@@ -807,16 +833,7 @@ MeshData create_cylinder_data(CylinderOptions options) {
 
 MeshHandle create_cylinder(Engine& engine, CylinderOptions options) {
     PinnedMeshData data = pinned_create_cylinder_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createCylinder")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createCylinder")}
 }
 `;
         return cylinderFactory;
@@ -880,16 +897,7 @@ ${capsuleBuilderBody}
 
 MeshHandle create_capsule(Engine& engine, CapsuleOptions options) {
     PinnedMeshData data = pinned_create_capsule_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createCapsule")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createCapsule")}
 }
 `;
         return capsuleFactory;
@@ -1095,16 +1103,7 @@ MeshHandle create_ribbon_mesh(
     RibbonOptions options,
     std::string_view name) {
     PinnedMeshData data = pinned_create_ribbon_data(std::move(options));
-    return create_mesh_from_data(
-        engine,
-        std::string(name),
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${meshFromDataCpp("std::string(name)")}
 }
 
 MeshHandle create_ribbon(Engine& engine, RibbonOptions options) {
@@ -1300,16 +1299,7 @@ ${torusKnotBuilderBody}
 
 MeshHandle create_torus_knot(Engine& engine, TorusKnotOptions options) {
     PinnedMeshData data = pinned_create_torus_knot_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createTorusKnot")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createTorusKnot")}
 }
 `;
         return torusKnotFactory;
@@ -1701,16 +1691,7 @@ ${boxDataFactory}
 MeshHandle create_box(Engine& engine, BoxOptions options) {
     const MeshData data =
         create_box_data(options.width, options.height, options.depth);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createBox")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createBox")}
 }
 
 `;
@@ -1729,16 +1710,7 @@ ${groundBuilderBody}
 MeshHandle create_ground(Engine& engine, GroundOptions options) {
     const PinnedMeshData data =
         pinned_create_flat_ground_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createGround")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createGround")}
 }
 
 ${
@@ -1778,16 +1750,7 @@ MeshHandle create_ground_from_height_map(
         static_cast<double>(options.subdivisions),
         min_height,
         max_height);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createGroundFromHeightMap")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createGroundFromHeightMap")}
 }
 `
 }
@@ -1802,16 +1765,7 @@ MeshHandle create_ground_from_height_map(
     const double width = options.width;
     const double height = options.height;
 ${planeData.halfExtents}
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createPlane")}",
-        ${planeData.positions},
-        ${planeData.normals},
-        ${planeData.indices},
-        ${planeData.uvs},
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createPlane", planeData)}
 }
 
 static PinnedMeshData pinned_create_sphere_data(
@@ -1825,16 +1779,7 @@ MeshData create_sphere_data(SphereOptions options) {
 
 MeshHandle create_sphere(Engine& engine, SphereOptions options) {
     const PinnedMeshData data = pinned_create_sphere_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createSphere")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createSphere")}
 }
 
 `;
@@ -1996,16 +1941,7 @@ ${torusBuilderBody}
 
 MeshHandle create_torus(Engine& engine, TorusOptions options) {
     const PinnedMeshData data = pinned_create_torus_data(options);
-    return create_mesh_from_data(
-        engine,
-        "${this.context.pinnedFactoryMeshName("createTorus")}",
-        data.positions,
-        data.normals,
-        data.indices,
-        data.uvs,
-        {},
-        {},
-        {});
+${this.pinnedFactoryMeshCpp("createTorus")}
 }
 `
         : ""
