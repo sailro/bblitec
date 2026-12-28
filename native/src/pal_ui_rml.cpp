@@ -464,8 +464,9 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 bool effective_pe = true;
             };
             const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
-                                  bool is_root,
-                                  std::vector<HitCandidate>& escaped_negative) -> Rml::Element* {
+                                  std::vector<HitCandidate>* escaped_negative) -> Rml::Element* {
+                // The root alone has no ancestor to hand its negative children to.
+                const bool is_root = !escaped_negative;
                 const auto& style = el->GetComputedValues();
                 if (style.display() == Rml::Style::Display::None)
                     return nullptr;
@@ -497,7 +498,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     std::vector<HitCandidate> local_negative;
                     auto& negative_sink = is_root || ui_element_creates_stacking_context(*el)
                                               ? local_negative
-                                              : escaped_negative;
+                                              : *escaped_negative;
                     std::vector<HitCandidate> children;
                     children.reserve(static_cast<std::size_t>(count));
                     for (int i = 0; i < count; ++i) {
@@ -523,7 +524,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                             continue;
                         }
                         if (Rml::Element* hit =
-                                self(self, candidate.element, effective_pe, false, negative_sink))
+                                self(self, candidate.element, effective_pe, &negative_sink))
                             return hit;
                     }
                     std::stable_sort(local_negative.begin(), local_negative.end(),
@@ -532,9 +533,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                      });
                     for (const auto& candidate : local_negative) {
                         std::vector<HitCandidate> unused_negative;
-                        if (Rml::Element* hit =
-                                self(self, candidate.element, candidate.effective_pe, false,
-                                     unused_negative))
+                        if (Rml::Element* hit = self(self, candidate.element,
+                                                     candidate.effective_pe, &unused_negative))
                             return hit;
                     }
                 }
@@ -543,9 +543,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     return el;
                 return nullptr;
             };
-            std::vector<HitCandidate> root_negative;
-            Rml::Element* hit =
-                document ? walk(walk, document, true, true, root_negative) : nullptr;
+            Rml::Element* hit = document ? walk(walk, document, true, nullptr) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();

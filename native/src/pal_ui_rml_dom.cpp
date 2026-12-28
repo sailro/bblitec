@@ -1476,8 +1476,7 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         load_written_source(engine, element, name);
         return;
     }
-    static const bool trace = pal::environment_variable("BBLITE_RUNTIME_TRACE") == "1";
-    if (trace && record.tag == "canvas" && name.starts_with("data-")) {
+    if (record.tag == "canvas" && name.starts_with("data-") && pal::runtime_trace_enabled()) {
         std::string key;
         for (std::size_t index = 5; index < name.size(); ++index) {
             if (name[index] == '-' && index + 1 < name.size() && name[index + 1] >= 'a' &&
@@ -2193,6 +2192,18 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_
     ui_scroll_into_view(engine, element, request);
 }
 
+/** A details' first summary, which takes focus and opens it. */
+static bool ui_opens_details(Engine& engine, UiElementHandle element) {
+    const UiElementRecord& record = ui_element(engine, element);
+    if (record.tag != "summary" || record.parent.value == invalid_handle ||
+        ui_element(engine, record.parent).tag != "details")
+        return false;
+    const auto& siblings = ui_element(engine, record.parent).children;
+    return *std::find_if(siblings.begin(), siblings.end(), [&](UiElementHandle child) {
+        return ui_element(engine, child).tag == "summary";
+    }) == element;
+}
+
 double ui_tab_index(Engine& engine, UiElementHandle element) {
     const UiElementRecord& record = ui_element(engine, element);
     // The canvas keeps the SDL surface's focus order.
@@ -2205,17 +2216,7 @@ double ui_tab_index(Engine& engine, UiElementHandle element) {
     if (!record.svg_namespace &&
         std::find(std::begin(controls), std::end(controls), record.tag) != std::end(controls))
         return 0;
-    // A summary is focusable as its details' first summary.
-    if (record.tag == "summary" && record.parent.value != invalid_handle &&
-        ui_element(engine, record.parent).tag == "details") {
-        const auto& siblings = ui_element(engine, record.parent).children;
-        const auto first = std::find_if(siblings.begin(), siblings.end(), [&](auto child) {
-            return ui_element(engine, child).tag == "summary";
-        });
-        if (first != siblings.end() && *first == element)
-            return 0;
-    }
-    return -1;
+    return ui_opens_details(engine, element) ? 0 : -1;
 }
 
 void ui_set_tab_index(Engine& engine, UiElementHandle element, double value) {
@@ -2317,17 +2318,10 @@ bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bo
     }
     for (const auto& callback : callbacks)
         callback();
-    const auto parent = ui_element(engine, element).parent;
-    if (ui_element(engine, element).tag == "summary" && parent.value != invalid_handle &&
-        ui_element(engine, parent).tag == "details") {
-        const auto& children = ui_element(engine, parent).children;
-        const auto first_summary = std::find_if(children.begin(), children.end(), [&](auto child) {
-            return ui_element(engine, child).tag == "summary";
-        });
-        if (first_summary != children.end() && *first_summary == element) {
-            ui_set_boolean_attribute(engine, parent, "open",
-                                     !ui_has_attribute(engine, parent, "open"));
-        }
+    if (ui_opens_details(engine, element)) {
+        const auto details = ui_element(engine, element).parent;
+        ui_set_boolean_attribute(engine, details, "open",
+                                 !ui_has_attribute(engine, details, "open"));
     }
     // Default actions carry the stable handle because opening a dialog can
     // synchronously release pointer lock and run callbacks that grow this arena.

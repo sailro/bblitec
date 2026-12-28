@@ -1226,15 +1226,6 @@ inline bool sync_engine_canvas_size(SDL_Window* window, Engine& engine) {
 #endif
 }
 
-/** Translate SDL's button masks to PointerEvent.buttons. */
-inline double dom_mouse_buttons(SDL_MouseButtonFlags pressed) {
-    return ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
-           ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
-           ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
-           ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
-           ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0);
-}
-
 inline PlatformMouseEvent platform_mouse_button(const SDL_MouseButtonEvent& button,
                                                 SDL_MouseButtonFlags pressed, double scale) {
     return {.button = static_cast<double>(button.button - 1),

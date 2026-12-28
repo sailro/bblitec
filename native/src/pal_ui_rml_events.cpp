@@ -129,11 +129,7 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
             .button = source_button == 1   ? 2.0
                       : source_button == 2 ? 1.0
                                            : static_cast<double>(source_button),
-            .buttons = ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0),
+            .buttons = dom_mouse_buttons(pressed),
             .client_x = client("mouse_x", fallback_x),
             .client_y = client("mouse_y", fallback_y),
         };

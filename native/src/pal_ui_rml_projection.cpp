@@ -4193,11 +4193,8 @@ void UiRmlRuntime::sync_client_rects(bool all_elements,
             projected.svg_rect_drawing_revision == projected.svg_drawing_revision &&
             projected.svg_rect_origin == entry.origin && projected.svg_rect_size == entry.size &&
             projected.svg_rect_dpi == entry.dpi && !entry.has_transform;
-        if (!entry.skip_unchanged) {
-            entry.viewport =
-                pal::ui_svg_viewport(projected.svg_view_box, entry.size.x, entry.size.y, entry.dpi,
-                                     pal::ui_svg_aspect_ratio(ui_element(engine, *root)));
-        }
+        if (!entry.skip_unchanged)
+            entry.viewport = svg_viewport(*root, entry.origin);
         auto [inserted, _] = svg_root_cache.emplace(root->value, entry);
         return &inserted->second;
     };
