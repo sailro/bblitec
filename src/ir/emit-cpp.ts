@@ -11642,7 +11642,8 @@ class ProgramEmitter {
      * `try`: a source `catch` binds `bbl::ir::caught`, which lets what is no
      * JavaScript exception through; a `finally` block runs after the guarded
      * part however it ends, then rethrows what it caught or goes on with the
-     * return, break or continue its frame holds.
+     * return, break or continue its frame holds; a terminated realm drops
+     * the activation without it.
      */
     private tryStatement(
         statement: IrStatement & { kind: "try" },
@@ -11660,9 +11661,14 @@ class ProgramEmitter {
                 `${indentUnit}${into} = std::current_exception();`,
                 "}",
             ];
+            const catchCompletion = (into: string): string[] => [
+                "} catch (const bbl::pal::WorkerTerminated&) {",
+                `${indentUnit}throw;`,
+                ...catchInto(into),
+            ];
             if (!statement.handler)
                 return pending
-                    ? ["try {", ...indent(body), ...catchInto(pending)]
+                    ? ["try {", ...indent(body), ...catchCompletion(pending)]
                     : body;
             const thrown = this.temporary();
             const caught = `bbl::ir::caught(${thrown})`;
@@ -11689,7 +11695,11 @@ class ProgramEmitter {
                 `if (${thrown}) {`,
                 ...indent(
                     pending
-                        ? ["try {", ...indent(handler), ...catchInto(pending)]
+                        ? [
+                              "try {",
+                              ...indent(handler),
+                              ...catchCompletion(pending),
+                          ]
                         : handler,
                 ),
                 "}",

@@ -7527,7 +7527,7 @@ public:
      * throw. The emitter calls it where a yield can close the loop.
      */
     void leave(const std::exception_ptr& pending) {
-        if (!open())
+        if (!open() || dropping_activations)
             return;
         done_ = true;
         try {

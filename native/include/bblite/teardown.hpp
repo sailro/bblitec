@@ -38,9 +38,10 @@ template <typename Step> void run_teardown(const char* site, Step&& step) noexce
 }
 
 /**
- * Held while suspended activations are destroyed instead of run to their
- * end: JavaScript drops such a frame, so an iteration left in one does not
- * close its iterator (`js::close_iterator`).
+ * Held while activations are destroyed instead of run to their end, a
+ * suspended one or those a terminated realm unwinds
+ * (`EventLoop::checkpoint`): JavaScript drops such a frame, so an iteration
+ * left in one does not close its iterator (`js::close_iterator`).
  */
 inline thread_local bool dropping_activations = false;
 struct ActivationDrop {

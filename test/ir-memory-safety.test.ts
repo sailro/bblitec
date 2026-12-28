@@ -101,6 +101,45 @@ console.log(b);
     });
 });
 
+test("a terminated realm unwinds its program without running finally blocks or closing iterators", (t) => {
+    const { cpp } = compileIrSource(
+        `
+function* steps() { try { yield 1; yield 2; } finally { console.log("closed"); } }
+const custom: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { console.log("returned"); return { value: 0, done: true }; } }; } };
+const work = (): void => { console.log("work"); queueMicrotask(() => {}); console.log("ran on"); };
+function attempt(run: () => void): void { try { run(); } catch (error) { console.log("caught", error); } finally { console.log("finally"); } }
+attempt(() => { for (const _step of steps()) for (const _value of custom) work(); });
+`,
+        { fileName: "terminated-realm.ts" },
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    // The program runs in a realm already told to end: it unwinds at the
+    // first host call that checks.
+    const main = "int main() { return bbl::ir::run(&bbl_program::entry); }";
+    assert.ok(cpp.includes(main));
+    runGeneratedProgram(
+        tools,
+        "ir-memory-safety/terminated-realm",
+        cpp.replace(
+            main,
+            `int main() {
+    const bbl::js::RealmScope realm;
+    bbl::pal::EventLoop loop;
+    loop.run([&] {
+        loop.inbox()->terminate();
+        bbl_program::entry();
+    });
+    return 0;
+}`,
+        ),
+        { expectedOutput: "work\n", flags: [...OBSERVE_CONSOLE_FLAGS] },
+    );
+});
+
 test("native/CMakePresets.json defines ASan+UBSan, TSan and Windows ASan presets", () => {
     const presets = JSON.parse(
         readFileSync(resolve("native/CMakePresets.json"), "utf8"),
