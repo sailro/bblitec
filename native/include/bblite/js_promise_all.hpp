@@ -81,13 +81,6 @@ Promise<std::tuple<T...>> promise_all_tuple(const std::tuple<Promise<T>...>& inp
         std::index_sequence_for<T...>{});
 }
 
-template <typename... T, typename... Fulfilled, typename... Rejected>
-auto promise_all_settled_tuple(const std::tuple<Promise<T>...>& inputs,
-                               const std::tuple<Fulfilled...>& fulfilled,
-                               const std::tuple<Rejected...>& rejected) {
-    return promise_detail::all_tuple(inputs, fulfilled, rejected, std::index_sequence_for<T...>{});
-}
-
 namespace promise_detail {
 
 /** What an aggregate array holds for one fulfillment: a void fulfillment is undefined. */
@@ -192,13 +185,6 @@ template <typename T> void observe_race(const Promise<T>& input, const Promise<T
                   }));
 }
 
-template <typename T, typename... Inputs>
-Promise<T> promise_race_tuple(const std::tuple<Inputs...>& inputs) {
-    Promise<T> result;
-    std::apply([&](const auto&... input) { (observe_race(input, result), ...); }, inputs);
-    return result;
-}
-
 template <typename Iterable, typename Resolve>
 auto promise_race(const Iterable& inputs, Resolve resolve) {
     using Input = std::remove_cvref_t<decltype(*inputs.begin())>;
@@ -222,91 +208,6 @@ template <typename T> Promise<T> promise_race(const Array<Promise<T>>& inputs) {
 
 template <typename T> Promise<T> promise_race(const Array<T>& inputs) {
     return promise_race(inputs, [](const T& input) { return Promise<T>::resolved(input); });
-}
-
-namespace promise_detail {
-
-template <typename T> struct AnyState {
-    Promise<T> result;
-    std::vector<std::exception_ptr> errors;
-    std::size_t remaining;
-    explicit AnyState(std::size_t count) : errors(count), remaining(count) {}
-    void gc_trace(const TraceVisitor& visitor) const { visitor(result); }
-    /** Every input rejected: an AggregateError of their reasons in input order. */
-    void rejected(std::size_t index, std::exception_ptr error) {
-        errors[index] = error;
-        finish_one();
-    }
-    void finish_one() {
-        if (--remaining == 0)
-            result.reject(
-                std::make_exception_ptr(AggregateError(errors, "All promises were rejected")));
-    }
-};
-
-template <typename T, typename State>
-void observe_any(const Promise<T>& input, const State& state, std::size_t index) {
-    input.observe(
-        make_closure(std::tuple{state},
-                     [](auto& environment, const T& value) {
-                         std::get<0>(environment)->result.resolve(value);
-                     }),
-        make_closure(std::tuple{state, index}, [](auto& environment, std::exception_ptr error) {
-            auto& [retained, position] = environment;
-            retained->rejected(position, error);
-        }));
-}
-
-} // namespace promise_detail
-
-/** The first fulfillment wins; an empty input or one whose inputs all reject rejects. */
-template <typename T, typename... Inputs>
-Promise<T> promise_any_tuple(const std::tuple<Inputs...>& inputs) {
-    auto state = make_gc_shared<promise_detail::AnyState<T>>(sizeof...(Inputs));
-    if constexpr (sizeof...(Inputs) == 0)
-        state->result.reject(
-            std::make_exception_ptr(AggregateError({}, "All promises were rejected")));
-    else
-        std::apply(
-            [&](const auto&... input) {
-                std::size_t index = 0;
-                (promise_detail::observe_any(input, state, index++), ...);
-            },
-            inputs);
-    return state->result;
-}
-
-template <typename Iterable, typename Resolve>
-auto promise_any(const Iterable& inputs, Resolve resolve) {
-    using Input = std::remove_cvref_t<decltype(*inputs.begin())>;
-    using T = promise_detail::ResultType<
-        std::remove_cvref_t<std::invoke_result_t<Resolve&, const Input&>>>;
-    auto state = make_gc_shared<promise_detail::AnyState<T>>(0);
-    state->remaining = 1;
-    try {
-        if constexpr (requires { inputs.size(); })
-            state->errors.reserve(inputs.size());
-        for (const auto& input : inputs) {
-            const auto index = state->errors.size();
-            state->errors.emplace_back();
-            ++state->remaining;
-            promise_detail::observe_any(resolve(input), state, index);
-        }
-        state->finish_one();
-    } catch (const pal::WorkerTerminated&) {
-        throw;
-    } catch (...) {
-        state->result.reject(std::current_exception());
-    }
-    return state->result;
-}
-
-template <typename T> Promise<T> promise_any(const Array<Promise<T>>& inputs) {
-    return promise_any(inputs, std::identity{});
-}
-
-template <typename T> Promise<T> promise_any(const Array<T>& inputs) {
-    return promise_any(inputs, [](const T& input) { return Promise<T>::resolved(input); });
 }
 
 } // namespace bbl::js
