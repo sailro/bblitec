@@ -4025,6 +4025,29 @@ test("an option the run leaves undefined takes the pin's default", (t) => {
     );
 });
 
+test("a custom post-process task refuses an option its native pass lacks", () => {
+    const task = (options: string) =>
+        compileIrSource(
+            engineProgram(
+                `    const target = (samples: number) => createRenderTarget({ format: "rgba8unorm", samples, size: { width: 64, height: 64 } });
+    addTask(scene, createCustomPostProcessTask({ sourceTexture: target(1), targetTexture: target(1), fragmentWGSL: "fn applyPostProcess(color: vec4f, uv: vec2f) -> vec4f { return color; }", ${options} }, engine, scene));`,
+                {
+                    imports: [
+                        "addTask",
+                        "createCustomPostProcessTask",
+                        "createRenderTarget",
+                    ],
+                },
+            ),
+            { fileName: "custom-post-process.ts" },
+        );
+    assert.throws(
+        () => task("resolveTexture: target(1)"),
+        /createCustomPostProcessTask option 'resolveTexture' requires a native post-process resolve attachment/,
+    );
+    task("resolveTexture: null");
+});
+
 test("an engine record read whole is the record's own object, or a frozen copy of its numbers", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(

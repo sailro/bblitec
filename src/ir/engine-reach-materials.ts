@@ -64,6 +64,7 @@ import {
 } from "../compiler/intrinsics/material-options.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
 import {
+    descriptorOptions,
     decidePostProcessComposite,
     decidePostProcessTask,
     type TaskDescriptor,
@@ -2979,6 +2980,26 @@ export function postProcessCall(
     };
 }
 
+/** The options `customPostProcessCall` reads; `descriptorOptions` refuses any other. */
+const CUSTOM_POST_PROCESS_OPTIONS: ReadonlySet<string> = new Set([
+    "name",
+    "sourceTexture",
+    "sourceSamplingMode",
+    "targetTexture",
+    "alphaMode",
+    "viewport",
+    "clear",
+    "fragmentWGSL",
+    "uniformWGSL",
+    "uniformByteLength",
+    "writeUniforms",
+    "extraTextureWGSL",
+    "extraTextures",
+    "vertexOutputWGSL",
+    "vertexMainWGSL",
+    "fragmentWrapperWGSL",
+]);
+
 /**
  * `createCustomPostProcessTask(config, engine, scene?)`: records a custom
  * post-process pass whose WGSL is composed by the pinned `post-process-task.js`
@@ -2998,6 +3019,11 @@ export function customPostProcessCall(
     reachFeature(state, "renderer:post-process", call.node);
     const descriptor = reachedTaskDescriptor(options, (value, enumName) =>
         pinnedEnumArgument(state, value, enumName),
+    );
+    descriptorOptions(
+        descriptor,
+        { module: "src/post-process/custom.ts", factory: name },
+        CUSTOM_POST_PROCESS_OPTIONS,
     );
     const sourceField = objectField(options, "sourceTexture");
     if (!sourceField) refuse(call.node, `${name} requires sourceTexture.`);
