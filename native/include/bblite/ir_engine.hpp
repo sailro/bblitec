@@ -49,6 +49,15 @@ namespace bbl {
  * scene's own `camera` store, not its node list.
  */
 inline void add_to_scene(Scene&, CameraHandle) {}
+
+/** `canvas.focus()`: a focused element that keeps its focus keeps the canvas from it. */
+inline void focus_canvas(Engine& engine) {
+#if BBLITE_HAS_UI
+    if (!ui_clear_focus(engine))
+        return;
+#endif
+    engine.canvas_focused = true;
+}
 } // namespace bbl
 
 namespace bbl::ir {

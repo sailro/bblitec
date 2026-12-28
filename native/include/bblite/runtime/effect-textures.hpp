@@ -1,8 +1,6 @@
 #pragma once
 // Included within namespace bbl by runtime.hpp, after the effect records.
 
-#include <bblite/features/shadows_csm.hpp>
-
 /**
  * `setEffectTexture`'s slot, emptied of the source it held, for a source its
  * binding layout admits: a depth layout takes a depth source, and the view
@@ -48,7 +46,6 @@ inline void set_effect_texture(Engine& engine, EffectWrapperHandle effect,
         .render_texture = texture;
 }
 
-#if BBLITE_SHADOWS_CSM
 /** `setEffectTexture` with a CSM receiver texture, whose native value is its generator. */
 inline void set_effect_csm_texture(Engine& engine, EffectWrapperHandle effect,
                                    const EffectBindingKey& key, ShadowGeneratorHandle generator) {
@@ -57,7 +54,6 @@ inline void set_effect_csm_texture(Engine& engine, EffectWrapperHandle effect,
                        EffectViewDimension::texture_2d_array)
         .csm_texture = generator;
 }
-#endif
 
 /** A texture that passed through plain data, by the source its facade keeps. */
 inline void set_effect_texture(Engine& engine, EffectWrapperHandle effect,
@@ -66,10 +62,8 @@ inline void set_effect_texture(Engine& engine, EffectWrapperHandle effect,
         return set_effect_texture(engine, effect, key, *target);
     if (const auto* solid = stored_solid_texture(texture))
         return set_effect_texture(engine, effect, key, *solid);
-#if BBLITE_SHADOWS_CSM
     if (const auto* csm = stored_csm_receiver_texture(texture))
         return set_effect_csm_texture(engine, effect, key, *csm);
-#endif
     const auto* pixels = std::get_if<PixelsTexture>(&texture);
     if (!pixels)
         throw std::runtime_error("Effect file-texture bindings are not represented.");
