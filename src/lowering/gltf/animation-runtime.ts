@@ -1,9 +1,14 @@
 import ts from "typescript";
-import { sharedPinnedContext } from "../context.js";
+import type { LoweringContext } from "../context.js";
 import { lowerPinnedFunction } from "../pinned-function-lowerer.js";
 
 import type { GltfLoaderOptions } from "./loader.js";
 import { recordAt } from "../../compiler/record-access.js";
+
+export interface GltfAnimatedLight {
+    helper: string;
+    forward: string;
+}
 
 /**
  * An animated KHR_lights_punctual light, as the pin builds it: the light is
@@ -13,11 +18,9 @@ import { recordAt } from "../../compiler/record-access.js";
  * its direction is `writeWorldLightDirection` over that world. The helper and
  * the local forward come from the pin.
  */
-export function gltfAnimatedLightCpp(): {
-    helper: string;
-    forward: string;
-} {
-    const context = sharedPinnedContext();
+export function gltfAnimatedLightCpp(
+    context: LoweringContext,
+): GltfAnimatedLight {
     const helper = lowerPinnedFunction(
         context,
         "src/light/light-base.ts",
@@ -187,7 +190,7 @@ Matrix gltf_animation_matrix(const GltfAnimationFloats& values,std::size_t index
 export function gltfAnimationPoseTransportCpp(
     options: GltfLoaderOptions,
     cameraRefresh: string,
-    light?: ReturnType<typeof gltfAnimatedLightCpp>,
+    light?: GltfAnimatedLight,
 ): string {
     // Under node transforms each record hangs under its node's scene node and
     // a channel writes that scene node, so the engine composes every world a

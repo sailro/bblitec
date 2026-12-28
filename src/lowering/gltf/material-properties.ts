@@ -290,6 +290,7 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 module: registryModule,
                 name,
                 cpp: name,
+                sourceSymbol: "_features",
                 constants,
                 ...(ts.isArrowFunction(expression)
                     ? gltfMaterialBody(context, expression)

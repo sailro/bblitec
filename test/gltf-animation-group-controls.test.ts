@@ -114,3 +114,49 @@ test("the weighted mixer uses source channels and global manager membership", ()
     const plain = lowerer.lowerLoaderAdapter();
     assert.doesNotMatch(plain.source, /gltf_update_weighted_animation_passes/);
 });
+
+test("the loader cites exactly the pinned symbols its source comments name", () => {
+    const context = new LoweringContext();
+    const loader = (
+        options: Parameters<GltfLowerer["lowerLoaderAdapter"]>[0],
+    ): string[] => {
+        const { source, cited } = new GltfLowerer(context).lowerLoaderAdapter(
+            options,
+        );
+        const symbols = cited!.map(
+            ({ modulePath, symbolName }) => `${modulePath}#${symbolName}`,
+        );
+        for (const { modulePath, symbolName } of cited!)
+            assert.ok(
+                source.includes(
+                    context
+                        .provenance(modulePath, symbolName)
+                        .replace(/\.$/, ""),
+                ),
+                `${modulePath}#${symbolName} is cited by no comment`,
+            );
+        const lead = context.provenance("", "").split(" #")[0]!;
+        for (const [, comment] of source.matchAll(/\/\/ (Generated from .*)/g))
+            assert.ok(
+                symbols.some((symbol) =>
+                    comment!.startsWith(`${lead} ${symbol}`),
+                ),
+                `'${comment}' is not cited`,
+            );
+        return symbols;
+    };
+    const mask = "src/animation/animation-group-mask.ts#resolveAnimationMask";
+    assert.ok(!loader({}).includes(mask));
+    assert.ok(
+        loader({
+            animationBlending: true,
+            animationMask: true,
+            animationPointer: true,
+            animationPointerMaterials: true,
+            boneControl: true,
+            materialVariants: true,
+            punctualLights: true,
+            vat: true,
+        }).includes(mask),
+    );
+});

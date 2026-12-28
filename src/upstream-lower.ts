@@ -2449,10 +2449,14 @@ ${lowerThinInstanceSync(context)}
         if (relativeHeader && lowered.header) {
             this.tree.write(relativeHeader, lowered.header);
         }
-        generated.push({
-            modulePath: lowered.modulePath,
-            symbolName: lowered.symbolName,
-        });
+        generated.push(
+            ...(lowered.cited ?? [
+                {
+                    modulePath: lowered.modulePath,
+                    symbolName: lowered.symbolName,
+                },
+            ]),
+        );
     }
 
     /** Whether the generated-source table reaches one unit. */
@@ -2757,122 +2761,6 @@ ${lowerThinInstanceSync(context)}
                         : {}),
                 }),
                 generated,
-            );
-            generated.push({
-                modulePath: "src/loader-gltf/gltf-sampler-desc.ts",
-                symbolName: "gltfTexSamplerDesc",
-            });
-            generated.push(
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "normalizeQuat4",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "quatSlerp",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "evaluateSampler",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-quantization.ts",
-                    symbolName: "readComponent",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-color-normalize.ts",
-                    symbolName: "normalizeColorToVec4",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "polynomialToPreScaledHarmonics",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-dielectric.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-iridescence.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/math/multiply-mat4-into-buffer.ts",
-                    symbolName: "multiplyMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/math/compose-mat4-into-buffer.ts",
-                    symbolName: "composeMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "GLTF_ROOT",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "irradianceCoefficientsToPolynomial",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "envYawFromQuaternion",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "generateBrdfLut",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-feature-lights-punctual.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/light/spot-light.ts",
-                    symbolName: "createSpotLight",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "computeNodeWorldMatrix",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-material.ts",
-                    symbolName: "assembleMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-pbr-builder.ts",
-                    symbolName:
-                        "uploadBaseColorFactorTexture,uploadOrmFactorTexture",
-                },
-                {
-                    modulePath: "src/math/color.ts",
-                    symbolName: "linearToSrgbByte",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-uv-transform.ts",
-                    symbolName: "wrapTexture",
-                },
-                {
-                    modulePath:
-                        "src/material/pbr/fragments/uv-transform-fragment.ts",
-                    symbolName: "writeOne",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-clearcoat.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-sheen.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-emissive-strength.ts",
-                    symbolName: "applyMaterial",
-                },
             );
         }
         if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {

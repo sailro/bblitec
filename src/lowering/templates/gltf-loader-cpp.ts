@@ -15,7 +15,7 @@ import {
     gltfAnimationMatrixTransportCpp,
     gltfAnimationPoseTransportCpp,
     gltfAnimationLoadingCpp,
-    gltfAnimatedLightCpp,
+    type GltfAnimatedLight,
 } from "../gltf/animation-runtime.js";
 import { gltfIblBrdfLutCpp, gltfIblPreparationCpp } from "../gltf/ibl.js";
 import { recordAt } from "../../compiler/record-access.js";
@@ -96,6 +96,11 @@ interface GltfLoaderLoweredSegments extends GltfDocumentLoweredSegments {
      */
     boneControlLoading: string;
     boneControlEntryPoints: string;
+    /**
+     * What refreshes the punctual lights of animated nodes. Absent under node
+     * transforms, where the mesh plan refuses a light on an animated node.
+     */
+    animatedLight: GltfAnimatedLight | undefined;
 }
 
 /**
@@ -220,7 +225,6 @@ export function gltfLoaderCpp(
         nodeVisibility = false,
         interactivity = false,
         animationPointer = false,
-        punctualLights = false,
         animationPointerMaterials = false,
         materialVariants = false,
         gltfCameras = false,
@@ -228,9 +232,7 @@ export function gltfLoaderCpp(
         compressedImages = false,
         containerProfiles,
     } = options;
-    // The mesh plan refuses a light on an animated node under node transforms.
-    const animatedLight =
-        punctualLights && !nodeTransforms ? gltfAnimatedLightCpp() : undefined;
+    const { animatedLight } = lowered;
 
     const load = outlineLoweredBody("load_gltf", provenance, [
         `    ts::ArrayBuffer& buffer = file.buffer;
