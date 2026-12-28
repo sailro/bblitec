@@ -59,6 +59,11 @@ export function gltfFeatureRegistry(context: LoweringContext): {
             ts.isStringLiteralLike(imports[0]!.arguments[0]!)
         ) {
             importPath = imports[0]!.arguments[0].text;
+            context.assertExpressionShape(
+                load,
+                `() => import(${JSON.stringify(importPath)})`,
+                "glTF feature loader",
+            );
         } else if (imports.length === 2) {
             context.assertExpressionShape(
                 load,
