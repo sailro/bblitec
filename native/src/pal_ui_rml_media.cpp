@@ -71,14 +71,11 @@ struct ImageSourceBytes {
  * asset path, on the realm's thread: the packaged responses are the realm's.
  */
 ImageSourceBytes locate_image_source(const std::string& source) {
-    if (source.starts_with("data:")) {
-        const auto comma = source.find(',');
-        if (comma == std::string::npos)
-            throw std::runtime_error("Invalid data: image URL.");
-        const std::string_view header(source.data(), comma);
-        if (header.find(";base64") != std::string_view::npos)
-            return {js::base64_to_bytes(std::string_view(source).substr(comma + 1)), {}};
-        throw std::runtime_error("Non-base64 data: image URL is unsupported.");
+    if (js::is_data_url(source)) {
+        const auto data = js::parse_base64_data_url(source);
+        if (!data)
+            throw std::runtime_error("A data: image URL that is not base64 is unsupported.");
+        return {js::base64_to_bytes(data->base64), {}};
     }
     if (auto packaged = pal::packaged_response(source); packaged && !packaged->path.empty())
         return {{}, std::move(packaged->path)};

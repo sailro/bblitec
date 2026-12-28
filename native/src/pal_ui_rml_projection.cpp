@@ -30,14 +30,11 @@ std::string inline_svg_images(std::string markup) {
         const auto parsed = pal::ui_parse_svg_image_href(raw_href);
         if (!parsed)
             throw std::runtime_error("A packaged SVG image is a PNG or JPEG: " + raw_href);
-        std::string replacement;
-        if (parsed->is_data_url) {
-            replacement = " href=\"" + raw_href + "\"";
-        } else {
-            const auto bytes = svg_image_bytes(raw_href, *parsed);
-            replacement = std::string(" href=\"data:") + parsed->mime + ";base64," +
-                          js::bytes_to_base64(bytes) + "\"";
-        }
+        const std::string replacement =
+            std::string(" href=\"data:") + parsed->mime + ";base64," +
+            (parsed->base64 ? *parsed->base64
+                            : js::bytes_to_base64(svg_image_bytes(raw_href, *parsed))) +
+            "\"";
         markup.replace(at, end + 1 - at, replacement);
         at += replacement.size();
     }
@@ -1679,9 +1676,8 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
             const auto parsed = ui_parse_svg_image_href(href);
             if (!parsed)
                 throw std::runtime_error("Invalid retained SVG image URL.");
-            return parsed->is_data_url
-                       ? js::base64_to_bytes(std::string_view(href).substr(href.find(',') + 1))
-                       : svg_image_bytes(href, *parsed);
+            return parsed->base64 ? js::base64_to_bytes(*parsed->base64)
+                                  : svg_image_bytes(href, *parsed);
         });
     };
 #endif

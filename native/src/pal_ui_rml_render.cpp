@@ -893,42 +893,24 @@ static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rm
                                     std::vector<Rml::byte>& encoded, Rml::String& extension) {
     encoded.clear();
     extension.clear();
-    const std::string_view source_view(resolved_source);
-    std::size_t data_pos = std::string_view::npos;
-    if (ascii_istarts_with(source_view, "data:")) {
-        data_pos = 0;
-    } else {
-        for (std::size_t i = 0; i + 5 <= source_view.size(); ++i) {
-            if ((source_view[i] == 'd' || source_view[i] == 'D') &&
-                ascii_istarts_with(source_view.substr(i), "data:")) {
-                data_pos = i;
-                break;
-            }
-        }
-    }
-    if (data_pos != std::string_view::npos) {
-        const std::size_t comma = source_view.find(',', data_pos + 5);
-        if (comma == std::string_view::npos)
+    if (js::is_data_url(resolved_source)) {
+        const auto data = js::parse_base64_data_url(resolved_source);
+        if (!data)
             return false;
-        const std::string meta =
-            js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
-        if (!meta.ends_with(";base64"))
-            return false;
-        const std::string_view mime(meta.data(), meta.size() - 7);
-        if (mime == "image/png")
+        if (data->type == "image/png")
             extension = "png";
-        else if (mime == "image/jpeg" || mime == "image/jpg")
+        else if (data->type == "image/jpeg" || data->type == "image/jpg")
             extension = "jpg";
-        else if (mime == "image/webp")
+        else if (data->type == "image/webp")
             extension = "webp";
-        else if (mime == "image/gif")
+        else if (data->type == "image/gif")
             extension = "gif";
-        else if (mime == "image/svg+xml")
+        else if (data->type == "image/svg+xml")
             extension = "svg";
         else
             return false;
         try {
-            encoded = js::base64_to_bytes(source_view.substr(comma + 1));
+            encoded = js::base64_to_bytes(data->base64);
         } catch (const js::NamedError&) {
             return false;
         }

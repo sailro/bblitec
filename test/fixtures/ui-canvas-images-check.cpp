@@ -77,6 +77,7 @@ int main() try {
     const auto versioned = ui_create_element(engine, "img");
     const auto from_blob = ui_create_element(engine, "img");
     const auto revoked = ui_create_element(engine, "img");
+    const auto from_data = ui_create_element(engine, "img");
     const auto url = js::create_object_url(
         engine, js::Blob::from_bytes(pal::read_binary_file(asset_path("frame.png")), "image/png"));
     const auto src = js::object_url_string(url);
@@ -88,6 +89,11 @@ int main() try {
         ui_set_attribute(engine, broken, "src", "missing.png");
         ui_set_attribute(engine, from_blob, "src", src);
         ui_set_attribute(engine, versioned, "src", "/frame.png?v=2#top");
+        // The scheme, the type and `;base64` ignore case; parameters may precede the last.
+        const auto data_url =
+            "DATA:image/PNG;name=frame;BASE64," +
+            js::bytes_to_base64(pal::read_binary_file(asset_path("frame.png")));
+        ui_set_attribute(engine, from_data, "src", data_url);
         // An image still loading draws nothing.
         ui_canvas_draw_image(engine, canvas, image, 0, 0);
         check(ui_element(engine, canvas).canvas->draws.empty(), "a loading image draws nothing");
@@ -95,6 +101,8 @@ int main() try {
             check(ui_image_natural_width(engine, from_blob) == 4 &&
                       ui_image_natural_height(engine, from_blob) == 4,
                   "an object URL decodes as an image");
+            check(ui_image_natural_width(engine, from_data) == 4,
+                  "a data: URL decodes whatever its case and parameters");
             js::revoke_object_url(engine, url);
             ui_set_attribute(engine, revoked, "src", src);
             ui_canvas_draw_image(engine, canvas, from_blob, 0, 0);
