@@ -10,7 +10,7 @@ import {
     resolvedSymbol,
     type NamedMember,
 } from "./compiler/symbols.js";
-import { sourceLocation } from "./source-location.js";
+import { contractError } from "./source-location.js";
 import {
     isInstalledPackageFile,
     libraryTypingFile,
@@ -82,11 +82,6 @@ const OWN_SYMBOL_OPTIONS: ts.CompilerOptions = {
     noResolve: true,
     types: [],
 };
-
-function refuse(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
-}
 
 /** The declaration of the symbol a name resolves to, through its aliases. */
 function declarationThrough(
@@ -397,7 +392,10 @@ export class PinnedProgram implements PinnedNames {
                 this.program.getSourceFile(file.fileName) === file
             )
                 return this.checker;
-            refuse(node, "The node is not part of the typed pinned program.");
+            contractError(
+                node,
+                "The node is not part of the typed pinned program.",
+            );
         }
         let checker = this.rooted.get(file);
         if (!checker) {
@@ -659,7 +657,7 @@ class SingleFileNames implements PinnedNames {
         identifier: ts.Identifier,
     ): ts.Declaration | undefined {
         if (ts.getOriginalNode(identifier).getSourceFile() !== this.file) {
-            refuse(
+            contractError(
                 identifier,
                 "The name is not part of the file it is resolved in.",
             );

@@ -11,6 +11,7 @@ import {
     type MemberSpec,
     PinnedRecordModel,
     type RecordSpec,
+    ownRecord,
 } from "./pinned-record-lowerer.js";
 import {
     libraryRecordSchema,
@@ -109,13 +110,6 @@ const meshLoDSceneMembers: readonly (readonly [string, MemberSpec])[] = [
     ],
 ];
 
-/** A record emitted from its own declaration, under its pinned name. */
-const own = (
-    pinned: string,
-    reference: boolean,
-    views: readonly string[] = [],
-): RecordSpec => ({ pinned: [pinned, ...views], cpp: pinned, reference });
-
 /**
  * The library's own records, emitted from the pin's declarations: options
  * and inputs as values, the runtime state the pin mutates and shares by
@@ -123,53 +117,58 @@ const own = (
  */
 const libraryRecords: readonly RecordSpec[] = [
     // The public surface (mesh-lod.ts).
-    own("MeshLoDRequestOptions", false),
-    own("MeshLoDLoadOptions", false),
-    own("MeshLoDInstanceOptions", false),
+    ownRecord("MeshLoDRequestOptions", false),
+    ownRecord("MeshLoDLoadOptions", false),
+    ownRecord("MeshLoDInstanceOptions", false),
     // The live snapshot the asset and its runtime share.
-    own("MeshLoDDiagnostics", true, ["MeshLoDMutableDiagnostics"]),
-    own("MeshLoDAsset", true),
+    ownRecord("MeshLoDDiagnostics", true, {
+        views: ["MeshLoDMutableDiagnostics"],
+    }),
+    ownRecord("MeshLoDAsset", true),
     // The instance declares its own `visible`; GPU selection reads it as
     // its instance input, by identity.
-    librarySceneNode(own(NODE, true, ["MeshLoDGpuInstanceInput"]), ["visible"]),
+    librarySceneNode(
+        ownRecord(NODE, true, { views: ["MeshLoDGpuInstanceInput"] }),
+        ["visible"],
+    ),
     // The runtime (mesh-lod-runtime.ts).
-    own("MeshLoDEffectiveSettings", false),
-    own("MeshLoDAssetRuntime", true),
-    own("MeshLoDGpuState", true),
-    own("MeshLoDFrameSnapshot", true),
-    own("MeshLoDStreamSelectionStats", false),
-    own("MeshLoDFrameCoordinator", true),
+    ownRecord("MeshLoDEffectiveSettings", false),
+    ownRecord("MeshLoDAssetRuntime", true),
+    ownRecord("MeshLoDGpuState", true),
+    ownRecord("MeshLoDFrameSnapshot", true),
+    ownRecord("MeshLoDStreamSelectionStats", false),
+    ownRecord("MeshLoDFrameCoordinator", true),
     // Streaming (mesh-lod-scheduler.ts, mesh-lod-range-source.ts).
-    own("MeshLoDPageDemand", false),
-    own("MeshLoDPageRequest", true),
-    own("MeshLoDSchedulerTimers", false),
-    own("MeshLoDSchedulerCallbacks", false),
-    own("MeshLoDSchedulerConfig", false),
-    own("MeshLoDRequestScheduler", true),
+    ownRecord("MeshLoDPageDemand", false),
+    ownRecord("MeshLoDPageRequest", true),
+    ownRecord("MeshLoDSchedulerTimers", false),
+    ownRecord("MeshLoDSchedulerCallbacks", false),
+    ownRecord("MeshLoDSchedulerConfig", false),
+    ownRecord("MeshLoDRequestScheduler", true),
     {
         // The URL source reports its transfer through getters.
-        ...own("MeshLoDRangeSource", true),
+        ...ownRecord("MeshLoDRangeSource", true),
         accessors: new Set(["totalBytes", "completeBytes", "downloadedBytes"]),
     },
     // GPU selection (mesh-lod-selection-gpu.ts).
-    own("MeshLoDGpuSelectionParams", false),
-    own("MeshLoDGpuSelectionModelInput", false),
-    own("MeshLoDGpuSelectedPair", false),
-    own("MeshLoDGpuSelectionModelResult", true),
-    own("MeshLoDGpuExpansionInput", false),
-    own("MeshLoDGpuExpansionResult", true),
-    own("MeshLoDGpuAssetBuffers", true),
-    own("MeshLoDGpuInstanceState", true),
-    own("MeshLoDGpuReadback", true),
-    own("MeshLoDSelectionPipelines", true),
-    own("MeshLoDGpuBatchState", true),
-    own("MeshLoDReadbackSlot", true),
-    own("MeshLoDReadbackJob", true),
-    own("MeshLoDGpuFrameParams", false),
-    own("MeshLoDComputeStep", true),
-    own("MeshLoDBufferClear", false),
-    own("MeshLoDSelectionJob", true),
-    own("MeshLoDGpuSelectionHandles", true),
+    ownRecord("MeshLoDGpuSelectionParams", false),
+    ownRecord("MeshLoDGpuSelectionModelInput", false),
+    ownRecord("MeshLoDGpuSelectedPair", false),
+    ownRecord("MeshLoDGpuSelectionModelResult", true),
+    ownRecord("MeshLoDGpuExpansionInput", false),
+    ownRecord("MeshLoDGpuExpansionResult", true),
+    ownRecord("MeshLoDGpuAssetBuffers", true),
+    ownRecord("MeshLoDGpuInstanceState", true),
+    ownRecord("MeshLoDGpuReadback", true),
+    ownRecord("MeshLoDSelectionPipelines", true),
+    ownRecord("MeshLoDGpuBatchState", true),
+    ownRecord("MeshLoDReadbackSlot", true),
+    ownRecord("MeshLoDReadbackJob", true),
+    ownRecord("MeshLoDGpuFrameParams", false),
+    ownRecord("MeshLoDComputeStep", true),
+    ownRecord("MeshLoDBufferClear", false),
+    ownRecord("MeshLoDSelectionJob", true),
+    ownRecord("MeshLoDGpuSelectionHandles", true),
     // One per render-target signature, flushed by the scene pass.
     libraryDrawBatch("MeshLoDUpdateBatch", "mesh_lod", [
         [
@@ -184,20 +183,20 @@ const libraryRecords: readonly RecordSpec[] = [
     // The scene integration (mesh-lod-scene.ts).
     {
         // The PBR module's per-batch packet, which the pin keeps `unknown`.
-        ...own("MeshLoDSceneBatch", true),
+        ...ownRecord("MeshLoDSceneBatch", true),
         members: members([
             ["_packet", field(optional(record("MeshLoDBatchPacket")))],
         ]),
     },
-    own("MeshLoDSceneRegistry", true),
-    own("MeshLoDInstanceSelection", false),
-    own("MeshLoDCpuInstanceHistory", false),
+    ownRecord("MeshLoDSceneRegistry", true),
+    ownRecord("MeshLoDInstanceSelection", false),
+    ownRecord("MeshLoDCpuInstanceHistory", false),
     // The PBR MeshLoD material (pbr-mesh-lod-*.ts).
-    own("MeshLoDShaderFeatures", false),
-    own("MeshLoDFallbacks", false),
-    own("MeshLoDMaterialState", true),
-    own("MeshLoDMaterialTextures", false),
-    own("MeshLoDBatchPacket", true),
+    ownRecord("MeshLoDShaderFeatures", false),
+    ownRecord("MeshLoDFallbacks", false),
+    ownRecord("MeshLoDMaterialState", true),
+    ownRecord("MeshLoDMaterialTextures", false),
+    ownRecord("MeshLoDBatchPacket", true),
 ];
 
 function meshLoDLibraryModel(context: LoweringContext): PinnedRecordModel {

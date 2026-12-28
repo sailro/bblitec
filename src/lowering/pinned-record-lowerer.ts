@@ -265,6 +265,19 @@ export interface RecordSpec {
     readonly typeOf?: string;
 }
 
+/**
+ * A record emitted from its own declaration, under its pinned name unless
+ * `cpp` names it; `views` are the pin's narrower views of the same object.
+ */
+export const ownRecord = (
+    pinned: string,
+    reference: boolean,
+    {
+        cpp = pinned,
+        views = [],
+    }: { readonly cpp?: string; readonly views?: readonly string[] } = {},
+): RecordSpec => ({ pinned: [pinned, ...views], cpp, reference });
+
 /** A platform call a lowered body makes, by the pinned declaration it replaces. */
 export interface CallAdapter {
     /**

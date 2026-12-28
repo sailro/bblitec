@@ -28,7 +28,7 @@ import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { imageCodecForFileName } from "../image-codec-manifest.js";
-import { listFiles } from "./static-fetch.js";
+import { listDirectoryFiles } from "./static-fetch.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
@@ -555,7 +555,7 @@ export function createPublicMirror(
         if (!root) return undefined;
         const known = byKind.get(kind);
         if (known) return known.length ? known : undefined;
-        files ??= listFiles(root);
+        files ??= listDirectoryFiles(root);
         const accepts =
             kind === "texture"
                 ? (source: string) =>

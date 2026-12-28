@@ -16,6 +16,7 @@ import {
     notJson,
     operandYield,
     selectionArms,
+    skipParentheses,
     specifierSourceName,
     type ValueClass,
     variableKind,
@@ -621,12 +622,6 @@ function declaresLexically(block: ts.Block): boolean {
             ts.isFunctionDeclaration(statement) ||
             ts.isClassDeclaration(statement),
     );
-}
-
-function skipParentheses(node: ts.Expression): ts.Expression {
-    return isGroupingParentheses(node)
-        ? skipParentheses(node.expression)
-        : node;
 }
 
 /** The class of value a constant passes on through a selection. */

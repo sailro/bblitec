@@ -41,7 +41,6 @@ import ts from "typescript";
 import { declaredSymbol } from "../compiler/symbols.js";
 import { pinnedCheckerOf, pinnedMember } from "../pinned-program.js";
 import {
-    contractError,
     findNodes,
     hasNode,
     numericValue,
@@ -49,6 +48,7 @@ import {
     unwrapExpression,
     variableInitializer,
 } from "./context.js";
+import { contractError } from "../source-location.js";
 import {
     type PinnedBinding,
     PinnedNumericLowerer,

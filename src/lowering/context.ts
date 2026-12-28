@@ -31,7 +31,7 @@ import {
     doubleLiteral as cppDoubleLiteral,
     floatLiteral as cppFloatLiteral,
 } from "../cpp-literals.js";
-import { sourceLocation } from "../source-location.js";
+import { contractError } from "../source-location.js";
 import { pinnedProvenanceLead } from "../pinned-provenance.js";
 import { foldNumericBinary, foldNumericUnary } from "./pinned-operators.js";
 
@@ -71,12 +71,6 @@ export function statementKind(statement: ts.Statement): string {
 // Each is a pure function of the pinned tree, so a lowerer that holds only a
 // `ts.SourceFile` (the glTF leaves, the numeric translator) reads through the
 // same code the context's methods do rather than through a copy of it.
-
-/** The refusal every contract states: the pinned location, then the message. */
-export function contractError(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
-}
 
 export function hasNode(
     root: ts.Node,

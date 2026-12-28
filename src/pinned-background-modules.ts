@@ -21,6 +21,7 @@
  */
 import ts from "typescript";
 import { javascriptModuleUrl } from "./data-url.js";
+import { objectMember } from "./json-fields.js";
 import {
     importPinnedModuleFetching,
     importPinnedModuleWithExports,
@@ -327,12 +328,6 @@ function isBoundDraw(value: unknown): value is BoundDraw {
         "draw" in value &&
         typeof value.draw === "function"
     );
-}
-
-function objectMember(value: unknown, key: string): unknown {
-    return typeof value === "object" && value !== null
-        ? Reflect.get(value, key)
-        : undefined;
 }
 
 /**

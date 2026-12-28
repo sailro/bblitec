@@ -14,6 +14,7 @@ import {
     type CallAdapter,
     PinnedRecordModel,
     type RecordSpec,
+    ownRecord,
 } from "./pinned-record-lowerer.js";
 import {
     SPLAT_STREAM_CORE_MODULES,
@@ -117,11 +118,7 @@ const gpsRecords: readonly RecordSpec[] = [
             ],
         ]),
     }),
-    {
-        pinned: ["GaussianSplattingGpu"],
-        cpp: "GaussianSplattingGpu",
-        reference: true,
-    },
+    ownRecord("GaussianSplattingGpu", true),
     {
         pinned: ["GaussianPointSplatting"],
         cpp: "GaussianPointSplatting",
@@ -181,11 +178,9 @@ const libraryRecords: readonly RecordSpec[] = [
             ),
         ],
     ]),
-    librarySceneNode({ pinned: [NODE], cpp: NODE, reference: true }),
+    librarySceneNode(ownRecord(NODE, true)),
     {
-        pinned: ["GaussianSplatStreamStats"],
-        cpp: "GaussianSplatStreamStats",
-        reference: true,
+        ...ownRecord("GaussianSplatStreamStats", true),
         accessors: new Set([
             "phase",
             "visibleLeaves",
@@ -202,85 +197,31 @@ const libraryRecords: readonly RecordSpec[] = [
             "error",
         ]),
     },
-    {
-        pinned: ["GaussianSplatStreamStatsSnapshot"],
-        cpp: "GaussianSplatStreamStatsSnapshot",
-        reference: true,
-    },
-    {
-        pinned: ["StreamLeafRuntime"],
-        cpp: "StreamLeafRuntime",
-        reference: true,
-    },
-    {
-        pinned: ["StreamBindingSelection"],
-        cpp: "StreamBindingSelection",
-        reference: true,
-    },
-    {
-        pinned: ["StreamAggregateSelectionCache"],
-        cpp: "StreamAggregateSelectionCache",
-        reference: true,
-    },
-    {
-        pinned: ["StreamSourceRuntime"],
-        cpp: "StreamSourceRuntime",
-        reference: true,
-    },
+    ownRecord("GaussianSplatStreamStatsSnapshot", true),
+    ownRecord("StreamLeafRuntime", true),
+    ownRecord("StreamBindingSelection", true),
+    ownRecord("StreamAggregateSelectionCache", true),
+    ownRecord("StreamSourceRuntime", true),
     {
         // The pin's test seams: never set natively, so every read is absent
         // and the platform path runs.
-        pinned: ["SplatStreamRuntimeDependencies"],
-        cpp: "SplatStreamRuntimeDependencies",
-        reference: true,
+        ...ownRecord("SplatStreamRuntimeDependencies", true),
     },
-    { pinned: ["StreamAttachment"], cpp: "StreamAttachment", reference: true },
-    {
-        pinned: ["FirstFrameDeferred"],
-        cpp: "FirstFrameDeferred",
-        reference: true,
-    },
-    {
-        pinned: ["SplatStreamSourceGpu"],
-        cpp: "SplatStreamSourceGpu",
-        reference: true,
-    },
-    {
-        pinned: ["SplatStreamGpuInterval"],
-        cpp: "SplatStreamGpuInterval",
-        reference: true,
-    },
-    {
-        pinned: ["SharedPipelines"],
-        cpp: "SplatStreamPipelines",
-        reference: true,
-    },
-    {
-        pinned: ["SplatStreamGpuState"],
-        cpp: "SplatStreamGpuState",
-        reference: true,
-    },
-    { pinned: ["ScanLevel"], cpp: "SplatStreamScanLevel", reference: true },
-    {
-        pinned: ["CompactScanLevel"],
-        cpp: "SplatStreamCompactScanLevel",
-        reference: true,
-    },
-    {
-        pinned: ["SplatStreamPassGpu"],
-        cpp: "SplatStreamPassGpu",
-        reference: true,
-    },
-    {
-        pinned: ["PendingProjection"],
+    ownRecord("StreamAttachment", true),
+    ownRecord("FirstFrameDeferred", true),
+    ownRecord("SplatStreamSourceGpu", true),
+    ownRecord("SplatStreamGpuInterval", true),
+    ownRecord("SharedPipelines", true, { cpp: "SplatStreamPipelines" }),
+    ownRecord("SplatStreamGpuState", true),
+    ownRecord("ScanLevel", true, { cpp: "SplatStreamScanLevel" }),
+    ownRecord("CompactScanLevel", true, { cpp: "SplatStreamCompactScanLevel" }),
+    ownRecord("SplatStreamPassGpu", true),
+    ownRecord("PendingProjection", true, {
         cpp: "SplatStreamPendingProjection",
-        reference: true,
-    },
-    {
-        pinned: ["RenderPipelineEntry"],
+    }),
+    ownRecord("RenderPipelineEntry", true, {
         cpp: "SplatStreamRenderPipelineEntry",
-        reference: true,
-    },
+    }),
     ...gpsRecords,
 ];
 

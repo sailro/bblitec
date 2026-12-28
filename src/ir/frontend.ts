@@ -42,7 +42,7 @@ function assignmentChain(
     expression: ts.Expression,
 ): { targets: ts.Expression[]; value: ts.Expression } | undefined {
     const reference = (node: ts.Expression): boolean => {
-        const read = withoutParentheses(node);
+        const read = skipParentheses(node);
         return (
             ts.isIdentifier(read) ||
             read.kind === ts.SyntaxKind.ThisKeyword ||
@@ -55,10 +55,10 @@ function assignmentChain(
     const targets: ts.Expression[] = [];
     let value = expression;
     for (
-        let store = withoutParentheses(value);
+        let store = skipParentheses(value);
         ts.isBinaryExpression(store) &&
         store.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-        store = withoutParentheses(value)
+        store = skipParentheses(value)
     ) {
         if (!reference(store.left)) return undefined;
         targets.push(store.left);
@@ -140,6 +140,7 @@ import {
     isFunctionWithBody,
     isGeneratorFunction,
     isGroupingParentheses,
+    skipParentheses,
     isMemberAccess,
     type MemberAccess,
     isSuspensionPoint,
@@ -1735,10 +1736,7 @@ class Frontend {
         )
             return this.temporary(value, out);
         for (const slot of patternSlots(pattern))
-            if (
-                slot.fallback ||
-                !ts.isIdentifier(withoutParentheses(slot.target))
-            )
+            if (slot.fallback || !ts.isIdentifier(skipParentheses(slot.target)))
                 this.fail(
                     slot.element,
                     "an array pattern with a default or a nested or non-local target over a value that is not statically an array",
@@ -1782,7 +1780,7 @@ class Frontend {
             !this.checker.isArrayLikeType(type)
         )
             return false;
-        const unwrapped = withoutParentheses(node);
+        const unwrapped = skipParentheses(node);
         return isTypeAssertion(unwrapped)
             ? this.staticallyArray(
                   this.checker.getTypeAtLocation(unwrapped.expression),
@@ -4542,13 +4540,6 @@ function carryCalleeCaptures(
 
 function labelled(label: string | undefined): { label?: string } {
     return label === undefined ? {} : { label };
-}
-
-/** `node` without the parentheses around it. */
-function withoutParentheses(node: ts.Node): ts.Node {
-    return isGroupingParentheses(node)
-        ? withoutParentheses(node.expression)
-        : node;
 }
 
 function isPattern(

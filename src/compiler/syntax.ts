@@ -122,6 +122,13 @@ export function isGroupingParentheses(
     return ts.isParenthesizedExpression(node);
 }
 
+/** `node` without the parentheses around it. */
+export function skipParentheses<T extends ts.Node>(node: T): T | ts.Expression {
+    return isGroupingParentheses(node)
+        ? skipParentheses(node.expression)
+        : node;
+}
+
 /** Whether a wrapper exists only in TypeScript: `as`, `<T>`, `!`, `satisfies`. */
 export function isTypeOnlyWrapper(
     node: ts.Node,

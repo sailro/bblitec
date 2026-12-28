@@ -1,11 +1,8 @@
 import ts from "typescript";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import {
-    unwrapExpression,
-    variableInitializer,
-    contractError,
-} from "./context.js";
+import { unwrapExpression, variableInitializer } from "./context.js";
+import { contractError } from "../source-location.js";
 import {
     sameSource,
     propertyPath,

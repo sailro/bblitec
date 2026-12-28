@@ -29,7 +29,7 @@ import {
     GAUSSIAN_SPLAT_DOCUMENT_KEY,
     isGaussianSplatPrimitive,
 } from "./gltf-document.js";
-import { asObject, type JsonRecord } from "./json-fields.js";
+import { asObject, numberValue, type JsonRecord } from "./json-fields.js";
 import {
     importPinnedModule,
     importPinnedModuleWithExports,
@@ -43,7 +43,7 @@ import { downloadCached } from "./asset-download-cache.js";
 import type { GlbChunks } from "./glb-container.js";
 
 const DRACO_EXTENSION = "KHR_draco_mesh_compression";
-const MESHOPT_EXTENSION = "EXT_meshopt_compression";
+export const MESHOPT_EXTENSION = "EXT_meshopt_compression";
 const QUANTIZATION_EXTENSION = "KHR_mesh_quantization";
 // The pinned feature's own id. Sparse accessors are core glTF rather than an
 // extension, so the registry triggers the module on a predicate over the
@@ -66,10 +66,6 @@ const ACCESSOR_TYPES: Record<number, string> = {
 // chunk rewriter trusts documents it just parsed or built itself.
 function asRecords(value: unknown): JsonRecord[] {
     return Array.isArray(value) ? (value as JsonRecord[]) : [];
-}
-
-function numberValue(value: unknown, fallback = 0): number {
-    return typeof value === "number" ? value : fallback;
 }
 
 /**

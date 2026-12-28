@@ -30,6 +30,7 @@ import {
 import { NAV_MESH_BUILD_PARAM_FIELDS } from "./lowering/navigation-build-plan.js";
 import { audioEngineDisposalCpp } from "./lowering/audio-engine-disposal.js";
 import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";
+import { PROCEDURAL_SKY_SCALARS } from "./lowering/procedural-sky-atmosphere.js";
 import {
     BOUNDING_BOX_GIZMO,
     DISPLAY_GIZMO_CPP,
@@ -4308,15 +4309,6 @@ function defaultRenderTaskHandleCpp(scene: string): string {
 function gpuTaskTimingStateCpp(engine: string): string {
     return `bbl::pal::gpu_task_timing_state(${engine})`;
 }
-
-/** `ProceduralSkyOptions`' numbers beside its `sunDirection`. */
-const PROCEDURAL_SKY_SCALARS = [
-    "luminance",
-    "turbidity",
-    "rayleigh",
-    "mieCoefficient",
-    "mieDirectionalG",
-] as const;
 
 /**
  * Procedural sky options a program holds as a value, as the native

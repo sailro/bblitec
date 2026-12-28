@@ -44,6 +44,7 @@ import {
     packageFiles,
     publishPackageOutput,
     writePackageReceipt,
+    samePath,
 } from "./package-output.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
 import { readShippingProfile } from "./shipping-profile.js";
@@ -184,11 +185,6 @@ function host(platform: ShippingPlatform): Host {
             };
     }
 }
-
-const samePath = (left: string, right: string, platform: ShippingPlatform) =>
-    platform === "win32"
-        ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
-        : resolve(left) === resolve(right);
 
 interface Slice {
     payloads: { label: string; source: string; files: ReadonlySet<string> }[];

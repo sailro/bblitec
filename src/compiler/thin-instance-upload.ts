@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { lowerPinnedBody } from "../lowering/pinned-body-lowerer.js";
 import type { PinnedBinding } from "../lowering/pinned-numeric-lowerer.js";
-import { contractError } from "../lowering/context.js";
+import { contractError } from "../source-location.js";
 import { pinnedMember } from "../pinned-program.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import { argumentAt } from "./syntax.js";

@@ -11,6 +11,12 @@ export const isBoolean = (value: unknown): value is boolean =>
 export const isNonemptyString = (value: unknown): value is string =>
     isString(value) && value.trim() !== "";
 
+/** A member of a value of any shape, undefined where it is no object. */
+export const objectMember = (value: unknown, key: string): unknown =>
+    typeof value === "object" && value !== null
+        ? Reflect.get(value, key)
+        : undefined;
+
 export function arrayOf<T>(
     value: unknown,
     guard: (entry: unknown) => entry is T,
@@ -63,3 +69,6 @@ export const asString = (value: unknown): string | undefined =>
 
 export const asStrings = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter(isString) : [];
+
+export const numberValue = (value: unknown, fallback = 0): number =>
+    typeof value === "number" ? value : fallback;
