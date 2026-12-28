@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
     featureMacroHeaders,
@@ -132,6 +132,28 @@ test("each native file includes exactly the macro headers it tests", () => {
                 wrong.push(`${file} includes ${include} and never tests it`);
     }
     assert.ok(readers > 40, "the scan found the native readers");
+    assert.deepEqual(wrong, []);
+});
+
+test("the precompiled headers name no macro header", () => {
+    // Every scene shares them, so nothing they include may differ per scene.
+    const root = "native/include/";
+    const pending = ["bblite/runtime.hpp", "bblite/pal_image.hpp"];
+    const seen = new Set(pending);
+    const wrong: string[] = [];
+    for (const header of pending) {
+        const text = readFileSync(root + header, "utf8");
+        for (const match of text.matchAll(/^\s*#include <(bblite\/[^>]+)>/gm)) {
+            const include = match[1]!;
+            if (include.startsWith("bblite/features/"))
+                wrong.push(`${header} includes ${include}`);
+            else if (!seen.has(include) && existsSync(root + include)) {
+                seen.add(include);
+                pending.push(include);
+            }
+        }
+    }
+    assert.ok(seen.size > 10, "the scan followed the includes");
     assert.deepEqual(wrong, []);
 });
 

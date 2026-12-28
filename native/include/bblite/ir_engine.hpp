@@ -9,7 +9,7 @@
 // the pin holds as plain objects (`vat_clips`) are made here too, and the
 // record a texture's UV transform properties write (`texture_uv_record`).
 // Every engine program includes it: a realm engine's canvas
-// (`remember_engine_canvas`), run-time line rows, a sprite render target
+// (`remember_engine_canvas`) and its focus, run-time line rows, a sprite render target
 // and a baked readback's pixels are spelled here too, as is the atlas of a
 // SpriteAtlas the program built as data (`sprite_atlas_of`).
 
@@ -49,6 +49,15 @@ namespace bbl {
  * scene's own `camera` store, not its node list.
  */
 inline void add_to_scene(Scene&, CameraHandle) {}
+
+/** `canvas.focus()`: a focused element that keeps its focus keeps the canvas from it. */
+inline void focus_canvas(Engine& engine) {
+#if BBLITE_HAS_UI
+    if (!ui_clear_focus(engine))
+        return;
+#endif
+    engine.canvas_focused = true;
+}
 } // namespace bbl
 
 namespace bbl::ir {

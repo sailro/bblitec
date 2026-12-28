@@ -1,8 +1,6 @@
 #pragma once
 // Included within namespace bbl by runtime.hpp, after Engine.
 
-#include <bblite/features/has_ui.hpp>
-
 /** Every platform event a program listens to: its name and what its callbacks take. */
 #define BBLITE_PLATFORM_EVENTS(EVENT)                                                              \
     EVENT(key_down, const PlatformKeyboardEvent&)                                                  \
@@ -34,18 +32,6 @@ BBLITE_PLATFORM_EVENTS(BBLITE_PLATFORM_LISTENERS)
 
 inline void set_canvas_cursor(Engine& engine, std::string cursor) {
     engine.canvas_cursor = std::move(cursor);
-}
-
-#if BBLITE_HAS_UI
-bool ui_clear_focus(Engine& engine, UiElementHandle next);
-#endif
-/** `canvas.focus()`: a focused element that keeps its focus keeps the canvas from it. */
-inline void focus_canvas(Engine& engine) {
-#if BBLITE_HAS_UI
-    if (!ui_clear_focus(engine, {}))
-        return;
-#endif
-    engine.canvas_focused = true;
 }
 
 /** `canvas.requestPointerLock()` and `document.exitPointerLock()`. */

@@ -6,7 +6,9 @@
 using Json = nlohmann::json;
 
 namespace bbl {
-void mark_mesh_dirty(Engine&, MeshHandle) {}
+// The groups write through callbacks: no mesh is read or written.
+void node_trs_written(Engine&, MeshHandle) { std::abort(); }
+Vec4d node_rotation_quaternion(const Engine&, MeshHandle) { std::abort(); }
 } // namespace bbl
 
 template <class Run> std::string refused(Run run) {
