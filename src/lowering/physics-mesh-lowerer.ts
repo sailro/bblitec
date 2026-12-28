@@ -6,6 +6,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { PINNED_CONTRACT_DIGESTS } from "./pinned-contract-digests.js";
 import { lowerMat4InvertCpp } from "./pinned-function-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import { declaredKey } from "../compiler/syntax.js";
@@ -54,41 +55,8 @@ export function physicsTriangleCorners(
     return corners;
 }
 
-const accumulatorContracts = (corners: readonly string[]) =>
-    new Map([
-        ["constructor", "this._collectIndices = collectIndices;"],
-        [
-            "addNodeMeshes",
-            `
-        const invRoot = invertMat4(root.worldMatrix as Mat4);
-        if (!invRoot) { throw new Error("Cannot create physics mesh shape from a singular root transform."); }
-        const rootScale = createScalingMat4(root.scaling.x, root.scaling.y, root.scaling.z);
-        const rootToBody = multiplyMat4(rootScale, invRoot);
-        this._addNodeMesh(root, rootToBody);
-        if (includeChildren) { for (const child of root.children) { this._addDescendantMeshes(child, rootToBody); } }
-        if (this._vertices.length === 0) { throw new Error("Cannot create physics mesh shape without vertex positions."); }
-        if (this._collectIndices && this._indices.length === 0) { throw new Error("Cannot create physics mesh shape without triangle indices."); }
-    `,
-        ],
-        [
-            "getVertices",
-            `const numObjects = this._vertices.length; const offset = hknp._malloc(numObjects * 4);
-        new Float32Array(hknp.HEAPU8.buffer, offset, numObjects).set(this._vertices); return { offset, numObjects };`,
-        ],
-        [
-            "getTriangles",
-            `const numObjects = this._indices.length; const offset = hknp._malloc(numObjects * 4);
-        new Int32Array(hknp.HEAPU8.buffer, offset, numObjects).set(this._indices); return { offset, numObjects };`,
-        ],
-        ["freeBuffer", "hknp._free(buffer.offset);"],
-        [
-            "_addDescendantMeshes",
-            `this._addNodeMesh(node, rootToBody);
-        for (const child of node.children) { this._addDescendantMeshes(child, rootToBody); }`,
-        ],
-        [
-            "_addNodeMesh",
-            `
+/** `_addNodeMesh`, whose corner order the target's handedness decides. */
+const addNodeMeshContract = (corners: readonly string[]): string => `
         if (!isMesh(node)) { return; }
         const positions = node._cpuPositions;
         if (!positions || positions.length === 0) { return; }
@@ -106,9 +74,7 @@ const accumulatorContracts = (corners: readonly string[]) =>
             const c = indices[i + 2]! + indexOffset;
             this._indices.push(${corners.join(", ")});
         }
-    `,
-        ],
-    ]);
+    `;
 
 /** Scene-node and PAL storage projection of the pinned MeshAccumulator. */
 export function lowerPhysicsMesh(context: LoweringContext): {
@@ -120,18 +86,13 @@ export function lowerPhysicsMesh(context: LoweringContext): {
         "MeshAccumulator",
     );
     const corners = physicsTriangleCorners(context);
-    const contracts = accumulatorContracts(corners);
+    const digests: Readonly<Record<string, string>> =
+        PINNED_CONTRACT_DIGESTS.physicsAccumulator;
     const fields = new Map([
         ["_vertices", "[]"],
         ["_indices", "[]"],
         ["_collectIndices", undefined],
     ]);
-    if (owner.members.length !== fields.size + contracts.size)
-        context.contractError(
-            owner,
-            "Physics MeshAccumulator member inventory changed.",
-        );
-    const seen = new Set<string>();
     const parameters = new Map([
         ["constructor", "collectIndices"],
         ["addNodeMeshes", "root,includeChildren"],
@@ -141,6 +102,12 @@ export function lowerPhysicsMesh(context: LoweringContext): {
         ["_addDescendantMeshes", "node,rootToBody"],
         ["_addNodeMesh", "node,rootToBody"],
     ]);
+    if (owner.members.length !== fields.size + parameters.size)
+        context.contractError(
+            owner,
+            "Physics MeshAccumulator member inventory changed.",
+        );
+    const seen = new Set<string>();
     for (const member of owner.members) {
         const name = ts.isConstructorDeclaration(member)
             ? "constructor"
@@ -170,19 +137,29 @@ export function lowerPhysicsMesh(context: LoweringContext): {
             (ts.isMethodDeclaration(member) ||
                 ts.isConstructorDeclaration(member)) &&
             member.body &&
-            contracts.has(name)
+            parameters.has(name)
         ) {
             context.assertParameterNames(
                 member,
                 parameters.get(name)!.split(","),
                 `Physics accumulator ${name} parameters`,
             );
-            context.assertStatementShapes(
-                member,
-                member.body.statements,
-                contracts.get(name)!,
-                `Physics accumulator ${name} traversal and PAL transport`,
-            );
+            const label = `Physics accumulator ${name} traversal and PAL transport`;
+            const digest = digests[name];
+            if (digest === undefined)
+                context.assertStatementShapes(
+                    member,
+                    member.body.statements,
+                    addNodeMeshContract(corners),
+                    label,
+                );
+            else
+                context.assertPinnedDigest(
+                    member,
+                    member.body.statements,
+                    digest,
+                    label,
+                );
         } else
             context.contractError(
                 member,

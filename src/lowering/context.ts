@@ -11,6 +11,7 @@ import {
     propertyPath,
     sameSource,
     sameSyntax,
+    syntaxDigest,
     soleBindingName,
     variableKind,
 } from "../compiler/syntax.js";
@@ -685,6 +686,46 @@ export class LoweringContext {
             symbolName,
         );
         this.assertStatementShapes(file, [declaration], source, label);
+    }
+
+    /**
+     * A native seam's contract over pinned syntax it transcribes without
+     * restating it: `nodes` keep the digest recorded when the seam was read
+     * (`pinned-contract-digests.ts`), or generation refuses at `owner`,
+     * naming the digest to record once the seam is re-read.
+     */
+    public assertPinnedDigest(
+        owner: ts.Node,
+        nodes: readonly ts.Node[],
+        expected: string,
+        label: string,
+    ): void {
+        const actual = syntaxDigest(nodes);
+        if (actual !== expected)
+            this.contractError(
+                owner,
+                `${label} statements changed; the native seam must be re-read against the pin (its digest is now ${actual}).`,
+            );
+    }
+
+    /** {@link assertPinnedDigest} over whole functions, by `module#symbol`. */
+    public assertPinnedFunctionDigests(
+        digests: Readonly<Record<string, string>>,
+        label: string,
+    ): void {
+        for (const [key, expected] of Object.entries(digests)) {
+            const [modulePath, symbolName] = key.split("#");
+            const { declaration } = this.functionDeclaration(
+                modulePath!,
+                symbolName!,
+            );
+            this.assertPinnedDigest(
+                declaration,
+                [declaration],
+                expected,
+                `${key} ${label}`,
+            );
+        }
     }
 
     /** The top-level class a pinned module declares under a name. */
