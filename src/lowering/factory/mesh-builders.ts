@@ -461,25 +461,6 @@ ${this.pinnedFactoryMeshCpp("createPolyhedron")}
             "mesh:render-bundle-invalidation",
         );
 
-        // `bbl::js::` reaches this unit through the grown-array builders'
-        // own `new F32(list)` rounding and through the heightmap pass's
-        // value-selecting `||`. Read off what was emitted rather than off a
-        // second copy of the predicates behind it: a builder that starts
-        // converting a list arrives with its include, and one that stops
-        // does not leave a dead one behind.
-        const usesJsData =
-            instanceColors ||
-            [
-                boxDataFactory,
-                heightmapBody,
-                discFactory,
-                cylinderFactory,
-                capsuleFactory,
-                polyhedronFactory,
-                ribbonFactory,
-                torusKnotFactory,
-                computeNormals,
-            ].some((emitted) => emitted.includes("bbl::js::"));
         return {
             modulePath,
             symbolName: [
@@ -527,7 +508,7 @@ ${this.pinnedFactoryMeshCpp("createPolyhedron")}
                 ].join(", ") +
                     " defaults, and src/math/compute-aabb.ts bounds folding",
             )}
-${usesJsData ? "#include <bblite/js_data.hpp>\n" : ""}\
+#include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/pal_mesh_attributes.hpp>
 ${features.includes("mesh:update-geometry") ? "#include <bblite/pal_mesh_geometry.hpp>\n" : ""}\

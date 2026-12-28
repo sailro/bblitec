@@ -2574,12 +2574,14 @@ export class PinnedRecordModel {
 
     /**
      * The C++ that rebuilds a transported graph as `shape`. `buffer` spells
-     * the `bbl::js::ArrayBuffer` of one transported buffer.
+     * the `bbl::js::ArrayBuffer` of one transported buffer, and `indent` is
+     * that of the statement the expression stands in.
      */
     public transportCpp(
         graph: TransportedGraph,
         shape: RecordShape,
         buffer: (index: number) => string,
+        indent: string,
     ): string {
         const lines: string[] = [];
         const declared = new Set<number>();
@@ -2693,7 +2695,14 @@ export class PinnedRecordModel {
             (record, id) =>
                 `    auto record_${id} = ${jsMakeGcShared(`bbl::${this.record(record.name).spec.cpp}`)};`,
         );
-        return `[&] {\n${[...creations, ...lines, ...fills].join("\n")}\n    return ${root};\n}()`;
+        return [
+            "[&] {",
+            ...[...creations, ...lines, ...fills].map(
+                (line) => `${indent}${line}`,
+            ),
+            `${indent}    return ${root};`,
+            `${indent}}()`,
+        ].join("\n");
     }
 
     /**

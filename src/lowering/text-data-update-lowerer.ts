@@ -54,14 +54,13 @@ export function compiledTextDataSource(
     const liveRows = rows.filter((row) => row.repertoire);
     const compiled = staticRows.map(
         (row) =>
-            `    case ${row.id}: return ${model
-                .transportCpp(
-                    row.data!,
-                    { kind: "record", name: "DefaultTextData" },
-                    (index) =>
-                        `bbl::js::ArrayBuffer(${asset(row.buffers[index]!.assetOutput)})`,
-                )
-                .replaceAll("\n", "\n    ")};`,
+            `    case ${row.id}: return ${model.transportCpp(
+                row.data!,
+                { kind: "record", name: "DefaultTextData" },
+                (index) =>
+                    `bbl::js::ArrayBuffer(${asset(row.buffers[index]!.assetOutput)})`,
+                "    ",
+            )};`,
     );
     const optionsCpp = (row: CompiledTextData): string => {
         const options = row.layout.options;
@@ -85,13 +84,12 @@ export function compiledTextDataSource(
             (blob, index) =>
                 `            static const bbl::js::ArrayBuffer buffer_${index}(${asset(blob.assetOutput)});`,
         );
-        const storage = model
-            .transportCpp(
-                repertoire.storage,
-                { kind: "record", name: "GlyphStorage" },
-                (index) => `buffer_${index}`,
-            )
-            .replaceAll("\n", "\n            ");
+        const storage = model.transportCpp(
+            repertoire.storage,
+            { kind: "record", name: "GlyphStorage" },
+            (index) => `buffer_${index}`,
+            "            ",
+        );
         const color = row.layout.color
             ? `bbl::js::Tuple<4>{${row.layout.color.map(doubleLiteral).join(", ")}}`
             : undefined;

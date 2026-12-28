@@ -49,12 +49,13 @@ const functionNames: Readonly<Record<string, string>> = {
 export function lowerProceduralSkyAtmosphere(
     context: LoweringContext,
 ): LoweredSource {
+    const skyColorSignature = (minimum: string): string =>
+        `void write_procedural_sky_color(std::vector<float>& output, double offset, double x, double y, double z, const ProceduralSkyCpuContext& context, double minimum${minimum})`;
     const signatures: Readonly<Record<string, string>> = {
         tonemap: "double procedural_sky_tonemap(double value)",
         makeCpuContext:
             "ProceduralSkyCpuContext procedural_sky_cpu_context(const ProceduralSkyOptions& options)",
-        writeSkyColor:
-            "void write_procedural_sky_color(std::vector<float>& output, double offset, double x, double y, double z, const ProceduralSkyCpuContext& context, double minimum = 0)",
+        writeSkyColor: skyColorSignature(""),
         areaElement: "double procedural_sky_area_element(double x, double y)",
         validateOptions:
             "void validate_procedural_sky_options(const ProceduralSkyOptions& options)",
@@ -354,7 +355,14 @@ export function lowerProceduralSkyAtmosphere(
                 expression ? lowerer.expression(expression) : "",
         };
         const body = lowerPinnedBody(file, declaration.body.statements, scope);
-        return `// ${context.provenance(module, name)}\n${signatures[name]} {\n${name === "writeParameters" ? "    std::vector<float> result;\n" : ""}${body}\n${name === "writeParameters" ? "    return result;\n" : ""}}\n`;
+        // The one default of the pin, on the definition the later calls see.
+        const definition =
+            name === "writeSkyColor"
+                ? skyColorSignature(
+                      ` = ${context.numericParameterDefault(declaration, 6, "minimum")}`,
+                  )
+                : signatures[name];
+        return `// ${context.provenance(module, name)}\n${definition} {\n${name === "writeParameters" ? "    std::vector<float> result;\n" : ""}${body}\n${name === "writeParameters" ? "    return result;\n" : ""}}\n`;
     };
     const order = [
         "tonemap",
@@ -387,7 +395,7 @@ ${contextScalars.map((field) => `    double ${field}=0;`).join("\n")}
     std::vector<double> betaR, betaM;
 };
 ${Object.values(signatures)
-    .map((signature) => `${signature.replace(" = 0", "")};`)
+    .map((signature) => `${signature};`)
     .join("\n")}
 }\n`,
         source: `#include <bblite/upstream/procedural_sky_atmosphere.hpp>\n#include <bblite/js_data.hpp>\n#include <algorithm>\n#include <cmath>\n#include <numbers>\nnamespace bbl {\n${order.map(emit).join("\n")}\n}\n`,

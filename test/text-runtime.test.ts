@@ -1043,6 +1043,7 @@ test("materialized text preserves byte streams, source identities, atlas ownersh
         baked,
         { kind: "record", name: "DefaultTextData" },
         (index) => `js::ArrayBuffer(read("${index}.bin"))`,
+        "",
     );
     const cpp = `#include <bblite/upstream_text_renderable.hpp>
 #include <fstream>
