@@ -68,6 +68,7 @@ import {
     decidePostProcessTask,
     type TaskDescriptor,
     type TaskSpellings,
+    viewportCpp,
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
 import { SSAO_OUTPUT_TEXTURE } from "../compiler/intrinsics/ssao-options.js";
@@ -3051,6 +3052,7 @@ export function customPostProcessCall(
     const hasWriteUniforms =
         objectField(options, "writeUniforms") !== undefined;
     const hasClear = descriptor.property("clear") !== undefined;
+    const hasViewport = descriptor.property("viewport") !== undefined;
     const customSpec = {
         fragmentWGSL,
         ...(extraTextureWGSL !== undefined ? { extraTextureWGSL } : {}),
@@ -3123,7 +3125,7 @@ export function customPostProcessCall(
                 const passCpp =
                     `bbl::PostProcessPassOptions{${stringLiteral(taskName)}, ` +
                     `${shaderIndex}u, ${source}, ${target}, ${samplingCpp}, ` +
-                    `${alphaMode}u, false, bbl::NormalizedViewport{}, ${clear}, ` +
+                    `${alphaMode}u, ${viewportCpp(hasViewport, spelled)}, ${clear}, ` +
                     `{${extraCpp}}, bbl::CameraHandle{}, {}, bbl::RenderTargetHandle{}, ` +
                     `true, ${writerCpp}, ${uniformFloats}u}`;
                 return postProcessTaskCpp(

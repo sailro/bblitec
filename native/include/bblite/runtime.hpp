@@ -9625,12 +9625,39 @@ inline TaskHandle create_depth_pyramid_task(Engine& engine, Scene&,
     return append_frame_task(engine, std::move(task));
 }
 
+/** Whether `target` names the swapchain's render target. */
+[[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
+    const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+    return record && record->swapchain;
+}
+
+/**
+ * Whether `scene` draws over what its surface holds: the first pass of its frame
+ * graph that writes the swapchain loads it (`clear: false`).
+ */
+[[nodiscard]] inline bool scene_loads_surface(const Engine& engine, const Scene& scene) {
+    for (const TaskHandle handle : scene.frame_passes()) {
+        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
+        if (task.kind == FrameTaskKind::render && is_swapchain_target(engine, task.render.target))
+            return !task.render.clear;
+        if (task.kind == FrameTaskKind::copy && is_swapchain_target(engine, task.copy.target))
+            return false;
+        if (task.kind == FrameTaskKind::effect && is_swapchain_target(engine, task.effect.target))
+            return !task.effect.clear;
+        if (task.kind == FrameTaskKind::post_process)
+            for (const PostProcessPassOptions& pass : task.post_process.passes)
+                if (is_swapchain_target(engine, pass.output_target))
+                    return !pass.clear;
+    }
+    return false;
+}
+
 /**
  * Visit the registered scenes whose pixels a frame keeps, in
- * rendering-context order, until `visit` answers false. registerScene leaves
- * a scene clearing its surface unless `createOverlayScene` made it, so each
- * surface keeps its last such scene and the overlays after it that are not
- * suspended. Renderers draw the first as their root.
+ * rendering-context order, until `visit` answers false. A registered scene
+ * clears its surface unless `createOverlayScene` made it or its frame graph
+ * loads the surface, so each surface keeps its last clearing scene and those
+ * after it, without the suspended overlays. Renderers draw the first as their root.
  */
 template <class Visit> void visit_composited_scenes(const Engine& engine, Visit visit) {
     const auto scenes = engine.scenes();
@@ -9641,7 +9668,8 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
         const bool cleared =
             std::any_of(std::next(at), scenes.end(), [&](const std::shared_ptr<Scene>& later) {
                 return later && !later->state->overlay_base &&
-                       scene_on_surface(*later, scene->surface_canvas);
+                       scene_on_surface(*later, scene->surface_canvas) &&
+                       !scene_loads_surface(engine, *later);
             });
         if (!cleared && !visit(scene))
             return;
@@ -9666,12 +9694,6 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
         return true;
     });
     return shown;
-}
-
-/** Whether `target` names the swapchain's render target. */
-[[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
-    const RenderTargetRecord* record = handle_find(engine.render_targets, target);
-    return record && record->swapchain;
 }
 
 /**

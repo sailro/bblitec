@@ -403,6 +403,7 @@ Repository fixtures against pinned Babylon Lite.
 | overlay-post-process | <img src="images/scenes/regression-overlay-post-process.png" alt="Overlay over post-process rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Over Post-Process |
 | overlay-post-process-single-sample | <img src="images/scenes/regression-overlay-post-process-single-sample.png" alt="Overlay over post-process at one sample rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Over Post-Process, One Sample |
 | overlay-gpu-timing | <img src="images/scenes/regression-overlay-gpu-timing.png" alt="Overlay under GPU task timing rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Under GPU Task Timing |
+| two-ssr | <img src="images/scenes/regression-two-ssr.png" alt="Two reflecting scenes rendering" width="160"> | 0.045/0.059 | pixel‑perfect | Two Reflecting Scenes |
 | node-local-attributes | <img src="images/scenes/regression-node-local-attributes.png" alt="Node local attributes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Local Attributes |
 | morph-ground | <img src="images/scenes/regression-morph-ground.png" alt="Morph storage ground rendering" width="160"> | pixel‑perfect | pixel‑perfect | Morph Storage Ground |
 | timer-callback-cells | <img src="images/scenes/regression-timer-callback-cells.png" alt="Timer callback cells rendering" width="160"> | pixel‑perfect | pixel‑perfect | Timer Callback Cells |

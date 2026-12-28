@@ -5265,6 +5265,21 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-two-ssr",
+        name: "Regression - Two Reflecting Scenes",
+        source: "examples/regression-two-ssr.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Two Reflecting Scenes",
+        parity: {
+            // Two scenes run geometry, reflection and mip-chain tasks in one
+            // frame, each half through its own; the residual is on box edges.
+            maxFullMad: 0.05,
+            maxForegroundMad: 0.07,
+            backgroundColor: [43, 52, 71],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "regression-gltf-node-transform-animation",
         name: "Regression - glTF Node Transform Animation",
         source: "examples/regression-gltf-node-transform-animation.ts",
