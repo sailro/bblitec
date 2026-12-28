@@ -19,6 +19,7 @@ UI_FIXTURE(ui_hover) {
     ui_append_to_root(engine, sheet);
     const auto panel = ui_create_element(engine, "div");
     ui_set_attribute(engine, panel, "class", "menu_entry");
+    ui_set_attribute(engine, panel, "tabindex", "0");
     ui_set_attribute(
         engine, panel, "style",
         "position:absolute;left:20px;top:20px;width:100px;height:40px;pointer-events:auto;");

@@ -2358,8 +2358,13 @@ void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& 
 
 bool ui_is_focus_target(Engine& engine, UiElementHandle element) {
     const auto& record = ui_element(engine, element);
-    return ui_tab_order(record) || ui_is_content_editable(engine, element) ||
-           (record.tag == "a" ? ui_is_link(record) : ui_tab_index(engine, element) >= 0);
+    if (ui_tab_order(record) || ui_is_content_editable(engine, element))
+        return true;
+    if (record.tag == "a")
+        return ui_is_link(record);
+    // A video's controls take focus, though its tabIndex reads -1.
+    return (record.tag == "video" && record.attributes.contains("controls")) ||
+           ui_tab_index(engine, element) >= 0;
 }
 
 bool ui_focusable(Engine& engine, UiElementHandle element) {
@@ -2493,7 +2498,7 @@ bool ui_element_prefers_visible_focus(Engine& engine, UiElementHandle element) {
 } // namespace
 
 void ui_focus(Engine& engine, UiElementHandle element, std::optional<bool> visible) {
-    if (!ui_focusable(engine, element))
+    if (!ui_focusable(engine, element) || !ui_is_focus_target(engine, element))
         return;
     // A Window must reject a hidden target before changing focus or dispatching events.
     // The next display update can be too late: the caller may already have revealed it.
