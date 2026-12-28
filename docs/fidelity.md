@@ -38,7 +38,7 @@ anything not listed here must match it.
 | Touch | One finger rotates; two-finger span feeds wheel zoom; the primary contact's pointer events drive mouse hooks; a long press ends the tap but fires no contextmenu; the tap slop and long-press time are Chromium desktop's on every platform |
 | Video | No decoder: a `<video>` shows its poster and fails every source as unsupported: an `error` event (MEDIA_ERR_SRC_NOT_SUPPORTED), then `play()` rejects with NotSupportedError (`preload="none"` waits for `play()`); no controls are drawn; without a decodable poster the box has no intrinsic size (a browser keeps 300×150) |
 | Pointer capture | Window applications: a capture a pointermove listener sets targets from a later motion packet; pointer lock does not make `setPointerCapture` throw |
-| Skinning | Eight influences reduced to four |
+| Skinning | GPU picking skins the first four of eight influences |
 | Forms | Forms never submit (no `submit` event or navigation). No autofill, spell checking or constraint validation (`pattern`); a label's own click is not dispatched, only its control's |
 | Video textures | One frame from Chromium's WebGPU import, baked RGBA8, sampled as 2D |
 | Thin-instance culling | May use the pin's all-active fallback |

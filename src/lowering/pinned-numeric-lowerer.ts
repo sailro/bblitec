@@ -2075,6 +2075,16 @@ export class PinnedNumericLowerer {
                 ts.isArrayLiteralExpression(emptyList) &&
                 emptyList.elements.length === 0
             ) {
+                const record = this.declaredListRecord(declaration);
+                if (record) {
+                    this.bindLocal(declaration.name, {
+                        cpp,
+                        type: "record-list",
+                        record,
+                    });
+                    lines.push(`${indent}std::vector<${record.cpp}> ${cpp};`);
+                    continue;
+                }
                 const shape = this.declaredListType(declaration);
                 this.bindLocal(declaration.name, { cpp, type: shape });
                 lines.push(`${indent}${listStorage(shape)!} ${cpp};`);
@@ -3598,6 +3608,20 @@ export class PinnedNumericLowerer {
         if (kind === "number")
             return numericLogicalValueCpp(left, right, or, temporary);
         return `([&]() { auto&& ${temporary} = ${left}; return ${test} ? ${select(or ? temporary : right)} : ${select(or ? right : temporary)}; }())`;
+    }
+
+    /** The caller's record a `const list: Name[] = []` annotation names. */
+    private declaredListRecord(
+        declaration: ts.VariableDeclaration,
+    ): PinnedRecordShape | undefined {
+        const annotation = declaration.type;
+        return annotation &&
+            ts.isArrayTypeNode(annotation) &&
+            ts.isTypeReferenceNode(annotation.elementType)
+            ? this.scope.recordTypes?.get(
+                  annotation.elementType.typeName.getText(this.file),
+              )
+            : undefined;
     }
 
     /**
