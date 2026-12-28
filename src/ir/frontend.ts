@@ -389,6 +389,8 @@ class Frontend {
     private readonly functionValues = new Set<ts.Node>();
     /** The names of the methods and function properties that read their own `this`; undefined, one no name tells. */
     private readonly thisReaders = new Set<string | undefined>();
+    /** The classes that extend each class of the program, directly. */
+    private readonly extensions = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
     /** The names of the members a program reads as values, not only calls. */
     private readonly readMembers = new Set<string>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
@@ -1013,6 +1015,18 @@ class Frontend {
                         : undefined,
                 );
             }
+            const heritage = ts.isClassLike(node)
+                ? classBaseExpression(node)
+                : undefined;
+            const base =
+                heritage &&
+                resolvedSymbol(this.checker, heritage.expression)
+                    ?.valueDeclaration;
+            if (base && ts.isClassLike(node))
+                this.extensions.set(base, [
+                    ...(this.extensions.get(base) ?? []),
+                    node,
+                ]);
             const read = this.memberRead(node);
             if (read !== undefined) this.readMembers.add(read);
             // A namespace's member read as a value (`export const clone =
@@ -1944,6 +1958,8 @@ class Frontend {
                     "a destructured member its value's type does not name",
                     read.key,
                 );
+            if (!array)
+                this.refuseHeldStatic(slot.element, source.type, read.key);
             part = array
                 ? this.at(
                       slot.element,
@@ -3012,7 +3028,7 @@ class Frontend {
     private staticMember(
         irClass: IrClass,
         name: string,
-    ): { local: IrLocal; method?: IrFunction } | undefined {
+    ): { local: IrLocal; method?: IrFunction; owner: IrClass } | undefined {
         for (
             let owner: IrClass | undefined = irClass;
             owner;
@@ -3020,9 +3036,126 @@ class Frontend {
         ) {
             const local = owner.statics.get(name);
             const method = this.staticMethods.get(owner)?.get(name);
-            if (local) return { local, ...(method ? { method } : {}) };
+            if (local) return { local, ...(method ? { method } : {}), owner };
         }
         return undefined;
+    }
+
+    /**
+     * The class of the static method whose own `this` an expression is:
+     * the class the method is called on, or one extending it. A method
+     * that types its `this` says it is called on another object.
+     */
+    private staticMethodClass(expression: ts.Expression): IrClass | undefined {
+        const node = unwrapExpression(expression);
+        const member =
+            node.kind === ts.SyntaxKind.ThisKeyword
+                ? thisMember(node)
+                : undefined;
+        return member &&
+            ts.isMethodDeclaration(member) &&
+            isStaticMember(member) &&
+            !typesOwnThis(member)
+            ? this.classesByDeclaration.get(member.parent)
+            : undefined;
+    }
+
+    /** Whether a class extending `declaration` satisfies `test`. */
+    private someExtension(
+        declaration: ts.Node,
+        test: (extension: ts.ClassLikeDeclaration) => boolean,
+    ): boolean {
+        return (this.extensions.get(declaration) ?? []).some(
+            (extension) =>
+                test(extension) || this.someExtension(extension, test),
+        );
+    }
+
+    /**
+     * The static `node` reads or stores by a class's name, or by the `this`
+     * of a class's static method: a binding of the class that declares it.
+     * An own static a class extending it has, or a store would give it, has
+     * no binding: refused.
+     */
+    private staticAccess(
+        node: MemberAccess,
+        name: string,
+        stores: boolean,
+    ): ReturnType<Frontend["staticMember"]> {
+        const named = this.namedClass(node.expression);
+        const running = named
+            ? undefined
+            : this.staticMethodClass(node.expression);
+        const irClass = named ?? running;
+        const found = irClass && this.staticMember(irClass, name);
+        if (!irClass || !found) {
+            if (!irClass)
+                this.refuseHeldStatic(
+                    node,
+                    this.checker.getTypeAtLocation(node.expression),
+                    name,
+                );
+            return undefined;
+        }
+        if (stores && found.method)
+            this.fail(node, "an assignment to a static method");
+        if (
+            stores &&
+            (found.owner !== irClass ||
+                (running &&
+                    this.someExtension(irClass.declaration, () => true)))
+        )
+            this.fail(
+                node,
+                "a write of an inherited static through a subclass",
+                name,
+            );
+        if (
+            running &&
+            this.someExtension(irClass.declaration, (extension) =>
+                extension.members.some(
+                    (member) =>
+                        isStaticMember(member) &&
+                        member.name !== undefined &&
+                        !ts.isPrivateIdentifier(member.name) &&
+                        this.memberName(member.name, member) === name,
+                ),
+            )
+        )
+            this.fail(
+                node,
+                "a static read through `this` that a subclass redefines",
+                name,
+            );
+        return found;
+    }
+
+    /** Refuses the static field `name` of a program class held in a value of `type`: its binding is the class's name's alone. */
+    private refuseHeldStatic(node: ts.Node, type: ts.Type, name: string): void {
+        const declaration = this.checker.getPropertyOfType(
+            this.checker.getNonNullableType(type),
+            name,
+        )?.valueDeclaration;
+        if (
+            declaration &&
+            ts.isPropertyDeclaration(declaration) &&
+            isStaticMember(declaration) &&
+            loweredSourceFile(declaration.getSourceFile())
+        )
+            this.fail(node, "a static field of a class held as a value", name);
+    }
+
+    /** Whether `node`, a class's static method read as a value, is called or bound on the class itself (`C.m.bind(C)`). */
+    private forwardedOnClass(node: MemberAccess, irClass: IrClass): boolean {
+        const outer = outermostWrapper(node);
+        const call = isMemberAccess(outer.parent) && directCallOf(outer.parent);
+        const receiver =
+            call && forwardedCallShape(this.checker, call) && call.arguments[0];
+        return (
+            receiver !== undefined &&
+            receiver !== false &&
+            this.namedClass(receiver) === irClass
+        );
     }
 
     // ---- expressions ------------------------------------------------------
@@ -3817,12 +3950,25 @@ class Frontend {
                 node.name.text,
             );
         const member = members(node);
-        const irClass = this.namedClass(node.expression);
         // A static the class declares; any other member (`prototype`, `name`)
         // is the class value's own.
-        const found =
-            irClass && member && this.staticMember(irClass, member.name);
-        if (found) return this.read(found.local, node);
+        const found = member && this.staticAccess(node, member.name, false);
+        if (found) {
+            const declaration = found.method?.declaration;
+            if (
+                declaration &&
+                ts.isMethodDeclaration(declaration) &&
+                readsOwnThis(declaration) &&
+                !typesOwnThis(declaration) &&
+                !this.forwardedOnClass(node, found.owner)
+            )
+                this.fail(
+                    node,
+                    "a static method that reads `this`, held as a value",
+                    member.name,
+                );
+            return this.read(found.local, node);
+        }
         const object = this.expression(node.expression);
         const optional = node.questionDotToken !== undefined;
         if (member && keyIndex(member.name) === undefined)
@@ -3876,12 +4022,8 @@ class Frontend {
             if (node.expression.kind === ts.SyntaxKind.SuperKeyword)
                 this.fail(node, "a `super` member access");
             const member = this.namedMember(node);
-            const irClass = this.namedClass(node.expression);
-            const found =
-                irClass && member && this.staticMember(irClass, member.name);
+            const found = member && this.staticAccess(node, member.name, true);
             if (found) {
-                if (found.method)
-                    this.fail(node, "an assignment to a static method");
                 found.local.reassigned = true;
                 this.capture(found.local);
                 return { kind: "static", local: found.local };
@@ -4304,8 +4446,24 @@ class Frontend {
             };
         }
         const irClass = this.namedClass(callee.expression);
-        const found = irClass && this.staticMember(irClass, member.name);
-        if (irClass && found) {
+        const found = this.staticAccess(callee, member.name, false);
+        if (found) {
+            // One that types its `this` reads the class as such an object.
+            const running = found.method?.declaration;
+            const self =
+                running &&
+                ts.isMethodDeclaration(running) &&
+                typesOwnThis(running) &&
+                running.parameters[0];
+            if (self)
+                for (const { name } of this.checker
+                    .getTypeAtLocation(self)
+                    .getProperties())
+                    this.refuseHeldStatic(
+                        callee,
+                        this.checker.getTypeAtLocation(callee.expression),
+                        name,
+                    );
             return found.method
                 ? {
                       callee: {
@@ -4314,10 +4472,12 @@ class Frontend {
                           // A static method reading `this` reads the class it is called on.
                           ...(readsOwnThis(found.method.declaration)
                               ? {
-                                    receiver: this.at(callee.expression, {
-                                        kind: "class",
-                                        class: irClass,
-                                    }),
+                                    receiver: irClass
+                                        ? this.at(callee.expression, {
+                                              kind: "class",
+                                              class: irClass,
+                                          })
+                                        : this.expression(callee.expression),
                                 }
                               : {}),
                       },
@@ -4590,6 +4750,11 @@ function isPattern(
     return (
         ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
     );
+}
+
+/** Whether a function declares the type of its `this`. */
+function typesOwnThis(declaration: ts.SignatureDeclaration): boolean {
+    return ownParameters(declaration) !== declaration.parameters;
 }
 
 /** Whether a function's body reads its own `this` (an arrow's in it included). */

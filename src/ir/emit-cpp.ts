@@ -12488,19 +12488,6 @@ class ProgramEmitter {
                         held: member.held,
                     };
                 }
-                const field = this.staticField(
-                    expression.object,
-                    expression.name,
-                    scope,
-                );
-                if (field)
-                    return {
-                        cpp: this.localName(field),
-                        held: this.localHeld(field),
-                        ...(!this.lazyGlobal(field)
-                            ? { identifier: true as const }
-                            : {}),
-                    };
                 // A read the engine reach spelled whole, its object unread.
                 const whole =
                     this.engineProgram &&
@@ -13276,39 +13263,6 @@ class ProgramEmitter {
                     absent: value === null ? "null" : "undefined",
                 };
         }
-    }
-
-    /**
-     * `this.name` in a static method or static block: the class's static
-     * field `name` (or its base's), which are globals; undefined elsewhere.
-     */
-    private staticField(
-        object: IrExpression,
-        name: string,
-        scope: Scope,
-    ): IrLocal | undefined {
-        const fn = scope.function;
-        // A static method or block has no owner: its class is its declaration's parent.
-        const owner =
-            fn.owner ??
-            this.program.classes.find(
-                (cls) => cls.declaration === fn.declaration.parent,
-            );
-        if (object.kind !== "this" || !owner) return undefined;
-        const instance =
-            scope.function === owner.construct ||
-            [...owner.methods.values()].includes(scope.function) ||
-            [...owner.accessors.values()].some(
-                (accessor) =>
-                    accessor.get === scope.function ||
-                    accessor.set === scope.function,
-            );
-        if (instance) return undefined;
-        for (let cls: IrClass | undefined = owner; cls; cls = cls.base) {
-            const field = cls.statics.get(name);
-            if (field) return field;
-        }
-        return undefined;
     }
 
     /**
@@ -14228,21 +14182,6 @@ class ProgramEmitter {
                         node,
                         `A store to the library's '${library.name}.${target.name}' is not spelled yet.`,
                     );
-                }
-                const field = this.staticField(
-                    target.object,
-                    target.name,
-                    scope,
-                );
-                if (field) {
-                    const name = this.localName(field);
-                    return {
-                        prelude: [],
-                        read: name,
-                        write: (value) => `${name} = ${value};`,
-                        held: this.localHeld(field),
-                        lvalue: true,
-                    };
                 }
                 const container = this.unwrapNativeHeld(
                     held(this.storage.representation(target.object)),

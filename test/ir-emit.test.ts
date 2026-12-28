@@ -6575,3 +6575,25 @@ void copy.later().then((n) => console.log(n));`;
     const { cpp } = compileIrSource(source, { fileName: "copied-method.ts" });
     return expectNodeOutput(t, "copied-method", cpp, source, { settled: true });
 });
+
+test("reads and writes a class's statics through the `this` of its static methods, as Node does", (t) => {
+    const source = `class Pool {
+    static size = 1;
+    static names: string[] = ["a"];
+    static format = (n: number): string => "#" + n;
+    static grow(by = 1): number { this.size += by; this.size++; return this.size; }
+    static reader(): () => number { return () => this.size; }
+    static label(): string { return this.format(this.size) + this.names.join() + this.doubled(); }
+    static doubled(): number { return this.size * 2; }
+    static scaled(this: { size: number }, by: number): number { return this.size * by; }
+}
+class Limits { static max = 4; static half(): number { return this.max / 2; } }
+class Tight extends Limits { static own = 7; static sum(): number { return this.own + this.max; } }
+console.log(Pool.grow(2), Pool.size, Pool.reader()(), Pool.label());
+const other = { size: 10, scaled: Pool.scaled };
+console.log(other.scaled(3), Pool.scaled.call({ size: 5 }, 2), Pool.grow.call(Pool, 1));
+Limits.max = 8;
+console.log(Tight.half(), Tight.sum(), Tight.max, Object.hasOwn(Tight, "max"));`;
+    const { cpp } = compileIrSource(source, { fileName: "static-this.ts" });
+    return expectNodeOutput(t, "static-this", cpp, source);
+});

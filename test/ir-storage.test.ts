@@ -1233,8 +1233,7 @@ console.log(arr.length);
 interface State { n: number; }
 function viaNs(s: State): number { return s.n + 1; }
 function viaStaticThis(s: State): number { return s.n + 2; }
-function viaSubStaticThis(s: State): number { return s.n + 5; }
-function viaClassValue(s: State): number { return s.n + 6; }
+function viaClassName(s: State): number { return s.n + 6; }
 function viaPrivateField(s: State): number { return s.n + 3; }
 class PrivAndStatic {
     #cb: (s: State) => number;
@@ -1247,11 +1246,8 @@ class PrivAndStatic {
         return g() + PrivAndStatic.#privStatic(s);
     }
 }
-class SubStatic extends PrivAndStatic {
-    static override fn = viaSubStaticThis;
-}
 class ValClass {
-    static fn = viaClassValue;
+    static fn = viaClassName;
 }
 const ns = { STRIDE: 1, viaNs };
 const digest = Object.entries(ns).filter(([, v]) => typeof v === "number").length;
@@ -1259,8 +1255,7 @@ let cancel: (() => void) | undefined;
 cancel = function cancelImpl() { console.log(digest); };
 cancel?.();
 const ps = new PrivAndStatic();
-const K = ValClass;
-console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.fn({ n: 5 }));
+console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), PrivAndStatic.invoke({ n: 5 }), ValClass.fn({ n: 5 }));
 `;
     const reachProg = createCompilerProgram(
         reachSource,
@@ -1276,8 +1271,7 @@ console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.
         "viaNs",
         "cancelImpl",
         "viaStaticThis",
-        "viaSubStaticThis",
-        "viaClassValue",
+        "viaClassName",
         "viaPrivateField",
         "#privStatic",
     ]) {
