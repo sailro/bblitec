@@ -6438,6 +6438,7 @@ Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join
         settled: true,
     });
 });
+
 test("an indexed write that leaves a hole in a native array of values throws, and one in order grows it", (t) => {
     const { cpp } = compileIrSource(
         `const out: string[] = [];
@@ -6465,4 +6466,3 @@ console.log(out.join("\\n"));`,
         });
     });
 });
-

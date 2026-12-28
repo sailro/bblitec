@@ -67,7 +67,6 @@ import { callLiteralMembers } from "./literal-accessors.js";
 import { spellLiteralProxies } from "./literal-proxies.js";
 import { mergeDefinedProperties } from "./defined-properties.js";
 import { refuseHostPropertyWrites } from "./host-properties.js";
-import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
     engineCallName,
@@ -232,8 +231,6 @@ function lowerIr(
     const bakedTextures = refusalOrigin("engine", () =>
         bakeBrowserTextureCalls(ir, checker, fileName),
     );
-    // An application's thin-instance upload helper, the pin's upload.
-    foldThinInstanceUploads(ir, checker);
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
         engineStage(

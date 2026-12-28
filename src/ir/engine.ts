@@ -177,8 +177,6 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
-import { thinInstanceUploadParameters } from "../compiler/thin-instance-upload.js";
-import { recordThinInstanceUpload } from "./thin-instance-uploads.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
     foldedSearchParamGet,
@@ -3490,26 +3488,33 @@ export function isGenerationList(
 export function pixelsTextureUpload(
     expression: IrExpression,
 ): { texture: IrExpression; texels: IrExpression | undefined } | undefined {
-    if (expression.kind !== "call") return undefined;
-    const callee = expression.callee;
-    const receiver =
-        (callee.kind === "method" && callee.name === "writeTexture") ||
-        (callee.kind === "intrinsic" &&
-            callee.name === "GPUQueue.prototype.writeTexture")
-            ? callee.receiver
-            : undefined;
-    const queue = receiver && unview(receiver);
-    if (
-        queue?.kind !== "property" ||
-        queue.name !== "queue" ||
-        !engineDevice(queue.object)
-    )
-        return undefined;
-    const [destination, texels] = expression.arguments;
+    const [destination, texels] =
+        deviceQueueCall(expression, "writeTexture") ?? [];
     const field = destination && objectField(destination.value, "texture");
     const read = field && unview(field);
     return read?.kind === "property" && read.name === "texture"
         ? { texture: read.object, texels: texels?.value }
+        : undefined;
+}
+
+/** The arguments of `device.queue.<method>(...)` on the engine's GPU device (`engineDevice`); undefined for another call. */
+export function deviceQueueCall(
+    expression: IrExpression,
+    method: "writeBuffer" | "writeTexture",
+): readonly IrArgument[] | undefined {
+    if (expression.kind !== "call") return undefined;
+    const callee = expression.callee;
+    const receiver =
+        (callee.kind === "method" && callee.name === method) ||
+        (callee.kind === "intrinsic" &&
+            callee.name === `GPUQueue.prototype.${method}`)
+            ? callee.receiver
+            : undefined;
+    const queue = receiver && unview(receiver);
+    return queue?.kind === "property" &&
+        queue.name === "queue" &&
+        engineDevice(queue.object)
+        ? expression.arguments
         : undefined;
 }
 
@@ -3524,7 +3529,7 @@ function engineDevice(expression: IrExpression): boolean {
     return (
         read.kind === "property" &&
         read.name === "_device" &&
-        engineHandleKind(read.object.type) === "engine"
+        engineHandleKind(unview(read.object).type) === "engine"
     );
 }
 
@@ -6944,7 +6949,7 @@ function foldPinnedConstants(
         });
 }
 
-type PinnedHandleMemberPhase = "pre-engine" | "statement" | "expression";
+type PinnedHandleMemberPhase = "statement" | "expression";
 
 type PinnedCallExpression = Extract<IrExpression, { kind: "call" }>;
 
@@ -6961,9 +6966,8 @@ type PinnedCallExpression = Extract<IrExpression, { kind: "call" }>;
  *   pinned operation (`body._world`, `body._hkBody`, `world._bodies.length`) or
  *   constant (`world._hknp.ActivationState.<member>`).
  * - `"call-fold"`: call-level folds to pinned operations or intrinsics
- *   (thin-instance upload helpers, `getContainerMeshes({ entities })`,
- *   `setShaderTexture(..., getCsmReceiverTexture(...))`,
- *   `setSpriteRendererTarget(..., null)`, `dispatchEvent(new CustomEvent(...))`).
+ *   (`getContainerMeshes({ entities })`, `setSpriteRendererTarget(..., null)`,
+ *   `dispatchEvent(new CustomEvent(...))`).
  *
  * Omitted `phase` defaults to `"expression"`; omitted `optional` defaults to `"none"`.
  */
@@ -7005,8 +7009,7 @@ type PinnedHandleMemberRule =
       }
     | {
           readonly kind: "call-fold";
-          readonly phase?: "pre-engine" | "expression";
-          readonly unviewCall?: true;
+          readonly phase?: "expression";
           readonly operation?: string;
           readonly arity?: number;
           readonly match: (
@@ -7048,30 +7051,6 @@ const CUSTOM_EVENT_DISPATCH: PinnedCallFoldRule = {
 };
 
 const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
-    // ---- pre-engine: thin-instance upload helper ----------------------------
-    {
-        kind: "call-fold",
-        phase: "pre-engine",
-        unviewCall: true,
-        arity: 3,
-        match: (call, checker) => {
-            if (call.callee.kind !== "function") return undefined;
-            const declaration = call.callee.function.declaration;
-            if (!ts.isFunctionDeclaration(declaration)) return undefined;
-            const parameters = thinInstanceUploadParameters(
-                checker,
-                declaration,
-            );
-            if (!parameters) return undefined;
-            const upload: IrExpression = {
-                ...call,
-                callee: pinnedOperationCallee("uploadThinInstanceMatrices"),
-            };
-            recordThinInstanceUpload(upload, { declaration, parameters });
-            return upload;
-        },
-    },
-
     // ---- statement phase (before argument hoisting) -------------------------
     // `scene.lights.push(light)` -> `addToScene(scene, light)`
     {
@@ -7227,31 +7206,6 @@ const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
                           "getContainerMeshes({ entities })",
                       ),
                       arguments: [{ value: entities!, spread: false }],
-                  }
-                : undefined;
-        },
-    },
-    // `setShaderTexture(material, name, getCsmReceiverTexture(generator))`
-    {
-        kind: "call-fold",
-        operation: "setShaderTexture",
-        arity: 3,
-        match: (call) => {
-            const nested = unview(call.arguments[2]!.value);
-            return nested.kind === "call" &&
-                engineCallName(nested) === "getCsmReceiverTexture" &&
-                nested.arguments.length === 1 &&
-                !nested.arguments[0]!.spread
-                ? {
-                      ...call,
-                      callee: pinnedOperationCallee(
-                          "setShaderTexture(getCsmReceiverTexture)",
-                      ),
-                      arguments: [
-                          call.arguments[0]!,
-                          call.arguments[1]!,
-                          nested.arguments[0]!,
-                      ],
                   }
                 : undefined;
         },
@@ -7469,7 +7423,6 @@ interface PinnedRuleIndex {
         readonly PinnedCallFoldRule[]
     >;
     readonly callFoldGeneric: readonly PinnedCallFoldRule[];
-    readonly callFoldUnview: readonly PinnedCallFoldRule[];
 }
 
 function buildPinnedRuleIndex(
@@ -7479,7 +7432,6 @@ function buildPinnedRuleIndex(
     const memberCallByProperty = new Map<string, PinnedMemberCallRule[]>();
     const callFoldByOperation = new Map<string, PinnedCallFoldRule[]>();
     const callFoldGeneric: PinnedCallFoldRule[] = [];
-    const callFoldUnview: PinnedCallFoldRule[] = [];
     const push = <V>(map: Map<string, V[]>, key: string, value: V): void => {
         const list = map.get(key);
         if (list) list.push(value);
@@ -7496,8 +7448,6 @@ function buildPinnedRuleIndex(
             for (const name of names) push(memberReadByName, name, rule);
         } else if (rule.kind === "member-call") {
             push(memberCallByProperty, rule.property, rule);
-        } else if (rule.unviewCall) {
-            callFoldUnview.push(rule);
         } else if (rule.operation !== undefined) {
             push(callFoldByOperation, rule.operation, rule);
         } else {
@@ -7510,18 +7460,12 @@ function buildPinnedRuleIndex(
         memberCallByProperty,
         callFoldByOperation,
         callFoldGeneric,
-        callFoldUnview,
     };
 }
 
 const PINNED_RULE_INDEXES: Readonly<
     Record<PinnedHandleMemberPhase, PinnedRuleIndex>
 > = {
-    "pre-engine": buildPinnedRuleIndex(
-        PINNED_HANDLE_MEMBER_RULES.filter(
-            (rule) => rule.phase === "pre-engine",
-        ),
-    ),
     statement: buildPinnedRuleIndex(
         PINNED_HANDLE_MEMBER_RULES.filter((rule) => rule.phase === "statement"),
     ),
@@ -7649,20 +7593,6 @@ function matchPinnedHandleMemberRule(
                 const matched = matchCallFoldRule(expression, rule, checker);
                 if (matched) return matched;
             }
-            for (const rule of index.callFoldUnview) {
-                const matched = matchCallFoldRule(expression, rule, checker);
-                if (matched) return matched;
-            }
-            return undefined;
-        }
-        case "view": {
-            if (index.callFoldUnview.length === 0) return undefined;
-            const candidate = unview(expression);
-            if (candidate.kind !== "call") return undefined;
-            for (const rule of index.callFoldUnview) {
-                const matched = matchCallFoldRule(candidate, rule, checker);
-                if (matched) return matched;
-            }
             return undefined;
         }
         default:
@@ -7672,7 +7602,6 @@ function matchPinnedHandleMemberRule(
 
 /**
  * Applies the unified pinned-handle member rule table for the requested phase:
- * `"pre-engine"` (thin-instance upload helpers before engine analysis),
  * `"statement"` (statement-only member calls before argument hoisting, with
  * explicit refusals for unread-result rules used in expression position), or
  * `"expression"` (physics private members, container folds, and handle-member
@@ -7709,13 +7638,6 @@ export function applyPinnedHandleMemberRules(
                     );
                 });
         }
-        return;
-    }
-    if (phase === "pre-engine") {
-        for (const fn of program.functions)
-            rewriteFunction(fn, (expression) =>
-                matchPinnedHandleMemberRule(expression, index, checker, false),
-            );
         return;
     }
     const rewrite = rewriter((expression) => {

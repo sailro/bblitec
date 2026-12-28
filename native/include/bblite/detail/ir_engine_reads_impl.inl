@@ -429,6 +429,8 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
         return live_vec3_set(*lv, key, value);
     if (const auto* se = object.get_if<StoredEngine>())
         return stored_engine_set(*se, key, value);
+    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
+        return thin_instance_pool_set(**pool, key, value);
     Engine* engine = reads_engine().try_get();
     if (!engine)
         return false;

@@ -1561,7 +1561,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             owner: "gpu-device",
             property: "queue",
             unsupported:
-                "Raw GPU device access is supported only inside the recognized thin-instance matrix upload helper.",
+                "A GPU device's queue is supported only as the receiver of writeBuffer and writeTexture.",
         },
         {
             owner: "engine",

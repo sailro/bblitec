@@ -10276,8 +10276,15 @@ void enable_thin_instance_gpu_culling(Engine& engine, MeshHandle mesh, bool enab
 void set_thin_instance_matrix(Engine& engine, MeshHandle mesh, double index,
                               const js::NumericArrayView& matrix);
 void flush_thin_instances(Engine& engine, MeshHandle mesh);
-void upload_thin_instance_matrices(Engine& engine, MeshHandle mesh, const js::F32Array& matrices,
-                                   double count);
+/** The arguments of `GPUQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size)`, in order. */
+struct GpuBufferWrite {
+    GpuHandle buffer;
+    double buffer_offset;
+    js::ArrayBuffer data;
+    double data_offset;
+    double size;
+};
+void write_gpu_buffer(Engine& engine, const GpuBufferWrite& write);
 ThinMaterialBindingOwner create_thin_material_binding(const Engine&, MeshHandle, MaterialHandle);
 void set_thin_instance_colors(Engine& engine, MeshHandle mesh, const js::F32Array& colors);
 void set_thin_instance_color(Engine& engine, MeshHandle mesh, double index, double r, double g,

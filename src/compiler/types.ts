@@ -1846,9 +1846,9 @@ export type ValueKind =
     | "engine"
     | "environment-textures"
     | "pbr-local-probe-set"
-    // A captured browser GPUDevice: its identity, `createSampler`, and a
-    // structurally recognized thin-instance upload helper replaced as a
-    // unit. No other raw device operation is part of the compiled surface.
+    // A captured browser GPUDevice: its identity, `createSampler`, and its
+    // queue's `writeBuffer` and `writeTexture`. No other raw device operation
+    // is part of the compiled surface.
     | "gpu-device"
     | "gpu-texture"
     | "gpu-texture-view"

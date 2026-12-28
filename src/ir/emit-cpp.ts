@@ -36,6 +36,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     engineOperation,
+    GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
     SCENE_BEFORE_RENDER_LIST,
     type SpelledField,
@@ -227,6 +228,7 @@ import {
     generationValue,
     nativeTypeof,
     pinnedWgslTemplate,
+    deviceQueueCall,
     pixelsTextureUpload,
     possibleValues,
     UNKNOWN_AT_GENERATION,
@@ -19085,7 +19087,7 @@ class ProgramEmitter {
                     scope,
                 );
                 if (beforeRender) return beforeRender;
-                const upload = this.pixelsTextureUpload(expression, scope);
+                const upload = this.deviceQueueWrite(expression, scope);
                 if (upload) return upload;
                 // An engine object's method yielding a value (a GPU
                 // texture's view, a device's sampler).
@@ -19197,7 +19199,7 @@ class ProgramEmitter {
                 if (beforeRender) return beforeRender;
                 const assigned = this.engineObjectAssign(expression, scope);
                 if (assigned) return assigned;
-                const upload = this.pixelsTextureUpload(expression, scope);
+                const upload = this.deviceQueueWrite(expression, scope);
                 if (upload) return upload;
                 // The engine's erased surface canvas is no operand: its
                 // methods' rows spell it over the engine.
@@ -19229,6 +19231,60 @@ class ProgramEmitter {
             read.kind === "local" &&
             facts.surfaceCanvases.has(read.local)
         );
+    }
+
+    /** A write of the engine's GPU queue (`deviceQueueCall`), a texture's or a buffer's; undefined for another call. */
+    private deviceQueueWrite(
+        expression: IrExpression,
+        scope: Scope,
+    ): Spelled | undefined {
+        return (
+            this.pixelsTextureUpload(expression, scope) ??
+            this.gpuBufferWrite(expression, scope)
+        );
+    }
+
+    /**
+     * `device.queue.writeBuffer(buffer, offset, data, dataOffset, size)` on
+     * the engine's GPU device, its data an ArrayBuffer (`GPU_BUFFER_WRITE`):
+     * the queue is never held; undefined for another call.
+     */
+    private gpuBufferWrite(
+        expression: IrExpression,
+        scope: Scope,
+    ): Spelled | undefined {
+        const args = deviceQueueCall(expression, "writeBuffer");
+        if (!args) return undefined;
+        const node = expression.node;
+        const engine = this.engineProgram?.facts.engineLocal;
+        const [buffer, offset, data, dataOffset, size] = args.map((argument) =>
+            argument.spread
+                ? undefined
+                : this.engineOperand(argument.value, scope),
+        );
+        const target = buffer?.boxed?.();
+        const bytes = data?.arrayBuffer?.("GPUQueue.writeBuffer's data");
+        const numbers = [offset, dataOffset, size].map((lane) =>
+            lane?.asNumber?.(),
+        );
+        if (
+            !engine ||
+            args.length !== 5 ||
+            target === undefined ||
+            bytes === undefined ||
+            numbers.some((lane) => lane === undefined)
+        )
+            return refuse(
+                node,
+                "GPUQueue.writeBuffer takes a buffer of the program's engine, its offset, an ArrayBuffer, the data's offset and size here.",
+            );
+        return {
+            cpp: GPU_BUFFER_WRITE.cpp(
+                this.hostEngineReference(engine, scope, node),
+                [target, numbers[0]!, bytes, numbers[1]!, numbers[2]!],
+            ),
+            held: "void",
+        };
     }
 
     /**
