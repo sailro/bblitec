@@ -68,13 +68,7 @@ DawnFogVolume3D create_3d_rgba16f(DawnState& state, std::uint32_t width, std::ui
 
 DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std::string& stem,
                                                      const char* label,
-                                                     const char* entry_point = "main",
-                                                     bool* out_has_light_cookies = nullptr) {
-    if (out_has_light_cookies) {
-        const auto bytes = read_binary_file(gpu_shader_path(stem + ".native.wgsl"));
-        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        *out_has_light_cookies = text.find("lightCookies") != std::string_view::npos;
-    }
+                                                     const char* entry_point = "main") {
     DawnShaderModule mod{load_wgsl_module(state, stem)};
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.label = string_view(label);
@@ -263,11 +257,16 @@ DawnVolumetricFogInstance& ensure_fog_instance(DawnState& state, VolumetricFogHa
     DawnVolumetricFogInstance& inst = vfs.instances[handle.value];
     if (inst.program_id != fog.program_id) {
         const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
-        inst.inject_pipeline = create_fog_compute_pipeline(
-            state, prefix + "-inject.comp", "fog-inject", "main", &inst.inject_has_light_cookies);
+        inst.inject_pipeline =
+            create_fog_compute_pipeline(state, prefix + "-inject.comp", "fog-inject");
         inst.integrate_pipeline =
-            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate", "main",
-                                        &inst.integrate_has_light_cookies);
+            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate");
+#if BBLITE_LIGHT_COOKIES
+        inst.inject_has_light_cookies =
+            dawn_compute_stage_binds(prefix + "-inject.comp", "lightCookies");
+        inst.integrate_has_light_cookies =
+            dawn_compute_stage_binds(prefix + "-integrate.comp", "lightCookies");
+#endif
         inst.composite_pipeline.reset();
         inst.composite_samples = 0;
         if (fog.temporal_reprojection) {

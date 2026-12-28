@@ -1189,6 +1189,18 @@ inline std::vector<DawnReflectedBinding> read_dawn_reflected_bindings(std::strin
     return rows;
 }
 
+/** Whether a deployed compute stage's `.slots` sidecar lists a resource named `name`. */
+inline bool dawn_compute_stage_binds(std::string_view stem, std::string_view name) {
+    const std::vector<std::uint8_t> bytes = read_dawn_shader_file(std::string(stem), ".slots");
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    bool binds = false;
+    for_each_sidecar_line(text, [&](std::string_view line) {
+        const std::vector<std::string_view> words = sidecar_words(line);
+        binds = binds || (words.size() > 1 && !line.starts_with('@') && words[1] == name);
+    });
+    return binds;
+}
+
 /** Whether two stages declare one binding as the same resource. */
 inline bool same_dawn_binding_shape(const WGPUBindGroupLayoutEntry& left,
                                     const WGPUBindGroupLayoutEntry& right) {
