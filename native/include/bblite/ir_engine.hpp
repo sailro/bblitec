@@ -817,17 +817,16 @@ template <class Decls, class Decl, class Read>
     for (const auto& declared : meta->*list) {
         static const Shape& shape = Shape::literal({"decl"});
         const Value slot = make_object(shape, {decl(declared)});
-        define_accessor(
-            slot, "current",
-            Value(Function(js::make_closure(
-                std::tuple<WeakEngine, MaterialHandle, std::uint32_t>{WeakEngine{engine}, material,
-                                                                      index++},
-                [](auto& held, Value, Args) -> Value {
-                    const auto current =
-                        Read{}(*std::get<0>(held), std::get<1>(held), std::get<2>(held));
-                    return current ? box_engine(*current) : Value(Null{});
-                }))),
-            Value());
+        define_accessor(slot, "current",
+                        Value(Function(js::make_closure(
+                            std::tuple<WeakEngine, MaterialHandle, std::uint32_t>{
+                                WeakEngine{engine}, material, index++},
+                            [](auto& held, Value, Args) -> Value {
+                                const auto current = Read{}(*std::get<0>(held), std::get<1>(held),
+                                                            std::get<2>(held));
+                                return current ? box_engine(*current) : Value(Null{});
+                            }))),
+                        Value());
         map_set(slots, Value(declared.name), slot);
     }
     return slots;
@@ -881,20 +880,19 @@ template <class Decls, class Decl, class Read>
     return slots;
 }
 [[nodiscard]] inline Value shader_texture_slots_value(Engine& engine, MaterialHandle material) {
-    return detail::shader_current_slots(
-        engine, material, &ShaderMaterialMeta::sampler_decls, &detail::shader_sampler_decl,
-        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
-            return shader_slot_texture(owner, held, slot);
-        });
+    return detail::shader_current_slots(engine, material, &ShaderMaterialMeta::sampler_decls,
+                                        &detail::shader_sampler_decl,
+                                        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
+                                            return shader_slot_texture(owner, held, slot);
+                                        });
 }
 [[nodiscard]] inline Value shader_storage_buffer_slots_value(Engine& engine,
                                                              MaterialHandle material) {
-    return detail::shader_current_slots(
-        engine, material, &ShaderMaterialMeta::storage_buffer_decls,
-        &detail::shader_typed_decl<ShaderMaterialMeta::StorageDecl>,
-        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
-            return shader_slot_storage_buffer(owner, held, slot);
-        });
+    return detail::shader_current_slots(engine, material, &ShaderMaterialMeta::storage_buffer_decls,
+                                        &detail::shader_typed_decl<ShaderMaterialMeta::StorageDecl>,
+                                        [](Engine& owner, MaterialHandle held, std::uint32_t slot) {
+                                            return shader_slot_storage_buffer(owner, held, slot);
+                                        });
 }
 
 [[nodiscard]] inline Value shader_uniform_version_value(const Engine& engine,

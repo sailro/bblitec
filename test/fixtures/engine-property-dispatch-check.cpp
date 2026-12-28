@@ -131,15 +131,13 @@ void check_camera(Engine& engine) {
 }
 
 void check_engine_and_light(StoredEngine& engine) {
-    assert(refusal([&] {
-               static_cast<void>(read(box_engine(engine), "format"));
-           }).find("format") != std::string::npos);
+    assert(refusal([&] { static_cast<void>(read(box_engine(engine), "format")); }).find("format") !=
+           std::string::npos);
     engine->lights.emplace_back();
     engine->lights[0].parented_meshes.push_back(MeshHandle{0});
     const Value light = box_engine(LightHandle{0});
-    assert(refusal([&] {
-               static_cast<void>(read(light, "children"));
-           }).find("children") != std::string::npos);
+    assert(refusal([&] { static_cast<void>(read(light, "children")); }).find("children") !=
+           std::string::npos);
 }
 
 /** `mesh.material = { ...mesh.material, <key>: value }`: each property is stored, or refuses. */
