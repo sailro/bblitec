@@ -9,7 +9,7 @@
  * the caches (`mesh-lod-cache.ts`) are the pin's own statements over structs
  * emitted from the pin's own declarations.
  */
-import { type CallAdapter, type RecordSpec } from "./pinned-record-lowerer.js";
+import type { CallAdapter, RecordSpec } from "./pinned-record-lowerer.js";
 import { libraryEngineRecords } from "./library-runtime.js";
 import {
     functionOf as fn,

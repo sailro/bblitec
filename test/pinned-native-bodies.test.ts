@@ -816,20 +816,30 @@ test(
             textureAsset: "fixture.png",
             continuation: { graph, facts: { ...facts, set }, snapshot },
         }));
+        entries.push({
+            bake: { ...bake.systems[0]!, set: 2, blendMode: 4 },
+            exactBlend: true,
+            textureAsset: "fixture.png",
+            live: { graph, facts: { ...facts, set: 2 } },
+        });
         const context = new LoweringContext();
+        const mapping = {
+            exact: true,
+            pixelsPerUnit: 220,
+            originPx: [0, 0],
+            invertY: true,
+        } as const;
         const particle = new NodeParticleLowerer(context).lower(entries, [
             {
+                ...mapping,
                 systems: [
                     { set: 0, system: 0 },
                     { set: 1, system: 0 },
                 ],
-                exact: true,
                 autoStart: false,
-                pixelsPerUnit: 220,
-                originPx: [0, 0],
-                invertY: true,
                 retainFrozen: true,
             },
+            { ...mapping, systems: [{ set: 2, system: 0 }], autoStart: true },
         ]);
         const sprite = new SpriteLowerer(context).lowerCore();
         const { buildNodeParticleSet } = await importPinnedModule<{

@@ -3,19 +3,35 @@ import { type LoweringContext, unwrapExpression } from "./context.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { recordAt } from "../compiler/record-access.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { lowerCascadesLeavingCoverage } from "./pinned-csm.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
-import { PinnedRecordModel, type RecordSpec } from "./pinned-record-lowerer.js";
 import {
+    type CallAdapter,
+    type MemberSpec,
+    PinnedRecordModel,
+    type RecordSchema,
+    type RecordSpec,
+} from "./pinned-record-lowerer.js";
+import {
+    arrayOf,
+    functionOf,
+    matrixValues,
     members,
+    nativeObject,
     optionalOf,
     reads,
     recordOf,
     recordScalars,
+    type RecordShape,
+    spelled,
+    typedF32,
 } from "./record-shapes.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { sameSource, soleBindingName } from "../compiler/syntax.js";
 
 const gateModule = "src/shadow/csm-refit-gate.ts";
 const cacheModule = "src/shadow/csm-shadow-cache.ts";
+const hooksModule = "src/shadow/csm-shadow-task-hooks.ts";
+const cameraModule = "src/camera/camera.ts";
 const enableModule = "src/shadow/enable-csm-static-cache.ts";
 
 /**
@@ -25,7 +41,7 @@ const enableModule = "src/shadow/enable-csm-static-cache.ts";
  */
 const gateRecords: readonly RecordSpec[] = [
     {
-        pinned: ["CsmRefitCaster"],
+        pinned: ["CsmRefitCaster", "Mesh"],
         cpp: "CsmRefitCasterView",
         reference: false,
         native: true,
@@ -80,6 +96,374 @@ const gateRecords: readonly RecordSpec[] = [
     },
 ];
 
+const { number, boolean, void: none } = recordScalars;
+
+/** A member of the cached task state read and written through the frame. */
+const stored = (shape: RecordShape, path: string): MemberSpec => ({
+    shape,
+    access: (owner) => `${owner}->${path}`,
+    assign: (owner, value) => `${owner}->${path} = ${value}`,
+});
+
+/** The cached task state's gate: `CsmRefitGate<Mesh>`, as the model instantiates it. */
+type GateShape = () => RecordShape;
+
+/**
+ * `renderCsmShadowMapCached`'s records. The pin reads the engine, the scene,
+ * the generator, its configuration and its cached task state as objects of
+ * their own; natively each is a view of the one frame (`CsmCacheFrame`)
+ * whose members name the native owners. A render pass or a texture copy the
+ * pin encodes becomes an entry of the plan the backend's task loop runs.
+ */
+const frameRecords = (gate: GateShape): readonly RecordSpec[] => [
+    nativeObject(["EngineContext"], "CsmCacheFrameRef", [
+        [
+            "_currentEncoder",
+            reads(recordOf("GPUCommandEncoder"), (owner) => owner),
+        ],
+    ]),
+    nativeObject(["GPUCommandEncoder"], "CsmCacheFrameRef", []),
+    nativeObject(["SceneContext"], "CsmCacheFrameRef", [
+        [
+            "camera",
+            reads(
+                optionalOf(recordOf("Camera")),
+                (owner) => `${owner}->camera`,
+            ),
+        ],
+        [
+            "_renderableVersion",
+            reads(
+                number,
+                (owner) =>
+                    `static_cast<double>(${owner}->scene.state->renderable_version)`,
+            ),
+        ],
+    ]),
+    nativeObject(["ShadowGenerator"], "CsmCacheFrameRef", [
+        ["_light", reads(recordOf("DirectionalLight"), (owner) => owner)],
+    ]),
+    nativeObject(["CsmConfig"], "CsmCacheFrameRef", [
+        [
+            "_numCascades",
+            reads(
+                number,
+                (owner) =>
+                    `static_cast<double>(${owner}->generator.csm_num_cascades)`,
+            ),
+        ],
+        [
+            "_forceRefreshEveryFrame",
+            reads(
+                boolean,
+                (owner) => `${owner}->generator.force_refresh_every_frame`,
+            ),
+        ],
+    ]),
+    nativeObject(["DirectionalLight"], "CsmCacheFrameRef", [
+        ["worldMatrix", reads(typedF32, (owner) => `${owner}->light_world()`)],
+        ["direction", reads(recordOf("ObservableVec3"), (owner) => owner)],
+    ]),
+    nativeObject(
+        ["ObservableVec3"],
+        "CsmCacheFrameRef",
+        ["x", "y", "z"].map((axis) => [
+            axis,
+            reads(number, (owner) => `${owner}->light.direction.${axis}`),
+        ]),
+    ),
+    nativeObject(["Camera"], "CsmCameraRef", [
+        [
+            "worldMatrixVersion",
+            reads(number, (owner) => `${owner}->world_matrix_version`),
+        ],
+        ["_projRev", reads(number, (owner) => `${owner}->projection_revision`)],
+        // The engine's mode: a floating-origin camera's view-projection is
+        // eye-relative, whichever camera it is.
+        [
+            "_useFloatingOrigin",
+            reads(boolean, () => "(BBLITE_FLOATING_ORIGIN != 0)"),
+        ],
+    ]),
+    nativeObject(["CsmCoverageState"], "CsmCoverageRef", [
+        ["_radiusScale", stored(number, "radius_scale")],
+        ["_projRev", stored(number, "projection_revision")],
+        ["_poseVersion", stored(number, "pose_version")],
+        ["_fitCamera", stored(optionalOf(recordOf("Camera")), "fit_camera")],
+        ["_fitPose", stored(number, "fit_pose")],
+        ["_notifiedCamVersion", stored(number, "notified_camera_version")],
+        ["_merged", stored(arrayOf(number), "merged")],
+    ]),
+    nativeObject(["CsmCachedTaskState", "CsmTaskState"], "CsmCacheFrameRef", [
+        ["_scene", reads(recordOf("SceneContext"), (owner) => owner)],
+        ["_lastCamVersion", stored(number, "cache.last_camera_version")],
+        [
+            "_lastCamera",
+            stored(optionalOf(recordOf("Camera")), "cache.last_camera"),
+        ],
+        ["_lastCamAspect", stored(number, "cache.last_camera_aspect")],
+        [
+            "_cachedContentVersion",
+            stored(number, "cache.cached_content_version"),
+        ],
+        [
+            "_coverage",
+            reads(
+                optionalOf(recordOf("CsmCoverageState")),
+                (owner) => `${owner}->coverage()`,
+            ),
+        ],
+        [
+            "_casterMeshes",
+            reads(
+                arrayOf(recordOf("CsmRefitCaster")),
+                (owner) => `${owner}->refit.casters`,
+            ),
+        ],
+        [
+            "_gate",
+            {
+                get shape() {
+                    return gate();
+                },
+                access: (owner) => `${owner}->refit.gate`,
+            },
+        ],
+        [
+            "_staticScheduler",
+            reads(
+                recordOf("CsmStaticRefitScheduler"),
+                (owner) => `${owner}->refit.scheduler`,
+            ),
+        ],
+        [
+            "_onPromote",
+            reads(
+                functionOf([recordOf("CsmRefitCaster")], none),
+                (owner) => `${owner}->refit.on_move`,
+            ),
+        ],
+        [
+            "_onDemote",
+            reads(
+                functionOf([recordOf("CsmRefitCaster")], none),
+                (owner) => `${owner}->refit.on_move`,
+            ),
+        ],
+        // The fit scratch is the cache's own; what the state holds is which.
+        [
+            "_pendingCascades",
+            stored(
+                optionalOf(recordOf("CsmCascades")),
+                "refit.pending_cascades",
+            ),
+        ],
+        // Read by the adapters alone, off the frame.
+        ["_cascadeScratch", reads(recordOf("CsmCascades"), (owner) => owner)],
+        ["_uboData", reads(recordOf("CsmCascades"), (owner) => owner)],
+        ["_cacheTexture", reads(recordOf("CsmCascades"), (owner) => owner)],
+        [
+            "_pendingTransfers",
+            reads(
+                { kind: "set", element: recordOf("RenderTask") },
+                (owner) => `${owner}->refit.pending_transfers`,
+            ),
+        ],
+        [
+            "_staticTasks",
+            reads(
+                arrayOf(recordOf("RenderTask")),
+                (owner) => `${owner}->refit.static_tasks`,
+            ),
+        ],
+        [
+            "_tasks",
+            reads(
+                arrayOf(recordOf("RenderTask")),
+                (owner) => `${owner}->refit.tasks`,
+            ),
+        ],
+    ]),
+    {
+        pinned: ["RenderTask"],
+        cpp: "CsmCascadeTask",
+        reference: false,
+        native: true,
+        members: members([
+            [
+                "execute",
+                spelled(
+                    functionOf([], number),
+                    (owner) => `${owner}.execute()`,
+                ),
+            ],
+            // A cascade's pass lists its casters by mesh: what it draws is
+            // resolved from them, so none is ever left pending.
+            [
+                "_renderables",
+                reads(recordOf("CascadeRenderables"), (owner) => owner),
+            ],
+            [
+                "_pendingMeshes",
+                reads(
+                    optionalOf(recordOf("CascadePending")),
+                    () => "js::Nullable<CsmNoPendingMeshes>()",
+                ),
+            ],
+        ]),
+    },
+    {
+        pinned: ["CascadeRenderables"],
+        cpp: "CsmCascadeTask",
+        reference: false,
+        native: true,
+        members: members([
+            ["length", reads(number, (owner) => `${owner}.drawn()`)],
+        ]),
+    },
+    {
+        pinned: ["CascadePending"],
+        cpp: "CsmNoPendingMeshes",
+        reference: false,
+        native: true,
+        members: members([["length", reads(number, () => "0.0")]]),
+    },
+    nativeObject(["CsmCascades"], "CsmFittedCascadesRef", []),
+];
+
+/**
+ * The calls of the cached frame that are another lowering's or the
+ * platform's: the camera key and aspect the PAL keys every generator on, the
+ * cascade fit and the coverage test (`pinned-csm.ts`), the publication into
+ * the generator's record, and the GPU work, which becomes the frame's plan.
+ */
+function frameAdapters(
+    context: LoweringContext,
+): ReadonlyMap<string, CallAdapter> {
+    return new Map<string, CallAdapter>([
+        [
+            `${cameraModule}#_cameraChangeKey`,
+            {
+                cpp: (_argument, _call, local) =>
+                    `${local("cached")}->camera_version`,
+            },
+        ],
+        [
+            `${hooksModule}#csmCameraAspect`,
+            { cpp: (argument) => `${argument(0)}->camera_aspect` },
+        ],
+        [
+            `${hooksModule}#_computeCsmCascades`,
+            {
+                cpp: (argument) =>
+                    `${argument(0)}->fit_cascades(${argument(6)})`,
+            },
+        ],
+        [
+            `${cacheModule}#rebuildTransferTarget`,
+            { cpp: (argument) => `${argument(0)}.refill()` },
+        ],
+        [
+            `${cacheModule}#cascadesLeavingCoverage`,
+            {
+                cpp: (argument) =>
+                    `${argument(0)}->cascades_leaving_coverage(${argument(1)}, ${argument(2)})`,
+            },
+        ],
+        [
+            `${cacheModule}#publishCsmCascades`,
+            {
+                cpp: (argument) =>
+                    `${argument(2)}->publish_cascades(${argument(4)}, ${argument(5)})`,
+            },
+        ],
+        [
+            `${cacheModule}#notifyReceivers`,
+            { cpp: (argument) => `${argument(0)}->notify_receivers()` },
+        ],
+        [
+            "engine._currentEncoder.copyTextureToTexture",
+            {
+                cpp: (_argument, call, local) => {
+                    const layer = copiedLayer(context, call);
+                    return layer
+                        ? `${local("engine")}->copy_layer(${local(layer)})`
+                        : `${local("engine")}->copy_every_layer()`;
+                },
+            },
+        ],
+    ]);
+}
+
+/**
+ * The layer a cache copy names, or nothing for the copy of every layer. Both
+ * go from the cache texture to the generator's map at the same layer.
+ */
+function copiedLayer(
+    context: LoweringContext,
+    call: ts.CallExpression | ts.NewExpression,
+): string | undefined {
+    const [source, destination, extent] = call.arguments ?? [];
+    const shapes = (layer: string, layers: string): readonly string[] => [
+        `{ texture: cached._cacheTexture${layer} }`,
+        `{ texture: sg._depthTexture${layer} }`,
+        `{ width: cfg._mapSize, height: cfg._mapSize, depthOrArrayLayers: ${layers} }`,
+    ];
+    const matches = (expected: readonly string[]): boolean =>
+        [source, destination, extent].every(
+            (argument, index) =>
+                argument !== undefined &&
+                context.expressionMatchesShape(
+                    argument,
+                    `(${expected[index]!})`,
+                ),
+        );
+    if (matches(shapes("", "cfg._numCascades"))) return undefined;
+    if (matches(shapes(", origin: { x: 0, y: 0, z: cascade }", "1")))
+        return "cascade";
+    return context.contractError(
+        call,
+        "Expected a static-cache copy of every layer or of one cascade's.",
+    );
+}
+
+/** The gate's and the cached frame's schema. */
+function csmCacheSchema(
+    context: LoweringContext,
+    gate: GateShape,
+): RecordSchema {
+    return {
+        records: [...gateRecords, ...frameRecords(gate)],
+        values: new Map(matrixValues),
+        adapters: frameAdapters(context),
+        globals: new Map<string, CallAdapter>([
+            [
+                "performance.now",
+                {
+                    cpp: (_argument, _call, local) =>
+                        `${local("cached")}->now_ms`,
+                },
+            ],
+        ]),
+    };
+}
+
+/** An interface as the model's own checked program declares it. */
+function typedInterface(
+    model: PinnedRecordModel,
+    module: string,
+    name: string,
+): ts.InterfaceDeclaration {
+    const file = model.typed.sourceFile(module);
+    return (
+        file.statements.find(
+            (statement): statement is ts.InterfaceDeclaration =>
+                ts.isInterfaceDeclaration(statement) &&
+                statement.name.text === name,
+        ) ?? model.fail(file, `Expected the pinned interface ${name}.`)
+    );
+}
+
 /**
  * `createCsmRefitGate` (instantiated at its caster view, as the cache's
  * `createCsmRefitGate<Mesh>` is) and `createCsmStaticRefitScheduler`,
@@ -90,21 +474,33 @@ function csmRefitLibrary(context: LoweringContext): {
     includes: readonly string[];
     source: string;
 } {
-    const model = new PinnedRecordModel(
+    const model: PinnedRecordModel = new PinnedRecordModel(
         context,
-        context.store.program.modules([gateModule]),
-        { records: gateRecords, values: new Map(), adapters: new Map() },
+        context.store.program.modules([gateModule, cacheModule]),
+        csmCacheSchema(context, () => {
+            const state = typedInterface(
+                model,
+                cacheModule,
+                "CsmCachedTaskState",
+            );
+            const member = state.members.find((candidate) =>
+                sameSource(candidate.name, "_gate"),
+            );
+            if (!member)
+                return context.contractError(
+                    state,
+                    "Expected the cached task state's gate.",
+                );
+            return model.shapeOf(
+                model.checker.getTypeAtLocation(member),
+                member,
+            );
+        }),
     );
     const gate = model.functionDeclaration(gateModule, "createCsmRefitGate");
-    const caster = model.typed
-        .sourceFile(gateModule)
-        .statements.find(
-            (statement): statement is ts.InterfaceDeclaration =>
-                ts.isInterfaceDeclaration(statement) &&
-                statement.name.text === "CsmRefitCaster",
-        );
+    const caster = typedInterface(model, gateModule, "CsmRefitCaster");
     const parameter = gate.typeParameters?.[0];
-    if (!caster || !parameter || gate.typeParameters?.length !== 1)
+    if (!parameter || gate.typeParameters?.length !== 1)
         return context.contractError(
             gate,
             "Expected createCsmRefitGate<M extends CsmRefitCaster>.",
@@ -123,6 +519,7 @@ function csmRefitLibrary(context: LoweringContext): {
     });
     const { declarations, definitions } = model.lower([
         model.functionDeclaration(gateModule, "createCsmStaticRefitScheduler"),
+        model.functionDeclaration(cacheModule, "renderCsmShadowMapCached"),
     ]);
     const records = gateRecords.map((spec) => spec.pinned[0]!);
     for (const name of records)
@@ -172,25 +569,90 @@ struct CsmRefitCasterView {
     }
 };
 
+struct CsmCacheFrame;
+struct CsmRefitRuntime;
+/** The frame \`renderCsmShadowMapCached\` runs over (see the schema). */
+using CsmCacheFrameRef = CsmCacheFrame*;
+using CsmCameraRef = const CameraRecord*;
+using CsmCoverageRef = CsmCoverageState*;
+/** \`_pendingCascades\`: the cache's own fit, while cascades of it are due. */
+using CsmFittedCascadesRef = const std::vector<ShadowCascade>*;
+
+/** \`_pendingMeshes\`: a pass lists its casters whole, so none is pending. */
+struct CsmNoPendingMeshes {};
+
+/** One cascade's static or dynamic caster pass, as the cached frame schedules it. */
+struct CsmCascadeTask {
+    CsmRefitRuntime* refit = nullptr;
+    std::uint32_t cascade = 0;
+    bool is_static = false;
+    [[nodiscard]] bool operator==(const CsmCascadeTask&) const = default;
+    [[nodiscard]] std::size_t key_hash() const noexcept {
+        return (static_cast<std::size_t>(cascade) << 1u) | (is_static ? 1u : 0u);
+    }
+    /** The pass runs this frame; the backend counts its draws. */
+    double execute() const;
+    /** How many meshes the pass draws. */
+    [[nodiscard]] double drawn() const;
+    /** \`rebuildTransferTarget\`: refill the passes whose casters the gate moved. */
+    void refill() const;
+};
+
 ${model.structs(emitted)}
 ${declarations}
-${definitions}
 
 /**
- * A cached task state's \`_gate\` and \`_staticScheduler\`, the caster
- * array the gate adopts, and the promote/demote callback, which records
- * that the static and dynamic passes must be refilled.
+ * A cached task state's \`_gate\`, \`_staticScheduler\` and passes, the caster
+ * array the gate adopts, and the promote/demote callback, which queues the
+ * refill of the static and dynamic passes.
  */
 struct CsmRefitRuntime {
+    CsmCacheFrameRef frame = nullptr;
     decltype(create_csm_refit_gate_of_caster(CsmRefitGateOptions{})) gate;
     decltype(create_csm_static_refit_scheduler(0.0, 0.0)) scheduler;
     js::Array<CsmRefitCasterView> casters;
     std::uint64_t casters_list_version = 0;
-    bool moved = false;
     js::Callback<void(CsmRefitCasterView)> on_move;
+    js::Array<CsmCascadeTask> static_tasks;
+    js::Array<CsmCascadeTask> tasks;
+    js::Set<CsmCascadeTask> pending_transfers;
+    CsmFittedCascadesRef pending_cascades = nullptr;
     /** Tracks whether each active cascade layer may contain dynamic shadows or needs a static restore copy. */
     std::vector<bool> layer_has_dynamic;
 };
+
+/** What one frame of \`renderCsmShadowMapCached\` reads and leaves behind. */
+struct CsmCacheFrame {
+    Engine& engine;
+    const Scene& scene;
+    ShadowGeneratorHandle handle;
+    ShadowGeneratorRecord& generator;
+    CsmStaticCacheState& cache;
+    CsmRefitRuntime& refit;
+    const LightRecord& light;
+    CsmCameraRef camera;
+    double camera_version;
+    double camera_aspect;
+    double now_ms;
+    /** Fills the casters the cascade fit reads. */
+    std::function<const std::vector<upstream::ShadowCaster>&()> casters;
+    /** The receivers are owed this frame's block. */
+    bool notified = false;
+
+    [[nodiscard]] CsmCoverageRef coverage() const { return cache.coverage ? &*cache.coverage : nullptr; }
+    [[nodiscard]] js::F32Array light_world() const;
+    [[nodiscard]] js::Nullable<js::Array<double>> cascades_leaving_coverage(
+        CsmCameraRef tested, double aspect) const;
+    CsmFittedCascadesRef fit_cascades(double radius_scale);
+    void publish_cascades(CsmFittedCascadesRef fitted, const js::Array<double>& updated);
+    void notify_receivers() { notified = true; }
+    void copy_layer(double cascade);
+    void copy_every_layer() {
+        for (std::uint32_t cascade = 0; cascade < generator.csm_num_cascades; ++cascade) copy_layer(cascade);
+    }
+};
+
+${definitions}
 
 } // namespace bbl
 
@@ -200,16 +662,13 @@ inline CsmRefitRuntime* csm_refit_runtime(const CsmStaticCacheState& cache) {
     return static_cast<CsmRefitRuntime*>(cache.refit.get());
 }
 
-/** \`syncCasters(casterMeshes)\`: a replaced caster list is a new array. */
-inline void csm_refit_sync(const Engine& engine, CsmRefitRuntime& runtime,
-                           const ShadowGeneratorRecord& generator) {
-    if (runtime.casters_list_version != generator.caster_list_version || !runtime.gate) {
-        runtime.casters = js::Array<CsmRefitCasterView>{};
-        for (const MeshHandle mesh : generator.caster_meshes)
-            runtime.casters.push_back(CsmRefitCasterView{&engine, mesh});
-        runtime.casters_list_version = generator.caster_list_version;
-    }
-    if (runtime.gate) runtime.gate->sync_casters(runtime.casters);
+/** \`_casterMeshes\`: a replaced caster list is a new array, which the gate compares by identity. */
+inline void csm_refit_casters(const Engine& engine, CsmRefitRuntime& runtime,
+                              const ShadowGeneratorRecord& generator) {
+    runtime.casters = js::Array<CsmRefitCasterView>{};
+    for (const MeshHandle mesh : generator.caster_meshes)
+        runtime.casters.push_back(CsmRefitCasterView{&engine, mesh});
+    runtime.casters_list_version = generator.caster_list_version;
 }
 
 /**
@@ -223,15 +682,18 @@ inline void csm_refit_start(const Engine& engine, CsmStaticCacheState& cache,
     CsmRefitGateOptions options;
     options.refit_angle = cache.options.refit_angle;
     options.refit_max_interval_ms = cache.options.refit_max_interval_ms;
-    runtime->casters_list_version = generator.caster_list_version;
-    for (const MeshHandle mesh : generator.caster_meshes)
-        runtime->casters.push_back(CsmRefitCasterView{&engine, mesh});
+    csm_refit_casters(engine, *runtime, generator);
     runtime->gate = create_csm_refit_gate_of_caster(options);
     runtime->gate->sync_casters(runtime->casters);
     runtime->scheduler = create_csm_static_refit_scheduler(
         static_cast<double>(cascades), static_cast<double>(cache.options.static_cascades_per_frame));
+    for (std::uint32_t cascade = 0; cascade < cascades; ++cascade) {
+        runtime->static_tasks.push_back(CsmCascadeTask{runtime.get(), cascade, true});
+        runtime->tasks.push_back(CsmCascadeTask{runtime.get(), cascade, false});
+    }
+    // One refill re-partitions every pass, so the first stands for all.
     runtime->on_move = js::Callback<void(CsmRefitCasterView)>(
-        [moved = &runtime->moved](CsmRefitCasterView) { *moved = true; });
+        [moved = runtime.get()](CsmRefitCasterView) { moved->pending_transfers.add(moved->tasks[0]); });
     runtime->layer_has_dynamic.assign(cascades, true);
     cache.refit = std::move(runtime);
     // createCoverageState, for a padding the cache keeps.
@@ -260,9 +722,9 @@ inline bool csm_refit_is_dynamic(const Engine& engine, const CsmStaticCacheState
 }
 
 /**
- * Asserts the pinned cached render the frame below restates, and the
- * gate and scheduler creation it drives: their shapes are the contract,
- * so a changed pin fails generation instead of drifting from this port.
+ * Asserts the pinned task state creation and cascade publication the native
+ * records below stand for: their shapes are the contract, so a changed pin
+ * fails generation instead of drifting from this port.
  */
 function assertCsmStaticCacheContracts(context: LoweringContext): void {
     const ensure = context.functionDeclaration(
@@ -277,42 +739,6 @@ function assertCsmStaticCacheContracts(context: LoweringContext): void {
         "cache._cascadeCoveragePadding ? createCoverageState(cache._cascadeCoveragePadding) : null",
     ])
         context.expectShapeCount(ensure, shape, "CSM cached task state");
-    const render = context.functionDeclaration(
-        cacheModule,
-        "renderCsmShadowMapCached",
-    ).declaration;
-    for (const shape of [
-        "cached._gate.syncCasters(cached._casterMeshes)",
-        "camera !== cached._lastCamera",
-        "swapped || camVersion !== cached._lastCamVersion || camAspect !== cached._lastCamAspect",
-        "cached._scene._renderableVersion !== cached._cachedContentVersion",
-        "lightWorld[0]! * direction.x + lightWorld[4]! * direction.y + lightWorld[8]! * direction.z",
-        "lightWorld[1]! * direction.x + lightWorld[5]! * direction.y + lightWorld[9]! * direction.z",
-        "lightWorld[2]! * direction.x + lightWorld[6]! * direction.y + lightWorld[10]! * direction.z",
-        "cfg._forceRefreshEveryFrame || contentChanged",
-        "!decision.renderDynamic && !hadPending && !missed",
-        "scheduler.arm(cached._gate._lastRefitDriftOnly() && !scheduler.pending())",
-        "scheduler.pending() ? scheduler.take() : null",
-        "cached._gate._lastDynamicChanged() || cascades?.length === cfg._numCascades",
-        "!!coverage && !camera._useFloatingOrigin",
-        "coverageRefit ? swapped || (camera._projRev ?? 0) !== coverage._projRev || camAspect !== cached._lastCamAspect : cameraChanged",
-        "coverageRefit && camera.worldMatrixVersion !== coverage._poseVersion",
-        "coverageRefit && camVersion !== coverage._notifiedCamVersion",
-        "decision.refit || missed",
-        "coverage?._radiusScale ?? 1",
-        "!merged.includes(cascade)",
-        "scheduler.claim(cascade)",
-        "cascades && coverageRefit && (coverage._fitCamera !== camera || coverage._fitPose !== camera.worldMatrixVersion)",
-    ])
-        context.expectShapeCount(render, shape, "CSM cached render");
-    // The frame notifies the receivers of a camera change it published no
-    // cascade for, on both of its exits.
-    context.expectShapeCount(
-        render,
-        "notifyReceivers(sg, cached._uboData)",
-        "CSM cached camera notification",
-        2,
-    );
     const coverage = context.functionDeclaration(
         cacheModule,
         "createCoverageState",
@@ -341,13 +767,6 @@ function assertCsmStaticCacheContracts(context: LoweringContext): void {
             "-1",
             "Coverage revision",
         );
-    // A dynamic pass runs only when it lists a caster, in both copy arms.
-    context.expectShapeCount(
-        render,
-        "task._renderables.length || task._pendingMeshes?.length",
-        "CSM cached dynamic pass",
-        2,
-    );
     const publish = context.functionDeclaration(
         cacheModule,
         "publishCsmCascades",
@@ -364,73 +783,12 @@ function assertCsmStaticCacheContracts(context: LoweringContext): void {
 }
 
 /**
- * `cascadesLeavingCoverage`, restated under its pinned shapes: the cached
- * frame's coverage test, on the cascades the generator published. `project`
- * is the camera's view-projection, as the cascade fit takes it.
- */
-export function csmCoverageKernel(context: LoweringContext): string {
-    const leaving = context.functionDeclaration(
-        cacheModule,
-        "cascadesLeavingCoverage",
-    ).declaration;
-    for (const shape of [
-        "invertMat4ToRefOrIdentity(getViewProjectionMatrix(camera, aspect), invViewProj)",
-        "(ubo[64 + cascade]! - near) / range",
-        "_csmSliceCornersInto(corners, invViewProj, prevSplit, split)",
-        "2 / Math.hypot(ubo[t]!, ubo[t + 4]!, ubo[t + 8]!)",
-        "ubo[t]! * px + ubo[t + 4]! * py + ubo[t + 8]! * pz + ubo[t + 12]!",
-        "ubo[t + 1]! * px + ubo[t + 5]! * py + ubo[t + 9]! * pz + ubo[t + 13]!",
-        "view[2]! * px + view[6]! * py + view[10]! * pz + view[14]!",
-        "x * x + y * y > 1 || z < 0 || z > depth",
-    ])
-        context.expectShapeCount(leaving, shape, "CSM coverage test");
-    return `/**
- * cascadesLeavingCoverage: the cascades whose published map no longer
- * covers the camera's current slice. The published block holds each
- * transform and split as the float the receiver reads.
- */
-template <typename Camera, typename Project>
-inline std::vector<std::uint32_t> csm_cascades_leaving_coverage(const ShadowGeneratorRecord& generator,
-                                                                 const Camera& camera, double aspect,
-                                                                 const Project project) {
-    std::vector<std::uint32_t> out;
-    const double near_plane = camera.near_plane;
-    const double range = camera.far_plane - near_plane;
-    std::array<float, 16> inverse{};
-    mat4_invert_to_ref_or_identity(project(camera, aspect), inverse);
-    std::array<std::array<double, 3>, 8> corners{};
-    double previous_split = 0.0;
-    for (std::uint32_t cascade = 0; cascade < generator.csm_num_cascades; ++cascade) {
-        const ShadowCascade& published = generator.csm_cascades[cascade];
-        const std::array<float, 16>& ubo = published.transform;
-        const std::array<float, 16>& view = published.view;
-        const double split = (static_cast<double>(static_cast<float>(published.view_frustum_z)) - near_plane) / range;
-        csm_slice_corners_into(corners, inverse, previous_split, split);
-        previous_split = split;
-        const double depth = 2.0 / bbl::js::hypot_js({static_cast<double>(ubo[0]), static_cast<double>(ubo[4]),
-                                                      static_cast<double>(ubo[8])});
-        for (const std::array<double, 3>& corner : corners) {
-            const double px = corner[0], py = corner[1], pz = corner[2];
-            const double x = ubo[0] * px + ubo[4] * py + ubo[8] * pz + ubo[12];
-            const double y = ubo[1] * px + ubo[5] * py + ubo[9] * pz + ubo[13];
-            const double z = view[2] * px + view[6] * py + view[10] * pz + view[14];
-            if (x * x + y * y > 1.0 || z < 0.0 || z > depth) {
-                out.push_back(cascade);
-                break;
-            }
-        }
-    }
-    return out;
-}`;
-}
-
-/**
  * `enableCsmStaticCache`'s runtime, as a header both backends' shadow
  * refresh includes: the refit gate (`createCsmRefitGate`), the static refit
- * scheduler (`createCsmStaticRefitScheduler`) and one frame of
- * `renderCsmShadowMapCached` up to its GPU work, which becomes a plan --
- * the static passes due, the cache layers to copy, the dynamic passes due
- * -- each backend's task loop executes in the pin's order.
+ * scheduler (`createCsmStaticRefitScheduler`) and
+ * `renderCsmShadowMapCached`, whose GPU work becomes a plan -- the static
+ * passes due, the cache layers to copy, the dynamic passes due -- each
+ * backend's task loop executes in the pin's order.
  *
  * The pin moves a promoted or demoted caster between the cascade's static
  * and dynamic task; here the gate's classification (`isDynamic`) is the
@@ -452,8 +810,10 @@ export function csmStaticCacheHeader(context: LoweringContext): string {
 ${library.includes.map((header) => `#include <${header}>`).join("\n")}
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 ${library.source}
@@ -465,13 +825,13 @@ namespace bbl::upstream {
  * the splits staying at the last full write. Each updated cascade's caster
  * camera takes its view and its biased transform.
  */
-inline void csm_publish_cascades(ShadowGeneratorRecord& generator, const std::vector<std::uint32_t>& updated) {
-    CsmStaticCacheState& cache = *generator.csm_cache;
+inline void csm_publish_cascades(ShadowGeneratorRecord& generator, const std::vector<ShadowCascade>& pending,
+                                 const js::Array<double>& updated) {
     const bool full = updated.size() == generator.csm_num_cascades;
-    generator.csm_cascades.resize(generator.csm_num_cascades);
-    for (const std::uint32_t cascade : updated) {
+    for (const double index : updated) {
+        const auto cascade = static_cast<std::size_t>(index);
         ShadowCascade& published = generator.csm_cascades[cascade];
-        const ShadowCascade& fitted = cache.pending[cascade];
+        const ShadowCascade& fitted = pending[cascade];
         published.transform = fitted.transform;
         published.view = fitted.view;
         published.caster_view_projection = fitted.caster_view_projection;
@@ -482,13 +842,12 @@ inline void csm_publish_cascades(ShadowGeneratorRecord& generator, const std::ve
     }
 }
 
-${csmCoverageKernel(context)}
+${lowerCascadesLeavingCoverage(context)}
 
 /**
- * One frame of \`renderCsmShadowMapCached\`, before its GPU work: returns
- * whether the receivers are notified (cascades were published, or the
- * coverage refit saw a camera change it published none for), and leaves the
- * plan on the cache state. \`fit\` fills the casters the cascade fit reads.
+ * One frame of \`renderCsmShadowMapCached\`: returns whether the receivers
+ * are notified, and leaves the frame's plan on the cache state. \`fit\` fills
+ * the casters the cascade fit reads.
  */
 template <typename Fit>
 inline bool csm_static_cache_frame(Engine& engine, const Scene& scene, ShadowGeneratorHandle handle,
@@ -500,133 +859,91 @@ inline bool csm_static_cache_frame(Engine& engine, const Scene& scene, ShadowGen
     cache.static_due.assign(count, false);
     cache.dynamic_due.assign(count, false);
     cache.copy_layers.clear();
-    CsmRefitRuntime* refit = csm_refit_runtime(cache);
-    if (!camera || !refit) return false;
-    const bool swapped = camera != cache.last_camera;
-    const bool camera_changed =
-        swapped || camera_version != cache.last_camera_version || camera_aspect != cache.last_camera_aspect;
-    // With the coverage refit only a camera swap or a projection or aspect
-    // change refits every cascade; a pose change is answered per cascade.
-    CsmCoverageState* const coverage = cache.coverage ? &*cache.coverage : nullptr;
-    // Not under a floating origin, the engine's mode: the camera's
-    // view-projection is eye-relative there, and every camera change refits.
-    const bool coverage_refit = coverage != nullptr && BBLITE_FLOATING_ORIGIN == 0;
-    const bool refit_for_camera =
-        coverage_refit ? swapped || camera->projection_revision != coverage->projection_revision ||
-                             camera_aspect != cache.last_camera_aspect
-                       : camera_changed;
-    const double content_version = static_cast<double>(scene.state->renderable_version);
-    const bool content_changed = content_version != cache.cached_content_version;
-    csm_refit_sync(engine, *refit, generator);
-    const std::array<float, 16> world = light_world_matrix(light);
-    const double dx = light.direction.x, dy = light.direction.y, dz = light.direction.z;
-    refit->moved = false;
-    const CsmRefitDecision decision = refit->gate->update(
-        world[0] * dx + world[4] * dy + world[8] * dz, world[1] * dx + world[5] * dy + world[9] * dz,
-        world[2] * dx + world[6] * dy + world[10] * dz, now_ms, refit_for_camera,
-        generator.force_refresh_every_frame || content_changed, refit->on_move, refit->on_move);
-    if (refit->moved || cache.membership_dirty) {
-        // The refill re-partitions the same casters between this generator's
-        // own passes: no GPU row changes, and the backend rebuilds those
-        // passes' draw lists alone (\`refilled\`), so the draw-list epoch
-        // every task rebuilds on stays where it was.
-        const std::uint64_t epoch = engine.draw_list_epoch;
-        refresh_shadow_task_meshes(engine, handle);
-        engine.draw_list_epoch = epoch;
-        cache.membership_dirty = false;
-        cache.refilled = true;
-    }
-    const bool had_pending = refit->scheduler->pending();
-    const auto project = [](const CameraRecord& fitted_camera, double fitted_aspect) {
-        return build_view_projection(fitted_camera, fitted_aspect);
-    };
-    // Tested against the maps published so far, before this frame
-    // publishes anything.
-    std::vector<std::uint32_t> missed;
-    if (coverage_refit && camera->world_matrix_version != coverage->pose_version) {
-        coverage->pose_version = camera->world_matrix_version;
-        generator.csm_cascades.resize(count);
-        missed = csm_cascades_leaving_coverage(generator, *camera, camera_aspect, project);
-    }
-    const bool notify_camera = coverage_refit && camera_version != coverage->notified_camera_version;
-    if (coverage) coverage->notified_camera_version = camera_version;
-    if (!decision.render_dynamic && !had_pending && missed.empty()) return notify_camera;
-    // The fit the published cascades are taken from: a coverage miss, and a
-    // spread cascade shown with a later pose than its fit, need a fresh one.
-    const auto fit_cascades = [&] {
-        const std::vector<ShadowCaster>& casters = fit();
-        CsmCascadeScratch scratch(count);
-        const CsmConfig cfg = csm_config(generator);
-        const CsmCascades& cascades = csm_compute_cascades(
-            camera_aspect, *camera, light, cfg, casters, scratch, project,
-            coverage ? coverage->radius_scale : 1.0);
-        cache.pending.resize(count);
-        for (std::size_t index = 0; index < count; ++index) {
-            ShadowCascade& fitted = cache.pending[index];
-            fitted.transform = cascades._transforms[index];
-            fitted.view = cascades._views[index];
-            fitted.view_frustum_z = cascades._viewFrustumZ[index];
-            fitted.frustum_length = cascades._frustumLengths[index];
-            fitted.caster_view_projection = fitted.transform;
-            csm_bias_view_projection(fitted.caster_view_projection, csm_caster_clip_bias(cfg, cascades, index));
-        }
-        if (coverage) {
-            coverage->fit_camera = camera;
-            coverage->fit_pose = camera->world_matrix_version;
-        }
-    };
-    if (decision.refit || !missed.empty()) fit_cascades();
-    if (decision.refit) {
-        cache.last_camera_version = camera_version;
-        cache.last_camera = camera;
-        cache.last_camera_aspect = camera_aspect;
-        cache.cached_content_version = content_version;
-        refit->scheduler->arm(refit->gate->last_refit_drift_only() && !refit->scheduler->pending());
-        if (coverage) coverage->projection_revision = camera->projection_revision;
-    }
-    std::vector<std::uint32_t> cascades;
-    if (refit->scheduler->pending())
-        for (const double cascade : refit->scheduler->take()) cascades.push_back(static_cast<std::uint32_t>(cascade));
-    if (!missed.empty()) {
-        // The missed cascades are re-rendered now, outside the spread budget.
-        for (const std::uint32_t cascade : missed) {
-            if (std::find(cascades.begin(), cascades.end(), cascade) != cascades.end()) continue;
-            refit->scheduler->claim(static_cast<double>(cascade));
-            cascades.push_back(cascade);
-        }
-    } else if (!cascades.empty() && coverage_refit &&
-               (coverage->fit_camera != camera || coverage->fit_pose != camera->world_matrix_version)) {
-        fit_cascades();
-    }
-    if (refit->layer_has_dynamic.size() != count)
-        refit->layer_has_dynamic.assign(count, true);
-    for (const std::uint32_t cascade : cascades) cache.static_due[cascade] = true;
-    if (!cascades.empty()) csm_publish_cascades(generator, cascades);
-    const auto dynamic_drawn = [&](std::uint32_t cascade) {
-        const TaskHandle task = generator.caster_tasks.at(count + cascade);
-        return !handle_at(engine.frame_tasks, task).render_meshes.empty();
-    };
-    const auto schedule_cascade = [&](std::uint32_t cascade) {
-        const bool dyn = dynamic_drawn(cascade);
-        const bool static_rebuilt = cache.static_due[cascade];
-        const bool had_dyn = refit->layer_has_dynamic[cascade];
-        if (static_rebuilt || dyn || had_dyn) {
-            cache.copy_layers.push_back(cascade);
-        }
-        cache.dynamic_due[cascade] = dyn;
-        refit->layer_has_dynamic[cascade] = dyn;
-    };
-    if (refit->gate->last_dynamic_changed() || cascades.size() == count) {
-        for (std::uint32_t cascade = 0; cascade < count; ++cascade)
-            schedule_cascade(cascade);
-    } else {
-        for (const std::uint32_t cascade : cascades)
-            schedule_cascade(cascade);
-    }
-    return !cascades.empty() || notify_camera;
+    CsmRefitRuntime* const refit = csm_refit_runtime(cache);
+    if (!refit) return false;
+    if (refit->casters_list_version != generator.caster_list_version)
+        csm_refit_casters(engine, *refit, generator);
+    if (cache.membership_dirty) refit->pending_transfers.add(refit->tasks[0]);
+    generator.csm_cascades.resize(count);
+    CsmCacheFrame frame{engine, scene, handle, generator, cache, *refit, light, camera,
+                        camera_version, camera_aspect, now_ms, std::ref(fit)};
+    refit->frame = &frame;
+    render_csm_shadow_map_cached(&frame, &frame, &frame, &frame);
+    refit->frame = nullptr;
+    return frame.notified;
 }
 
 } // namespace bbl::upstream
+
+namespace bbl {
+
+inline double CsmCascadeTask::execute() const {
+    CsmStaticCacheState& cache = refit->frame->cache;
+    (is_static ? cache.static_due : cache.dynamic_due)[cascade] = true;
+    return 0.0;
+}
+
+inline double CsmCascadeTask::drawn() const {
+    const CsmCacheFrame& frame = *refit->frame;
+    const TaskHandle task = frame.generator.caster_tasks.at(
+        cascade + (is_static ? 0 : frame.generator.csm_num_cascades));
+    return static_cast<double>(handle_at(frame.engine.frame_tasks, task).render_meshes.size());
+}
+
+inline void CsmCascadeTask::refill() const {
+    CsmCacheFrame& frame = *refit->frame;
+    // The refill re-partitions the same casters between this generator's
+    // own passes: no GPU row changes, and the backend rebuilds those
+    // passes' draw lists alone (\`refilled\`), so the draw-list epoch
+    // every task rebuilds on stays where it was.
+    const std::uint64_t epoch = frame.engine.draw_list_epoch;
+    refresh_shadow_task_meshes(frame.engine, frame.handle);
+    frame.engine.draw_list_epoch = epoch;
+    frame.cache.membership_dirty = false;
+    frame.cache.refilled = true;
+}
+
+inline js::F32Array CsmCacheFrame::light_world() const {
+    const std::array<float, 16> world = upstream::light_world_matrix(light);
+    js::F32Array lanes(world.size());
+    std::copy(world.begin(), world.end(), lanes.data());
+    return lanes;
+}
+
+inline js::Nullable<js::Array<double>> CsmCacheFrame::cascades_leaving_coverage(
+    CsmCameraRef tested, double aspect) const {
+    return upstream::csm_cascades_leaving_coverage(
+        std::bit_cast<std::array<float, 80>>(upstream::csm_info_block(generator)),
+        upstream::CsmCascadeColumn<&ShadowCascade::view>{generator.csm_cascades}, *tested, aspect,
+        [](const CameraRecord& fitted, double fitted_aspect) {
+            return upstream::build_view_projection(fitted, fitted_aspect);
+        });
+}
+
+inline CsmFittedCascadesRef CsmCacheFrame::fit_cascades(double radius_scale) {
+    upstream::csm_fit_cascades(cache.pending, generator, light, *camera, camera_aspect, casters(), radius_scale);
+    return &cache.pending;
+}
+
+inline void CsmCacheFrame::publish_cascades(CsmFittedCascadesRef fitted, const js::Array<double>& updated) {
+    upstream::csm_publish_cascades(generator, *fitted, updated);
+    notify_receivers();
+}
+
+/**
+ * Copies one cache layer over the live map, unless the layer already holds
+ * its static depth alone: nothing re-rendered it and no dynamic pass drew
+ * over it since its last copy.
+ */
+inline void CsmCacheFrame::copy_layer(double layer) {
+    const auto cascade = static_cast<std::uint32_t>(layer);
+    const bool drawn = refit.tasks[cascade].drawn() != 0.0;
+    if (cache.static_due[cascade] || drawn || refit.layer_has_dynamic[cascade])
+        cache.copy_layers.push_back(cascade);
+    refit.layer_has_dynamic[cascade] = drawn;
+}
+
+} // namespace bbl
 `;
 }
 

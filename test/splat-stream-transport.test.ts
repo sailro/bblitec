@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { SPLAT_STREAM_LIBRARY } from "../src/lowering/splat-stream-library.js";
@@ -15,10 +15,8 @@ import {
 } from "./native-fixture.js";
 import {
     type Exports,
-    exportedFunctions,
-    libraryFunctionsHeader,
     pinnedModules,
-    writeLibraryPrelude,
+    writeLibraryModules,
 } from "./pinned-library-fixtures.js";
 
 /** The transport's modules and the ledger the scenarios create. */
@@ -1072,12 +1070,13 @@ async function pinnedRun(scenario: Scenario): Promise<string> {
 // ── The lowered transport ──────────────────────────────────────────────
 
 test("the lowered splat-stream requests and voxel collision schedule, retry, abort and fail as the pin does", async (t) => {
-    const header = libraryFunctionsHeader(
+    const directory = resolve("artifacts/test-splat-stream-transport");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "splat-stream-transport",
+        "loader:splat-stream",
         SPLAT_STREAM_LIBRARY,
-        exportedFunctions([
-            ...SPLAT_STREAM_CORE_MODULES,
-            ...SPLAT_STREAM_TRANSPORT_MODULES,
-        ]),
+        [...SPLAT_STREAM_CORE_MODULES, ...SPLAT_STREAM_TRANSPORT_MODULES],
     );
     // Async functions are coroutines over the runtime promise; platform
     // calls name the platform header; authored Error classes are records.
@@ -1098,13 +1097,9 @@ test("the lowered splat-stream requests and voxel collision schedule, retry, abo
         t.skip("Native fixture compiler unavailable.");
         return;
     }
-    const directory = resolve("artifacts/test-splat-stream-transport");
-    mkdirSync(directory, { recursive: true });
-    writeLibraryPrelude(directory);
-    writeFileSync(resolve(directory, "splat-stream-transport.hpp"), header);
     const exe = resolve(directory, "check.exe");
     runNativeFixtureCompiler(native, [
-        `/I${directory}`,
+        ...includes,
         resolve("test/fixtures/splat-stream-transport-check.cpp"),
         resolve("native/src/pal_locale.cpp"),
         `/Fo${directory}/`,

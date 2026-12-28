@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
@@ -17,12 +17,10 @@ import {
 } from "./native-fixture.js";
 import {
     type Exports,
-    exportedFunctions,
-    libraryFunctionsHeader,
     pinnedModules,
     type Vector,
     viewProjection,
-    writeLibraryPrelude,
+    writeLibraryModules,
 } from "./pinned-library-fixtures.js";
 
 /**
@@ -698,10 +696,13 @@ test("the native meshopt decoder is the release the pinned decoder script is bui
 });
 
 test("the lowered MeshLoD core parses, decodes, selects and caches the statue as the pin does", async (t) => {
-    const header = libraryFunctionsHeader(
+    const directory = resolve("artifacts/test-mesh-lod-core");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "mesh-lod-core",
+        "loader:mesh-lod",
         MESH_LOD_LIBRARY,
-        exportedFunctions(MESH_LOD_CORE_MODULES),
-        MESH_LOD_LIBRARY.includes,
+        MESH_LOD_CORE_MODULES,
     );
     // The decoder is the platform's; the error codes stay the pin's strings.
     assert.match(header, /bbl::pal::MeshoptDecoder decoder/);
@@ -724,15 +725,11 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
         t.skip("Native fixture compiler unavailable.");
         return;
     }
-    const directory = resolve("artifacts/test-mesh-lod-core");
-    mkdirSync(directory, { recursive: true });
-    writeLibraryPrelude(directory);
-    writeFileSync(resolve(directory, "mesh-lod-core.hpp"), header);
     const scenarioPath = resolve(directory, "scenario.json");
     writeFileSync(scenarioPath, JSON.stringify(values));
     const exe = resolve(directory, "check.exe");
     runNativeFixtureCompiler(native, [
-        `/I${directory}`,
+        ...includes,
         resolve("test/fixtures/mesh-lod-core-check.cpp"),
         resolve("native/src/pal_meshopt.cpp"),
         `/Fo${directory}/`,

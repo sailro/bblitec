@@ -309,13 +309,15 @@ test("VAT source CPU seeking preserves binding validation order and uploaded pal
 // Before js_json.hpp, which would include it with implicit conversions off.
 #include <nlohmann/json.hpp>
 #include <bblite/js_json.hpp>
+#include <bblite/pinned_records.hpp>
+#include <bblite/pinned_values.hpp>
 #include <fstream>
 #include <iostream>
 using Json = nlohmann::json;
 ${contexts
     .map(
-        (context, index) => `namespace variant_${index} {
-using namespace bbl;
+        (context, index) => `namespace variant_${index}::bbl {
+using namespace ::bbl;
 ${lowerGltfAnimationPlayback(context)}
 ${lowerGltfVatPlayback(context)}
 struct Group {double time=0,duration=0.0625,frame_rate=60,speed_ratio=2,start_time=0;std::size_t channel_count=0;bool playing=true,stopped=true,loop=true;GltfAnimationControllerPlayback controller;};
@@ -349,10 +351,10 @@ Json run(const Json& scenarios) {
         Json events=Json::array();std::vector<AnimationGroupHandle> handles;
         for(std::size_t index=0;index<groups.size();++index) {
             auto& group=engine.animation_groups.emplace_back();group.name="clip"+std::to_string(index);
-            group.asset=scenario.at("owners").at(index);group.clip=index;handles.push_back(AnimationGroupHandle{static_cast<std::uint32_t>(index)});
+            group.asset=scenario.at("owners").at(index);group.clip=index;group.duration=0.0625;group.frame_rate=60;handles.push_back(AnimationGroupHandle{static_cast<std::uint32_t>(index)});
         }
         for(std::size_t owner=0;owner<engine.assets.size();++owner) {
-            auto& asset=engine.assets[owner];asset.clip_duration=[](std::size_t){return 0.0625f;};
+            auto& asset=engine.assets[owner];
             asset.animation_has_skeleton=[&,owner](MeshHandle handle){return handle.value==mesh_index&&owner==0;};
             asset.animation_bone_palette=[&](MeshHandle){return palettes[target];};
             asset.animation_cpu_go_to_frame=[&](std::size_t index,double frame){
@@ -383,7 +385,7 @@ Json run(const Json& scenarios) {
     )
     .join("\n")}
 int main(){Json cases;std::ifstream("cases.json")>>cases;
-${contexts.map((_, index) => `const auto result_${index}=variant_${index}::run(cases.at("scenarios"));if(result_${index}!=cases.at("expected").at(${index})){std::cerr<<result_${index}.dump(2);return ${index + 1};}`).join("\n")}
+${contexts.map((_, index) => `const auto result_${index}=variant_${index}::bbl::run(cases.at("scenarios"));if(result_${index}!=cases.at("expected").at(${index})){std::cerr<<result_${index}.dump(2);return ${index + 1};}`).join("\n")}
 }
 `,
     );

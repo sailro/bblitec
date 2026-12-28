@@ -1,11 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { join } from "node:path";
 import ts from "typescript";
 import { hasExportModifier } from "../src/compiler/syntax.js";
+import type { Feature } from "../src/compiler/types.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import {
-    LIBRARY_PRELUDE_HEADER,
-    LIBRARY_RUNTIME_HEADER,
     type LoweredLibrary,
     loweredLibraryHeader,
 } from "../src/lowering/library-runtime.js";
@@ -14,6 +13,10 @@ import {
     createJavaScriptFunction,
     transpileCommonJs,
 } from "../src/typescript-transpile.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
 import { sharedUpstreamStore } from "../src/upstream-source.js";
 
 /** One pinned module's CommonJS exports under Node. */
@@ -69,53 +72,51 @@ export function pinnedModules(
     return loaded;
 }
 
-/** The exported functions of pinned modules, as a lowered library's roots. */
-export function exportedFunctions(
+/**
+ * Writes `<name>.hpp`, the library's generated header with every function
+ * `modules` export as its roots, over the model and the records a program's
+ * own header has, beside the generated headers it includes. Returns the
+ * header and the include flags.
+ */
+export function writeLibraryModules(
+    directory: string,
+    name: string,
+    feature: Feature,
+    library: LoweredLibrary,
     modules: readonly string[],
-): Map<string, string> {
-    const store = sharedUpstreamStore();
-    return new Map(
+): { header: string; includes: string[] } {
+    const context = new LoweringContext();
+    const model = library.model(context);
+    const header = loweredLibraryHeader(
+        context,
+        library,
         modules.flatMap((module) =>
-            store
-                .getSourceFile(module)
-                .statements.flatMap((statement) =>
-                    ts.isFunctionDeclaration(statement) &&
-                    statement.name &&
-                    statement.body &&
-                    hasExportModifier(statement)
-                        ? [[statement.name.text, module] as const]
-                        : [],
+            model.typed
+                .sourceFile(module)
+                .statements.filter(
+                    (statement): statement is ts.FunctionDeclaration =>
+                        ts.isFunctionDeclaration(statement) &&
+                        statement.name !== undefined &&
+                        statement.body !== undefined &&
+                        hasExportModifier(statement),
                 ),
         ),
     );
-}
-
-/**
- * The header a program's build generates for `library`, over `roots` in the
- * place of the functions a program calls, and without the headers its scene
- * integration reads (`includes` the others).
- */
-export function libraryFunctionsHeader(
-    library: LoweredLibrary,
-    roots: ReadonlyMap<string, string>,
-    includes: readonly string[] = [],
-): string {
-    return loweredLibraryHeader(new LoweringContext(), {
-        ...library,
-        roots,
-        includes,
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, `${name}.hpp`), header);
+    // The fixtures run no pipeline: the headers are all they take.
+    emitUpstreamGenerated(directory, ["core", "renderer:scene", feature], {
+        ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        meshLoDShaders: [],
+        gpsShaders: [],
     });
-}
-
-/**
- * The generated prelude every lowered library includes, written under
- * `directory` without its camera and node functions: they read a scene's
- * plan, and no function a fixture runs calls them.
- */
-export function writeLibraryPrelude(directory: string): void {
-    const path = resolve(directory, LIBRARY_PRELUDE_HEADER);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `#pragma once\n#include <${LIBRARY_RUNTIME_HEADER}>\n`);
+    return {
+        header,
+        includes: [
+            `/I${directory}`,
+            `/I${join(directory, "upstream/include")}`,
+        ],
+    };
 }
 
 // ── Camera ─────────────────────────────────────────────────────────────

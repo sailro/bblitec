@@ -22,6 +22,7 @@ import {
 } from "./pinned-vertex-attributes.js";
 import { recordAt } from "../compiler/record-access.js";
 import { billboardOrderHelpers } from "./billboard-order-lowerer.js";
+import { lowerBillboardHandles } from "./sprite-handles.js";
 import { lowerBillboardInstances } from "./pinned-billboard-instances.js";
 import { sameSource } from "../compiler/syntax.js";
 import { assertSceneRenderableAdd } from "./scene-deferred.js";
@@ -824,6 +825,7 @@ ${body}
 
     public lowerCore(): LoweredSource {
         const layout = this.layout();
+        const handles = lowerBillboardHandles(this.context);
         const rows = this.attributeRows(layout.instanceFloats);
         this.assertSystemDefaults();
         const blends = readPinnedBlendTable(
@@ -1080,12 +1082,14 @@ inline void billboard_upload_instances(
 #include <cmath>
 #include <stdexcept>
 #include <utility>
-
+${handles.includes.map((path) => `#include <${path}>\n`).join("")}
 namespace bbl {
 
 ${this.lowerAxisNormalization()}
 
+${handles.declarations}
 ${lowerBillboardInstances(this.context)}
+${handles.definitions}
 
 // createBillboardSystem: both factories delegate here, differing only in the
 // orientation and the axis it carries. A facing system's axis is the pin's
@@ -1145,166 +1149,48 @@ ${capacityBody}
             engine.billboard_systems.size() - 1u)};
 }
 
+/** The pin's system over its native record; an unknown handle is refused. */
+static BillboardSystemView billboard_system_view(Engine& engine, BillboardSystemHandle handle) {
+    if (handle.value >= engine.billboard_systems.size())
+        throw std::runtime_error("Invalid billboard system handle.");
+    BillboardSystemRecord& system = ${recordAt("engine.billboard_systems", "handle")};
+    return {&system, &${recordAt("engine.sprite_atlases", "system.atlas")}};
+}
+
+static BillboardSpriteHandleView billboard_sprite_view(Engine& engine, BillboardSpriteHandle handle) {
+    return {billboard_system_view(engine, handle.system), static_cast<double>(handle.id)};
+}
+
 double add_billboard_sprite_index(
-    Engine& engine,
-    BillboardSystemHandle system_handle,
-    BillboardSpriteProps props) {
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "system_handle")};
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "system.atlas")};
-    return append_billboard_instance(system, atlas, props);
+    Engine& engine, BillboardSystemHandle system, BillboardSpriteProps props) {
+    return add_billboard_sprite_index(billboard_system_view(engine, system), props);
 }
 
 BillboardSpriteHandle add_billboard_sprite(
-    Engine& engine,
-    BillboardSystemHandle system_handle,
-    BillboardSpriteProps props) {
-    const std::uint32_t index = static_cast<std::uint32_t>(
-        add_billboard_sprite_index(engine, system_handle, props));
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "system_handle")};
-    if (system.next_handle_id == invalid_handle) {
-        throw std::runtime_error("Billboard sprite handle id space exhausted.");
-    }
-    const std::uint32_t id = system.next_handle_id++;
-    if (system.index_to_handle_id.size() < system.capacity) {
-        system.index_to_handle_id.resize(system.capacity, 0u);
-    }
-    system.handle_id_to_index[id] = index;
-    system.index_to_handle_id[index] = id;
-    return BillboardSpriteHandle{system_handle, id};
+    Engine& engine, BillboardSystemHandle system, BillboardSpriteProps props) {
+    const auto handle = add_billboard_sprite(billboard_system_view(engine, system), props);
+    return BillboardSpriteHandle{system, static_cast<std::uint32_t>(handle.id)};
 }
 
 void update_billboard_sprite(
-    Engine& engine,
-    BillboardSpriteHandle handle,
-    BillboardSpriteProps props) {
-    if (handle.system.value >= engine.billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "handle.system")};
-    const auto found = system.handle_id_to_index.find(handle.id);
-    if (found == system.handle_id_to_index.end()) {
-        throw std::runtime_error("Invalid billboard sprite handle.");
-    }
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "system.atlas")};
-    update_billboard_instance(system, atlas, static_cast<double>(found->second), props);
+    Engine& engine, BillboardSpriteHandle handle, BillboardSpriteProps props) {
+    update_billboard_sprite(billboard_sprite_view(engine, handle), props);
 }
 
-void set_billboard_sprite_frame(
-    Engine& engine,
-    BillboardSpriteHandle handle,
-    double frame) {
-    if (handle.system.value >= engine.billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "handle.system")};
-    const auto found = system.handle_id_to_index.find(handle.id);
-    if (found == system.handle_id_to_index.end()) {
-        throw std::runtime_error("Invalid billboard sprite handle.");
-    }
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "system.atlas")};
-    set_billboard_instance_frame(system, atlas, static_cast<double>(found->second), frame);
+void set_billboard_sprite_frame(Engine& engine, BillboardSpriteHandle handle, double frame) {
+    set_billboard_sprite_frame(billboard_sprite_view(engine, handle), frame);
 }
 
-/** Whether a handle still names a sprite, which is what stops an animation
- *  stepping one its own removeWhenFinished already took away. */
-bool billboard_sprite_alive(
-    const Engine& engine,
-    BillboardSpriteHandle handle) {
-    if (handle.system.value >= engine.billboard_systems.size()) {
-        return false;
-    }
-    const BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "handle.system")};
-    return system.handle_id_to_index.count(handle.id) != 0;
+bool billboard_sprite_alive(Engine& engine, BillboardSpriteHandle handle) {
+    return is_billboard_sprite_handle_alive(billboard_sprite_view(engine, handle));
 }
 
-void remove_billboard_sprite(
-    Engine& engine,
-    BillboardSpriteHandle handle) {
-    if (handle.system.value >= engine.billboard_systems.size()) {
-        return;
-    }
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "handle.system")};
-    const auto found = system.handle_id_to_index.find(handle.id);
-    if (found == system.handle_id_to_index.end()) {
-        return;
-    }
-    const std::uint32_t index = found->second;
-    const std::uint32_t last = system.count - 1u;
-    constexpr std::size_t anchor_stride = upstream::billboard_anchor_floats_per_sprite;
-    constexpr std::size_t saved_stride = upstream::billboard_saved_size_floats_per_sprite;
-    if (index != last) {
-        const std::size_t stride = system.instance_floats_per_sprite;
-        std::copy_n(
-            system.instance_data.begin() +
-                static_cast<std::ptrdiff_t>(last * stride),
-            stride,
-            system.instance_data.begin() +
-                static_cast<std::ptrdiff_t>(index * stride));
-        std::copy_n(
-            system.anchor.begin() +
-                static_cast<std::ptrdiff_t>(last * anchor_stride),
-            anchor_stride,
-            system.anchor.begin() +
-                static_cast<std::ptrdiff_t>(index * anchor_stride));
-        std::copy_n(
-            system.saved_size.begin() + static_cast<std::ptrdiff_t>(last * saved_stride),
-            saved_stride,
-            system.saved_size.begin() + static_cast<std::ptrdiff_t>(index * saved_stride));
-        const std::uint32_t moved = system.index_to_handle_id[last];
-        system.index_to_handle_id[index] = moved;
-        if (moved != 0u) {
-            system.handle_id_to_index[moved] = index;
-        }
-    }
-    std::fill_n(
-        system.anchor.begin() + static_cast<std::ptrdiff_t>(last * anchor_stride),
-        anchor_stride,
-        0.0);
-    std::fill_n(
-        system.saved_size.begin() + static_cast<std::ptrdiff_t>(last * saved_stride),
-        saved_stride, 0.0f);
-    system.index_to_handle_id[last] = 0u;
-    system.handle_id_to_index.erase(found);
-    system.count = last;
-    system.instance_version += 1u;
+void remove_billboard_sprite(Engine& engine, BillboardSpriteHandle handle) {
+    remove_billboard_sprite(billboard_sprite_view(engine, handle));
 }
 
-void clear_billboard_sprites(
-    Engine& engine,
-    BillboardSystemHandle system_handle) {
-    if (system_handle.value >= engine.billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    // Keep the allocated instance buffer: the JavaScript system resets its
-    // logical count and reuses capacity when a dynamic set is refilled.
-    BillboardSystemRecord& system =
-        ${recordAt("engine.billboard_systems", "system_handle")};
-    system.handle_id_to_index.clear();
-    std::fill(
-        system.index_to_handle_id.begin(),
-        system.index_to_handle_id.end(),
-        0u);
-    if (system.count != 0u) {
-        std::fill_n(system.saved_size.begin(),
-            static_cast<std::size_t>(system.count) * upstream::billboard_saved_size_floats_per_sprite,
-            0.0f);
-        std::fill_n(
-            system.anchor.begin(),
-            static_cast<std::size_t>(system.count) *
-                upstream::billboard_anchor_floats_per_sprite,
-            0.0);
-        system.count = 0u;
-        system.instance_version += 1u;
-    }
+void clear_billboard_sprites(Engine& engine, BillboardSystemHandle system) {
+    clear_billboard_sprites(billboard_system_view(engine, system));
 }
 
 // setBillboardShaderParams: the fx UBO the pipeline binds reads these four

@@ -7,6 +7,7 @@
  * wrappers and find the same chain root. A helper that needs symbols or
  * values belongs beside its consumer, not here.
  */
+import { createHash } from "node:crypto";
 import ts from "typescript";
 
 /** Literal delimiters are syntax; the native regex consumes only its pattern and flags. */
@@ -2498,6 +2499,17 @@ export function sameSyntax(left: ts.Node, right: ts.Node): boolean {
             leftHead === rightHead) &&
         sourceFingerprint(left) === sourceFingerprint(right)
     );
+}
+
+/**
+ * A digest of `nodes` as syntax: equal exactly when `sameSyntax` holds for
+ * each pair. How a contract records a pinned body it does not restate.
+ */
+export function syntaxDigest(nodes: readonly ts.Node[]): string {
+    return createHash("sha256")
+        .update(JSON.stringify(nodes.map(sourceFingerprint)))
+        .digest("hex")
+        .slice(0, 32);
 }
 
 /**

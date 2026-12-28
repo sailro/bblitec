@@ -9,11 +9,11 @@ import { doctoredContext } from "./doctored-store.js";
 import { lowerShadowCasterBounds } from "../src/lowering/directional-shadow-bounds.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
+import { csmStaticCacheHeader } from "../src/lowering/csm-static-cache.js";
 import {
-    csmCoverageKernel,
-    csmStaticCacheHeader,
-} from "../src/lowering/csm-static-cache.js";
-import { pinnedCsmFunctions } from "../src/lowering/pinned-csm.js";
+    lowerCascadesLeavingCoverage,
+    pinnedCsmFunctions,
+} from "../src/lowering/pinned-csm.js";
 import {
     csmShadowHeader,
     pinnedShadowHeader,
@@ -943,9 +943,11 @@ test(
             missed.push([...expected]);
             return `{
     const auto projection = ${cppArray(getViewProjectionMatrix(camera, aspect), "float")};
-    const auto actual = csm_cascades_leaving_coverage(generator, camera, ${cppNumber(aspect)},
+    const auto actual = csm_cascades_leaving_coverage(ubo, views, camera, ${cppNumber(aspect)},
         [&](const Camera&, double fitted_aspect) { assert(fitted_aspect == ${cppNumber(aspect)}); return projection; });
-    assert(actual == (std::vector<std::uint32_t>{${expected.join(", ")}}));
+    const std::vector<double> expected{${expected.join(", ")}};
+    assert(actual.has_value() == !expected.empty());
+    if (actual) assert(std::equal(actual->begin(), actual->end(), expected.begin(), expected.end()));
 }`;
         });
         // Every outcome is exercised: a pose every map still covers, poses
@@ -999,24 +1001,13 @@ std::array<float, 16> build_view_projection(const CameraRecord&, double);
 #include <cassert>
 #include <iostream>
 namespace bbl::upstream {
-${csmCoverageKernel(context)}
+${lowerCascadesLeavingCoverage(context)}
 }
 struct Camera { double near_plane; double far_plane; };
 int main() {
     using namespace bbl::upstream;
-    bbl::ShadowGeneratorRecord generator;
-    generator.csm_num_cascades = ${config._numCascades};
-    generator.csm_cascades.resize(${config._numCascades});
-${fitted._transforms
-    .map(
-        (
-            transform,
-            cascade,
-        ) => `    generator.csm_cascades[${cascade}].transform = ${cppArray(transform, "float")};
-    generator.csm_cascades[${cascade}].view = ${cppArray(fitted._views[cascade]!, "float")};
-    generator.csm_cascades[${cascade}].view_frustum_z = ${cppNumber(fitted._viewFrustumZ[cascade]!)};`,
-    )
-    .join("\n")}
+    const auto ubo = ${cppArray(ubo, "float")};
+    const std::array<std::array<float, 16>, ${config._numCascades}> views{${fitted._views.map((view) => cppArray(view, "float")).join(", ")}};
     const Camera camera{1, 100};
 ${cases.join("\n")}
     std::cout << "pinned-csm-coverage-check: ok" << std::endl;
@@ -1039,7 +1030,34 @@ ${cases.join("\n")}
     },
 );
 
-test("CSM static cache emits layer_has_dynamic skip/restore and target-recreation invalidation", () => {
+test("the cached frame and its coverage test follow the pinned bodies", () => {
+    const module = "src/shadow/csm-shadow-cache.ts";
+    const header = csmStaticCacheHeader(context);
+    for (const [pinned, changed] of [
+        ["|| z > depth)", "|| z >= depth)"],
+        ["if (!merged.includes(cascade)) {", "if (merged.includes(cascade)) {"],
+        ["cached._lastCamAspect = camAspect;", ""],
+    ] as const)
+        assert.notEqual(
+            csmStaticCacheHeader(doctoredContext(module, pinned, changed)),
+            header,
+            pinned,
+        );
+    // The copies the plan can carry: every layer, or one at its own index.
+    assert.throws(
+        () =>
+            csmStaticCacheHeader(
+                doctoredContext(
+                    module,
+                    "{ texture: sg._depthTexture, origin: { x: 0, y: 0, z: cascade } }",
+                    "{ texture: sg._depthTexture, origin: { x: 0, y: 0, z: 0 } }",
+                ),
+            ),
+        /Expected a static-cache copy of every layer or of one cascade's/,
+    );
+});
+
+test("a cache layer that holds its static depth alone is not copied again", () => {
     const header = csmStaticCacheHeader(context);
     assert.match(
         header,
@@ -1047,7 +1065,7 @@ test("CSM static cache emits layer_has_dynamic skip/restore and target-recreatio
     );
     assert.match(
         header,
-        /const bool had_dyn = refit->layer_has_dynamic\[cascade\];[\s\S]*?if \(static_rebuilt \|\| dyn \|\| had_dyn\) \{[\s\S]*?cache\.copy_layers\.push_back\(cascade\);[\s\S]*?\}[\s\S]*?cache\.dynamic_due\[cascade\] = dyn;[\s\S]*?refit->layer_has_dynamic\[cascade\] = dyn;/,
+        /if \(cache\.static_due\[cascade\] \|\| drawn \|\| refit\.layer_has_dynamic\[cascade\]\)\s*cache\.copy_layers\.push_back\(cascade\);\s*refit\.layer_has_dynamic\[cascade\] = drawn;/,
     );
 });
 

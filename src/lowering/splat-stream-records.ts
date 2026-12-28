@@ -14,10 +14,10 @@
  * The web platform is `web-platform-schema.ts`'s and the WebGPU objects the
  * cache destroys are `gpu-schema.ts`'s subset, both composed whole.
  */
-import {
-    type MemberSpec,
-    type RecordSchema,
-    type RecordSpec,
+import type {
+    MemberSpec,
+    RecordSchema,
+    RecordSpec,
 } from "./pinned-record-lowerer.js";
 import { libraryRecordSchema } from "./library-record-schema.js";
 import { functionOf as fn } from "./record-shapes.js";
@@ -37,15 +37,13 @@ export const SPLAT_STREAM_CORE_MODULES = [
     LEDGER,
 ] as const;
 
-/** `GaussianSplatStreamOptions`, whose `_runtime` test seams the library's records type. */
-const optionsRecord: RecordSpec = {
-    pinned: ["GaussianSplatStreamOptions"],
-    cpp: "GaussianSplatStreamOptions",
-    reference: false,
-};
-
 /** The core's own records, emitted from the pin's declarations, in emission order. */
 const coreRecords: readonly RecordSpec[] = [
+    {
+        pinned: ["GaussianSplatStreamOptions"],
+        cpp: "GaussianSplatStreamOptions",
+        reference: false,
+    },
     {
         pinned: ["NormalizedSplatStreamOptions"],
         cpp: "NormalizedSplatStreamOptions",
@@ -118,10 +116,9 @@ const coreRecords: readonly RecordSpec[] = [
 ];
 
 /** The records the core's header declares, in emission order. */
-export const SPLAT_STREAM_CORE_RECORDS = [
-    "GaussianSplatStreamOptions",
-    ...coreRecords.map((spec) => spec.pinned[0]!),
-];
+export const SPLAT_STREAM_CORE_RECORDS = coreRecords.map(
+    (spec) => spec.pinned[0]!,
+);
 
 const REQUESTS = "src/loader-splat-stream/splat-stream-requests.ts";
 const COLLISION = "src/collision/splat-voxel-collision.ts";
@@ -214,11 +211,7 @@ export const SPLAT_STREAM_TRANSPORT_RECORDS = transportRecords.map(
     (spec) => spec.pinned[0]!,
 );
 
-/** The schema of the core and its transport, the options carrying the loader's `_runtime`. */
+/** The schema of the core and its transport. */
 export function splatStreamTransportSchema(): RecordSchema {
-    return libraryRecordSchema([
-        optionsRecord,
-        ...coreRecords,
-        ...transportRecords,
-    ]);
+    return libraryRecordSchema([...coreRecords, ...transportRecords]);
 }

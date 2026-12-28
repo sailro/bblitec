@@ -622,8 +622,8 @@ void check_pipeline_cache() {
     touched.version = 0;
     touched.dirty_sprite_begin = invalid_handle;
     touched.dirty_sprite_end = 0;
-    touch_sprite_instances(touched, 2, 3);
-    touch_sprite_instances(touched, 0, 1);
+    mark_sprite_2d_dirty(touched, 2, 3);
+    mark_sprite_2d_dirty(touched, 0, 1);
     assert(touched.dirty_sprite_begin == 0 && touched.dirty_sprite_end == 3 &&
            touched.version == 2);
 }

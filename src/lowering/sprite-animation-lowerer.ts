@@ -208,7 +208,7 @@ ${billboardArm("remove_billboard_sprite(engine, target.billboard);")}
 }
 
 bool target_is_alive(
-    const Engine& engine,
+    Engine& engine,
     const SpriteAnimationTarget& target) {
     if (target.kind == SpriteAnimationTargetKind::sprite_2d) {
         return sprite_2d_id_alive(engine, target.layer, target.sprite_id);

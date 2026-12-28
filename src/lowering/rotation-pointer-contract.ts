@@ -1,11 +1,13 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
+import { PINNED_CONTRACT_DIGESTS } from "./pinned-contract-digests.js";
 
 /** Inventory the factory and every input callback whose native representation is restated. */
 export function assertRotationPointerContract(
     context: LoweringContext,
     factory: ts.FunctionDeclaration,
 ): ts.ArrowFunction & { body: ts.Block } {
+    const digests = PINNED_CONTRACT_DIGESTS.rotationFactory;
     const statements = [...factory.body!.statements];
     const key = (statement: ts.Statement): string => {
         if (ts.isVariableStatement(statement))
@@ -90,38 +92,16 @@ export function assertRotationPointerContract(
         statements.findIndex((statement) => key(statement) === `var ${name}`);
     const slice = (from: string, to: string): ts.Statement[] =>
         statements.slice(index(from), index(to));
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         factory,
         slice("drag", "canvas").slice(0, 13),
-        `
-        const drag = createPointerDrag({
-            dragPlaneNormal: { x: options.planeNormal.x, y: options.planeNormal.y, z: options.planeNormal.z },
-            moveAttached: false, getPlanePoint: () => ({ x: root.position.x, y: root.position.y, z: root.position.z })
-        });
-        drag._colliders = [ring, collider];
-        const onRotationChanged = new GizmoObservable<[number, number, number, number]>();
-        const planeNormal: Vec3 = { x: 0, y: 0, z: 0 };
-        const initialNormal = normalizeVec3Obj(options.planeNormal);
-        planeNormal.x = initialNormal.x; planeNormal.y = initialNormal.y; planeNormal.z = initialNormal.z;
-        const localNormal: Vec3 = { x: initialNormal.x, y: initialNormal.y, z: initialNormal.z };
-        let lastDragPoint: Vec3 | null = null;
-        let cumulativeAngle = 0;
-        const anglesUniform: [number, number, number] = [0, 0, 1];
-        const gizmo: PlaneRotationGizmo = {
-            root, drag, onRotationChanged, attachedNode: null, useLocalCoordinates: false, materials,
-            rotationDisplayMaterial, _visibleMeshes: [ring], _meshes: [root, ring, collider, rotationDisplayPlane],
-            _disposePointer: () => undefined, _disposeFollow: () => undefined
-        };
-    `,
+        digests.initialState,
         "rotation pointer initial state and collider/anchor ownership",
     );
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         factory,
         statements.slice(index("canvas"), index("canvas") + 2),
-        `
-        const canvas = engine.canvas;
-        if ("setAttribute" in canvas) { gizmo._disposePointer = registerPointerDrag(layer, canvas, drag); }
-    `,
+        digests.canvasRegistration,
         "rotation host canvas registration",
     );
     const registrations = context.findNodes(
@@ -153,52 +133,20 @@ export function assertRotationPointerContract(
         }
         return candidate;
     };
-    const callbackBody = (name: string, expected: string): void => {
+    for (const name of [
+        "onDragStart",
+        "onDragEnd",
+        "onHoverStart",
+        "onHoverEnd",
+    ] as const) {
         const arrow = callback(name);
-        if (!ts.isBlock(arrow.body))
-            context.contractError(arrow, `Expected ${name} block.`);
-        context.assertStatementShapes(
+        context.assertPinnedDigest(
             arrow,
-            arrow.body.statements,
-            expected,
+            [arrow],
+            digests[name],
             `rotation ${name} state and explicit visual adaptation`,
         );
-    };
-    callbackBody(
-        "onDragStart",
-        `
-        lastDragPoint = { x: event.dragPlanePoint.x, y: event.dragPlanePoint.y, z: event.dragPlanePoint.z };
-        cumulativeAngle = 0;
-        setMeshesMaterial([ring], materials.hover);
-        const planeWorld = rotationDisplayPlane.worldMatrix;
-        const invPlane = invertMat4(planeWorld);
-        if (invPlane) {
-            const px = event.dragPlanePoint.x, py = event.dragPlanePoint.y, pz = event.dragPlanePoint.z;
-            const lx = invPlane[0] * px + invPlane[4] * py + invPlane[8] * pz + invPlane[12];
-            const ly = invPlane[1] * px + invPlane[5] * py + invPlane[9] * pz + invPlane[13];
-            anglesUniform[0] = Math.atan2(ly, lx) + Math.PI;
-        } else { anglesUniform[0] = 0; }
-        anglesUniform[1] = 0; anglesUniform[2] = 1;
-        setShaderUniform(rotationDisplayMaterial, "angles", anglesUniform);
-        setSubtreeVisible(rotationDisplayPlane, true);
-    `,
-    );
-    callbackBody(
-        "onDragEnd",
-        `lastDragPoint = null; setMeshesMaterial([ring], materials.colored); setSubtreeVisible(rotationDisplayPlane, false);`,
-    );
-    const hover = callback("onHoverStart");
-    if (ts.isBlock(hover.body))
-        context.contractError(hover, "Expected hover material expression.");
-    context.assertExpressionShape(
-        hover.body,
-        "setMeshesMaterial([ring], materials.hover)",
-        "rotation hover material",
-    );
-    callbackBody(
-        "onHoverEnd",
-        `if (!drag.dragging) { setMeshesMaterial([ring], materials.colored); }`,
-    );
+    }
     const drag = callback("onDrag");
     if (
         !ts.isBlock(drag.body) ||
@@ -238,92 +186,42 @@ export function assertRotationPointerContract(
         ],
         key,
     );
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         drag,
         drag.body.statements.slice(0, 3),
-        `
-        const node = gizmo.attachedNode; if (!node || !lastDragPoint) { return; } const wm = node.worldMatrix;
-    `,
+        digests.dragGuard,
         "rotation drag node/active-point guard and world center",
     );
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         drag,
         drag.body.statements.slice(10, 11),
-        "const rq = node.rotationQuaternion;",
+        digests.dragTarget,
         "rotation quaternion target",
     );
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         drag,
         drag.body.statements.slice(13),
-        `
-        onRotationChanged.notify(out);
-        lastDragPoint = { x: event.dragPlanePoint.x, y: event.dragPlanePoint.y, z: event.dragPlanePoint.z };
-        cumulativeAngle += angle; anglesUniform[1] = cumulativeAngle;
-        setShaderUniform(rotationDisplayMaterial, "angles", anglesUniform);
-    `,
+        digests.dragTail,
         "rotation drag point retention and unsupported observable/sector tail",
     );
     const createDrag = context.functionDeclaration(
         "src/gizmo/pointer-drag.ts",
         "createPointerDrag",
     ).declaration;
-    context.assertStatementShapes(
+    context.assertPinnedDigest(
         createDrag,
         createDrag.body!.statements,
-        `return {
-        options: { moveAttached: false, ...options }, enabled: true, _colliders: [],
-        onDragStart: new GizmoObservable<PointerDragStartEvent>(), onDrag: new GizmoObservable<PointerDragMoveEvent>(),
-        onDragEnd: new GizmoObservable<PointerDragEndEvent>(), onHoverStart: new GizmoObservable<void>(), onHoverEnd: new GizmoObservable<void>(),
-        dragging: false, hovering: false
-    };`,
+        digests.dragDefaults,
         "pointer drag defaults",
     );
-    for (const [name, expected] of [
-        [
-            "attachPlaneRotationGizmoToNode",
-            "gizmo.attachedNode = node; gizmo.drag.enabled = node !== null;",
-        ],
-        [
-            "disposePlaneRotationGizmo",
-            `
-            gizmo._disposePointer(); gizmo._disposeFollow(); gizmo.onRotationChanged.clear();
-            gizmo.drag.onDrag.clear(); gizmo.drag.onDragStart.clear(); gizmo.drag.onDragEnd.clear();
-            for (const m of gizmo._meshes) { removeFromScene(layer.scene, m); }
-            gizmo._meshes.length = 0;
-        `,
-        ],
-    ]) {
-        const declaration = context.functionDeclaration(
-            "src/gizmo/plane-rotation-gizmo.ts",
-            name!,
-        ).declaration;
-        context.assertStatementShapes(
-            declaration,
-            declaration.body!.statements,
-            expected!,
-            name!,
-        );
-    }
-    context.assertStatementShapes(
+    context.assertPinnedFunctionDigests(
+        PINNED_CONTRACT_DIGESTS.rotationLifecycle,
+        "rotation lifecycle",
+    );
+    context.assertPinnedDigest(
         factory,
         statements.slice(-2),
-        `
-        gizmo._disposeFollow = attachFollowTarget(utilityScene, root, () => gizmo.attachedNode, 1 / 3, (_target, wm) => {
-            if (gizmo.useLocalCoordinates) {
-                const worldNormal = transformDirectionByWorld(wm, localNormal);
-                planeNormal.x = worldNormal.x; planeNormal.y = worldNormal.y; planeNormal.z = worldNormal.z;
-                const n = drag.options.dragPlaneNormal;
-                if (n) { n.x = worldNormal.x; n.y = worldNormal.y; n.z = worldNormal.z; }
-                const q = lookAtQuat(worldNormal); root.rotationQuaternion.set(q[0], q[1], q[2], q[3]);
-            } else if (planeNormal.x !== localNormal.x || planeNormal.y !== localNormal.y || planeNormal.z !== localNormal.z) {
-                planeNormal.x = localNormal.x; planeNormal.y = localNormal.y; planeNormal.z = localNormal.z;
-                const n = drag.options.dragPlaneNormal;
-                if (n) { n.x = localNormal.x; n.y = localNormal.y; n.z = localNormal.z; }
-                const q = lookAtQuat(localNormal); root.rotationQuaternion.set(q[0], q[1], q[2], q[3]);
-            }
-        });
-        return gizmo;
-    `,
+        digests.follow,
         "rotation local-coordinate plane updates and follow lifetime",
     );
     return drag as ts.ArrowFunction & { body: ts.Block };

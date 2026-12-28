@@ -927,7 +927,7 @@ struct VatData {
     std::uint32_t bake = invalid_handle;
     std::array<float, 8> settings{};
     std::uint64_t settings_version = 1;
-    float time = 0.0f;
+    double time = 0.0;
     std::vector<float> instance_params;
     std::uint32_t instance_texels = 0;
     std::uint64_t instance_version = 0;
@@ -3411,19 +3411,6 @@ struct ModelVertex {
     Vec4 weights1{};
 };
 
-// The flattened line-system geometry `createLineSystemData` produces: the
-// concatenated points, one zero normal triple per vertex (the shared mesh
-// uploader requires the buffer; the line shader binds no normal), the
-// segment index pairs, the optional per-point RGBA, and the per-polyline
-// point counts a later `updateLineSystem` validates against.
-struct LineSystemData {
-    std::vector<float> positions;
-    std::vector<float> normals;
-    std::vector<std::uint32_t> indices;
-    std::vector<float> colors;
-    std::vector<std::uint32_t> line_point_counts;
-};
-
 /**
  * A primitive's own topology, as the pin's own index
  * (`pbr-primitive-topology.ts`: 1 points, 2 lines, 3 line-strip).
@@ -4023,13 +4010,8 @@ struct MeshRecord {
     // over every instance. `enableThinInstanceWorldBounds` installs it, which
     // only the glTF GPU-instancing feature calls, on every mesh it instances.
     bool thin_instance_world_bounds = false;
-    // `Mesh._linePointCounts`: the polyline sizes a line system was built
-    // from, kept because `updateLineSystem` refuses a changed connectivity
-    // rather than rewriting a mesh whose segments moved. The flag beside it
-    // is the pin's own `mesh._gpu.colorBuffer` test: an update cannot give
-    // a line system colours it was not created with.
-    std::vector<std::uint32_t> line_point_counts;
-    bool line_has_colors = false;
+    /** `Mesh._linePointCounts`: the polyline sizes a line system was built from. */
+    js::Nullable<js::U32Array> line_point_counts;
     // One weight per morph target, versioned so PAL re-uploads only when
     // they change.
     std::vector<float> morph_storage_weights;
@@ -5193,13 +5175,6 @@ struct AssetRecord {
      * controller is not ticked, with it the pose lands anyway.
      */
     std::function<void(std::size_t, bool)> apply_clip_pose;
-    /**
-     * One clip's duration in seconds. The VAT bake needs it to size the
-     * clip's row block -- `round(duration * frameRate) + 1` frames -- and
-     * the clip table lives inside the generated loader's own runtime, so
-     * this is the reader for it, beside the writers above.
-     */
-    std::function<float(std::size_t)> clip_duration;
     /** VAT binding lookup over the group's shared glTF skeleton bindings. */
     std::function<bool(MeshHandle)> animation_has_skeleton;
     /** Source goToFrameCpu, which seeks without publishing GPU palettes. */
@@ -10336,20 +10311,13 @@ inline void refresh_world_matrix_providers(Engine& engine) {
 /** Install a mesh Euler triple, or a quaternion, as its rotation source of truth. */
 void set_mesh_rotation(Engine& engine, MeshHandle mesh, Vec3 rotation);
 void set_mesh_rotation_quaternion(Engine& engine, MeshHandle mesh, Vec4 quaternion);
-void flatten_line_attributes(const std::vector<std::vector<Vec3>>& lines,
-                             const std::vector<std::vector<Vec4>>& colors, std::size_t vertex_count,
-                             std::vector<float>& positions, std::vector<float>& out_colors,
-                             std::vector<std::uint32_t>* line_point_counts,
-                             std::vector<std::uint32_t>* indices);
-LineSystemData create_line_system_data(const std::vector<std::vector<Vec3>>& lines,
-                                       const std::vector<std::vector<Vec4>>& colors);
 MeshHandle create_line_system(Engine& engine, const std::string& name,
                               const std::vector<std::vector<Vec3>>& lines,
-                              const std::vector<std::vector<Vec4>>& colors,
+                              const std::optional<std::vector<std::vector<Vec4>>>& colors,
                               MaterialHandle material);
 void update_line_system(Engine& engine, MeshHandle mesh,
                         const std::vector<std::vector<Vec3>>& lines,
-                        const std::vector<std::vector<Vec4>>& colors);
+                        const std::optional<std::vector<std::vector<Vec4>>>& colors);
 /**
  * One glTF file, defined by the generated loader: `read_gltf` reads and parses
  * it and `prepare_gltf` decodes ahead what writes no engine record, neither
@@ -12129,8 +12097,7 @@ void update_sprite_2d_index(Engine& engine, Sprite2DLayerHandle layer, double in
 void clear_sprite_2d_layer(Engine& engine, Sprite2DLayerHandle layer);
 /** The handle family: a stable id over the moving index above. */
 double add_sprite_2d(Engine& engine, Sprite2DLayerHandle layer, Sprite2DProps props);
-double sprite_2d_handle_index(const Engine& engine, Sprite2DLayerHandle layer,
-                              std::uint32_t sprite_id);
+double sprite_2d_handle_index(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
 void update_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,
                          Sprite2DProps props);
 /**
@@ -12146,7 +12113,7 @@ void set_sprite_2d_y_sort_bias_id(Engine& engine, Sprite2DLayerHandle layer,
 void set_sprite_2d_frame_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,
                             double frame);
 void remove_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
-bool sprite_2d_id_alive(const Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
+bool sprite_2d_id_alive(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
 
 EffectWrapperHandle create_effect_wrapper(Engine& engine, std::uint32_t variant);
 TextureSamplerState effect_texture_sampler();
@@ -12192,12 +12159,12 @@ void register_sprite_renderer(Engine& engine, SpriteRendererHandle renderer);
 void sprite_renderer_before_update(Engine& engine, SpriteRendererHandle renderer,
                                    std::function<void(double)> callback);
 /**
- * sprite-2d.ts `_setSprite2DCount` / `_markSprite2DDirty`: the two
- * internals the pure-2D particle bridge writes a layer's whole live range
- * through, exported by the pin for exactly that caller.
+ * sprite-2d.ts `_setSprite2DCount` / `_markSprite2DDirty`: what writes a
+ * layer's rows without going through add or update (the pure-2D particle
+ * bridge, the UV scroll and the Y sort).
  */
-void set_sprite_2d_count(Sprite2DLayerRecord& layer, std::uint32_t count);
-void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, std::uint32_t lo, std::uint32_t hi);
+void set_sprite_2d_count(Sprite2DLayerRecord& layer, double count);
+void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, double lo, double hi);
 
 void drain_scene_deferred_builders(Scene& scene);
 void register_scene(Scene& scene);

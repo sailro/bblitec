@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -26,9 +27,15 @@ namespace bbl::pinned {
 /** A JavaScript object the pin keeps only for its identity (`{}`). */
 struct PlainObject {};
 
-/** `x !== undefined && x !== null`: presence of an optional or a handle. */
+/**
+ * `x !== undefined && x !== null`: presence of an optional or a handle. A
+ * view held by value has no absent state.
+ */
 template <class T> [[nodiscard]] bool truthy_object(const T& value) {
-    return static_cast<bool>(value);
+    if constexpr (std::is_constructible_v<bool, const T&>)
+        return static_cast<bool>(value);
+    else
+        return true;
 }
 
 /** JavaScript truthiness of a lowered value. */
@@ -133,10 +140,17 @@ template <class T> [[nodiscard]] double typed_get(const js::TypedArray<T>& value
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** The same read over the lanes of a native vector. */
+template <class T> [[nodiscard]] double typed_get(std::span<T> values, double index) {
+    return js::array_has_index(values, index)
+               ? static_cast<double>(values[static_cast<std::size_t>(index)])
+               : std::numeric_limits<double>::quiet_NaN();
+}
+
 /** `typed.fill(value)`: every element, stored as its element type stores it. */
-template <class T>
-js::TypedArray<T>& typed_fill(js::TypedArray<T>& values, double value, double start = 0.0,
-                              double end = std::numeric_limits<double>::infinity()) {
+template <class Values>
+Values& typed_fill(Values& values, double value, double start = 0.0,
+                   double end = std::numeric_limits<double>::infinity()) {
     const auto [from, to] = js::relative_slice_bounds(values.size(), start, end);
     for (std::size_t index = from; index < to; ++index)
         js::typed_array_write(values, static_cast<double>(index), value);

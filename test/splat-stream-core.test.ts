@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { brotliDecompressSync } from "node:zlib";
@@ -12,12 +12,10 @@ import {
 } from "./native-fixture.js";
 import {
     type Exports,
-    exportedFunctions,
-    libraryFunctionsHeader,
     pinnedModules,
     type Vector,
     viewProjection,
-    writeLibraryPrelude,
+    writeLibraryModules,
 } from "./pinned-library-fixtures.js";
 
 /**
@@ -979,9 +977,13 @@ function pinnedRun(scenarioValue: Record<string, unknown>): string {
 // ── The lowered core ───────────────────────────────────────────────────
 
 test("the lowered splat-stream core runs the real manifest, selection, cache and ledger as the pin does", (t) => {
-    const header = libraryFunctionsHeader(
+    const directory = resolve("artifacts/test-splat-stream-core");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "splat-stream-core",
+        "loader:splat-stream",
         SPLAT_STREAM_LIBRARY,
-        exportedFunctions(SPLAT_STREAM_CORE_MODULES),
+        SPLAT_STREAM_CORE_MODULES,
     );
     // The parsed document is the runtime's dynamic value; array callbacks
     // are inline lambdas; the manifest's `satisfies` literal is its record.
@@ -1001,17 +1003,13 @@ test("the lowered splat-stream core runs the real manifest, selection, cache and
         t.skip("Native fixture compiler unavailable.");
         return;
     }
-    const directory = resolve("artifacts/test-splat-stream-core");
-    mkdirSync(directory, { recursive: true });
-    writeLibraryPrelude(directory);
-    writeFileSync(resolve(directory, "splat-stream-core.hpp"), header);
     const scenarioPath = resolve(directory, "scenario.json");
     const manifestPath = resolve(directory, "lod-meta.json");
     writeFileSync(scenarioPath, JSON.stringify(values));
     writeFileSync(manifestPath, manifestText);
     const exe = resolve(directory, "check.exe");
     runNativeFixtureCompiler(native, [
-        `/I${directory}`,
+        ...includes,
         resolve("test/fixtures/splat-stream-core-check.cpp"),
         resolve("native/src/pal_locale.cpp"),
         `/Fo${directory}/`,

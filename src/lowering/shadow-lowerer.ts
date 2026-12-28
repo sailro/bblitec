@@ -2979,32 +2979,34 @@ inline ShadowReceiverBlock csm_receiver_block(const ShadowGeneratorRecord& gener
     return shadow_receiver_bytes(csm_info_block(generator));
 }
 
-/** Native camera/caster carriers around the pinned cascade computation. */
-inline void update_csm_cascades(
-    ShadowGeneratorRecord& generator,
+/** Native camera/caster carriers around the pinned cascade computation, into \`cascades\`. */
+inline void csm_fit_cascades(
+    std::vector<ShadowCascade>& cascades,
+    const ShadowGeneratorRecord& generator,
     const LightRecord& light,
     const CameraRecord& camera,
     double aspect,
-    const std::vector<ShadowCaster>& casters) {
+    const std::vector<ShadowCaster>& casters,
+    double radius_scale = csm_default_radius_scale) {
     const std::size_t count = generator.csm_num_cascades;
     CsmCascadeScratch scratch(count);
     const CsmConfig cfg = csm_config(generator);
-    const CsmCascades& cascades = csm_compute_cascades(
+    const CsmCascades& computed = csm_compute_cascades(
         aspect, camera, light, cfg, casters, scratch,
         [](const CameraRecord& fitted_camera, double fitted_aspect) {
             return build_view_projection(fitted_camera, fitted_aspect);
-        });
-    generator.csm_cascades.resize(count);
+        }, radius_scale);
+    cascades.resize(count);
 
     for (std::size_t index = 0; index < count; ++index) {
-        ShadowCascade& fitted = generator.csm_cascades[index];
-        fitted.transform = cascades._transforms[index];
-        fitted.view = cascades._views[index];
-        fitted.view_frustum_z = cascades._viewFrustumZ[index];
-        fitted.frustum_length = cascades._frustumLengths[index];
+        ShadowCascade& fitted = cascades[index];
+        fitted.transform = computed._transforms[index];
+        fitted.view = computed._views[index];
+        fitted.view_frustum_z = computed._viewFrustumZ[index];
+        fitted.frustum_length = computed._frustumLengths[index];
         fitted.caster_view_projection = fitted.transform;
         csm_bias_view_projection(
-            fitted.caster_view_projection, csm_caster_clip_bias(cfg, cascades, index));
+            fitted.caster_view_projection, csm_caster_clip_bias(cfg, computed, index));
     }
 }
 `,

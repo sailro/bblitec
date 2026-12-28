@@ -6,8 +6,10 @@ import test from "node:test";
 import { BillboardLowerer } from "../src/lowering/billboard-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
+import { lowerBillboardInstances } from "../src/lowering/pinned-billboard-instances.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import { lowerBillboardHandles } from "../src/lowering/sprite-handles.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     cppFunction,
@@ -46,22 +48,19 @@ test(
         ]
             .map((signature) => cppFunction(core.header, signature))
             .join("\n");
+        const handles = lowerBillboardHandles(context);
         const definitions = [
             "std::array<double, 3> normalize_billboard_axis(",
-            "static void resize_billboard_storage(",
-            "static void grow_billboard_capacity(",
-            "static void write_billboard_instance(",
-            "static double append_billboard_instance(",
-            "static void update_billboard_instance(",
-            "static void set_billboard_instance_frame(",
             "BillboardSystemHandle create_billboard_system(",
-            "double add_billboard_sprite_index(",
+            "static BillboardSystemView billboard_system_view(",
+            "static BillboardSpriteHandleView billboard_sprite_view(",
+            "double add_billboard_sprite_index(\n    Engine&",
             "BillboardSpriteHandle add_billboard_sprite(",
-            "void update_billboard_sprite(",
-            "void set_billboard_sprite_frame(",
+            "void update_billboard_sprite(\n    Engine&",
+            "void set_billboard_sprite_frame(Engine&",
             "bool billboard_sprite_alive(",
-            "void remove_billboard_sprite(",
-            "void clear_billboard_sprites(",
+            "void remove_billboard_sprite(Engine&",
+            "void clear_billboard_sprites(Engine&",
         ]
             .map((signature) => cppFunction(core.source, signature))
             .join("\n");
@@ -69,7 +68,7 @@ test(
             file,
             `
         #include "pal_gpu_billboard_upload.hpp"
-        #include <bblite/js_data.hpp>
+        #include <bblite/pinned_records.hpp>
         #include <algorithm>
         #include <cmath>
         #include <cassert>
@@ -81,6 +80,9 @@ test(
             ${uploads}
         }
         namespace bbl {
+            ${handles.declarations}
+            ${lowerBillboardInstances(context)}
+            ${handles.definitions}
             ${definitions}
         }
         int main() {
@@ -185,6 +187,18 @@ test(
             // A removal moves the last anchor down and clears its old lanes.
             bbl::remove_billboard_sprite(engine, far);
             assert(system.count == 1 && system.anchor[0] == 5000001.3 && system.anchor[3] == 0.0);
+
+            // A removed handle and a missing property throw the pin's codes.
+            const auto refusal = [](auto&& call) -> std::string {
+                try { call(); } catch (const std::exception& error) { return error.what(); }
+                return "";
+            };
+            assert(refusal([&] { bbl::update_billboard_sprite(engine, far, props); }) == "#939");
+            assert(refusal([&] { bbl::set_billboard_sprite_frame(engine, far, 1); }) == "#939");
+            assert(refusal([&] { bbl::add_billboard_sprite(engine, handle, {}); }) == "#944");
+            props.has_size_world = false;
+            assert(refusal([&] { bbl::add_billboard_sprite(engine, handle, props); }) == "#945");
+            assert(system.count == 1);
         }
     `,
         );
