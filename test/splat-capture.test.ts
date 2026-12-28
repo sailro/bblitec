@@ -40,6 +40,10 @@ for (const shDegree of [0, 1])
                 "native/src/pal_render_capture.hpp",
                 "utf8",
             ).replaceAll("\r\n", "\n");
+            const splats = readFileSync(
+                "native/src/pal_gpu_splats.hpp",
+                "utf8",
+            ).replaceAll("\r\n", "\n");
             const writerStart = capture.indexOf("class JsonWriter {");
             const writerEnd = capture.indexOf("\n};", writerStart) + 3;
             assert.ok(writerStart >= 0 && writerEnd > writerStart);
@@ -54,7 +58,23 @@ for (const shDegree of [0, 1])
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+namespace bbl::upstream {
+std::array<float, 16> counted(float first) {
+    std::array<float, 16> matrix{};
+    for (std::size_t i = 0; i < 16; ++i) matrix[i] = first + float(i);
+    return matrix;
+}
+std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { return counted(1); }
+std::array<float, 16> build_scene_projection(const CameraRecord&, double aspect) {
+    assert(aspect == 640.0 / 360.0);
+    return counted(20);
+}
+}
 namespace bbl::pal {
+std::array<float, 4> shader_camera_position(const Scene&, const Engine&, const CameraRecord&) {
+    return {7, 8, 9, 1};
+}
+${cppFunction(splats, "inline upstream::SplatUniforms splat_uniforms(")}
 ${capture.slice(writerStart, writerEnd)}
 template <typename Uniforms>
 ${cppFunction(capture, "inline void write_uniform_block(")}
@@ -71,13 +91,10 @@ int main(int argc, char** argv) {
     second.vertex_count = 2; second.texture_width = 4; second.texture_height = 2;
     bbl::Scene scene;
     scene.splat_meshes = {{2}, {0}, {99}, {1}};
-    std::array<float, 16> view{}, projection{};
-    for (std::size_t i = 0; i < 16; ++i) { view[i] = float(i + 1); projection[i] = float(20 + i); }
-    const std::array<float, 4> eye{7, 8, 9, 1};
     std::ofstream stream(argv[1]);
     bbl::pal::JsonWriter json(stream);
     json.begin_array();
-    bbl::pal::write_splat_draw_list(json, scene, engine, view, projection, eye, 640, 360);
+    bbl::pal::write_splat_draw_list(json, scene, engine, bbl::CameraRecord{}, 640, 360);
     json.end_array();
 }
 `,
