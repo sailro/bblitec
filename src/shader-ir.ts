@@ -3256,35 +3256,27 @@ export function readsSkinningAttributes(
 
 /**
  * The instance lanes the pin's own thin-instance module appends to a
- * material's `VertexInput`, each with the thin-instance record its value is
- * one part of (a matrix column, or the colour), at this port's locations
- * rather than at the declaration-order ones the pin uses: the matrix columns
- * ride the shared instance vertex buffer both backends already bind at 16-19,
- * and the per-instance colour a material that declares it takes the lane
- * after. The same numbers are stated once natively as
+ * material's `VertexInput`, at this port's locations rather than at the
+ * declaration-order ones the pin uses: the matrix columns ride the shared
+ * instance vertex buffer both backends already bind at 16-19, and the
+ * per-instance colour a material that declares it takes the lane after. The same numbers are stated once natively as
  * `instance_matrix_first_location` / `instance_color_location`
  * (`native/src/pal_gpu_vertex.hpp`), which is what the specialized WGSL
  * these produce is bound against.
  */
-export const shaderInstanceLanes: ReadonlyArray<{
+const shaderInstanceLanes: ReadonlyArray<{
     name: string;
     location: number;
     type: ShaderType;
-    record: "matrix" | "color";
-    column: number;
 }> = [
     ...[0, 1, 2, 3].map((column) => ({
         name: `world${column}`,
         location: 16 + column,
         type: "vec4<f32>" as const,
-        record: "matrix" as const,
-        column,
     })),
     {
         name: "instanceColor",
         location: 20,
         type: "vec4<f32>",
-        record: "color",
-        column: 0,
     },
 ];

@@ -126,14 +126,14 @@ test("capture and draw paths take their matrices from one record", () => {
         );
     }
     // The SDL_GPU draw loops share one encoder, which constructs it beside
-    // the no-discard guard and the thin-instance cull stage; the count also
-    // catches a site quietly reverting to hand-patched matrices.
+    // the no-discard guard; the count also catches a site quietly reverting
+    // to hand-patched matrices.
     assert.deepEqual(
         publishedShaderMatrixRecords(
             "pal_sdl_gpu.cpp",
             consumers()["pal_sdl_gpu.cpp"],
         ),
-        ["draw_matrices_out", "local_matrices", "draw_matrices"],
+        ["draw_matrices_out", "local_matrices"],
     );
 });
 

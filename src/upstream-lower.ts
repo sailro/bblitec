@@ -3393,13 +3393,7 @@ ${wgsl}`,
                 alphaToCoverage: features.includes(
                     "material:shader-alpha-to-coverage",
                 ),
-                instanceCull: options.thinInstanceCullShaders,
             });
-            // Only the GPU cull runs an instance stage: without it no staged
-            // variant is tabled or compiled.
-            const thinInstanceGpuCulling = features.includes(
-                "mesh:thin-instance-gpu-culling",
-            );
             this.writeSource(
                 "upstream/src/renderer_plan.cpp",
                 renderer.lowerRenderPlan({
@@ -3441,7 +3435,6 @@ ${wgsl}`,
                     shaderDeclarationLists: features.includes(
                         "material:shader-declaration-lists",
                     ),
-                    thinInstanceGpuCulling,
                 }),
                 generated,
                 "upstream/include/bblite/upstream/renderer_plan.hpp",
@@ -3456,7 +3449,6 @@ ${wgsl}`,
                 gpuDeformation: options.gpuDeformation,
                 morphStorage: options.morphStorage,
                 gpuInstancing: options.gpuInstancing,
-                thinInstanceGpuCulling,
             });
             // Every module `lowerShaders` returns is one this repository
             // authors or specializes -- the PBR vertex stage, the grid, the

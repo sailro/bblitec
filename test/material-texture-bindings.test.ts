@@ -69,14 +69,12 @@ struct SdlGpuWriteDevice {
 };
 ${cppSection(shared, "template <typename Resolve>\ninline void resolve_stage_textures(", "/**\n * The storage sibling")}
 ${cppRecord(source, "struct ShaderStageTextureSlots")}
-${cppRecord(source, "struct StagedShaderVertex")}
 ${state}
 // A render target's current colour texture, and the sampler a written texture.sampler names.
 SDL_GPUTexture* sdl_shader_render_texture(const GpuState&, const Engine&, const RenderTextureRef&) { return texture(77); }
 unsigned sdl_render_texture_sampler(GpuState&, const TextureSamplerState&) { return 55; }
 void ensure_shader_variant_slots(GpuState&, std::uint32_t) {}
-// The scene header declares their default arguments.
-${cppDeclaration(source, "SDL_GPUTextureSamplerBinding shader_material_texture_binding(")}
+// The scene header declares its default arguments.
 ${cppDeclaration(source, "void bind_shader_material_textures(")}
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textures(")}
@@ -84,7 +82,7 @@ template <typename SharedTextures>
 ${cppFunction(vertex, "inline const SharedTextures&\nshader_draw_textures(")}
 ${cppFunction(materials, "inline std::string shader_sampler_unmapped(")}
 ${cppFunction(gpuShared, "std::string shader_sampler_shortfall(")}
-${["SDL_GPUTextureSamplerBinding shader_material_texture_binding(", ...lifted].map((signature) => cppFunction(source, signature)).join("\n")}
+${lifted.map((signature) => cppFunction(source, signature)).join("\n")}
 }
 `;
 }

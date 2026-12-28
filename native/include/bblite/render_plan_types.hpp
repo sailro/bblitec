@@ -158,31 +158,4 @@ struct NoDiscardGuard {
     std::uint8_t storage_slot = 0;
 };
 
-// A thin-instance variant whose vertex stage splits (shader-instance-stage.ts):
-// the instance cull pass also evaluates, once per instance, what the vertex
-// stage derives from the instance alone, drops an instance that stage would
-// collapse to a point, and writes the values per-vertex work reads as payload
-// records; <name>.staged.vert reads them back as instance-rate attributes.
-struct ShaderInstanceStageInfo {
-    // How many vec4 records one instance carries; zero for a variant that
-    // keeps its one vertex stage.
-    std::uint8_t payload_count = 0;
-    // Whether <name>.inst.comp copies the instances' colour records.
-    bool colors = false;
-    // The locations <name>.staged.vert declares: the variant's own, then
-    // one per payload record.
-    std::uint8_t attribute_count = 0;
-    std::array<std::uint8_t, 16> attribute_locations{};
-    // Where the instance stage's own resources sit in <name>.inst.comp:
-    // the vertex stage's uniform block, the payload records, then declared
-    // sampler n's texture at first_sampler_binding + 2n with its sampler one
-    // after, and declared storage buffer m at first_storage_binding + m.
-    std::uint32_t resource_group = 0;
-    std::uint32_t uniform_binding = 0;
-    std::uint32_t records_binding = 0;
-    std::uint32_t first_sampler_binding = 0;
-    std::uint32_t first_storage_binding = 0;
-    const char* compute_entry = "";
-};
-
 } // namespace bbl::upstream

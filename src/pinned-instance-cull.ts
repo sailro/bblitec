@@ -1,8 +1,7 @@
 /**
  * The thin-instance cull kernels (`mesh/thin-instance-gpu-culling.ts`), as
  * the pin's own module composes them: one for instances without colour
- * records, one for instances with them. The cull pass runs them as they are,
- * and an instance stage is composed with the one its program needs.
+ * records, one for instances with them. The cull pass runs them as they are.
  */
 import { importPinnedModuleWithExports } from "./pinned-shader-composer.js";
 

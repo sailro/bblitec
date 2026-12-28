@@ -125,7 +125,7 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
                                       bool fragment, bool no_discard,
                                       const PinnedStageSlots& stage_slots,
                                       const ShaderStageTextureSlots& declared_slots,
-                                      const char* what, bool staged = false) {
+                                      const char* what) {
     if (stage_slots.storage.empty())
         return;
     if (material_handle.value >= state.shader_storage_cache.size()) {
@@ -141,7 +141,7 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
                    candidate.resource_version == resource_version &&
                    candidate.generation == material_handle.generation &&
                    candidate.variant == shader_variant && candidate.fragment == fragment &&
-                   candidate.no_discard == no_discard && candidate.staged == staged;
+                   candidate.no_discard == no_discard;
         });
     if (!hit) {
         entry->variant = invalid_handle;
@@ -156,7 +156,6 @@ void bind_cached_shader_stage_storage(GpuState& state, SDL_GPURenderPass* pass,
         entry->variant = shader_variant;
         entry->fragment = fragment;
         entry->no_discard = no_discard;
-        entry->staged = staged;
     }
     state.pass_uniforms.bind_storage(pass, fragment, entry->buffers);
 }
@@ -220,14 +219,13 @@ void push_cached_shader_stage_block(GpuState& state, SDL_GPUCommandBuffer* comma
                                     const upstream::ShaderVariantStageBlock& block,
                                     const ShaderPassMatrices& shader_pass_matrices,
                                     bool fragment_stage, bool no_discard = false,
-                                    const ResolvedShaderStageBlock* pre_resolved = nullptr,
-                                    const StagedShaderVertex* staged = nullptr) {
+                                    const ResolvedShaderStageBlock* pre_resolved = nullptr) {
     if (!block.present)
         return;
     const PinnedStageSlots& stage_slots =
         fragment_stage ? (no_discard ? state.shader_fragment_no_discard_slots[shader_variant]
                                      : state.shader_fragment_slots[shader_variant])
-                       : (staged ? *staged->slots : state.shader_vertex_slots[shader_variant]);
+                       : state.shader_vertex_slots[shader_variant];
     if (stage_slots.uniforms.empty())
         return;
     const ResolvedShaderStageBlock resolved =
@@ -245,23 +243,21 @@ void push_cached_shader_stage_block(GpuState& state, SDL_GPUCommandBuffer* comma
 void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, const Scene& scene,
                                     const Engine& engine, MaterialHandle material_handle,
                                     const MaterialRecord& material, std::uint32_t shader_variant,
-                                    const GpuMesh& mesh, bool use_no_discard = false,
-                                    const StagedShaderVertex* staged = nullptr) {
+                                    const GpuMesh& mesh, bool use_no_discard = false) {
     const bool effective_no_discard =
         use_no_discard && upstream::shader_variant_info(shader_variant).has_no_discard_variant;
     const std::uint32_t resource_variant_key =
-        shader_variant | (effective_no_discard ? 0x80000000u : 0u) | (staged ? 0x40000000u : 0u);
+        shader_variant | (effective_no_discard ? 0x80000000u : 0u);
     const void* textures_key = mesh.shared_shader_textures
                                    ? static_cast<const void*>(mesh.shared_shader_textures)
                                    : static_cast<const void*>(&mesh.shader_textures);
     if (state.pass_uniforms.matches_shader_resources(material_handle, resource_variant_key,
                                                      textures_key))
         return;
-    bind_cached_shader_stage_storage(
-        state, pass, engine, material_handle, material, shader_variant, false, false,
-        staged ? *staged->slots : state.shader_vertex_slots[shader_variant],
-        staged ? *staged->textures : state.shader_vertex_texture_slots[shader_variant],
-        "shader material vertex stage", staged != nullptr);
+    bind_cached_shader_stage_storage(state, pass, engine, material_handle, material, shader_variant,
+                                     false, false, state.shader_vertex_slots[shader_variant],
+                                     state.shader_vertex_texture_slots[shader_variant],
+                                     "shader material vertex stage");
     const PinnedStageSlots& frag_slots =
         effective_no_discard ? state.shader_fragment_no_discard_slots[shader_variant]
                              : state.shader_fragment_slots[shader_variant];
@@ -272,7 +268,7 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
                                      true, effective_no_discard, frag_slots, frag_tex_slots,
                                      "shader material fragment stage");
     bind_shader_material_textures(state, pass, scene, engine, material_handle, shader_variant, mesh,
-                                  effective_no_discard, staged);
+                                  effective_no_discard);
     state.pass_uniforms.mark_shader_resources(material_handle, resource_variant_key, textures_key);
 }
 
@@ -369,8 +365,7 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
                                  const ShaderPassMatrices& pass_matrices, bool& scene_matrix_bound,
                                  bool use_no_discard = false,
                                  const ShaderPassMatrices* precomputed_pass = nullptr,
-                                 const ResolvedShaderStageBlock* precomputed_frag_block = nullptr,
-                                 const StagedShaderVertex* staged = nullptr) {
+                                 const ResolvedShaderStageBlock* precomputed_frag_block = nullptr) {
     if (!material) {
         pal::refuse_invalid_frame_handle("Shader draw has an invalid material.");
     }
@@ -394,9 +389,9 @@ void encode_shader_material_draw(GpuState& state, SDL_GPUCommandBuffer* command,
                                    true, effective_no_discard, precomputed_frag_block);
     push_cached_shader_stage_block(state, command, engine, draw_item.material, *material,
                                    draw_item.shader_variant, shader_info.vertex, resolved_pass,
-                                   false, false, nullptr, staged);
+                                   false);
     bind_shader_material_resources(state, pass, scene, engine, draw_item.material, *material,
-                                   draw_item.shader_variant, mesh, effective_no_discard, staged);
+                                   draw_item.shader_variant, mesh, effective_no_discard);
     if (shader_info.vertex.present) {
         // A pure scene-matrix vertex block leaves the shared binding valid;
         // custom vertex floats invalidate it for the next draw.
@@ -919,15 +914,11 @@ void ensure_shader_variant_slots(GpuState& state, std::uint32_t variant) {
 }
 
 namespace {
-/**
- * A variant's task pipeline over its loaded stages. With `stage`, the layout of the variant's
- * staged vertex stage: the attributes it declares, its payload records last, at instance rate
- * in `thin_cull_stage_buffer_slot`.
- */
-[[nodiscard]] ShaderTaskPipeline build_shader_variant_task_pipeline(
-    const GpuState& state, const upstream::ShaderVariantInfo& info, OwnedSdlShader vertex,
-    OwnedSdlShader fragment, OwnedSdlShader fragment_no_discard,
-    [[maybe_unused]] const upstream::ShaderInstanceStageInfo* stage = nullptr) {
+/** A variant's task pipeline over its loaded stages. */
+[[nodiscard]] ShaderTaskPipeline
+build_shader_variant_task_pipeline(const GpuState& state, const upstream::ShaderVariantInfo& info,
+                                   OwnedSdlShader vertex, OwnedSdlShader fragment,
+                                   OwnedSdlShader fragment_no_discard) {
     SDL_GPUColorTargetDescription shader_target = state.shader_base_color_target;
     if (info.blend) {
         shader_target.blend_state = blend_state_from(*info.blend);
@@ -964,26 +955,6 @@ namespace {
             2, sizeof(std::array<float, 4>), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0});
         attributes.push_back(SDL_GPUVertexAttribute{instance_color_location, 2,
                                                     SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0});
-    }
-#endif
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-    if (stage) {
-        constexpr Uint32 record_bytes = sizeof(std::array<float, 4>);
-        const auto declared_begin = stage->attribute_locations.begin();
-        const auto declared_end = declared_begin + stage->attribute_count;
-        // SDL_GPU takes 16 attributes: the base lanes the staged stage dropped make room.
-        std::erase_if(attributes, [&](const SDL_GPUVertexAttribute& attribute) {
-            return std::find(declared_begin, declared_end, attribute.location) == declared_end;
-        });
-        vertex_buffers.push_back(SDL_GPUVertexBufferDescription{
-            thin_cull_stage_buffer_slot, stage->payload_count * record_bytes,
-            SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0});
-        const auto payload_begin = declared_end - stage->payload_count;
-        for (Uint32 record = 0; record < stage->payload_count; ++record) {
-            attributes.push_back(
-                SDL_GPUVertexAttribute{payload_begin[record], thin_cull_stage_buffer_slot,
-                                       SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, record * record_bytes});
-        }
     }
 #endif
     shader_pipeline_info.vertex_input_state.vertex_buffer_descriptions = vertex_buffers.data();
@@ -1037,144 +1008,6 @@ void ensure_shader_variant(GpuState& state, std::uint32_t variant) {
     }
     state.shader_variant_loaded[variant].store(2, std::memory_order_release);
 }
-
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-/**
- * A variant's instance stage, loaded once: null for a variant that has none. The prewarm
- * workers may call it once `state.thin_cull` exists.
- */
-SdlThinCullStageProgram* ensure_thin_cull_stage_program(GpuState& state, std::uint32_t variant) {
-    if (!state.shader_materials_enabled || variant >= state.shader_variant_count ||
-        !state.thin_cull)
-        return nullptr;
-    const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(variant);
-    if (info.instance_stage.payload_count == 0u || !info.draw_reachable)
-        return nullptr;
-    SdlThinCullStageSlot* slot = nullptr;
-    {
-        std::lock_guard lock(*state.shader_variant_mutex);
-        auto& owned = state.thin_cull->stage_programs[variant];
-        if (!owned)
-            owned = std::make_unique<SdlThinCullStageSlot>();
-        slot = owned.get();
-    }
-    std::call_once(slot->loaded, [&] {
-        const upstream::ShaderInstanceStageInfo& stage = info.instance_stage;
-        const std::string name = info.name;
-        auto program = std::make_unique<SdlThinCullStageProgram>();
-        program->payload_count = stage.payload_count;
-        program->colors = stage.colors;
-        program->pipeline =
-            load_sdl_gpu_compute_pipeline(state.device, name + ".inst.comp", stage.compute_entry);
-        program->layout = bbl::pal::sdl_scene::detail::resolve_thin_cull_stage_layout(
-            *program->pipeline, stage, info.samplers.size(), info.storage_buffers.size());
-        program->vertex_slots = read_pinned_stage_slots(name + ".staged.vert");
-        program->vertex_textures = build_shader_stage_texture_slots(info, program->vertex_slots);
-        ensure_shader_variant_slots(state, variant);
-        OwnedSdlShader vertex = load_shader(state.device, name + ".staged.vert",
-                                            SDL_GPU_SHADERSTAGE_VERTEX, program->vertex_slots);
-        OwnedSdlShader fragment =
-            load_shader(state.device, name + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT,
-                        state.shader_fragment_slots[variant]);
-        OwnedSdlShader fragment_no_discard;
-        if (info.has_no_discard_variant) {
-            fragment_no_discard =
-                load_shader(state.device, name + ".nodiscard.frag", SDL_GPU_SHADERSTAGE_FRAGMENT,
-                            state.shader_fragment_no_discard_slots[variant]);
-        }
-        program->task =
-            build_shader_variant_task_pipeline(state, info, std::move(vertex), std::move(fragment),
-                                               std::move(fragment_no_discard), &stage);
-        slot->program = std::move(program);
-        slot->ready.store(true, std::memory_order_release);
-    });
-    return slot->program.get();
-}
-
-/** A staged shader draw's pipeline on a task target, at its kind's front face. */
-SDL_GPUGraphicsPipeline* thin_cull_stage_pipeline(GpuState& state, SdlThinCullStageProgram& program,
-                                                  upstream::RenderPipelineKind kind,
-                                                  const ShaderTaskTarget& target, bool no_discard) {
-    return program.task.get(state.device, target, pipeline_kind_wants_a2c(kind),
-                            kind.clockwise_front_face, nullptr, nullptr,
-                            state.pipeline_cache_mutex.get(), no_discard);
-}
-
-/** True when a staged shader draw's pipeline on a task target is already built. */
-[[nodiscard]] bool thin_cull_stage_pipeline_is_cached(const GpuState& state, std::uint32_t variant,
-                                                      upstream::RenderPipelineKind kind,
-                                                      const ShaderTaskTarget& target,
-                                                      bool no_discard) {
-    if (!state.thin_cull)
-        return false;
-    const SdlThinCullStageSlot* slot = nullptr;
-    {
-        std::lock_guard lock(*state.shader_variant_mutex);
-        const auto found = state.thin_cull->stage_programs.find(variant);
-        if (found != state.thin_cull->stage_programs.end())
-            slot = found->second.get();
-    }
-    if (!slot || !slot->ready.load(std::memory_order_acquire))
-        return false;
-    return slot->program->task.find_cached(target, pipeline_kind_wants_a2c(kind),
-                                           kind.clockwise_front_face, nullptr, nullptr,
-                                           state.pipeline_cache_mutex.get(), no_discard) != nullptr;
-}
-
-/**
- * Whether a culled draw's cull runs its variant's instance stage, with what that stage reads:
- * the vertex uniform block the draw pushes and the material's textures and buffers.
- */
-bool resolve_thin_cull_stage(GpuState& state, const Scene& scene, const Engine& engine,
-                             const ShaderPassMatrices& pass_matrices,
-                             const upstream::RenderDrawCommand& draw, const GpuMesh& mesh,
-                             SdlThinCullStageInputs& inputs) {
-    const upstream::RenderItem& item = draw.item;
-    if (item.material_kind != upstream::RenderMaterialKind::shader)
-        return false;
-    const MaterialRecord* const material = handle_find(engine.materials, item.material);
-    SdlThinCullStageProgram* const program =
-        material ? ensure_thin_cull_stage_program(state, item.shader_variant) : nullptr;
-    if (!program)
-        return false;
-    const upstream::ShaderVariantInfo& info = upstream::shader_variant_info(item.shader_variant);
-    const SdlThinCullStageLayout& layout = program->layout;
-    inputs.program = program;
-    if (layout.uniform_slot != invalid_handle) {
-        const ShaderDrawMatrices draw_matrices(scene, engine, handle_at(engine.meshes, item.mesh),
-                                               pass_matrices);
-        const ShaderPassMatrices resolved_pass = shader_packet_published_matrices(
-            item.shader_packet, draw_matrices.apply(pass_matrices));
-        const ResolvedShaderStageBlock block =
-            resolve_shader_stage_block(state, engine, item.material, *material, item.shader_variant,
-                                       info.vertex, &resolved_pass, false);
-        inputs.uniforms.assign(block.data, block.data + block.float_count);
-    }
-    if (!layout.textures.empty()) {
-        const auto& uploaded = shader_draw_textures(state.shared_shader_material_textures,
-                                                    mesh.shared_shader_textures, item.material)
-                                   .bindings;
-        for (const SdlThinCullStageLayout::Texture& texture : layout.textures) {
-            bool target = false;
-            SDL_GPUTextureSamplerBinding binding = shader_material_texture_binding(
-                state, engine, *material, info, uploaded, info.samplers[texture.declared],
-                texture.declared, &target);
-            if (!texture.own_sampler)
-                binding.sampler = program->pipeline->fallback_sampler;
-            inputs.reusable = inputs.reusable && !target;
-            inputs.textures.push_back(binding);
-        }
-    }
-    for (const SdlThinCullStageLayout::Storage& storage : layout.storage) {
-        SDL_GPUBuffer* const buffer =
-            shader_storage_buffer_at(state, engine, *material, storage.declared);
-        if (!buffer)
-            return false;
-        inputs.storage.push_back(buffer);
-    }
-    return true;
-}
-#endif
 
 namespace {
 
@@ -2714,42 +2547,6 @@ class SdlSceneRun {
                 } else {
                     enqueue_shader(false);
                 }
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                // A culled draw of a staged variant on a task target draws through the
-                // variant's staged pipeline, after the cull entry that runs its instance stage.
-                if (target && shader_info.instance_stage.payload_count != 0u &&
-                    draw.item.mesh.value < engine.meshes.size()) {
-                    const auto& thin = handle_at(engine.meshes, draw.item.mesh).thin_instances;
-                    if (thin && thin->gpu_culling_enabled) {
-                        if (!state.thin_cull)
-                            state.thin_cull.reset(new GpuThinCullState(state.device));
-                        const auto enqueue_staged = [&](bool no_discard) {
-                            const bool effective_nd = no_discard &&
-                                                      shader_info.has_no_discard_variant &&
-                                                      uses_custom_fragment;
-                            if (!claim_key(4, variant, wants_a2c, effective_nd ? 1u : 0u, 0))
-                                return;
-                            if (thin_cull_stage_pipeline_is_cached(state, v, ctx.kind, *target,
-                                                                   effective_nd))
-                                return;
-                            prepare([&state, v, kind = ctx.kind, target, effective_nd] {
-                                if (SdlThinCullStageProgram* const program =
-                                        ensure_thin_cull_stage_program(state, v)) {
-                                    static_cast<void>(thin_cull_stage_pipeline(
-                                        state, *program, kind, *target, effective_nd));
-                                }
-                            });
-                        };
-                        if (shader_info.has_no_discard_variant && uses_custom_fragment) {
-                            enqueue_staged(true);
-                            if (shader_info.no_discard_guard_count > 0u)
-                                enqueue_staged(false);
-                        } else {
-                            enqueue_staged(false);
-                        }
-                    }
-                }
-#endif
             });
     }
 
@@ -4924,10 +4721,6 @@ public:
                             shadow_generator != nullptr ||
                             (shader_target &&
                              shader_target->color == SDL_GPU_TEXTUREFORMAT_INVALID);
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                        // The pass's culls, while the opaque bucket draws from their buffers.
-                        const SdlThinCullPassOverrides* bound_thin_cull = nullptr;
-#endif
                         const auto draw_one = [&](const upstream::RenderDrawCommand& draw,
                                                   const GpuState::SortedDrawEntry* resolved =
                                                       nullptr) {
@@ -5110,31 +4903,8 @@ public:
                                 state, draw_context, engine, draw_item, material,
                                 draw_pass_matrices, resolved, no_discard_draw_matrices,
                                 no_discard_pass_matrices, no_discard_frag_block);
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                            // A draw whose cull ran its instance stage reads that stage's
-                            // payload records through the variant's staged vertex stage.
-                            const SdlThinCullOverride* const culled =
-                                bound_thin_cull && shader_target &&
-                                        draw_item.material_kind ==
-                                            upstream::RenderMaterialKind::shader
-                                    ? bound_thin_cull->find(draw.item_index)
-                                    : nullptr;
-                            SdlThinCullStageProgram* const stage =
-                                culled && culled->stage_records ? culled->stage : nullptr;
-                            const StagedShaderVertex staged_vertex =
-                                stage ? stage->vertex() : StagedShaderVertex{};
-                            const StagedShaderVertex* const staged =
-                                stage ? &staged_vertex : nullptr;
-                            SDL_GPUGraphicsPipeline* pipeline =
-                                stage ? thin_cull_stage_pipeline(state, *stage, draw.pipeline,
-                                                                 *shader_target, use_no_discard)
-                                      : pipeline_for(draw.pipeline, draw.item.shader_variant,
-                                                     use_no_discard);
-#else
-                        const StagedShaderVertex* const staged = nullptr;
-                        SDL_GPUGraphicsPipeline* pipeline =
-                            pipeline_for(draw.pipeline, draw.item.shader_variant, use_no_discard);
-#endif
+                            SDL_GPUGraphicsPipeline* pipeline = pipeline_for(
+                                draw.pipeline, draw.item.shader_variant, use_no_discard);
                             if (!pipeline) {
                                 throw std::runtime_error(
                                     "Reached secondary render pipeline was not created.");
@@ -5150,17 +4920,9 @@ public:
                                     material, mesh, draw_pass_matrices, scene_matrix_bound,
                                     use_no_discard,
                                     no_discard_pass_matrices ? &*no_discard_pass_matrices : nullptr,
-                                    no_discard_frag_block ? &*no_discard_frag_block : nullptr,
-                                    staged);
+                                    no_discard_frag_block ? &*no_discard_frag_block : nullptr);
                             }
                             bind_mesh_vertex_buffers(task_pass, mesh, &state.pass_uniforms);
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                            if (stage) {
-                                const SDL_GPUBufferBinding payload{culled->stage_records, 0};
-                                SDL_BindGPUVertexBuffers(task_pass, thin_cull_stage_buffer_slot,
-                                                         &payload, 1);
-                            }
-#endif
                             state.pass_uniforms.bind_index_buffer(task_pass, mesh.indices,
                                                                   mesh.index_element_size);
                             ++state.pass_uniforms.counters.draws;
@@ -5209,16 +4971,12 @@ public:
                         {
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullScope thin_cull_scope(draw_meshes, thin_cull);
-                            bound_thin_cull = thin_cull;
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
                             draw_opaque_bucket(draw_lists.opaque, externals, draw_opaque_list,
                                                draw_external);
 #else
                         draw_opaque_list(draw_lists.opaque);
-#endif
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                            bound_thin_cull = nullptr;
 #endif
                         }
 #if BBLITE_HAS_BILLBOARDS
@@ -5758,21 +5516,13 @@ public:
                                     }
                                 }
                                 const SdlThinCullPassOverrides depth_thin_cull =
-                                    task_camera
-                                        ? run_sdl_thin_instance_cull(
-                                              state, command, graph_scene, engine, task_matrix,
-                                              task_pass_matrices,
-                                              handle_at(task_draw_lists, handle).opaque,
-                                              graph_meshes, bind_thin_buffers,
-                                              /*allow_colors=*/reuse_colors_for_later_pass,
-                                              [&](const upstream::RenderDrawCommand& draw,
-                                                  const GpuMesh& mesh,
-                                                  SdlThinCullStageInputs& inputs) {
-                                                  return resolve_thin_cull_stage(
-                                                      state, graph_scene, engine,
-                                                      task_pass_matrices, draw, mesh, inputs);
-                                              })
-                                        : SdlThinCullPassOverrides{};
+                                    task_camera ? run_sdl_thin_instance_cull(
+                                                      state, command, graph_scene, engine,
+                                                      task_matrix, task_pass_matrices,
+                                                      handle_at(task_draw_lists, handle).opaque,
+                                                      graph_meshes, bind_thin_buffers,
+                                                      /*allow_colors=*/reuse_colors_for_later_pass)
+                                                : SdlThinCullPassOverrides{};
 #endif
                                 auto depth_timing = sdl_timed_pass(command, timing_sequence.pass());
                                 SdlRenderPass task_pass{
@@ -6038,19 +5788,11 @@ public:
                             apply_segment_store_op();
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                             const SdlThinCullPassOverrides color_thin_cull =
-                                task_camera
-                                    ? run_sdl_thin_instance_cull(
-                                          state, command, graph_scene, engine, task_matrix,
-                                          task_pass_matrices, pass_draw_lists.opaque, graph_meshes,
-                                          bind_thin_buffers,
-                                          /*allow_colors=*/true,
-                                          [&](const upstream::RenderDrawCommand& draw,
-                                              const GpuMesh& mesh, SdlThinCullStageInputs& inputs) {
-                                              return resolve_thin_cull_stage(
-                                                  state, graph_scene, engine, task_pass_matrices,
-                                                  draw, mesh, inputs);
-                                          })
-                                    : SdlThinCullPassOverrides{};
+                                task_camera ? run_sdl_thin_instance_cull(
+                                                  state, command, graph_scene, engine, task_matrix,
+                                                  task_pass_matrices, pass_draw_lists.opaque,
+                                                  graph_meshes, bind_thin_buffers)
+                                            : SdlThinCullPassOverrides{};
 #endif
                             auto color_timing = sdl_timed_pass(command, timing_sequence.pass());
                             SdlRenderPass task_pass{SDL_BeginGPURenderPass(command, &target_info, 1,

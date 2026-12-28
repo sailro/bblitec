@@ -1,6 +1,5 @@
 import { resolve } from "node:path";
 import { backgroundFactories } from "../pinned-background-factories.js";
-import type { PinnedThinInstanceCullShaders } from "../pinned-instance-cull.js";
 import ts from "typescript";
 import { materialShadowReceiverCpp } from "./material-shadow-receiver.js";
 import { CameraLowerer } from "./camera-lowerer.js";
@@ -30,12 +29,10 @@ import type {
     GeometryOutputTaskManifest,
 } from "../compiler/types.js";
 import {
-    emitNativeInstanceStage,
     emitNativeNoDiscardFragment,
     emitNativeWgslProgram,
     specializeNoDiscardFragment,
     stripDeadBlendFragment,
-    type NativeInstanceStage,
     type NoDiscardSpecialization,
 } from "../shader-wgsl-emitter.js";
 import { shaderPipelineModule } from "./pinned-shader-prelude.js";
@@ -242,15 +239,11 @@ const cameraModule = "src/camera/camera.ts";
 const cameraViewportModule = "src/camera/viewport.ts";
 const rgbdDecodeModule = "src/loader-env/rgbd-decode.ts";
 const surfaceModule = "src/engine/surface.ts";
-const thinInstanceCullModule = "src/mesh/thin-instance-gpu-culling.ts";
 
 interface LoweredShader {
     output: string;
     data: string;
     positionFirst?: boolean;
-    /** A compute module names its family and its entry point. */
-    family?: "compute";
-    entryPoint?: string;
 }
 
 /** The `mesh.renderOrder ?? …` opaque and transparent arms of one module. */
@@ -727,8 +720,6 @@ const compiledSceneUniformsWgslCache = new Map<string, string>();
 interface LoweredShaderProgram {
     readonly program: ShaderIrProgram;
     readonly noDiscard: NoDiscardSpecialization | undefined;
-    /** The instance-stage split, once asked for; `split` is undefined where the program keeps its one vertex stage. */
-    instanceStage?: { readonly split: NativeInstanceStage | undefined };
 }
 
 export class RendererLowerer {
@@ -743,8 +734,6 @@ export class RendererLowerer {
         private readonly shaderMaterials: {
             /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
             readonly alphaToCoverage?: boolean;
-            /** The pinned cull kernels an instance stage is composed with (`mesh:thin-instance-gpu-culling`). */
-            readonly instanceCull?: PinnedThinInstanceCullShaders | undefined;
         } = {},
     ) {}
 
@@ -769,35 +758,6 @@ export class RendererLowerer {
             this.loweredPrograms.set(source, lowered);
         }
         return lowered;
-    }
-
-    /**
-     * A thin-instance program's vertex stage split for the instance cull
-     * pass (`shader-instance-stage.ts`), composed with the pinned cull
-     * module; undefined for a program that keeps its one vertex stage.
-     */
-    private instanceStage(
-        source: CompiledShaderProgram,
-    ): NativeInstanceStage | undefined {
-        const lowered = this.loweredProgram(source);
-        if (!lowered.instanceStage) {
-            const stage = emitNativeInstanceStage(
-                lowered.program,
-                source.topology === undefined,
-                (colors) => {
-                    const cull = this.shaderMaterials.instanceCull;
-                    if (!cull)
-                        throw new Error(
-                            `Shader program '${source.name}' splits for the instance cull without the pinned cull kernels.`,
-                        );
-                    return colors ? cull.color : cull.noColor;
-                },
-            );
-            lowered.instanceStage = {
-                split: "refusal" in stage ? undefined : stage,
-            };
-        }
-        return lowered.instanceStage.split;
     }
 
     public lowerRenderPlan(
@@ -833,8 +793,6 @@ export class RendererLowerer {
             shaderPrograms?: CompiledShaderProgram[];
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
-            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
-            thinInstanceGpuCulling?: boolean;
             /**
              * The engine's floating-origin mode.
              *
@@ -852,7 +810,6 @@ export class RendererLowerer {
             reachedShaderPrograms,
             options.shaderDeclarationLists === true,
             shaderDefaults,
-            options.thinInstanceGpuCulling === true,
         );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
@@ -1194,8 +1151,6 @@ export class RendererLowerer {
         /** The table carries what a declaration-list read needs. */
         shaderDeclarationLists: boolean,
         shaderDefaults: PinnedShaderMaterialDefaults,
-        /** The scene's cull runs the instance stages. */
-        thinInstanceGpuCulling: boolean,
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
@@ -1298,10 +1253,6 @@ export class RendererLowerer {
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
                 noDiscard,
-                instanceStage:
-                    lowered && thinInstanceGpuCulling
-                        ? this.instanceStage(program)
-                        : undefined,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
@@ -1351,14 +1302,6 @@ export class RendererLowerer {
                         `{${blockOffset}u, ${valueOffset}u, ${count}u}`,
                 )
                 .join(", ")}}}`;
-        const instanceStageLiteral = ({
-            plan,
-            colors,
-            attributeLocations,
-            bindings,
-            computeEntryPoint,
-        }: NativeInstanceStage): string =>
-            `ShaderInstanceStageInfo{${plan.payloadCount}, ${colors}, ${attributeLocations.length}, {{${attributeLocations.join(", ")}}}, ${bindings.group}u, ${bindings.uniformBlock}u, ${bindings.records}u, ${bindings.firstSampler}u, ${bindings.firstStorage}u, "${computeEntryPoint}"}`;
         const sourcePool = new Map<string, number>();
         const internSource = (text: string): number => {
             const existing = sourcePool.get(text);
@@ -1437,17 +1380,16 @@ ${
     info.depthBias === undefined &&
     info.depthBiasSlopeScale === undefined &&
     info.depthOnlyFragment === undefined &&
-    info.noDiscard === undefined &&
-    info.instanceStage === undefined
+    info.noDiscard === undefined
         ? ""
         : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},${
-              info.noDiscard === undefined && info.instanceStage === undefined
+              info.noDiscard === undefined
                   ? ""
                   : `
-        ${info.noDiscard !== undefined},
-        static_cast<std::uint8_t>(${info.noDiscard?.guards.length ?? 0}u),
+        true,
+        static_cast<std::uint8_t>(${info.noDiscard.guards.length}u),
         std::array<NoDiscardGuard, 8>{${
-            !info.noDiscard || info.noDiscard.guards.length === 0
+            info.noDiscard.guards.length === 0
                 ? ""
                 : `{${info.noDiscard.guards
                       .map(
@@ -1455,12 +1397,7 @@ ${
                               `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}, static_cast<std::uint8_t>(NoDiscardGuardSource::${guard.source ?? "uniform"}), static_cast<std::uint8_t>(${guard.storageSlot ?? 0}u)}`,
                       )
                       .join(", ")}}`
-        }},${
-            info.instanceStage === undefined
-                ? ""
-                : `
-        ${instanceStageLiteral(info.instanceStage)},`
-        }`
+        }},`
           }\n`
 }\
     }`,
@@ -1758,7 +1695,6 @@ ${
     bool has_no_discard_variant = false;
     std::uint8_t no_discard_guard_count = 0;
     std::array<NoDiscardGuard, 8> no_discard_guards{};
-    ShaderInstanceStageInfo instance_stage{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -2873,8 +2809,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
             gpuDeformation?: boolean;
             morphStorage?: boolean;
             gpuInstancing?: boolean;
-            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
-            thinInstanceGpuCulling?: boolean;
         } = {
             transmission: true,
             shaderPrograms: [],
@@ -2969,9 +2903,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                     attribute?.kind === "builtin" &&
                     attribute.value === "position",
             );
-            const instanceStage = options.thinInstanceGpuCulling
-                ? this.instanceStage(source)
-                : undefined;
             result.push(
                 {
                     output: `upstream/shaders/${name}.vert.native.wgsl`,
@@ -2989,21 +2920,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                               output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
                               positionFirst,
                               data: emitNativeNoDiscardFragment(noDiscard),
-                          },
-                      ]
-                    : []),
-                ...(instanceStage
-                    ? [
-                          {
-                              output: `upstream/shaders/${name}.staged.vert.native.wgsl`,
-                              positionFirst,
-                              data: instanceStage.vertex,
-                          },
-                          {
-                              output: `upstream/shaders/${name}.inst.comp.native.wgsl`,
-                              family: "compute" as const,
-                              entryPoint: instanceStage.computeEntryPoint,
-                              data: `// ${this.context.provenance(thinInstanceCullModule, "prepareTiCull")}\n${instanceStage.compute}`,
                           },
                       ]
                     : []),
