@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -135,6 +136,13 @@ template <class T, class V> js::Array<T>& array_fill(js::Array<T>& values, const
 template <class T> [[nodiscard]] double typed_get(const js::TypedArray<T>& values, double index) {
     return js::array_has_index(values, index)
                ? static_cast<double>(values.load(static_cast<std::size_t>(index)))
+               : std::numeric_limits<double>::quiet_NaN();
+}
+
+/** The same read over the lanes of a native vector. */
+template <class T> [[nodiscard]] double typed_get(std::span<T> values, double index) {
+    return js::array_has_index(values, index)
+               ? static_cast<double>(values[static_cast<std::size_t>(index)])
                : std::numeric_limits<double>::quiet_NaN();
 }
 

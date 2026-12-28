@@ -12228,8 +12228,7 @@ void update_sprite_2d_index(Engine& engine, Sprite2DLayerHandle layer, double in
 void clear_sprite_2d_layer(Engine& engine, Sprite2DLayerHandle layer);
 /** The handle family: a stable id over the moving index above. */
 double add_sprite_2d(Engine& engine, Sprite2DLayerHandle layer, Sprite2DProps props);
-double sprite_2d_handle_index(Engine& engine, Sprite2DLayerHandle layer,
-                              std::uint32_t sprite_id);
+double sprite_2d_handle_index(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id);
 void update_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id,
                          Sprite2DProps props);
 /**

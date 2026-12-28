@@ -173,10 +173,11 @@ template <typename T> [[nodiscard]] T numeric_store_value(double value);
 }
 
 /** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
-template <typename Values> void typed_array_write(Values& values, double index, double value) {
+template <typename Values> void typed_array_write(Values&& values, double index, double value) {
     if (const auto position = try_array_index(values.size(), index)) {
-        const auto element = numeric_store_value<typename Values::value_type>(value);
-        // A native record's lanes are a plain vector.
+        const auto element =
+            numeric_store_value<typename std::remove_cvref_t<Values>::value_type>(value);
+        // A native record's lanes are a plain vector or a span.
         if constexpr (requires { values.store(*position, element); })
             values.store(*position, element);
         else
