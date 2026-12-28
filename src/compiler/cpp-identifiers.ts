@@ -156,6 +156,19 @@ function* identifierTokens(
             };
 }
 
+/** Emitted C++ with its quoted payloads empty: no text of the program's reads as code. */
+export function cppWithoutPayloads(source: string): string {
+    if (!source.includes('"')) return source;
+    let code = "";
+    let at = 0;
+    for (const { kind, text, start, end } of cppTokens(source)) {
+        if (kind !== "literal" || !text.endsWith('"')) continue;
+        code += `${source.slice(at, start)}""`;
+        at = end;
+    }
+    return code + source.slice(at);
+}
+
 export function cppIdentifiers(
     source: string,
     options?: { unqualified?: true },

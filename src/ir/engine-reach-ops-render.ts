@@ -341,12 +341,10 @@ function fogOptionField(
  * from `enableVolumetricFog` options, supporting plain fields, conditionals,
  * and conditional spreads like `...(cond ? {} : { densitySource: cond2 ? a : b })`.
  */
-function collectFogDensityChoices(opts: IrExpression): {
-    readonly choices: readonly {
-        readonly shader: string | null;
-        readonly uniformFloatCount: number;
-    }[];
-} {
+function collectFogDensityChoices(opts: IrExpression): readonly {
+    readonly shader: string | null;
+    readonly uniformFloatCount: number;
+}[] {
     const out: { shader: string | null; uniformFloatCount: number }[] = [];
     const seen = new Set<string>();
     const addSpec = (shader: string | null, uniformFloatCount: number) => {
@@ -375,7 +373,7 @@ function collectFogDensityChoices(opts: IrExpression): {
     const direct = fogOptionField(opts, "densitySource");
     if (direct) {
         collectExpr(direct);
-        return { choices: out };
+        return out;
     }
     const u = unview(opts);
     if (u.kind === "object-members") {
@@ -400,14 +398,18 @@ function collectFogDensityChoices(opts: IrExpression): {
                 visitSpreadObj(m.value);
             }
         }
-        if (foundInSpread) {
-            return { choices: out };
-        }
+        if (foundInSpread) return out;
     }
-    return {
-        choices: [{ shader: null, uniformFloatCount: 0 }],
-    };
+    return [{ shader: null, uniformFloatCount: 0 }];
 }
+
+/** The C++ number of an options field `read` finds, or a fallback's where the options hold none. */
+const optionalNumbers =
+    (read: (field: string) => SpelledField | undefined) =>
+    (field: string, fallback: string): string => {
+        const held = read(field);
+        return held ? spelledNumber(held, field) : fallback;
+    };
 
 function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
     return filter === "esm"
@@ -5143,10 +5145,9 @@ export function reachRenderOperation(
                                 `createScreenSpaceReflectionTask ${field} is not a render texture.`,
                             );
                         };
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         const pyrField = bag.field?.("depthPyramid");
                         const pyrCpp =
                             pyrField?.handle === "depth-pyramid"
@@ -5356,8 +5357,7 @@ export function reachRenderOperation(
             const opts =
                 argument(call, 2) ??
                 refuse(call.node, "enableVolumetricFog takes its options.");
-            const densityCollected = collectFogDensityChoices(opts);
-            const densityChoices = densityCollected.choices;
+            const densityChoices = collectFogDensityChoices(opts);
             const singleDensity =
                 densityChoices.length === 1 ? densityChoices[0]! : undefined;
             const densitySourceField = fogOptionField(opts, "densitySource");
@@ -5539,13 +5539,7 @@ export function reachRenderOperation(
                             }
                             const getField = (field: string) =>
                                 bag.field?.(field);
-                            const optNum = (
-                                field: string,
-                                fallback: string,
-                            ) => {
-                                const f = getField(field);
-                                return f ? spelledNumber(f, field) : fallback;
-                            };
+                            const optNum = optionalNumbers(getField);
                             const optBool = (
                                 field: string,
                                 fallback: string,
@@ -6018,10 +6012,9 @@ export function reachRenderOperation(
                     (_engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         return (
                             `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
                             `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
@@ -6146,10 +6139,9 @@ export function reachRenderOperation(
                                       ))
                                 : fallback;
                         };
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         const optBool = (field: string, fallback: string) => {
                             const f = bag.field?.(field);
                             return f
@@ -6650,10 +6642,9 @@ export function reachRenderOperation(
                                   ? `bbl::ir::to_string(${nameF.boxed()})`
                                   : stringLiteral("volumetric-fog-dust")))
                             : stringLiteral("volumetric-fog-dust");
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag?.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag?.field?.(field),
+                        );
                         const driftF = bag?.field?.("drift");
                         const driftCpp = driftF
                             ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +

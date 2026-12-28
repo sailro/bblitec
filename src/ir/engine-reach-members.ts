@@ -104,6 +104,7 @@ import {
     LIGHT_PARENT_FEATURE,
     MESH_DEFORMATIONS,
     PARENT_STORE,
+    GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
     SCREEN_SPACE_TASK,
     SET_PARENT,
@@ -176,6 +177,7 @@ import {
     localInitializer,
     objectField,
     passedArguments,
+    deviceQueueCall,
     pixelsTextureUpload,
     possibleValues,
     programCallee,
@@ -2719,6 +2721,10 @@ export function reachMemberFeature(
     // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
     if (pixelsTextureUpload(value))
         for (const feature of PIXELS_TEXTURE_UPLOAD.features)
+            reachFeature(state, feature, value.node);
+    // A thin-instance pool's buffer the program writes (`GPU_BUFFER_WRITE`).
+    if (deviceQueueCall(value, "writeBuffer"))
+        for (const feature of GPU_BUFFER_WRITE.features)
             reachFeature(state, feature, value.node);
     if (
         value.kind === "property" &&

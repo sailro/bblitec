@@ -222,6 +222,15 @@ export type StoreSpelling =
           /** The lowering's fixed text and its holes, by operand order. */
           readonly chunks: readonly (string | number)[];
           readonly substitutions: readonly IrExpression[];
+          /**
+           * The operands that may hold markup of their own: where one does
+           * at run time (`ui_holds_markup`), the store parses its own
+           * chunks, those operands' markup included (`ui_set_inner_html`).
+           */
+          readonly parsed?: {
+              readonly operands: readonly number[];
+              readonly chunks: readonly (string | number)[];
+          };
       }
     /**
      * An `innerHTML` store of markup creating form controls, which builds

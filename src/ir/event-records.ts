@@ -16,7 +16,6 @@ import {
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
 import { stringLiteral } from "../cpp-literals.js";
-import type ts from "typescript";
 import { callbackFunction, unview } from "./engine.js";
 import {
     soleClassMethod,
@@ -36,8 +35,6 @@ export type EventProgram = Pick<IrProgram, "functions" | "classes">;
 export interface EventParameterUse {
     readonly members: readonly string[];
     readonly methods: readonly string[];
-    /** The calls of those methods, each during the function's call: its own, or a sole-called helper's. */
-    readonly methodCalls: ReadonlySet<ts.Node>;
     readonly async: boolean;
     /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
     readonly touchMembers: readonly string[];
@@ -78,7 +75,6 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
                 : []),
         ],
         methods: [...DOM_EVENT_METHODS.keys(), "composedPath"],
-        methodCalls: new Set(),
         async: false,
         touchMembers: [],
         native: true,
@@ -214,7 +210,7 @@ function parameterUse(
     program: EventProgram,
     programIndex: EventProgramIndex,
     visiting: Map<IrFunction, Set<number>>,
-): Pick<EventParameterUse, "members" | "methods" | "methodCalls"> | undefined {
+): Pick<EventParameterUse, "members" | "methods"> | undefined {
     const parameter = fn.parameters[index];
     if (
         !parameter ||
@@ -232,7 +228,6 @@ function parameterUse(
     };
     const members = new Set<string>();
     const methods = new Set<string>();
-    const methodCalls = new Set<ts.Node>();
     const accounted = new Set<IrExpression>();
     // Only `fn` and functions capturing an alias can name any local in `aliases`.
     const relevantFunctions = new Set<IrFunction>([fn]);
@@ -331,8 +326,6 @@ function parameterUse(
                                 members.add(name);
                             for (const name of passed.methods)
                                 methods.add(name);
-                            for (const node of passed.methodCalls)
-                                methodCalls.add(node);
                         }
                     }
                 });
@@ -352,7 +345,6 @@ function parameterUse(
             if (name === undefined || each !== fn) other = true;
             else {
                 methods.add(name);
-                methodCalls.add(expression.node);
             }
             accounted.add(receiver);
         });
@@ -367,9 +359,7 @@ function parameterUse(
             }
         });
     indices.delete(index);
-    return other
-        ? undefined
-        : { members: [...members], methods: [...methods], methodCalls };
+    return other ? undefined : { members: [...members], methods: [...methods] };
 }
 
 /**

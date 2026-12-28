@@ -481,14 +481,16 @@ test("a standalone document keeps identity and exposes later title changes witho
     const { cpp, manifest } = compileIrSource(
         `const page = document;
 document.title = "Updated";
-console.log(page === document, page.title);`,
+console.log(page === document, page.title, document.title.length);
+document.title += "!";
+console.log(document.title);`,
         { fileName: "document-value.ts" },
     );
     assert.ok(!manifest.features.includes("ui:rml"));
     assert.ok(!manifest.features.includes("input:dom"));
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/document-value", cpp, {
-            expectedOutput: "true Updated\n",
+            expectedOutput: "true Updated 7\nUpdated!\n",
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
@@ -3171,7 +3173,6 @@ test(
             {
                 members: ["defaultPrevented", "currentTarget"],
                 methods: [],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },
@@ -3219,7 +3220,6 @@ test(
             {
                 members: ["clientX", "target"],
                 methods: ["getCoalescedEvents"],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },
@@ -3414,6 +3414,126 @@ globalThis.close();
         imageDecoder: true,
         macros: { BBLITE_WORKERS: 1 },
     });
+});
+
+test("innerHTML parses a run-time text that may hold markup, and escapes one that cannot", (t) => {
+    const store = (setup: string, markup: string) =>
+        compileIrSource(
+            `${setup}
+const host = document.createElement("div");
+document.body.appendChild(host);
+host.innerHTML = ${markup};`,
+            { fileName: "runtime-markup.ts" },
+        );
+    const icon = "<svg width='4' height='4'><rect width='4' height='4'/></svg>";
+    for (const [setup, markup, svg] of [
+        [
+            `function icon(n: number): string { return "${icon}" + n; }`,
+            "icon(Math.random())",
+            true,
+        ],
+        [
+            `const ICONS: Record<string, string> = { a: "${icon}", b: "<b>x</b>" };`,
+            'ICONS[Math.random() > 0.5 ? "a" : "b"]!',
+            true,
+        ],
+        [
+            `const parts: string[] = [];
+parts.push("${icon}");
+if (Math.random() > 0.5) parts.push("<b>x</b>");`,
+            'parts.join("")',
+            true,
+        ],
+        [
+            'const name = localStorage.getItem("name") ?? "you";',
+            '"<b>" + name + "</b>"',
+            false,
+        ],
+    ] as const) {
+        const { cpp, manifest } = store(setup, markup);
+        assert.match(
+            cpp,
+            /if \(bbl::ui_holds_markup\(markup_text_0\)\) bbl::ui_set_inner_html\(.*; else bbl::ui_set_inner_rml\(/,
+            markup,
+        );
+        assert.equal(manifest.features.includes("ui:inline-svg"), svg, markup);
+    }
+    for (const [setup, markup] of [
+        ["", '"<b>" + Math.random() + "</b>"'],
+        [
+            "const ms = (n: number): string => `${n.toFixed(1)} ms`;",
+            "`<b>${ms(performance.now())}</b>`",
+        ],
+        ["", '"<b>" + String(performance.now()).slice(0, 4) + "</b>"'],
+    ] as const)
+        assert.match(
+            store(setup, markup).cpp,
+            /^(?!.*ui_holds_markup).*bbl::ui_set_inner_rml\(.*bbl::ui_escape_rml\(/m,
+            markup,
+        );
+    runWindowUi(
+        t,
+        "ui-runtime-markup",
+        compileIrSource(
+            `function show(id: string, markup: string): void {
+    const host = document.createElement("div");
+    host.id = id;
+    document.body.appendChild(host);
+    host.innerHTML = "<b>" + markup + "</b>";
+}
+const now = performance.now();
+show("plain", now >= 0 ? "plain" : String(now));
+show("parsed", now >= 0 ? "<i>a</i> &amp; b" : String(now));
+globalThis.close();`,
+            { fileName: "runtime-markup-window.ts" },
+        ).cpp,
+    );
+});
+
+test("refuses a write to a host property of the Window, an innerHTML read and a stream source's start", () => {
+    const refusal = (source: string, message: RegExp) =>
+        assert.throws(
+            () => compileIrSource(source, { fileName: "host-refusal.ts" }),
+            (error: unknown) =>
+                error instanceof IrRefusal && message.test(error.message),
+            source,
+        );
+    const own = /write to the Window's own property (?:innerWidth|onresize)/;
+    for (const source of [
+        "(window as any).innerWidth = 3;",
+        '(globalThis as any)["innerWidth"] = 3;',
+        "(window as any).innerWidth += 3;",
+        "delete (window as any).innerWidth;",
+        "const page: any = window; page.innerWidth = 3;",
+        "window.onresize = () => { document.title = 'resized'; };",
+        "Object.assign(window, { innerWidth: 3 });",
+        'Object.defineProperty(window, "innerWidth", { value: 3 });',
+        `import { createEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+void createEngine(canvas);
+(window as any).innerWidth = 3;`,
+    ])
+        refusal(source, own);
+    // A property of the program's own is the program's.
+    compileIrSource(
+        "(window as any).hook = 3; document.title = String((window as any).hook);",
+        { fileName: "window-hook.ts" },
+    );
+    const page = `const host = document.createElement("div");
+document.body.append(host);`;
+    refusal(
+        `${page}
+host.innerHTML = "<b>x</b>";
+document.title = host.innerHTML;`,
+        /DOM property innerHTML of an element is not spelled yet/,
+    );
+    for (const member of ["start() {}", "type: undefined"])
+        refusal(
+            `${page}
+const stream = new ReadableStream<Uint8Array>({ ${member}, pull(controller) { controller.close(); } });
+void stream.cancel();`,
+            /A ReadableStream source's (?:start|type) is not spelled yet/,
+        );
 });
 
 test("static innerHTML form controls own state, listeners, label activation and maxlength", (t) => {

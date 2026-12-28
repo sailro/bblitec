@@ -113,7 +113,6 @@ import {
 import { valueSymbolOf } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { tableEntry } from "../compiler/table-options.js";
-import { lowerThinInstanceUploadBody } from "../compiler/thin-instance-upload.js";
 import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import type { CompileAsset, Feature } from "../compiler/types.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
@@ -157,7 +156,6 @@ import {
     spriteCustomShaderFields,
     spriteCustomShaderProgram,
     spriteCustomShaderRefusals,
-    THIN_INSTANCE_UPDATES,
     thinInstanceGpuCullingDefault,
 } from "../engine-operations.js";
 import { spriteAtlasAssetSource } from "../executed-module-assets.js";
@@ -265,7 +263,6 @@ import {
     recordAnimationTargetCpp,
 } from "./record-animation.js";
 import { refuse } from "./refusal.js";
-import { thinInstanceUploadOf } from "./thin-instance-uploads.js";
 import { walkFunction } from "./walk.js";
 
 /**
@@ -1385,66 +1382,6 @@ function madeInSegment(mesh: IrExpression | undefined): boolean {
 }
 
 /**
- * An application's thin-instance upload helper's call
- * (`foldThinInstanceUploads`): the pin's upload of the pool the mesh
- * holds (`lowerThinInstanceUploadBody`).
- */
-function thinInstanceUpload(
-    state: ReachState,
-    call: IrExpression,
-    mesh: Reached | undefined,
-): undefined {
-    const upload =
-        thinInstanceUploadOf(call) ??
-        refuse(call.node, "A thin-instance upload the IR did not fold.");
-    // A mesh the reach knows records its pool; one only the run knows
-    // holds a pool the program attached (`attachesPools`), else the
-    // upload throws, as the helper's read of its absent pool does.
-    if (mesh === undefined ? !attachesPools(state) : mesh.kind !== "mesh")
-        return refuse(
-            call.node,
-            "A thin-instance upload takes a mesh the engine reach knows, or one of a program attaching pools.",
-        );
-    for (const feature of THIN_INSTANCE_UPDATES.features)
-        reachFeature(state, feature, call.node);
-    if (mesh?.kind === "mesh")
-        state.sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
-    state.preparedCalls.set(
-        call,
-        preparedCall(
-            preparedKey(
-                "uploadThinInstanceMatrices",
-                upload.declaration.getSourceFile().fileName,
-                upload.declaration.pos,
-            ),
-            (engine, [owner, matrices, count]) => {
-                const lowered = lowerThinInstanceUploadBody(
-                    upload.declaration,
-                    upload.parameters,
-                    engine,
-                    "upload_mesh",
-                    "upload_matrices",
-                    "upload_count",
-                    "upload_pool",
-                );
-                const typed =
-                    matrices?.typedArray?.(
-                        "f32",
-                        "uploadThinInstanceMatrices",
-                    ) ??
-                    refuse(
-                        call.node,
-                        "A thin-instance upload's matrices are a Float32Array.",
-                    );
-                return `[&](const bbl::MeshHandle upload_mesh, const bbl::js::F32Array& upload_matrices, double upload_count) { if (!bbl::handle_at(${engine}.meshes, upload_mesh).thin_instances) throw bbl::js::NamedError("TypeError", "A mesh without a thin-instance pool has no upload."); ${lowered}; }(${owner?.cpp ?? ""}, ${typed}, ${count?.number?.() ?? count?.cpp ?? ""})`;
-            },
-            { features: THIN_INSTANCE_UPDATES.features },
-        ),
-    );
-    return undefined;
-}
-
-/**
  * Dispatches a reached engine operation: shared preamble, rendering operations
  * (`reachRenderOperation`), and scene/asset/mesh/CSG/particle/text/physics/
  * animation/sprite operations.
@@ -1458,8 +1395,6 @@ export function operation(
 ): Reached | undefined {
     if (name === "bakedBrowserTexture") return bakedTexture(state, call);
     if (name === "bakedCanvasPixels") return bakedPixels(state, call);
-    if (name === "uploadThinInstanceMatrices")
-        return thinInstanceUpload(state, call, args[0]);
     const reached = engineOperation(name);
     if (!reached) return refuseUnknownOperation(name, call);
     libraryUrlSources(state, name, call, reached);

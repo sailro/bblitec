@@ -13380,8 +13380,7 @@ void main();
     );
     for (const pattern of [
         /bbl::set_shader_storage_buffer_by_name\(/,
-        /bbl::set_shader_csm_texture\(/,
-        /bbl::shader_texture_slot_by_name\(.*"csmShadow"\), true\)/,
+        /bbl::set_shader_pixels_texture\([^;]*, 0u, [^;]*bbl::get_csm_receiver_texture\(/,
         /bbl::set_shadow_caster_material\(/,
         /bbl::on_csm_receiver_update\(/,
     ])
@@ -21325,7 +21324,7 @@ test("refuses a property the native runtime cannot answer with the reason its ro
         [
             "document.title = String(engine._device.queue);",
             [],
-            /Raw GPU device access is supported only inside the recognized thin-instance matrix upload helper\./,
+            /A GPU device's queue is supported only as the receiver of writeBuffer and writeTexture\./,
         ],
         [
             'canvas.addEventListener("touchstart", (event) => {\n        document.title = String(event.touches[0]!.radiusX);\n    });',
@@ -21340,4 +21339,55 @@ test("refuses a property the native runtime cannot answer with the reason its ro
                 }),
             reason,
         );
+});
+
+test("a program's own thin-instance upload is ordinary code: the pool's fields and the device queue's writeBuffer", () => {
+    const program = (body: string) =>
+        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, setThinInstances, startEngine, type Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    const device = (engine as unknown as { _device: GPUDevice })._device;
+    const mesh = createBox(engine, 1);
+    const matrices = new Float32Array(32);
+    setThinInstances(mesh, matrices, 2);
+    addToScene(scene, mesh);
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        program(`function upload(target: Mesh, from: Float32Array, count: number, first = 0): void {
+        const pool = target.thinInstances!;
+        const bytes = 64 * count;
+        if (pool._gpuBuffer) {
+            device.queue.writeBuffer(pool._gpuBuffer, first * 64, from.buffer, from.byteOffset, bytes);
+            return;
+        }
+        pool._version++;
+        pool._dirtyMin = first;
+        pool._dirtyMax = first + count;
+    }
+    upload(mesh, matrices, 2);`),
+        { fileName: "thin-upload.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::write_gpu_buffer\([^;]*unbox_engine<bbl::GpuHandle>\(bbl::ir::get\([^;]*"_gpuBuffer"[^;]*_bytes\}\);/,
+    );
+    for (const field of ["_version", "_dirtyMin", "_dirtyMax"])
+        assert.match(cpp, new RegExp(`bbl::ir::set\\(\\w+, "${field}"`));
+    assert.ok(manifest.features.includes("mesh:thin-instances-dynamic"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "device.queue.writeBuffer(mesh.thinInstances!._gpuBuffer!, 0, matrices);",
+                ),
+                { fileName: "thin-upload-view.ts" },
+            ),
+        /GPUQueue\.writeBuffer takes a buffer of the program's engine, its offset, an ArrayBuffer/,
+    );
 });

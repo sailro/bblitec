@@ -309,6 +309,13 @@ export function declaredInDefaultLibrary(
     return declaredIn(symbol, "default-lib", "dom");
 }
 
+/** Whether the library declares a global `name`: a property of the browser's own Window. */
+export function isHostProperty(checker: ts.TypeChecker, name: string): boolean {
+    return declaredInDefaultLibrary(
+        checker.resolveName(name, undefined, ts.SymbolFlags.Value, false),
+    );
+}
+
 /**
  * Whether a call is a library number formatter (`n.toFixed(2)`,
  * `toPrecision`, `toExponential`): it reads one number and runs nothing of

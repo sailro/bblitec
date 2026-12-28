@@ -120,6 +120,45 @@ console.log(run({ count: () => 2 }), run(ops));
     });
 });
 
+test("a program string that spells native code leaves the declarations as another string does", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "payload-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "rows.ts"),
+        `
+export interface Row { leaf: { n: number }; more: Row[] }
+export const rows: Row[] = [];
+export function put(n: number): void { rows.push({ leaf: { n }, more: [] }); }
+export const held: (() => number)[] = [];
+export function hold(n: number): void { held.push(() => n * rows.length); }
+`,
+    );
+    const compile = (text: string) =>
+        [
+            ...compileIrSource(
+                `
+import { put, rows, hold, held } from "./rows";
+const later = (d: any): any => d.a;
+put(performance.now()); hold(2);
+export function label(): string { return ${JSON.stringify(text)}; }
+document.title = label() + rows.length + held.length + later(JSON.parse('{"a":1}'));
+`,
+                { fileName: join(root, "main.ts") },
+            ).cppFiles,
+        ].map(([file, cpp]) => [
+            file,
+            cpp.replaceAll(JSON.stringify(text), '"text"'),
+        ]);
+    for (const text of [
+        "read_native<native_0>( read_member<&native_1::",
+        "native_0{ native_1{ env_0{ env_1{",
+        "cache_0 cache_1 cache_0_0 cache_1_0",
+    ])
+        assert.deepEqual(compile(text), compile("z".repeat(text.length)), text);
+});
+
 test("a body edit leaves other modules and shared declarations byte-identical", async (t) => {
     const directory = resolve("artifacts/ir-emit");
     mkdirSync(directory, { recursive: true });
@@ -6336,4 +6375,98 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     assert.doesNotMatch(cpp, /constexpr char f\d+_\w+_tag/);
     assert.doesNotMatch(cpp, /\bconst char f\d+_\w+_tag/);
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
+});
+
+test("a defaulted parameter takes its default for a property a parsed document lacks, as Node does", (t) => {
+    const source = `interface S { v?: boolean; n?: number; s?: string; list?: number[] }
+function flag(on = true): boolean { return on; }
+function maybe(on: boolean | undefined = true): string { return String(on); }
+function num(a = 4): number { return a; }
+function str(a = "d"): string { return a; }
+function count(list: number[] = [1, 2]): number { return list.length; }
+function wide(a: string | number = "w"): string { return typeof a + a; }
+class K { constructor(public t = "dflt", public z = 3) {} show(n = 5): string { return this.t + this.z + n; } }
+const arrow = (a = "arrow"): string => a;
+const pick: ((a?: string) => string)[] = [str, arrow];
+function read(text: string): void {
+    const o: S = JSON.parse(text);
+    const k = new K(o.s, o.n);
+    console.log(flag(o.v), maybe(o.v), num(o.n), str(o.s), count(o.list), wide(o.s), k.show(o.n), arrow(o.s), pick.map((f) => f(o.s)).join());
+}
+read(String("{}"));
+read(String('{"v":false,"n":0,"s":"","list":[]}'));
+const rows: S[] = JSON.parse(String('[{},{"n":7}]'));
+console.log(rows.map((row) => num(row.n)).join());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-document.ts",
+    });
+    return expectNodeOutput(t, "defaults-document", cpp, source);
+});
+
+test("a defaulted parameter takes its default for a value of several kinds that is undefined, as Node does", (t) => {
+    const source = `function str(a: string | null | undefined = "d"): string { return String(a); }
+function mix(a: string | number | undefined = "m"): string { return String(a); }
+function narrow(a: string | number = "n"): string { return String(a); }
+function run(pick: number): void {
+    let u: string | null | undefined;
+    if (pick > 0) u = pick > 1 ? null : "x";
+    let v: string | number | undefined;
+    if (pick > 0) v = pick > 1 ? 1 : "y";
+    console.log(str(u), mix(v), narrow(v));
+}
+for (let i = 0; i < 3; i++) run(i);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-variant.ts",
+    });
+    return expectNodeOutput(t, "defaults-variant", cpp, source);
+});
+
+test("an async function or a generator that only throws throws from its coroutine, whatever its message says, as Node does", async (t) => {
+    const source = `const caught: string[] = [];
+async function f(): Promise<number> { throw new Error("say co_await now"); }
+async function g(): Promise<number> { throw new Error("plain"); }
+async function pick(n: number): Promise<number> { if (n > 1) { throw new Error("co_return " + n); } else { throw new Error("co_yield"); } }
+f().catch((e: Error) => caught.push(e.message));
+g().catch((e: Error) => caught.push(e.message));
+pick(1).catch((e: Error) => caught.push(e.message));
+pick(2).catch((e: Error) => caught.push(e.message));
+function* gen(): Generator<number> { throw new Error("co_yield in a text"); }
+const it = gen();
+console.log("made");
+try { it.next(); } catch (e) { console.log((e as Error).message); }
+Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join()));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "throwing-coroutine.ts",
+    });
+    return expectNodeOutput(t, "throwing-coroutine", cpp, source, {
+        settled: true,
+    });
+});
+
+test("an indexed write that leaves a hole in a native array of values throws, and one in order grows it", (t) => {
+    const { cpp } = compileIrSource(
+        `const out: string[] = [];
+function hole(name: string, store: () => void): void {
+    try { store(); out.push(name + " stored"); } catch { out.push(name + " throws"); }
+}
+const numbers = [1]; hole("number", () => { numbers[3] = 9; });
+const texts = ["x"]; hole("string", () => { texts[2] = "z"; });
+const flags = [true]; hole("boolean", () => { flags[2] = true; });
+const big = [1n]; hole("bigint", () => { big[2] = 2n; });
+out.push([numbers.length, texts.length, flags.length, big.length].join());
+const grown: number[] = []; for (let i = 0; i < 3; i++) grown[i] = i;
+const sized: number[] = new Array(3); sized[2] = 1; sized[0] = 2; sized[1] = 3;
+const rows: number[][] = [[1]]; hole("array", () => { rows[2] = [4]; });
+const points: { x: number }[] = []; points[1] = { x: 4 }; out.push(String(points[0] === undefined), String(points.length));
+out.push(grown.join(), sized.join());
+console.log(out.join("\\n"));`,
+        { fileName: "array-holes.ts" },
+    );
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-emit/array-holes", cpp, {
+            expectedOutput:
+                "number throws\nstring throws\nboolean throws\nbigint throws\n1,1,1,1\narray throws\ntrue\n2\n0,1,2\n2,3,1\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
 });

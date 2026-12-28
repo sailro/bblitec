@@ -287,11 +287,29 @@ const THIN_INSTANCE_POOL_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
     { keys: ["count"], get: "Value(pool.count)", has: "always" },
     { keys: ["_capacity"], get: "Value(pool.capacity)", has: "always" },
-    {
-        keys: ["_gpuBuffer", "_colorGpuBuffer"],
-        get: "Value()",
+    ...(
+        [
+            ["_version", "version"],
+            ["_dirtyMin", "dirty_min"],
+            ["_dirtyMax", "dirty_max"],
+        ] as const
+    ).map(([key, field]): DynamicPropertyEntry => ({
+        keys: [key],
+        get: `Value(pool.${field})`,
+        set: [`pool.${field} = to_number(value);`],
         has: "always",
-    },
+    })),
+    // Null until the renderer makes the buffer; `GPUQueue.writeBuffer` takes it.
+    ...(
+        [
+            ["_gpuBuffer", "gpu_buffer"],
+            ["_colorGpuBuffer", "color_gpu_buffer"],
+        ] as const
+    ).map(([key, field]): DynamicPropertyEntry => ({
+        keys: [key],
+        get: `pool.${field} ? box_engine(pool.${field}) : Value(Null{})`,
+        has: "always",
+    })),
 ];
 
 const PICKING_INFO_PROPERTIES: readonly DynamicPropertyEntry[] = [
@@ -1082,6 +1100,12 @@ export function renderEnginePropertyDispatch(): string {
         "thin_instance_pool_get(const ThinInstancePoolData& pool, std::string_view key) {",
         ...renderGetBranches(THIN_INSTANCE_POOL_PROPERTIES),
         "    return std::nullopt;",
+        "}",
+        "",
+        "BBLITE_IR_ENGINE_INLINE bool thin_instance_pool_set(ThinInstancePoolData& pool,",
+        "                                                    std::string_view key, const Value& value) {",
+        ...renderSetBranches(THIN_INSTANCE_POOL_PROPERTIES),
+        "    return false;",
         "}",
         "",
         renderKeyLookupFn(

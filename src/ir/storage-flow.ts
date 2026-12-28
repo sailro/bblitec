@@ -2,7 +2,10 @@ import ts from "typescript";
 
 import { isStaticMember } from "../compiler/class-members.js";
 import { pinnedMatrix } from "../compiler/data-types.js";
-import { LIBRARY_CALL_FACTS } from "../compiler/library-call-facts.js";
+import {
+    CONTAINER_METHOD_FACTS,
+    LIBRARY_CALL_FACTS,
+} from "../compiler/library-call-facts.js";
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
 import { namedFields } from "./literals.js";
@@ -558,30 +561,8 @@ function lenientNumberReads(
 /** The name of a document's members at an index (`documentMember`), which no property has. */
 const DOCUMENT_ITEMS = "[]";
 
-/** The array methods that store their arguments as elements. */
-const ARRAY_STORES: ReadonlySet<string> = new Set([
-    "fill",
-    "push",
-    "splice",
-    "unshift",
-]);
-
-/** Library methods that neither keep, call nor change what they are given. */
-const KEEPING_NOTHING_METHODS: ReadonlySet<string> = new Set([
-    "Array.prototype.includes",
-    "Array.prototype.indexOf",
-    "Array.prototype.join",
-    "Array.prototype.lastIndexOf",
-    "Map.prototype.clear",
-    "Map.prototype.delete",
-    "Map.prototype.has",
-    "Set.prototype.clear",
-    "Set.prototype.delete",
-    "Set.prototype.has",
-    "WeakMap.prototype.delete",
-    "WeakMap.prototype.has",
-    "WeakSet.prototype.delete",
-    "WeakSet.prototype.has",
+/** Library operations outside the containers' that neither keep, call nor change what they are given. */
+const KEEPING_NOTHING_CALLS: ReadonlySet<string> = new Set([
     "console.debug",
     "console.error",
     "console.info",
@@ -591,8 +572,10 @@ const KEEPING_NOTHING_METHODS: ReadonlySet<string> = new Set([
 /** Whether a library operation neither keeps, calls nor changes what it is given. */
 const keepsNothing = (name: string): boolean => {
     const facts = LIBRARY_CALL_FACTS.get(name);
+    const method = CONTAINER_METHOD_FACTS.get(name);
     return (
-        KEEPING_NOTHING_METHODS.has(name) ||
+        KEEPING_NOTHING_CALLS.has(name) ||
+        (method?.computed === true && !method.calls) ||
         (facts?.arguments === "reads" && facts.result === "computed")
     );
 };
@@ -3840,7 +3823,12 @@ export function solveStorageFlow(
                         return;
                     }
                     // A document's array keeps what its methods are given.
-                    if (isJsonSite(allocation) && ARRAY_STORES.has(target.name))
+                    if (
+                        isJsonSite(allocation) &&
+                        CONTAINER_METHOD_FACTS.get(
+                            `Array.prototype.${target.name}`,
+                        )?.receiver === "stores"
+                    )
                         for (const arg of args)
                             flow(
                                 arg,
@@ -4108,15 +4096,8 @@ export function solveStorageFlow(
         }
         if (
             self &&
-            (name === "Array.prototype.push" ||
-                name === "Array.prototype.unshift" ||
-                name === "Array.prototype.fill" ||
-                name === "Array.prototype.splice" ||
-                name === "Array.prototype.reverse" ||
-                name === "Array.prototype.sort" ||
-                name === "Array.prototype.shift" ||
-                name === "Array.prototype.pop" ||
-                name === "Array.prototype.copyWithin")
+            name.startsWith("Array.prototype.") &&
+            CONTAINER_METHOD_FACTS.get(name)?.receiver !== "reads"
         )
             rule(self, (allocation) => {
                 if (isArraySite(allocation)) taintSlots(allocation);

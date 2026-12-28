@@ -26,9 +26,6 @@ import {
     functionIndex,
     isArraySite,
     isDictionarySite,
-    isEntriesArraySite,
-    isIteratorSite,
-    isEntriesSite,
     isFunction,
     documentNames,
     isJsonSite,
@@ -41,13 +38,9 @@ import {
     type Allocation,
     type FlowNode,
     type ArraySite,
-    type DictionarySite,
-    type JsonSite,
-    type MapSite,
     type NativeElement,
     type NativeField,
     type SetSite,
-    type TypedSite,
     primitiveUnionMembers,
 } from "./storage-types.js";
 import { absentAt } from "./storage-absences.js";
@@ -191,21 +184,6 @@ export function analyzeStorage(
             sizes.size === 1 ? [...sizes][0]! : layout.fields.length,
         );
     }
-    const arrayIds = new Map<
-        ArraySite | MapSite | SetSite | DictionarySite | TypedSite | JsonSite,
-        number
-    >();
-    for (const root of new Set(natives.groups.values()))
-        if (
-            !isLayout(root) &&
-            !isFunction(root) &&
-            !isPromiseSite(root) &&
-            !(isSetSite(root) && root.keys) &&
-            !isEntriesArraySite(root) &&
-            !isIteratorSite(root) &&
-            !isEntriesSite(root)
-        )
-            arrayIds.set(root, arrayIds.size);
     /**
      * The absent value a struct or tuple group's field admits, across its
      * layouts: what their fields' types say, a literal's its first value's,
@@ -293,13 +271,11 @@ export function analyzeStorage(
                       : isTypedSite(root)
                         ? {
                               kind: "typed-numbers",
-                              id: arrayIds.get(root)!,
                               type: root.type,
                           }
                         : isDictionarySite(root)
                           ? {
                                 kind: "typed-dictionary",
-                                id: arrayIds.get(root)!,
                                 value: elementRepresentation(
                                     natives.elements.get(root)!,
                                 ),
@@ -307,7 +283,6 @@ export function analyzeStorage(
                           : isSetSite(root)
                             ? {
                                   kind: "typed-set",
-                                  id: arrayIds.get(root)!,
                                   key: elementRepresentation(
                                       natives.elements.get(root)!,
                                   ),
@@ -315,7 +290,6 @@ export function analyzeStorage(
                             : isMapSite(root)
                               ? {
                                     kind: "typed-map",
-                                    id: arrayIds.get(root)!,
                                     key: root.weak
                                         ? { kind: "dynamic" }
                                         : elementRepresentation(
@@ -335,7 +309,6 @@ export function analyzeStorage(
                               : isArraySite(root)
                                 ? {
                                       kind: "typed-array",
-                                      id: arrayIds.get(root)!,
                                       element: elementRepresentation(
                                           natives.elements.get(root)!,
                                       ),

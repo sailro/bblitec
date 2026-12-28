@@ -4658,6 +4658,25 @@ export const PIXELS_TEXTURE_UPLOAD = {
 } as const;
 
 /**
+ * A `GPUQueue.writeBuffer` of a buffer the pin publishes, a thin-instance
+ * pool's (`ti._gpuBuffer`), from an ArrayBuffer.
+ */
+export const GPU_BUFFER_WRITE = {
+    features: THIN_INSTANCE_UPDATES.features as readonly Feature[],
+    cpp: (
+        engine: string,
+        [buffer, offset, data, dataOffset, size]: readonly [
+            string,
+            string,
+            string,
+            string,
+            string,
+        ],
+    ): string =>
+        `bbl::write_gpu_buffer(${engine}, bbl::GpuBufferWrite{bbl::ir::unbox_engine<bbl::GpuHandle>(${buffer}, "a GPUBuffer"), ${offset}, ${data}, ${dataOffset}, ${size}})`,
+} as const;
+
+/**
  * `updateTexture2DFromPixels`'s native call: the texture, the texels and
  * the four region lanes, each a `std::optional<double>` (`std::nullopt`
  * for the pin's default).
@@ -12522,23 +12541,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * An application's thin-instance matrix upload helper's call: no export
-     * names it; the IR rewrites each call of the helper
-     * (`foldThinInstanceUploads`), which the engine reach spells
-     * (`lowerThinInstanceUploadBody`).
-     */
-    uploadThinInstanceMatrices: {
-        features: THIN_INSTANCE_UPDATES.features,
-        parameters: [
-            handle("mesh"),
-            { kind: "typed-array", element: "f32" },
-            { kind: "number", precision: "double" },
-        ],
-        required: 3,
-        spellNoEngine: () => "",
-        synchronous: true,
-    },
-    /**
      * `renderer._beforeUpdate.push(hook)`: the pin keeps a renderer's
      * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
      * `spriteRendererUpdate` runs before it reads its layers. No export
@@ -13096,24 +13098,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [material, name, texture]) =>
-            `[&](const bbl::MaterialHandle material, const std::string& name, const bbl::StoredTexture& texture) { const bool is_depth = bbl::stored_csm_receiver_texture(texture) != nullptr || (std::holds_alternative<bbl::RenderTexture>(texture) && std::get<bbl::RenderTexture>(texture).source && std::get<bbl::RenderTexture>(texture).source->reference.depth_only); ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", "name", "is_depth"), "texture")}; }(${material}, ${name ?? ""}, ${texture ?? ""})`,
-        synchronous: true,
-    },
-    /**
-     * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`
-     * (`foldCsmReceiverTextures`): the generator's receiver depth array at
-     * the sampler's slot.
-     */
-    "setShaderTexture(getCsmReceiverTexture)": {
-        features: ["material:shader"],
-        parameters: [
-            handle("material"),
-            { kind: "bag", spell: (name) => name.cpp },
-            handle("shadow-generator"),
-        ],
-        required: 3,
-        spell: (engine, [material, name, generator]) =>
-            `[&](const bbl::MaterialHandle material) { bbl::set_shader_csm_texture(${engine}, material, ${shaderTextureSlotByNameCpp(engine, "material", name ?? "", "true")}, ${generator}); }(${material})`,
+            `[&](const bbl::MaterialHandle material, const std::string& name, const bbl::StoredTexture& texture) { ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", "name", "bbl::stored_texture_is_depth(texture)"), "texture")}; }(${material}, ${name ?? ""}, ${texture ?? ""})`,
         synchronous: true,
     },
     /** Its slot found by its name at run time (`shaderStorageBufferCpp`). */

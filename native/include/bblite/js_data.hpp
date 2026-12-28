@@ -61,6 +61,8 @@
 
 namespace bbl::js {
 
+class BigInt;
+
 [[nodiscard]] inline bool object_prototype_has_property(std::string_view key) {
     for (const auto name :
          {"constructor", "__defineGetter__", "__defineSetter__", "hasOwnProperty",
@@ -1798,6 +1800,11 @@ template <typename T> [[nodiscard]] inline std::vector<T> array_to_vector(const 
     return std::vector<T>(values.begin(), values.end());
 }
 
+/** A write past an Array's end whose elements cannot stand for the holes it leaves. */
+[[noreturn]] inline void throw_array_hole() {
+    throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
+}
+
 /**
  * The slot an indexed write fills in an Array whose element type has no
  * default value (an event reference): it replaces an element or appends one
@@ -1813,7 +1820,7 @@ public:
         else if (index_ == target_.size())
             target_.push_back(std::move(value));
         else
-            throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
+            throw_array_hole();
         return *this;
     }
 
@@ -1822,7 +1829,22 @@ private:
     std::size_t index_;
 };
 
-/** JavaScript indexed writes grow an Array and leave default-valued holes. */
+/**
+ * Whether a default `T` reads as a value of its own (0, false, "", an empty
+ * container), not as the `undefined` of a hole, as a null `Ref` does.
+ */
+template <typename T>
+inline constexpr bool default_is_value_v =
+    std::is_arithmetic_v<T> || std::is_same_v<T, BigInt> || requires(T& value) { value.size(); };
+template <typename First, typename... Others>
+inline constexpr bool default_is_value_v<std::variant<First, Others...>> =
+    default_is_value_v<First>;
+
+/**
+ * JavaScript indexed writes grow an Array. The holes a write past the end
+ * leaves are the elements' default where that reads as `undefined`; an
+ * Array of other values cannot hold one, and throws.
+ */
 template <typename T>
 [[nodiscard]] inline decltype(auto) array_index_write(Array<T>& target, std::size_t index) {
     if constexpr (!std::default_initializable<T>) {
@@ -1836,6 +1858,9 @@ template <typename T>
                 // `resize(0)` and silently truncates the array.
                 throw std::runtime_error("Array index write out of range.");
             }
+            if constexpr (default_is_value_v<T>)
+                if (index > target.size()) [[unlikely]]
+                    throw_array_hole();
             target.resize(index + 1);
         }
         return target[index];
@@ -6753,10 +6778,10 @@ array_store_borrowed(Values& values, double index, const char* site) {
 
 /**
  * The growing store for an unproven Array index: a write past the end
- * extends the array with default-valued holes exactly as
- * `array_index_write` does, so only an index no JavaScript array could
- * hold (negative, fractional, non-finite, or 2^32-1 and up — where
- * JavaScript stores a plain property instead of an element) refuses.
+ * extends the array as `array_index_write` does, so beside a hole only an
+ * index no JavaScript array could hold (negative, fractional, non-finite,
+ * or 2^32-1 and up — where JavaScript stores a plain property instead of
+ * an element) refuses.
  */
 template <typename T>
 [[nodiscard]] inline decltype(auto) array_index_write_checked(Array<T>& values, double index,

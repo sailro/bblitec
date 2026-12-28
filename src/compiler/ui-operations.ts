@@ -156,6 +156,15 @@ export function uiSetInnerRmlCpp(
     return `bbl::ui_set_inner_rml(${engine}, ${element}, ${markup})`;
 }
 
+/** `element`'s content parsed from `markup` at run time into retained elements. */
+export function uiSetInnerHtmlCpp(
+    engine: string,
+    element: string,
+    markup: string,
+): string {
+    return `bbl::ui_set_inner_html(${engine}, ${element}, ${markup})`;
+}
+
 /** `parent`'s first child node other than `moved` (the nodes a prepend moves): what they go before. */
 export function uiFirstChildNodeCpp(
     engine: string,

@@ -2927,12 +2927,9 @@ std::uint32_t pinned_pbr_material_features(const Engine&, MaterialHandle) {
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_THIN_INSTANCES
 namespace bbl {
-void upload_thin_instance_matrices(Engine& engine, MeshHandle mesh, const js::F32Array& matrices,
-                                   double count) {
-    const auto& pool = thin_instance_data(handle_at(engine.meshes, mesh).thin_instances);
-    pal::source_gpu_device(engine).write_buffer(pool.gpu_buffer, 0.0, matrices.buffer(),
-                                                static_cast<double>(matrices.byte_offset()),
-                                                count * 64.0);
+void write_gpu_buffer(Engine& engine, const GpuBufferWrite& write) {
+    pal::source_gpu_device(engine).write_buffer(write.buffer, write.buffer_offset, write.data,
+                                                write.data_offset, write.size);
 }
 } // namespace bbl
 #endif

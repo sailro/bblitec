@@ -104,13 +104,38 @@ thin_instance_pool_get(const ThinInstancePoolData& pool, std::string_view key) {
         return Value(pool.count);
     if (key == "_capacity")
         return Value(pool.capacity);
-    if (key == "_gpuBuffer" || key == "_colorGpuBuffer")
-        return Value();
+    if (key == "_version")
+        return Value(pool.version);
+    if (key == "_dirtyMin")
+        return Value(pool.dirty_min);
+    if (key == "_dirtyMax")
+        return Value(pool.dirty_max);
+    if (key == "_gpuBuffer")
+        return pool.gpu_buffer ? box_engine(pool.gpu_buffer) : Value(Null{});
+    if (key == "_colorGpuBuffer")
+        return pool.color_gpu_buffer ? box_engine(pool.color_gpu_buffer) : Value(Null{});
     return std::nullopt;
 }
 
+BBLITE_IR_ENGINE_INLINE bool thin_instance_pool_set(ThinInstancePoolData& pool,
+                                                    std::string_view key, const Value& value) {
+    if (key == "_version") {
+        pool.version = to_number(value);
+        return true;
+    }
+    if (key == "_dirtyMin") {
+        pool.dirty_min = to_number(value);
+        return true;
+    }
+    if (key == "_dirtyMax") {
+        pool.dirty_max = to_number(value);
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool thin_instance_pool_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 6> kKeys{{"matrices", "colors", "count", "_capacity", "_gpuBuffer", "_colorGpuBuffer"}};
+    static constexpr std::array<std::string_view, 9> kKeys{{"matrices", "colors", "count", "_capacity", "_version", "_dirtyMin", "_dirtyMax", "_gpuBuffer", "_colorGpuBuffer"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;

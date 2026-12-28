@@ -3316,6 +3316,9 @@ function uiRows(): [string, Speller][] {
     ];
 }
 
+/** The document's title, held natively. */
+export const DOCUMENT_TITLE_CPP = "bbl::ir::document_title()";
+
 /** The document's roots (`document.body`), each its native document part. */
 export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
     new Map([
@@ -3678,6 +3681,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             held: "value",
         }),
     ],
+    ["document.title", () => ({ cpp: DOCUMENT_TITLE_CPP, held: "string" })],
     [
         "screen",
         () => ({
@@ -4042,17 +4046,7 @@ function domListenerRows(): [string, Speller][] {
                 const needsPtr =
                     !allStrings ||
                     possibleTypes.some((v) => v !== "keydown" && v !== "keyup");
-                let dynamicOptions = false;
-                const resolveOpts = (passive: string) => {
-                    const resolved = knownListenerOptions(
-                        options,
-                        passive,
-                        (message) => spelling.refuse(message),
-                        spelling,
-                    );
-                    if (resolved.dynamic) dynamicOptions = true;
-                    return resolved;
-                };
+                const heldOptions = listenerOptions(options, spelling);
                 const changePtr = needsPtr
                     ? domListenerChangeCpp(
                           engineCpp,
@@ -4066,7 +4060,7 @@ function domListenerRows(): [string, Speller][] {
                               removing,
                               spelling,
                           ),
-                          resolveOpts,
+                          heldOptions.resolve,
                           true,
                       )
                     : undefined;
@@ -4083,7 +4077,7 @@ function domListenerRows(): [string, Speller][] {
                               removing,
                               spelling,
                           ),
-                          resolveOpts,
+                          heldOptions.resolve,
                           true,
                       )
                     : undefined;
@@ -4102,7 +4096,7 @@ function domListenerRows(): [string, Speller][] {
                     eventTypeValueCpp: "bbl::ir::Value(event_type)",
                     methodName,
                     options,
-                    dynamicOptions,
+                    dynamicOptions: heldOptions.dynamic,
                     resolvedTarget,
                     removing,
                     spelling,
@@ -4224,7 +4218,7 @@ function domListenerRows(): [string, Speller][] {
                 spelling,
                 useNativeListener,
             );
-            let dynamicOptions = false;
+            const heldOptions = listenerOptions(options, spelling);
             const change = domListenerChangeCpp(
                 surface ?? domEngine(spelling),
                 resolvedTarget.targetCpp,
@@ -4232,16 +4226,7 @@ function domListenerRows(): [string, Speller][] {
                 family,
                 removing,
                 callback,
-                (passive) => {
-                    const resolved = knownListenerOptions(
-                        options,
-                        passive,
-                        (message) => spelling.refuse(message),
-                        spelling,
-                    );
-                    if (resolved.dynamic) dynamicOptions = true;
-                    return resolved;
-                },
+                heldOptions.resolve,
                 false,
                 useNativeListener ? "listener_id" : undefined,
             );
@@ -4253,7 +4238,7 @@ function domListenerRows(): [string, Speller][] {
                 eventTypeValueCpp: `bbl::ir::Value(std::string(${cppStringLiteral(name)}))`,
                 methodName,
                 options,
-                dynamicOptions,
+                dynamicOptions: heldOptions.dynamic,
                 resolvedTarget,
                 removing,
                 nativeListener: useNativeListener,
@@ -4549,8 +4534,7 @@ function windowDomListenerFamily(
 function knownListenerOptions(
     options: IntrinsicOperand | undefined,
     passiveDefault: string,
-    refuse: (message: string) => never,
-    spelling?: IntrinsicSpelling,
+    spelling: IntrinsicSpelling,
 ): { capture: string; once: string; passive: string; dynamic?: true } {
     const flags = { capture: "false", once: "false", passive: passiveDefault };
     if (!options) return flags;
@@ -4567,11 +4551,13 @@ function knownListenerOptions(
             const value = member(flag);
             if (typeof value === "boolean") flags[flag] = String(value);
             else if (value !== undefined)
-                refuse(`A DOM listener's ${flag} option is a boolean.`);
+                spelling.refuse(
+                    `A DOM listener's ${flag} option is a boolean.`,
+                );
         }
         return flags;
     }
-    const raw = spelling?.argument(2);
+    const raw = spelling.argument(2);
     const obj = raw && unview(raw);
     if (obj?.kind === "object") {
         let hasDynamic = false;
@@ -4586,7 +4572,9 @@ function knownListenerOptions(
             if (typeof val === "boolean") flags[name] = String(val);
             else if (val === UNKNOWN_AT_GENERATION) hasDynamic = true;
             else if (val !== undefined)
-                refuse(`A DOM listener's ${name} option is a boolean.`);
+                spelling.refuse(
+                    `A DOM listener's ${name} option is a boolean.`,
+                );
         }
         if (!hasDynamic) return flags;
     }
@@ -4595,6 +4583,29 @@ function knownListenerOptions(
         once: "bbl::ir::listener_option_once(listener_options)",
         passive: `bbl::ir::listener_option_passive(listener_options, ${passiveDefault})`,
         dynamic: true,
+    };
+}
+
+/** A DOM listener's options as each family resolves them, and whether one it resolved is read at run time. */
+function listenerOptions(
+    options: IntrinsicOperand | undefined,
+    spelling: IntrinsicSpelling,
+): {
+    readonly resolve: (
+        passive: string,
+    ) => ReturnType<typeof knownListenerOptions>;
+    readonly dynamic: boolean;
+} {
+    let dynamic = false;
+    return {
+        resolve: (passive) => {
+            const resolved = knownListenerOptions(options, passive, spelling);
+            if (resolved.dynamic) dynamic = true;
+            return resolved;
+        },
+        get dynamic() {
+            return dynamic;
+        },
     };
 }
 
@@ -4702,7 +4713,7 @@ function domTargetChange(
         spelling,
         useNative,
     );
-    let dynamicOptions = false;
+    const heldOptions = listenerOptions(options, spelling);
     const change = domListenerChangeCpp(
         engine,
         `bbl::DomEventTarget::${target}()`,
@@ -4710,35 +4721,29 @@ function domTargetChange(
         domFamily,
         removing,
         callback,
-        (passive) => {
-            const resolved = knownListenerOptions(
-                options,
-                passive,
-                (message) => spelling.refuse(message),
-                spelling,
-            );
-            if (resolved.dynamic) dynamicOptions = true;
-            return resolved;
-        },
+        heldOptions.resolve,
         false,
         useNative ? "listener_id" : undefined,
     );
     const needsSignal =
-        !removing && (dynamicOptions || listenerHasSignal(options, spelling));
+        !removing &&
+        (heldOptions.dynamic || listenerHasSignal(options, spelling));
     const body = needsSignal
-        ? `bbl::ir::with_optional_abort_signal(${dynamicOptions ? "listener_options" : options ? spelling.convert(options, "value") : ""}, [&] { static_cast<void>(${change.add}); }, [=] { static_cast<void>(${change.remove}); })`
+        ? `bbl::ir::with_optional_abort_signal(${heldOptions.dynamic ? "listener_options" : options ? spelling.convert(options, "value") : ""}, [&] { static_cast<void>(${change.add}); }, [=] { static_cast<void>(${change.remove}); })`
         : `static_cast<void>(${change.add})`;
-    const extraParam = dynamicOptions
+    const extraParam = heldOptions.dynamic
         ? ", const bbl::ir::Value listener_options"
         : "";
-    const extraArg = dynamicOptions
+    const extraArg = heldOptions.dynamic
         ? `, ${spelling.convert(options!, "value")}`
         : "";
     if (useNative) {
-        const param = dynamicOptions
+        const param = heldOptions.dynamic
             ? "const bbl::ir::Value listener_options"
             : "";
-        const arg = dynamicOptions ? spelling.convert(options!, "value") : "";
+        const arg = heldOptions.dynamic
+            ? spelling.convert(options!, "value")
+            : "";
         return {
             cpp: `[&](${param}) { const std::size_t listener_id = bbl::js::next_callback_identity(); ${body}; }(${arg})`,
             held: "void",
@@ -7777,15 +7782,26 @@ function webStreamRows(): NativeIntrinsicRow[] {
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),
         ),
         // A program's underlying source, its reader and its controller.
-        streamRow(
-            "ReadableStream",
-            construct(
+        streamRow("ReadableStream", (call, spelling) => {
+            const source = spelling.argument(0);
+            const fields = source && unview(source);
+            const other =
+                fields?.kind === "object"
+                    ? fields.layout.fields.find(
+                          ({ name }) => name !== "pull" && name !== "cancel",
+                      )
+                    : undefined;
+            if (other)
+                spelling.refuse(
+                    `A ReadableStream source's ${other.name} is not spelled yet; its pull and cancel are.`,
+                );
+            return construct(
                 "ReadableStream",
-                ([source]) => `bbl::ir::make_readable_stream(${source})`,
+                ([held]) => `bbl::ir::make_readable_stream(${held})`,
                 0,
                 1,
-            ),
-        ),
+            )(call, spelling);
+        }),
         streamRow(
             "ReadableStream.prototype.getReader",
             method("ReadableStream.getReader", "stream_get_reader", 0),

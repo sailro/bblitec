@@ -26,6 +26,7 @@ import {
     uiSetCheckedCpp,
     uiSetSelectedCpp,
     uiSetDeclaredAttributeCpp,
+    uiSetInnerHtmlCpp,
     uiSetInnerRmlCpp,
     uiSetTextCpp,
     uiSetTabIndexCpp,
@@ -685,11 +686,6 @@ export function uiElementRead(
             cpp: `(bbl::ui_tag_name(${engine}, ${object.cpp}) == "img" ? bbl::ui_image_${name}(${engine}, ${object.cpp}) : [](const std::string& s) -> double { if (s.empty()) return 0.0; const double n = bbl::ir::to_number(bbl::ir::Value(s)); return std::isnan(n) ? 0.0 : n; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral(name))}))`,
             primitive: "number",
         };
-    if (name === "innerHTML")
-        return {
-            cpp: `bbl::ui_text_content(${engine}, ${object.cpp})`,
-            primitive: "string",
-        };
     return refuseDom(
         node,
         `The DOM property ${name} of an element is not spelled yet.`,
@@ -1056,7 +1052,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         name === "innerHTML" &&
         spelling?.kind === STORE_SPELLING_KIND.runtimeInnerHtml
     )
-        return `bbl::ui_set_inner_html(${engine}, ${object.cpp}, ${text()});`;
+        return `${uiSetInnerHtmlCpp(engine, object.cpp, text())};`;
     if (name === "innerHTML" && lowered !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
     if (

@@ -4431,7 +4431,6 @@ class Frontend {
             kind: "tagged-template",
             callee,
             strings: literals.map((literal) => literal.text),
-            raw: literals.map((literal) => literal.rawText ?? literal.text),
             values: spans.map((span) => this.expression(span.expression)),
         });
     }

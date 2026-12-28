@@ -53,6 +53,7 @@ import {
     localInitializer,
     objectField,
     unview,
+    readsAsDeclared,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
@@ -483,7 +484,7 @@ function resolveObjectFieldExprs(
     }
     if (obj.kind === "local" && !obj.local.reassigned) {
         const init = localInitializer(obj.local);
-        if (init)
+        if (init && readsAsDeclared(obj.local, undefined, fieldName))
             return resolveObjectFieldExprs(init, fieldName, depth - 1, seen);
     }
     if (obj.kind === "call" && obj.callee.kind === "function") {
@@ -1373,11 +1374,12 @@ function collectUnconditionalWeakMapVariants(
 }
 
 /** Recognizes a pure 1-statement wrapper `return weakMap.get(param)` / `return weakMap.has(param)`. */
-function pureWeakMapLookupWrapper(
+export function pureWeakMapLookupWrapper(
     callee: IrFunction,
     weakMaps: ReadonlyMap<IrLocal, IrExpression>,
 ):
     | {
+          readonly map: IrLocal;
           readonly decl: ts.Declaration;
           readonly kind: "get" | "has";
           readonly paramIndex: number;
@@ -1411,6 +1413,7 @@ function pureWeakMapLookupWrapper(
     const decl = recv.local.declaration as ts.Declaration | undefined;
     if (!decl) return undefined;
     return {
+        map: recv.local,
         decl,
         kind: expr.callee.name === "WeakMap.prototype.has" ? "has" : "get",
         paramIndex,

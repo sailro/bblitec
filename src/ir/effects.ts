@@ -286,44 +286,48 @@ export function hasEffects(
 ): boolean {
     let effects = false;
     walker((value) => {
-        if (effects) return;
-        if (
-            EFFECT_KINDS.has(value.kind) &&
-            !pureStringCall(value) &&
-            !pureNumberCall(value) &&
-            !pureQueryOperation(value)
-        ) {
-            effects = true;
-            return;
-        }
-        if (reads === false) return;
-        if (reads === true) {
-            if (
-                value.kind === "super-property" ||
-                ((value.kind === "element" || value.kind === "property") &&
-                    !isPlainRead?.(value))
-            )
-                effects = true;
-            return;
-        }
-        if (reads.size === 0) return;
-        if (
-            (value.kind === "property" &&
-                reads.has(value.name) &&
-                !isPlainRead?.(value)) ||
-            value.kind === "super-property" ||
-            (value.kind === "element" &&
-                !(
-                    value.index.kind === "constant" &&
-                    (typeof value.index.value === "number" ||
-                        typeof value.index.value === "string") &&
-                    !reads.has(String(value.index.value))
-                ) &&
-                !isPlainRead?.(value))
-        )
-            effects = true;
+        effects ||= hasOwnEffect(value, reads, isPlainRead);
     }).expression(expression);
     return effects;
+}
+
+/** Whether evaluating the expression itself, once its operands are, may write state (`hasEffects`). */
+export function hasOwnEffect(
+    value: IrExpression,
+    reads: AccessorReads,
+    isPlainRead?: (
+        read: IrExpression & { kind: "property" | "element" },
+    ) => boolean,
+): boolean {
+    if (
+        EFFECT_KINDS.has(value.kind) &&
+        !pureStringCall(value) &&
+        !pureNumberCall(value) &&
+        !pureQueryOperation(value)
+    )
+        return true;
+    if (reads === false) return false;
+    if (reads === true)
+        return (
+            value.kind === "super-property" ||
+            ((value.kind === "element" || value.kind === "property") &&
+                !isPlainRead?.(value))
+        );
+    if (reads.size === 0) return false;
+    return (
+        (value.kind === "property" &&
+            reads.has(value.name) &&
+            !isPlainRead?.(value)) ||
+        value.kind === "super-property" ||
+        (value.kind === "element" &&
+            !(
+                value.index.kind === "constant" &&
+                (typeof value.index.value === "number" ||
+                    typeof value.index.value === "string") &&
+                !reads.has(String(value.index.value))
+            ) &&
+            !isPlainRead?.(value))
+    );
 }
 
 /**

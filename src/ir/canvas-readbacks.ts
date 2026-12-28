@@ -141,8 +141,8 @@ export function bakeCanvasReadbackCalls(
 
 /**
  * Erases what a baked readback's canvas drew natively: each statement
- * calling its 2D context or storing to it, each `close()` of an image, a
- * branch on a read that runs no code left empty, and a local only such
+ * calling its 2D context or storing to it, each `close()` of an image it
+ * drew, a branch on a read that runs no code left empty, and a local only such
  * statements read, declared with an awaited call of a pure image loader
  * (`pureLoader`).
  */
@@ -159,10 +159,19 @@ function eraseBakedDraws(fn: IrFunction, context2d: IrLocal): void {
         const held = target && unview(target);
         return held?.kind === "local" && held.local === context2d;
     };
-    const closes = (value: IrExpression): boolean =>
-        value.kind === "call" &&
-        value.callee.kind === "intrinsic" &&
-        value.callee.name === "ImageBitmap.prototype.close";
+    /** The local an image `close()` is called on; undefined for another value. */
+    const closed = (value: IrExpression): IrLocal | undefined => {
+        const image =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "ImageBitmap.prototype.close" &&
+            value.callee.receiver
+                ? unview(value.callee.receiver)
+                : undefined;
+        return image?.kind === "local" ? image.local : undefined;
+    };
+    // The images the canvas drew: what its erased calls take.
+    const drawn = new Set<IrLocal>();
     const reads = (local: IrLocal): number => {
         let count = 0;
         walkFunction(fn, (expression) => {
@@ -174,12 +183,18 @@ function eraseBakedDraws(fn: IrFunction, context2d: IrLocal): void {
     for (let changed = true; changed;) {
         changed = false;
         rewriteBlocks(fn.body, (statement) => {
-            if (
-                statement.kind === "expression" &&
-                (onContext(statement.value) || closes(statement.value))
-            ) {
-                changed = true;
-                return null;
+            if (statement.kind === "expression") {
+                const image = closed(statement.value);
+                const draws = onContext(statement.value);
+                if (draws && statement.value.kind === "call")
+                    for (const { value } of statement.value.arguments) {
+                        const taken = unview(value);
+                        if (taken.kind === "local") drawn.add(taken.local);
+                    }
+                if (draws || (image && drawn.has(image))) {
+                    changed = true;
+                    return null;
+                }
             }
             if (
                 statement.kind === "if" &&

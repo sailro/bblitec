@@ -10,6 +10,7 @@
  * a `bbl::ir::Value`, boxed and unboxed at the boundary. A construct
  * emission cannot spell is refused at the source its IR node lowers.
  */
+import { foldBinary, foldUnary } from "./fold.js";
 import { memo } from "./memo.js";
 import { site as irSite } from "./site.js";
 import { createHash } from "node:crypto";
@@ -35,6 +36,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     engineOperation,
+    GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
     SCENE_BEFORE_RENDER_LIST,
     type SpelledField,
@@ -57,6 +59,7 @@ import {
     stringLiteral,
     stringViewLiteral,
 } from "../cpp-literals.js";
+import { cppWithoutPayloads } from "../compiler/cpp-identifiers.js";
 import { sourceLocation } from "../source-location.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { WorkerCompilation } from "../compiler/types.js";
@@ -98,6 +101,7 @@ import {
     IR_ERROR_CLASSES,
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
+    DOCUMENT_TITLE_CPP,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
     NATIVE_ARRAY_INTRINSICS,
@@ -223,6 +227,7 @@ import {
     generationValue,
     nativeTypeof,
     pinnedWgslTemplate,
+    deviceQueueCall,
     pixelsTextureUpload,
     possibleValues,
     UNKNOWN_AT_GENERATION,
@@ -268,6 +273,7 @@ import {
     functionCppName,
     STORED_ENGINE_CPP,
     STORED_ENGINE_HANDLE_CPP,
+    type StoreSpelling,
 } from "./engine-dispatch.js";
 import { childCollectionKeys, domViewOf } from "./emit-dom.js";
 import {
@@ -285,6 +291,7 @@ import {
     statelessFunction,
 } from "./effects.js";
 import {
+    uiSetInnerHtmlCpp,
     uiSetInnerRmlCpp,
     uiSetAttributeCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
@@ -368,13 +375,9 @@ export interface EngineProgram {
         ShaderViewDerivation
     >;
     /** An `innerHTML` or `cssText` store of a flat string the reach lowered (its `lowered-flat` spelling). */
-    readonly flatMarkup: (store: IrExpression) =>
-        | {
-              readonly style?: true;
-              readonly chunks: readonly (string | number)[];
-              readonly substitutions: readonly IrExpression[];
-          }
-        | undefined;
+    readonly flatMarkup: (
+        store: IrExpression,
+    ) => Extract<StoreSpelling, { kind: "lowered-flat" }> | undefined;
     /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
     readonly factoredCallKey?: (call: IrExpression) => string | undefined;
     /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
@@ -1154,6 +1157,16 @@ interface GivenArgument {
     readonly lane?: (object: string) => Spelled;
 }
 
+/** How a call gives a defaulted parameter an argument (`defaultedArgument`). */
+interface DefaultedArgument {
+    /** What the argument is converted to before `spell`. */
+    readonly as: Held;
+    /** Whether its representation holds no undefined: the default is never taken. */
+    readonly present: boolean;
+    /** The parameter's `std::optional`, from the argument held as `as`. */
+    readonly spell: (cpp: string) => string;
+}
+
 /** A call dispatched over the targets its callee may be. */
 interface Dispatch {
     readonly args: readonly IrArgument[];
@@ -1386,10 +1399,11 @@ function foldedConstant(
     expression: IrExpression,
     known: ReadonlyMap<IrLocal, number | boolean>,
 ): number | boolean | undefined {
-    const settled = (value: number | boolean): number | boolean | undefined =>
-        typeof value === "number" && !Number.isFinite(value)
-            ? undefined
-            : value;
+    const settled = (value: unknown): number | boolean | undefined =>
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+            ? value
+            : undefined;
     switch (expression.kind) {
         case "constant":
             return typeof expression.value === "number" ||
@@ -1402,65 +1416,18 @@ function foldedConstant(
             return known.get(expression.local);
         case "unary": {
             const operand = foldedConstant(expression.operand, known);
-            if (operand === undefined) return undefined;
-            if (expression.operator === "!") return !operand;
-            if (typeof operand !== "number") return undefined;
-            switch (expression.operator) {
-                case "-":
-                    return -operand;
-                case "+":
-                    return operand;
-                case "~":
-                    return ~operand;
-                default:
-                    return undefined;
-            }
+            return operand === undefined
+                ? undefined
+                : settled(foldUnary(expression.operator, operand));
         }
         case "binary": {
             const left = foldedConstant(expression.left, known);
             const right = foldedConstant(expression.right, known);
-            if (typeof left !== "number" || typeof right !== "number")
-                return undefined;
-            switch (expression.operator) {
-                case "+":
-                    return settled(left + right);
-                case "-":
-                    return settled(left - right);
-                case "*":
-                    return settled(left * right);
-                case "/":
-                    return settled(left / right);
-                case "%":
-                    return settled(left % right);
-                case "<<":
-                    return left << right;
-                case ">>":
-                    return left >> right;
-                case ">>>":
-                    return left >>> right;
-                case "&":
-                    return left & right;
-                case "|":
-                    return left | right;
-                case "^":
-                    return left ^ right;
-                case "<":
-                    return left < right;
-                case "<=":
-                    return left <= right;
-                case ">":
-                    return left > right;
-                case ">=":
-                    return left >= right;
-                case "==":
-                case "===":
-                    return left === right;
-                case "!=":
-                case "!==":
-                    return left !== right;
-                default:
-                    return undefined;
-            }
+            return typeof left === "number" &&
+                typeof right === "number" &&
+                expression.operator !== "**"
+                ? settled(foldBinary(expression.operator, left, right))
+                : undefined;
         }
         default:
             return undefined;
@@ -2741,7 +2708,9 @@ class ProgramEmitter {
         const sharedCacheNames = new Set<string>();
         const collectCaches = (lines: readonly string[]): void => {
             for (const line of lines) {
-                for (const m of line.matchAll(/\bcache_\d+(?:_\d+)?\b/g))
+                for (const m of cppWithoutPayloads(line).matchAll(
+                    /\bcache_\d+(?:_\d+)?\b/g,
+                ))
                     sharedCacheNames.add(m[0]);
             }
         };
@@ -3155,29 +3124,32 @@ class ProgramEmitter {
             readonly fills: readonly string[];
         }
         type Made = Pick<DeclReach, "makes" | "reads" | "fills">;
-        const madeIn = (text: string): Made => ({
-            fills: [
-                ...new Set(
-                    [...text.matchAll(FIELD_FILLED)].map(
-                        ([, struct]) => struct!,
+        const madeIn = (cpp: string): Made => {
+            const text = cppWithoutPayloads(cpp);
+            return {
+                fills: [
+                    ...new Set(
+                        [...text.matchAll(FIELD_FILLED)].map(
+                            ([, struct]) => struct!,
+                        ),
                     ),
-                ),
-            ],
-            makes: [
-                ...new Set(
-                    [...text.matchAll(CONSTRUCTED)].map(
-                        ([, literal, made]) => (literal ?? made)!,
+                ],
+                makes: [
+                    ...new Set(
+                        [...text.matchAll(CONSTRUCTED)].map(
+                            ([, literal, made]) => (literal ?? made)!,
+                        ),
                     ),
-                ),
-            ],
-            reads: [
-                ...new Set(
-                    [...text.matchAll(READ_WHOLE)].flatMap(
-                        ([, type]) => type!.match(/\bnative_\d+\b/g) ?? [],
+                ],
+                reads: [
+                    ...new Set(
+                        [...text.matchAll(READ_WHOLE)].flatMap(
+                            ([, type]) => type!.match(/\bnative_\d+\b/g) ?? [],
+                        ),
                     ),
-                ),
-            ],
-        });
+                ],
+            };
+        };
         const nothing = {
             contained: [],
             referenced: [],
@@ -6229,7 +6201,18 @@ class ProgramEmitter {
                       rml,
                   )
                 : uiSetInnerRmlCpp(engine, "markup_element", rml);
-            return `{ ${this.evaluatedOnce("auto", "markup_element", element.cpp, { isConst: true })} ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${store}; }`;
+            const parsed = flat.parsed;
+            const stored = parsed
+                ? `if (${parsed.operands
+                      .map(
+                          (operand) =>
+                              `bbl::ui_holds_markup(${texts[operand]!.name})`,
+                      )
+                      .join(
+                          " || ",
+                      )}) ${uiSetInnerHtmlCpp(engine, "markup_element", jsConcat(parsed.chunks.map((chunk) => (typeof chunk === "string" ? stringLiteral(chunk) : texts[chunk]!.name))))}; else ${store};`
+                : `${store};`;
+            return `{ ${this.evaluatedOnce("auto", "markup_element", element.cpp, { isConst: true })} ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${stored} }`;
         }
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).
@@ -9537,7 +9520,13 @@ class ProgramEmitter {
         return false;
     }
 
-    /** The body's statements, then its end: running off it returns undefined, which only a result that can hold undefined admits. */
+    /**
+     * The body's statements, then its end: running off it returns undefined,
+     * which only a result that can hold undefined admits. C++ makes a
+     * coroutine of a body that says `co_`, so that an async function's or a
+     * generator's ends in a `co_return` on every path: one that only throws
+     * would throw at its call.
+     */
     private bodyStatements(fn: IrFunction, scope: Scope): string[] {
         const statements = this.block(fn.body, scope);
         const prologue: string[] = [];
@@ -9552,12 +9541,22 @@ class ProgramEmitter {
         const lines = prologue.length
             ? prologue.concat(statements)
             : statements;
-        if (!mayFallThrough(fn.body)) return lines;
+        const unreached = scope.generator
+            ? ["co_return;"]
+            : scope.async
+              ? [
+                    `co_return bbl::js::Promise<${this.heldType(scope.result)}>();`,
+                ]
+              : [];
+        if (!mayFallThrough(fn.body))
+            return this.reachedStatements(fn.body).at(-1)?.kind === "return"
+                ? lines
+                : [...lines, ...unreached];
         const exit = scope.async ? "co_return" : "return";
         const end = scope.generator
             ? ["co_return;"]
             : scope.result === "void"
-              ? []
+              ? unreached
               : optionalOf(scope.result)?.absent === "undefined"
                 ? [`${exit} std::nullopt;`]
                 : !scope.stackResult && this.holdsUndefined(scope.result)
@@ -9566,6 +9565,7 @@ class ProgramEmitter {
                     ]
                   : [
                         'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                        ...unreached,
                     ];
         return [...lines, ...end];
     }
@@ -9648,12 +9648,7 @@ class ProgramEmitter {
         const inputs = this.inputNames(fn);
         return [
             `${this.coroutineHead(fn)} {`,
-            ...indent(
-                this.coroutineBody(
-                    this.functionBody(fn, scope),
-                    `co_return bbl::js::Promise<${this.heldType(scope.result)}>();`,
-                ),
-            ),
+            ...indent(this.functionBody(fn, scope)),
             "}",
             "",
             ...(this.storage.settled(fn)
@@ -9665,17 +9660,6 @@ class ProgramEmitter {
                       "",
                   ]),
         ];
-    }
-
-    /**
-     * A coroutine's body: C++ makes a coroutine of one that says `co_`, so
-     * that one that only throws, which would throw at its call, has `end`
-     * after it.
-     */
-    private coroutineBody(body: string[], end: string): string[] {
-        return body.some((line) => /\bco_(?:await|yield|return)\b/.test(line))
-            ? body
-            : [...body, end];
     }
 
     /**
@@ -9727,12 +9711,7 @@ class ProgramEmitter {
             : "bbl::ir::make_generator";
         return [
             `${iteratorType} ${coroutine}(${parameters.join(", ")}) {`,
-            ...indent(
-                this.coroutineBody(
-                    this.bodyStatements(fn, scope),
-                    "co_return;",
-                ),
-            ),
+            ...indent(this.bodyStatements(fn, scope)),
             "}",
             "",
             `${this.functionHead(fn)} {`,
@@ -14139,9 +14118,8 @@ class ProgramEmitter {
                 ) {
                     return {
                         prelude: [],
-                        read: "bbl::ir::document_title()",
-                        write: (value) =>
-                            `bbl::ir::document_title() = ${value};`,
+                        read: DOCUMENT_TITLE_CPP,
+                        write: (value) => `${DOCUMENT_TITLE_CPP} = ${value};`,
                         held: "string",
                         lvalue: true,
                     };
@@ -18143,9 +18121,14 @@ class ProgramEmitter {
             const given = spec.args[index];
             if (parameter.initializer) {
                 if (!given) return "std::nullopt";
-                return given.held === "value"
-                    ? this.presentArgument(given.cpp, kind, node)
-                    : `std::optional<${this.heldType(kind)}>(${this.nativeCallbackArg(given, kind, node)})`;
+                const defaulted = this.defaultedArgument(
+                    given.held,
+                    kind,
+                    node,
+                );
+                return defaulted.spell(
+                    this.nativeCallbackArg(given, defaulted.as, node),
+                );
             }
             return this.nativeCallbackArg(given, kind, node);
         });
@@ -18308,22 +18291,14 @@ class ProgramEmitter {
                 const paramKind = this.localHeld(parameter.local);
                 const fromKind = fnRef.parameters[index]!;
                 if (parameter.initializer) {
-                    const mode = this.defaultedArgumentMode(
-                        parameter,
+                    const defaulted = this.defaultedArgument(
                         fromKind,
                         paramKind,
-                        false,
+                        node,
                     );
-                    if (mode === "matching-optional") return `a${index}`;
-                    if (mode === "same-optional")
-                        return `bbl::ir::present_optional_argument(a${index})`;
-                    if (mode === "dynamic")
-                        return this.presentArgument(
-                            this.convert(`a${index}`, fromKind, "value", node),
-                            paramKind,
-                            node,
-                        );
-                    return `std::optional<${this.heldType(paramKind)}>(${this.convert(`a${index}`, fromKind, paramKind, node)})`;
+                    return defaulted.spell(
+                        this.convert(`a${index}`, fromKind, defaulted.as, node),
+                    );
                 }
                 return this.convert(`a${index}`, fromKind, paramKind, node);
             });
@@ -18499,51 +18474,95 @@ class ProgramEmitter {
         return { tuple, once: !tuple.local || tuple.effects };
     }
 
-    private defaultedArgumentMode(
-        parameter: IrParameter,
+    /**
+     * How a call gives a defaulted parameter held as `paramKind` an argument
+     * held as `argHeld`: absent where the argument is undefined, whatever
+     * representation holds the undefined. `given` is an argument known only
+     * to be the null constant, which is no undefined; `nothing`, one that
+     * holds no object where it is dynamic (`presentArgument`).
+     */
+    private defaultedArgument(
         argHeld: Held,
         paramKind: Held,
-        isNullConstant: boolean,
-    ): "none" | "matching-optional" | "same-optional" | "dynamic" {
-        if (!parameter.initializer) return "none";
-        const argOptional = optionalOf(argHeld);
-        if (
-            argOptional !== undefined &&
-            argOptional.absent === "undefined" &&
-            heldEquals(argOptional.value, paramKind)
-        )
-            return "matching-optional";
-        if (
-            argOptional !== undefined &&
-            argOptional.absent === "undefined" &&
-            heldEquals(argHeld, paramKind)
-        )
-            return "same-optional";
-        if (
-            (argHeld === "value" ||
-                (argOptional !== undefined &&
-                    argOptional.absent === "undefined")) &&
-            !isNullConstant
-        )
-            return "dynamic";
-        return "none";
-    }
-
-    private spellDefaultedArgument(
-        parameter: IrParameter,
-        mode: "none" | "matching-optional" | "same-optional" | "dynamic",
-        cpp: string,
-        paramKind: Held,
-        paramType: string,
         node: ts.Node,
-        nothing = false,
-    ): string {
-        if (!parameter.initializer || mode === "matching-optional") return cpp;
-        if (mode === "same-optional")
-            return `bbl::ir::present_optional_argument(${cpp})`;
-        if (mode === "dynamic")
-            return this.presentArgument(cpp, paramKind, node, nothing);
-        return `std::optional<${paramType}>(${cpp})`;
+        { isNull = false, nothing = false } = {},
+    ): DefaultedArgument {
+        const type = this.heldType(paramKind);
+        const engaged = (cpp: string): string =>
+            `std::optional<${type}>(${cpp})`;
+        const present: DefaultedArgument = {
+            as: paramKind,
+            present: true,
+            spell: engaged,
+        };
+        const dynamic: DefaultedArgument = {
+            as: "value",
+            present: false,
+            spell: (cpp) => this.presentArgument(cpp, paramKind, node, nothing),
+        };
+        /** Read as it is held, absent where it holds undefined, else converted. */
+        const tested: DefaultedArgument = {
+            as: argHeld,
+            present: false,
+            spell: (cpp) => {
+                const given = this.temporary();
+                const absent = this.nullish(
+                    { cpp: given, held: argHeld },
+                    "undefined",
+                );
+                return `[&](const ${this.heldType(argHeld)}& ${given}) -> std::optional<${type}> { if (${absent.cpp}) return std::nullopt; return std::optional<${type}>(std::in_place, ${this.convert(given, argHeld, paramKind, node)}); }(${cpp})`;
+            },
+        };
+        if (isNull) return present;
+        if (typeof argHeld === "string")
+            switch (argHeld) {
+                case "value":
+                case "void":
+                    return dynamic;
+                case "json":
+                    return tested;
+                case "number":
+                case "string":
+                case "boolean":
+                case "bigint":
+                case "dataview":
+                    return present;
+            }
+        switch (argHeld.kind) {
+            case "optional":
+                if (argHeld.absent === "null") return present;
+                if (heldEquals(argHeld.value, paramKind))
+                    return { as: argHeld, present: false, spell: (cpp) => cpp };
+                if (heldEquals(argHeld, paramKind))
+                    return {
+                        as: argHeld,
+                        present: false,
+                        spell: (cpp) =>
+                            `bbl::ir::present_optional_argument(${cpp})`,
+                    };
+                return dynamic;
+            case "variant":
+                return argHeld.absent === "undefined" ||
+                    argHeld.absent === "both"
+                    ? tested
+                    : present;
+            // A struct reference to none reaches the prologue, which takes
+            // the default there (`parameterPrologue`). A function declared
+            // without a value is none until it is set, and a call of it
+            // finds no function.
+            case "struct":
+            case "closure":
+            case "function-ref":
+            case "handle":
+            case "array":
+            case "map":
+            case "entry":
+            case "set":
+            case "dictionary":
+            case "typed":
+            case "promise":
+                return present;
+        }
     }
 
     /**
@@ -18670,7 +18689,6 @@ class ProgramEmitter {
                 continue;
             }
             const kind = this.localHeld(parameter.local);
-            const type = this.heldType(kind);
             const item = given[next++];
             if (!item) {
                 slots.push(() =>
@@ -18686,33 +18704,16 @@ class ProgramEmitter {
                 const tuple = tuples.get(item.from)!;
                 if (parameter.initializer) body = false;
                 const laneHeld = lane("").held;
-                const mode = this.defaultedArgumentMode(
-                    parameter,
-                    laneHeld,
-                    kind,
-                    false,
-                );
+                const defaulted = parameter.initializer
+                    ? this.defaultedArgument(laneHeld, kind, node)
+                    : undefined;
                 slots.push((values) => {
-                    const read = lane(values[tuple]!);
-                    const targetHeld =
-                        mode === "matching-optional" || mode === "same-optional"
-                            ? laneHeld
-                            : mode === "dynamic"
-                              ? "value"
-                              : kind;
                     const converted = this.convertSpelled(
-                        read,
-                        targetHeld,
+                        lane(values[tuple]!),
+                        defaulted ? defaulted.as : kind,
                         argument.value.node,
                     );
-                    return this.spellDefaultedArgument(
-                        parameter,
-                        mode,
-                        converted,
-                        kind,
-                        type,
-                        node,
-                    );
+                    return defaulted ? defaulted.spell(converted) : converted;
                 });
                 continue;
             }
@@ -18725,37 +18726,31 @@ class ProgramEmitter {
                 slots.push(() => absent(parameter, kind));
                 continue;
             }
-            // A defaulted parameter given a dynamic or optional-undefined value takes its default where it is undefined.
-            const argHeld = this.heldOf(argument.value);
-            const mode = this.defaultedArgumentMode(
-                parameter,
-                argHeld,
-                kind,
-                constant !== undefined && constant.value === null,
-            );
+            const defaulted = parameter.initializer
+                ? this.defaultedArgument(
+                      this.heldOf(argument.value),
+                      kind,
+                      node,
+                      {
+                          isNull:
+                              constant !== undefined && constant.value === null,
+                          nothing: this.storage.holdsNothing(argument.value),
+                      },
+                  )
+                : undefined;
             const index = take(
                 argument,
-                mode === "matching-optional" || mode === "same-optional"
-                    ? argHeld
-                    : mode === "dynamic"
-                      ? "value"
-                      : kind,
+                defaulted ? defaulted.as : kind,
                 this.referenceParameter(parameter),
                 this.onlyCalled(parameter),
             );
-            if (parameter.initializer && mode !== "none") body = false;
+            if (defaulted && !defaulted.present) body = false;
             slots.push((values) =>
-                parameter.initializer && body
-                    ? `${type}(${values[index]!})`
-                    : this.spellDefaultedArgument(
-                          parameter,
-                          mode,
-                          values[index]!,
-                          kind,
-                          type,
-                          node,
-                          this.storage.holdsNothing(argument.value),
-                      ),
+                !defaulted
+                    ? values[index]!
+                    : body
+                      ? `${this.heldType(kind)}(${values[index]!})`
+                      : defaulted.spell(values[index]!),
             );
         }
         for (const { from, argument, lane } of given.slice(next)) {
@@ -19130,7 +19125,7 @@ class ProgramEmitter {
                     scope,
                 );
                 if (beforeRender) return beforeRender;
-                const upload = this.pixelsTextureUpload(expression, scope);
+                const upload = this.deviceQueueWrite(expression, scope);
                 if (upload) return upload;
                 // An engine object's method yielding a value (a GPU
                 // texture's view, a device's sampler).
@@ -19242,7 +19237,7 @@ class ProgramEmitter {
                 if (beforeRender) return beforeRender;
                 const assigned = this.engineObjectAssign(expression, scope);
                 if (assigned) return assigned;
-                const upload = this.pixelsTextureUpload(expression, scope);
+                const upload = this.deviceQueueWrite(expression, scope);
                 if (upload) return upload;
                 // The engine's erased surface canvas is no operand: its
                 // methods' rows spell it over the engine.
@@ -19274,6 +19269,60 @@ class ProgramEmitter {
             read.kind === "local" &&
             facts.surfaceCanvases.has(read.local)
         );
+    }
+
+    /** A write of the engine's GPU queue (`deviceQueueCall`), a texture's or a buffer's; undefined for another call. */
+    private deviceQueueWrite(
+        expression: IrExpression,
+        scope: Scope,
+    ): Spelled | undefined {
+        return (
+            this.pixelsTextureUpload(expression, scope) ??
+            this.gpuBufferWrite(expression, scope)
+        );
+    }
+
+    /**
+     * `device.queue.writeBuffer(buffer, offset, data, dataOffset, size)` on
+     * the engine's GPU device, its data an ArrayBuffer (`GPU_BUFFER_WRITE`):
+     * the queue is never held; undefined for another call.
+     */
+    private gpuBufferWrite(
+        expression: IrExpression,
+        scope: Scope,
+    ): Spelled | undefined {
+        const args = deviceQueueCall(expression, "writeBuffer");
+        if (!args) return undefined;
+        const node = expression.node;
+        const engine = this.engineProgram?.facts.engineLocal;
+        const [buffer, offset, data, dataOffset, size] = args.map((argument) =>
+            argument.spread
+                ? undefined
+                : this.engineOperand(argument.value, scope),
+        );
+        const target = buffer?.boxed?.();
+        const bytes = data?.arrayBuffer?.("GPUQueue.writeBuffer's data");
+        const numbers = [offset, dataOffset, size].map((lane) =>
+            lane?.asNumber?.(),
+        );
+        if (
+            !engine ||
+            args.length !== 5 ||
+            target === undefined ||
+            bytes === undefined ||
+            numbers.some((lane) => lane === undefined)
+        )
+            return refuse(
+                node,
+                "GPUQueue.writeBuffer takes a buffer of the program's engine, its offset, an ArrayBuffer, the data's offset and size here.",
+            );
+        return {
+            cpp: GPU_BUFFER_WRITE.cpp(
+                this.hostEngineReference(engine, scope, node),
+                [target, numbers[0]!, bytes, numbers[1]!, numbers[2]!],
+            ),
+            held: "void",
+        };
     }
 
     /**
@@ -20154,7 +20203,6 @@ class ProgramEmitter {
     ): string[] {
         return fn.parameters.map((parameter, index) => {
             const paramKind = this.localHeld(parameter.local);
-            const paramType = this.heldType(paramKind);
             const argument = args[index];
             const constant = argument && constantOf(argument.value);
             if (
@@ -20168,35 +20216,28 @@ class ProgramEmitter {
                     : this.undefinedAs(paramKind, node);
             }
             const given = rebound(operands[index]!, values[index]!);
-            const mode = this.defaultedArgumentMode(
-                parameter,
-                given.held,
-                paramKind,
-                constant !== undefined && constant.value === null,
-            );
-            const converted = this.convertSpelled(
-                given,
-                mode === "none"
-                    ? paramKind
-                    : mode === "dynamic"
-                      ? "value"
-                      : given.held,
-                node,
-            );
-            return parameter.initializer || !this.referenceParameter(parameter)
-                ? this.spellDefaultedArgument(
-                      parameter,
-                      mode,
-                      converted,
-                      paramKind,
-                      paramType,
-                      node,
-                  )
-                : this.referenceArgument(
+            if (parameter.initializer) {
+                const defaulted = this.defaultedArgument(
+                    given.held,
+                    paramKind,
+                    node,
+                    {
+                        isNull:
+                            constant !== undefined && constant.value === null,
+                    },
+                );
+                return defaulted.spell(
+                    this.convertSpelled(given, defaulted.as, node),
+                );
+            }
+            const converted = this.convertSpelled(given, paramKind, node);
+            return this.referenceParameter(parameter)
+                ? this.referenceArgument(
                       operands[index]!,
                       converted,
-                      paramType,
-                  );
+                      this.heldType(paramKind),
+                  )
+                : converted;
         });
     }
 
