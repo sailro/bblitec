@@ -1,6 +1,9 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
-import { lowerGltfMaterialObjectFunction } from "./material-object-lowerer.js";
+import {
+    gltfMaterialReturn,
+    lowerGltfMaterialObjectFunction,
+} from "./material-object-lowerer.js";
 import { gpuSamplerDescriptorMembers } from "../gpu-schema.js";
 
 /** Project the source upload sampler through the native descriptor boundary. */
@@ -13,7 +16,7 @@ export function lowerGltfDefaultSampler(
         : "src/loader-gltf/load-gltf.ts";
     const owner = variant ? "loadVariantMaterials" : "uploadMeshes";
     const prefix = variant ? "gltf_variant_sampler" : "gltf_default_sampler";
-    const { declaration } = context.functionDeclaration(module, owner);
+    const { file, declaration } = context.functionDeclaration(module, owner);
     const sampler = declaration
         .body!.statements.flatMap((statement) =>
             ts.isVariableStatement(statement)
@@ -61,18 +64,6 @@ export function lowerGltfDefaultSampler(
         "engine",
         "Shared sampler engine",
     );
-    const file = ts.createSourceFile(
-        module,
-        `function ${prefix}_descriptor() { return ${descriptor.getText()}; }`,
-        ts.ScriptTarget.Latest,
-        true,
-    );
-    const selected = file.statements[0];
-    if (!selected || !ts.isFunctionDeclaration(selected))
-        context.contractError(
-            descriptor,
-            "Expected a sampler descriptor function.",
-        );
     return (
         lowerGltfMaterialObjectFunction(
             context,
@@ -80,7 +71,9 @@ export function lowerGltfDefaultSampler(
                 module,
                 name: `${prefix}_descriptor`,
                 cpp: `${prefix}_descriptor`,
-                declaration: selected,
+                file,
+                statements: gltfMaterialReturn(descriptor),
+                parameters: [],
                 sourceSymbol: owner,
             },
             () => undefined,

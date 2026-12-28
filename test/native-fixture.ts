@@ -38,6 +38,7 @@ import {
     type FeatureMacroReach,
 } from "../src/feature-macros.js";
 import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
     emitUpstreamGenerated,
     type UpstreamEmitOptions,
 } from "../src/upstream-lower.js";
@@ -1482,9 +1483,10 @@ export interface NativeFixtureOptions extends ExecutableRunOptions {
     prelude?: string;
     /** Generated files by path in the build's folder, its first include folder; a `.cpp` one is compiled. */
     files?: Readonly<Record<string, string>>;
-    /** Features whose upstream tree the build's folder gets, and the units of `upstream/src` it compiles. */
+    /** Features (and emit options beside the defaults) whose upstream tree the build's folder gets, and the units of `upstream/src` it compiles. */
     upstream?: {
         readonly features: readonly Feature[];
+        readonly options?: Partial<UpstreamEmitOptions>;
         readonly sources?: readonly string[];
     };
     /** Include folders and units beside the fixture's own, from the repository's root. */
@@ -1509,7 +1511,10 @@ export function runNativeFixture(
         options.files ?? {},
     );
     if (options.upstream)
-        emitUpstreamGenerated(output, [...options.upstream.features]);
+        emitUpstreamGenerated(output, [...options.upstream.features], {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            ...options.upstream.options,
+        });
     const executable = join(output, "check.exe");
     let source = `test/fixtures/${fixture}.cpp`;
     if (options.prelude !== undefined) {

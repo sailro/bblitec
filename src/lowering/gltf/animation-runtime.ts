@@ -1,9 +1,14 @@
 import ts from "typescript";
-import { sharedPinnedContext } from "../context.js";
+import type { LoweringContext } from "../context.js";
 import { lowerPinnedFunction } from "../pinned-function-lowerer.js";
 
 import type { GltfLoaderOptions } from "./loader.js";
 import { recordAt } from "../../compiler/record-access.js";
+
+export interface GltfAnimatedLight {
+    helper: string;
+    forward: string;
+}
 
 /**
  * An animated KHR_lights_punctual light, as the pin builds it: the light is
@@ -13,11 +18,9 @@ import { recordAt } from "../../compiler/record-access.js";
  * its direction is `writeWorldLightDirection` over that world. The helper and
  * the local forward come from the pin.
  */
-export function gltfAnimatedLightCpp(): {
-    helper: string;
-    forward: string;
-} {
-    const context = sharedPinnedContext();
+export function gltfAnimatedLightCpp(
+    context: LoweringContext,
+): GltfAnimatedLight {
     const helper = lowerPinnedFunction(
         context,
         "src/light/light-base.ts",
@@ -137,7 +140,7 @@ struct AnimationRuntime {
 ${options.nodeTransforms ? "" : "    std::vector<AnimatedNode> nodes;"}
     std::vector<SkinRuntime> skins;
     std::vector<AnimatedMeshBinding> meshes;
-${options.animationPointer ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
+${options.punctualLights && !options.nodeTransforms ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
 ${options.gltfCameras ? "    std::vector<AnimatedCameraBinding> camera_nodes;" : ""}
     std::function<void(std::size_t,double,bool)> evaluate_pose;
     std::function<void(std::size_t,double,bool)> tick_group;
@@ -187,7 +190,7 @@ Matrix gltf_animation_matrix(const GltfAnimationFloats& values,std::size_t index
 export function gltfAnimationPoseTransportCpp(
     options: GltfLoaderOptions,
     cameraRefresh: string,
-    light?: ReturnType<typeof gltfAnimatedLightCpp>,
+    light?: GltfAnimatedLight,
 ): string {
     // Under node transforms each record hangs under its node's scene node and
     // a channel writes that scene node, so the engine composes every world a
@@ -198,7 +201,7 @@ export function gltfAnimationPoseTransportCpp(
     const refresh = nodeTransforms
         ? ""
         : `
-        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || options.animationPointer ? ",&engine" : ""}]() {
+        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || light ? ",&engine" : ""}]() {
             for(auto& node:animation_runtime->nodes){node.computed=false;node.computing=false;}
             std::function<const Matrix&(std::size_t)> compute_animated_world=[&](std::size_t index)->const Matrix& {
                 auto& node=animation_runtime->nodes.at(index);
@@ -409,9 +412,9 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
         asset.set_clip_time=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).time=value;};
         asset.set_clip_loop=[animation_runtime](std::size_t index,bool value){animation_runtime->clips.at(index).loop=value;};
         asset.set_clip_speed_ratio=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).speed_ratio=value;};
-        asset.apply_clip_pose=[animation_runtime](std::size_t index,bool with_engine) {
+        asset.animation_go_to_frame=[animation_runtime](std::size_t index,double frame,bool with_engine) {
             auto& clip=animation_runtime->clips.at(index);
-            gltf_animation_go_to_frame(clip,clip.time*clip.frame_rate,clip.frame_rate,clip.speed_ratio,with_engine,
+            gltf_animation_go_to_frame(clip,frame,clip.frame_rate,clip.speed_ratio,with_engine,
                 clip.pose->requires_engine,true,[&](){${syncMask}},
                 [&](double time,bool active_engine){animation_runtime->evaluate_pose(index,time,active_engine);});
         };
@@ -424,7 +427,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
                 animation_runtime->tick_group(index,0,true);
             }
         };
-        asset.animation_tick=[animation_runtime,&engine](float delta_ms) {
+        asset.animation_tick=[animation_runtime,&engine](double delta_ms) {
             if(animation_runtime->paused)return;
             const auto& groups=engine.assets.at(animation_runtime->asset_index).animation_groups;
             for(std::size_t index=0;index<animation_runtime->clips.size();++index) {

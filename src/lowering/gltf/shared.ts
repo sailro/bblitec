@@ -2,7 +2,6 @@ import ts from "typescript";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
     findNodes,
-    nullishDefault,
     numericValue,
     topLevelFunctionDeclaration,
     unwrapExpression,
@@ -11,7 +10,7 @@ import {
 // The AST reads the leaves share with every other lowering come from the
 // context module; the leaves import them here beside the family's own
 // helpers.
-export { findNodes, unwrapExpression };
+export { unwrapExpression };
 
 export function refuseNode(
     symbol: string,
@@ -99,7 +98,7 @@ export function topLevelFunction(
 export const pinnedDoubleLiteral = (literal: ts.NumericLiteral): string =>
     doubleLiteral(Number(literal.text));
 
-export function refuseModule(symbol: string, reason: string): never {
+function refuseModule(symbol: string, reason: string): never {
     throw new Error(`Pinned ${symbol} ${reason}.`);
 }
 
@@ -165,6 +164,27 @@ export function featureMethod(
         );
     }
     return found[0]!;
+}
+
+/**
+ * `gltf_json_path` over a property chain of a JSON object, where `root` names
+ * the C++ object a pinned identifier holds.
+ */
+export function gltfJsonPath(
+    expression: ts.Expression,
+    root: (name: string) => string | undefined,
+): string | undefined {
+    const keys: string[] = [];
+    let node = unwrapExpression(expression);
+    while (ts.isPropertyAccessExpression(node)) {
+        keys.unshift(node.name.text);
+        node = unwrapExpression(node.expression);
+    }
+    const object =
+        keys.length && ts.isIdentifier(node) ? root(node.text) : undefined;
+    return object
+        ? `gltf_json_path(${object}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
+        : undefined;
 }
 
 function identifierText(expression: ts.Expression): string | undefined {
@@ -275,53 +295,4 @@ export function pinnedRootScaling(
     const lane = (index: number): number =>
         flip?.lane === index ? flip.sign : 1;
     return [lane(0), lane(1), lane(2)];
-}
-
-/**
- * Refuses unless `root` still reads every named property (as a property
- * access, a string literal, or a bare identifier — the spellings a JSON
- * walk uses). The anchor that keeps a lowered walk honest about the keys
- * it mirrors.
- */
-export function requirePropertyReads(
-    symbol: string,
-    root: ts.Node,
-    names: readonly string[],
-): void {
-    for (const name of names) {
-        const carried =
-            findNodes(
-                root,
-                (node): node is ts.Node =>
-                    ((ts.isPropertyAccessExpression(node) ||
-                        ts.isPropertyAccessChain(node)) &&
-                        node.name.text === name) ||
-                    (ts.isStringLiteral(node) && node.text === name) ||
-                    (ts.isIdentifier(node) && node.text === name),
-            ).length > 0;
-        if (!carried) {
-            refuseModule(symbol, `no longer reads the '${name}' property`);
-        }
-    }
-}
-
-/**
- * `<base>.<key> ?? <default>` → the key and the default expression.
- */
-export function coalescedPropertyDefault(
-    expression: ts.Expression,
-): { key: string; fallback: ts.Expression; read: ts.Expression } | undefined {
-    const split = nullishDefault(
-        expression,
-        ts.SyntaxKind.QuestionQuestionToken,
-    );
-    if (!split) return undefined;
-    const read = unwrapExpression(split.left);
-    if (
-        !ts.isPropertyAccessExpression(read) &&
-        !ts.isPropertyAccessChain(read)
-    ) {
-        return undefined;
-    }
-    return { key: read.name.text, fallback: split.right, read };
 }

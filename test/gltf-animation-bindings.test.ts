@@ -106,14 +106,10 @@ function fixture(firstMorph = false, bothSkinned = false) {
     };
 }
 
-test("source binding guards and ancestor exclusions follow actual constructed resources", async () => {
+test("source binding guards follow actual constructed resources", async () => {
     const input = fixture();
     const plan = (await gltfMeshPlan(input.document, input.bin))
         .animationBindings!;
-    assert.deepEqual(plan.nodeMeshes, [
-        { node: 1, meshes: [0] },
-        { node: 3, meshes: [1, 2] },
-    ]);
     assert.deepEqual(
         plan.skeletons.map((binding) => ({
             meshes: binding.meshes,
@@ -126,8 +122,6 @@ test("source binding guards and ancestor exclusions follow actual constructed re
         [],
         "a later morphed primitive does not pass the source first-primitive guard",
     );
-    assert.deepEqual(plan.excludedNodes, [2, 1, 0]);
-    assert.deepEqual(plan.nodeTargets, [0, 1, 2, 3]);
     const altered = (
         await gltfMeshPlan(
             input.document,
@@ -140,14 +134,6 @@ test("source binding guards and ancestor exclusions follow actual constructed re
         )
     ).animationBindings!;
     assert.deepEqual(altered.morphs, [{ meshes: [2], node: 3, count: 1 }]);
-    const exclusions = (
-        await gltfMeshPlan(
-            input.document,
-            input.bin,
-            doctoredContext(module, "p = findParent(parentMap, p);", "p = -1;"),
-        )
-    ).animationBindings!;
-    assert.deepEqual(exclusions.excludedNodes, [2, 1]);
     const absent = (
         await gltfMeshPlan({ ...input.document, animations: [] }, input.bin)
     ).animationBindings;
@@ -173,7 +159,6 @@ test("source replay ordinals resolve runtime identities independently of their o
             ),
         )
     ).animationBindings!;
-    assert.deepEqual(changed.nodeMeshes, original.nodeMeshes);
     assert.deepEqual(
         original.skeletons.map((binding) => binding.meshes),
         [[0], [1]],
@@ -305,7 +290,7 @@ test("packaged binding matrices preserve source Float32 products and refuse inva
         0,
     );
     assert.throws(
-        () => readAnimationBindings({ ...plan, nodeTargets: [99] }, 2, 4, 100),
+        () => readAnimationBindings({ ...plan, morphs: null }, 2, 4, 100),
         /animation targets/,
     );
     assert.throws(
@@ -441,8 +426,6 @@ void check(const nlohmann::json& input) {
     }
 ${consume}
     const auto& plan = input.at("plan");
-    assert(animation_bindings.excluded_nodes == plan.at("excludedNodes").get<std::vector<std::size_t>>());
-    assert(animation_bindings.node_targets == plan.at("nodeTargets").get<std::vector<std::size_t>>());
     for (std::size_t i = 0; i < plan.at("skeletons").size(); ++i) {
         const auto& expected = plan.at("skeletons")[i]; const auto& actual = animation_bindings.skeletons[i];
         const auto& resource = animation_runtime->source_skeletons.at(i);

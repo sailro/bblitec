@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
+import { gltfJsonPath } from "./shared.js";
 import type {
     PinnedBinding,
     PinnedNumericLowerer,
@@ -47,18 +48,8 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
             "Expected the five core material inputs.",
         );
     bindings.set(parameters[2]!, { cpp: "material_index", type: "index" });
-    const jsonPath = (expression: ts.Expression): string | undefined => {
-        const keys: string[] = [];
-        let node = context.unwrapExpression(expression);
-        while (ts.isPropertyAccessExpression(node)) {
-            keys.unshift(node.name.text);
-            node = context.unwrapExpression(node.expression);
-        }
-        const root = ts.isIdentifier(node) && objects.get(node.text);
-        return root && keys.length
-            ? `gltf_json_path(${root}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
-            : undefined;
-    };
+    const jsonPath = (expression: ts.Expression): string | undefined =>
+        gltfJsonPath(expression, (name) => objects.get(name));
     const value = (
         expression: ts.Expression,
         type: string,

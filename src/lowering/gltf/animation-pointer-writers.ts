@@ -5,6 +5,7 @@ import {
 } from "../../gltf-animation-pointers.js";
 import { LoweringContext } from "../context.js";
 import {
+    gltfMaterialBody,
     lowerGltfMaterialObjectFunction,
     type GltfMaterialFunction,
 } from "./material-object-lowerer.js";
@@ -51,7 +52,12 @@ export function lowerGltfAnimationPointerWriters(context: LoweringContext): {
                 : undefined;
         }
         const cpp = `gltf_animation_pointer_helper_${modules.indexOf(module)}_${name}`;
-        helpers.set(key, { module, name, cpp, declaration });
+        helpers.set(key, {
+            module,
+            name,
+            cpp,
+            ...gltfMaterialBody(context, declaration),
+        });
         for (const call of context.findNodes(
             declaration.body!,
             (node): node is ts.CallExpression => ts.isCallExpression(node),
@@ -108,28 +114,13 @@ export function lowerGltfAnimationPointerWriters(context: LoweringContext): {
                     closure.declaration,
                     "Ambiguous source pointer writer capture names.",
                 );
-            const body = closure.declaration.body;
-            const text =
-                `function ${cpp}(${names.join(", ")}): ${closure.kind === "lookup" ? "unknown" : "void"} ` +
-                (ts.isBlock(body)
-                    ? body.getText()
-                    : `{ return ${body.getText()}; }`);
-            const declaration = ts.createSourceFile(
-                module,
-                text,
-                ts.ScriptTarget.Latest,
-                true,
-            ).statements[0];
-            if (!declaration || !ts.isFunctionDeclaration(declaration))
-                context.contractError(
-                    body,
-                    "Expected a source pointer writer function.",
-                );
             const target: GltfMaterialFunction = {
                 module,
                 name: cpp,
                 cpp,
-                declaration,
+                ...gltfMaterialBody(context, closure.declaration),
+                parameters: names.map((name) => ({ name })),
+                returnsVoid: closure.kind === "writer",
                 sourceSymbol: `writer@${closure.declaration.getStart()}`,
                 ...(effects
                     ? {

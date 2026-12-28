@@ -57,7 +57,6 @@ function options(pure: boolean): UpstreamEmitOptions {
         animationPointerMaterials: false,
         transmission: false,
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
         punctualLights: false,
     };

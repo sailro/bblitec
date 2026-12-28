@@ -8,6 +8,7 @@ import {
     type PinnedBinding,
     PinnedNumericLowerer,
 } from "../pinned-numeric-lowerer.js";
+import { lowerGltfTopologicalOrder } from "./topological-order.js";
 
 const module = "src/skeleton/skeleton-pose.ts";
 
@@ -32,9 +33,6 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
     ])
         bind(name, `state.${name}`, "f32");
     bind("topoOrder", "state.topo_order", "f64-buffer");
-    bind("order", "order", "f64-buffer");
-    bind("visited", "visited", "u8");
-    bind("idx", "idx");
     for (const name of ["TRS_STRIDE", "T_OFF", "R_OFF", "S_OFF"])
         bind(name, context.doubleLiteral(context.pinnedNumber(file, name)));
     for (const name of [
@@ -75,8 +73,6 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
             )
         )
             return "skel.disposed";
-        if (context.expressionMatchesShape(node, "nodes[idx]!.parentIdx"))
-            return "state.nodes.at(static_cast<std::size_t>(idx)).parentIdx";
         if (ts.isElementAccessExpression(node)) {
             const array = [...indexed].find(([name]) =>
                 context.expressionMatchesShape(node.expression, name),
@@ -93,7 +89,6 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
     const scope: PinnedBodyScope = {
         bindings,
         calls: new Map([
-            ["visit", (args) => `visit(${args.join(", ")})`],
             [
                 "composeMat4IntoBuffer",
                 (args) => `compose_matrix(${args.join(", ")})`,
@@ -106,29 +101,6 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
         expression,
 
         statement(node, numeric, indent) {
-            if (ts.isFunctionDeclaration(node)) {
-                if (
-                    node.name?.text !== "visit" ||
-                    !node.body ||
-                    node.parameters.length !== 1
-                )
-                    context.contractError(
-                        node,
-                        "Expected source recursive topological traversal.",
-                    );
-                numeric.bindPorts(
-                    [["idx", { cpp: "idx", type: "scalar" }]],
-                    node.body,
-                );
-                return [
-                    `${indent}std::function<void(double)> visit = [&](double idx) {`,
-                    ...numeric.statements(
-                        node.body.statements,
-                        indent + "    ",
-                    ),
-                    `${indent}};`,
-                ];
-            }
             if (
                 ts.isVariableStatement(node) &&
                 node.declarationList.declarations.length === 1
@@ -137,16 +109,6 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const name = variable.name.text;
-                if (name === "order" || name === "visited") {
-                    context.assertExpressionShape(
-                        variable.initializer,
-                        name === "order" ? "new I32(n)" : "new U8(n)",
-                        "Topological scratch storage",
-                    );
-                    return [
-                        `${indent}std::vector<${name === "order" ? "double" : "std::uint8_t"}> ${name}(static_cast<std::size_t>(n));`,
-                    ];
-                }
                 if (
                     ["n", "node", "skel"].includes(name) &&
                     ts.isElementAccessExpression(
@@ -343,12 +305,9 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
     const rootValues = root.arguments[0].elements.map((node) =>
         context.floatLiteral(context.numericValue(node, file)),
     );
-    return `// ${context.provenance(module, "computeTopoOrder")}
-template<class State> std::vector<double> gltf_skeleton_topological_order(State& state) {
-${lower("computeTopoOrder")}
-}
+    return `${lowerGltfTopologicalOrder(context, module, "gltf_skeleton_topological_order")}
 template<class State> void gltf_initialize_skeleton_pose(State& state) {
-    state.topo_order = gltf_skeleton_topological_order(state);
+    state.topo_order = gltf_skeleton_topological_order(state.nodes);
     double size;
     ${allocation("currentTRS")} state.currentTRS.resize(static_cast<std::size_t>(size));
     ${allocation("localMat")} state.localMat.resize(static_cast<std::size_t>(size));

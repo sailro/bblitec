@@ -43,6 +43,7 @@ import { lowerGltfGaussianSplatSetup } from "./gaussian-splat-setup.js";
 import { lowerRootedWorldCpp } from "./matrix-leaves.js";
 import { pinnedRootScaling } from "./shared.js";
 import { gltfMatrixReaderCpp } from "./local-matrix.js";
+import { gltfAnimatedLightCpp } from "./animation-runtime.js";
 import { lowerBoneControl } from "./bone-control.js";
 import { gltfCamerasCpp } from "./cameras.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
@@ -110,6 +111,8 @@ export interface GltfLoaderOptions {
      */
     interactivity?: boolean;
     animationPointer?: boolean;
+    /** An asset registers punctual lights, which follow their nodes as a clip moves them. */
+    punctualLights?: boolean;
     animationPointerMaterials?: boolean;
     /**
      * Any reached asset carries images the packager transcoded to a KTX1
@@ -286,6 +289,13 @@ ${body}
 
     /** Source loader bodies and their native storage adapters. */
     public lowerLoaderAdapter(options: GltfLoaderOptions = {}): LoweredSource {
+        const { result, cited } = this.context.citing(() =>
+            this.loaderAdapter(options),
+        );
+        return { ...result, cited };
+    }
+
+    private loaderAdapter(options: GltfLoaderOptions): LoweredSource {
         // The loader keeps each primitive's lanes as the file stores them:
         // `buildTightGltfMesh` uploads the source positions, normals and
         // tangents untransformed, and the node world reaches the vertex stage
@@ -570,6 +580,10 @@ ${body}
                     gltfCameraPoseRefresh: gltfCameras.poseRefresh,
                     boneControlLoading: boneControl.loading,
                     boneControlEntryPoints: boneControl.entryPoints,
+                    animatedLight:
+                        options.punctualLights && !options.nodeTransforms
+                            ? gltfAnimatedLightCpp(this.context)
+                            : undefined,
                 },
                 options,
             ),

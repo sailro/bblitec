@@ -2,7 +2,10 @@ import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
-import { lowerGltfMaterialObjectFunction } from "./material-object-lowerer.js";
+import {
+    gltfMaterialBody,
+    lowerGltfMaterialObjectFunction,
+} from "./material-object-lowerer.js";
 import { gpuSamplerDescriptorMembers } from "../gpu-schema.js";
 import { pinnedSamplerKey } from "../sampler-pool.js";
 
@@ -17,7 +20,7 @@ function lowerSamplerKey(context: LoweringContext): string {
             name: "samplerKey",
             sourceSymbol: "getOrCreateSampler",
             cpp: "gltf_source_sampler_key",
-            declaration: pinnedSamplerKey(context).keyFunction,
+            ...gltfMaterialBody(context, pinnedSamplerKey(context).keyFunction),
         },
         () => undefined,
     );
@@ -195,8 +198,10 @@ export function lowerGltfSamplers(context: LoweringContext): string {
                 module,
                 name,
                 cpp,
-                declaration: context.functionDeclaration(module, name)
-                    .declaration,
+                ...gltfMaterialBody(
+                    context,
+                    context.functionDeclaration(module, name).declaration,
+                ),
             },
             () => undefined,
         );

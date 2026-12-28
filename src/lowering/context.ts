@@ -41,6 +41,13 @@ export interface LoweredSource {
     source: string;
     modulePath: string;
     symbolName: string;
+    /** Every pinned symbol the source cites, when it holds more than one. */
+    cited?: readonly PinnedSymbol[];
+}
+
+export interface PinnedSymbol {
+    modulePath: string;
+    symbolName: string;
 }
 
 /** The statement kinds a restated pinned body's inventory names. */
@@ -449,11 +456,32 @@ export class LoweringContext {
         };
     }
 
+    private readonly citations = new Set<Map<string, PinnedSymbol>>();
+
+    /** `lower`'s result, with the pinned symbols its provenance comments cite. */
+    public citing<Result>(lower: () => Result): {
+        result: Result;
+        cited: PinnedSymbol[];
+    } {
+        const cited = new Map<string, PinnedSymbol>();
+        this.citations.add(cited);
+        try {
+            return { result: lower(), cited: [...cited.values()] };
+        } finally {
+            this.citations.delete(cited);
+        }
+    }
+
     public provenance(
         modulePath: string,
         symbolName: string,
         extra?: string,
     ): string {
+        for (const cited of this.citations)
+            cited.set(`${modulePath}#${symbolName}`, {
+                modulePath,
+                symbolName,
+            });
         const base =
             `${pinnedProvenanceLead}${this.store.pin.package}@${this.store.pin.version} ` +
             `(${this.store.pin.sourceVersion}) ${modulePath}#${symbolName}`;

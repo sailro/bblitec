@@ -7,6 +7,7 @@ import { lowerGltfAnimationEvaluator } from "../src/lowering/gltf/animation-eval
 import { lowerGltfAnimationMask } from "../src/lowering/gltf/animation-mask.js";
 import { lowerGltfAnimationPlayback } from "../src/lowering/gltf/animation-playback.js";
 import { lowerGltfWeightedAnimationRuntime } from "../src/lowering/gltf/weighted-animation-runtime.js";
+import { doctoredContext } from "./doctored-store.js";
 import { lowerGltfWeightedAnimationPasses } from "../src/lowering/gltf/weighted-animation-passes.js";
 
 test("emits a group's speed-ratio and mask writers only when reached", () => {
@@ -26,6 +27,23 @@ test("emits a group's speed-ratio and mask writers only when reached", () => {
     assert.match(
         reached.source,
         /asset\.set_clip_mask\(record\.clip, names, include\)/,
+    );
+});
+
+test("an equivalent rewrite of the pin's mask membership still lowers", () => {
+    const context = doctoredContext(
+        "src/animation/animation-group-mask.ts",
+        "return (mask.names.indexOf(name) !== -1) === (mask.mode === AnimationGroupMaskMode.Include);",
+        "return (mask.mode === AnimationGroupMaskMode.Include) === (mask.names.indexOf(name) !== -1);",
+    );
+    assert.match(
+        new AnimationLowerer(context).lowerGroupOperations({ groupMask: true })
+            .source,
+        /void set_animation_mask\(/,
+    );
+    assert.match(
+        lowerGltfAnimationMask(context),
+        /return \(?\(?mask->mode == [\d.]+\)? == /,
     );
 });
 
@@ -95,4 +113,50 @@ test("the weighted mixer uses source channels and global manager membership", ()
     );
     const plain = lowerer.lowerLoaderAdapter();
     assert.doesNotMatch(plain.source, /gltf_update_weighted_animation_passes/);
+});
+
+test("the loader cites exactly the pinned symbols its source comments name", () => {
+    const context = new LoweringContext();
+    const loader = (
+        options: Parameters<GltfLowerer["lowerLoaderAdapter"]>[0],
+    ): string[] => {
+        const { source, cited } = new GltfLowerer(context).lowerLoaderAdapter(
+            options,
+        );
+        const symbols = cited!.map(
+            ({ modulePath, symbolName }) => `${modulePath}#${symbolName}`,
+        );
+        for (const { modulePath, symbolName } of cited!)
+            assert.ok(
+                source.includes(
+                    context
+                        .provenance(modulePath, symbolName)
+                        .replace(/\.$/, ""),
+                ),
+                `${modulePath}#${symbolName} is cited by no comment`,
+            );
+        const lead = context.provenance("", "").split(" #")[0]!;
+        for (const [, comment] of source.matchAll(/\/\/ (Generated from .*)/g))
+            assert.ok(
+                symbols.some((symbol) =>
+                    comment!.startsWith(`${lead} ${symbol}`),
+                ),
+                `'${comment}' is not cited`,
+            );
+        return symbols;
+    };
+    const mask = "src/animation/animation-group-mask.ts#resolveAnimationMask";
+    assert.ok(!loader({}).includes(mask));
+    assert.ok(
+        loader({
+            animationBlending: true,
+            animationMask: true,
+            animationPointer: true,
+            animationPointerMaterials: true,
+            boneControl: true,
+            materialVariants: true,
+            punctualLights: true,
+            vat: true,
+        }).includes(mask),
+    );
 });

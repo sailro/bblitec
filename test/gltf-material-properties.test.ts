@@ -130,6 +130,27 @@ test("animated base-color target groups refuse uses beyond captured membership",
     );
 });
 
+test("a refusal inside a selected loader fragment names its pinned line", () => {
+    for (const [module, needle] of [
+        ["src/loader-gltf/load-gltf.ts", "maxAnisotropy: 4"],
+        ["src/loader-gltf/gltf-variants.ts", "maxAnisotropy: 4"],
+        ["src/loader-gltf/gltf-feature-registry.ts", "j.extensionsUsed?."],
+    ] as const) {
+        const unsupported = needle.startsWith("j")
+            ? "new Map(j).extensionsUsed?."
+            : "maxAnisotropy: new Map(4)";
+        const context = doctoredContext(module, needle, unsupported);
+        const text = context.sourceFile(module).text;
+        const line = text
+            .slice(0, text.indexOf(unsupported))
+            .split("\n").length;
+        assert.throws(
+            () => lowerGltfMaterialProperties(context),
+            (error: Error) => error.message.includes(`${module}:${line}:`),
+        );
+    }
+});
+
 function reversedMaterialRegistry(): LoweringContext {
     const module = "src/loader-gltf/gltf-feature-registry.ts";
     const source = new LoweringContext().sourceFile(module).getFullText();
@@ -234,10 +255,24 @@ function executableFunctions(
                     .runGltfMaterialFeatures!(...args),
         },
     };
+    const printer = ts.createPrinter();
     for (const target of functions) {
-        const source = ts.isMethodDeclaration(target.declaration)
-            ? `const selected = { ${target.declaration.getText()} }; exports.selected = selected.${target.name};`
-            : `${target.declaration.getText()}\nexports.selected = ${target.name};`;
+        const body = target.statements
+            .map((statement) =>
+                printer.printNode(
+                    ts.EmitHint.Unspecified,
+                    statement,
+                    target.file,
+                ),
+            )
+            .join("\n");
+        const parameters = target.parameters.map(
+            ({ name, optional }) => `${name}${optional ? "?" : ""}: any`,
+        );
+        const async = target.statements.some((statement) =>
+            new LoweringContext().hasNode(statement, ts.isAwaitExpression),
+        );
+        const source = `exports.selected = ${async ? "async " : ""}function (${parameters.join(", ")}) { ${body} };`;
         const file = ts.createSourceFile(
             target.module,
             source,

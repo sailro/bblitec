@@ -335,6 +335,8 @@ interface SourceTerminal extends ReturnType<
 > {
     clips: SourceClip[];
     nodes: SourceNodeRest[];
+    nodeTargets: readonly (object | undefined)[];
+    excludedNodeIndices: Set<number>;
     pointerChannelCount: number;
 }
 export interface SourceParse {

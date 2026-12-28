@@ -637,21 +637,17 @@ export interface UpstreamEmitOptions {
     volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     lightCookieBlitWgsl?: string;
     /**
-     * Whether a layer or system draws with the stock program. A scene whose
-     * every one opts into a custom shader never loads it, so it is not
-     * composed here either.
-     */
-    /**
-     * Whether a layer or system SCENE CODE built draws with the stock
-     * program. The node-particle bridges answer for their own layers, which
-     * this emitter derives from the pin's pass table.
-     */
-    /**
      * Whether scene code built a standalone SpriteRenderer. Optional only for
      * older programmatic emitter callers; the compiler/CLI always supplies it.
      */
     pureSpriteVertex?: boolean;
+    /**
+     * Whether a sprite layer scene code built draws with the stock program,
+     * which is composed only then. The node-particle bridges answer for their
+     * own layers, which this emitter derives from the pin's pass table.
+     */
     plainSpriteLayer: boolean;
+    /** `plainSpriteLayer` for the billboard systems. */
     plainBillboardSystem: boolean;
 
     animationPointer: boolean;
@@ -663,14 +659,12 @@ export interface UpstreamEmitOptions {
      */
     transmission: boolean;
     standardLightLists: boolean;
-    imageBasedLighting: boolean;
     gpuInstancing: boolean;
     punctualLights: boolean;
     /**
      * The pin's own composed PBR variants. Emitted into the deployed shader
      * directory so the offline path compiles them for SDL_GPU and Dawn reads
-     * them at startup, which is what the transcribed per-scene fragment is
-     * being replaced with.
+     * them at startup.
      */
     pinnedVariants?: readonly PinnedVariantManifestEntry[];
     /**
@@ -1021,7 +1015,6 @@ class GeneratedSourceWriter {
     private readonly units = new Map<string, string[]>();
     private readonly variantHeaders: string[] = [];
     private readonly variantDefinitions: string[] = [];
-    /** Native sources this run wrote, checked against the reached table. */
     /** The generated-source table's answer for the feature set `emit` runs. */
     private reachedSources: ReadonlySet<string> = new Set();
 
@@ -2472,10 +2465,14 @@ ${lowerThinInstanceSync(context)}
         if (relativeHeader && lowered.header) {
             this.tree.write(relativeHeader, lowered.header);
         }
-        generated.push({
-            modulePath: lowered.modulePath,
-            symbolName: lowered.symbolName,
-        });
+        generated.push(
+            ...(lowered.cited ?? [
+                {
+                    modulePath: lowered.modulePath,
+                    symbolName: lowered.symbolName,
+                },
+            ]),
+        );
     }
 
     /** Whether the generated-source table reaches one unit. */
@@ -2767,6 +2764,7 @@ ${lowerThinInstanceSync(context)}
                     nodeVisibility: options.gltfNodeVisibility,
                     interactivity: options.gltfInteractivity ?? false,
                     animationPointer: options.animationPointer,
+                    punctualLights: options.punctualLights,
                     animationPointerMaterials:
                         options.animationPointerMaterials,
                     materialVariants: features.includes("loader:gltf-variants"),
@@ -2779,122 +2777,6 @@ ${lowerThinInstanceSync(context)}
                         : {}),
                 }),
                 generated,
-            );
-            generated.push({
-                modulePath: "src/loader-gltf/gltf-sampler-desc.ts",
-                symbolName: "gltfTexSamplerDesc",
-            });
-            generated.push(
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "normalizeQuat4",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "quatSlerp",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "evaluateSampler",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-quantization.ts",
-                    symbolName: "readComponent",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-color-normalize.ts",
-                    symbolName: "normalizeColorToVec4",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "polynomialToPreScaledHarmonics",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-dielectric.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-iridescence.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/math/multiply-mat4-into-buffer.ts",
-                    symbolName: "multiplyMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/math/compose-mat4-into-buffer.ts",
-                    symbolName: "composeMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "GLTF_ROOT",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "irradianceCoefficientsToPolynomial",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "envYawFromQuaternion",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "generateBrdfLut",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-feature-lights-punctual.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/light/spot-light.ts",
-                    symbolName: "createSpotLight",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "computeNodeWorldMatrix",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-material.ts",
-                    symbolName: "assembleMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-pbr-builder.ts",
-                    symbolName:
-                        "uploadBaseColorFactorTexture,uploadOrmFactorTexture",
-                },
-                {
-                    modulePath: "src/math/color.ts",
-                    symbolName: "linearToSrgbByte",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-uv-transform.ts",
-                    symbolName: "wrapTexture",
-                },
-                {
-                    modulePath:
-                        "src/material/pbr/fragments/uv-transform-fragment.ts",
-                    symbolName: "writeOne",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-clearcoat.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-sheen.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-emissive-strength.ts",
-                    symbolName: "applyMaterial",
-                },
             );
         }
         if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
@@ -4712,7 +4594,6 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     animationPointerMaterials: false,
     transmission: false,
     standardLightLists: false,
-    imageBasedLighting: false,
     gpuInstancing: false,
     punctualLights: false,
 };

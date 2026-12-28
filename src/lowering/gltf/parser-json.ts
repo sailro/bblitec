@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
+import { gltfJsonPath } from "./shared.js";
 
 /** JSON storage bridges and the pin's alternate texture-source selection. */
 export function lowerGltfParserJson(context: LoweringContext): string {
@@ -19,19 +20,10 @@ export function lowerGltfParserJson(context: LoweringContext): string {
             declaration,
             "Expected the glTF texture parameter.",
         );
-    const path = (expression: ts.Expression): string | undefined => {
-        const keys: string[] = [];
-        let node = context.unwrapExpression(expression);
-        while (ts.isPropertyAccessExpression(node)) {
-            keys.unshift(node.name.text);
-            node = context.unwrapExpression(node.expression);
-        }
-        return keys.length &&
-            ts.isIdentifier(node) &&
-            node.text === parameter.text
-            ? `gltf_json_path(texture, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
-            : undefined;
-    };
+    const path = (expression: ts.Expression): string | undefined =>
+        gltfJsonPath(expression, (name) =>
+            name === parameter.text ? "texture" : undefined,
+        );
     const body = lowerPinnedBody(file, declaration.body!.statements, {
         bindings: new Map(),
         calls: new Map(),

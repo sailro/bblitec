@@ -5017,6 +5017,8 @@ struct BoneRecord {
 struct SkeletonRecord {
     std::uint32_t asset = invalid_handle;
     std::vector<BoneHandle> bones;
+    /** `Skeleton._byName`: the bone each name answers. */
+    std::unordered_map<std::string, BoneHandle> bones_by_name;
 };
 
 /**
@@ -5119,7 +5121,7 @@ struct AssetRecord {
     Color4 clear_color{};
     bool has_camera = false;
     bool has_clear_color = false;
-    std::function<void(float)> animation_tick;
+    std::function<void(double)> animation_tick;
     std::function<void(double)> animation_seek;
     std::shared_ptr<GltfAnimationRuntimeState> source_animation;
     std::function<void(std::size_t, double, bool)> animation_tick_group;
@@ -5175,11 +5177,11 @@ struct AssetRecord {
     /** Sets one clip's currentTime in seconds. */
     std::function<void(std::size_t, double)> set_clip_time;
     /**
-     * Applies one clip at its stored time. The boolean is the pin's own
-     * `engine` argument to `goToFrame`: without it a stopped glTF group's
-     * controller is not ticked, with it the pose lands anyway.
+     * The pin's `goToFrame` on one clip: the frame, and whether the caller
+     * passed `engine`. Without it a stopped glTF group's controller is not
+     * ticked, with it the pose lands anyway.
      */
-    std::function<void(std::size_t, bool)> apply_clip_pose;
+    std::function<void(std::size_t, double, bool)> animation_go_to_frame;
     /** VAT binding lookup over the group's shared glTF skeleton bindings. */
     std::function<bool(MeshHandle)> animation_has_skeleton;
     /** Source goToFrameCpu, which seeks without publishing GPU palettes. */
@@ -5191,9 +5193,8 @@ struct AssetRecord {
     /** Sets one clip's speedRatio, which its own advance scales by. */
     std::function<void(std::size_t, double)> set_clip_speed_ratio;
     /**
-     * Resolves one clip's AnimationGroupMask against the asset's node names
-     * and stores the skip flags the channel walk reads (the pin's own
-     * resolveAnimationMask).
+     * Stores one clip's AnimationGroupMask, which its controller resolves
+     * against the asset's node names at its next tick.
      */
     std::function<void(std::size_t, const std::vector<std::string>&, bool)> set_clip_mask;
     // Marks one clip additive at its reference time (the pin's
