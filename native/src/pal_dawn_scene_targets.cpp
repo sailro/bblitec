@@ -681,45 +681,18 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
     pass_descriptor.colorAttachments = &color_attachment;
     pass_descriptor.depthStencilAttachment = &depth_attachment;
     DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
-    WGPURenderPipeline bound_pipeline = nullptr;
-    for (int sided_mode = 0; sided_mode < 2; ++sided_mode) {
-        std::uint32_t cluster_id_base = 1;
-        for (std::size_t mesh_index = 0;
-             mesh_index < state.meshes.size() && mesh_index < render_plan.size(); ++mesh_index) {
-            DawnMesh& mesh = state.meshes[mesh_index];
-            const ClusterRange cluster = advance_cluster_range(mesh.index_count, cluster_id_base);
-
-            const std::uint32_t current_cluster_base = cluster.id_start;
-            const upstream::RenderItem& item = render_plan[mesh_index];
-            const MaterialRecord* material = handle_find(engine.materials, item.material);
-            const DiagnosticPipeline culling = diagnostic_pipeline(item);
-            if ((culling == DiagnosticPipeline::double_sided) != (sided_mode == 1))
-                continue;
-            if (pipelines[static_cast<std::size_t>(culling)] != bound_pipeline) {
-                bound_pipeline = pipelines[static_cast<std::size_t>(culling)];
-                wgpuRenderPassEncoderSetPipeline(pass, bound_pipeline);
-            }
-
-            const std::array<float, 4> alpha_options = diagnostic_alpha_options(item, material);
-            WGPUBufferDescriptor uniform_descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
-            uniform_descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-            uniform_descriptor.size = 32;
-            DawnBuffer uniform_buffer{wgpuDeviceCreateBuffer(state.device, &uniform_descriptor)};
-            if (cluster_ids) {
-                const DiagnosticClusterUniforms uniforms =
-                    diagnostic_cluster_uniforms(current_cluster_base, alpha_options);
-                DawnGpuDevice{state.queue}.write_buffer(uniform_buffer, 0, &uniforms,
-                                                        sizeof(uniforms));
-            } else {
-                const DiagnosticIdUniforms uniforms = diagnostic_id_uniforms(
-                    static_cast<std::uint32_t>(mesh_index + 1), alpha_options);
-                DawnGpuDevice{state.queue}.write_buffer(uniform_buffer, 0, &uniforms,
-                                                        sizeof(uniforms));
-            }
+    for_each_diagnostic_draw(
+        engine, state.meshes, render_plan, cluster_ids, [&](const DiagnosticDraw& draw) {
+            DawnMesh& mesh = state.meshes[draw.mesh_index];
+            if (draw.bind)
+                wgpuRenderPassEncoderSetPipeline(pass,
+                                                 pipelines[static_cast<std::size_t>(*draw.bind)]);
+            DawnBuffer uniform_buffer{create_buffer(state, WGPUBufferUsage_Uniform,
+                                                    draw.uniforms.data(), draw.uniforms.size())};
             WGPUBindGroupEntry uniform_entry = WGPU_BIND_GROUP_ENTRY_INIT;
             uniform_entry.binding = 0;
             uniform_entry.buffer = uniform_buffer;
-            uniform_entry.size = 32;
+            uniform_entry.size = draw.uniforms.size();
             WGPUBindGroupDescriptor group_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             group_descriptor.layout = diagnostic_group_layout(state, 3);
             group_descriptor.entryCount = 1;
@@ -733,7 +706,7 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
             transient_buffers.push_back(std::move(uniform_buffer));
             transient_groups.push_back(std::move(uniform_group));
 #if BBLITE_GPU_DEFORMATION
-            const MeshRecord& record = handle_at(engine.meshes, item.mesh);
+            const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
             const std::array<float, 16> identity_bone{
                 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
                 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
@@ -793,8 +766,7 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
 #else
                                      1, nullptr);
 #endif
-        }
-    }
+        });
     wgpuRenderPassEncoderEnd(pass);
     pass.reset();
     DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -181,6 +182,65 @@ bool material_slot_srgb(const TextureData* texture, upstream::MaterialTextureFal
 std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFallback rule,
                                                    const MaterialRecord* material,
                                                    bool standard_material);
+
+/** What one generated texture slot of a composed PBR or Standard material uploads. */
+struct ComposedMaterialTexture {
+    const upstream::MaterialTextureSlot& row;
+    /** The material's texture, or null for a slot it leaves to the fallback texel. */
+    const TextureData* texture = nullptr;
+    bool srgb = false;
+    std::array<std::uint8_t, 4> fallback{};
+
+    /** The texture's image, empty for the fallback texel. */
+    [[nodiscard]] const TextureData& image() const {
+        static const TextureData empty{};
+        return texture ? *texture : empty;
+    }
+};
+
+/** Visits each generated texture slot of `material`, which may be null, in table order. */
+template <class Visit>
+void for_each_material_texture(const MaterialRecord* material, bool standard_material,
+                               Visit&& visit) {
+    for (const upstream::MaterialTextureSlot& row : upstream::material_texture_slots) {
+        if (row.slot == upstream::material_texture_no_slot)
+            continue;
+        const TextureData* const texture =
+            material ? material_slot_texture(*material, row.source, standard_material) : nullptr;
+        visit(ComposedMaterialTexture{
+            row, texture, material_slot_srgb(texture, row.fallback, material, standard_material),
+            material_slot_fallback(row.fallback, material, standard_material)});
+    }
+}
+
+/**
+ * The composed texture set of `item`'s material as it was built, with one more
+ * user: `make()` creates it and `fill(set, texture)` uploads each slot on its
+ * first use. Meshes that share a material share its set.
+ */
+template <class Shared, class Make, class Fill>
+Shared* retain_composed_material_textures(std::vector<std::unique_ptr<Shared>>& cache,
+                                          const upstream::RenderItem& item,
+                                          const MaterialRecord* material, bool standard_material,
+                                          Make&& make, Fill&& fill) {
+    return retain_shared_user(
+        cache,
+        [&](const Shared& shared) {
+            return shared.material == item.material &&
+                   shared.material_build == item.material_build &&
+                   shared.standard_material == standard_material;
+        },
+        [&] {
+            std::unique_ptr<Shared> created = make();
+            created->material = item.material;
+            created->material_build = item.material_build;
+            created->standard_material = standard_material;
+            for_each_material_texture(
+                material, standard_material,
+                [&](const ComposedMaterialTexture& texture) { fill(*created, texture); });
+            return created;
+        });
+}
 
 /**
  * The table row serving one of the pin's own binding names, or nullptr.

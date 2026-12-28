@@ -265,6 +265,21 @@ shader_draw_textures(const std::vector<std::unique_ptr<SharedTextures>>& cache,
 }
 
 /**
+ * The entry of `cache` that `matches`, else the one `create()` uploads, with one
+ * more user ({@link release_shared_user}). An upload that throws adds no entry.
+ */
+template <typename Shared, typename Matches, typename Create>
+inline Shared* retain_shared_user(std::vector<std::unique_ptr<Shared>>& cache,
+                                  const Matches& matches, const Create& create) {
+    auto found = std::find_if(cache.begin(), cache.end(),
+                              [&](const auto& entry) { return matches(*entry); });
+    if (found == cache.end())
+        found = cache.insert(cache.end(), create());
+    ++(*found)->users;
+    return found->get();
+}
+
+/**
  * Drops one mesh's reference to a backend-owned shared cache entry. It runs
  * on the noexcept mesh-release paths, so an underflow -- a broken ownership
  * count -- ends the process naming itself instead of throwing.

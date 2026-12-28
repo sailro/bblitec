@@ -554,36 +554,16 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
     depth_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &target, 1, &depth_target)};
     const auto& pipelines = cluster_ids ? state.cluster_pipelines : state.id_pipelines;
-    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-    for (int sided_mode = 0; sided_mode < 2; ++sided_mode) {
-        std::uint32_t cluster_id_base = 1;
-        for (std::size_t mesh_index = 0;
-             mesh_index < state.meshes.size() && mesh_index < render_plan.size(); ++mesh_index) {
-            const GpuMesh& mesh = state.meshes[mesh_index];
-            const ClusterRange cluster = advance_cluster_range(mesh.index_count, cluster_id_base);
-            const std::uint32_t current_cluster_base = cluster.id_start;
-            const upstream::RenderItem& item = render_plan[mesh_index];
-            const MaterialRecord* material = handle_find(engine.materials, item.material);
-            const DiagnosticPipeline culling = diagnostic_pipeline(item);
-            if ((culling == DiagnosticPipeline::double_sided) != (sided_mode == 1))
-                continue;
-            if (pipelines[static_cast<std::size_t>(culling)] != bound_pipeline) {
-                bound_pipeline = pipelines[static_cast<std::size_t>(culling)];
-                SDL_BindGPUGraphicsPipeline(pass, bound_pipeline);
-            }
+    for_each_diagnostic_draw(
+        engine, state.meshes, render_plan, cluster_ids, [&](const DiagnosticDraw& draw) {
+            const GpuMesh& mesh = state.meshes[draw.mesh_index];
+            if (draw.bind)
+                SDL_BindGPUGraphicsPipeline(pass, pipelines[static_cast<std::size_t>(*draw.bind)]);
+            SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, draw.uniforms.data(),
+                                                       draw.uniforms.size());
 
-            const std::array<float, 4> alpha_options = diagnostic_alpha_options(item, material);
-            if (cluster_ids) {
-                const DiagnosticClusterUniforms uniforms =
-                    diagnostic_cluster_uniforms(current_cluster_base, alpha_options);
-                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &uniforms, sizeof(uniforms));
-            } else {
-                const DiagnosticIdUniforms uniforms = diagnostic_id_uniforms(
-                    static_cast<std::uint32_t>(mesh_index + 1), alpha_options);
-                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &uniforms, sizeof(uniforms));
-            }
-
-            push_mesh_stage_blocks(command, scene, engine, handle_at(engine.meshes, item.mesh));
+            push_mesh_stage_blocks(command, scene, engine,
+                                   handle_at(engine.meshes, draw.item.mesh));
             const SDL_GPUBufferBinding index_binding{mesh.indices, 0};
             const SDL_GPUTextureSamplerBinding texture_binding{
                 mesh.base_color,
@@ -598,13 +578,13 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
 #if BBLITE_GPU_DEFORMATION
 #if BBLITE_GPU_MORPH_STORAGE
             const std::array<SDL_GPUBuffer*, 3> storage{
-                diagnostic_bone_buffers[mesh_index],
+                diagnostic_bone_buffers[draw.mesh_index],
                 mesh.morph_deltas,
                 mesh.morph_weights,
             };
 #else
             const std::array<SDL_GPUBuffer*, 1> storage{
-                diagnostic_bone_buffers[mesh_index],
+                diagnostic_bone_buffers[draw.mesh_index],
             };
 #endif
             SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
@@ -615,8 +595,7 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
             encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                         mesh.indirect_args ? 0u : mesh.instance_count(),
                                         mesh.indirect_args);
-        }
-    }
+        });
     pass.end();
     save_texture_png(state.device, command, color, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, width,
                      height, path);

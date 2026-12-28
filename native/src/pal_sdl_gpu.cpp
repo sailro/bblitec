@@ -252,9 +252,7 @@ void bind_shader_material_resources(GpuState& state, SDL_GPURenderPass* pass, co
         use_no_discard && upstream::shader_variant_info(shader_variant).has_no_discard_variant;
     const std::uint32_t resource_variant_key =
         shader_variant | (effective_no_discard ? 0x80000000u : 0u) | (staged ? 0x40000000u : 0u);
-    const void* textures_key = mesh.shared_shader_textures
-                                   ? static_cast<const void*>(mesh.shared_shader_textures)
-                                   : static_cast<const void*>(&mesh.shader_textures);
+    const void* const textures_key = mesh.shared_shader_textures;
     if (state.pass_uniforms.matches_shader_resources(material_handle, resource_variant_key,
                                                      textures_key))
         return;

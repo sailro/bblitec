@@ -443,9 +443,8 @@ struct GpuMeshResources {
     SDL_GPUSampler* parallax_height_sampler = nullptr;
 #endif
     // A shader material's own sampler slots, bound as fragment samplers
-    // 0..n in the order its `samplers` option declared them. Empty for
-    // every other material family.
-    std::vector<SDL_GPUTextureSamplerBinding> shader_textures;
+    // 0..n in the order its `samplers` option declared them, or a node
+    // graph's images. Shared per material; null for every other family.
     SharedShaderMaterialTextures* shared_shader_textures = nullptr;
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     // The textures this mesh's material plugins bound, in the order the
@@ -550,10 +549,12 @@ struct SharedComposedMaterialTextures : SdlSampledTextures {
     std::size_t users = 0;
 };
 
-[[nodiscard]] inline const std::vector<SDL_GPUTextureSamplerBinding>&
+/** The caller-owned textures of a mesh's shader or node material; none for other families. */
+[[nodiscard]] inline std::span<const SDL_GPUTextureSamplerBinding>
 mesh_shader_textures(const GpuMesh& mesh) {
-    return mesh.shared_shader_textures ? mesh.shared_shader_textures->bindings
-                                       : mesh.shader_textures;
+    if (!mesh.shared_shader_textures)
+        return {};
+    return mesh.shared_shader_textures->bindings;
 }
 
 /**
@@ -1236,7 +1237,7 @@ struct GpuState : SdlGpuDevice {
                 SDL_ReleaseGPUBuffer(device, grid);
         }
     };
-    std::unordered_map<const LocalCubemapRecord*, std::unique_ptr<LocalCubemap>> local_cubemaps;
+    std::vector<std::unique_ptr<LocalCubemap>> local_cubemaps;
 #endif
 #if BBLITE_HAS_TEXT
     std::unique_ptr<SdlTextRenderer> text;

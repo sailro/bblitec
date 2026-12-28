@@ -648,50 +648,24 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
     mesh.views.fill(state.white_view);
     mesh.samplers.fill(state.default_sampler);
     if (composed_material) {
-        const auto shared_it =
-            std::find_if(state.shared_composed_material_textures.begin(),
-                         state.shared_composed_material_textures.end(), [&](const auto& candidate) {
-                             return candidate->material.value == item.material.value &&
-                                    candidate->material_build == item.material_build &&
-                                    candidate->standard_material == standard_material;
-                         });
-        if (shared_it == state.shared_composed_material_textures.end()) {
-            auto created = std::make_unique<DawnSharedComposedMaterialTextures>();
-            created->material = item.material;
-            created->material_build = item.material_build;
-            created->standard_material = standard_material;
-            state.shared_composed_material_textures.push_back(std::move(created));
-            mesh.shared_composed_textures = state.shared_composed_material_textures.back().get();
-            ++mesh.shared_composed_textures->users;
-            for (const upstream::MaterialTextureSlot& slot_row : upstream::material_texture_slots) {
-                if (slot_row.slot == upstream::material_texture_no_slot) {
-                    continue;
-                }
-                const TextureData* slot_data =
-                    material ? material_slot_texture(*material, slot_row.source, standard_material)
-                             : nullptr;
-                const TextureData empty{};
-                const TextureData& data = slot_data ? *slot_data : empty;
-                const bool srgb =
-                    material_slot_srgb(slot_data, slot_row.fallback, material, standard_material);
-                const auto fallback =
-                    material_slot_fallback(slot_row.fallback, material, standard_material);
-                auto image = state.shared_material_images.acquire(data, srgb, fallback, [&] {
-                    std::uint32_t mip_count = 1;
-                    return DawnTexture{
-                        upload_material_texture(state, data, srgb, fallback, mip_count)};
-                });
-                mesh.shared_composed_textures->image_leases.push_back(image);
-                mesh.shared_composed_textures->textures[slot_row.slot] = image->retain();
-                mesh.shared_composed_textures->views[slot_row.slot] = create_dawn_texture_view(
-                    mesh.shared_composed_textures->textures[slot_row.slot], nullptr);
-                mesh.shared_composed_textures->samplers[slot_row.slot] = create_texture_sampler(
-                    state.device, slot_data ? slot_data->sampler : TextureSamplerState{});
-            }
-        } else {
-            mesh.shared_composed_textures = shared_it->get();
-            ++mesh.shared_composed_textures->users;
-        }
+        mesh.shared_composed_textures = retain_composed_material_textures(
+            state.shared_composed_material_textures, item, material, standard_material,
+            [] { return std::make_unique<DawnSharedComposedMaterialTextures>(); },
+            [&](DawnSharedComposedMaterialTextures& created,
+                const ComposedMaterialTexture& texture) {
+                auto image = state.shared_material_images.acquire(
+                    texture.image(), texture.srgb, texture.fallback, [&] {
+                        std::uint32_t mip_count = 1;
+                        return DawnTexture{upload_material_texture(
+                            state, texture.image(), texture.srgb, texture.fallback, mip_count)};
+                    });
+                const auto slot = texture.row.slot;
+                created.image_leases.push_back(image);
+                created.textures[slot] = image->retain();
+                created.views[slot] = create_dawn_texture_view(created.textures[slot], nullptr);
+                created.samplers[slot] =
+                    create_texture_sampler(state.device, texture.image().sampler);
+            });
         for (std::size_t slot = 0; slot < mesh_texture_slots; ++slot) {
             if (mesh.shared_composed_textures->views[slot]) {
                 mesh.views[slot] = mesh.shared_composed_textures->views[slot];
@@ -704,17 +678,11 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
     // A node graph's declared images take the same per-MATERIAL cache
     // the shader family uses -- keyed by handle, and a material is
     // exactly one family -- so two meshes sharing one graph decode and
-    // upload its images once, as the SDL backend does. Every other
-    // family's `shader_textures` list is empty, so its per-mesh upload
-    // stays the no-op it always was.
+    // upload its images once, as the SDL backend does.
     if (material && (material->shader_material || material->node_material)) {
         mesh.shared_shader_textures =
             &ensure_shader_material_textures(state, engine, item.material);
         ++mesh.shared_shader_textures->users;
-    } else if (material) {
-        for (const FileTexture& texture : material->shader_textures)
-            upload_material_slot_texture(state, mesh.shader_textures.emplace_back(), texture.data,
-                                         nullptr);
     }
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     // The textures this material's plugins bound, uploaded once per
@@ -723,22 +691,19 @@ DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine,
     // empty slot takes. The generated `standard_plugin_bindings` table
     // resolves a composed binding name to a position in this list.
     if (material && !material->plugin_textures.empty()) {
-        mesh.shared_plugin_textures = find_shared_shader_material_textures(
-            state.shared_plugin_material_textures, item.material);
-        if (!mesh.shared_plugin_textures) {
-            auto created = std::make_unique<DawnSharedPluginMaterialTextures>();
-            created->material = item.material;
-            state.shared_plugin_material_textures.push_back(std::move(created));
-            mesh.shared_plugin_textures = state.shared_plugin_material_textures.back().get();
-            ++mesh.shared_plugin_textures->users;
-            for (const MaterialPluginTexture& texture : material->plugin_textures) {
-                DawnSampledTexture& sampled = mesh.shared_plugin_textures->textures.emplace_back();
-                upload_material_slot_texture(state, sampled, texture.data,
-                                             &mesh.shared_plugin_textures->image_leases);
-            }
-        } else {
-            ++mesh.shared_plugin_textures->users;
-        }
+        mesh.shared_plugin_textures = retain_shared_user(
+            state.shared_plugin_material_textures,
+            [&](const DawnSharedPluginMaterialTextures& shared) {
+                return shared.material == item.material;
+            },
+            [&] {
+                auto created = std::make_unique<DawnSharedPluginMaterialTextures>();
+                created->material = item.material;
+                for (const MaterialPluginTexture& texture : material->plugin_textures)
+                    upload_material_slot_texture(state, created->textures.emplace_back(),
+                                                 texture.data, &created->image_leases);
+                return created;
+            });
     }
 #endif
     return mesh;

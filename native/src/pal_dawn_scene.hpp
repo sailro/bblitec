@@ -520,15 +520,13 @@ struct DawnMeshResources {
     std::map<std::size_t, DawnDrawState> node_geometry_states;
 #endif
 #endif
-    std::array<WGPUTexture, mesh_texture_slots> owned_textures{};
-    std::array<WGPUTextureView, mesh_texture_slots> owned_views{};
     std::array<WGPUTextureView, mesh_texture_slots> views{};
     std::array<WGPUSampler, mesh_texture_slots> samplers{};
     // A shader material's own sampler slots, in the order its `samplers`
-    // option declared them. They take the leading pairs of the superset
-    // texture group for a shader-kind draw, because the caller's WGSL
-    // declares its textures from binding 0 up.
-    std::vector<DawnSampledTexture> shader_textures;
+    // option declared them, or a node graph's images. A shader-kind draw takes
+    // them as the leading pairs of the superset texture group, because the
+    // caller's WGSL declares its textures from binding 0 up. Shared per
+    // material; null for every other family.
     DawnSharedShaderMaterialTextures* shared_shader_textures = nullptr;
     DawnSharedComposedMaterialTextures* shared_composed_textures = nullptr;
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
@@ -641,10 +639,12 @@ struct DawnSharedComposedMaterialTextures {
 
 void release_dawn_composed_material_textures(DawnSharedComposedMaterialTextures& textures);
 
-[[nodiscard]] inline const std::vector<DawnSampledTexture>&
+/** The caller-owned textures of a mesh's shader or node material; none for other families. */
+[[nodiscard]] inline std::span<const DawnSampledTexture>
 mesh_shader_textures(const DawnMesh& mesh) {
-    return mesh.shared_shader_textures ? mesh.shared_shader_textures->textures
-                                       : mesh.shader_textures;
+    if (!mesh.shared_shader_textures)
+        return {};
+    return mesh.shared_shader_textures->textures;
 }
 
 struct DawnTaskTarget {
@@ -1229,7 +1229,7 @@ struct DawnState : DawnDevice {
                 wgpuBufferRelease(grid);
         }
     };
-    std::unordered_map<const LocalCubemapRecord*, std::unique_ptr<LocalCubemap>> local_cubemaps;
+    std::vector<std::unique_ptr<LocalCubemap>> local_cubemaps;
 #endif
     WGPUTextureView environment_cube_view = nullptr;
     WGPUTexture brdf_texture = nullptr;
@@ -1703,27 +1703,10 @@ struct DawnState : DawnDevice {
         if (mesh.shared_composed_textures) {
             release_shared_user(mesh.shared_composed_textures,
                                 "Composed material texture reference count underflow.");
-        } else {
-            for (std::size_t slot = 0; slot < mesh_texture_slots; ++slot) {
-                if (mesh.owned_views[slot]) {
-                    wgpuTextureViewRelease(mesh.owned_views[slot]);
-                }
-                if (mesh.owned_textures[slot]) {
-                    wgpuTextureRelease(mesh.owned_textures[slot]);
-                }
-                // Unmaterialized slots borrow the state's default sampler;
-                // only a slot with its own uploaded texture created the
-                // sampler stored beside it.
-                if (mesh.owned_textures[slot] && mesh.samplers[slot]) {
-                    wgpuSamplerRelease(mesh.samplers[slot]);
-                }
-            }
         }
         if (mesh.shared_shader_textures) {
             release_shared_user(mesh.shared_shader_textures,
                                 "Shader material texture reference count underflow.");
-        } else {
-            release_dawn_extra_textures(mesh.shader_textures);
         }
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
         if (mesh.shared_plugin_textures) {
