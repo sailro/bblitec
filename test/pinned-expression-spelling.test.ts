@@ -74,8 +74,12 @@ test("source spelling preserves parentheses through non-null assertions and prin
     );
 });
 
-const nativeTools = optionalNativeFixtureTools();
-test("glTF expression scopes carry arithmetic, comparisons and Math calls through the numeric renderer", () => {
+test("minimal spelling carries arithmetic, comparisons and Math calls", () => {
+    const minimal: PinnedExpressionSpelling = {
+        parentheses: "minimal",
+        remainder: "integral",
+        numeric: (node) => node.text,
+    };
     for (const [source, expected] of [
         ["(a + b) * c", "(a + b) * c"],
         ["a <= b && b !== c", "((a <= b) && (b != c))"],
@@ -84,10 +88,15 @@ test("glTF expression scopes carry arithmetic, comparisons and Math calls throug
             "a <= b ? bbl::js::math_extreme<true>({a, b}) : c",
         ],
         ["a % 3", "a % 3"],
-    ]) {
+    ])
+        assert.equal(render(source!, minimal), expected);
+});
+
+test("a glTF expression scope carries arithmetic over its names and refuses the rest", () => {
+    const renderInScope = (source: string): string => {
         const file = ts.createSourceFile(
             "gltf-expression.ts",
-            source! + ";",
+            source + ";",
             ts.ScriptTarget.Latest,
             true,
         );
@@ -99,13 +108,21 @@ test("glTF expression scopes carry arithmetic, comparisons and Math calls throug
             names: new Map(["a", "b", "c"].map((name) => [name, name])),
             numeric: (node: ts.NumericLiteral) => node.text,
         };
-        assert.equal(
-            renderCppExpression(scope, statement.expression).text,
-            expected,
-        );
-    }
+        return renderCppExpression(scope, statement.expression).text;
+    };
+    assert.equal(renderInScope("(a + b) * c"), "(a + b) * c");
+    assert.equal(renderInScope("a <= b && b !== c"), "((a <= b) && (b != c))");
+    assert.throws(
+        () => renderInScope("a <= b ? Math.max(a, b) : c"),
+        /interpolate uses an expression this lowering cannot carry/,
+    );
+    assert.throws(
+        () => renderInScope("a + d"),
+        /interpolate reads an identifier with no C\+\+ correspondence/,
+    );
 });
 
+const nativeTools = optionalNativeFixtureTools();
 test(
     "minimal native expressions preserve floating-point association and unary values",
     { skip: !nativeTools },
