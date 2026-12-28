@@ -60,6 +60,7 @@ const MESH_LOD_LIBRARY_MODULES = [
     "src/mesh-lod/mesh-lod-selection-gpu.ts",
     "src/mesh-lod/mesh-lod-scene.ts",
     "src/mesh-lod/mesh-lod-runtime.ts",
+    "src/texture/texture-metadata.ts",
     "src/material/pbr/pbr-mesh-lod-compose.ts",
     "src/material/pbr/pbr-mesh-lod-debug.ts",
     "src/material/pbr/pbr-mesh-lod-material.ts",
@@ -197,7 +198,31 @@ const libraryRecords: readonly RecordSpec[] = [
     ownRecord("MeshLoDMaterialState", true),
     ownRecord("MeshLoDMaterialTextures", false),
     ownRecord("MeshLoDBatchPacket", true),
+    // Named apart from the runtime's own `TextureTransform`.
+    ownRecord("TextureTransform", false, { cpp: "PinnedTextureTransform" }),
 ];
+
+/**
+ * texture-metadata.ts `TextureShape`: a material texture as the object the
+ * pin reads by member name (`texture_shape`).
+ */
+const textureShapeRecord: RecordSpec = {
+    pinned: ["TextureShape"],
+    cpp: "library::TextureShape",
+    reference: false,
+    native: true,
+    omit: new Map(
+        ["width", "height", "layers", "depth"].map((name) => [
+            name,
+            "a texture's transform does not read its size",
+        ]),
+    ),
+    members: members([
+        ["kind", field(recordScalars.string)],
+        ["wrapper", field({ kind: "json" })],
+        ["gpuTexture", field({ kind: "json" }, "gpu_texture")],
+    ]),
+};
 
 function meshLoDLibraryModel(context: LoweringContext): PinnedRecordModel {
     return new PinnedRecordModel(
@@ -211,6 +236,7 @@ function meshLoDLibraryModel(context: LoweringContext): PinnedRecordModel {
                 [
                     ...libraryRuntimeRecords(meshLoDSceneMembers),
                     ...MESH_LOD_CORE_SPECS,
+                    textureShapeRecord,
                     ...libraryRecords,
                 ],
                 new Map([
