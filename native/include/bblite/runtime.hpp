@@ -12481,9 +12481,9 @@ struct MeshCpuGeometry {
 [[nodiscard]] js::NumericArrayView scene_node_world_matrix_view(Engine& engine,
                                                                 const SceneNodeHandle& node);
 [[nodiscard]] js::Nullable<js::Array<double>> mesh_bound_min_array(const Engine& engine,
-                                                                    MeshHandle mesh);
+                                                                   MeshHandle mesh);
 [[nodiscard]] js::Nullable<js::Array<double>> mesh_bound_max_array(const Engine& engine,
-                                                                    MeshHandle mesh);
+                                                                   MeshHandle mesh);
 
 inline void set_mesh_bound_component(Engine& engine, MeshHandle mesh, bool is_max, std::size_t axis,
                                      float value) {
