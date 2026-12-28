@@ -2232,14 +2232,6 @@ void ui_set_tab_index(Engine& engine, UiElementHandle element, double value) {
     ui_set_attribute(engine, element, "tabindex", std::to_string(order));
 }
 
-void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback) {
-    if (!callback) {
-        throw std::runtime_error("Native UI click callback is empty.");
-    }
-    ui_element(engine, element).click_callbacks.push_back(std::move(callback));
-    mark_ui_records_changed(engine, {element});
-}
-
 /** A link: an anchor with a string href (a download anchor's object URL is no attribute). */
 bool ui_is_link(const UiElementRecord& record) {
     return record.tag == "a" && record.attributes.contains("href");

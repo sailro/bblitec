@@ -287,7 +287,6 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_
 double ui_tab_index(Engine& engine, UiElementHandle element);
 /** Writes the tabindex attribute; positive values throw (navigation follows tree order). */
 void ui_set_tab_index(Engine& engine, UiElementHandle element, double value);
-void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback);
 /** Programmatic HTMLElement.click(), including reached default actions. */
 void ui_click(Engine& engine, UiElementHandle element, bool trusted = false);
 /** A link's default action: the realm's `location.assign` of its href. */

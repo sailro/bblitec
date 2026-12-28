@@ -232,7 +232,8 @@ int main() {
         ui_set_tab_index(engine, choice, -1);
         ui_set_text(engine, choice, "Choice");
         int activations = 0;
-        ui_on_click(engine, choice, [&] { ++activations; });
+        on_dom_pointer(engine, DomEventTarget::node(choice), "click", 1,
+                       [&](const PlatformMouseEvent&) { ++activations; });
         ui_append_child(engine, group, choice);
         ui_focus(engine, choice);
         assert(!engine.ui_focus_visible);

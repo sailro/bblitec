@@ -9,7 +9,8 @@ UI_FIXTURE(ui_disabled) {
     ui_set_attribute(engine, button, "style",
                      "position:absolute;left:20px;top:20px;width:100px;height:40px;");
     int calls = 0;
-    ui_on_click(engine, button, [&] { ++calls; });
+    on_dom_pointer(engine, DomEventTarget::node(button), "click", 1,
+                   [&](const PlatformMouseEvent&) { ++calls; });
     ui_set_boolean_attribute(engine, button, "disabled", true);
     ui_append_to_root(engine, button);
     pal::UiRmlRuntime runtime(engine, window, 640, 480);

@@ -1074,7 +1074,6 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
         }
     }
 #endif
-    names.click = !source.click_callbacks.empty();
     for (const auto& [name, callbacks] : source.event_callbacks)
         if (!callbacks->empty())
             names.events.push_back(name);
@@ -1086,7 +1085,7 @@ inline UiElementRecord clone_ui_record_for_display(const UiElementRecord& source
 #if BBLITE_HAS_BROWSER_FILE
     // File callbacks, selections and object URLs belong to the application, not its
     // display snapshot. A visible control forwards activation to that same owner.
-    names.click = names.click || source.file_input || !source.download_name.empty();
+    names.click = source.file_input || !source.download_name.empty();
 #endif
     return native;
 }
@@ -2822,17 +2821,16 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 &engine);
                             return;
                         }
-                        const auto& record = handle_at(engine.ui_elements, event->element);
-                        if (event->type == "click") {
-                            const auto callbacks = record.click_callbacks;
-                            for (const auto& callback : callbacks)
-                                EventLoop::current().dispatch_callback(callback);
 #if BBLITE_HAS_BROWSER_FILE
+                        if (event->type == "click") {
                             EventLoop::current().dispatch_callback(
                                 [&] { js::activate_file_element(engine, event->element); });
+                            return;
+                        }
 #endif
-                        } else if (const auto found = record.event_callbacks.find(event->type);
-                                   found != record.event_callbacks.end()) {
+                        const auto& record = handle_at(engine.ui_elements, event->element);
+                        if (const auto found = record.event_callbacks.find(event->type);
+                            found != record.event_callbacks.end()) {
                             const auto listeners = found->second;
                             listeners->dispatch_with(
                                 [](auto& callback, const PlatformMouseEvent& pointer) {
