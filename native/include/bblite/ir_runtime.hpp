@@ -235,7 +235,8 @@ public:
     [[nodiscard]] const Class* class_of() const { return held_->class_of(); }
     /** The address naming the object it is, whatever box holds it. */
     [[nodiscard]] const void* address() const { return held_->address(); }
-    [[nodiscard]] std::size_t hash() const { return held_->hash(); }
+    /** Two boxes of one object hash alike, as they compare (`EngineObjectReads::named`). */
+    [[nodiscard]] std::size_t hash() const;
     friend bool operator==(const EngineObject& left, const EngineObject& right);
     // Its copies share one handle: a handle owning traced edges (a scene's
     // state) is one managed node, traced once whatever holds a copy.
@@ -243,14 +244,7 @@ public:
     /** Its key in a weak collection where its lifetime is followed (`native_weak_key`). */
     [[nodiscard]] std::optional<js::WeakKey> lifetime_key() const { return held_->lifetime_key(); }
     /** Its key in a weak collection: by its value where nothing follows its lifetime. */
-    [[nodiscard]] js::WeakKey weak_key() const {
-        if (auto key = lifetime_key())
-            return *std::move(key);
-        return js::WeakKey::from_value(
-            &typeid(EngineObject), held_->hash(), held_, [](const void* left, const void* right) {
-                return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
-            });
-    }
+    [[nodiscard]] js::WeakKey weak_key() const;
 
 private:
     struct Base {
@@ -431,7 +425,8 @@ struct EngineObjectReads {
     std::optional<bool> (*has)(const EngineObject& object, std::string_view key) = nullptr;
     std::optional<std::vector<std::string>> (*keys)(const EngineObject& object) = nullptr;
     bool (*set)(const EngineObject& object, std::string_view key, const Value& value) = nullptr;
-    bool (*equal)(const EngineObject& left, const EngineObject& right) = nullptr;
+    /** The own box of the object another box names: an event target's element. */
+    std::optional<EngineObject> (*named)(const EngineObject& object) = nullptr;
     std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
     bool (*worker_set)(const EngineObject& object, std::string_view key,
                        const Value& value) = nullptr;
@@ -447,9 +442,28 @@ inline void on_realm_exit(void (*cleanup)()) {
     return js::realm_scratch<EngineObjectReads>();
 }
 
+namespace detail {
+/** The object's own box, whichever kind of box names it. */
+[[nodiscard]] inline EngineObject own_box(const EngineObject& object) {
+    const auto named = engine_object_reads().named;
+    auto own = named ? named(object) : std::nullopt;
+    return own ? *std::move(own) : object;
+}
+} // namespace detail
+
 [[nodiscard]] inline bool operator==(const EngineObject& left, const EngineObject& right) {
     return left.held_->equals(*right.held_) ||
-           (engine_object_reads().equal && engine_object_reads().equal(left, right));
+           detail::own_box(left).held_->equals(*detail::own_box(right).held_);
+}
+inline std::size_t EngineObject::hash() const { return detail::own_box(*this).held_->hash(); }
+inline js::WeakKey EngineObject::weak_key() const {
+    if (auto key = lifetime_key())
+        return *std::move(key);
+    const auto own = detail::own_box(*this).held_;
+    return js::WeakKey::from_value(
+        &typeid(EngineObject), own->hash(), own, [](const void* left, const void* right) {
+            return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
+        });
 }
 
 namespace detail {

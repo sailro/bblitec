@@ -12556,6 +12556,12 @@ template <> struct std::hash<bbl::PickingInfo> {
     }
 };
 
+template <> struct std::hash<bbl::UiElementRef> {
+    [[nodiscard]] std::size_t operator()(const bbl::UiElementRef& element) const noexcept {
+        return std::hash<std::uint64_t>{}(std::uint64_t{element.generation} << 32 | element.value);
+    }
+};
+
 template <> struct std::hash<bbl::FileTexture> {
     [[nodiscard]] std::size_t operator()(const bbl::FileTexture& texture) const noexcept {
         return std::hash<std::uint64_t>{}(texture.identity);
