@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace bbl::pal {
@@ -81,6 +82,20 @@ ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t
     };
     return {edge(width), edge(height)};
 }
+
+/** The output a disabled SSR task last cleared: the pin's `disabledCleared`. */
+struct SsrDisabledClear {
+    /** The cleared target's `allocation`; none after a traced frame. */
+    std::optional<std::uint32_t> cleared{};
+
+    /** Whether this disabled frame clears the output, which a rebuild leaves undefined. */
+    bool takes(std::uint32_t allocation) {
+        if (cleared == allocation)
+            return false;
+        cleared = allocation;
+        return true;
+    }
+};
 
 /** Whether a task resolves and filters its trace by roughness. */
 inline bool ssr_blurs(const SsrTaskOptions& opts) {

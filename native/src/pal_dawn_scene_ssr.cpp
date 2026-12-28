@@ -83,7 +83,7 @@ struct DawnSsrTaskEntry {
     DawnTextureView reduced_view{};
     std::uint32_t reduced_width = 0;
     std::uint32_t reduced_height = 0;
-    bool disabled_cleared = false;
+    SsrDisabledClear disabled_clear{};
 };
 
 DawnSampler make_dawn_sampler(WGPUDevice device, WGPUFilterMode filter,
@@ -573,7 +573,7 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
     const DawnRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
     if (!opts.enabled) {
-        if (!entry.disabled_cleared) {
+        if (entry.disabled_clear.takes(output.allocation)) {
             const std::array<WGPURenderPassColorAttachment, 1> atts{
                 clear_attachment(output.color_view)};
             WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -583,13 +583,12 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
             desc.timestampWrites = timestamps.get();
             DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &desc)};
             wgpuRenderPassEncoderEnd(pass);
-            entry.disabled_cleared = true;
         } else {
             timing_sequence.passless();
         }
         return;
     }
-    entry.disabled_cleared = false;
+    entry.disabled_clear.cleared.reset();
 
     if (opts.depth_pyramid.value >= ssr.pyramids.size() ||
         !ssr.pyramids[opts.depth_pyramid.value].texture ||
