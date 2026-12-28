@@ -33,7 +33,11 @@ template <typename T> struct AsyncGeneratorPromise : GeneratorPromiseBase {
     AsyncIterator<T> get_return_object();
     std::suspend_always final_suspend() noexcept {
         if (auto owner = frame.lock())
-            owner->finish(error);
+            try {
+                owner->finish(error);
+            } catch (const pal::WorkerTerminated&) {
+                // The realm's shutdown drops the requests with this frame.
+            }
         return {};
     }
     Yield yield_value(T value) {
@@ -76,7 +80,7 @@ template <typename T> struct AsyncGeneratorFrame {
         detail::CoroutineFrameList::unlink(frame_node);
         if (handle) {
             handle.promise().frame.reset();
-            const GeneratorDisposal disposing;
+            const ActivationDrop dropping;
             std::exchange(handle, {}).destroy();
         }
     }
@@ -87,7 +91,7 @@ template <typename T> struct AsyncGeneratorFrame {
         requests.clear();
         if (handle) {
             handle.promise().frame.reset();
-            const GeneratorDisposal disposing;
+            const ActivationDrop dropping;
             std::exchange(handle, {}).destroy();
         }
     }
@@ -131,23 +135,15 @@ template <typename T> struct AsyncGeneratorFrame {
         handle.promise().closing = requests.front().close;
         loop->resume_continuation(handle.promise().continuation);
     }
+    /**
+     * After a yield or the body's end, which both still run the coroutine:
+     * a later microtask releases the activation or runs its next request.
+     * A realm that ends drops the frame itself (`EventLoop::discard`).
+     */
     void settled() {
-        if (loop->aborting()) {
-            auto pin = std::move(keepAlive);
-            if (complete && handle) {
-                handle.promise().frame.reset();
-                const GeneratorDisposal disposing;
-                std::exchange(handle, {}).destroy();
-            }
+        if (loop->aborting())
             return;
-        }
-        auto owner = self.lock();
-        if (!owner) {
-            auto pin = std::move(keepAlive);
-            return;
-        }
-        // Release the activation only after co_yield/final_suspend has returned.
-        loop->queue_microtask([owner = std::move(owner)] {
+        loop->queue_microtask([owner = self.lock()] {
             if (owner->complete && owner->handle) {
                 owner->handle.promise().frame.reset();
                 std::exchange(owner->handle, {}).destroy();

@@ -794,7 +794,8 @@ private:
         // suspended activation is released by this realm's owning thread.
         while (!continuations_.empty()) {
             const auto continuation = continuations_.begin()->second;
-            ContinuationScope scope(continuation.context);
+            const ContinuationScope scope(continuation.context);
+            const ActivationDrop dropping;
             continuation.handle.destroy();
         }
         auto cleanups = std::move(cleanups_);

@@ -783,6 +783,88 @@ void check_cpp7_generators_and_coroutine_teardown() {
     assert(js::gc::registry.nodes.empty());
 }
 
+js::AsyncIterator<double> terminating_async_gen(pal::EventLoop& loop, bool* destroyed) {
+    struct Guard {
+        bool* flag;
+        ~Guard() { *flag = true; }
+    } guard{destroyed};
+    static_cast<void>(co_await js::Promise<double>::resolved(1.0));
+    loop.inbox()->terminate();
+}
+
+/** A worker terminated while its async generator runs its last step ends that worker's realm alone. */
+void check_async_generator_ends_in_terminated_realm() {
+    for (const bool observed : {true, false}) {
+        bool destroyed = false;
+        bool reacted = false;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    auto generator = terminating_async_gen(loop, &destroyed);
+                    const auto step = generator.next();
+                    if (observed)
+                        static_cast<void>(step.then([&](const auto& result) {
+                            reacted = true;
+                            return result.done;
+                        }));
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(destroyed && !reacted);
+        assert(js::gc::registry.nodes.empty());
+    }
+}
+
+js::Iterator<Value> finally_gen(int* closed) {
+    try {
+        co_yield Value(1.0);
+        co_yield Value(2.0);
+    } catch (const js::GeneratorClose&) {
+        ++*closed;
+        throw;
+    }
+}
+
+js::Promise<js::PromiseVoid> awaiting_loop(js::Promise<double> pending, int* closed) {
+    Iteration iteration(make_generator(finally_gen(closed)));
+    while (auto value = iteration.next())
+        static_cast<void>(co_await pending);
+    co_return js::PromiseVoid{};
+}
+
+/** An activation dropped with its realm runs no more program code; one that ends closes its iterator. */
+void check_dropped_activation_closes_no_iterator() {
+    for (const bool terminate : {false, true}) {
+        int closed = 0;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    static_cast<void>(awaiting_loop(js::Promise<double>(), &closed));
+                    if (terminate)
+                        loop.inbox()->terminate();
+                    else
+                        loop.close();
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(closed == 0);
+        assert(js::gc::registry.nodes.empty());
+    }
+    int closed = 0;
+    {
+        const js::RealmScope realm;
+        Iteration iteration(make_generator(finally_gen(&closed)));
+        static_cast<void>(iteration.next());
+    }
+    assert(closed == 1);
+}
+
 void check_cpp8_value_variant_lifecycle() {
     {
         const js::RealmScope realm;
@@ -1093,6 +1175,8 @@ int main() {
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
     check_cpp7_generators_and_coroutine_teardown();
+    check_async_generator_ends_in_terminated_realm();
+    check_dropped_activation_closes_no_iterator();
     check_cpp8_value_variant_lifecycle();
     check_cpp9_object_slots_and_tagged_closure_retention();
     check_cpp10_boxed_mesh_lease_and_weak_identity();

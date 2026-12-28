@@ -8,6 +8,7 @@
 #include <bblite/js_accessor.hpp>
 #include <bblite/js_case.hpp>
 #include <bblite/js_realm_state.hpp>
+#include <bblite/teardown.hpp>
 #include <bblite/dom_event_state.hpp>
 
 #if defined(_MSC_VER)
@@ -3844,17 +3845,11 @@ template <typename T> struct Traceable<Set<T>> : Traceable<T> {};
 
 template <typename T> struct GeneratorPromise;
 
-inline thread_local bool discarding_generator = false;
-struct GeneratorDisposal {
-    bool previous = std::exchange(discarding_generator, true);
-    ~GeneratorDisposal() { discarding_generator = previous; }
-};
-
 /** Internal completion bypasses source catch handlers while running finally. */
 struct GeneratorClose : AbruptCompletion {};
 
 template <typename Close> void close_iterator(Close&& close, int exceptions) {
-    if (discarding_generator)
+    if (dropping_activations)
         return;
     if (std::uncaught_exceptions() > exceptions) {
         try {
@@ -4053,7 +4048,7 @@ template <typename T> struct GeneratorFrame {
     }
     void destroy_handle() noexcept {
         if (handle) {
-            const GeneratorDisposal disposing;
+            const ActivationDrop dropping;
             std::exchange(handle, {}).destroy();
         }
     }
