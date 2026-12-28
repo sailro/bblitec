@@ -46,7 +46,7 @@ test("focused suites partition every test and follow subprocess helpers through 
     );
 });
 
-test("a test names every C++ fixture", (t) => {
+test("a test reaches every fixture", (t) => {
     const directory = mkdtempSync(join(tmpdir(), "test-fixtures-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     for (const file of [
@@ -59,19 +59,46 @@ test("a test names every C++ fixture", (t) => {
         "project/check.cpp",
         "project/CMakeLists.txt",
         "beside.cpp",
+        "program.ts",
+        "imported.ts",
+        "helper.hpp",
+        "orphan.ts",
+        "orphan-import.ts",
+        "data/orphan.json",
+        "listed/row.ts",
+        "composed/entry.ts",
+        "composed/entry-orphan.ts",
     ]) {
         const path = join(directory, "fixtures", file);
         mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(path, file.endsWith(".txt") ? '"../beside.cpp"' : "");
+        const text: Record<string, string> = {
+            "project/CMakeLists.txt": '"../beside.cpp"',
+            "program.ts": 'import "./imported.js";',
+            "orphan.ts": 'import "./orphan-import.js";',
+            "whole.cpp": '#include "helper.hpp"',
+        };
+        writeFileSync(path, text[file] ?? "");
     }
     writeFileSync(
         join(directory, "direct.test.ts"),
         `// comment-check.cpp
         read("test/fixtures/whole.cpp", "stem-check", "ran");
-        read("test/fixtures/folder/named.cpp", "test/fixtures/project");`,
+        read("test/fixtures/folder/named.cpp", "test/fixtures/project");
+        read("test/fixtures/program.ts", "test/fixtures/listed");
+        read(\`test/fixtures/composed/\${name}\`, "entry.ts");`,
     );
-    const unnamed = ["comment-check.cpp", "folder/whole.cpp"];
-    assert.deepEqual(unnamedFixtures(directory), [...unnamed, "ran-check.cpp"]);
+    const unnamed = [
+        "comment-check.cpp",
+        "composed/entry-orphan.ts",
+        "data/orphan.json",
+        "folder/whole.cpp",
+        "orphan-import.ts",
+        "orphan.ts",
+    ];
+    assert.deepEqual(
+        unnamedFixtures(directory),
+        [...unnamed, "ran-check.cpp"].sort(),
+    );
     writeFileSync(
         join(directory, "helper.test.ts"),
         'runBulletFixture(tools, "ran");',

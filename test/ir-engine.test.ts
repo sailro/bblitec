@@ -7319,6 +7319,134 @@ void main();
     );
 });
 
+test("bakes a browser texture producer only where one run of it stands for every call", (t) => {
+    const program = (
+        file: string,
+        producer: string,
+        call: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { ${producer} } from "./fixtures/browser-texture/${file}.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, { size: 1 });
+    const material = createStandardMaterial();
+    material.diffuseTexture = ${call};
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`;
+    const compiled = (file: string, producer: string, call: string) =>
+        compileIrSource(program(file, producer, call), {
+            fileName: resolve("test/browser-texture-ir.ts"),
+        });
+    const baked = compiled(
+        "import-cache",
+        "createUncachedTile",
+        "createUncachedTile(engine)",
+    );
+    assert.deepEqual(
+        baked.manifest.assets.map((asset) => asset.kind),
+        ["pixels"],
+    );
+    assert.doesNotMatch(baked.cpp, /ui_canvas|offscreen/i);
+    // One writing module state, one reaching another factory, one returning
+    // from two arms: each draws its own canvas at run time.
+    for (const [file, producer] of [
+        ["import-cache", "createImportCachedTile"],
+        ["refusals", "createBoxBesideTexture"],
+        ["refusals", "createBranchingTile"],
+    ] as const) {
+        const { cpp, manifest } = compiled(
+            file,
+            producer,
+            `${producer}(engine)`,
+        );
+        assert.deepEqual(manifest.assets, [], producer);
+        assert.match(cpp, /ui_canvas|offscreen/i, producer);
+        buildIrNative(
+            t,
+            `ir-engine-native/browser-texture-${producer}`,
+            cpp,
+            manifest.features,
+        );
+    }
+    // A readback of a constant drawing packages its pixels.
+    assert.deepEqual(
+        compiled(
+            "readback",
+            "paintPatch",
+            'paintPatch(engine, "red")',
+        ).manifest.assets.map((asset) => asset.kind),
+        ["pixels"],
+    );
+    for (const [file, producer, call, refusal] of [
+        [
+            "readback",
+            "mutablePatch",
+            'mutablePatch(engine, "red")',
+            /Canvas readback cannot mutate or capture mutable module bindings/,
+        ],
+        [
+            "readback",
+            "paintCounts",
+            "paintCounts(engine, { a: new Map([[1, 2]]), b: new Map() })",
+            /Canvas readback arguments require generation-known data/,
+        ],
+        [
+            "refusals",
+            "createCachedTile",
+            "createCachedTile(engine)",
+            /A diffuse texture the engine reach does not know/,
+        ],
+        [
+            "refusals",
+            "loadFetchedTileBesideCanvas",
+            "await loadFetchedTileBesideCanvas(engine)",
+            /loadTexture2D reached 'tile\.png', which is not a browser object URL/,
+        ],
+    ] as const)
+        assert.throws(() => compiled(file, producer, call), refusal, producer);
+});
+
+for (const [name, spelling] of [
+    ["effect-csm-receiver", /csm_receiver_texture/],
+    ["effect-render-texture", /bbl::set_effect_texture\(/],
+    [
+        "effect-texture-3d",
+        /bbl::PixelsTexture3DOptions\{bbl::TextureFilter::nearest, true, /,
+    ],
+    ["frame-graph-post-process-only", /bbl::create_post_process_task\(/],
+    ["shader-render-texture", /bbl::set_shader_pixels_texture\(/],
+    ["solid-texture-storage", /bbl::create_solid_texture\(/],
+] as const)
+    test(`builds the fixture program ${name}`, (t) => {
+        const fileName = resolve(`test/fixtures/${name}.ts`);
+        const { cpp, manifest } = compileIrSource(
+            readFileSync(fileName, "utf8"),
+            { fileName },
+        );
+        assert.match(cpp, spelling);
+        buildIrNative(
+            t,
+            `ir-engine-native/fixture-${name}`,
+            cpp,
+            manifest.features,
+            {
+                emit: {
+                    ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                    effects: manifest.effects,
+                    shaderPrograms: manifest.customShaderPrograms,
+                },
+            },
+        );
+    });
+
 test("stores a material's array again before a mark re-reads it, the array a field of the mark's own this", (t) => {
     const source = (
         mark: string,
