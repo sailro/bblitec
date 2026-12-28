@@ -1926,8 +1926,9 @@ console.log(run(true, [7]));
     assert.match(clean.cpp, /\bdouble\s+l\d+_out\b/);
 
     // Soundness counterexamples: any undefined store, unchecked read,
-    // uninitialized declaration, or implicit-return call must degrade T | null
-    // to bbl::ir::Value so undefined is not conflated with null.
+    // or implicit-return call must degrade T | null to bbl::ir::Value, and an
+    // uninitialized declaration must tell undefined, so that it is not
+    // conflated with null.
     const poisonedSource = `
 function maybeImplicit(ok: boolean): number | null {
     if (ok) return 1;
@@ -1950,7 +1951,10 @@ console.log(runPoisoned(false, []));
     });
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromUndef\b/);
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromElem\b/);
-    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_uninit\b/);
+    assert.match(
+        poisoned.cpp,
+        /std::variant<bbl::ir::Undefined, bbl::ir::Null, double>\s+l\d+_uninit\b/,
+    );
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromCall\b/);
 });
 

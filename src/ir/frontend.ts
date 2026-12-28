@@ -25,6 +25,7 @@ import {
     skippedUnitOf,
     type RecordedRefusal,
 } from "./refusal.js";
+import { UnsetReads } from "./unset-reads.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
@@ -93,6 +94,7 @@ import {
     arrayElementType,
     stringLiteralValues,
     absentOf,
+    admitsUndefined,
 } from "../compiler/type-facts.js";
 import {
     absentLiteral,
@@ -405,6 +407,8 @@ class Frontend {
     private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
+    /** The reads of variables that may find them unset. */
+    private unsetReads!: UnsetReads;
     /** The browser-only helper calls lowered to nothing. */
     private browserHelpers!: BrowserHelperErasure;
 
@@ -420,6 +424,7 @@ class Frontend {
         loader?: PageLoaderProgram,
     ): IrProgram {
         const modules = this.moduleOrder(entry);
+        this.unsetReads = new UnsetReads(this.program, this.checker, modules);
         this.browserHelpers = new BrowserHelperErasure(
             this.checker,
             this.program,
@@ -1313,12 +1318,38 @@ class Frontend {
             this.fail(name, "a declaration the checker binds no symbol to");
         const known = this.locals.get(key);
         if (known) return known;
+        const type = this.checker.getTypeAtLocation(name);
         return this.newLocal(
             name.text,
             declaration,
-            this.checker.getTypeAtLocation(name),
+            this.startsUnset(key) && this.unsetReads.of(key).size > 0
+                ? this.unsetType(type)
+                : type,
             parameter,
             key,
+        );
+    }
+
+    /** The type of a variable of `type` that a read may find unset. */
+    private unsetType(type: ts.Type): ts.Type {
+        return this.checker.getNullableType(type, ts.TypeFlags.Undefined);
+    }
+
+    /**
+     * Whether a variable holds `undefined` from its declaration on, until
+     * the program assigns it: a hoisted `var`, or a `let` without a value.
+     */
+    private startsUnset(declaration: ts.Declaration): boolean {
+        const kind = variableKind(declaration);
+        const variable = ts.findAncestor(declaration, ts.isVariableDeclaration);
+        if (!kind || !variable) return false;
+        if (kind === "var") return !this.declaredAtSite.has(variable);
+        const statement = variable.parent.parent;
+        return (
+            kind === "let" &&
+            !variable.initializer &&
+            !ts.isForInStatement(statement) &&
+            !ts.isForOfStatement(statement)
         );
     }
 
@@ -3223,11 +3254,16 @@ class Frontend {
     private link(node: ts.Expression): IrExpression {
         if (isGroupingParentheses(node))
             return this.expression(node.expression);
-        if (isTypeOnlyWrapper(node))
-            return this.at(node, {
-                kind: "view",
-                value: this.expression(node.expression),
-            });
+        if (isTypeOnlyWrapper(node)) {
+            const value = this.expression(node.expression);
+            // `v!` of a variable read unset hides nothing.
+            const read = skipParentheses(node.expression);
+            return ts.isNonNullExpression(node) &&
+                ts.isIdentifier(read) &&
+                this.observesUnset(read)
+                ? value
+                : this.at(node, { kind: "view", value });
+        }
         if (ts.isNumericLiteral(node))
             return this.constant(node, Number(node.text));
         if (ts.isBigIntLiteral(node))
@@ -3487,9 +3523,16 @@ class Frontend {
         const declaration = symbol?.valueDeclaration;
         const local = declaration && this.locals.get(declaration);
         if (local) {
-            // A read in the source has the checker's type there, narrowing included.
+            // A read in the source has the checker's type there, narrowing
+            // included, but for one that may find the variable unset.
             this.capture(local);
-            return this.at(node, { kind: "local", local });
+            return this.at(
+                node,
+                { kind: "local", local },
+                this.observesUnset(node)
+                    ? this.unsetType(this.checker.getTypeAtLocation(node))
+                    : undefined,
+            );
         }
         // A pinned engine export read as a value (a function passed on, a constant table).
         const engine = symbol && pinnedApiName(symbol);
@@ -3535,6 +3578,52 @@ class Frontend {
             node,
             "a read of a binding no program declaration lowers",
             node.text,
+        );
+    }
+
+    /**
+     * Whether a read of a variable may find it unset where the program can
+     * tell, the variable's type leaving that out and no test narrowing it.
+     * One that reads a member of the value, or only passes it on to a place
+     * whose type has no `undefined`, has the declared type: an absent value
+     * stops the program there.
+     */
+    private observesUnset(node: ts.Identifier): boolean {
+        const symbol = valueSymbolOf(this.checker, node);
+        const declaration = symbol?.valueDeclaration;
+        if (
+            !declaration ||
+            !this.startsUnset(declaration) ||
+            !this.unsetReads.of(declaration).has(node)
+        )
+            return false;
+        const type = this.checker.getTypeOfSymbol(symbol);
+        if (
+            admitsUndefined(type) ||
+            this.checker.getTypeAtLocation(node) !== type
+        )
+            return false;
+        let read: ts.Expression = node;
+        while (
+            ts.isParenthesizedExpression(read.parent) ||
+            ts.isNonNullExpression(read.parent) ||
+            (ts.isConditionalExpression(read.parent) &&
+                read !== read.parent.condition)
+        )
+            read = read.parent;
+        const given = this.checker.getContextualType(read);
+        if (given) return admitsUndefined(given);
+        const { parent } = read;
+        return !(
+            (isMemberAccess(parent) && parent.expression === read) ||
+            (ts.isCallExpression(parent) && parent.expression === read) ||
+            ts.isReturnStatement(parent) ||
+            ts.isYieldExpression(parent) ||
+            ts.isArrowFunction(parent) ||
+            ts.isPropertyAssignment(parent) ||
+            ts.isShorthandPropertyAssignment(parent) ||
+            ts.isPropertyDeclaration(parent) ||
+            ts.isArrayLiteralExpression(parent)
         );
     }
 

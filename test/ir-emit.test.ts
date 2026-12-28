@@ -6707,3 +6707,68 @@ void elements();`;
     const { cpp } = compileIrSource(source, { fileName: "sync-close.ts" });
     return expectNodeOutput(t, "sync-close", cpp, source, { settled: true });
 });
+
+test("a variable read before its assignment is undefined, whatever its type says, as Node does", (t) => {
+    const source = `function g(p: number): number { var p = p + 1; if (p > 3) { var late = p; } return (late as number | undefined) === undefined ? -1 : late!; }
+console.log(g(1), g(5));
+function kind(): string { const before = typeof v; var v = 3; return before + v; }
+console.log(kind());
+function kinds(c: boolean): void { if (c) { var o = { n: 1 }; var list = [1, 2]; var m = new Map([[1, 2]]); var fn = () => 3; var s = "x"; var b = true; }
+  console.log(typeof o!, o! === undefined, typeof list!, list! === undefined, typeof m!, !m!, typeof fn!, fn! === undefined, typeof s!, s! === undefined, String(b!)); }
+kinds(false); kinds(true);
+function sum(): string { const before = v! + 1; var v = 3; return before + "," + v; }
+console.log(sum());
+function typed(): string { const early = read(); var x = "set"; function read(): string { return typeof x + (x === undefined); } return early + read(); }
+console.log(typed());
+function assigned(): string { const early = read(); var x: string; x = "set"; function read(): string { return "<" + x + ">"; } return early + read(); }
+console.log(assigned());
+function loop(): string { const out: string[] = []; for (var i = 0; i < 3; i++) { if (i === 1) { var seen = i; } out.push(String(seen!)); } return out.join() + i; }
+console.log(loop());
+function either(c: number): string { if (c > 0) { var a = "p"; } else { a = "n"; } switch (c) { case 1: var b = 10; break; case 2: b = 20; break; default: b = 30; } return a + (b + 1); }
+console.log(either(1), either(2), either(-1));
+function part(c: number): string { switch (c) { case 1: var b = 10; break; case 2: b = 20; } return String(b!) + (b! ?? "none") + (b! ? 1 : 0); }
+console.log(part(1), part(2), part(3));
+function caught(fail: boolean): string { try { if (fail) throw new Error("x"); var v = 1; } catch { return "caught " + typeof v!; } return "got " + v; }
+console.log(caught(true), caught(false));
+function counted(): number { var n = 0; const add = () => { n++; }; add(); add(); return n; }
+console.log(counted());
+function hoisted(): string { const early = read(); var x = "set"; return early + read(); function read(): string { return "<" + x + ">"; } }
+console.log(hoisted());
+function redeclared(p?: number): number { var q = p ?? 1; var q = q + 1; return q; }
+console.log(redeclared(), redeclared(4));
+function updates(): string { if (Math.random() > 2) { var n = 1; } n!++; return String(n!); }
+console.log(updates());
+function compound(): string { if (Math.random() > 2) { var s = "a"; } s! += "b"; return s!; }
+console.log(compound());
+function destructured(c: boolean): string { if (c) { var { a, b = 2 } = { a: 1 } as { a: number; b?: number }; var [first] = ["f"]; } return typeof a! + typeof b! + first!; }
+console.log(destructured(true), destructured(false));
+var total = 0; function bump(by: number): void { total += by; } bump(2); bump(3); console.log(total);
+let handler: () => number; const call = () => { handler = () => 5; return handler(); }; console.log(call());
+let kept: { n: number }; function init(): void { kept = { n: 3 }; } init(); console.log(kept!.n, kept! === undefined);
+function closureTest(): string { let late: number; const has = () => late !== undefined; const a = has(); late = 2; return \`\${a} \${has()}\`; }
+console.log(closureTest());
+let nul: string | null; const show = () => nul === undefined ? "undefined" : nul === null ? "null" : nul; console.log(show()); nul = null; console.log(show()); nul = "s"; console.log(show());
+function given(p: number, q?: string): string { var p = p + 0; var q; if (p > 1) { var p = p * 2; } return p + "," + q + typeof q; }
+console.log(given(1), given(2, "x"));
+function same(p: number): number { var p: number; return p; }
+console.log(same(4));
+for (var k = 0; k < 2; k++) { let each: number; if (k === 1) each = k; console.log(String(each!)); }`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-reads.ts" });
+    return expectNodeOutput(t, "unset-reads", cpp, source);
+});
+
+test("a variable read before its assignment stops the program where its value goes on as its type", (t) => {
+    const source = `let count: number;
+const read = (): number => count;
+console.log(read());`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-flow.ts" });
+    return t.test("the generated C++ stops", { skip: !native }, () => {
+        assert.throws(
+            () =>
+                runGeneratedProgram(native!, "ir-emit/unset-flow", cpp, {
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                }),
+            /unset-flow\.ts:2: an absent value is used as present\./,
+        );
+    });
+});
