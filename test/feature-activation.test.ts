@@ -18,6 +18,11 @@ import {
     renderCapabilities,
     renderCapabilitiesHeader,
 } from "../src/render-capabilities.js";
+import { sharedPinnedContext } from "../src/lowering/context.js";
+import {
+    reachedToneMappingStates,
+    type ToneMappingState,
+} from "../src/pinned-tone-mapping-states.js";
 import {
     featureActivationRows,
     inventoriedRuntimeFeatures,
@@ -151,8 +156,7 @@ function metallicReflectanceMapInputs(
         gltfAssetNames: [],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
 }
@@ -225,8 +229,7 @@ function scene33Inputs(): FeatureActivationInputs {
         },
         composition: {
             lightKinds: ["point"],
-            toneMappingStates: [true],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(true)],
         },
     };
 }
@@ -268,10 +271,14 @@ function dispersiveInputs(): FeatureActivationInputs {
         gltfAssetNames: ["dispersive.glb"],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
+}
+
+/** A composed tone-mapping state, reached for a reason of its own. */
+function toneMapping(enabled: boolean): ToneMappingState {
+    return { enabled, reason: `fixture state ${enabled}` };
 }
 
 /** Every mechanism activated at once, to walk every row's active arm. */
@@ -347,8 +354,7 @@ function everythingOnInputs(): FeatureActivationInputs {
         },
         composition: {
             lightKinds: ["hemispheric", "directional", "point", "spot"],
-            toneMappingStates: [false, true],
-            mutableToneMappingEnabled: true,
+            toneMappingStates: [toneMapping(false), toneMapping(true)],
         },
     };
 }
@@ -487,8 +493,7 @@ function familyInputs(): FeatureActivationInputs {
         gltfAssetNames: [],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
 }
@@ -1225,40 +1230,65 @@ test("every claimed reader of a runtime feature reads it", () => {
     );
 });
 
-test("scene-arms:tone-mapping accepts combined scene environment:ibl and asset EXT_lights_image_based", () => {
-    // Scene code already reached `environment:ibl`, so asset-feature-join
-    // does not record `"environment:ibl"` in `assetJoinedFeatures`, while
-    // `emit.imageBasedLighting` is true from the asset's EXT_lights_image_based
-    // and compose-pipeline includes tone mapping `[true]`.
-    const rows = featureActivationRows({
-        features: [
-            "core",
-            "backend:sdl",
-            "renderer:scene",
-            "environment:ibl",
-            "loader:gltf",
-        ],
-        assetJoinedFeatures: new Map(),
-        specialization: specialization(),
-        activation: activationPlan(),
-        emit: emitOptions({
-            imageBasedLighting: true,
-            pinnedVariants: variants(1, { fragmentKey: "ibl" }),
-        }),
-        imageCodecs: [],
-        gltfAssetNames: ["ibl.glb"],
-        composition: {
-            lightKinds: [],
-            toneMappingStates: [true],
-            mutableToneMappingEnabled: false,
-        },
-    });
-    const toneMapping = rows.find(
-        (row) => row.name === "scene-arms:tone-mapping",
+test("tone-mapping states are the ones the pinned loaders write", () => {
+    const states = (
+        features: string[],
+        program: {
+            imageBasedLight?: boolean;
+            optionalEnvironment?: boolean;
+            mutable?: boolean;
+        } = {},
+    ): boolean[] =>
+        reachedToneMappingStates(sharedPinnedContext(), {
+            features,
+            imageBasedLight: false,
+            optionalEnvironment: false,
+            mutable: false,
+            ...program,
+        }).map(({ enabled }) => enabled);
+    assert.deepEqual(states([]), [false]);
+    assert.deepEqual(states(["environment:ibl", "environment:env"]), [true]);
+    for (const feature of [
+        "environment:hdr",
+        "environment:dds",
+        "environment:procedural-sky",
+    ])
+        assert.deepEqual(states(["environment:ibl", feature]), [false]);
+    assert.deepEqual(states(["environment:ibl"], { imageBasedLight: true }), [
+        true,
+    ]);
+    assert.deepEqual(states(["environment:env", "environment:hdr"]), [
+        true,
+        false,
+    ]);
+    assert.deepEqual(
+        states(["environment:env"], { optionalEnvironment: true }),
+        [false, true],
     );
-    assert.ok(toneMapping);
-    assert.equal(toneMapping.active, true);
-    assert.match(toneMapping.activatedBy, /EXT_lights_image_based/);
+    assert.deepEqual(states([], { mutable: true }), [false, false, true]);
+});
+
+test("scene-arms:tone-mapping gives the reasons the states were reached for", () => {
+    const inputs = scene33Inputs();
+    const toneMappingStates = reachedToneMappingStates(sharedPinnedContext(), {
+        features: inputs.features,
+        imageBasedLight: true,
+        optionalEnvironment: false,
+        mutable: false,
+    });
+    const row = named(
+        featureActivationRows({
+            ...inputs,
+            composition: { ...inputs.composition, toneMappingStates },
+        }),
+        "scene-arms:tone-mapping",
+    );
+    assert.equal(row.active, true);
+    assert.match(row.activatedBy, /environment:env turns tone mapping on/);
+    assert.match(
+        row.activatedBy,
+        /EXT_lights_image_based turns tone mapping on/,
+    );
 });
 
 test("checked emit-option rows refuse drift against specialization and asset lights", () => {
@@ -1272,8 +1302,7 @@ test("checked emit-option rows refuse drift against specialization and asset lig
         gltfAssetNames: ["scene.glb"],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     });
     for (const [label, mutate] of [
@@ -1298,7 +1327,6 @@ test("checked emit-option rows refuse drift against specialization and asset lig
         [
             "animationPointerMaterials",
             (inputs: FeatureActivationInputs) => {
-                inputs.specialization.animationPointerMaterials = true;
                 inputs.emit.animationPointerMaterials = true;
             },
         ],

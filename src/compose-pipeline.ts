@@ -39,6 +39,7 @@ import type { JsonRecord } from "./json-fields.js";
 import { nodeGeometryAssetRefusal } from "./node-geometry-assets.js";
 import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { GeneratedTree } from "./generated-tree.js";
+import { sharedPinnedContext } from "./lowering/context.js";
 import type {
     GltfContainerProfile,
     MeshProfileTable,
@@ -71,6 +72,10 @@ import {
     type NodeVariantManifestEntry,
 } from "./pinned-node-material-cpp.js";
 import { composeNodeMaterial } from "./pinned-node-material.js";
+import {
+    reachedToneMappingStates,
+    type ToneMappingState,
+} from "./pinned-tone-mapping-states.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import { writePinnedPbrVariants } from "./pinned-pbr-variant-output.js";
 import { pinnedSceneArms } from "./pinned-scene-arms.js";
@@ -243,8 +248,8 @@ function meshOpacityReach(
  *  consumes, under the names it consumed them by when they were inline. */
 interface ComposedScenePipeline {
     lightKinds: LightKind[];
-    /** The upstream loader/runtime tone-mapping states this scene can reach. */
-    toneMappingStates: boolean[];
+    /** The tone-mapping states this program's scenes reach, with their reasons. */
+    toneMappingStates: readonly ToneMappingState[];
     gltfAssets: CompileAsset[];
     /** Composition-table row for each source PBR creation profile. */
     scenePbrMaterialIndices: number[];
@@ -462,35 +467,12 @@ export async function composeScenePipeline({
         CompileAsset,
         ReturnType<typeof composeGltfMaterials>
     >();
-    // Tone mapping is loader state, not an alias for IBL. The upstream .env
-    // loader and EXT_lights_image_based enable it, whereas HDR explicitly
-    // disables it and DDS / procedural sky leave the scene default (off) in
-    // place. Preserve every state reachable when loader kinds are mixed; an
-    // explicit scene assignment makes both states reachable regardless of
-    // asset presence.
-    const loaderEnablesToneMapping =
-        result.manifest.features.includes("environment:env") ||
-        assetJoin.imageBasedLight;
-    const loaderLeavesToneMappingOff =
-        !hasEnvironment ||
-        result.manifest.optionalEnvironment === true ||
-        result.manifest.features.includes("environment:hdr") ||
-        result.manifest.features.includes("environment:dds") ||
-        result.manifest.features.includes("environment:procedural-sky");
-    const toneMappingStates = [
-        ...(loaderLeavesToneMappingOff ||
-        result.manifest.mutableToneMappingEnabled
-            ? [false]
-            : []),
-        ...(loaderEnablesToneMapping ||
-        result.manifest.mutableToneMappingEnabled
-            ? [true]
-            : []),
-    ];
-    // `environment:ibl` is only reached by one of the loader cases above,
-    // but retaining the default makes this orchestration safe for a caller
-    // constructing a minimal manifest directly.
-    if (toneMappingStates.length === 0) toneMappingStates.push(false);
+    const toneMappingStates = reachedToneMappingStates(sharedPinnedContext(), {
+        features: result.manifest.features,
+        imageBasedLight: assetJoin.imageBasedLight,
+        optionalEnvironment: result.manifest.optionalEnvironment === true,
+        mutable: result.manifest.mutableToneMappingEnabled,
+    });
     const staticLightKinds =
         !result.manifest.dynamicSceneLights &&
         !assetJoin.assetLightsReached &&
@@ -544,7 +526,9 @@ export async function composeScenePipeline({
         lightKinds: staticArms?.lightKinds ?? lightKinds,
         multiLight: staticArms?.multiLight ?? lightKinds.length > 0,
         noLight: staticArms?.noLight ?? true,
-        toneMapping: toneMappingStates,
+        toneMapping: [false, true].filter((enabled) =>
+            toneMappingStates.some((state) => state.enabled === enabled),
+        ),
         ...(result.manifest.toneMapping
             ? { toneMappingName: result.manifest.toneMapping }
             : {}),

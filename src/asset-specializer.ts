@@ -762,8 +762,7 @@ export function emitAssetSpecializations(
         nodeVisibility: anyAsset(({ loader }) => loader.nodeVisibility),
         animationPointer: anyAsset(({ loader }) => loader.animationPointer),
         animationPointerMaterials: anyAsset(
-            ({ features, loader }) =>
-                loader.animationPointer && features.animationPointerMaterials,
+            ({ features }) => features.animationPointerMaterials,
         ),
         assetTransmission: anyAsset(
             ({ features }) => features.transmissiveMaterial,

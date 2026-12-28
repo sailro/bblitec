@@ -37,6 +37,7 @@ import { featureMacrosOf } from "./feature-macros.js";
 import { refuseGeneration } from "./generation-refusal.js";
 import { imageCodecs } from "./image-codec-manifest.js";
 import { renderCapabilities } from "./render-capabilities.js";
+import type { ToneMappingState } from "./pinned-tone-mapping-states.js";
 import type { UpstreamEmitOptions } from "./upstream-lower.js";
 
 /** Where the inventory is written, beside the other upstream artifacts. */
@@ -147,10 +148,8 @@ export interface FeatureActivationInputs {
     composition: {
         /** The single-light kinds the composed scene arms cover. */
         lightKinds: readonly string[];
-        /** The upstream loader/runtime tone-mapping states composed. */
-        toneMappingStates: readonly boolean[];
-        /** Whether scene code can assign the tone-mapping state at runtime. */
-        mutableToneMappingEnabled: boolean;
+        /** The tone-mapping states composed, with what reaches each. */
+        toneMappingStates: readonly ToneMappingState[];
     };
 }
 
@@ -2414,8 +2413,7 @@ function emitOptionRows(
             emit.animationPointerMaterials,
             [
                 [
-                    inputs.specialization.animationPointer &&
-                        inputs.specialization.animationPointerMaterials,
+                    inputs.specialization.animationPointerMaterials,
                     "a KHR_animation_pointer channel targets /materials/...",
                 ],
             ],
@@ -2596,6 +2594,9 @@ function compositionRows(
     const taskCount = emit.geometryOutputTasks.length;
     const passCount = emit.postProcessTasks.length;
     const kinds = composition.lightKinds;
+    const toneMapped = composition.toneMappingStates.filter(
+        ({ enabled }) => enabled,
+    );
     // The two sprite-family halves compose independently; the row names
     // whichever this scene reached.
     const spriteFamilies = [
@@ -2621,27 +2622,13 @@ function compositionRows(
                 "is composed",
             ["variant table"],
         ),
-        checkedRow(
+        row(
             "scene-arms:tone-mapping",
             "composition",
-            composition.toneMappingStates.includes(true),
-            [
-                [
-                    features.includes("environment:env"),
-                    "the upstream .env loader enables tone mapping",
-                ],
-                [
-                    emit.imageBasedLighting,
-                    "an asset-carried EXT_lights_image_based environment " +
-                        "enables tone mapping",
-                ],
-                [
-                    composition.mutableToneMappingEnabled,
-                    "scene code can assign toneMappingEnabled at runtime, " +
-                        "so both states are composed",
-                ],
-            ],
-            "the reached loaders leave tone mapping off",
+            toneMapped.length > 0,
+            toneMapped.length > 0
+                ? toneMapped.map(({ reason }) => reason).join("; ")
+                : "the reached loaders leave tone mapping off",
             "src/material/pbr/tone-mapping.ts (StandardToneMapping) via " +
                 "src/scene/scene-image-processing.ts",
             ["variant table"],

@@ -1755,8 +1755,6 @@ ${imageCodecLines || '    ""'}
                 composition: {
                     lightKinds,
                     toneMappingStates,
-                    mutableToneMappingEnabled:
-                        result.manifest.mutableToneMappingEnabled,
                 },
             }),
             null,
