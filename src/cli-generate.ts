@@ -40,8 +40,8 @@ import {
     composeDepthPyramidShaders,
     composePrefilterCubeShader,
     composeSsrShaders,
-    composeThinInstanceCullShaders,
 } from "./pinned-ssr.js";
+import { composeThinInstanceCullShaders } from "./pinned-instance-cull.js";
 import {
     composeLightCookieBlitShader,
     composeVolumetricFogProgram,

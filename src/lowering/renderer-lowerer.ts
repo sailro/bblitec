@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { backgroundFactories } from "../pinned-background-factories.js";
+import type { PinnedThinInstanceCullShaders } from "../pinned-instance-cull.js";
 import ts from "typescript";
 import { materialShadowReceiverCpp } from "./material-shadow-receiver.js";
 import { CameraLowerer } from "./camera-lowerer.js";
@@ -740,39 +741,13 @@ export class RendererLowerer {
 
     public constructor(
         private readonly context: LoweringContext,
-        /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
-        private readonly shaderAlphaToCoverage = false,
+        private readonly shaderMaterials: {
+            /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
+            readonly alphaToCoverage?: boolean;
+            /** The pinned cull kernels an instance stage is composed with (`mesh:thin-instance-gpu-culling`). */
+            readonly instanceCull?: PinnedThinInstanceCullShaders | undefined;
+        } = {},
     ) {}
-
-    /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
-    private pinnedCullWgsl(name: string): string {
-        const file = this.context.sourceFile(thinInstanceCullModule);
-        const initializer = this.context.moduleScopeConstant(file, name);
-        if (!initializer)
-            return this.context.contractError(
-                file,
-                `Expected ${thinInstanceCullModule} to declare ${name}.`,
-            );
-        const value = this.context.unwrapExpression(initializer);
-        if (!ts.isTemplateExpression(value))
-            return this.context.stringValue(value, file);
-        return (
-            value.head.text +
-            value.templateSpans
-                .map((span) => {
-                    const spliced = this.context.unwrapExpression(
-                        span.expression,
-                    );
-                    return (
-                        (ts.isIdentifier(spliced)
-                            ? this.pinnedCullWgsl(spliced.text)
-                            : this.context.stringValue(spliced, file)) +
-                        span.literal.text
-                    );
-                })
-                .join("")
-        );
-    }
 
     /** A program's native stages and its discard-free specialization. */
     private loweredProgram(
@@ -783,7 +758,7 @@ export class RendererLowerer {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
                 source.blend,
-                this.shaderAlphaToCoverage,
+                this.shaderMaterials.alphaToCoverage ?? false,
             );
             lowered = {
                 program,
@@ -810,10 +785,14 @@ export class RendererLowerer {
             const stage = emitNativeInstanceStage(
                 lowered.program,
                 source.topology === undefined,
-                (colors) =>
-                    this.pinnedCullWgsl(
-                        colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
-                    ),
+                (colors) => {
+                    const cull = this.shaderMaterials.instanceCull;
+                    if (!cull)
+                        throw new Error(
+                            `Shader program '${source.name}' splits for the instance cull without the pinned cull kernels.`,
+                        );
+                    return colors ? cull.color : cull.noColor;
+                },
             );
             lowered.instanceStage = {
                 split: "refusal" in stage ? undefined : stage,

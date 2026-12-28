@@ -9,6 +9,19 @@ import {
     importPinnedModuleWithExports,
     pinnedModuleUrl,
 } from "./pinned-shader-composer.js";
+import { refuseGeneration } from "./generation-refusal.js";
+import {
+    expressionSome,
+    forEachShaderStatement,
+    mapShaderStatements,
+    reflectWgslBindings,
+    reflectWgslModule,
+    statementExpressions,
+    wgslEntryPoints,
+    type ShaderExpression,
+    type WgslStructDeclaration,
+} from "./shader-ir.js";
+import { emitWgslStatements } from "./shader-wgsl-emitter.js";
 
 export interface PinnedDepthPyramidShaders {
     readonly copy: string;
@@ -45,52 +58,134 @@ export interface PinnedPrefilterCubeShaders {
     readonly face: string;
 }
 
-export interface PinnedThinInstanceCullShaders {
-    readonly noColor: string;
-    readonly color: string;
-}
+const isPath = (expression: ShaderExpression, ...parts: string[]): boolean =>
+    expression.kind === "path" &&
+    expression.parts.join(".") === parts.join(".");
 
-export async function composeThinInstanceCullShaders(): Promise<PinnedThinInstanceCullShaders> {
-    const mod = await importPinnedModuleWithExports<{
-        CULL_WGSL_NO_COLOR: string;
-        CULL_WGSL_COLOR: string;
-    }>("mesh/thin-instance-gpu-culling.js", [
-        "CULL_WGSL_NO_COLOR",
-        "CULL_WGSL_COLOR",
-    ]);
-    return {
-        noColor: mod.CULL_WGSL_NO_COLOR,
-        color: mod.CULL_WGSL_COLOR,
-    };
-}
-
+/**
+ * The prefilter kernel over one face of the cube. SDL_GPU binds one layer of
+ * a storage texture, so the face the pin takes from its third dispatch
+ * dimension comes from the parameter block.
+ */
 function projectPrefilterCubeToSingleFace(wgsl: string): string {
-    const replacements: readonly [string, string][] = [
-        [
-            "struct Params{size:f32,sourceSize:f32,sourceLods:f32,alpha:f32,gamma:f32,samples:f32}",
-            "struct Params{size:f32,sourceSize:f32,sourceLods:f32,alpha:f32,gamma:f32,samples:f32,face:f32,pad0:f32}",
-        ],
-        [
-            "var prefiltered:texture_storage_2d_array<rgba16float,write>;",
-            "var prefiltered:texture_storage_2d<rgba16float,write>;",
-        ],
-        ["||id.z>=6u", "||id.z>=1u"],
-        ["faceDirection(id.z,", "faceDirection(u32(params.face),"],
-        [
-            "textureStore(prefiltered,vec2i(id.xy),i32(id.z),",
-            "textureStore(prefiltered,vec2i(id.xy),",
-        ],
-    ];
-    let projected = wgsl;
-    for (const [from, to] of replacements) {
-        if (!projected.includes(from)) {
-            throw new Error(
-                `Pinned PREFILTER_WGSL no longer contains expected snippet: ${from}`,
-            );
+    const refuse = (what: string): never =>
+        refuseGeneration(
+            "texture/prefilter-cube-texture.js",
+            `Pinned PREFILTER_WGSL no longer ${what}.`,
+        );
+    const module = reflectWgslModule(wgsl);
+    const [entry, ...others] = wgslEntryPoints(module, "compute");
+    const invocation = entry?.parameters[0];
+    const [target] = reflectWgslBindings(wgsl).filter(
+        ({ type }) =>
+            type?.text === "texture_storage_2d_array<rgba16float,write>",
+    );
+    const parameters = reflectWgslBindings(wgsl).find(
+        ({ addressSpace }) => addressSpace === "uniform",
+    );
+    const block = module.declarations.find(
+        (declaration): declaration is WgslStructDeclaration =>
+            declaration.kind === "struct" &&
+            declaration.name === parameters?.type?.text,
+    );
+    if (
+        !entry ||
+        others.length > 0 ||
+        entry.parameters.length !== 1 ||
+        invocation?.attributes[0]?.name !== "builtin" ||
+        !target?.type ||
+        !parameters ||
+        !block
+    )
+        return refuse(
+            "is one compute entry over a cube storage texture and a parameter block",
+        );
+    const face = [invocation.name, "z"];
+    let bounds = 0,
+        directions = 0,
+        stores = 0;
+    const statements = mapShaderStatements(entry.statements, (expression) => {
+        if (
+            expression.kind === "binary" &&
+            expression.operator === ">=" &&
+            isPath(expression.left, ...face)
+        ) {
+            ++bounds;
+            return {
+                ...expression,
+                right: { kind: "number", value: "1u" },
+            };
         }
-        projected = projected.replaceAll(from, to);
-    }
-    return projected;
+        if (expression.kind !== "call") return expression;
+        if (
+            expression.name === "faceDirection" &&
+            expression.arguments[0] &&
+            isPath(expression.arguments[0], ...face)
+        ) {
+            ++directions;
+            return {
+                ...expression,
+                arguments: [
+                    {
+                        kind: "call",
+                        name: "u32",
+                        arguments: [
+                            { kind: "path", parts: [parameters.name, "face"] },
+                        ],
+                    },
+                    ...expression.arguments.slice(1),
+                ],
+            };
+        }
+        if (
+            expression.name === "textureStore" &&
+            expression.arguments.length === 4 &&
+            isPath(expression.arguments[0]!, target.name)
+        ) {
+            ++stores;
+            return {
+                ...expression,
+                arguments: expression.arguments.filter(
+                    (_, index) => index !== 2,
+                ),
+            };
+        }
+        return expression;
+    });
+    let faceReads = 0;
+    forEachShaderStatement(statements, (statement) => {
+        for (const expression of statementExpressions(statement))
+            expressionSome(expression, (node) => {
+                if (isPath(node, ...face)) ++faceReads;
+                return false;
+            });
+    });
+    if (bounds !== 1 || directions !== 1 || stores === 0 || faceReads !== 1)
+        return refuse(
+            "reads its face in one bound, one direction and its stores alone",
+        );
+    // Spliced from the end, so the earlier offsets stay the source's own.
+    const edits = [
+        { ...entry.body, text: `\n${emitWgslStatements(statements)}\n` },
+        {
+            start: target.head.end,
+            end: target.end,
+            text: "texture_storage_2d<rgba16float,write>;",
+        },
+        // Two lanes, so the block stays a multiple of 16 bytes.
+        {
+            start: block.start,
+            end: block.end,
+            text: `struct ${block.name}{${block.members
+                .map(({ name, type }) => `${name}:${type.source},`)
+                .join("")}face:f32,pad0:f32}`,
+        },
+    ].sort((left, right) => right.start - left.start);
+    return edits.reduce(
+        (text, { start, end, text: replacement }) =>
+            text.slice(0, start) + replacement + text.slice(end),
+        wgsl,
+    );
 }
 
 export async function composePrefilterCubeShader(): Promise<PinnedPrefilterCubeShaders> {

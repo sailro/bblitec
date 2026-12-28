@@ -15,8 +15,8 @@ import type {
     PinnedDepthPyramidShaders,
     PinnedPrefilterCubeShaders,
     PinnedSsrShaders,
-    PinnedThinInstanceCullShaders,
 } from "./pinned-ssr.js";
+import type { PinnedThinInstanceCullShaders } from "./pinned-instance-cull.js";
 import type { ComposedVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
 import { lowerShaderExternalTextures } from "./lowering/shader-external-texture.js";
@@ -3575,10 +3575,12 @@ ${wgsl}`,
         deployMipBlit: () => void,
     ): void {
         if (features.includes("renderer:scene")) {
-            const renderer = new RendererLowerer(
-                context,
-                features.includes("material:shader-alpha-to-coverage"),
-            );
+            const renderer = new RendererLowerer(context, {
+                alphaToCoverage: features.includes(
+                    "material:shader-alpha-to-coverage",
+                ),
+                instanceCull: options.thinInstanceCullShaders,
+            });
             // Only the GPU cull runs an instance stage: without it no staged
             // variant is tabled or compiled.
             const thinInstanceGpuCulling = features.includes(
