@@ -167,6 +167,27 @@ export function featureMethod(
     return found[0]!;
 }
 
+/**
+ * `gltf_json_path` over a property chain of a JSON object, where `root` names
+ * the C++ object a pinned identifier holds.
+ */
+export function gltfJsonPath(
+    expression: ts.Expression,
+    root: (name: string) => string | undefined,
+): string | undefined {
+    const keys: string[] = [];
+    let node = unwrapExpression(expression);
+    while (ts.isPropertyAccessExpression(node)) {
+        keys.unshift(node.name.text);
+        node = unwrapExpression(node.expression);
+    }
+    const object =
+        keys.length && ts.isIdentifier(node) ? root(node.text) : undefined;
+    return object
+        ? `gltf_json_path(${object}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
+        : undefined;
+}
+
 function identifierText(expression: ts.Expression): string | undefined {
     const node = unwrapExpression(expression);
     return ts.isIdentifier(node) ? node.text : undefined;

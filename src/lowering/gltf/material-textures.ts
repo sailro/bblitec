@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
+import { gltfJsonPath } from "./shared.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
 import {
     lowerGltfExtendedTexturePicker,
@@ -213,23 +214,14 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
             cpp: "mat._baseColorFactor",
             type: "f64-buffer",
         });
-        const jsonPath = (expression: ts.Expression): string | undefined => {
-            const keys: string[] = [];
-            let node = context.unwrapExpression(expression);
-            while (ts.isPropertyAccessExpression(node)) {
-                keys.unshift(node.name.text);
-                node = context.unwrapExpression(node.expression);
-            }
-            if (!ts.isIdentifier(node) || !keys.length) return undefined;
-            const root = objects.has(node.text)
-                ? node.text
-                : pointers.has(node.text)
-                  ? `gltf_material_object(${node.text})`
-                  : undefined;
-            return root
-                ? `gltf_json_path(${root}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
-                : undefined;
-        };
+        const jsonPath = (expression: ts.Expression): string | undefined =>
+            gltfJsonPath(expression, (name) =>
+                objects.has(name)
+                    ? name
+                    : pointers.has(name)
+                      ? `gltf_material_object(${name})`
+                      : undefined,
+            );
         const nativeType = (expression: ts.Expression): string => {
             const node = context.unwrapExpression(expression);
             if (ts.isIdentifier(node) && types.has(node.text))
