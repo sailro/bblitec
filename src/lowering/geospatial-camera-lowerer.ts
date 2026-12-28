@@ -292,7 +292,6 @@ export class GeospatialCameraLowerer {
         declaration: ts.Node,
         names: readonly string[],
         bindings: Map<string, PinnedBinding>,
-        indent = "    ",
     ): string {
         for (const name of names) {
             bindings.set(name, this.vector(name));
@@ -316,7 +315,7 @@ export class GeospatialCameraLowerer {
                         `Expected pinned '${name}' to be a record literal.`,
                     );
                 }
-                return `${indent}Vec3d ${name} = ${lowerer.expression(literal)};`;
+                return `    Vec3d ${name} = ${lowerer.expression(literal)};`;
             })
             .join("\n");
     }

@@ -1,7 +1,7 @@
 import { snakeCase } from "../cpp-literals.js";
 import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 import { MEDIA_QUERY } from "./canvas.js";
-import { type DataType } from "./data-types.js";
+import type { HandleKind } from "./data-types/handle-kinds.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -55,12 +55,7 @@ import {
     type TypedArrayElement,
 } from "../engine-operations.js";
 import { recordAt } from "./record-access.js";
-import {
-    optionalPresentCpp,
-    type Feature,
-    type Value,
-    type ValueKind,
-} from "./types.js";
+import { optionalPresentCpp, type Feature } from "./types.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./render-target-options.js";
 
 /** A native helper definition registered once at namespace scope when a property read emits. */
@@ -112,9 +107,52 @@ export interface EnginePropertyReadRule {
     ) => PropertyReadSpelling;
 }
 
+/** What a property rule's read yields: an engine object, plain data or a scalar. */
+type PropertyValueKind =
+    | EngineObjectKind
+    | "boolean"
+    | "color3"
+    | "color4"
+    | "data"
+    | "number"
+    | "promise"
+    | "string"
+    | "void";
+
+/** What a property rule reads: an engine object, or the node a pick answers (`optionalRetagRead`). */
+type PropertyOwner = EngineObjectKind | "picked-node";
+
+/** The plain data a property read yields, or its store takes. */
+type PropertyDataType =
+    | {
+          readonly kind:
+              | "number"
+              | "boolean"
+              | "string"
+              | "arraybuffer"
+              | "numberindex"
+              | "f32array"
+              | "u32array"
+              /** A Float32Array or a Float64Array, as the storage holds. */
+              | "float-array"
+              | "event-target"
+              | "promise";
+      }
+    | { readonly kind: "handle"; readonly handle: HandleKind }
+    | { readonly kind: "vector"; readonly element: PropertyDataType }
+    | { readonly kind: "tuple"; readonly arity: number }
+    /** A native callback of no argument. */
+    | { readonly kind: "function" }
+    | {
+          readonly kind: "optional";
+          readonly inner: PropertyDataType;
+          /** The absent state is known to be undefined. */
+          readonly undefinedOnly?: true;
+      };
+
 /** A property the compiled surface deliberately does not serve. */
 interface RefusedProperty {
-    owner: ValueKind;
+    owner: PropertyOwner;
     property: string;
     /** Says why, and what to reach for instead. */
     unsupported: string;
@@ -122,11 +160,11 @@ interface RefusedProperty {
 
 interface PropertyRead {
     /** The value kind the owner must have. */
-    owner: ValueKind;
+    owner: PropertyOwner;
     /** The property name as the source writes it. */
     property: string;
     /** The kind the read produces. */
-    value: ValueKind;
+    value: PropertyValueKind;
     /**
      * Exactly one of these says where the value lives:
      *
@@ -155,29 +193,13 @@ interface PropertyRead {
     helperOwnerField?: string;
     /** The helper's answer is the native field itself, which a store assigns (`helperStoreCpp`). */
     writable?: true;
-    /** The helper returns an owning data wrapper by value; backing storage may be shared. */
-    helperReturnsFreshData?: true;
     /**
      * The pin's typed array a list-of-numbers read holds (a mesh's
      * Float32Array world matrix), which an IR program reads as one.
      */
     pinnedTypedArray?: TypedArrayElement;
-    retag?: true;
+    retag?: PropertyOwner;
     barrier?: true;
-    /**
-     * Carries the owner's scene-material identity onto the value read.
-     * The native read is a record field either way; this is the pin's
-     * object identity, which a field read alone would drop.
-     */
-    carriesScenePbrMaterial?: true;
-    /**
-     * Carries the owner's shadow-generator identity onto the value read,
-     * the same way the material rule carries its record: `light.shadowGenerator`
-     * is how the corpus hands the generator to `setShadowTaskCasterMeshes`,
-     * and the manifest entry is what tells generation which casters that
-     * registration named.
-     */
-    carriesShadowGenerator?: true;
     /**
      * What the pin's slot holds before anything fills it, where the native
      * one holds `invalid_handle`: a read boxed as a value answers it
@@ -195,22 +217,6 @@ interface PropertyRead {
     optionalFound?: (ownerCpp: string, engineCpp?: string) => string;
     /** Concrete storage used by a Texture2D-valued native property. */
     textureStorage?: "file" | "stored";
-    /** JavaScript object/typed-array truthiness for a retained native value. */
-    alwaysTruthy?: true;
-    /**
-     * Carries the owner's `isDepthTexture` and `renderTextureSource` onto
-     * the value read, for a read that names the owner's own attachment.
-     */
-    carriesRenderTextureAspect?: true;
-    renderTextureAspect?: "depth";
-    /** Carries the owner's proven target descriptor onto the target read. */
-    carriesRenderTargetSignature?: true;
-    /**
-     * Carries which recorded node-particle set the owner names onto the
-     * value read, so the element access that follows can say which set's
-     * system it took.
-     */
-    carriesNodeParticleSet?: true;
     /**
      * A second, constant argument to `helper`. The Web Audio parameter
      * reads are `audio_node_param(owner, AudioParamName::Gain)` -- the
@@ -220,10 +226,6 @@ interface PropertyRead {
     helperArgument?: string;
     /** The read spelled over the owner expression by its record (`webAudioMemberRead`). */
     access?: (owner: string) => string;
-    /**
-     * This read is a clock rather than a constant: see `Value.impure`.
-     */
-    impure?: true;
     /** A generated helper this property read makes reachable. */
     feature?: Feature;
     /** Multiple (or single) features this property read makes reachable. */
@@ -236,16 +238,9 @@ interface PropertyRead {
      * value arrives as `kind: "data"`, which is what the comparison, sink
      * and binding paths consume.
      */
-    dataType?: DataType;
+    dataType?: PropertyDataType;
     /** The native scalar field uses std::optional rather than js::Nullable. */
     nativeOptionalScalar?: "double" | "bool";
-    /** A producer whose optional native carrier is statically known present. */
-    knownPresent?: (owner: Value) => boolean;
-    /**
-     * Rejects an owner this read cannot serve, returning the message.
-     * Runs before anything is emitted.
-     */
-    reject?: (owner: Value) => string | undefined;
 }
 
 type PropertyRule = PropertyRead | RefusedProperty;
@@ -265,7 +260,7 @@ type PropertyRule = PropertyRead | RefusedProperty;
  */
 interface HandleCollectionRead {
     /** The value kind the owner must have. */
-    owner: ValueKind;
+    owner: PropertyOwner;
     /** The property name as the source writes it. */
     property: string;
     /**
@@ -275,8 +270,6 @@ interface HandleCollectionRead {
      */
     field?: string;
     record?: readonly [collection: string, field: string];
-    /** The generated temporary's label, so emitted names stay stable. */
-    temporaryLabel: string;
 }
 
 const handleCollections: readonly HandleCollectionRead[] = [
@@ -284,13 +277,11 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "scene",
         property: "meshes",
         field: "meshes",
-        temporaryLabel: "scene_mesh",
     },
     {
         owner: "scene",
         property: "animationGroups",
         field: "animation_groups",
-        temporaryLabel: "animation_group",
     },
     {
         // The container's own groups, before addToScene registers them with
@@ -298,7 +289,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "animationGroups",
         record: ["assets", "animation_groups"],
-        temporaryLabel: "asset_animation_group",
     },
     {
         // `container.flowGraphRuntimes`: the KHR_interactivity runtimes
@@ -308,7 +298,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "flowGraphRuntimes",
         record: ["assets", "flow_graph_runtimes"],
-        temporaryLabel: "flow_graph_runtime",
     },
     {
         // `container.flowGraphs`: the graphs the document declares, parsed at
@@ -316,7 +305,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "flowGraphs",
         record: ["assets", "flow_graphs"],
-        temporaryLabel: "flow_graph",
     },
     {
         // `getContainerMeshes(container)` flattens the container's entity
@@ -326,14 +314,12 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "meshes",
         record: ["assets", "meshes"],
-        temporaryLabel: "asset_mesh",
     },
     {
         // `AssetContainer.cameras` — see AssetRecord::cameras.
         owner: "asset",
         property: "cameras",
         record: ["assets", "cameras"],
-        temporaryLabel: "asset_camera",
     },
     {
         // HierarchyInstancePool.meshes: the descendant carrier meshes, in the
@@ -341,7 +327,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "hierarchy-instance-pool",
         property: "meshes",
         record: ["hierarchy_instance_pools", "meshes"],
-        temporaryLabel: "hierarchy_instance_mesh",
     },
     {
         // `AssetContainer.skeletons` — one per glTF skin instance, filled
@@ -351,7 +336,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "skeletons",
         record: ["assets", "skeletons"],
-        temporaryLabel: "asset_skeleton",
     },
     {
         // `AssetContainer._gaussianSplats` — one cloud per GS primitive the
@@ -363,7 +347,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "_gaussianSplats",
         record: ["assets", "gaussian_splats"],
-        temporaryLabel: "asset_gaussian_splat",
     },
 ];
 
@@ -384,11 +367,11 @@ const AUDIO_PARAM_RULES: readonly PropertyRule[] = AUDIO_PARAM_NAMES.map(
 /** A table's rules by (owner kind, property): the first claiming each pair. */
 type RuleIndex<Rule> = ReadonlyMap<string, Rule>;
 
-function ruleKey(owner: ValueKind, property: string): string {
+function ruleKey(owner: PropertyOwner, property: string): string {
     return `${owner}:${property}`;
 }
 
-function indexRules<Rule extends { owner: ValueKind; property: string }>(
+function indexRules<Rule extends { owner: PropertyOwner; property: string }>(
     table: readonly Rule[],
 ): RuleIndex<Rule> {
     const index = new Map<string, Rule>();
@@ -433,13 +416,23 @@ function propertyRulesOf(
     return propertyRulesByKey.get(`${owner}:${property}`) ?? [];
 }
 
+/** Why the compiled surface does not serve `owner.property`, where a rule says so (`RefusedProperty`). */
+export function refusedPropertyReason(
+    owner: string,
+    property: string,
+): string | undefined {
+    for (const rule of propertyRulesOf(owner, property))
+        if ("unsupported" in rule) return rule.unsupported;
+    return undefined;
+}
+
 /** The rule in a table claiming this (owner kind, property) pair. */
 function ruleFor<Rule>(
     index: RuleIndex<Rule>,
-    owner: Pick<Value, "kind">,
+    owner: PropertyOwner,
     property: string,
 ): Rule | undefined {
-    return index.get(ruleKey(owner.kind, property));
+    return index.get(ruleKey(owner, property));
 }
 
 /**
@@ -512,11 +505,7 @@ export function enginePropertyReadRule(
                 spell: () => ({ cpp: "bbl::ir::Value()", value: true }),
             };
     }
-    const collection = ruleFor(
-        handleCollectionsByKey,
-        { kind: owner },
-        property,
-    );
+    const collection = ruleFor(handleCollectionsByKey, owner, property);
     if (collection)
         return {
             features: NO_FEATURES,
@@ -608,22 +597,17 @@ export function enginePropertyReadRule(
 /**
  * The native field `owner.property` names where a field rule claims it
  * (a record field or a struct field), for an owner held as `ownerCpp` in
- * the engine `engineCpp`; undefined where none does, or, with `number`,
- * where the field holds no number. IR engine emission reads and writes
- * engine object fields through it.
+ * the engine `engineCpp`; undefined where none does. IR engine emission
+ * reads and writes engine object fields through it.
  */
 export function fieldLocation(
     owner: string,
     property: string,
     ownerCpp: string,
     engineCpp: string,
-    number = false,
 ): string | undefined {
     for (const rule of propertyRulesOf(owner, property))
-        if (
-            ("record" in rule || "field" in rule) &&
-            (!number || ("value" in rule && rule.value === "number"))
-        )
+        if ("record" in rule || "field" in rule)
             return nativeLocation(rule, ownerCpp, engineCpp);
     return undefined;
 }
@@ -700,7 +684,7 @@ export function helperDataRead(
 ):
     | {
           readonly cpp: string;
-          readonly dataType: DataType;
+          readonly dataType: PropertyDataType;
           readonly feature?: Feature;
           readonly pinnedTypedArray?: TypedArrayElement;
       }
@@ -731,8 +715,8 @@ export function helperStoreCpp(
     property: string,
 ):
     | {
-          readonly value: ValueKind;
-          readonly dataType?: DataType;
+          readonly value: PropertyValueKind;
+          readonly dataType?: PropertyDataType;
           readonly cpp: (
               ownerCpp: string,
               engineCpp: string,
@@ -776,7 +760,7 @@ export function domEventTargetCpp(
  * device recovery rebuilds, read over the owner held as `ownerCpp`.
  */
 export interface EnginePathRead {
-    readonly owner: ValueKind;
+    readonly owner: PropertyOwner;
     readonly link: string;
     readonly property: string;
     readonly value: "gpu-texture" | "number";
@@ -841,7 +825,7 @@ export function optionalRetagRead(
     property: string,
 ):
     | {
-          readonly kind: ValueKind;
+          readonly kind: PropertyOwner;
           readonly found: (ownerCpp: string, engineCpp: string) => string;
       }
     | undefined {
@@ -852,7 +836,7 @@ export function optionalRetagRead(
             "optionalFound" in rule &&
             rule.optionalFound
         )
-            return { kind: rule.value, found: rule.optionalFound };
+            return { kind: rule.retag, found: rule.optionalFound };
     return undefined;
 }
 
@@ -963,12 +947,12 @@ function spriteRendererLayersCpp(engine: string, renderer: string): string {
  * engine emission reads engine object collections through it.
  */
 export function handleCollectionLocation(
-    owner: ValueKind,
+    owner: PropertyOwner,
     property: string,
     ownerCpp: string,
     engineCpp: string,
 ): string | undefined {
-    const rule = ruleFor(handleCollectionsByKey, { kind: owner }, property);
+    const rule = ruleFor(handleCollectionsByKey, owner, property);
     return rule && nativeLocation(rule, ownerCpp, engineCpp);
 }
 
@@ -987,20 +971,14 @@ export const TOUCH_NUMBER_FIELDS: ReadonlyMap<string, string> = new Map([
     ["force", "force"],
 ]);
 
-/**
- * Exported for the table-validation test beside it, which is what keeps
- * a container-returning helper from shipping without
- * `helperReturnsFreshData` -- the flag whose absence bound a C++
- * reference into a returned temporary and made a pick point alternate
- * between two values run to run.
- */
+/** The property table, in the order `propertyRulesOf` answers a pair's rules. */
 function buildPropertyRules(): readonly PropertyRule[] {
     return [
         {
             owner: "light",
             property: "_bumpLightVersion",
             value: "data",
-            dataType: { kind: "function", parameters: [] },
+            dataType: { kind: "function" },
             helper: "bbl::light_version_callback",
             helperTakesEngine: true,
             feature: "light:parameters",
@@ -1168,18 +1146,16 @@ function buildPropertyRules(): readonly PropertyRule[] {
             owner: "compute-task",
             property: "dispose",
             value: "data",
-            dataType: { kind: "function", parameters: [], identity: true },
+            dataType: { kind: "function" },
             helper: "bbl::compute_task_dispose",
-            helperReturnsFreshData: true,
             writable: true,
         },
         {
             owner: "compute-task",
             property: "record",
             value: "data",
-            dataType: { kind: "function", parameters: [], identity: true },
+            dataType: { kind: "function" },
             helper: "bbl::compute_task_record",
-            helperReturnsFreshData: true,
             feature: "compute:task-execution",
         },
         ...(["width", "height", "depthOrArrayLayers"] as const).map(
@@ -1221,19 +1197,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             optionalFound: (owner) =>
                 `static_cast<bool>((${owner})->compute_sampler)`,
         },
-        ...(["platform-mouse-event", "platform-keyboard-event"] as const).map(
-            (owner): PropertyRead => ({
-                owner,
-                property: "persisted",
-                value: "data",
-                helper: "bbl::dom_event_persisted",
-                dataType: {
-                    kind: "optional",
-                    inner: { kind: "boolean" },
-                    undefinedOnly: true,
-                },
-            }),
-        ),
         // --- Flow graphs ----------------------------------------------------
         // A container's declared graphs and attached runtimes are handles into
         // the generated graph; the pin's records behind them stay at generation.
@@ -1299,9 +1262,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::pal::audio_current_time",
             helperOwnerField: "context",
             feature: "audio:engine",
-            // The audio clock advances on the audio thread; two reads are two
-            // instants. A scene binding it to a `const` means one.
-            impure: true,
         },
         {
             owner: "audio-engine",
@@ -1311,7 +1271,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helperOwnerField: "context",
             feature: "audio:engine",
             dataType: { kind: "string" },
-            impure: true,
         },
         // The lowered bus and source records' own names
         // (`bblite/upstream_static_sound.hpp`).
@@ -1322,7 +1281,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "number",
             access: (engine) =>
                 `static_cast<double>(${engine}.draw_call_count)`,
-            impure: true,
         },
         ...(["audio-bus", "audio-source"] as const).map(
             (owner): PropertyRead => ({
@@ -1351,7 +1309,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property,
             value: "number",
             access: (owner) => `${owner}->get_${native}()`,
-            impure: true,
         })),
         // A lowered sound buffer's getters over its decoded buffer.
         ...(
@@ -1385,9 +1342,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "number",
             helper: "bbl::pal::audio_current_time",
             feature: "audio:engine",
-            // The audio clock advances on the audio thread; two reads are two
-            // instants. A scene binding it to a `const` means one.
-            impure: true,
         },
         {
             owner: "audio-context",
@@ -1423,7 +1377,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
                     : { value: shape }),
                 helper: `bbl::pal::audio_element_${member}`,
                 feature: "audio:media-element",
-                impure: true,
             }),
         ),
         ...AUDIO_BUFFER_PROPERTIES.map(([property, member]): PropertyRead => ({
@@ -1443,7 +1396,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 value,
                 helper: `bbl::pal::audio_${native}`,
                 feature: "audio:buffer-source",
-                impure: true,
             }),
         ),
         // A panner's attributes and models, as the program last wrote them.
@@ -1454,7 +1406,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::pal::audio_panner_property",
             helperArgument: `bbl::pal::PannerProperty::${member}`,
             feature: "audio:panner",
-            impure: true,
         })),
         ...PANNER_MODELS.map(([property, which]): PropertyRead => ({
             owner: "audio-node",
@@ -1463,20 +1414,17 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::pal::audio_panner_model",
             helperArgument: `bbl::pal::PannerModel::${which}`,
             feature: "audio:panner",
-            impure: true,
         })),
         {
             owner: "audio-node",
             property: "buffer",
             value: "data",
             helper: "bbl::pal::audio_source_buffer",
-            helperReturnsFreshData: true,
             dataType: {
                 kind: "optional",
                 inner: { kind: "handle", handle: "audio-buffer" },
             },
             feature: "audio:buffer-source",
-            impure: true,
         },
         {
             // A float the automation timeline advances, read once as the
@@ -1486,7 +1434,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "number",
             access: webAudioMemberRead("AudioParam", "value"),
             feature: "audio:engine",
-            impure: true,
         },
         // MediaStreamAudioDestinationNode.stream: one stream per node.
         {
@@ -1511,7 +1458,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 value,
                 helper: `bbl::pal::media_stream_${native}`,
                 feature: "platform:media-stream",
-                ...(impure ? { impure: true as const } : {}),
+                ...(impure ? {} : {}),
             }),
         ),
         ...MEDIA_STREAM_TRACK_PROPERTIES.map(
@@ -1521,7 +1468,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 value,
                 helper: `bbl::pal::media_stream_track_${native}`,
                 feature: "platform:media-stream",
-                ...(impure ? { impure: true as const } : {}),
+                ...(impure ? {} : {}),
             }),
         ),
 
@@ -1532,7 +1479,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "_device",
             value: "gpu-device",
             helper: "bbl::gpu_device_identity",
-            impure: true,
         },
         {
             owner: "engine",
@@ -1540,7 +1486,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "number",
             helper: "bbl::pal::gpu_frame_time_ms",
             feature: "engine:gpu-task-timing",
-            impure: true,
         },
         // The GPU resources device recovery rebuilds, as identities a program
         // compares across a recovery (scene164).
@@ -1550,7 +1495,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "gpu-environment",
             dataType: { kind: "handle", handle: "gpu-environment" },
             helper: "bbl::environment_identity",
-            impure: true,
             feature: "engine:device-recovery",
         },
         {
@@ -1559,7 +1503,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "gpu-texture",
             dataType: { kind: "handle", handle: "gpu-texture" },
             helper: "bbl::environment_texture_identity",
-            impure: true,
         },
         {
             owner: "shadow-generator",
@@ -1568,7 +1511,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "handle", handle: "gpu-texture" },
             helper: "bbl::shadow_texture_identity",
             helperTakesEngine: true,
-            impure: true,
             feature: "engine:device-recovery",
         },
         // A GPU texture's size, natively known for the textures the program
@@ -1602,7 +1544,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::swapchain_render_target_extent",
             helperTakesEngine: true,
             helperArgument: String(property === "_height"),
-            impure: true,
         })),
         // A render target's `_colorTexture`, read through a cast: null until a
         // build allocated it and after disposal, and a new object at each
@@ -1617,8 +1558,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             },
             helper: "bbl::render_target_color_texture",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            impure: true,
             feature: "frame-graph:color-texture-identity",
         },
         // Its `_colorView`, read through a cast: the view `buildRenderTarget`
@@ -1633,8 +1572,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             },
             helper: "bbl::render_target_color_view_object",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            impure: true,
             feature: "frame-graph:color-texture-identity",
         },
         {
@@ -1777,7 +1714,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             owner: "camera",
             property: "ortho",
             value: "camera-ortho",
-            retag: true,
             engineRead: {
                 cpp: (camera, engine) =>
                     `(${recordAt(`${engine}.cameras`, camera)}.orthographic ? bbl::ir::box_engine<bbl::CameraHandle>(${camera}) : bbl::ir::Value())`,
@@ -1785,22 +1721,9 @@ function buildPropertyRules(): readonly PropertyRule[] {
             },
         },
         {
-            // `set.systems` is the pin's own array, and the element access that
-            // follows names one of its systems by index. The read produces the
-            // set again rather than a kind of its own: what identifies a system
-            // is the set plus the index, and the bake refuses an index the built
-            // set has no system for.
-            owner: "node-particle-set",
-            property: "systems",
-            value: "node-particle-set",
-            retag: true,
-            carriesNodeParticleSet: true,
-        },
-        {
             owner: "camera",
             property: "worldMatrix",
-            value: "camera-world-matrix",
-            retag: true,
+            value: "data",
             engineRead: {
                 cpp: (camera, engine) =>
                     `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${engine}.cameras`, camera)}))`,
@@ -1831,7 +1754,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 undefinedOnly: true,
             },
             record: ["meshes", "visible.source_value()"],
-            helperReturnsFreshData: true,
         },
         {
             owner: "mesh",
@@ -1851,7 +1773,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 undefinedOnly: true,
             },
             record: ["meshes", "pickable.source_value()"],
-            helperReturnsFreshData: true,
         },
         {
             owner: "mesh",
@@ -1870,23 +1791,11 @@ function buildPropertyRules(): readonly PropertyRule[] {
         },
         {
             owner: "texture",
-            property: "texture",
-            value: "texture",
-            retag: true,
-            alwaysTruthy: true,
-        },
-        {
-            owner: "texture",
             property: "sampler",
             value: "gpu-sampler",
             dataType: { kind: "handle", handle: "gpu-sampler" },
             helper: "bbl::stored_texture_gpu_sampler",
             helperTakesEngine: true,
-            reject: (owner) =>
-                owner.dataType?.kind === "handle" &&
-                owner.dataType.handle === "texture"
-                    ? undefined
-                    : "Texture2D.sampler is read off a stored texture handle.",
         },
         {
             owner: "mesh",
@@ -1930,7 +1839,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "material",
             record: ["materials", "shadow_caster_material"],
             absent: "undefined",
-            impure: true,
         },
         {
             // A material's own `environmentIntensity`, absent where neither its
@@ -1959,8 +1867,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "optional", inner: { kind: "boolean" } },
             helper: "bbl::shader_material_alpha_blending",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            knownPresent: (owner: Value) => owner.shaderVariant !== undefined,
         },
         {
             // `ShaderMaterial.depthWrite`, fixed at creation; another material has none.
@@ -1970,8 +1876,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "optional", inner: { kind: "boolean" } },
             helper: "bbl::shader_material_depth_write",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            knownPresent: (owner: Value) => owner.shaderVariant !== undefined,
         },
         {
             // Material is the polymorphic source object, and every loader copies
@@ -2028,13 +1932,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::material_color",
             helperTakesEngine: true,
             helperArgument: `bbl::MaterialColorSlot::${slot}`,
-            helperReturnsFreshData: true,
-            ...(property === "diffuseColor" || property === "specularColor"
-                ? {
-                      knownPresent: (owner: Value) =>
-                          owner.standardMaterial === true,
-                  }
-                : {}),
         })),
         {
             owner: "material",
@@ -2109,15 +2006,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "shadowGenerator",
             value: "shadow-generator",
             record: ["lights", "shadow_generator"],
-            carriesShadowGenerator: true,
-        },
-        {
-            // The pin's `_config` is the generator's configuration, which the
-            // native record keeps beside the generator's other fields.
-            owner: "shadow-generator",
-            property: "_config",
-            value: "shadow-generator-config",
-            retag: true,
         },
         {
             // Every family's render gate reads it each frame: a scene that sets
@@ -2171,7 +2059,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "vector", element: { kind: "number" } },
             helper: "bbl::gamepad_axes",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
         },
         {
             owner: "gamepad",
@@ -2183,7 +2070,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             },
             helper: "bbl::gamepad_buttons",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
         },
         {
             owner: "gamepad-button",
@@ -2290,8 +2176,8 @@ function buildPropertyRules(): readonly PropertyRule[] {
             // member the reached slice asks for is below.
             owner: "picking-info",
             property: "pickedMesh",
-            value: "picked-node",
-            retag: true,
+            value: "data",
+            retag: "picked-node",
             optionalFound: (ownerCpp) =>
                 `(${ownerCpp}.picked_kind != bbl::PickedNodeKind::none)`,
             engineRead: {
@@ -2324,14 +2210,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 inner: { kind: "tuple", arity: 3 },
             },
             helper: "bbl::picked_point",
-            // `picked_point` BUILDS its nullable from the record's own array, so
-            // the value is owned rather than aliased storage. Without this a
-            // `const point = info.pickedPoint` after the pin's own null guard
-            // binds a C++ reference into the helper's returned temporary and
-            // reads freed memory afterwards -- which scene 113 caught as a pick
-            // point that alternated between two values run to run while every
-            // input to it stayed bit-identical.
-            helperReturnsFreshData: true,
         },
         {
             // The pinned Mesh name — see MeshRecord::name for who fills it.
@@ -2391,7 +2269,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::mesh_cpu_stream_owner",
             helperArgument: `&bbl::MeshCpuStreams::${member}`,
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
             feature: "mesh:geometry-access",
         })),
         {
@@ -2404,9 +2281,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "vector", element: { kind: "number" } },
             helper: "bbl::mesh_world_matrix_array",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
             pinnedTypedArray: "f32",
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2416,8 +2291,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "f32array" },
             helper: "bbl::transform_node_world_matrix_view",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2427,8 +2300,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "numberindex" },
             helper: "bbl::scene_node_world_matrix_view",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2438,9 +2309,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "vector", element: { kind: "number" } },
             helper: "bbl::asset_root_world_matrix_array",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
             pinnedTypedArray: "f32",
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2450,8 +2319,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "vector", element: { kind: "number" } },
             helper: "bbl::mesh_bound_min_array",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2461,8 +2328,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "vector", element: { kind: "number" } },
             helper: "bbl::mesh_bound_max_array",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
-            alwaysTruthy: true,
             feature: "mesh:geometry-access",
         },
         {
@@ -2505,34 +2370,15 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "_version",
             value: "number",
             access: (pool) => `bbl::thin_instance_data(${pool}).version`,
-            impure: true,
             feature: "mesh:thin-instances",
         },
         {
             owner: "thin-instance-pool",
             property: "matrices",
             value: "data",
-            dataType: {
-                kind: "union",
-                members: [{ kind: "f32array" }, { kind: "f64array" }],
-            },
+            dataType: { kind: "float-array" },
             helper: "bbl::thin_instance_matrices",
-            helperReturnsFreshData: true,
             feature: "mesh:thin-instances",
-        },
-        {
-            // `ySort.enabled` — sprite-2d-y-sort.ts keeps the flag on the state it
-            // returns, and `disableSprite2DYSort` is the only thing that clears it,
-            // in the same call that detaches the state from its layer. So the live
-            // question the port asks the layer is the same one, and reading it
-            // rather than folding true is what keeps a scene that later disables
-            // its layer honest.
-            owner: "sprite-2d-y-sort",
-            property: "enabled",
-            value: "boolean",
-            helper: "bbl::sprite_2d_y_sort_enabled",
-            helperTakesEngine: true,
-            feature: "sprite:2d-y-sort",
         },
         {
             owner: "hierarchy-instance-pool",
@@ -2593,7 +2439,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "number",
             dataType: { kind: "number" },
             helper: "bbl::scene_renderable_version",
-            impure: true,
         },
         {
             // The pin exposes this only as an internal lifecycle sentinel: removal
@@ -2610,7 +2455,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "rt",
             value: "render-target",
             field: "rt",
-            carriesRenderTargetSignature: true,
         },
         {
             // `loadSplat`'s promise that the sort worker has produced its first
@@ -2632,9 +2476,7 @@ function buildPropertyRules(): readonly PropertyRule[] {
             dataType: { kind: "arraybuffer" },
             helper: "bbl::splat_data",
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
             feature: "loader:splat-data",
-            alwaysTruthy: true,
         },
         {
             // Which attachment `rtt.ts` hands back is the target's own fact,
@@ -2643,9 +2485,8 @@ function buildPropertyRules(): readonly PropertyRule[] {
             // asked again downstream.
             owner: "render-target-texture",
             property: "texture",
-            value: "render-texture",
+            value: "texture",
             field: "texture",
-            carriesRenderTextureAspect: true,
             engineRead: {
                 cpp: (owner, engine) =>
                     retainedRenderTextureCpp(engine, `${owner}.texture`),
@@ -2655,9 +2496,8 @@ function buildPropertyRules(): readonly PropertyRule[] {
         {
             owner: "render-target-texture",
             property: "depthTexture",
-            value: "render-texture",
+            value: "texture",
             field: "depth_texture",
-            renderTextureAspect: "depth",
             optionalFound: renderTargetDepthFound,
             engineRead: {
                 cpp: (owner, engine) =>
@@ -2682,7 +2522,6 @@ function buildPropertyRules(): readonly PropertyRule[] {
             },
             helper,
             helperTakesEngine: true,
-            helperReturnsFreshData: true,
             // The grab's texture is a render target's facade.
             feature: RENDER_TARGET_FACADE_FEATURE,
         })),
@@ -3039,44 +2878,6 @@ export function cameraRecordRule(
     property: string,
 ): CameraRecordField | undefined {
     return getCameraRecordFields().get(property);
-}
-
-/**
- * The material facts a read of a mesh's `material` carries from its owner
- * (`carriesScenePbrMaterial`): the scene PBR material or the Standard
- * family the mesh was given, else, on a mesh no scene record names, a
- * loaded asset's PBR material.
- */
-export function carriedMaterialFacts(
-    owner: Value,
-): Pick<
-    Value,
-    | "scenePbrMaterialIndex"
-    | "standardMaterial"
-    | "assetPbrMaterial"
-    | "assetWholeMeshList"
-> {
-    return {
-        ...(owner.scenePbrMaterialIndex !== undefined
-            ? { scenePbrMaterialIndex: owner.scenePbrMaterialIndex }
-            : {}),
-        ...(owner.standardMaterial ? { standardMaterial: true as const } : {}),
-        ...(owner.kind === "mesh" &&
-        owner.sceneMeshIndex === undefined &&
-        owner.scenePbrMaterialIndex === undefined &&
-        !owner.standardMaterial
-            ? {
-                  assetPbrMaterial: true as const,
-                  // The container a proven whole-list walk is visiting, when this
-                  // mesh came from one. A loaded material has no scene-side record
-                  // to stamp, so this is the only compile-time identity a setter
-                  // reaching it has: the document whose materials compose.
-                  ...(owner.assetWholeMeshList
-                      ? { assetWholeMeshList: owner.assetWholeMeshList }
-                      : {}),
-              }
-            : {}),
-    };
 }
 
 /** The modifier keys keyboard, mouse and touch events report (`bbl::PlatformModifierKeys`). */

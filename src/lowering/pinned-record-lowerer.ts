@@ -8594,7 +8594,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         form: ts.Node,
         operands: readonly ts.Expression[],
         render: () => string | undefined,
-        order: OperandOrder = "unordered",
     ): string | undefined {
         let declined = false;
         const text = this.sequenced(
@@ -8605,7 +8604,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 if (rendered === undefined) declined = true;
                 return rendered ?? "";
             },
-            order,
+            "unordered",
         );
         return declined ? undefined : text;
     }

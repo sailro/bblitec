@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
-import { findPinnedTint } from "../src/tint-tool.js";
+import { findPinnedTint } from "./pinned-tint.js";
 import { validateTintStages } from "./tint-stage-validation.js";
 
 const tint = findPinnedTint(

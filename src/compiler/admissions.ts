@@ -1,4 +1,4 @@
-import type { Value } from "./types.js";
+import type { ObjectFacts } from "./types.js";
 
 /**
  * A scene's registration in the registered scenes' light topologies, in
@@ -6,8 +6,8 @@ import type { Value } from "./types.js";
  * none where generation knows none of its lights. Whether it was added.
  */
 export function registerSceneTopology(
-    registered: Array<Value["sceneTopologyState"]>,
-    scene: Value | undefined,
+    registered: Array<ObjectFacts["sceneTopologyState"]>,
+    scene: ObjectFacts | undefined,
 ): boolean {
     const identity = scene?.sceneTopologyState;
     if (identity && registered.includes(identity)) return false;

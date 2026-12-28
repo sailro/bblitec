@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import type { CompilerSymbols } from "./symbols.js";
 import type { ResolvedCompileOptions } from "./types.js";
 // Browser environment recognition and bounded erasure. Platform-backed
@@ -219,7 +219,7 @@ export function canvasContextIds(
  * element by (`documentLookupId`), its argument's text read by `textOf`.
  */
 export function documentLookupCallId(
-    context: Pick<LoweringServices, "checker" | "unwrap">,
+    context: Pick<ReachServices, "checker" | "unwrap">,
     expression: ts.Expression,
     textOf: (argument: ts.Expression) => string | undefined,
 ): string | undefined {
@@ -261,7 +261,7 @@ function lookupText(context: PrimaryCanvasContext, argument: ts.Expression) {
  * declaration alone: the program scan above runs outside any scope.
  */
 export function constInitializer(
-    context: Pick<LoweringServices, "checker" | "unwrap">,
+    context: Pick<ReachServices, "checker" | "unwrap">,
     identifier: ts.Identifier,
 ): ts.Expression | undefined {
     const initializer = constInitializerOf(context.checker, identifier);

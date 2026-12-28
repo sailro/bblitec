@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import {
     arrayElementType,
     boundedTupleElements,

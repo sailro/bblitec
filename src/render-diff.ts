@@ -1559,7 +1559,8 @@ export function buildRenderDiff(
     };
 }
 
-export function formatRenderDiff(report: RenderDiffReport, limit = 30): string {
+export function formatRenderDiff(report: RenderDiffReport): string {
+    const limit = 30;
     const lines: string[] = [];
     lines.push(
         `Render diff: ${report.scene} (native backend ${report.backend})`,

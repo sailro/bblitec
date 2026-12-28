@@ -1,6 +1,6 @@
 import ts from "typescript";
 import { keyIndex } from "../compiler/syntax.js";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import {
     arrayElementType,

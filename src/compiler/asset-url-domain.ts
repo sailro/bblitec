@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
 import { resolveBundledAsset } from "./assets.js";
 import { deploymentUrl } from "./deployment.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 
 /**
  * The packaged files a URL with unknown fragments (undefined parts) can
@@ -12,7 +12,7 @@ import type { LoweringServices } from "./lowering-services.js";
  */
 export function packagedFiles(
     context: {
-        readonly options: LoweringServices["options"];
+        readonly options: ReachServices["options"];
         fail(node: ts.Node, message: string): never;
     },
     site: ts.Node,

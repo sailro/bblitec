@@ -11,7 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import { memo } from "./memo.js";
-import { site as irSite } from "./print.js";
+import { site as irSite } from "./site.js";
 import { createHash } from "node:crypto";
 import { dirname, relative, resolve } from "node:path";
 import ts from "typescript";
@@ -117,7 +117,6 @@ import {
     IR_BODY_HEADERS,
     offscreen2DCall,
     intrinsicInterface,
-    servedEventMethodCalls,
     structuralListenerName,
     regexpLiteralCpp,
     closureOf,
@@ -159,7 +158,6 @@ import {
     type NativeCallbackSpec,
 } from "./intrinsics.js";
 import {
-    eventMethodCalled,
     onlyTestsParameter,
     eventParameterUse,
     type EventParameterUse,
@@ -220,7 +218,6 @@ import {
     statementUnit,
 } from "./refusal.js";
 import {
-    callbackFunction,
     callbackFunctions,
     engineCallName,
     generationValue,
@@ -15466,7 +15463,7 @@ class ProgramEmitter {
                                 typeof exponent === "number"
                                     ? exponent
                                     : undefined,
-                            ).cpp
+                            )
                           : `(${l} ${operator} ${r})`;
                 const bigints = (l: string, r: string): string =>
                     operator === "**"
@@ -21652,11 +21649,6 @@ class ProgramEmitter {
                 this.engineProgram !== undefined &&
                 call !== undefined &&
                 this.engine(node, scope).auditedStyle?.(call) === true,
-            servedEventMethod: () =>
-                (this.servedEventCalls ??= servedEventMethodCalls(
-                    this.program,
-                    (expression) => callbackFunction(expression, this.program),
-                )).has(node),
             runtimeLocation: () => this.engineProgram?.runtimeLocation,
             documentUrl: () => this.engineProgram?.documentUrl,
             nonNullStruct: (kind) => this.nonNullStruct(kind),
@@ -21668,8 +21660,6 @@ class ProgramEmitter {
         const id = structOf(kind);
         return id !== undefined && this.nativeStruct(id).absent === "none";
     }
-    /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
-    private servedEventCalls: Set<ts.Node> | undefined;
     private parameterCallArgs:
         Map<IrLocal, readonly GenerationValue[] | null> | undefined;
 
@@ -22978,16 +22968,6 @@ class ProgramEmitter {
                 },
                 get eventUse(): EventParameterUse | undefined {
                     return getEventUse();
-                },
-                get passesEvent(): (() => boolean) | undefined {
-                    const called = getCalled();
-                    if (called?.parameters.length !== 1 || getEventUse())
-                        return undefined;
-                    return () =>
-                        !eventMethodCalled(
-                            program,
-                            called.parameters[0]!.local.type,
-                        );
                 },
                 ...(argument
                     ? {

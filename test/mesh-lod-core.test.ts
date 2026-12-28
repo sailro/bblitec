@@ -7,11 +7,8 @@ import {
     pinnedMeshoptDecoder,
     pinnedMeshoptVersion,
 } from "../src/compressed-geometry.js";
-import { LoweringContext } from "../src/lowering/context.js";
-import {
-    lowerMeshLoDCore,
-    MESH_LOD_CORE_MODULES,
-} from "../src/lowering/mesh-lod-records.js";
+import { MESH_LOD_LIBRARY } from "../src/lowering/mesh-lod-library.js";
+import { MESH_LOD_CORE_MODULES } from "../src/lowering/mesh-lod-records.js";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
@@ -20,14 +17,16 @@ import {
 } from "./native-fixture.js";
 import {
     type Exports,
+    exportedFunctions,
+    libraryFunctionsHeader,
     pinnedModules,
-    recordFamilyHeader,
     type Vector,
     viewProjection,
+    writeLibraryPrelude,
 } from "./pinned-library-fixtures.js";
 
 /**
- * The pinned MeshLoD core lowered by the record model, compiled with the
+ * The pinned MeshLoD core lowered by the library's record model, compiled with the
  * native fixture compiler and run over the statue's three `.mlod`
  * primitives, against the pinned modules executed under Node with the pin's
  * own meshopt decoder on the same scenario: the container parse, page
@@ -699,8 +698,11 @@ test("the native meshopt decoder is the release the pinned decoder script is bui
 });
 
 test("the lowered MeshLoD core parses, decodes, selects and caches the statue as the pin does", async (t) => {
-    const family = lowerMeshLoDCore(new LoweringContext());
-    const header = recordFamilyHeader(family);
+    const header = libraryFunctionsHeader(
+        MESH_LOD_LIBRARY,
+        exportedFunctions(MESH_LOD_CORE_MODULES),
+        MESH_LOD_LIBRARY.includes,
+    );
     // The decoder is the platform's; the error codes stay the pin's strings.
     assert.match(header, /bbl::pal::MeshoptDecoder decoder/);
     assert.match(header, /"MLOD_PAGE_INTEGRITY"/);
@@ -724,6 +726,7 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
     }
     const directory = resolve("artifacts/test-mesh-lod-core");
     mkdirSync(directory, { recursive: true });
+    writeLibraryPrelude(directory);
     writeFileSync(resolve(directory, "mesh-lod-core.hpp"), header);
     const scenarioPath = resolve(directory, "scenario.json");
     writeFileSync(scenarioPath, JSON.stringify(values));

@@ -1,10 +1,10 @@
 import { assetPathCpp } from "./assets.js";
 import { packBakedCsgMesh, type BakedCsgMesh } from "../pinned-csg.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 
 /** A baked mesh's typed streams packaged as an asset, by its output path. */
 export function bakedMeshAsset(
-    registry: LoweringServices["assetRegistry"],
+    registry: ReachServices["assetRegistry"],
     mesh: BakedCsgMesh,
 ): string {
     const payload = Buffer.from(packBakedCsgMesh(mesh)).toString("base64");

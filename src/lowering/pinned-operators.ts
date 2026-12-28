@@ -190,13 +190,10 @@ export function exponentiationCall(
     base: string,
     exponent: string,
     staticExponent: number | undefined,
-): { readonly cpp: string; readonly jsData: boolean } {
+): string {
     return staticExponent !== undefined && Number.isFinite(staticExponent)
-        ? {
-              cpp: `std::pow(${base}, ${exponent})`,
-              jsData: false,
-          }
-        : { cpp: `bbl::js::power_js(${base}, ${exponent})`, jsData: true };
+        ? `std::pow(${base}, ${exponent})`
+        : `bbl::js::power_js(${base}, ${exponent})`;
 }
 
 /** `=` and the compound assignments, by syntax kind, with their spelling. */
@@ -222,8 +219,7 @@ export const ASSIGNMENT_OPERATORS: ReadonlyMap<ts.SyntaxKind, string> = new Map<
 /**
  * The number `previous op= right` stores: the one compound-assignment rule
  * scene code and pinned bodies share. `native` when C++'s own `op=` means
- * JavaScript's; `jsData` when the spelling reaches the runtime helpers. A
- * bitwise form applies its operator's helper, `%=` is the floating
+ * JavaScript's. A bitwise form applies its operator's helper, `%=` is the floating
  * remainder, and `staticRight` lets `**=` spell `std::pow` as `**` does.
  */
 export function compoundAssignmentValue(
@@ -234,18 +230,16 @@ export function compoundAssignmentValue(
 ): {
     readonly cpp: string;
     readonly native: boolean;
-    readonly jsData: boolean;
 } {
     if (operator === "**=")
         return {
-            ...exponentiationCall(previous, right, staticRight),
+            cpp: exponentiationCall(previous, right, staticRight),
             native: false,
         };
     if (operator === "%=")
         return {
             cpp: pinnedRemainderCall(previous, right),
             native: false,
-            jsData: false,
         };
     const kind = [...ASSIGNMENT_OPERATORS].find(
         ([, spelling]) => spelling === operator,
@@ -258,12 +252,10 @@ export function compoundAssignmentValue(
         ? {
               cpp: jsBitwiseCall(bitwise, previous, right)!,
               native: false,
-              jsData: true,
           }
         : {
               cpp: `(${previous} ${operator.slice(0, -1)} ${right})`,
               native: true,
-              jsData: false,
           };
 }
 

@@ -212,7 +212,6 @@ function runAsync(
     arguments_: string[],
     environment: NodeJS.ProcessEnv,
     capture: string[] | undefined,
-    timeoutMs?: number,
 ): Promise<void> {
     return new Promise((resolve_, reject) => {
         const child = spawn(command, arguments_, {
@@ -220,17 +219,6 @@ function runAsync(
             env: environment,
             windowsHide: true,
         });
-        const timeout =
-            timeoutMs === undefined
-                ? undefined
-                : setTimeout(() => {
-                      child.kill();
-                      reject(
-                          new Error(
-                              `${command} exceeded the ${timeoutMs} ms execution bound.`,
-                          ),
-                      );
-                  }, timeoutMs);
         child.stdout?.on("data", (chunk: Buffer) =>
             capture?.push(chunk.toString()),
         );
@@ -238,11 +226,9 @@ function runAsync(
             capture?.push(chunk.toString()),
         );
         child.on("error", (error) => {
-            clearTimeout(timeout);
             reject(error);
         });
         child.on("close", (status) => {
-            clearTimeout(timeout);
             if (status === 0) {
                 resolve_();
                 return;

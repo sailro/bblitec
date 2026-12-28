@@ -8,8 +8,6 @@ import {
     specifierSourceName,
     expressionHasEffects,
     equalityOperator,
-    argumentForParameter,
-    type ParameterInput,
     functionOfDeclaration,
     isFunctionWithBody,
     type FunctionWithBody,
@@ -19,8 +17,7 @@ import {
     isConstDeclaration,
     isParsedSource,
 } from "./syntax.js";
-import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
-import { boundedTupleElements } from "./type-facts.js";
+import { someAnalysisNode } from "./analysis-walk.js";
 import { numberFormatOf } from "./number-intrinsics.js";
 
 /** The two names a scene spells the pinned package with. */
@@ -555,67 +552,6 @@ export function valueSymbolOf(
 }
 
 /**
- * How a walk reads names: the symbol it compares a name by, and each
- * parsed file's names by that same symbol.
- */
-interface SymbolNames {
-    valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
-    valueSymbolNames(
-        file: ts.SourceFile,
-    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>;
-}
-
-type NameResolver = (
-    checker: ts.TypeChecker,
-    identifier: ts.Identifier,
-) => ts.Symbol | undefined;
-
-/** Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
-const fileSymbolNames = new WeakMap<
-    NameResolver,
-    WeakMap<
-        ts.TypeChecker,
-        WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
-    >
->();
-
-/**
- * Every identifier of `file`, types included, by the symbol `resolve` reads
- * it as, in source order (a preorder walk's).
- */
-function namesBySymbol(
-    checker: ts.TypeChecker,
-    file: ts.SourceFile,
-    resolve: NameResolver,
-): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
-    let byChecker = fileSymbolNames.get(resolve);
-    if (!byChecker) fileSymbolNames.set(resolve, (byChecker = new WeakMap()));
-    let byFile = byChecker.get(checker);
-    if (!byFile) byChecker.set(checker, (byFile = new WeakMap()));
-    let names = byFile.get(file);
-    if (names) return names;
-    const found = new Map<ts.Symbol, ts.Identifier[]>();
-    forEachAnalysisNode(file, (node) => {
-        if (!ts.isIdentifier(node)) return;
-        const symbol = resolve(checker, node);
-        if (!symbol) return;
-        const named = found.get(symbol);
-        if (named) named.push(node);
-        else found.set(symbol, [node]);
-    });
-    byFile.set(file, (names = found));
-    return names;
-}
-
-/** Every identifier of `file` by its {@link valueSymbolOf}, in source order. */
-export function valueSymbolNames(
-    checker: ts.TypeChecker,
-    file: ts.SourceFile,
-): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
-    return namesBySymbol(checker, file, valueSymbolOf);
-}
-
-/**
  * The declaration a call, construction or tag resolves to: a function,
  * method, constructor or signature; a JSDoc signature declares none.
  */
@@ -1131,77 +1067,6 @@ export function nullishLiteral(
 }
 
 /**
- * {@link argumentForParameter}, with an argument the checker knows is
- * `undefined` (`f(undefined)`, `f(void 0)`) taking the parameter's default
- * as JavaScript does, and a parameter a spread bounded tuple fills read as
- * that tuple's element.
- */
-export function parameterInput(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    declaration: Pick<ts.SignatureDeclarationBase, "parameters">,
-    parameterIndex: number,
-): ParameterInput {
-    const input = argumentForParameter(call, declaration, parameterIndex);
-    const initializer = declaration.parameters[parameterIndex]?.initializer;
-    if (input.kind === "unknown")
-        return (
-            spreadTupleInput(checker, call, declaration, parameterIndex) ??
-            input
-        );
-    return input.kind === "argument" &&
-        initializer &&
-        nullishLiteral(checker, input.argument) === "undefined"
-        ? { kind: "default", initializer }
-        : input;
-}
-
-/**
- * The argument or spread tuple element a parameter receives where spreads
- * of bounded tuples precede it: each spreads its elements in order, so a
- * later position is known only past tuples whose elements are all required.
- * Undefined when a position stays the run time's, the parameter is a rest
- * one, or an optional element might leave a defaulted parameter unfilled.
- */
-function spreadTupleInput(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    declaration: Pick<ts.SignatureDeclarationBase, "parameters">,
-    parameterIndex: number,
-): ParameterInput | undefined {
-    const parameter = declaration.parameters[parameterIndex];
-    if (!parameter || parameter.dotDotDotToken) return undefined;
-    let position = 0;
-    for (const argument of call.arguments ?? []) {
-        if (!ts.isSpreadElement(argument)) {
-            if (position === parameterIndex)
-                return { kind: "argument", argument };
-            position++;
-            continue;
-        }
-        const elements = boundedTupleElements(
-            checker,
-            checker.getTypeAtLocation(argument.expression),
-        );
-        if (!elements) return undefined;
-        const index = parameterIndex - position;
-        if (index < elements.length)
-            return (elements[index]!.flags & ts.ElementFlags.Required) === 0 &&
-                parameter.initializer
-                ? undefined
-                : { kind: "element", spread: argument.expression, index };
-        if (
-            elements.some(
-                ({ flags }) => (flags & ts.ElementFlags.Required) === 0,
-            )
-        )
-            return undefined;
-        position += elements.length;
-    }
-    return undefined;
-}
-
-/**
  * An equality testing one operand against a nullish literal: `x === null`,
  * `undefined != x`, `x == void 0`. A loose test matches both null and
  * undefined. Undefined when no operand is a {@link nullishLiteral}.
@@ -1318,16 +1183,12 @@ export function pinnedConstantProperty(
         : undefined;
 }
 
-export class CompilerSymbols implements SymbolNames {
+export class CompilerSymbols {
     public constructor(private readonly checker: ts.TypeChecker) {}
 
     /** See {@link libraryGlobal}. */
     public libraryGlobal(expression: ts.Expression): string | undefined {
         return libraryGlobal(this.checker, expression);
-    }
-
-    public isNullishLiteral(expression: ts.Expression): boolean {
-        return isNullishLiteral(this.checker, expression);
     }
 
     /** Resolve a generation-known enum value through its pinned declaration,
@@ -1357,22 +1218,8 @@ export class CompilerSymbols implements SymbolNames {
         })?.name;
     }
 
-    /** See {@link pinnedConstantProperty}. */
-    public pinnedConstantProperty(
-        expression: ts.PropertyAccessExpression,
-    ): number | string | undefined {
-        return pinnedConstantProperty(this.checker, expression);
-    }
-
     public valueSymbol(identifier: ts.MemberName): ts.Symbol | undefined {
         return valueSymbolOf(this.checker, identifier);
-    }
-
-    /** See {@link valueSymbolNames}. */
-    public valueSymbolNames(
-        file: ts.SourceFile,
-    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
-        return valueSymbolNames(this.checker, file);
     }
 
     /** A value's defining module and an export of that same resolved symbol. */

@@ -729,8 +729,6 @@ interface MainCppProjection {
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
     continuationStorageReached?: boolean;
-    /** A reached constructed promise can end a synchronous activation at its await. */
-    pendingActivations?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
@@ -751,7 +749,6 @@ export type MainIncludeProjection = Pick<
     | "runtimeMeshProfiles"
     | "jsRandomReached"
     | "continuationStorageReached"
-    | "pendingActivations"
     | "throwReached"
     | "postProcessCompositeCount"
     | "screenSpaceTaskCount"
@@ -1026,7 +1023,7 @@ ${(
     .filter(([feature]) => features.includes(feature))
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
-${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
+${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}#include <bblite/pal.hpp>
 ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>
@@ -1043,7 +1040,6 @@ ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""
 export function standaloneMainCpp(options: {
     readonly body: string;
     readonly extraction?: boolean;
-    readonly pendingActivations?: boolean;
 }): string {
     return `
 int main(${options.extraction ? "int argc, char** argv" : ""}) {
@@ -1059,7 +1055,7 @@ ${
 }\
 ${options.body}
         return 0;
-    }${options.pendingActivations ? ' catch (const bbl::js::PendingActivation&) {\n        std::cerr << "Babylon Lite native error: the entry awaited a constructed promise still pending, which the synchronous lowering cannot resume.\\n";\n        return 1;\n    }' : ""} catch (...) {
+    } catch (...) {
         return bbl::report_uncaught_error(std::current_exception());
     }
 }

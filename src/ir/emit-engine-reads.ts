@@ -19,6 +19,7 @@ import {
     fieldPrimitive,
     fieldValueKind,
     handleHoldsNull,
+    refusedPropertyReason,
 } from "../compiler/properties.js";
 import { recordAt } from "../compiler/record-access.js";
 import { textLayerPositionCpp } from "../compiler/text-surface.js";
@@ -611,7 +612,8 @@ export function emitEngineRead(
     if (!location)
         return refuse(
             node,
-            `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
+            (object.handle && refusedPropertyReason(object.handle, name)) ??
+                `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
         );
     // A native colour is no JavaScript value; an engine operation
     // takes it whole (`colorField`).

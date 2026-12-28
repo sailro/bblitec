@@ -1,7 +1,7 @@
 // Shader-material descriptors retain stable creation-order IDs and declared
 // resource slots. Scene-local stages lower through typed Shader IR after their
 // reached draws establish the mesh layout; unused descriptors need no stages.
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import ts from "typescript";
 import { cppIdentifierPattern } from "../cpp-literals.js";
@@ -58,15 +58,10 @@ export interface ShaderMaterialContext
         ObjectValidationContext,
         StaticBooleanContext,
         Pick<
-            LoweringServices,
+            ReachServices,
             | "checker"
             | "sceneManifest"
-            | "objectProperty"
-            | "compileValue"
-            | "compileStaticString"
             | "symbols"
-            | "emit"
-            | "program"
             | "evaluationOrder"
             | "unwrap"
             | "fail"

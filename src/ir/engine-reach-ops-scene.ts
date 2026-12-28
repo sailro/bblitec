@@ -1585,8 +1585,6 @@ export function operation(
         return {
             kind: "material",
             value: {
-                kind: "material",
-                cpp: "",
                 ...madeMaterialFacts(reached.material),
             },
         };
@@ -1595,8 +1593,6 @@ export function operation(
         return {
             kind: "light",
             value: {
-                kind: "light",
-                cpp: "",
                 lightKind: reached.lightKind,
                 lightIdentity: {},
             },
@@ -2338,7 +2334,6 @@ export function operation(
                 );
             state.callbacks.add(fn);
             state.walk.reachUnorderedFunction(fn);
-            state.sceneManifest.reachedNodeParticles.nativeProvider = true;
             state.preparedCalls.set(
                 call,
                 preparedCall(preparedKey(name), (_engine, operands) => {
@@ -3065,8 +3060,6 @@ export function operation(
                     !reachThinInstanceGpuCulling(
                         state.sceneManifest,
                         {
-                            kind: "mesh",
-                            cpp: "",
                             sceneMeshIndex: mesh.sceneMeshIndex,
                         },
                         typeof known === "boolean" ? known : undefined,
@@ -4031,9 +4024,7 @@ export function operation(
                 if (resource?.kind === "light") {
                     recordSceneLight(
                         state.sceneManifest,
-                        scene?.kind === "scene"
-                            ? scene.value
-                            : { kind: "scene", cpp: "__deferred_scene__" },
+                        scene?.kind === "scene" ? scene.value : {},
                         resource.value,
                     );
                 }

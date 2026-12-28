@@ -1500,7 +1500,6 @@ void register_node_particle_set_2d(
                 "double",
                 values,
                 number,
-                undefined,
                 "span",
             );
             tables.push(...declaration.lines);
@@ -2448,7 +2447,6 @@ function particleColumnsCpp(
                   "float",
                   values,
                   bakedFloatLiteral,
-                  undefined,
                   "span",
               );
               declarations.push(...declaration.lines);
@@ -2460,7 +2458,6 @@ function particleColumnsCpp(
         "std::int32_t",
         bake.frames ?? [],
         (value) => `${value}`,
-        undefined,
         "span",
     );
     return `\n${declarations.join("\n")}\nconst ParticleRenderColumns render_columns_${index}{${spans.join(", ")}};\n${cells.lines.join("\n")}\nconst auto sprite_cells_${index} = ${cells.expression};\n`;

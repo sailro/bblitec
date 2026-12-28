@@ -9,6 +9,7 @@ import {
     KEYBOARD_EVENT_MEMBERS,
     MOUSE_EVENT_MEMBERS,
     TOUCH_EVENT_MEMBERS,
+    refusedPropertyReason,
     TOUCH_NUMBER_FIELDS,
     domEventTargetCpp,
     type PlatformEventMember,
@@ -45,40 +46,6 @@ export interface EventParameterUse {
      * record holds the native event (`bbl::ir::native_event_key`).
      */
     readonly native?: true;
-}
-
-/**
- * Whether the program calls an event method (`DOM_EVENT_METHODS`) on a
- * value of `type`'s interface anywhere: a passed-on event's record
- * (`passedEventUse`) serves no method call.
- */
-export function eventMethodCalled(
-    program: EventProgram,
-    type: ts.Type,
-): boolean {
-    const symbol = type.getNonNullableType().getSymbol();
-    let called = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                !expression.callee.receiver
-            )
-                return;
-            const method = /\.prototype\.(\w+)$/.exec(
-                expression.callee.name,
-            )?.[1];
-            if (
-                method !== undefined &&
-                DOM_EVENT_METHODS.has(method) &&
-                expression.callee.receiver.type
-                    .getNonNullableType()
-                    .getSymbol() === symbol
-            )
-                called = true;
-        });
-    return called;
 }
 
 /**
@@ -631,7 +598,8 @@ export function eventRecordCpp(
         for (const name of use.touchMembers)
             if (!TOUCH_NUMBER_FIELDS.has(name))
                 refuse(
-                    `${reader}'s read of a Touch's ${name} is not spelled yet.`,
+                    refusedPropertyReason("touch", name) ??
+                        `${reader}'s read of a Touch's ${name} is not spelled yet.`,
                 );
     // A listener can keep its record beyond dispatch. Copy only the shared
     // flags for the fields that change while other listeners run, never a

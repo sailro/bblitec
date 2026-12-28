@@ -535,9 +535,7 @@ export function nativeCallbackCall(
 ): string | undefined {
     const callback =
         object.handle && helperDataRead(object.handle, method, object.cpp, "");
-    return callback?.dataType.kind === "function" &&
-        callback.dataType.parameters.length === 0 &&
-        args.length === 0
+    return callback?.dataType.kind === "function" && args.length === 0
         ? `${callback.cpp}();`
         : undefined;
 }

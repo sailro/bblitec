@@ -12,7 +12,7 @@ import test from "node:test";
 import ts from "typescript";
 import { fieldOffsets } from "../src/capture-uniforms.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
-import { findPinnedTint } from "../src/tint-tool.js";
+import { findPinnedTint } from "./pinned-tint.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
 import {
@@ -20,7 +20,6 @@ import {
     pinnedPbrVertexOutputs,
 } from "../src/pinned-material-vertex.js";
 import {
-    extractWgslFunction,
     importPinnedModule,
     pinnedLibraryRoot,
 } from "../src/pinned-shader-composer.js";
@@ -67,6 +66,32 @@ const flags = [
     [true, false, true],
     [true, true, true],
 ] as const;
+
+/**
+ * One top-level `fn` definition of a WGSL text, verbatim: braces nest only
+ * through its body.
+ */
+function extractWgslFunction(source: string, name: string): string {
+    const start = source.indexOf(`fn ${name}(`);
+    if (start < 0) {
+        throw new Error(`Pinned composed WGSL declares no function '${name}'.`);
+    }
+    let depth = 0;
+    let seenBody = false;
+    for (let index = start; index < source.length; index++) {
+        const character = source[index];
+        if (character === "{") {
+            depth++;
+            seenBody = true;
+        } else if (character === "}") {
+            depth--;
+            if (seenBody && depth === 0) {
+                return source.slice(start, index + 1);
+            }
+        }
+    }
+    throw new Error(`Pinned composed WGSL function '${name}' is unterminated.`);
+}
 
 function nativeModule(source: string) {
     const helper = source.includes("fn bblReadBoneMatrix(")

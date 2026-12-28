@@ -1,7 +1,7 @@
 // The scene composition records one compilation accumulates for its
 // manifest: reached shader programs, meshes, materials, lights, shadows,
 // sprites, effects and frame-graph tasks. Intrinsic lowerers stamp them
-// through `LoweringServices.sceneManifest`; the compiler projects them into
+// through `ReachServices.sceneManifest`; the compiler projects them into
 // `manifest.json` once the entry walk is complete.
 import type ts from "typescript";
 import type { CompileAdaptation } from "../fidelity.js";
@@ -10,7 +10,7 @@ import type { MaterialPluginManifest } from "../pinned-material-plugins.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
 import { writable } from "./writable.js";
 import { nodeParticleManifest } from "./intrinsics/particle.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { SceneMaterialRecorder } from "./scene-materials.js";
 import {
     drawsOnInstanceLanes,
@@ -51,7 +51,7 @@ import type {
     PickDiscardRuleManifest,
     SplatFragmentManifest,
     SpriteCustomShaderManifest,
-    Value,
+    ObjectFacts,
 } from "./types.js";
 
 /**
@@ -59,7 +59,7 @@ import type {
  * engine reach (`src/ir/engine-reach.ts`).
  */
 export interface SceneManifestContext extends Pick<
-    LoweringServices,
+    ReachServices,
     | "fail"
     | "failAtFile"
     | "refuseLoweredSite"
@@ -70,9 +70,9 @@ export interface SceneManifestContext extends Pick<
 > {
     /** The scene topologies registration recorded in run order. */
     readonly admissions: {
-        readonly temporalRegisteredScenes: readonly Value["sceneTopologyState"][];
+        readonly temporalRegisteredScenes: readonly ObjectFacts["sceneTopologyState"][];
     };
-    readonly assets: Pick<LoweringServices["assets"], "values">;
+    readonly assets: Pick<ReachServices["assets"], "values">;
     /** Whether the program's engine started before the current site. */
     readonly engineLifecycle: { engineHasStarted(): boolean };
 }
@@ -152,7 +152,7 @@ export class SceneManifestRecorder {
         Readonly<
             Omit<ShadowGeneratorManifest, "casters"> & {
                 casters: readonly ShadowCasterMeshManifest[];
-                lightIdentity?: NonNullable<Value["lightIdentity"]>;
+                lightIdentity?: NonNullable<ObjectFacts["lightIdentity"]>;
                 /** The generator's creation, where an unresolved light refuses. */
                 site: ts.Node;
             }
@@ -164,14 +164,13 @@ export class SceneManifestRecorder {
     private dynamicMeshOpacity = false;
     /** The active lights and kinds, kept in one receiver-binding order. */
     private readonly sceneLights: Array<{
-        identity: NonNullable<Value["lightIdentity"]>;
+        identity: NonNullable<ObjectFacts["lightIdentity"]>;
         kind: LightKind;
     }> = [];
-    /** Scene topology survives value reconstruction through record fields. */
-    private readonly sceneTopologyStates = new Map<
-        string,
-        NonNullable<Value["sceneTopologyState"]>
-    >();
+    /** The lights added to scenes generation does not know apart. */
+    private readonly unknownSceneTopology: NonNullable<
+        ObjectFacts["sceneTopologyState"]
+    > = { lights: [] };
     private dynamicSceneLights = false;
     private mutableToneMappingEnabled = false;
     private optionalEnvironment = false;
@@ -645,7 +644,7 @@ export class SceneManifestRecorder {
         }
     }
 
-    /** The record counts a later `repeatComposition` or profile pass starts from. */
+    /** The record counts a later profile pass starts from. */
     public compositionMark(): CompositionMark {
         return {
             meshes: this.sceneMeshes.length,
@@ -653,55 +652,6 @@ export class SceneManifestRecorder {
             shaders: this.reachedShaderPrograms.length,
             nodeMaterials: this.reachedNodeMaterials.length,
         };
-    }
-
-    /**
-     * Repeats the meshes and material slots one iteration of a parameterized
-     * resource loop recorded after `mark`, for the remaining iterations, in
-     * creation order. `checkTotals` sees the final counts first.
-     */
-    public repeatComposition(
-        mark: CompositionMark,
-        iterations: number,
-        checkTotals: (totalMeshes: number, totalMaterials: number) => void,
-    ): void {
-        const firstMesh = mark.meshes;
-        const firstMaterial = mark.materials;
-        const meshes = this.sceneMeshes.slice(firstMesh);
-        const materials =
-            this.sceneMaterialGltfAssetsBefore.slice(firstMaterial);
-        if (meshes.length === 0 && materials.length === 0) return;
-        const totalMeshes = firstMesh + meshes.length * iterations;
-        const totalMaterials = firstMaterial + materials.length * iterations;
-        checkTotals(totalMeshes, totalMaterials);
-        for (let iteration = 1; iteration < iterations; ++iteration) {
-            for (const [offset, mesh] of meshes.entries()) {
-                const source = firstMesh + offset;
-                const index = this.sceneMeshes.length;
-                this.sceneMeshes.push({ ...mesh });
-                const material = this.sceneMeshMaterials.get(source);
-                if (material) {
-                    this.recordSceneMeshMaterial(index, {
-                        ...material,
-                        standardMaterial: mesh.standardMaterial === true,
-                        standardMaterialPluginIndex:
-                            mesh.standardMaterialPluginIndex,
-                        sceneShaderVariant: mesh.shaderVariant,
-                        sceneShaderVariants: mesh.shaderVariants,
-                    });
-                }
-                if (this.shadowReceiverMeshes.has(source)) {
-                    this.shadowReceiverMeshes.add(index);
-                }
-                if (this.meshOpacityMeshes.has(source)) {
-                    this.meshOpacityMeshes.add(index);
-                }
-            }
-            for (const loadCount of materials) {
-                this.sceneMaterialGltfAssetsBefore.push(loadCount);
-                this.sceneMaterials.recordSceneMaterialSlot();
-            }
-        }
     }
 
     /** glTF containers take native profiles instead of creation order (see the manifest field). */
@@ -861,7 +811,7 @@ export class SceneManifestRecorder {
      */
     public recordPbrStateWrite(
         material: Pick<
-            Value,
+            ObjectFacts,
             "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
         >,
         write: Parameters<SceneMaterialRecorder["recordPbrStateWrite"]>[1],
@@ -913,7 +863,7 @@ export class SceneManifestRecorder {
 
     public recordStandardMaterialPlugins(
         plugins: readonly MaterialPluginManifest[],
-        material: NonNullable<Value["standardMaterialInput"]>,
+        material: NonNullable<ObjectFacts["standardMaterialInput"]>,
     ): number {
         return this.sceneMaterials.recordStandardMaterialPlugins(
             plugins,
@@ -1124,7 +1074,7 @@ export class SceneManifestRecorder {
      */
     public recordShadowGenerator(
         entry: Omit<ShadowGeneratorManifest, "casters"> & {
-            lightIdentity?: NonNullable<Value["lightIdentity"]>;
+            lightIdentity?: NonNullable<ObjectFacts["lightIdentity"]>;
             site: ts.Node;
         },
     ): number {
@@ -1144,7 +1094,7 @@ export class SceneManifestRecorder {
     }
 
     /** Preserve a light's position when a compile-time tuple becomes data. */
-    public recordDataLightSlot(value: Value, index: number): void {
+    public recordDataLightSlot(value: ObjectFacts, index: number): void {
         if (!value.lightIdentity) return;
         const slots =
             value.lightIdentity.dataCollectionIndices ?? new Set<number>();
@@ -1171,7 +1121,7 @@ export class SceneManifestRecorder {
 
     /** All shadow filter kinds recorded for a given light identity (in reach order, deduplicated). */
     public shadowFiltersForLight(
-        lightIdentity: NonNullable<Value["lightIdentity"]>,
+        lightIdentity: NonNullable<ObjectFacts["lightIdentity"]>,
     ): readonly ("esm" | "pcf" | "csm")[] {
         const filters = new Set<"esm" | "pcf" | "csm">();
         for (let i = 0; i < this.shadowGenerators.length; ++i) {
@@ -1268,7 +1218,7 @@ export class SceneManifestRecorder {
      */
     public recordSceneShaderMaterialDraw(
         meshIndex: number | undefined,
-        material: Value,
+        material: ObjectFacts,
         possible = false,
     ): void {
         const draws: Map<number | undefined, Set<string>> = possible &&
@@ -1473,15 +1423,16 @@ export class SceneManifestRecorder {
     }
 
     /** Place a light in the current scene topology and bind its generators. */
-    public addSceneLight(scene: Value, light: Value, kind: LightKind): void {
+    public addSceneLight(
+        scene: ObjectFacts,
+        light: ObjectFacts,
+        kind: LightKind,
+    ): void {
         const identity = light.lightIdentity;
         if (!identity) {
             throw new Error("A scene light is missing its compiler identity.");
         }
-        const topology = scene.sceneTopologyState ??
-            this.sceneTopologyStates.get(scene.cpp) ?? { lights: [] };
-        writable(scene).sceneTopologyState = topology;
-        this.sceneTopologyStates.set(scene.cpp, topology);
+        const topology = scene.sceneTopologyState ?? this.unknownSceneTopology;
         const index = topology.lights.length;
         writable(topology.lights).push({ identity, kind });
         this.sceneLights.push({ identity, kind });
@@ -1510,13 +1461,10 @@ export class SceneManifestRecorder {
     }
 
     /** Remove a light and compact the slots exactly as Array.splice does. */
-    public removeSceneLight(scene: Value, light: Value): void {
+    public removeSceneLight(scene: ObjectFacts, light: ObjectFacts): void {
         const identity = light.lightIdentity;
         if (!identity) return;
-        const topology = scene.sceneTopologyState ??
-            this.sceneTopologyStates.get(scene.cpp) ?? { lights: [] };
-        writable(scene).sceneTopologyState = topology;
-        this.sceneTopologyStates.set(scene.cpp, topology);
+        const topology = scene.sceneTopologyState ?? this.unknownSceneTopology;
         const index = topology.lights.findIndex(
             (entry) => entry.identity === identity,
         );
@@ -1642,7 +1590,7 @@ export class SceneManifestRecorder {
      * no compile-time identity to ask about, so the question is the
      * runtime's: the emitted read raises the pin's own non-null failure.
      */
-    public meshHasThinInstancePool(owner: Value): boolean {
+    public meshHasThinInstancePool(owner: ObjectFacts): boolean {
         return (
             owner.sceneMeshIndex === undefined ||
             this.sceneMeshes[owner.sceneMeshIndex]?.thinInstances !== undefined
@@ -1673,7 +1621,7 @@ export class SceneManifestRecorder {
      * records its pool. A mesh with no compile-time identity has no such
      * state to read, so the call stands and the runtime decides.
      */
-    public meshMayHaveThinInstanceGpuCulling(owner: Value): boolean {
+    public meshMayHaveThinInstanceGpuCulling(owner: ObjectFacts): boolean {
         return (
             owner.sceneMeshIndex === undefined ||
             this.sceneMeshes[owner.sceneMeshIndex]?.thinInstanceGpuCulling ===

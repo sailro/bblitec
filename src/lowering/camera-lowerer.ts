@@ -528,22 +528,6 @@ ${this.lowerArcRotateFactoryBody()}`,
         };
     }
 
-    public lowerArcRotateFactory(
-        gltfCameras = false,
-        highPrecisionMatrix = false,
-        geospatial = false,
-    ): LoweredSource {
-        const math = this.lowerCameraMath(
-            gltfCameras,
-            highPrecisionMatrix,
-            geospatial,
-        );
-        return {
-            ...math,
-            source: `${math.source}\n${this.lowerArcRotateFactoryBody()}`,
-        };
-    }
-
     /** Translate the source projector, including each nullable plane fallback. */
     public lowerOrthographicProjection(
         writer = "mat4_ortho_off_center_lh_to_ref",

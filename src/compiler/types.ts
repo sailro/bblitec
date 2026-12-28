@@ -1,5 +1,3 @@
-import { type ValueMetadataKey } from "./values/metadata.js";
-import type { Value } from "./values/model.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
 import type { CompileAdaptation } from "../fidelity.js";
@@ -15,11 +13,9 @@ import type {
 } from "../pinned-node-particle.js";
 import type { MaterialPluginManifest } from "../pinned-material-plugins.js";
 import type { PinnedStandardMaterialInput } from "../pinned-standard-variants.js";
-import type { DataType } from "./data-types.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import type { DeploymentOptions } from "./deployment.js";
-export type { Value } from "./values/model.js";
 export { optionalPresentCpp } from "./values/model.js";
 
 /** A static host-page element projected beside scene-created retained UI. */
@@ -394,7 +390,6 @@ export interface VolumetricFogDepthMapping {
 export interface VolumetricFogMediumTermManifest {
     readonly key: string;
     readonly label: string;
-    readonly uniformName: string;
     readonly uniformFloatCount: number;
     readonly shader: string;
     readonly tint?: string;
@@ -435,7 +430,6 @@ export interface VolumetricFogProgramManifest {
     readonly densityShader: string | null;
     readonly densityUniformFloatCount: number;
     readonly densitySampleExpression: string | null;
-    readonly densityMaskCount: number;
     readonly sunShadowType: "none" | "esm" | "pcf" | "csm";
     readonly selfShadow: boolean;
     readonly farField: boolean;
@@ -447,7 +441,6 @@ export interface VolumetricFogProgramManifest {
         readonly VolumetricFogSelectedLightManifest[] | null;
     readonly volumes?: VolumetricFogVolumesManifest | null;
     readonly clusteredLights?: VolumetricFogClusteredManifest | null;
-    readonly phaseFree: boolean;
     readonly samples: number;
 }
 
@@ -1238,8 +1231,6 @@ export interface CompiledNodeParticles extends Omit<
     NodeParticleBakeRequest,
     "sets" | "billboards" | "registrations"
 > {
-    /** A reached wrapper emits its sampling callback even before a set is built. */
-    nativeProvider?: true;
     sets: NodeParticleSetRequest[];
     billboards: Array<{
         readonly set: number;
@@ -1714,435 +1705,6 @@ export interface NodeParticleManifest {
     billboards: Array<{ set: number; system: number }>;
 }
 
-export type ValueKind =
-    /**
-     * `processAreaLightTexture`'s result: a processed rect-area emission
-     * image, baked at generation, which only `light.emissionTexture` takes.
-     */
-    | "area-light-image"
-    | "node-input"
-    | "text-font"
-    | "text-data"
-    | "text-renderable"
-    | "text-layer"
-    | "text-renderer"
-    | "text-run"
-    | "text-run-ref"
-    | "text-vector"
-    | "worker"
-    | "worker-scope"
-    | "worker-resize-observer"
-    | "worker-mutation-observer"
-    | "worker-media-query"
-    | "worker-message-event"
-    | "worker-error-event"
-    | "offscreen-canvas"
-    | "message-port"
-    | "message-channel"
-    | "transferable"
-    | "promise"
-    | "animation-clip"
-    | "animation-group"
-    /** One graph a glTF container declares, read off its own list. */
-    | "flow-graph"
-    /** One attached KHR_interactivity runtime, read off its container's list. */
-    | "flow-graph-runtime"
-    /**
-     * The include/exclude target-name filter `createAnimationGroupMask`
-     * builds. Its two fields are both compile-time -- a constant array of
-     * names and one of the pin's two enum members -- so the value declares
-     * nothing native and the assignment to `group.mask` is what emits.
-     */
-    | "animation-group-mask"
-    /**
-     * A typed array's `constructor`, read off a value whose storage kind
-     * fixes it; `new` and the static factories accept it as the class.
-     */
-    | "typed-array-constructor"
-    | "animation-manager"
-    | "asset-entity"
-    | "asset-root"
-    | "asset"
-    | "boolean"
-    /** A bounded native Blob containing the source parts' concatenated bytes. */
-    | "blob"
-    | "browser"
-    /** An engine-owned opaque URL token referring to one live native Blob. */
-    | "object-url"
-    /** A one-selection snapshot returned by a retained file input. */
-    | "file-list"
-    /** A shared opaque handle to immutable bytes returned by the host picker. */
-    | "file"
-    /** A FileReader: its handlers and the text of its last read. */
-    | "file-reader"
-    /** A DOM element created by reached scene code and owned by the native UI IR. */
-    | "ui-element"
-    | "callback"
-    | "camera"
-    /**
-     * The `Math.random` function itself, saved by a scene that replaces it
-     * for a node-particle bake and puts it back afterwards. It emits
-     * nothing: the replacement parameterizes generation and the restore
-     * closes that window.
-     */
-    | "js-random"
-    /**
-     * The binding `registerNodeParticleSet2D*` returns: the hook and the
-     * layers it attached, which upstream owns and this port folds into the
-     * generated registrar. Every operation on it refuses at its own
-     * intrinsic, and the corpus only reports its state through the canvas
-     * dataset -- so a read of it erases with the instrumentation around it,
-     * and one that reaches anything else fails rather than compiling.
-     */
-    | "node-particle-2d-binding"
-    /**
-     * One bridge of a LIVE pure-2D binding (`binding.bridges[k]`): the
-     * mapping the generated registrar keeps for that system, whose `originPx`
-     * a scene moves per frame and whose `system.buffer.alive` it reads.
-     */
-    | "node-particle-2d-bridge"
-    /**
-     * `bridge.system.buffer` on a live bridge: the simulated buffer, whose
-     * one read is its live count.
-     */
-    | "node-particle-buffer"
-    | "node-particle-column"
-    /**
-     * `let x;` with no type: a name whose value is the compile-time record
-     * its first assignment binds (`let set; try { set = await build(...) }`).
-     * Nothing native exists until then, and a first assignment that is not
-     * such a record fails where the declaration would have.
-     */
-    | "pending-let"
-    /**
-     * The URL a zero-parameter module function produced from a canvas it
-     * drew at generation (`await createNpeSprite2DFlareUrl()`). It exists
-     * only as an argument to a node-particle graph factory, where the bake
-     * driver runs the same function in the same browser, and as the operand
-     * of the `URL.revokeObjectURL` that releases it, which erases.
-     */
-    | "executed-url"
-    /**
-     * An HTMLVideoElement a zero-parameter scene producer made, executed at
-     * generation (`executed-video-function.ts`): a native record of the
-     * frame the browser's WebGPU import yielded and the media readyState.
-     */
-    | "video"
-    /** `createExternalTexture`'s `{ video }` record. */
-    | "external-texture"
-    /**
-     * A `CsgSolid`: the pinned BSP solid, which exists only at generation.
-     * The plan it carries is replayed against the pin's own modules when
-     * `createMeshFromCsg` turns it into geometry, so the value emits
-     * nothing native and every operation on one that is not a boolean or
-     * that conversion refuses by name.
-     */
-    | "csg-solid"
-    | "csg2-solid"
-    | "camera-ortho"
-    | "camera-world-matrix"
-    | "color4"
-    | "data"
-    | "engine"
-    | "environment-textures"
-    | "pbr-local-probe-set"
-    // A captured browser GPUDevice: its identity, `createSampler`, and a
-    // structurally recognized thin-instance upload helper replaced as a
-    // unit. No other raw device operation is part of the compiled surface.
-    | "gpu-device"
-    | "gpu-texture"
-    | "gpu-texture-view"
-    | "gpu-sampler"
-    | "device-recovery"
-    | "cube-texture"
-    | "depth-pyramid"
-    | "ssr-reduced-resolution"
-    | "volumetric-fog"
-    | "volumetric-fog-self-shadow"
-    | "volumetric-fog-environment-ambient"
-    | "volumetric-fog-far-field"
-    | "volumetric-fog-shadow-controls"
-    | "fog-volume"
-    | "linear-scene-tasks"
-    | "light-cookie"
-    | "gpu-environment"
-    | "procedural-sky-environment"
-    | "gaussian-splat-stream"
-    | "mesh-lod-asset"
-    | "mesh-lod-instance"
-    | "mesh-lod-metadata"
-    | "mesh-lod-diagnostics"
-    | "splat-stream-stats"
-    | "gaussian-point-splatting"
-    | "gaussian-point-splatting-progress"
-    | "splat-voxel-collision"
-    | "static-fetch-response"
-    | "json-null"
-    | "light"
-    | "material"
-    | "mesh"
-    /** Runtime data view of the pinned SceneNode union. */
-    | "scene-node"
-    | "transform-node"
-    /** Engine-owned fixed-capacity thin-instance pool for an imported hierarchy. */
-    | "hierarchy-instance-pool"
-    | "gamepad"
-    | "gamepad-button"
-    | "touch"
-    | "storage-buffer"
-    | "compute-storage-texture"
-    | "compute-texture-resource"
-    | "compute-sampler"
-    | "compute-binding-decl"
-    | "compute-binding-set"
-    | "compute-shader"
-    | "compute-dispatch"
-    | "compute-task"
-    | "compute-one-shot"
-    /**
-     * A record a pinned task publishes beside its own settings, by its task:
-     * `taskRecord` names which (a `createSsaoTask` task's `temporal`, the
-     * settings an enabler returns).
-     */
-    | "task-record"
-    | "uniform-buffer"
-    | "compute-uniform-arena"
-    | "compute-uniform-writer"
-    | "compute-uniform-layout"
-    /**
-     * `mesh.thinInstances` retains the pin's shared `ThinInstanceData` object,
-     * including when the mesh is later disposed.
-     */
-    | "thin-instance-pool"
-    | "morph-targets"
-    /**
-     * The baked vertex-animation texture `bakeVat` returns: the pin's
-     * `VatBakeResult`. It names a native bake record (the texture rows and
-     * the clip row map), which `attachVat` binds to the mesh that produced
-     * it.
-     */
-    | "vat-bake"
-    /**
-     * The `VatHandle` `attachVat` returns. Upstream it carries methods
-     * (`play`/`update`/`setInstances`), which is why it is a kind rather
-     * than plain data; natively it names the mesh whose `vat` record the
-     * methods write.
-     */
-    | "vat-handle"
-    /**
-     * `VatBakeResult.clips`: the bake's own clip row map. It names the bake
-     * rather than a value of its own, so a name lookup on it is the native
-     * row read below.
-     */
-    | "vat-clip-map"
-    /**
-     * An SSAO task's settings record as the IR holds it (`task.temporal`,
-     * the enablers'): a reference naming its task.
-     */
-    | "ssao-temporal"
-    | "ssao-half-resolution"
-    | "ssao-motion-pruning"
-    | "node-particle-graph"
-    | "node-particle-set"
-    | "node-particle-system"
-    | "number"
-    // The physics family. `physics-engine-module` is the `hknp` the pin
-    // takes as a parameter -- the WASM module a browser scene loads. It has
-    // no native representation at all: the solver is reached through the
-    // PAL, so the value exists only to be accepted by `createHavokWorld`
-    // and dropped, exactly as the tracking installers are accepted and emit
-    // nothing. Bodies and shapes are opaque native values that may travel
-    // through the demo's arrays and maps just like mesh handles do.
-    | "physics-engine-module"
-    // The clustered light field. The container is a native record and its
-    // lights are built by the emitted loop, as upstream builds them; only
-    // whether a spot was created is compile-time, because that decides which
-    // extension composes the fragment.
-    | "clustered-light-container"
-    | "clustered-light"
-    | "physics-world"
-    | "physics-native-body"
-    | "physics-module"
-    | "physics-thin-context"
-    | "physics-body-list"
-    | "physics-viewer"
-    | "physics-aggregate"
-    | "physics-body"
-    | "physics-constraint"
-    | "physics-character-controller"
-    | "physics-character-observable"
-    | "physics-shape"
-    | "property-animation-group"
-    /** Callback-local platform keyboard data; it has no storable JS shape. */
-    | "platform-keyboard-event"
-    | "custom-event"
-    | "dom-event"
-    | "dom-event-identity"
-    /** Callback-local platform mouse data; it has no storable JS shape. */
-    | "platform-mouse-event"
-    // The navigation plugin: the Detour surface behind the PAL, held the
-    // way `physics-world` holds the solver. A crowd is a second handle
-    // over the same seam, because the pin models it as one too --
-    // `NavCrowd` carries its plugin and its `dtCrowd`, and every agent
-    // call takes the crowd rather than the plugin.
-    | "navigation"
-    | "navigation-crowd"
-    // One obstacle a tile-cache navmesh holds. `ObstacleHandle` is opaque
-    // upstream too -- the only thing a scene does with one is hand it back
-    // to `removeObstacle` -- so it is a kind rather than a record.
-    | "navigation-obstacle"
-    // The Web Audio family. The seam is the pin's own: `src/audio/*.ts`
-    // reaches the browser through `AudioContext`/`GainNode`/`AudioParam`
-    // and nothing else, so those are the handles -- the same shape
-    // `physics-world` holds the solver behind. `audio-engine` is the Lite
-    // engine record; `audio-context` is the `BaseAudioContext` it hands
-    // back, which every reached demo builds its own graph on.
-    | "audio-engine"
-    | "audio-engine-media-stream"
-    | "audio-source"
-    | "static-sound"
-    | "audio-bus"
-    | "sound-buffer"
-    | "streaming-sound"
-    | "audio-element"
-    | "audio-buffer"
-    | "audio-context"
-    | "audio-node"
-    | "audio-param"
-    | "media-stream"
-    | "media-stream-track"
-    | "render-target"
-    | "render-target-texture"
-    | "render-texture"
-    /** `enableRenderTaskTransmission`'s `SceneColorGrab`, held as its render task. */
-    | "transmission-grab"
-    | "record"
-    | "scene"
-    | "surface"
-    | "frame-graph-context"
-    /** A frame-graph context its engine holds, as the IR holds one (`resourceValues`). */
-    | "frame-graph-context-handle"
-    /** `getFrameGraph(scene)`: the scene's live task list, held by its scene. */
-    | "frame-graph"
-    | "sprite-atlas"
-    | "sprite-layer"
-    | "sprite-blend"
-    | "tone-mapping"
-    | "effect-wrapper"
-    | "effect-renderer"
-    /**
-     * A collection of engine handles known at generation: the loader's own
-     * `animationGroups`, bound to a local or passed into a reached user
-     * function. The members come from the materialized asset, so `.find`
-     * over one resolves at generation; iteration stays the same native
-     * loop the inline property read already emits. Constructed only at
-     * binding points — the inline expression shapes keep their existing
-     * emission byte for byte.
-     */
-    | "handle-collection"
-    | "sprite-custom-shader"
-    | "billboard-custom-shader"
-    | "billboard-system"
-    | "billboard-sprite"
-    | "sprite-2d-handle"
-    /**
-     * The `Sprite2DYSortState` `enableSprite2DYSort` returns. It carries the
-     * layer it was installed on, because the one field a scene reads off it
-     * (`enabled`) is a live question about that layer rather than a value
-     * settled when the state was created.
-     */
-    | "sprite-2d-y-sort"
-    | "sprite-animation-manager"
-    | "sprite-renderer"
-    | "splat-mesh"
-    /**
-     * A `GsShaderFragment` a `loadSplat` call passes: WGSL slots the pin's
-     * own splicer folds into the splat module at generation, so the value
-     * declares nothing native.
-     */
-    | "splat-fragment"
-    // The GPU picker holds the 1x1 attachments, the depth buffer and the
-    // staging buffers its readback maps, so it is a native handle for the
-    // same reason a shadow generator is.
-    | "gpu-picker"
-    // What a pick resolved to. Upstream `PickingInfo` is a mutable object
-    // the contributor's own `resolve` fills in; here it is a value, because
-    // nothing in the reached slice writes one back.
-    | "picking-info"
-    // `PickingInfo.pickedMesh`. Upstream it is whichever node was hit and
-    // both kinds carry a `name`; this port keeps meshes and clouds in
-    // separate collections, so the value is the tagged pair and `.name` is
-    // the one member the reached slice reads.
-    | "picked-node"
-    // The `ShadowGenerator` a filter factory returns. It holds GPU state
-    // (a depth map, a comparison sampler, two uniform buffers), so it is a
-    // native handle rather than a compile-time record -- but which lights
-    // and meshes it joins is generation's to resolve, since the composed
-    // receiver fragment is keyed by the scene's shadow-light slots.
-    | "shadow-generator"
-    // `ShadowGenerator._config`: the generator again, read as the record of
-    // its configuration.
-    | "shadow-generator-config"
-    // The opt-in bone-control pair: a `Skeleton` the loader built per glTF
-    // skin instance, and one `Bone` of it. Both are native handles because
-    // the bones and their overrides live on records the loader fills, and
-    // the bake reads them back.
-    | "skeleton"
-    | "bone"
-    // The `Skeleton` a scene builds itself with `createSkeleton`: the
-    // per-vertex joint and weight streams plus the bone palette, shared by
-    // every mesh assigned it. Its own kind rather than `skeleton` above,
-    // which is the loader-built bone-control handle over an asset's joint
-    // hierarchy -- one has bones to name, the other has matrices to upload.
-    | "scene-skeleton"
-    // The gizmo family. A `UtilityLayer` is the pin's second SceneContext
-    // over one engine -- the swapchain overlay both backends now record --
-    // so it is a native handle holding that scene. The two display gizmos
-    // are records because their per-frame follow reads live state: the
-    // attached camera's world matrix, the attached light's position and
-    // direction, and the utility scene's own camera for distance scaling.
-    | "utility-layer"
-    | "camera-gizmo"
-    | "light-gizmo"
-    // The four editing widgets. One native record serves all four -- what
-    // differs between them is the geometry the generated builder emits, not
-    // what the record holds -- but each keeps its own kind here, so one
-    // widget's attach call cannot be handed another's handle.
-    | "axis-drag-gizmo"
-    | "axis-scale-gizmo"
-    | "plane-drag-gizmo"
-    | "plane-rotation-gizmo"
-    | "pointer-drag"
-    // The three composites. One native record serves all three, because
-    // the pin's own composite is a list of sub-gizmos and its fan-outs; the
-    // kinds stay apart here so a rotation gizmo cannot be handed to the
-    // scale gizmo's coordinate-mode setter, which upstream's types forbid.
-    | "position-gizmo"
-    | "rotation-gizmo"
-    | "scale-gizmo"
-    // The bounding-box gizmo. Its own kind and its own record: the cage is
-    // 55 meshes laid out every frame from the attached node's bounds and
-    // world rotation, which is neither a follow over one root nor a list of
-    // sub-widgets.
-    | "bounding-box-gizmo"
-    | "string"
-    | "task"
-    | "texture"
-    | "tuple"
-    /** A value kind representing plain data that generation cannot read. */
-    | "unreadable"
-    | "void";
-
-/**
- * A value that exists only at generation: it binds a name, and declares
- * nothing native.
- *
- * The two binding paths -- a variable declaration and an assignment to an
- * already-declared local -- both have to recognize the same set, and each
- * used to carry its own list. They disagreed, which is the failure this
- * exists to stop: a kind added to one silently fell through to the generic
- * emit in the other and produced a declaration with no initializer.
- */
 /**
  * The one compile-time fact about a clustered light container: whether the
  * scene reaches `createClusteredSpotLight`.
@@ -2201,96 +1763,47 @@ interface SceneTopologyState {
     }>;
 }
 
-/** Storage, capture and expression facts shared by value kinds. */
-export type ValueBase = Omit<ValueFields, ValueMetadataKey>;
-
-/** Field types for payloads; producers use the discriminated Value type. */
-export interface ValueFields {
-    cpp: string;
-    environmentAsset?: CompileAsset;
-    dataType?: DataType;
-    /** The concrete native texture record produced by a texture factory. */
-    textureStorage?: "file" | "pixels" | "solid" | "render" | "stored";
+/** What generation knows of a material, a mesh, a light or a scene; written in place only through `writable()`. */
+export interface ObjectFacts {
     /**
      * Which `scenePbrMaterials` entry this value names. The pin's opt-in
      * setters mutate the material object they are handed, so a setter has
      * to reach the same record the creation did; the index is that object
      * identity at compile time.
      */
-    scenePbrMaterialIndex?: number;
+    readonly scenePbrMaterialIndex?: number;
     /** This material was read from a mesh whose identity came from an asset. */
-    assetPbrMaterial?: true;
+    readonly assetPbrMaterial?: true;
     /**
      * The container a PROVEN whole-list flatten is walking, on the member it
      * bound and on what is read off that member.
      */
-    assetWholeMeshList?: AssetMeshWalk;
+    readonly assetWholeMeshList?: AssetMeshWalk;
     /** A `createStandardMaterial` result. */
-    standardMaterial?: true;
+    readonly standardMaterial?: true;
     /** The 1-based Standard plugin signature baked into this material. */
-    standardMaterialPluginIndex?: number;
+    readonly standardMaterialPluginIndex?: number;
     /** Feature-bearing Standard properties accumulated on this material. */
-    standardMaterialInput?: PinnedStandardMaterialInput;
+    readonly standardMaterialInput?: PinnedStandardMaterialInput;
     /** Which composed node graph a material value names. */
-    nodeMaterialIndex?: number;
+    readonly nodeMaterialIndex?: number;
     /** Which `sceneMeshes` entry this mesh value names. */
-    sceneMeshIndex?: number;
+    readonly sceneMeshIndex?: number;
     /** Every possible creation profile of a finite mesh-handle selection. */
-    possibleSceneMeshProfiles?: readonly number[];
+    readonly possibleSceneMeshProfiles?: readonly number[];
     /** Stable identity shared by every Value alias of one light handle. */
-    lightIdentity?: LightIdentity;
-    /** Which `shadowGenerators` entry this generator value names. */
-    shadowGeneratorIndex?: number;
-    /** The materialized asset an `asset` value was loaded from. */
-    asset?: CompileAsset;
-    /**
-     * Which of its document's containers a definite `loadGltf` made, in
-     * load order: the composed rows follow it (`CompileAsset.containerCount`).
-     */
-    assetContainer?: number;
-    engineCpp?: string;
-    /** A geometry task attachment's pinned type, on the render texture naming it. */
-    geometryAttachment?: GeometryTextureTypeName;
-    /**
-     * Set on a `render-texture` or `render-target-texture` whose texture is
-     * a depth attachment rather than a colour one.
-     */
-    isDepthTexture?: true;
-    /** Which native `RenderTextureSource` a render texture names. */
-    renderTextureSource?:
-        | "render-target"
-        | "geometry"
-        | "geometry-output"
-        | "geometry-depth"
-        /** A texture a task publishes (an SSAO task's `outputTexture`). */
-        | "task-output";
-    /** Proven target descriptor retained by aliases for pass-signature admission. */
-    renderTargetSignature?: {
-        readonly hasColor: boolean;
-        readonly depthFormat?: string;
-        /** Undefined for a count the run decides. */
-        readonly samples: 1 | 4 | undefined;
-    };
-    /** Which record a `task-record` value names. */
-    taskRecord?: "temporal" | "half-resolution" | "motion-pruning";
-    lightKind?: LightKind;
-    shaderVariant?: string;
+    readonly lightIdentity?: LightIdentity;
+    readonly lightKind?: LightKind;
+    readonly shaderVariant?: string;
     /** Shader variant name for a program `createShaderMaterial` built from the entry's WGSL. */
-    sceneShaderVariant?: string;
+    readonly sceneShaderVariant?: string;
     /** Possible scene-local programs, distinct from a singleton material identity. */
-    possibleSceneShaderVariants?: readonly string[];
+    readonly possibleSceneShaderVariants?: readonly string[];
     /** Stable creation slot for a scene-owned material that escapes a scope. */
-    sceneMaterialSlot?: number;
-    staticNumber?: number;
-    /** Generation-known boolean retained across readonly scalar bindings. */
-    staticBoolean?: boolean;
-    staticString?: string;
-    /** Parsed payload carried only by a generation-time fetch response. */
-    staticJson?: unknown;
-    recordProperties?: Readonly<Record<string, Value>>;
+    readonly sceneMaterialSlot?: number;
     /** Shared across aliases of one native scene. */
-    sceneTopologyState?: SceneTopologyState;
-    msaaSamples?: 1 | 4 | "runtime";
+    readonly sceneTopologyState?: SceneTopologyState;
+    readonly msaaSamples?: 1 | 4 | "runtime";
 }
 
 export type Feature =
@@ -2779,8 +2292,6 @@ export interface ResolvedCompileOptions extends DeploymentOptions {
     workers?: WorkerCompilation;
     /** Reached navigation makes location.search observable across reloads. */
     runtimeLocationSearch?: boolean;
-    /** A reached constructed promise can end a synchronous activation at its await. */
-    pendingActivations?: boolean;
     fileName: string;
     title: string;
     width: number;

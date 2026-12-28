@@ -1,5 +1,5 @@
 import ts from "typescript";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import type { ResourceKind } from "../compiler/data-types/handles.js";
 import { babylonPackages } from "../compiler/symbols.js";
 import { PINNED_SUBPATH_OPERATIONS } from "../engine-operations.js";

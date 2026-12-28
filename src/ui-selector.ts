@@ -472,7 +472,6 @@ export function uiQuerySelectorList(
 export function uiSelectorListCpp(
     sequences: readonly (readonly UiSelectorStep[])[],
     quote: (value: string) => string,
-    capturing = false,
 ): string {
-    return `{${sequences.map((sequence) => uiSelectorSequenceCpp(sequence, quote, capturing)).join(", ")}}`;
+    return `{${sequences.map((sequence) => uiSelectorSequenceCpp(sequence, quote)).join(", ")}}`;
 }

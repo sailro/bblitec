@@ -58,9 +58,6 @@ export const asObject = (value: unknown): JsonObject | undefined =>
 export const asRecords = (value: unknown): JsonObject[] =>
     Array.isArray(value) ? value.filter(isRecord) : [];
 
-export const asNumbers = (value: unknown): number[] | undefined =>
-    arrayOf(value, isNumber) ? value : undefined;
-
 export const asString = (value: unknown): string | undefined =>
     isString(value) ? value : undefined;
 

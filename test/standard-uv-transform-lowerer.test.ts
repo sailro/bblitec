@@ -36,7 +36,7 @@ const sources = {
 
 function lower(): string {
     const context = new LoweringContext(new UpstreamSourceStore());
-    return lowerStandardUvTransformWriter(context, sources).source;
+    return lowerStandardUvTransformWriter(context, sources);
 }
 
 test("unrolls the pin's own CHANNELS table, one call per row", () => {

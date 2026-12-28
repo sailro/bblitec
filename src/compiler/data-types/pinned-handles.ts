@@ -6,7 +6,7 @@
 import ts from "typescript";
 import { isPinnedSource } from "../../pinned-program.js";
 import { declaredIn } from "../symbols.js";
-import type { HandleKind } from "./model.js";
+import type { HandleKind } from "./handle-kinds.js";
 import { pinnedResourceKind, type ResourceKind } from "./handles.js";
 
 /** The pinned type name each handle kind is declared as. */

@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { LIBRARY_CALL_FACTS } from "./library-call-facts.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import { mathMemberAccess, mathMemberIsImpure } from "./math-intrinsics.js";
 import {
@@ -30,7 +29,6 @@ import { constInitializer, documentLookupCallId } from "./browser-erasure.js";
 import {
     CompilerSymbols,
     declaredInDefaultLibrary,
-    declaredInDomLibrary,
     declarationOrigin,
     declaredSymbol,
     libraryGlobal,
@@ -44,21 +42,16 @@ import {
     namedMember,
     accessedPropertySymbol,
 } from "./symbols.js";
-import { collectionViews } from "./program-observations.js";
-import { foldNumericBinary } from "../lowering/pinned-operators.js";
-import { numberFormatOf } from "./number-intrinsics.js";
+import { collectionViews } from "./collection-views.js";
 import { isRebound } from "./binding-rebinds.js";
 import {
     evaluationContainer,
     unwrapExpression,
-    rootExpression,
     writeSites,
-    isSuspensionPoint,
     isMemberAccess,
     isValueReference,
     objectLiteralMembers,
     outermostWrapper,
-    wrappedParent,
     encloses,
 } from "./syntax.js";
 import {
@@ -66,7 +59,6 @@ import {
     isTypeReference,
     PRIMITIVE_KINDS,
     typeCanCarryReference,
-    valueKinds,
     valueKindOf,
     callSignatures,
     unionMembers,
@@ -377,37 +369,6 @@ function cannotFollow(access: DirectAccess): void {
 
 /** Code a call runs: a function body, or a class field's initializer. */
 type Unit = ts.FunctionLikeDeclaration | ts.PropertyDeclaration;
-
-/**
- * What `hasModuleEffects` counts: abrupt completion too (`abrupt`), or only
- * work an evaluation that completes may do (`completing`).
- */
-export type ModuleEffectMode = "abrupt" | "completing";
-
-/** The library's error constructors: one a `throw` constructs is only its value. */
-const LIBRARY_ERRORS: ReadonlySet<string> = new Set([
-    "Error",
-    "AggregateError",
-    "EvalError",
-    "RangeError",
-    "ReferenceError",
-    "SyntaxError",
-    "TypeError",
-    "URIError",
-]);
-
-/** Whether a construction is the value a `throw` throws, of a library error. */
-function thrownLibraryError(
-    checker: ts.TypeChecker,
-    construction: ts.CallExpression | ts.NewExpression,
-): boolean {
-    const name = libraryGlobal(checker, construction.expression);
-    return (
-        name !== undefined &&
-        LIBRARY_ERRORS.has(name) &&
-        ts.isThrowStatement(wrappedParent(construction))
-    );
-}
 
 function isUnit(node: ts.Node): node is ts.FunctionLikeDeclaration {
     return (
@@ -990,16 +951,6 @@ export class EvaluationOrder {
     private readonly regions = new WeakMap<ts.Node, Access>();
     /** A cache of one node's reachable accesses, from source alone. */
     private readonly accesses = new WeakMap<ts.Node, Access>();
-    /** Module effects depend only on checked source bodies, one map per `ModuleEffectMode`. */
-    private readonly moduleEffects = {
-        abrupt: new WeakMap<ts.Node, boolean>(),
-        completing: new WeakMap<ts.Node, boolean>(),
-    };
-    /** Different initializers share the effects of their checked callees, one map per `ModuleEffectMode`. */
-    private readonly moduleUnitEffects = {
-        abrupt: new WeakMap<Unit, boolean>(),
-        completing: new WeakMap<Unit, boolean>(),
-    };
     /** The library's `any[]` (`mayHoldArray`), null without one. */
     private anyArray: ts.Type | null | undefined;
 
@@ -1046,374 +997,6 @@ export class EvaluationOrder {
             mergeAccess(later, earlier);
         }
         return pins;
-    }
-
-    /**
-     * Whether evaluating `node` again later could give another value or
-     * repeat an effect: it reads storage some code writes, or writes
-     * storage itself.
-     */
-    public touchesStorage(node: ts.Node): boolean {
-        const access = this.access(node);
-        return touchesAnything(access.reads) || touchesAnything(access.writes);
-    }
-
-    /**
-     * Work which cannot stay in a generation-only module: host observations,
-     * unknown calls and abrupt completion. Writes to source-owned storage are
-     * deliberately separate; the module planner tracks their observed owners.
-     * With `completing`, a `throw` and the library error it constructs
-     * (`throw new Error(...)`) are not such work: an evaluation generation
-     * runs in place of the run time's either completes as the run time's
-     * would, or refuses.
-     */
-    public hasModuleEffects(
-        node: ts.Node,
-        mode: ModuleEffectMode = "abrupt",
-    ): boolean {
-        const nodeCache = this.moduleEffects[mode];
-        const unitCache = this.moduleUnitEffects[mode];
-        const known = nodeCache.get(node);
-        if (known !== undefined) return known;
-        const active = new Set<Unit>();
-        const visitUnit = (unit: Unit): boolean => {
-            const known = unitCache.get(unit);
-            if (known !== undefined) return known;
-            // A reachable cycle remains conservative even without host effects.
-            if (active.has(unit)) return true;
-            active.add(unit);
-            try {
-                const result = visit(unitRoots(unit), unit);
-                unitCache.set(unit, result);
-                return result;
-            } finally {
-                active.delete(unit);
-            }
-        };
-        const visit = (roots: readonly ts.Node[], unit?: Unit): boolean => {
-            let effects = false;
-            for (const root of roots) {
-                forEachAnalysisNode(
-                    root,
-                    (current) => {
-                        if (effects) return "skip";
-                        if (
-                            (ts.isThrowStatement(current) &&
-                                mode === "abrupt") ||
-                            isSuspensionPoint(current, { yield: true }) ||
-                            ts.isTaggedTemplateExpression(current) ||
-                            ts.isWhileStatement(current) ||
-                            ts.isDoStatement(current) ||
-                            ts.isForStatement(current)
-                        ) {
-                            effects = true;
-                            return "skip";
-                        }
-                        if (
-                            ts.isCallExpression(current) ||
-                            ts.isNewExpression(current)
-                        ) {
-                            const callees = this.callUnits(current);
-                            if (
-                                !callees ||
-                                (callees === "library" &&
-                                    !this.moduleLocalLibraryCall(
-                                        current,
-                                        mode,
-                                    ) &&
-                                    !(
-                                        mode === "completing" &&
-                                        thrownLibraryError(
-                                            this.checker,
-                                            current,
-                                        )
-                                    ))
-                            )
-                                effects = true;
-                        } else if (
-                            ts.isPropertyAccessExpression(current) ||
-                            ts.isElementAccessExpression(current)
-                        ) {
-                            const symbol = resolvedSymbol(
-                                this.checker,
-                                current,
-                            );
-                            const root = libraryGlobal(
-                                this.checker,
-                                rootExpression(current),
-                            );
-                            effects =
-                                declaredInDomLibrary(symbol) ||
-                                declaredInDomLibrary(
-                                    this.checker
-                                        .getTypeAtLocation(current.expression)
-                                        .getSymbol(),
-                                ) ||
-                                memberAccessors(this.checker, current, "get")
-                                    .length > 0 ||
-                                root === "globalThis" ||
-                                root === "window" ||
-                                root === "self";
-                        }
-                    },
-                    { functions: "skip", types: "skip", names: "references" },
-                );
-                if (effects) return true;
-            }
-            // Fresh-local heap facts differ, but module admission reads only
-            // unknown accesses and callees, which are independent of that frame.
-            const direct = unit
-                ? this.directAccess(unit)
-                : this.walk(roots, undefined);
-            const access = emptyAccess();
-            mergeDirect(access, direct, "operands");
-            if (access.reads.any || access.writes.any) return true;
-            for (const callee of direct.callees)
-                if (visitUnit(callee)) return true;
-            return false;
-        };
-        const result = visit([node]);
-        nodeCache.set(node, result);
-        return result;
-    }
-
-    /** Library container work stays local; its callbacks are visited by `walk`. */
-    private moduleLocalLibraryCall(
-        call: ts.CallExpression | ts.NewExpression,
-        mode: ModuleEffectMode,
-    ): boolean {
-        const declaration = calledDeclaration(this.checker, call);
-        if (!declaration || declarationOrigin(declaration) !== "default-lib")
-            return false;
-        if (this.libraryAnswersFromArguments(call)) {
-            const callee = namedMember(
-                this.checker,
-                unwrapExpression(call.expression),
-            );
-            // These conversions can throw for a source-provided precision or
-            // radix even though their answer otherwise depends only on it.
-            // Generation folds a number format only for digits in its range
-            // (`NUMBER_FORMAT_DIGITS`), so an evaluation in place of the run
-            // time's (`completing`) throws none.
-            return !(
-                (call.arguments?.length ?? 0) > 0 &&
-                callee !== undefined &&
-                [
-                    "toFixed",
-                    "toExponential",
-                    "toPrecision",
-                    "toString",
-                ].includes(callee.name) &&
-                !(mode === "completing" && numberFormatOf(callee.name))
-            );
-        }
-        const owner = declaration.parent;
-        if (!ts.isInterfaceDeclaration(owner)) return false;
-        const args = call.arguments ?? [];
-        if (
-            owner.name.text.endsWith("Constructor") &&
-            TYPED_ARRAY_KINDS.has(
-                owner.name.text.slice(0, -"Constructor".length),
-            )
-        ) {
-            if (args.length === 0) return true;
-            if (args.length !== 1) return false;
-            const elements = unwrapExpression(args[0]!);
-            return (
-                ts.isArrayLiteralExpression(elements) &&
-                elements.elements.every(
-                    (element) =>
-                        !ts.isSpreadElement(element) &&
-                        valueKindOf(this.checker.getTypeAtLocation(element)) ===
-                            "number",
-                )
-            );
-        }
-        // `new Array(n)` throws only for a length no array can have.
-        if (owner.name.text === "ArrayConstructor" && args.length <= 1) {
-            if (args.length === 0) return true;
-            const length = literalNumber(args[0]!);
-            return (
-                length !== undefined &&
-                Number.isInteger(length) &&
-                length >= 0 &&
-                length <= 2 ** 32 - 1
-            );
-        }
-        if (
-            owner.name.text === "ObjectConstructor" &&
-            "name" in declaration &&
-            declaration.name &&
-            ts.isIdentifier(declaration.name) &&
-            declaration.name.text === "assign"
-        ) {
-            // Assign reads source getters as well as writing the target. Keep
-            // accessor-bearing or unrepresented sources on the runtime path.
-            return (
-                args.length > 0 &&
-                args.every((argument, index) => {
-                    const type = this.checker.getTypeAtLocation(argument);
-                    return (
-                        !type.isUnion() &&
-                        (type.flags & ts.TypeFlags.Object) !== 0 &&
-                        type.getProperties().length > 0 &&
-                        type
-                            .getProperties()
-                            .every(
-                                (property) =>
-                                    !property.declarations?.some(
-                                        index === 0
-                                            ? ts.isAccessor
-                                            : ts.isGetAccessorDeclaration,
-                                    ),
-                            )
-                    );
-                })
-            );
-        }
-        if (
-            ![
-                "Array",
-                "ReadonlyArray",
-                "ArrayConstructor",
-                "Map",
-                "ReadonlyMap",
-                "MapConstructor",
-                "Set",
-                "ReadonlySet",
-                "SetConstructor",
-                "WeakMap",
-                "WeakMapConstructor",
-                "WeakSet",
-                "WeakSetConstructor",
-            ].includes(owner.name.text)
-        )
-            return false;
-        if (owner.name.text.endsWith("Constructor")) {
-            if (args.length === 0) return true;
-            if (
-                !["MapConstructor", "SetConstructor"].includes(
-                    owner.name.text,
-                ) ||
-                args.length !== 1
-            )
-                return false;
-            const entries = unwrapExpression(args[0]!);
-            return (
-                ts.isArrayLiteralExpression(entries) &&
-                entries.elements.every(
-                    (entry) =>
-                        !ts.isSpreadElement(entry) &&
-                        !ts.isOmittedExpression(entry) &&
-                        (owner.name.text === "SetConstructor" ||
-                            ts.isArrayLiteralExpression(
-                                unwrapExpression(entry),
-                            )),
-                )
-            );
-        }
-        if (owner.name.text.startsWith("Weak")) return false;
-        const callee = namedMember(
-            this.checker,
-            unwrapExpression(call.expression),
-        );
-        if (!callee) return false;
-        const receiver = this.checker.getTypeAtLocation(
-            unwrapExpression(callee.expression),
-        );
-        const receiverKinds = valueKinds(receiver);
-        if (
-            receiverKinds.has("null") ||
-            receiverKinds.has("undefined") ||
-            receiverKinds.has("unknown")
-        )
-            return false;
-        if (
-            ![
-                "push",
-                "pop",
-                "shift",
-                "unshift",
-                "splice",
-                "slice",
-                "concat",
-                "map",
-                "filter",
-                "find",
-                "findIndex",
-                "findLast",
-                "findLastIndex",
-                "some",
-                "every",
-                "forEach",
-                "includes",
-                "indexOf",
-                "lastIndexOf",
-                "join",
-                "reverse",
-                "sort",
-                "toReversed",
-                "toSorted",
-                "fill",
-                "copyWithin",
-                "at",
-                "reduce",
-                "reduceRight",
-                "get",
-                "set",
-                "add",
-                "has",
-                "delete",
-                "clear",
-                "keys",
-                "values",
-                "entries",
-            ].includes(callee.name)
-        )
-            return false;
-        // Reducing an empty sequence without an initial value throws.
-        if (
-            "name" in declaration &&
-            declaration.name &&
-            ts.isIdentifier(declaration.name) &&
-            ["reduce", "reduceRight"].includes(declaration.name.text) &&
-            (call.arguments?.length ?? 0) < 2
-        )
-            return false;
-        return true;
-    }
-
-    /** Whether a library call is one `answersFromArguments` trusts. */
-    private libraryAnswersFromArguments(
-        call: ts.CallExpression | ts.NewExpression,
-    ): boolean {
-        if (ts.isNewExpression(call)) return false;
-        if (
-            call.arguments.some(
-                (argument) =>
-                    callSignatures(
-                        this.checker,
-                        this.checker.getTypeAtLocation(argument),
-                        "exact",
-                    ).length > 0,
-            )
-        )
-            return false;
-        const callee = unwrapExpression(call.expression);
-        if (ts.isIdentifier(callee))
-            return (
-                libraryGlobal(this.checker, callee) !== undefined &&
-                LIBRARY_CALL_FACTS.get(callee.text)?.converts === true
-            );
-        const member = namedMember(this.checker, callee);
-        if (!member) return false;
-        if (libraryGlobal(this.checker, member.expression) === "Math")
-            return !mathMemberIsImpure(member.name);
-        return (
-            this.isPrimitive(member.expression) &&
-            !member.name.startsWith("toLocale") &&
-            member.name !== "localeCompare"
-        );
     }
 
     /** Everything evaluating `node` touches, the functions it calls included. */
@@ -2222,16 +1805,4 @@ export class EvaluationOrder {
         const file = symbol.valueDeclaration?.getSourceFile();
         return file !== undefined && isRebound(this.checker, [file], symbol);
     }
-}
-
-/** A number literal, or arithmetic over number literals, folded. */
-function literalNumber(expression: ts.Expression): number | undefined {
-    const node = unwrapExpression(expression);
-    if (ts.isNumericLiteral(node)) return Number(node.text);
-    if (!ts.isBinaryExpression(node)) return undefined;
-    const left = literalNumber(node.left);
-    const right = literalNumber(node.right);
-    return left === undefined || right === undefined
-        ? undefined
-        : foldNumericBinary(node.operatorToken.kind, left, right);
 }

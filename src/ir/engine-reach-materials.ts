@@ -40,7 +40,7 @@ import {
     effectWrapperRecord,
 } from "../compiler/intrinsics/effect.js";
 import {
-    compileRenderTextureValue,
+    checkTaskTextureSlot,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import {
@@ -136,7 +136,7 @@ import type {
     PostProcessCompositeManifest,
     PostProcessOptionValue,
     SplatFragmentManifest,
-    Value,
+    ObjectFacts,
 } from "../compiler/types.js";
 import {
     shaderVariantFacts,
@@ -830,7 +830,7 @@ export function selectedMaterial(
     if (!variants.length) return undefined;
     return {
         kind: "material",
-        value: { kind: "material", cpp: "", ...shaderVariantFacts(variants) },
+        value: { ...shaderVariantFacts(variants) },
     };
 }
 
@@ -1477,7 +1477,7 @@ export function spelledTaskDescriptor(
 }
 
 /** The light's shadow generator, where a store gave it one. */
-export function lightShadowGenerator(light: Value): Reached | undefined {
+export function lightShadowGenerator(light: ObjectFacts): Reached | undefined {
     const index = light.lightIdentity?.shadowGeneratorIndex;
     return index === undefined
         ? undefined
@@ -2463,9 +2463,8 @@ export function ssaoGeometryInput(
 }
 
 /**
- * A render-texture slot's value (`describe`), checked as
- * `compileRenderTextureValue` checks it: a render target, or
- * a texture a task publishes (`taskTextures`).
+ * A render-texture slot's value (`describe`): a render target, or a texture
+ * a task publishes that the slot takes (`checkTaskTextureSlot`).
  */
 export function renderTextureSlot(
     state: ReachState,
@@ -2484,15 +2483,10 @@ export function renderTextureSlot(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
         );
-    compileRenderTextureValue(
-        { fail: refuse },
-        value.node,
-        texture
-            ? { kind: "render-texture", cpp: "", ...texture.facts }
-            : { kind: "render-target", cpp: "" },
-        describe,
-        slot,
-    );
+    if (texture)
+        checkTaskTextureSlot(texture.facts, describe, slot, (message) =>
+            refuse(value.node, message),
+        );
 }
 
 /** A slot taking a render target (`describe`): a texture a task publishes is none. */
@@ -3416,7 +3410,7 @@ export function pbrMaterialPlugins(
     state: ReachState,
     call: IrExpression,
     plugins: { readonly list: IrExpression; readonly held: string },
-    material: Value,
+    material: ObjectFacts,
 ): (engine: string, created: string) => string {
     const { list, held } = plugins;
     const array = unview(list);
@@ -3438,7 +3432,7 @@ export function pbrMaterialPlugins(
         sites.set(unwrapExpression(element.value.node as ts.Expression), site);
     }
     const folded = foldMaterialPluginList(
-        materialPluginFold(state.checker, state.compilerProgram, sites),
+        materialPluginFold(state.checker, state.program, sites),
         list.node as ts.Expression,
         "pbr",
     );

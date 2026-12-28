@@ -13259,9 +13259,8 @@ struct CallWithEvent {
 
 /**
  * `event.preventDefault()` (or a propagation method) on the event record a
- * listener reading it received (`event_method`), during its dispatch.
- * Emission admits only the calls such a record serves
- * (`servedEventMethodCalls`): the check below is an unreachable assertion.
+ * listener reading it received (`event_method`), during its dispatch. A
+ * record without the method does nothing.
  */
 inline void call_event_method(const Value& event, std::string_view name) {
     if (is_nullish(event))

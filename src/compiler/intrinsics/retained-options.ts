@@ -1,3 +1,3 @@
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 
-export type RetainedOptionsContext = Pick<LoweringServices, "fail" | "emit">;
+export type RetainedOptionsContext = Pick<ReachServices, "fail">;

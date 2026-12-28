@@ -14,7 +14,7 @@ import {
     pbrTextureSlotProp,
 } from "../compiler/assignments.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import {
     pinnedHandleKind,
     pinnedResourceValueKind,
@@ -45,7 +45,7 @@ import type {
     PostProcessCompositeManifest,
     ScreenSpaceTaskManifest,
     SsaoTaskManifest,
-    Value,
+    ObjectFacts,
     VolumetricFogDepthMapping,
     VolumetricFogMediumTermManifest,
 } from "../compiler/types.js";
@@ -129,7 +129,12 @@ import { stringAlternatives } from "./string-alternatives.js";
 import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
 
 /** A render target descriptor's signature, which the passes that render into it read. */
-export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
+export interface RenderTargetSignature {
+    readonly hasColor: boolean;
+    readonly depthFormat?: string;
+    /** Undefined for a count the run decides. */
+    readonly samples: 1 | 4 | undefined;
+}
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -487,14 +492,14 @@ export type Reached =
       }
     | {
           readonly kind: "scene";
-          readonly value: Value;
+          readonly value: ObjectFacts;
           camera?: Reached;
           /** Whether it presents into an additional surface (`createSceneContext(surface)`). */
           readonly surface?: true;
       }
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
-    | { readonly kind: "light"; readonly value: Value }
+    | { readonly kind: "light"; readonly value: ObjectFacts }
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
     /** A post-process pass or composite, by its factory's name; a composite by its record too. */
@@ -559,8 +564,7 @@ export type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
-     * record names, whose material is a loaded asset's
-     * (`carriedMaterialFacts`). A proven walk's list holds its container's
+     * record names, whose material is a loaded asset's. A proven walk's list holds its container's
      * meshes (`walk`); an element a loop over the walk's call itself
      * binds is every one of them in turn (`whole`, `assetWholeMeshList`).
      */
@@ -577,7 +581,7 @@ export type Reached =
           /** The scene meshes it may be, where the run chooses among them. */
           readonly meshes?: readonly number[];
       }
-    | { readonly kind: "material"; readonly value: Value }
+    | { readonly kind: "material"; readonly value: ObjectFacts }
     /**
      * A `loadEnvironment` result: its `.env` source, which a local cubemap
      * packs, and its call and options, whose load holds it where a local
@@ -947,15 +951,14 @@ export interface VolumetricFogReachBuilder {
     densityShader: string | null;
     densityUniformFloatCount: number;
     densitySampleExpression: string | null;
-    densityMaskCount: number;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
-    sunIdentity?: Value["lightIdentity"];
+    sunIdentity?: ObjectFacts["lightIdentity"];
     selfShadow: boolean;
     farField: boolean;
     shadowControls: boolean;
     lightCookies?: boolean;
     dust?: boolean;
-    sceneValue?: Value;
+    sceneValue?: ObjectFacts;
     mediumTerms: VolumetricFogMediumTermManifest[];
     volumes: {
         count: number;
@@ -1702,7 +1705,7 @@ export class ReachState {
     /** Whether the program creates a property animation group. */
     propertyGroups: boolean;
     /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
-    readonly registeredTopologies: Array<Value["sceneTopologyState"]>;
+    readonly registeredTopologies: Array<ObjectFacts["sceneTopologyState"]>;
     /**
      * How deep the reach walks code out of run order (`reachUnordered`):
      * there a record may be one of several the run makes (a mesh's
@@ -1743,7 +1746,7 @@ export class ReachState {
     /** Volumetric fog builders collected during reach, finalized into manifest programs. */
     readonly volumetricFogs: VolumetricFogReachBuilder[];
     /** Scene values that reached `enableLightCookie`. */
-    readonly lightCookieScenes: Set<Value>;
+    readonly lightCookieScenes: Set<ObjectFacts>;
     /** True when `enableLightCookie` reached an untracked scene value. */
     hasUnknownLightCookieScene: boolean;
     /** Caller argument expressions for a volumetric-fog helper walked per call site. */
@@ -2439,7 +2442,9 @@ export function holdsScene(
 }
 
 /** The scene value a reached operand is; undefined for another. */
-export function sceneValue(scene: Reached | undefined): Value | undefined {
+export function sceneValue(
+    scene: Reached | undefined,
+): ObjectFacts | undefined {
     return scene?.kind === "scene" ? scene.value : undefined;
 }
 
@@ -2490,8 +2495,6 @@ export function newScene(state: ReachState, surface = false): Reached {
     const scene: Reached & { kind: "scene" } = {
         kind: "scene",
         value: {
-            kind: "scene",
-            cpp: `scene${state.scenes.length}`,
             sceneTopologyState: { lights: [] },
         },
         ...(surface ? { surface: true as const } : {}),

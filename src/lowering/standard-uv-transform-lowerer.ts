@@ -187,18 +187,11 @@ function channelArguments(
     };
 }
 
-interface LoweredStandardUvTransform {
-    /** Floats the whole block occupies. */
-    floatCount: number;
-    /** The struct, its size assertion, and the two emitted functions. */
-    source: string;
-}
-
 /** The pinned channel writer plus the unrolled data writer, as C++. */
 export function lowerStandardUvTransformWriter(
     context: LoweringContext,
     sources: ChannelSources,
-): LoweredStandardUvTransform {
+): string {
     const file = context.sourceFile(MODULE);
     const constant = (name: string): number =>
         context.numericValue(context.variableInitializer(file, name), file);
@@ -353,5 +346,5 @@ inline void write_std_uv_transform_data(
 ${calls.join("\n")}
 }
 `;
-    return { floatCount, source };
+    return source;
 }

@@ -1,6 +1,6 @@
 import { typeInCopy } from "./specialize.js";
 import ts from "typescript";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import {
     arrayElementType,
     inheritsFrom,
@@ -41,7 +41,7 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     DOM_PLATFORM_HANDLES,

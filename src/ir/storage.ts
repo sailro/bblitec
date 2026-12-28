@@ -5,7 +5,7 @@ import {
     mayStringifyNothing,
     type Absent,
 } from "../compiler/type-facts.js";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import type {
     IrExpression,
     IrLayout,

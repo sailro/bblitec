@@ -53,8 +53,6 @@ export interface TextFontSource {
 interface TextProvenance {
     pin: { package: string; version: string; sourceVersion: string };
     modules: { path: string; sha256: string }[];
-    /** Hash of the actual font bytes and the complete ordered argument payload. */
-    argumentsSha256: string;
 }
 
 /** What the pin built, before its buffers are packaged. */
@@ -185,7 +183,6 @@ console.log(JSON.stringify(await executePinnedText(Buffer.from(request.font, 'ba
                 path,
                 sha256: textSha256(source),
             })),
-            argumentsSha256: textSha256(request),
         },
     };
 }

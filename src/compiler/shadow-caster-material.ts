@@ -1,5 +1,5 @@
 import type { SceneManifestRecorder } from "./scene-manifest.js";
-import type { Value } from "./types.js";
+import type { ObjectFacts } from "./types.js";
 
 /**
  * The shader composition a material's shadow caster reaches: the pair of
@@ -10,8 +10,8 @@ export function recordShadowCasterMaterial(
         SceneManifestRecorder,
         "recordShadowCasterShaderVariant" | "recordSceneShaderMaterialDraw"
     >,
-    material: Value,
-    caster: Value,
+    material: ObjectFacts,
+    caster: ObjectFacts,
 ): void {
     sceneManifest.recordShadowCasterShaderVariant(
         material.sceneShaderVariant ?? material.shaderVariant,

@@ -3,7 +3,7 @@ import ts from "typescript";
 import type { MemberSpec, RecordSpec } from "./pinned-record-lowerer.js";
 import { valueKindOf } from "../compiler/type-facts.js";
 import { jsonAbsenceCpp } from "../compiler/values/model.js";
-import { typedArrayElement } from "../compiler/data-types/typed-arrays.js";
+import { typedArrayElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { TypedArrayKind } from "../typed-array-classes.js";
 
 /** The represented shape of a pinned value, independent of its native owner. */
@@ -197,7 +197,7 @@ export function isPrimitiveShape(
 
 /** The C++ element a typed array of `kind` stores. */
 export function typedElementCpp(kind: TypedArrayKind): string {
-    return typedArrayElement(kind).elementCppType;
+    return typedArrayElementCpp(kind);
 }
 
 /** Native ownership choices; shape and absence rules are shared by every record lowerer. */

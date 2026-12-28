@@ -22,7 +22,7 @@ import {
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type { CompileAsset, Feature } from "./types.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 
 /**
  * What the asset registry reads of its compilation, the IR pipeline's
@@ -32,7 +32,7 @@ export interface AssetRegistryOwnerContext
     extends
         AssetRecordContext,
         Pick<
-            LoweringServices,
+            ReachServices,
             | "hasFeature"
             | "isInRuntimeControlFlow"
             | "reachFeature"

@@ -1,16 +1,16 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { deploymentUrl, type DeploymentOptions } from "./deployment.js";
 import { stringLiteral } from "../cpp-literals.js";
 
 /** What the run-time location reads: the deployment and the page's first search. */
 type RuntimeLocationOptions = Pick<
-    LoweringServices["options"],
+    ReachServices["options"],
     "initialSearch" | "search"
 > &
     DeploymentOptions;
 
 type DocumentUrlOptions = RuntimeLocationOptions &
-    Pick<LoweringServices["options"], "runtimeLocationSearch">;
+    Pick<ReachServices["options"], "runtimeLocationSearch">;
 
 /** The live query, read at run time from the realm host's location. */
 export function runtimeLocationSearchCpp(

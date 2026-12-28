@@ -1,5 +1,5 @@
 import { writable } from "../writable.js";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 import {
     materializePinnedText,
     textSha256,
@@ -13,9 +13,9 @@ import { sharedTextRecordModel } from "../../lowering/text-records.js";
 
 /** What the text records read of a compilation: its assets and the manifest's rows. */
 export type TextRecordContext = Pick<
-    LoweringServices,
+    ReachServices,
     "assetRegistry" | "assetPayloads" | "sceneManifest"
-> & { readonly options: Pick<LoweringServices["options"], "fileName"> };
+> & { readonly options: Pick<ReachServices["options"], "fileName"> };
 
 /**
  * Makes every row a live one, its pinned repertoire packaged for native

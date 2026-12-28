@@ -793,39 +793,6 @@ export function unionArms(
 }
 
 /**
- * Fails when a material composes an arm the emitted fragment does not carry.
- *
- * `emitted` is what the fragment was actually built with. Extra arms there are
- * fine — the fragment is a scene-wide union and scene code contributes to it —
- * so only missing ones are reported, with the material that needs each.
- */
-export function assertArmsCovered(
-    materials: readonly PinnedComposedMaterial[],
-    emitted: Partial<PinnedMaterialArms>,
-    asset: string,
-): void {
-    const missing: string[] = [];
-    for (const material of materials) {
-        for (const arm of Object.keys(noArms) as (keyof PinnedMaterialArms)[]) {
-            if (material.arms[arm] && emitted[arm] !== true) {
-                missing.push(
-                    `  ${JSON.stringify(material.name)} composes ` +
-                        `${material.fragmentKey} and needs '${arm}'`,
-                );
-            }
-        }
-    }
-    if (missing.length === 0) return;
-    refuseGeneration(
-        asset,
-        `The PBR fragment emitted for ${asset} is missing arms Babylon Lite ` +
-            `composes for its own materials:\n${missing.join("\n")}\n` +
-            "Each of these would render as a shading bias rather than a " +
-            "failure, so it is refused here instead.",
-    );
-}
-
-/**
  * One composed renderable variant: the stages to execute, and the tuple that
  * selects it.
  *

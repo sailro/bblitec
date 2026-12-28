@@ -10729,6 +10729,71 @@ main().catch(console.error);
     );
 });
 
+test("folds a plugin's constant priority, and refuses one a store of the program may replace", () => {
+    const compile = (store: string): string =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
+import type { MaterialPlugin } from "babylon-lite";
+function put<T extends { priority?: number }>(held: T): void { held.priority = 5; }
+function makePlugin(level: string): { plugin: MaterialPlugin; order: { priority: number } } {
+    const order = { priority: 1 };
+    order.priority = 2;
+    const plugin: MaterialPlugin = {
+        name: "tint",
+        priority: 100,
+        getCustomCode(shaderType) {
+            if (shaderType !== "fragment") return null;
+            return { CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: \`color.g = \${level};\` };
+        },
+    };
+    return { plugin, order };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const made = makePlugin("0.5");
+    const box = createBox(engine, 1);
+    box.material = createPbrMaterial({ usePhysicalLightFalloff: false, plugins: [made.plugin] });
+    addToScene(scene, box);
+    ${store}
+    console.log(made.order.priority);
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "plugin-priority.ts" },
+        ).cpp;
+    // A store on another object of the same shape is not on the plugin.
+    assert.match(
+        compile("made.order.priority;"),
+        /bbl::set_material_plugins\(/,
+    );
+    for (const store of [
+        "made.plugin.priority = 5;",
+        "made.plugin.priority! += 5;",
+        "delete made.plugin.priority;",
+        "(made.plugin as { priority?: number }).priority = 5;",
+        "(made.plugin as any).priority = 5;",
+        'made.plugin["priority"] = 5;',
+        "(made.plugin as any)[document.title] = 5;",
+        "Object.assign(made.plugin, { priority: 5 });",
+        'Object.defineProperty(made.plugin, "priority", { value: 5 });',
+        "({ priority: made.plugin.priority } = { priority: 7 });",
+        "put(made.plugin);",
+    ])
+        assert.throws(
+            () => compile(store),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail === "MaterialPlugin.priority must be constant.",
+            store,
+        );
+});
+
 test("folds a creation's plugins a factory makes per call site, its writer and textures the plugin object's own at run time", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createTexture2DFromPixels, enableMaterialPlugins, onBeforeRender, registerScene, startEngine } from "babylon-lite";
@@ -20992,4 +21057,31 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::js::Ref<native_\d+> \w+_atlas = /);
     assert.match(cpp, /sprite_atlas_of\([^;]*box_native\(/);
+});
+
+test("refuses a property the native runtime cannot answer with the reason its row states", () => {
+    for (const [body, imports, reason] of [
+        [
+            "const box = createBox(engine);\n    addToScene(scene, box);\n    document.title = String(box.worldMatrixVersion);",
+            ["createBox", "addToScene"],
+            /Mesh\.worldMatrixVersion counts the pin's world-matrix invalidations/,
+        ],
+        [
+            "document.title = String(engine._device.queue);",
+            [],
+            /Raw GPU device access is supported only inside the recognized thin-instance matrix upload helper\./,
+        ],
+        [
+            'canvas.addEventListener("touchstart", (event) => {\n        document.title = String(event.touches[0]!.radiusX);\n    });',
+            [],
+            /SDL finger events report no contact geometry or stylus state, so Touch\.radiusX is not lowered\./,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(body, { imports }), {
+                    fileName: "refused-property.ts",
+                }),
+            reason,
+        );
 });

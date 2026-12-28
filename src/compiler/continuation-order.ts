@@ -9,7 +9,7 @@ import {
     type Access,
     type CodePart,
 } from "./evaluation-order.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { forEachReturn } from "./loop-control.js";
 import { promiseReactionOf, promiseStatic } from "./promises.js";
 import {
@@ -55,7 +55,7 @@ import { PageNesting } from "./page-nesting.js";
  */
 
 type OrderContext = Pick<
-    LoweringServices,
+    ReachServices,
     | "checker"
     | "evaluationOrder"
     | "libraryGlobal"

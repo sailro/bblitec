@@ -82,7 +82,6 @@ import {
     recordFrozenParticleSheet,
 } from "../compiler/particle-sheet.js";
 import {
-    carriedMaterialFacts,
     enginePathRead,
     enginePropertyReadRule,
     helperHandleRead,
@@ -2050,18 +2049,13 @@ export function member(
                                 ? {
                                       kind: "material",
                                       value: {
-                                          kind: "material",
-                                          cpp: "",
-                                          ...carriedMaterialFacts({
-                                              kind: "mesh",
-                                              cpp: "",
-                                              ...(owner.whole && owner.walk
-                                                  ? {
-                                                        assetWholeMeshList:
-                                                            owner.walk,
-                                                    }
-                                                  : {}),
-                                          }),
+                                          assetPbrMaterial: true,
+                                          ...(owner.whole && owner.walk
+                                              ? {
+                                                    assetWholeMeshList:
+                                                        owner.walk,
+                                                }
+                                              : {}),
                                       },
                                   }
                                 : owner?.kind === "render-target-texture"
@@ -2581,7 +2575,7 @@ export function materialPluginsStore(
         );
     const family = materialPluginFamily(owner.value);
     if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
-    const fold = materialPluginFold(state.checker, state.compilerProgram);
+    const fold = materialPluginFold(state.checker, state.program);
     const appended = appendedMaterialPlugins(
         fold,
         node.right,

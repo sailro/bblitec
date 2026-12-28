@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import {
     formatMemorySummary,
+    MEMORY_FLAGS,
+    memoryArgumentsFrom,
     memoryStreams,
-    parseMemoryArguments,
     parseMemoryProfile,
     summarizeMemoryProfile,
 } from "../src/parity-scene.js";
@@ -14,7 +15,12 @@ import {
     memoryTapeEntries,
     readMemoryTape,
 } from "../src/tooling/check-spec.js";
+import { parseFlags } from "../src/tooling/flags.js";
 import { applicationScenes } from "../src/scene-registry.js";
+
+/** What the memory command reads from its arguments. */
+const parseMemoryArguments = (rest: readonly string[]) =>
+    memoryArgumentsFrom(parseFlags(rest, MEMORY_FLAGS, "memory"));
 
 interface Line {
     engine?: number;

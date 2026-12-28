@@ -7,8 +7,8 @@ import {
     attributionScene,
     copyAttributionReferences,
 } from "../src/attribution-scene.js";
-import { parseParityArguments } from "../src/parity-scene.js";
 import { resolveScene } from "../src/scene-registry.js";
+import { parseParityArguments } from "./parity-arguments.js";
 
 test("attribution preserves source, pose, host page and gates with independent outputs", () => {
     const scene = resolveScene("scene6");

@@ -236,11 +236,8 @@ function emitSimpleStatement(statement: ShaderStatement): string {
     }
 }
 
-export function emitWgslStatements(
-    statements: ShaderStatement[],
-    indent = "    ",
-): string {
-    return emitStatements(statements, indent).join("\n");
+export function emitWgslStatements(statements: ShaderStatement[]): string {
+    return emitStatements(statements, "    ").join("\n");
 }
 
 export function emitWgslFunction(fn: ShaderFunction): string {
@@ -301,14 +298,14 @@ function emitEntryPoint(entry: ShaderEntryPoint): string {
 }
 
 /** Emit a complete typed module without inventing or specializing bindings. */
-export function emitWgslModule(module: ShaderModule, helpers = ""): string {
+export function emitWgslModule(module: ShaderModule): string {
     return [
         ...module.structs.map(emitStruct),
         ...(module.bindings ?? []).map(
             (binding) =>
                 `@group(${binding.group}) @binding(${binding.binding}) var${binding.addressSpace ? `<${binding.addressSpace}>` : ""} ${binding.name}: ${binding.type};`,
         ),
-        helpers,
+        "",
         ...emitHelpers(module),
         emitEntryPoint(module.entryPoint),
         "",

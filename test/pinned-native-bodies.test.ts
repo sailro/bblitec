@@ -7,6 +7,7 @@ import { compileIrSource } from "../src/ir/compile.js";
 import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { BillboardLowerer } from "../src/lowering/billboard-lowerer.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerComputeDispatch } from "../src/lowering/compute-dispatch-lowerer.js";
 import { lowerComputeFrameGraph } from "../src/lowering/compute-frame-graph-lowerer.js";
@@ -92,7 +93,7 @@ function cameraFiles(arcRotate: boolean): Record<string, string> {
         "controls.cpp": controls.source,
     };
     if (arcRotate) {
-        const camera = lowerer.lowerArcRotateFactory();
+        const camera = lowerArcRotateUnit(lowerer);
         files["bblite/upstream/camera_math.hpp"] = camera.header;
         files["bblite/upstream/pinned_matrix.hpp"] =
             pinnedMatrixHeader(context);

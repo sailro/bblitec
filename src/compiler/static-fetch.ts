@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { localAssetPath } from "../asset-source.js";
 import { readdirSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
@@ -12,15 +12,13 @@ import {
 } from "./deployment.js";
 
 export interface StaticFetchContext extends Pick<
-    LoweringServices,
+    ReachServices,
     | "options"
-    | "compileValue"
     | "unwrap"
     | "cppString"
     | "libraryGlobal"
     | "assetRegistry"
     | "reachFeature"
-    | "propertyName"
     | "fail"
     | "checker"
     | "sourceFiles"
@@ -112,19 +110,17 @@ function packagedFetchEntry(
     return `bbl::pal::PackagedFetchEntry{${context.cppString(key)}, ${context.cppString(packagedResponseUrl(context.options, requested))}, ${context.cppString(output)}}`;
 }
 
-/** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
+/** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL answers. */
 export function packagedResponseEntries(
     context: Pick<StaticFetchContext, "cppString" | "options">,
     assets: readonly {
         readonly logicalSource: string;
         readonly output: string;
     }[],
-    spell: (url: string) => string = (url) => url,
 ): string[] {
-    return assets.map(({ logicalSource, output }) => {
-        const requested = spell(logicalSource);
-        return packagedFetchEntry(context, requested, requested, output);
-    });
+    return assets.map(({ logicalSource, output }) =>
+        packagedFetchEntry(context, logicalSource, logicalSource, output),
+    );
 }
 
 /**

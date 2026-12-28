@@ -169,7 +169,7 @@ import {
     type Feature,
     type LightKind,
     type ScenePbrMaterialManifest,
-    type Value,
+    type ObjectFacts,
 } from "./compiler/types.js";
 
 /**
@@ -1850,7 +1850,7 @@ interface EngineOperationCommon {
      * The family facts of the material a call makes; making one records a
      * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
      */
-    readonly material?: Pick<Value, "standardMaterial">;
+    readonly material?: Pick<ObjectFacts, "standardMaterial">;
     /** The light kind of the light a call makes. */
     readonly lightKind?: LightKind;
     /**
@@ -14469,8 +14469,8 @@ type SceneRecords = Pick<
  */
 export function recordSceneLight(
     records: SceneRecords,
-    scene: Value,
-    light: Value,
+    scene: ObjectFacts,
+    light: ObjectFacts,
 ): void {
     if (light.lightKind && light.lightIdentity)
         records.addSceneLight(scene, light, light.lightKind);
@@ -14483,7 +14483,7 @@ export function recordSceneLight(
  * any other material refuses.
  */
 export function scenePbrMaterialIndexOf(
-    material: Pick<Value, "scenePbrMaterialIndex">,
+    material: Pick<ObjectFacts, "scenePbrMaterialIndex">,
     setter: string,
     fail: (message: string) => never,
 ): number {
@@ -14808,7 +14808,7 @@ function pbrLayerOperation(
  */
 export function alphaToCoverageTarget(
     material: Pick<
-        Value,
+        ObjectFacts,
         | "shaderVariant"
         | "nodeMaterialIndex"
         | "standardMaterial"
@@ -14856,8 +14856,8 @@ export function alphaToCoverageCpp(
  * update (`recordMaterialFieldStore`).
  */
 export function madeMaterialFacts(
-    facts: Pick<Value, "standardMaterial">,
-): Pick<Value, "standardMaterial" | "standardMaterialInput"> {
+    facts: Pick<ObjectFacts, "standardMaterial">,
+): Pick<ObjectFacts, "standardMaterial" | "standardMaterialInput"> {
     return facts.standardMaterial
         ? { ...facts, standardMaterialInput: {} }
         : { ...facts };
@@ -14871,7 +14871,7 @@ export function madeMaterialFacts(
 export function recordMeshMaterial(
     records: SceneRecords,
     meshProfile: number,
-    material: Value,
+    material: ObjectFacts,
 ): void {
     records.recordSceneMeshMaterial(meshProfile, {
         pbrMaterial: material.scenePbrMaterialIndex ?? null,

@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { doctoredContext } from "./doctored-store.js";
@@ -21,7 +22,7 @@ const LOOK_AT_MODULE = "src/math/write-look-at-world-mat4-lh-into-buffer.ts";
 const ARC_ROTATE_MODULE = "src/camera/arc-rotate.ts";
 
 function arcRotateSource(context: LoweringContext): string {
-    return new CameraLowerer(context).lowerArcRotateFactory().source;
+    return lowerArcRotateUnit(new CameraLowerer(context)).source;
 }
 
 test("a changed look-at degenerate epsilon flows into both guards", () => {

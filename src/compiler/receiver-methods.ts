@@ -68,15 +68,6 @@ export const KEYED_COLLECTIONS: ReadonlySet<string> = new Set([
     "WeakSet",
 ]);
 
-/** Keyed collection methods whose first argument is a key, found by identity. */
-export const keyedCollectionKeyMethods: ReadonlySet<string> = new Set([
-    "add",
-    "delete",
-    "get",
-    "has",
-    "set",
-]);
-
 /** Typed array methods that change the array in place. */
 const typedArrayWritingMethods: ReadonlySet<string> = new Set([
     ...lengthPreservingArrayMethods,
