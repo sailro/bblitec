@@ -2327,7 +2327,7 @@ function emitOptionRows(
             "no asset registers a punctual light node",
             "src/loader-gltf/gltf-feature-lights-punctual.ts " +
                 "(KHR_lights_punctual)",
-            ["renderer plan"],
+            ["loader flag"],
         ),
         row(
             "standardLightLists",

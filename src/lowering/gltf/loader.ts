@@ -110,6 +110,8 @@ export interface GltfLoaderOptions {
      */
     interactivity?: boolean;
     animationPointer?: boolean;
+    /** An asset registers punctual lights, which follow their nodes as a clip moves them. */
+    punctualLights?: boolean;
     animationPointerMaterials?: boolean;
     /**
      * Any reached asset carries images the packager transcoded to a KTX1

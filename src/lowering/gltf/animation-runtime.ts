@@ -137,7 +137,7 @@ struct AnimationRuntime {
 ${options.nodeTransforms ? "" : "    std::vector<AnimatedNode> nodes;"}
     std::vector<SkinRuntime> skins;
     std::vector<AnimatedMeshBinding> meshes;
-${options.animationPointer ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
+${options.punctualLights && !options.nodeTransforms ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
 ${options.gltfCameras ? "    std::vector<AnimatedCameraBinding> camera_nodes;" : ""}
     std::function<void(std::size_t,double,bool)> evaluate_pose;
     std::function<void(std::size_t,double,bool)> tick_group;
@@ -198,7 +198,7 @@ export function gltfAnimationPoseTransportCpp(
     const refresh = nodeTransforms
         ? ""
         : `
-        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || options.animationPointer ? ",&engine" : ""}]() {
+        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || light ? ",&engine" : ""}]() {
             for(auto& node:animation_runtime->nodes){node.computed=false;node.computing=false;}
             std::function<const Matrix&(std::size_t)> compute_animated_world=[&](std::size_t index)->const Matrix& {
                 auto& node=animation_runtime->nodes.at(index);

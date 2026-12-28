@@ -2744,6 +2744,7 @@ ${lowerThinInstanceSync(context)}
                     nodeVisibility: options.gltfNodeVisibility,
                     interactivity: options.gltfInteractivity ?? false,
                     animationPointer: options.animationPointer,
+                    punctualLights: options.punctualLights,
                     animationPointerMaterials:
                         options.animationPointerMaterials,
                     materialVariants: features.includes("loader:gltf-variants"),

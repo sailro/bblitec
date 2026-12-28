@@ -338,6 +338,7 @@ test("native light transport preserves source worlds, registration aliases and n
     );
     const loader = new GltfLowerer(new LoweringContext()).lowerLoaderAdapter({
         animationPointer: true,
+        punctualLights: true,
     }).source;
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");

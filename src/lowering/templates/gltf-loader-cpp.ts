@@ -220,6 +220,7 @@ export function gltfLoaderCpp(
         nodeVisibility = false,
         interactivity = false,
         animationPointer = false,
+        punctualLights = false,
         animationPointerMaterials = false,
         materialVariants = false,
         gltfCameras = false,
@@ -227,9 +228,9 @@ export function gltfLoaderCpp(
         compressedImages = false,
         containerProfiles,
     } = options;
-    // An animated punctual light follows its source node through the
-    // pinned light-world direction writer.
-    const animatedLight = animationPointer ? gltfAnimatedLightCpp() : undefined;
+    // The mesh plan refuses a light on an animated node under node transforms.
+    const animatedLight =
+        punctualLights && !nodeTransforms ? gltfAnimatedLightCpp() : undefined;
 
     const load = outlineLoweredBody("load_gltf", provenance, [
         `    ts::ArrayBuffer& buffer = file.buffer;
@@ -392,7 +393,7 @@ ${lowered.iblLoading}${
         }
     const GltfMatrixReader read_matrix{buffer, container, views};
 ${
-    animationPointer
+    animatedLight
         ? `    std::vector<AnimatedLightBinding> light_node_bindings;
 `
         : ""
@@ -412,7 +413,7 @@ ${
         const LightHandle handle{static_cast<std::uint32_t>(engine.lights.size())};
         engine.lights.push_back(std::move(prepared_light.record));
         loaded_lights.push_back(handle);${
-            animationPointer
+            animatedLight
                 ? `
         if (prepared_light.node) light_node_bindings.push_back(AnimatedLightBinding{handle, *prepared_light.node});`
                 : ""
@@ -438,7 +439,7 @@ ${
 }    const auto animation_runtime =
         std::make_shared<AnimationRuntime>();
 ${
-    animationPointer
+    animatedLight
         ? `    animation_runtime->light_nodes =
         std::move(light_node_bindings);
 `
@@ -825,7 +826,7 @@ ${gltfAccessorTypesCpp}
 ${options.cpuGeometry ? gltfCpuStreamsCpp() : ""}
 ${gltfCameras ? `struct AnimatedCameraBinding { CameraHandle camera{}; std::size_t node=0; Matrix local{}; };` : ""}
 ${lowered.gltfCameraParentWriter}
-${animationPointer ? `struct AnimatedLightBinding { LightHandle light{}; std::size_t node=0; };` : ""}
+${animatedLight ? `struct AnimatedLightBinding { LightHandle light{}; std::size_t node=0; };` : ""}
 ${
     nodeTransforms
         ? ""
@@ -1283,12 +1284,8 @@ PreparedGltfLight prepare_gltf_light(
         light.cos_half_angle = static_cast<float>(required(spot, "cosine").as_number());
         light.exponent = static_cast<float>(required(spot, "exponent").as_number());
     }
-${
-    animationPointer
-        ? `    const ts::JsonValue node = required(prepared, "node");
-    if (!node.is_null()) out.node = unsigned_value(node);`
-        : ""
-}
+    const ts::JsonValue node = required(prepared, "node");
+    if (!node.is_null()) out.node = unsigned_value(node);
     return out;
 }
 
