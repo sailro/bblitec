@@ -54,7 +54,7 @@ function uploadStatement(
         const dropped = ts.isVariableStatement(node)
             ? node.declarationList.declarations.length === 1 &&
               sameSource(
-                  node.declarationList.declarations[0]!,
+                  node.declarationList.declarations[0],
                   `camera = ${cameraOwner}.camera`,
               )
             : ts.isExpressionStatement(node) &&
@@ -303,10 +303,7 @@ inline std::array<float, ${literal.elements.length}>
 prefilter_cube_params(double size, double source_mips, double mip, bool gamma_space) {
 ${locals.join("\n")}
     return {${literal.elements
-        .map(
-            (element) =>
-                `static_cast<float>(${lowerer.expression(element as ts.Expression)})`,
-        )
+        .map((element) => `static_cast<float>(${lowerer.expression(element)})`)
         .join(", ")}};
 }
 `,

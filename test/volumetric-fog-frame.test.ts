@@ -253,7 +253,7 @@ async function pinFrames(
         }),
     );
     const scene: PinScene = {
-        fog: fog as unknown as PinScene["fog"],
+        fog,
         lights,
         cookies,
         camera,
