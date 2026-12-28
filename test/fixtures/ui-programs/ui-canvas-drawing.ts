@@ -367,6 +367,23 @@ draw("stamp-nothing", (ctx) => {
     ctx.drawImage(stamp, 55, -8);
     return failure(() => ctx.drawImage(surface(0), 0, 0));
 });
+draw("colours", (ctx) => {
+    const colours = [
+        "Tomato",
+        "rebeccapurple",
+        "#48c8",
+        "#4080C0a0",
+        "rgb(20, 120, 240)",
+        "rgb(20 120 240 / 40%)",
+        "rgba(10%, 50%, 90%, 0.5)",
+        "hsl(200,80%,65%)",
+        "hsla(-30deg 60% 30% / 0.7)",
+    ];
+    colours.forEach((colour, index) => {
+        ctx.fillStyle = colour;
+        ctx.fillRect((index % 3) * 20, Math.floor(index / 3) * 20, 20, 20);
+    });
+});
 draw("stamp-turned", (ctx) => {
     ctx.translate(48, 30);
     ctx.rotate(Math.PI / 2);

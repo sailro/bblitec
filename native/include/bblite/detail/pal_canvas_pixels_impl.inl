@@ -1,7 +1,9 @@
 #pragma once
 
+#include <bblite/detail/css_color_names.inl>
 #include <bblite/pal_canvas_pixels.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -211,73 +213,141 @@ BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState&
     clear_canvas_area(canvas, {std::min(from.x, to.x), std::min(from.y, to.y),
                                std::max(from.x, to.x), std::max(from.y, to.y)});
 }
+namespace canvas_color_detail {
+
+/** A colour function's arguments: numbers, percentages or angles between commas, spaces and `/`. */
+struct Argument {
+    double value = 0.0;
+    bool percent = false;
+};
+
+/** `source` between its parentheses as three components and an optional alpha; empty when it is not that. */
+inline std::optional<std::array<Argument, 4>> arguments(std::string_view source) {
+    std::array<Argument, 4> result{};
+    result[3].value = 1.0;
+    std::size_t count = 0;
+    const auto space = [&source] {
+        while (!source.empty() && std::isspace(static_cast<unsigned char>(source.front())))
+            source.remove_prefix(1);
+    };
+    for (space(); !source.empty(); space()) {
+        if (count > 0 && (source.front() == ',' || (count == 3 && source.front() == '/'))) {
+            source.remove_prefix(1);
+            space();
+        } else if (count == 3) {
+            return {};
+        }
+        const std::size_t end = js::decimal_literal_end(source, 0);
+        if (count == result.size() || end == 0)
+            return {};
+        // Avoid floating-point std::from_chars (missing in Android NDK libc++) and
+        // boost::charconv::from_chars (not included in js_data.hpp on Apple).
+        const std::string token(source.substr(0, end));
+        Argument& argument = result[count++];
+        argument.value = std::strtod(token.c_str(), nullptr);
+        if (!std::isfinite(argument.value))
+            return {};
+        source.remove_prefix(end);
+        if (source.starts_with('%')) {
+            argument.percent = true;
+            source.remove_prefix(1);
+        } else if (count == 1 && source.starts_with("deg")) {
+            source.remove_prefix(3);
+        }
+    }
+    if (count < 3)
+        return {};
+    return result;
+}
+
+/** CSS Color 4 `hslToRgb`: a hue in degrees, a saturation and a lightness in [0, 1], as 0 to 255. */
+inline std::array<double, 3> hsl_channels(double hue, double saturation, double lightness) {
+    hue = std::fmod(hue, 360.0);
+    if (hue < 0.0)
+        hue += 360.0;
+    const auto channel = [&](double offset) {
+        const double k = std::fmod(offset + hue / 30.0, 12.0);
+        const double a = saturation * std::min(lightness, 1.0 - lightness);
+        return std::round(255.0 *
+                          (lightness - a * std::max(-1.0, std::min({k - 3.0, 9.0 - k, 1.0}))));
+    };
+    return {channel(0.0), channel(8.0), channel(4.0)};
+}
+
+} // namespace canvas_color_detail
+
 BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_view source) {
+    std::string lower(source);
+    for (char& letter : lower)
+        letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+    source = lower;
+    std::array<double, 3> rgb{};
+    double alpha = 1.0;
     if (source == "transparent")
         return CanvasRgba{};
-    double red = 0.0;
-    double green = 0.0;
-    double blue = 0.0;
-    double alpha = 1.0;
-    if (source.size() == 4 && source[0] == '#') {
-        auto nibble = [](char digit) {
-            if (digit >= '0' && digit <= '9')
-                return digit - '0';
-            if (digit >= 'a' && digit <= 'f')
-                return digit - 'a' + 10;
-            if (digit >= 'A' && digit <= 'F')
-                return digit - 'A' + 10;
-            return -1;
-        };
-        red = nibble(source[1]) * 17;
-        green = nibble(source[2]) * 17;
-        blue = nibble(source[3]) * 17;
-        if (red < 0 || green < 0 || blue < 0)
+    if (source.starts_with('#')) {
+        source.remove_prefix(1);
+        const std::size_t digits = source.size() == 3 || source.size() == 4   ? 1
+                                   : source.size() == 6 || source.size() == 8 ? 2
+                                                                              : 0;
+        if (digits == 0)
             return {};
-    } else if (source.size() == 7 && source[0] == '#') {
-        const auto hex = [&source](std::size_t start, double& channel) {
+        for (std::size_t index = 0; index * digits < source.size(); ++index) {
             unsigned value = 0;
-            const char* end = source.data() + start + 2;
-            const auto parsed = std::from_chars(source.data() + start, end, value, 16);
-            channel = value;
-            return parsed.ec == std::errc{} && parsed.ptr == end;
-        };
-        if (!hex(1, red) || !hex(3, green) || !hex(5, blue))
+            const char* const start = source.data() + index * digits;
+            const auto parsed = std::from_chars(start, start + digits, value, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != start + digits)
+                return {};
+            const double channel = digits == 1 ? value * 17 : value;
+            if (index == 3)
+                alpha = channel / 255.0;
+            else
+                rgb[index] = channel;
+        }
+    } else if (const std::size_t open = source.find('('); open != std::string_view::npos) {
+        const std::string_view name = source.substr(0, open);
+        const bool hsl = name == "hsl" || name == "hsla";
+        if ((!hsl && name != "rgb" && name != "rgba") || !source.ends_with(')'))
             return {};
+        const auto given =
+            canvas_color_detail::arguments(source.substr(open + 1, source.size() - open - 2));
+        if (!given)
+            return {};
+        const auto& [first, second, third, opacity] = *given;
+        if (hsl) {
+            if (first.percent || !second.percent || !third.percent)
+                return {};
+            rgb = canvas_color_detail::hsl_channels(first.value,
+                                                    std::clamp(second.value / 100.0, 0.0, 1.0),
+                                                    std::clamp(third.value / 100.0, 0.0, 1.0));
+        } else {
+            for (std::size_t index = 0; index < rgb.size(); ++index) {
+                const auto& component = (*given)[index];
+                rgb[index] = component.percent ? component.value * 2.55 : component.value;
+            }
+        }
+        alpha = opacity.percent ? opacity.value / 100.0 : opacity.value;
     } else {
-        if (!source.starts_with("rgba("))
+        const auto named = std::ranges::lower_bound(css_named_colors, source, {},
+                                                    &CssNamedColor::name);
+        if (named == css_named_colors.end() || named->name != source)
             return {};
-        std::string_view rest = source.substr(5);
-        const auto number = [&rest](double& channel) {
-            while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front())))
-                rest.remove_prefix(1);
-            const std::size_t end = js::decimal_literal_end(rest, 0);
-            if (end == 0)
-                return false;
-            // Avoid floating-point std::from_chars (missing in Android NDK libc++) and
-            // boost::charconv::from_chars (not included in js_data.hpp on Apple).
-            const std::string token(rest.substr(0, end));
-            channel = std::strtod(token.c_str(), nullptr);
-            if (!std::isfinite(channel))
-                return false;
-            rest.remove_prefix(end);
-            return true;
-        };
-        const auto comma = [&rest] {
-            if (rest.empty() || rest.front() != ',')
-                return false;
-            rest.remove_prefix(1);
-            return true;
-        };
-        if (!number(red) || !comma() || !number(green) || !comma() || !number(blue) || !comma() ||
-            !number(alpha))
-            return {};
+        for (std::size_t index = 0; index < rgb.size(); ++index)
+            rgb[index] = (named->rgb >> (16 - 8 * index)) & 0xffu;
     }
     alpha = std::clamp(alpha, 0.0, 1.0);
     const auto channel = [alpha](double component) {
         return static_cast<std::uint8_t>(std::clamp(std::lround(component * alpha), 0l, 255l));
     };
-    return CanvasRgba{channel(red), channel(green), channel(blue),
+    return CanvasRgba{channel(rgb[0]), channel(rgb[1]), channel(rgb[2]),
                       static_cast<std::uint8_t>(std::lround(alpha * 255.0))};
+}
+
+BBLITE_CANVAS_INLINE CanvasRgba canvas_rgba(std::string_view source) {
+    if (const auto color = parse_canvas_rgba(source))
+        return *color;
+    throw std::runtime_error("The Canvas2D colour '" + std::string(source) +
+                             "' is not represented.");
 }
 
 BBLITE_CANVAS_INLINE void reset_canvas(UiElementRecord::CanvasState& canvas, double width,

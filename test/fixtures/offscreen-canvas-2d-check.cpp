@@ -88,6 +88,8 @@ int main() try {
             }
         };
     };
+    for (const char* colour : {"currentcolor", "tomatoes", "#12345", "rgb(1, 2)", "hsl(1, 2, 3)"})
+        expect_throw([&] { (void)pal::canvas_rgba(colour); }, "Error", colour);
     loop.run([&] {
         // The IR and worker codec must share one canvas identity, not a copy of its size.
         const auto sender = ir::make_offscreen_canvas(5, 3);

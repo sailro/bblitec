@@ -72,14 +72,13 @@ struct CanvasRgba {
 };
 
 /**
- * A canvas style's colour, premultiplied: `#rgb`, `#rrggbb` or `rgba(r,g,b,a)` (each channel a
- * number after optional whitespace, the commas next to it).
+ * A CSS colour, premultiplied: hexadecimal, `rgb()`/`rgba()`, `hsl()`/`hsla()`, a name or
+ * `transparent`; empty for another text.
  */
 BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_view source);
 
-inline CanvasRgba canvas_rgba(std::string_view source) {
-    return parse_canvas_rgba(source).value_or(CanvasRgba{});
-}
+/** The colour a drawing uses: one `parse_canvas_rgba` does not read refuses. */
+BBLITE_CANVAS_INLINE CanvasRgba canvas_rgba(std::string_view source);
 
 /** An empty `width` x `height` bitmap in the default drawing state, as setting a size leaves it. */
 BBLITE_CANVAS_INLINE void reset_canvas(UiElementRecord::CanvasState& canvas, double width,

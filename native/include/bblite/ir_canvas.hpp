@@ -113,11 +113,9 @@ inline UiElementRecord::CanvasState& offscreen_state(const Value& context) {
 
 inline void offscreen_fill_rect(const Value& context, double x, double y, double w, double h) {
     auto& canvas = offscreen_state(context);
-    const auto color = pal::parse_canvas_rgba(canvas.drawing.fill_style);
-    if (!color)
-        throw Unsupported("Offscreen 2D fillStyle requires #rgb, #rrggbb, rgba() or transparent.");
-    if (color->alpha != 0)
-        pal::retain_canvas_fill_rect(canvas, x, y, w, h, color->alpha == 255);
+    const auto color = pal::canvas_rgba(canvas.drawing.fill_style);
+    if (color.alpha != 0)
+        pal::retain_canvas_fill_rect(canvas, x, y, w, h, color.alpha == 255);
 }
 
 inline Value make_image_data(const Value& first, double second, const Value& third) {
