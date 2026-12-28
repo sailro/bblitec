@@ -180,6 +180,7 @@ import {
     sceneContextCreationCpp,
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
+    shaderUniformNameCpp,
     SHADOW_ONLY,
     type SpelledField,
     spelledNumber,
@@ -3918,7 +3919,7 @@ export function reachRenderOperation(
                             return `${shaderUniformByNameCpp(
                                 engine,
                                 target,
-                                stringLiteral(uniform.name),
+                                shaderUniformNameCpp(uniform.name),
                                 valueCpp,
                             )};`;
                         }
@@ -3936,7 +3937,7 @@ export function reachRenderOperation(
                         return `${shaderUniformByNameCpp(
                             engine,
                             target,
-                            stringLiteral(uniform.name),
+                            shaderUniformNameCpp(uniform.name),
                             runtimeUniformValueCpp(value, uniform.components),
                         )};`;
                     });

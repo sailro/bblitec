@@ -4085,8 +4085,12 @@ export function shaderUniformByNameCpp(
     name: string,
     value: string,
 ): string {
-    const view = /^std::string\(("(?:[^"\\]|\\.)*")\)$/.exec(name);
-    return `bbl::set_shader_uniform(${engine}, ${material}, ${view ? `bbl::ShaderUniformName(${view[1]})` : name}, ${value})`;
+    return `bbl::set_shader_uniform(${engine}, ${material}, ${name}, ${value})`;
+}
+
+/** A uniform's name known at generation, which C++ hashes at compile time. */
+export function shaderUniformNameCpp(name: string): string {
+    return `bbl::ShaderUniformName(${stringLiteral(name)})`;
 }
 
 /**
@@ -5578,12 +5582,6 @@ function pinnedVec3Operation(
                         },
                     },
                 );
-                // C++ forbids repeating a prototype's default argument on the
-                // matching definition.
-                const definitionHead = parts.declaration.replace(
-                    / = [^,)]+/g,
-                    "",
-                );
                 const bodyLines = [
                     ...(outParam ? ["    bbl::Vec3d out_vec{};"] : []),
                     ...parts.body.split("\n"),
@@ -5592,7 +5590,7 @@ function pinnedVec3Operation(
                     prototype: `${parts.declaration};`,
                     lines: [
                         `// ${parts.provenance}`,
-                        `${definitionHead} {`,
+                        `${parts.definitionHead} {`,
                         ...bodyLines,
                         "}",
                     ],
@@ -14731,7 +14729,13 @@ function shaderUniformWrite(): EngineOperation {
         features: ["material:shader"],
         parameters: [
             handle("material"),
-            { kind: "bag", spell: (name) => name.cpp },
+            {
+                kind: "bag",
+                spell: (name) =>
+                    typeof name.knownPrimitive === "string"
+                        ? shaderUniformNameCpp(name.knownPrimitive)
+                        : name.cpp,
+            },
             {
                 kind: "bag",
                 typedArrayElements: ["f32", "f64"],

@@ -759,7 +759,8 @@ export function lowerPinnedFunction(
  * The same lowering as its parts -- the provenance line, the declaration
  * (`<return type> <name>(<parameters>)`) and the body -- for a caller that
  * emits the prototype ahead of the definition, as a translation unit with
- * mutually calling functions has to.
+ * mutually calling functions has to. `definitionHead` is the declaration
+ * without default arguments, which C++ forbids the definition to repeat.
  */
 export function lowerPinnedFunctionParts(
     context: LoweringContext,
@@ -767,7 +768,12 @@ export function lowerPinnedFunctionParts(
     symbolName: string,
     parameters: readonly PinnedFunctionParameter[],
     options: Parameters<typeof lowerPinnedFunction>[4],
-): { provenance: string; declaration: string; body: string } {
+): {
+    provenance: string;
+    declaration: string;
+    definitionHead: string;
+    body: string;
+} {
     const { file, declaration } = options.enclosing
         ? nestedFunctionDeclaration(
               context,
@@ -784,7 +790,9 @@ export function lowerPinnedFunctionParts(
         );
     }
     const bindings = new Map<string, PinnedBinding>();
-    const signature: string[] = [...(options.leadingParameters ?? [])];
+    const signature: { declared: string; defaulted?: string }[] = (
+        options.leadingParameters ?? []
+    ).map((declared) => ({ declared }));
     declaration.parameters.forEach((parameter, index) => {
         const spec = parameters[index]!;
         const kind = parameterKinds[spec.kind];
@@ -882,9 +890,12 @@ export function lowerPinnedFunctionParts(
                     ? String(defaulted.kind === ts.SyntaxKind.TrueKeyword)
                     : doubleLiteral(context.numericValue(defaulted, file))
                 : spec.cppDefault;
-        signature.push(
-            cppDefault === undefined ? declared : `${declared} = ${cppDefault}`,
-        );
+        signature.push({
+            declared,
+            ...(cppDefault === undefined
+                ? {}
+                : { defaulted: `${declared} = ${cppDefault}` }),
+        });
         if (spec.kind === "record" && !spec.cppType) {
             context.contractError(
                 parameter,
@@ -892,7 +903,9 @@ export function lowerPinnedFunctionParts(
             );
         }
     });
-    signature.push(...(options.trailingParameters ?? []));
+    signature.push(
+        ...(options.trailingParameters ?? []).map((declared) => ({ declared })),
+    );
     for (const [text, binding] of options.memberBindings ?? []) {
         bindings.set(text, binding);
     }
@@ -979,6 +992,8 @@ export function lowerPinnedFunctionParts(
         typeof options.returns === "string"
             ? options.returns
             : options.returns.type;
+    const head = (list: readonly string[]): string =>
+        `${returnType} ${options.cppName}(\n    ${list.join(",\n    ")})`;
     return {
         provenance: context.provenance(
             modulePath,
@@ -986,7 +1001,10 @@ export function lowerPinnedFunctionParts(
                 ? `${options.enclosing}.${symbolName}`
                 : symbolName,
         ),
-        declaration: `${returnType} ${options.cppName}(\n    ${signature.join(",\n    ")})`,
+        declaration: head(
+            signature.map(({ declared, defaulted }) => defaulted ?? declared),
+        ),
+        definitionHead: head(signature.map(({ declared }) => declared)),
         body,
     };
 }
