@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "bblite-tools.psm1") -Force
+Import-Module (Join-Path $PSScriptRoot "dawn-options.psm1") -Force
 $root = Get-RepositoryRoot
 $pin = Get-Content (Join-Path $root "upstream\tint.json") -Raw |
     ConvertFrom-Json
@@ -19,7 +20,7 @@ $variants = @("tint")
 $series = @(Get-MaintainedPatches dawn $variants $CMake)
 
 # Every source a build reads, by repository-relative path and SHA-256: this
-# script, the pin, the wrapper and the series (src/tint-tool.ts reads the same
+# script, Dawn's common options, the pin, the wrapper and the series (src/tint-tool.ts reads the same
 # set from a checkout and uses only a tool recording exactly it). Each set
 # builds in its own workspace directories into its own output directory, both
 # named by its digest, so checkouts with other tool sources never overwrite
@@ -27,6 +28,7 @@ $series = @(Get-MaintainedPatches dawn $variants $CMake)
 # with the same sources.
 $sourceFiles = @(
     (Join-Path $PSScriptRoot "build-tint.ps1"),
+    (Join-Path $PSScriptRoot "dawn-options.psm1"),
     (Join-Path $root "upstream/tint.json")
 ) + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot "tint-sdl") -Recurse -File | ForEach-Object FullName) +
     @($series | ForEach-Object Path)
@@ -56,28 +58,16 @@ Sync-PatchedCheckout $source $pin.repository $pin.commit "Tint" dawn $variants $
 $wrapper = Join-Path $workspacePath "tint-sdl-$identity"
 Copy-ArtifactItem (Join-Path $PSScriptRoot "tint-sdl") $wrapper
 $compilerArguments = Get-PosixCompilerArguments
+$dawnOptions = @(Get-DawnCommonOptions)
 & $CMake -S $wrapper -B $build @compilerArguments `
+    @dawnOptions `
     "-DBBLITE_DAWN_SOURCE=$source" `
     -DCMAKE_BUILD_TYPE=Release `
     -DDAWN_SUPPORTS_CXX_MODULES=OFF `
-    -DDAWN_FETCH_DEPENDENCIES=ON `
-    -DDAWN_ENABLE_D3D11=OFF `
     -DDAWN_ENABLE_D3D12=OFF `
     -DDAWN_ENABLE_VULKAN=OFF `
     -DDAWN_ENABLE_METAL=OFF `
-    -DDAWN_ENABLE_NULL=OFF `
-    -DDAWN_ENABLE_DESKTOP_GL=OFF `
-    -DDAWN_ENABLE_OPENGLES=OFF `
-    -DDAWN_USE_WINDOWS_UI=OFF `
-    -DDAWN_USE_GLFW=OFF `
-    -DDAWN_BUILD_SAMPLES=OFF `
-    -DDAWN_BUILD_TESTS=OFF `
-    -DDAWN_BUILD_BENCHMARKS=OFF `
-    -DDAWN_BUILD_PROTOBUF=OFF `
     -DDAWN_BUILD_MONOLITHIC_LIBRARY=OFF `
-    -DTINT_BUILD_TESTS=OFF `
-    -DTINT_BUILD_BENCHMARKS=OFF `
-    -DTINT_BUILD_IR_BINARY=OFF `
     -DTINT_BUILD_CMD_TOOLS=ON `
     -DTINT_BUILD_WGSL_READER=ON `
     -DTINT_BUILD_WGSL_WRITER=ON `

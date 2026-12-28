@@ -232,8 +232,6 @@ $record = @(
     "set(BBLITE_SDL_AUDIO $audioSetting)"
     "set(BBLITE_SDL_GAMEPAD $gamepadSetting)"
     "set(BBLITE_SDL_DIALOG $dialogSetting)"
-    "set(BBLITE_SDL_VULKAN $($sdlOptions.SDL_VULKAN))"
-    "set(BBLITE_SDL_METAL $($sdlOptions.SDL_METAL))"
 ) + @(Get-PatchRecord sdl3 @("trimmed") $CMake)
 Set-ArtifactContent (Join-Path $output "bblite-sdl-features.cmake") (($record -join "`n") + "`n")
 
