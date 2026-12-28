@@ -286,7 +286,7 @@ const libraryRecords: readonly RecordSpec[] = [
 
 /** The library's record model: the transport's schema with the library's own records. */
 function splatStreamLibraryModel(context: LoweringContext): PinnedRecordModel {
-    const transport = splatStreamTransportSchema(true);
+    const transport = splatStreamTransportSchema();
     return new PinnedRecordModel(
         context,
         context.store.program.modules([

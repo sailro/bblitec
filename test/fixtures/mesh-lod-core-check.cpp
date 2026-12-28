@@ -19,6 +19,12 @@
 
 namespace {
 
+namespace mlod_format = bbl::mesh_lod_format_detail;
+namespace mlod_decoder = bbl::mesh_lod_page_decoder_detail;
+namespace mlod_math = bbl::mesh_lod_selection_math_detail;
+namespace mlod_selection = bbl::mesh_lod_selection_cpu_detail;
+namespace mlod_cache = bbl::mesh_lod_cache_detail;
+
 using bbl::js::JsonValue;
 using Bytes = bbl::js::TypedArray<std::uint8_t>;
 
@@ -108,12 +114,12 @@ int main(int argc, char** argv) {
     for (std::size_t index = 0; index < files.size(); ++index) {
         const Bytes& bytes = files[index];
         const std::string label = "file " + std::to_string(index);
-        const auto extent = bbl::read_bootstrap_extent(view(bytes, 0, 256));
+        const auto extent = mlod_format::read_bootstrap_extent(view(bytes, 0, 256));
         std::cout << label << ": extent total=" << num(extent->total_file_bytes)
                   << " bootstrap=" << num(extent->bootstrap_bytes) << "\n";
-        const auto parsed = bbl::parse_mesh_lo_d_container(view(bytes, 0, extent->bootstrap_bytes));
+        const auto parsed = mlod_format::parse_mesh_lo_d_container(view(bytes, 0, extent->bootstrap_bytes));
         parsed_files.push_back(parsed);
-        const bbl::MeshLoDMetadata meta = bbl::to_mesh_lo_d_metadata(parsed);
+        const bbl::MeshLoDMetadata meta = mlod_format::to_mesh_lo_d_metadata(parsed);
         std::cout << label << ": meta formatMajor=" << num(meta.format_major)
                   << " formatMinor=" << num(meta.format_minor)
                   << " toolVersion=" << meta.tool_version
@@ -224,7 +230,7 @@ int main(int argc, char** argv) {
         for (std::size_t ref = 0; ref < parsed->group_page_refs.size(); ++ref)
             refs += parsed->group_page_refs.load(ref);
         std::cout << label << ": refs " << parsed->group_page_refs.size() << " " << num(refs)
-                  << " pinnedAllocation=" << num(bbl::pinned_allocation_bytes(parsed->page_records))
+                  << " pinnedAllocation=" << num(mlod_cache::pinned_allocation_bytes(parsed->page_records))
                   << "\n";
         const JsonValue decode = at(s.get("decode"), index);
         for (std::size_t entry = 0; entry < count(decode); ++entry) {
@@ -233,37 +239,37 @@ int main(int argc, char** argv) {
                 parsed->page_records[static_cast<std::size_t>(id)];
             const std::string page = "page " + std::to_string(index) + "." + num(id);
             guarded(page, [&] {
-                const bbl::DecodedMeshLoDPage decoded = bbl::decode_mesh_lo_d_page(
+                const bbl::DecodedMeshLoDPage decoded = mlod_decoder::decode_mesh_lo_d_page(
                     view(bytes, record.offset, record.offset + record.stored_bytes), record,
                     decoder);
                 std::cout << page << ": vertices=" << num(decoded.vertex_count)
                           << " indices=" << num(decoded.index_count)
                           << " bytes=" << decoded.decoded.size()
-                          << " crc=" << num(bbl::crc32c(decoded.decoded)) << "\n";
+                          << " crc=" << num(mlod_format::crc32c(decoded.decoded)) << "\n";
             });
         }
     }
 
     // Failures the pin reports with stable codes.
     const Bytes& first = files[0];
-    guarded("truncated", [&] { bbl::parse_mesh_lo_d_container(view(first, 0, 200)); });
+    guarded("truncated", [&] { mlod_format::parse_mesh_lo_d_container(view(first, 0, 200)); });
     guarded("bad magic", [&] {
         Bytes head = bbl::js::typed_array_slice(first, 0, 256);
         head.store(0, 0);
-        bbl::read_bootstrap_extent(head);
+        mlod_format::read_bootstrap_extent(head);
     });
     const bbl::MeshLoDPageRecord& page0 = parsed_files[0]->page_records[0];
     guarded("short bootstrap",
-            [&] { bbl::parse_mesh_lo_d_container(view(first, 0, page0.offset)); });
+            [&] { mlod_format::parse_mesh_lo_d_container(view(first, 0, page0.offset)); });
     guarded("corrupt page", [&] {
         Bytes stored =
             bbl::js::typed_array_slice(first, page0.offset, page0.offset + page0.stored_bytes);
         stored.store(stored.size() - 1,
                      static_cast<std::uint8_t>(stored.load(stored.size() - 1) ^ 0xff));
-        bbl::decode_mesh_lo_d_page(stored, page0, decoder);
+        mlod_decoder::decode_mesh_lo_d_page(stored, page0, decoder);
     });
     guarded("wrong record", [&] {
-        bbl::decode_mesh_lo_d_page(view(first, page0.offset, page0.offset + page0.stored_bytes),
+        mlod_decoder::decode_mesh_lo_d_page(view(first, page0.offset, page0.offset + page0.stored_bytes),
                                    parsed_files[0]->page_records[1], decoder);
     });
 
@@ -277,7 +283,7 @@ int main(int argc, char** argv) {
         bbl::js::Array<double> matrix;
         for (std::size_t entry = 0; entry < 16; ++entry)
             matrix.push_back(at(frame.get("matrix"), entry).to_number());
-        const auto planes = bbl::extract_frustum_planes(matrix);
+        const auto planes = mlod_math::extract_frustum_planes(matrix);
         std::cout << "frame " << index << ": planes";
         for (const auto& plane : planes)
             std::cout << " " << list(plane);
@@ -308,7 +314,7 @@ int main(int argc, char** argv) {
         input.was_fine_required =
             previous != fine_bits.end() ? previous->second : Bytes(parsed->groups.size());
         input.cone_cull = frame.get("coneCull").truthy();
-        const auto result = bbl::select_mesh_lo_d_cpu(input);
+        const auto result = mlod_selection::select_mesh_lo_d_cpu(input);
         fine_bits[file] = result->fine_required;
         double ids = 0;
         for (std::size_t entry = 0; entry < result->selected_cluster_ids.size(); ++entry)
@@ -339,32 +345,32 @@ int main(int argc, char** argv) {
         const auto& record = records[static_cast<std::size_t>(id)];
         return view(first, record.offset, record.offset + record.stored_bytes);
     };
-    const auto cache = bbl::create_mesh_lo_d_cpu_page_cache(s.get("cacheBudget").to_number());
+    const auto cache = mlod_cache::create_mesh_lo_d_cpu_page_cache(s.get("cacheBudget").to_number());
     const JsonValue cache_ops = s.get("cache");
     for (std::size_t index = 0; index < count(cache_ops); ++index) {
         const JsonValue op = at(cache_ops, index);
         const std::string kind = op.get("op").string_value();
         std::string result;
         if (kind == "put")
-            bbl::put_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
+            mlod_cache::put_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
                                         stored_page(op.get("page").to_number()),
                                         op.get("pinned").truthy(), op.get("frame").to_number());
         else if (kind == "get") {
-            const auto bytes = bbl::get_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
+            const auto bytes = mlod_cache::get_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
                                                            op.get("frame").to_number());
             result = " got=" + (bytes ? std::to_string(bytes->size()) : std::string("null"));
         } else if (kind == "touch")
-            bbl::touch_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
+            mlod_cache::touch_mesh_lo_d_cpu_page(cache, op.get("page").to_number(),
                                           op.get("frame").to_number());
         else if (kind == "budget")
-            bbl::set_mesh_lo_d_cpu_cache_budget(cache, op.get("bytes").to_number());
+            mlod_cache::set_mesh_lo_d_cpu_cache_budget(cache, op.get("bytes").to_number());
         else
-            bbl::clear_mesh_lo_d_cpu_page_cache(cache);
+            mlod_cache::clear_mesh_lo_d_cpu_page_cache(cache);
         std::string ids;
         for (const auto& entry : cache->entries)
             ids += (ids.empty() ? "" : ",") + num(entry.first);
         std::cout << "cache " << index << " " << kind << ":" << result
-                  << " used=" << num(bbl::cpu_cache_used_bytes(cache)) << " ids=" << ids << "\n";
+                  << " used=" << num(mlod_cache::cpu_cache_used_bytes(cache)) << " ids=" << ids << "\n";
     }
 
     // The geometry arena and residency eviction over the first primitive's pages.
@@ -390,7 +396,7 @@ int main(int argc, char** argv) {
         const auto id = kind == "evict" ? 0 : static_cast<std::size_t>(op.get("page").to_number());
         std::string result;
         if (kind == "alloc") {
-            const auto offset = bbl::allocate_arena_run(arena, records[id].decoded_bytes,
+            const auto offset = mlod_cache::allocate_arena_run(arena, records[id].decoded_bytes,
                                                         op.get("pinned").truthy());
             if (offset) {
                 pages[id]->state = "gpu-resident";
@@ -400,7 +406,7 @@ int main(int argc, char** argv) {
             }
             result = "offset=" + (offset ? num(*offset) : std::string("null"));
         } else if (kind == "free") {
-            bbl::free_arena_run(arena, pages[id]->arena_offset, pages[id]->arena_bytes);
+            mlod_cache::free_arena_run(arena, pages[id]->arena_offset, pages[id]->arena_bytes);
             pages[id]->state = "unrequested";
             pages[id]->arena_offset = -1;
             pages[id]->arena_bytes = 0;
@@ -411,11 +417,11 @@ int main(int argc, char** argv) {
             policy.current_frame = op.get("frame").to_number();
             policy.residency_hold_frames = 120;
             if (kind == "reserve") {
-                const auto offset = bbl::reserve_mesh_lo_d_arena_run(
+                const auto offset = mlod_cache::reserve_mesh_lo_d_arena_run(
                     arena, pages, records, records[id].decoded_bytes, policy, evicted);
                 result = "offset=" + (offset ? num(*offset) : std::string("null")) + " ";
             } else
-                bbl::evict_mesh_lo_d_to_budget(arena, pages, records, policy, evicted);
+                mlod_cache::evict_mesh_lo_d_to_budget(arena, pages, records, policy, evicted);
             std::string ids;
             for (const double evicted_id : evicted)
                 ids += (ids.empty() ? "" : ",") + num(evicted_id);
@@ -425,7 +431,7 @@ int main(int argc, char** argv) {
         for (std::size_t block = 0; block < arena->blocks.size(); ++block)
             occupancy += std::to_string(arena->blocks.load(block));
         std::cout << "arena " << index << " " << kind << ": " << result
-                  << " used=" << num(bbl::arena_used_bytes(arena))
+                  << " used=" << num(mlod_cache::arena_used_bytes(arena))
                   << " committed=" << num(arena->committed_blocks)
                   << " pinned=" << num(arena->pinned_count) << " blocks=" << occupancy << "\n";
     }

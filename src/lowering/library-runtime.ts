@@ -17,6 +17,7 @@ import {
 import {
     type CallAdapter,
     type MemberSpec,
+    type PinnedCallable,
     type PinnedRecordModel,
     type RecordShape,
     type RecordSpec,
@@ -221,17 +222,17 @@ export interface LoweredLibrary {
     readonly includes: readonly string[];
 }
 
-/** A lowered library's generated header: every reached root over its records. */
+/** A lowered library's generated header: `roots`, its public surface unless given, over its records. */
 export function loweredLibraryHeader(
     context: LoweringContext,
     library: LoweredLibrary,
+    roots: readonly PinnedCallable[] = [...library.roots].map(
+        ([name, module]) =>
+            library.model(context).functionDeclaration(module, name),
+    ),
 ): string {
     const model = library.model(context);
-    const { declarations, definitions } = model.lower(
-        [...library.roots].map(([name, module]) =>
-            model.functionDeclaration(module, name),
-        ),
-    );
+    const { declarations, definitions } = model.lower(roots);
     const emitted = [...library.emitted, ...model.literalRecords()].filter(
         (name, index, names) =>
             names.indexOf(name) === index && !model.record(name).spec.native,

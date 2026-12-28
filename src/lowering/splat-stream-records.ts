@@ -13,20 +13,12 @@
  * The web platform is `web-platform-schema.ts`'s and the WebGPU objects the
  * cache destroys are `gpu-schema.ts`'s subset, both composed whole.
  */
-import ts from "typescript";
-import { hasExportModifier } from "../compiler/syntax.js";
-import { type LoweringContext } from "./context.js";
-import {
-    type MemberSpec,
-    type PinnedCallable,
-    PinnedRecordModel,
-    type RecordSchema,
-    type RecordSpec,
+import type {
+    MemberSpec,
+    RecordSchema,
+    RecordSpec,
 } from "./pinned-record-lowerer.js";
-import {
-    libraryRecordSchema,
-    type LoweredRecordFamily,
-} from "./library-record-schema.js";
+import { libraryRecordSchema } from "./library-record-schema.js";
 import { functionOf as fn } from "./record-shapes.js";
 
 const TYPES = "src/loader-splat-stream/splat-stream-types.ts";
@@ -44,30 +36,13 @@ export const SPLAT_STREAM_CORE_MODULES = [
     LEDGER,
 ] as const;
 
-/**
- * `GaussianSplatStreamOptions`: the core and its transport do not run the
- * loader, whose `_runtime` test seams the library's records type.
- */
-function optionsRecord(runtimeSeams: boolean): RecordSpec {
-    return {
+/** The core's own records, emitted from the pin's declarations, in emission order. */
+const coreRecords: readonly RecordSpec[] = [
+    {
         pinned: ["GaussianSplatStreamOptions"],
         cpp: "GaussianSplatStreamOptions",
         reference: false,
-        ...(runtimeSeams
-            ? {}
-            : {
-                  omit: new Map([
-                      [
-                          "_runtime",
-                          "the runtime seams are the loader's test hooks, typed by the library's records",
-                      ],
-                  ]),
-              }),
-    };
-}
-
-/** The core's own records, emitted from the pin's declarations, in emission order. */
-const coreRecords: readonly RecordSpec[] = [
+    },
     {
         pinned: ["NormalizedSplatStreamOptions"],
         cpp: "NormalizedSplatStreamOptions",
@@ -140,65 +115,9 @@ const coreRecords: readonly RecordSpec[] = [
 ];
 
 /** The records the core's header declares, in emission order. */
-export const SPLAT_STREAM_CORE_RECORDS = [
-    "GaussianSplatStreamOptions",
-    ...coreRecords.map((spec) => spec.pinned[0]!),
-];
-
-/** The splat-stream record model over the pinned synchronous core. */
-function splatStreamCoreModel(context: LoweringContext): PinnedRecordModel {
-    return new PinnedRecordModel(
-        context,
-        context.store.program.modules([...SPLAT_STREAM_CORE_MODULES]),
-        libraryRecordSchema([optionsRecord(false), ...coreRecords]),
-    );
-}
-
-/**
- * Exported core functions over the engine, which the stream's integration
- * lowers with the engine's records: the retirement hook fences source
- * destruction behind the engine's next submission.
- */
-const ENGINE_BOUND: ReadonlySet<string> = new Set([
-    `${CACHE}#createSplatSourceRetirement`,
-]);
-
-/** Every exported function of the synchronous core. */
-function splatStreamCoreRoots(model: PinnedRecordModel): PinnedCallable[] {
-    const roots: PinnedCallable[] = [];
-    for (const module of SPLAT_STREAM_CORE_MODULES) {
-        const file = model.typed.sourceFile(module);
-        for (const statement of file.statements)
-            if (
-                ts.isFunctionDeclaration(statement) &&
-                statement.name &&
-                statement.body &&
-                !ENGINE_BOUND.has(`${module}#${statement.name.text}`) &&
-                hasExportModifier(statement)
-            )
-                roots.push(statement);
-    }
-    return roots;
-}
-
-/** The lowered synchronous core. */
-export function lowerSplatStreamCore(
-    context: LoweringContext,
-): LoweredRecordFamily {
-    const model = splatStreamCoreModel(context);
-    const { declarations, definitions } = model.lower(
-        splatStreamCoreRoots(model),
-    );
-    return {
-        structs: model.structs([
-            ...SPLAT_STREAM_CORE_RECORDS,
-            ...model.literalRecords(),
-        ]),
-        declarations,
-        definitions,
-        includes: [...model.includes],
-    };
-}
+export const SPLAT_STREAM_CORE_RECORDS = coreRecords.map(
+    (spec) => spec.pinned[0]!,
+);
 
 const REQUESTS = "src/loader-splat-stream/splat-stream-requests.ts";
 const COLLISION = "src/collision/splat-voxel-collision.ts";
@@ -291,58 +210,7 @@ export const SPLAT_STREAM_TRANSPORT_RECORDS = transportRecords.map(
     (spec) => spec.pinned[0]!,
 );
 
-/**
- * The schema of the core and its transport. With `runtimeSeams`, the
- * options carry the loader's `_runtime`, which a caller's records type.
- */
-export function splatStreamTransportSchema(runtimeSeams = false): RecordSchema {
-    return libraryRecordSchema([
-        optionsRecord(runtimeSeams),
-        ...coreRecords,
-        ...transportRecords,
-    ]);
-}
-
-/** The exported functions of the transport: the request manager and collision. */
-function splatStreamTransportRoots(model: PinnedRecordModel): PinnedCallable[] {
-    return [
-        model.functionDeclaration(REQUESTS, "createSplatStreamRequestManager"),
-        model.functionDeclaration(COLLISION, "loadSplatVoxelCollision"),
-        model.functionDeclaration(COLLISION, "parseSplatVoxelCollision"),
-        model.functionDeclaration(COLLISION, "moveSplatVoxelCamera"),
-        model.classMember(
-            REQUESTS,
-            "SplatGpuBudgetPressureError",
-            "constructor",
-            "constructor",
-        ),
-    ];
-}
-
-/** The lowered core and transport. */
-export function lowerSplatStreamTransport(
-    context: LoweringContext,
-): LoweredRecordFamily {
-    const model = new PinnedRecordModel(
-        context,
-        context.store.program.modules([
-            ...SPLAT_STREAM_CORE_MODULES,
-            ...SPLAT_STREAM_TRANSPORT_MODULES,
-        ]),
-        splatStreamTransportSchema(),
-    );
-    const { declarations, definitions } = model.lower([
-        ...splatStreamCoreRoots(model),
-        ...splatStreamTransportRoots(model),
-    ]);
-    return {
-        structs: model.structs([
-            ...SPLAT_STREAM_CORE_RECORDS,
-            ...SPLAT_STREAM_TRANSPORT_RECORDS,
-            ...model.literalRecords(),
-        ]),
-        declarations,
-        definitions,
-        includes: [...model.includes],
-    };
+/** The schema of the core and its transport. */
+export function splatStreamTransportSchema(): RecordSchema {
+    return libraryRecordSchema([...coreRecords, ...transportRecords]);
 }
