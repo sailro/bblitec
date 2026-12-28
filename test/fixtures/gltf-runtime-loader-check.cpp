@@ -9,9 +9,7 @@
 
 namespace {
 
-nlohmann::json vec3(const bbl::Vec3& value) {
-    return {value.x, value.y, value.z};
-}
+nlohmann::json vec3(const bbl::Vec3& value) { return {value.x, value.y, value.z}; }
 
 nlohmann::json describe(const bbl::Engine& engine, const bbl::AssetRecord& asset) {
     nlohmann::json meshes = nlohmann::json::array();

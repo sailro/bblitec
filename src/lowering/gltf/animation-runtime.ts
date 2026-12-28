@@ -9,13 +9,12 @@ import { recordAt } from "../../compiler/record-access.js";
  * An animated KHR_lights_punctual light, as the pin builds it: the light is
  * parented to its source node at the node's origin with the glTF forward
  * (`gltf-feature-lights-punctual.ts`, the `sourceNode` arm), so its world is
- * the node's world under the parser's `GLTF_ROOT`, and its direction is
- * `writeWorldLightDirection` over that world. The helper, the root matrix
- * and the local forward all come from the pin.
+ * the node's world under the parser's `GLTF_ROOT` (`gltf_rooted_world`), and
+ * its direction is `writeWorldLightDirection` over that world. The helper and
+ * the local forward come from the pin.
  */
 export function gltfAnimatedLightCpp(): {
     helper: string;
-    root: string;
     forward: string;
 } {
     const context = sharedPinnedContext();
@@ -53,21 +52,6 @@ export function gltfAnimatedLightCpp(): {
             ),
         },
     );
-    const parser = "src/loader-gltf/gltf-parser.ts";
-    const parserFile = context.sourceFile(parser);
-    const rootMatrix = context.unwrapExpression(
-        context.variableInitializer(parserFile, "GLTF_ROOT"),
-    );
-    const rootValues =
-        ts.isNewExpression(rootMatrix) &&
-        rootMatrix.arguments?.length === 1 &&
-        ts.isArrayLiteralExpression(rootMatrix.arguments[0]!) &&
-        rootMatrix.arguments[0].elements.length === 16
-            ? rootMatrix.arguments[0].elements
-            : context.contractError(
-                  rootMatrix,
-                  "Expected GLTF_ROOT to be a sixteen-lane F32 matrix.",
-              );
     const lights = "src/loader-gltf/gltf-feature-lights-punctual.ts";
     const lightsFile = context.sourceFile(lights);
     const forwards = context
@@ -109,11 +93,6 @@ export function gltfAnimatedLightCpp(): {
     }
     return {
         helper,
-        root: `std::array<float, 16>{${rootValues
-            .map((value) =>
-                context.floatLiteral(context.numericValue(value, parserFile)),
-            )
-            .join(", ")}}`,
         forward: `Vec3{${forward.elements
             .map((value) =>
                 context.floatLiteral(context.numericValue(value, lightsFile)),
@@ -236,8 +215,7 @@ ${
     light
         ? `            for(const auto& binding:animation_runtime->light_nodes) {
                 auto& light=${recordAt("engine.lights", "binding.light")};
-                const Matrix light_world=upstream::matrix_product(
-                    ${light.root},compute_animated_world(binding.node));
+                const Matrix light_world=gltf_rooted_world(compute_animated_world(binding.node));
                 light.position={light_world[12],light_world[13],light_world[14]};
                 std::array<float,3> direction{};
                 gltf_write_world_light_direction(direction,0.0,light_world,${light.forward});

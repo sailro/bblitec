@@ -81,13 +81,11 @@ interface GltfLoaderLoweredSegments extends GltfDocumentLoweredSegments {
     rootEditStart: string;
     /**
      * The glTF `camera` node property (`_camera` feature), lowered from
-     * `src/loader-gltf/gltf-feature-camera.ts#applyAsset`: the fold that
-     * writes an imported camera's fixup-node world, the load-time walk
-     * that builds one parented FreeCamera per referencing node, and the
-     * per-pose refresh that keeps a live node's camera following it.
+     * `src/loader-gltf/gltf-feature-camera.ts#applyAsset`: the load-time
+     * walk that builds one parented FreeCamera per referencing node, and
+     * the per-pose refresh that keeps a live node's camera following it.
      * Empty strings when the scene never reached `enableGltfCameras`.
      */
-    gltfCameraParentWriter: string;
     gltfCameraLoading: string;
     gltfCameraPoseRefresh: string;
     /**

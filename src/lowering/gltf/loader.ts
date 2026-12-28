@@ -44,7 +44,8 @@ import { lowerRootedWorldCpp } from "./matrix-leaves.js";
 import { pinnedRootScaling } from "./shared.js";
 import { gltfMatrixReaderCpp } from "./local-matrix.js";
 import { lowerBoneControl } from "./bone-control.js";
-import { lowerGltfCamerasCpp } from "./cameras.js";
+import { gltfCamerasCpp } from "./cameras.js";
+import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import { pinnedHeader } from "../pinned-header.js";
 import type { GltfContainerProfile } from "../resource-profiles.js";
 
@@ -144,33 +145,111 @@ export class GltfLowerer {
             modulePath,
             symbolName,
         );
-        const inequalityConstant = (identifier: string): number => {
-            const expression = this.context.findNodes(
-                declaration,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind ===
-                        ts.SyntaxKind.ExclamationEqualsEqualsToken &&
-                    ts.isIdentifier(node.left) &&
-                    node.left.text === identifier &&
-                    ts.isNumericLiteral(node.right),
-            )[0];
-            if (!expression) {
-                this.context.contractError(
-                    declaration,
-                    `Expected GLB '${identifier}' validation.`,
-                );
-            }
-            return this.context.numericValue(expression.right, file);
-        };
-        const magic = inequalityConstant("magic");
-        const jsonType = inequalityConstant("jsonType");
-        const binType = inequalityConstant("binType");
-        const headerSize = this.context.numericValue(
-            this.context.variableInitializer(declaration, "offset"),
-            file,
-        );
-        const hex = (value: number): string => `0x${value.toString(16)}`;
+        const context = this.context;
+        const shape = (node: ts.Expression, expected: string): boolean =>
+            context.expressionMatchesShape(node, expected);
+        // The buffer views and the parsed document are native library values;
+        // every offset, length, tag and refusal is the pin's own statement.
+        const body = lowerPinnedBody(file, declaration.body!.statements, {
+            bindings: new Map(),
+            calls: new Map(),
+            expression(node, lowerer) {
+                if (
+                    !ts.isCallExpression(node) ||
+                    !shape(node.expression, "view.getUint32")
+                )
+                    return undefined;
+                const [offset, littleEndian] = node.arguments;
+                if (
+                    node.arguments.length !== 2 ||
+                    littleEndian!.kind !== ts.SyntaxKind.TrueKeyword
+                )
+                    context.contractError(
+                        node,
+                        "Expected a little-endian GLB word read.",
+                    );
+                return `static_cast<double>(view.get_uint32(static_cast<std::size_t>(${lowerer.expression(offset!)}), true))`;
+            },
+            statement(statement, lowerer, indent) {
+                if (ts.isReturnStatement(statement)) {
+                    if (
+                        !statement.expression ||
+                        !shape(statement.expression, "{ json, binChunk }")
+                    )
+                        context.contractError(
+                            statement,
+                            "Expected the parsed GLB document and binary chunk.",
+                        );
+                    return [
+                        `${indent}return {std::move(json), binChunk.byte_offset(), binChunk.byte_length()};`,
+                    ];
+                }
+                if (!ts.isVariableStatement(statement)) return undefined;
+                const [variable] = statement.declarationList.declarations;
+                const name = variable!.name.getText(file);
+                const value = context.unwrapExpression(variable!.initializer!);
+                /** `offset + 8, length` of a chunk's view over the file. */
+                const chunk = (view: ts.Expression): string => {
+                    if (
+                        !ts.isNewExpression(view) ||
+                        view.arguments?.length !== 3 ||
+                        !shape(view.arguments[0]!, "buffer")
+                    )
+                        return context.contractError(
+                            view,
+                            "Expected a GLB chunk view over the file buffer.",
+                        );
+                    return `buffer, ${view.arguments
+                        .slice(1)
+                        .map(
+                            (argument) =>
+                                `static_cast<std::size_t>(${lowerer.expression(argument)})`,
+                        )
+                        .join(", ")}`;
+                };
+                switch (name) {
+                    case "view":
+                        context.assertExpressionShape(
+                            value,
+                            "new DV(buffer)",
+                            "GLB file view",
+                        );
+                        return [`${indent}const ts::DataView view(buffer);`];
+                    case "jsonStr": {
+                        if (
+                            !ts.isCallExpression(value) ||
+                            !shape(
+                                value.expression,
+                                "new TextDecoder().decode",
+                            ) ||
+                            value.arguments.length !== 1
+                        )
+                            return context.contractError(
+                                value,
+                                "Expected the GLB JSON chunk to be decoded as text.",
+                            );
+                        return [
+                            `${indent}const std::string jsonStr = js::text_decode(js::make_text_decoder(false, false), ts::DataView(${chunk(value.arguments[0]!)}));`,
+                        ];
+                    }
+                    case "json":
+                        context.assertExpressionShape(
+                            value,
+                            "JSON.parse(jsonStr)",
+                            "GLB document parse",
+                        );
+                        return [
+                            `${indent}ts::JsonValue json = ts::json_parse(jsonStr);`,
+                        ];
+                    case "binChunk":
+                        return [
+                            `${indent}const ts::DataView binChunk(${chunk(value)});`,
+                        ];
+                    default:
+                        return undefined;
+                }
+            },
+        });
         return {
             modulePath,
             symbolName,
@@ -179,8 +258,6 @@ export class GltfLowerer {
                 `
 struct ParsedGlbContainer {
     ts::JsonValue json;
-    std::size_t json_offset = 0;
-    std::size_t json_length = 0;
     std::size_t bin_offset = 0;
     std::size_t bin_length = 0;
 };
@@ -190,48 +267,16 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer);
             ),
             source: `// ${this.context.provenance(modulePath, symbolName)}
 #include <bblite/upstream/gltf_glb_parser.hpp>
+#include <bblite/js_text_codec.hpp>
 
 #include <stdexcept>
-#include <string_view>
+#include <string>
+#include <utility>
 
 namespace bbl::upstream {
 
 ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
-    const ts::DataView view(buffer);
-    if (view.get_uint32(0, true) != ${hex(magic)}) {
-        throw std::runtime_error("Not a valid GLB file");
-    }
-    std::size_t offset = ${headerSize};
-    const std::size_t json_length = view.get_uint32(offset, true);
-    if (view.get_uint32(offset + 4, true) != ${hex(jsonType)}) {
-        throw std::runtime_error("First GLB chunk is not JSON");
-    }
-    const std::size_t json_offset = offset + 8;
-    if (json_offset > buffer.byte_length() || json_length > buffer.byte_length() - json_offset) {
-        throw std::runtime_error("Truncated GLB chunk.");
-    }
-    std::string_view json_view(
-        reinterpret_cast<const char*>(buffer.data() + json_offset), json_length);
-    if (json_view.size() >= 3 &&
-        static_cast<unsigned char>(json_view[0]) == 0xEF &&
-        static_cast<unsigned char>(json_view[1]) == 0xBB &&
-        static_cast<unsigned char>(json_view[2]) == 0xBF) {
-        json_view.remove_prefix(3);
-    }
-    while (!json_view.empty() && (json_view.back() == '\\0' || json_view.back() == ' ')) {
-        json_view.remove_suffix(1);
-    }
-    ts::JsonValue json = ts::json_parse(json_view);
-    offset += 8 + json_length;
-    const std::size_t bin_length = view.get_uint32(offset, true);
-    if (view.get_uint32(offset + 4, true) != ${hex(binType)}) {
-        throw std::runtime_error("Second GLB chunk is not BIN");
-    }
-    const std::size_t bin_offset = offset + 8;
-    if (bin_offset > buffer.byte_length() || bin_length > buffer.byte_length() - bin_offset) {
-        throw std::runtime_error("Truncated GLB chunk.");
-    }
-    return ParsedGlbContainer{std::move(json), json_offset, json_length, bin_offset, bin_length};
+${body}
 }
 
 } // namespace bbl::upstream
@@ -431,8 +476,8 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
         // The edit starts at the root the pin folds (`AssetRecord::root_scaling`).
         const rootEditStart = `\n    asset.root_scaling = Vec3d{${pinnedRootScaling(parserFile).join(", ")}};`;
         const gltfCameras = options.gltfCameras
-            ? lowerGltfCamerasCpp(parserFile)
-            : { parentWriter: "", loading: "", poseRefresh: "" };
+            ? gltfCamerasCpp()
+            : { loading: "", poseRefresh: "" };
         const boneControl = options.boneControl
             ? lowerBoneControl(this.context)
             : { loading: "", entryPoints: "" };
@@ -520,7 +565,6 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
                     matrixLocal,
                     rootedWorld,
                     rootEditStart,
-                    gltfCameraParentWriter: gltfCameras.parentWriter,
                     gltfCameraLoading: gltfCameras.loading,
                     gltfCameraPoseRefresh: gltfCameras.poseRefresh,
                     boneControlLoading: boneControl.loading,

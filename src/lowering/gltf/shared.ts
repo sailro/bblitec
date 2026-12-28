@@ -14,8 +14,6 @@ import {
 // helpers.
 export { findNodes, unwrapExpression };
 
-export const laneMembers = ["x", "y", "z", "w"] as const;
-
 export type { RenderedCpp } from "../pinned-numeric-expression.js";
 
 export interface CppExpressionScope {
@@ -202,10 +200,10 @@ export function identifierText(expression: ts.Expression): string | undefined {
  * folds it: the single sixteen-entry F32 literal, verified diagonal with at
  * most one axis flipped by -1 and a unit homogeneous lane, and verified to
  * be the parent `computeNodeWorldMatrix` multiplies onto hierarchy roots.
- * The record folds this diagonal into its consumption sites instead of
- * multiplying it at the root — see the round-3 notes in
- * `matrix-leaves.ts`. A left-handed build's root flips one axis (RH→LH);
- * a right-handed build's is the identity, which keeps glTF's own space.
+ * `gltf_rooted_world` (`matrix-leaves.ts`) and the container's root edit
+ * (`pinnedRootScaling`) read it. A left-handed build's root flips one axis
+ * (RH→LH); a right-handed build's is the identity, which keeps glTF's own
+ * space.
  */
 export function pinnedRootFlip(file: ts.SourceFile):
     | {

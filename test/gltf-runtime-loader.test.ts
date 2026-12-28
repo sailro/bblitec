@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import type { Feature } from "../src/compiler/types.js";
 import type { JsonObject } from "../src/json-fields.js";
+import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { writeGlbFixture } from "./glb-fixture.js";
 import {
     optionalNativeFixtureTools,
@@ -128,6 +129,7 @@ function triangle(): { document: JsonObject; binary: Buffer } {
 function load(
     name: string,
     documents: readonly ((document: JsonObject) => JsonObject)[],
+    damage: (glb: Buffer, index: number) => void = () => {},
 ): Loaded[] {
     const directory = resolve("artifacts", `gltf-runtime-loader-${name}`);
     mkdirSync(directory, { recursive: true });
@@ -135,6 +137,9 @@ function load(
         const { document, binary } = triangle();
         const path = join(directory, `${index}.glb`);
         writeGlbFixture(path, change(document), binary);
+        const glb = readFileSync(path);
+        damage(glb, index);
+        writeFileSync(path, glb);
         return path;
     });
     return runNativeFixture(tools!, "gltf-runtime-loader-check", {
@@ -409,6 +414,71 @@ test(
                 names,
             );
             assert.ok(result.error.includes(names), result.error);
+        });
+    },
+);
+
+test(
+    "a damaged GLB is accepted or refused as the pin's container parser does",
+    { skip: !tools },
+    async () => {
+        const parser = await importPinnedModule<{
+            parseGlbContainer(buffer: ArrayBuffer): { json: unknown };
+        }>("loader-gltf/gltf-glb-parser.js");
+        const binHeader = (glb: Buffer): number => 20 + glb.readUInt32LE(12);
+        const cases: [
+            expected: string | RegExp | undefined,
+            damage: (glb: Buffer) => void,
+        ][] = [
+            [undefined, () => {}],
+            ["#295", (glb) => glb.writeUInt32LE(0, 0)],
+            ["#296", (glb) => glb.writeUInt32LE(0, 16)],
+            ["#297", (glb) => glb.writeUInt32LE(0, binHeader(glb) + 4)],
+            // A byte order mark before the document, over its padding.
+            [
+                undefined,
+                (glb) => {
+                    glb.copy(glb, 23, 20, binHeader(glb) - 3);
+                    glb.set([0xef, 0xbb, 0xbf], 20);
+                },
+            ],
+            // Padding JSON does not know as white space.
+            [/./, (glb) => glb.writeUInt8(0, binHeader(glb) - 1)],
+            [/./, (glb) => glb.writeUInt32LE(1 << 20, 12)],
+            [/./, (glb) => glb.writeUInt32LE(1 << 20, binHeader(glb))],
+        ];
+        const glbs: Buffer[] = [];
+        const loaded = load(
+            "containers",
+            cases.map(() => (document) => {
+                // Three bytes of padding end the document's chunk.
+                const padded = { ...document, extras: "" };
+                const length = JSON.stringify(padded).length;
+                return {
+                    ...padded,
+                    extras: " ".repeat((5 - (length % 4)) % 4),
+                };
+            }),
+            (glb, index) => {
+                cases[index]![1](glb);
+                glbs.push(Buffer.from(glb));
+            },
+        );
+        cases.forEach(([expected], index) => {
+            const parse = (): unknown =>
+                parser.parseGlbContainer(new Uint8Array(glbs[index]!).buffer);
+            const result = loaded[index]!;
+            const error = "error" in result ? result.error : undefined;
+            if (expected === undefined) {
+                parse();
+                assert.equal(error, undefined);
+            } else if (typeof expected === "string") {
+                assert.throws(parse, new RegExp(expected));
+                assert.equal(error, expected);
+            } else {
+                assert.throws(parse);
+                assert.match(error ?? "", expected);
+            }
         });
     },
 );

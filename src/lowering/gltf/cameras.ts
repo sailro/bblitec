@@ -1,28 +1,11 @@
-import type ts from "typescript";
-import { floatLiteral } from "../../cpp-literals.js";
-import { pinnedRootFlip } from "./shared.js";
 import { recordAt } from "../../compiler/record-access.js";
 
 /** Native storage for source-constructed cameras; live pose scheduling is separate. */
-export function lowerGltfCamerasCpp(parser: ts.SourceFile): {
-    parentWriter: string;
+export function gltfCamerasCpp(): {
     loading: string;
     poseRefresh: string;
 } {
-    const flip = pinnedRootFlip(parser);
     return {
-        parentWriter: `
-void write_gltf_camera_parent_world(CameraRecord& camera, ${flip ? "Matrix" : "const Matrix&"} node_world, const Matrix& local) {${
-            flip
-                ? `
-    for (std::size_t column = 0; column < 4; ++column)
-        node_world[column * 4 + ${flip.lane}] *= ${floatLiteral(flip.sign)};`
-                : ""
-        }
-    camera.parent_world = upstream::matrix_product(node_world, local);
-    camera.has_parent_world = true;
-}
-`,
         loading: `
     if (load_cameras) {
         std::vector<CameraHandle> loaded_cameras;
@@ -67,8 +50,9 @@ void write_gltf_camera_parent_world(CameraRecord& camera, ${flip ? "Matrix" : "c
         poseRefresh: `
             for (const AnimatedCameraBinding& binding : animation_runtime->camera_nodes) {
                 if (binding.camera.value >= engine.cameras.size() || binding.node >= animation_runtime->nodes.size()) continue;
-                write_gltf_camera_parent_world(${recordAt("engine.cameras", "binding.camera")},
-                    compute_animated_world(binding.node), binding.local);
+                auto& camera = ${recordAt("engine.cameras", "binding.camera")};
+                camera.parent_world = upstream::matrix_product(gltf_rooted_world(compute_animated_world(binding.node)), binding.local);
+                camera.has_parent_world = true;
             }
 `,
     };
