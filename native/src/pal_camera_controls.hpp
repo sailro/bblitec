@@ -30,7 +30,13 @@ inline void handle_camera_touch(const SDL_Event& event, CameraControlAttachment&
     const bool down = event.type == SDL_EVENT_FINGER_DOWN;
     const bool released = event.type == SDL_EVENT_FINGER_UP;
     if (down)
-        control.contacts.try_emplace(key, free_touch_pointer_id(control.contacts, std::identity{}));
+        control.contacts.try_emplace(
+            key, CameraControlAttachment::Contact{
+                     free_touch_pointer_id(control.contacts,
+                                           [](const CameraControlAttachment::Contact& held) {
+                                               return held.pointer_id;
+                                           }),
+                     control.contacts.empty()});
     const auto found = control.contacts.find(key);
     if (found == control.contacts.end())
         return;
@@ -42,7 +48,8 @@ inline void handle_camera_touch(const SDL_Event& event, CameraControlAttachment&
     pointer.client_x = event.tfinger.x * touch_width;
     pointer.client_y = event.tfinger.y * touch_height;
     pointer.pointer_type = "touch";
-    pointer.pointer_id = found->second;
+    pointer.pointer_id = found->second.pointer_id;
+    pointer.is_primary = found->second.primary;
     pointer.pressure = released ? 0 : event.tfinger.pressure;
     set_dom_pointer_context(window_to_client, pointer, event);
     PlatformTouchEvent touch;
@@ -72,9 +79,10 @@ inline void end_camera_gestures(CameraControlAttachment& control) {
         control.pointer_up();
     if (control.listens("touchend")) {
         PlatformTouchEvent touch;
-        for (const auto& [key, pointer_id] : control.contacts) {
+        for (const auto& [key, held] : control.contacts) {
             static_cast<void>(key);
-            touch.changed_touches.push_back({{.identifier = dom_touch_identifier(pointer_id)}});
+            touch.changed_touches.push_back(
+                {{.identifier = dom_touch_identifier(held.pointer_id)}});
         }
         control.touch_end(touch);
     }

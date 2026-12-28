@@ -2365,7 +2365,7 @@ test("queries the document and elements by literal selectors as retained queries
     ])
         assert.match(cpp, pattern);
     const runtimeQuery = compileIrSource(
-        engineProgram(`    const selector: string = String(".x");
+        engineProgram(`    const selector: string = Math.random() < 2 ? ".x" : ".y";
     console.log(document.querySelector(selector));`),
         { fileName: "dom-query-runtime.ts" },
     );

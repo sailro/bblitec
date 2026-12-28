@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
         for (std::size_t axis = 0; axis < 3; ++axis)
             input.camera.position[axis] = at(frame.get("position"), axis).to_number();
         input.camera.vertical_fov = 0.8;
-        input.camera.near = 0.1;
+        input.camera.near_ = 0.1;
         input.camera.target_width = 1920;
         input.camera.target_height = 1080;
         input.frustum_planes = planes;

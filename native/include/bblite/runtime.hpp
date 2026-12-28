@@ -4833,8 +4833,13 @@ struct CameraControlAttachment {
      * handlers see one gesture per chord.
      */
     std::uint32_t buttons = 0;
-    /** The PointerEvent pointerId of each finger held, by SDL's touch and finger ids. */
-    std::map<std::pair<std::uint64_t, std::uint64_t>, double> contacts;
+    /** What a held finger's PointerEvents name it by. */
+    struct Contact {
+        double pointer_id = 0;
+        bool primary = false;
+    };
+    /** Each finger held, by SDL's touch and finger ids. */
+    std::map<std::pair<std::uint64_t, std::uint64_t>, Contact> contacts;
     std::vector<std::string_view> listeners;
     std::function<void(const PlatformMouseEvent&)> pointer_down, pointer_move;
     std::function<void()> pointer_up;

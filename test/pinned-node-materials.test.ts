@@ -286,10 +286,11 @@ test("both node backends apply alpha-combine blending without depth writes", () 
     // pin compiles that view at alpha mode 0 whatever the graph declares, so
     // it is one more reason a node draw is opaque, not a second predicate.
     const sdl = sceneBackendSource("sdl");
-    assert.match(
-        sdl,
-        /traits\.transparent && !shadow_pass && !caster && !geometry_view;/,
-    );
+    const opaqueView =
+        /\.opaque_view = shadow_pass \|\| caster_kind != pal::NodeCasterKind::none \|\| geometry_view,/;
+    const transparent = /traits\.transparent && !composed\.opaque_view;/;
+    assert.match(sdl, opaqueView);
+    assert.match(sdl, transparent);
     assert.match(
         sdl,
         /color_target\.blend_state = blend_state_from\(transparent_blend\);/,
@@ -300,10 +301,8 @@ test("both node backends apply alpha-combine blending without depth writes", () 
     );
 
     const dawn = sceneBackendSource("dawn");
-    assert.match(
-        dawn,
-        /traits\.transparent && !shadow_pass && !caster && !geometry_view;/,
-    );
+    assert.match(dawn, opaqueView);
+    assert.match(dawn, transparent);
     assert.match(dawn, /blend = blend_state_from\(transparent_blend\);/);
     assert.match(dawn, /depth_stencil\.depthWriteEnabled = transparent/);
 });
