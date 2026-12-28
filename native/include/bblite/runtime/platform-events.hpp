@@ -1,6 +1,8 @@
 #pragma once
 // Included within namespace bbl by runtime.hpp, after Engine.
 
+#include <bblite/features/has_ui.hpp>
+
 /** Every platform event a program listens to: its name and what its callbacks take. */
 #define BBLITE_PLATFORM_EVENTS(EVENT)                                                              \
     EVENT(key_down, const PlatformKeyboardEvent&)                                                  \
