@@ -1,6 +1,8 @@
 // What the dynamic runtime refuses by name (`Unsupported`), where JavaScript answers something else.
 #include <bblite/ir_engine.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/ir_web.hpp>
+#include <bblite/ir_web_streams.hpp>
 #include <bblite/runtime.hpp>
 
 #include <cassert>
@@ -86,6 +88,35 @@ void check_engine_definitions() {
     assert(refuses("'unknown'", [&] { define("unknown", "value", Value(1.0)); }));
 }
 
+/** A member JavaScript gives a built-in class's instance, which its table lacks. */
+void check_missing_members() {
+    const auto lacks = [](const Value& object, std::initializer_list<std::string_view> names) {
+        for (const auto name : names) {
+            assert(has_property(object, text(name)));
+            assert(refuses(name, [&] { static_cast<void>(get(object, name)); }));
+            assert(refuses(name, [&] {
+                MethodCache cache;
+                static_cast<void>(call_method(object, name, cache, {}));
+            }));
+        }
+        assert(!has_property(object, text("notAMember")));
+        assert(get(object, "notAMember").is<Undefined>());
+    };
+    const Value set_object = make_set();
+    lacks(set_object, {"union", "isSubsetOf"});
+    lacks(make_array_buffer(4.0), {"resize", "transfer"});
+    lacks(new_regexp(text("a"), text("g")), {"compile", "sticky"});
+    lacks(ir::detail::construct_date(Args{Value(0.0)}),
+          {"getTimezoneOffset", "getHours", "toString", "toLocaleString"});
+    lacks(typed_value_from<float>(Array<double>{2.0}),
+          {"map", "forEach", "slice", "sort", "join", "toString", "with"});
+    lacks(ir::detail::construct_search_params(Args{text("a=1")}), {"append", "getAll", "size"});
+    lacks(collection_iterator(set_object, IteratorState::Kind::values), {"map", "toArray"});
+    lacks(ir::detail::construct_blob(Args{Value(Array<Value>{text("a")})}),
+          {"slice", "text", "arrayBuffer"});
+    lacks(ir::detail::construct_form_data(Args{}), {"entries", "forEach"});
+}
+
 } // namespace
 
 int main() {
@@ -93,6 +124,7 @@ int main() {
     check_function_members();
     check_proxy_traps();
     check_engine_definitions();
+    check_missing_members();
     std::cout << "ok\n";
     return 0;
 }

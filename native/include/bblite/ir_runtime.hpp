@@ -1021,7 +1021,8 @@ template <class T> [[nodiscard]] T read_now(const T& value) { return value; }
  * A class: its instances' prototype chain, as the methods and accessors
  * each class defines; its construction (none for a class `new` cannot
  * create) and the static members of its value: a method without a thunk
- * is one only its uses by name reach. Its lists are the
+ * is one only its uses by name reach. `unrepresented` names what JavaScript
+ * gives its instances and this runtime does not. Its lists are the
  * arrays its braced definition holds, as long-lived as the class: a class
  * is constant-initialized, never built at startup.
  */
@@ -1034,6 +1035,7 @@ struct Class {
     std::initializer_list<Accessor> accessors;
     ConstructThunk construct;
     std::initializer_list<Method> statics;
+    std::initializer_list<std::string_view> unrepresented{};
     /** Cached root shape for `Shape::root(this)`, populated lock-free after first use. */
     mutable std::atomic<const Shape*> root_shape{nullptr};
 };
@@ -1053,6 +1055,15 @@ struct Class {
         for (const auto& member : cls->statics)
             if (member.name == key)
                 return &member;
+    return nullptr;
+}
+
+/** The library class whose instances have a member `key` that is not represented; null where none. */
+[[nodiscard]] inline const Class* find_unrepresented(const Class* cls, std::string_view key) {
+    for (; cls; cls = cls->base)
+        for (const auto name : cls->unrepresented)
+            if (name == key)
+                return cls;
     return nullptr;
 }
 
@@ -4390,9 +4401,14 @@ namespace detail {
     return index;
 }
 
-[[noreturn]] inline void unrepresented_member(const char* receiver, std::string_view key) {
-    throw Unsupported("A read of '" + std::string(key) + "' on " + receiver +
+[[noreturn]] inline void unrepresented_member(std::string_view receiver, std::string_view key) {
+    throw Unsupported("A read of '" + std::string(key) + "' on " + std::string(receiver) +
                       " is not represented.");
+}
+/** Refuses a read of a member JavaScript gives a library class's instance and this runtime does not. */
+inline void refuse_unrepresented(const Class* cls, std::string_view key) {
+    if (const Class* library = find_unrepresented(cls, key))
+        unrepresented_member("a " + std::string(library->name), key);
 }
 
 /**
@@ -4668,6 +4684,7 @@ namespace detail {
         // An instance's constructor is its class.
         if (key == "constructor" && target.shape->owner())
             return class_value(*target.shape->owner());
+        detail::refuse_unrepresented(target.shape->owner(), key);
         if (js::object_prototype_has_property(key))
             return detail::object_prototype_member(key);
         if (target.internal.index() == 0 && !target.shape->is_dictionary())
@@ -6303,6 +6320,7 @@ template <typename... Arguments>
         }
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
+               find_unrepresented(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
     if (object.is<Array<Value>>()) {
@@ -6436,8 +6454,10 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
         entry = {target.shape, nullptr, target.shape->version(), *slot};
     else if (const auto* method = find_method(target.shape->owner(), key))
         entry = {target.shape, method->thunk, target.shape->version(), 0};
-    else
+    else {
+        refuse_unrepresented(target.shape->owner(), key);
         throw js::NamedError("TypeError", "object." + std::string(key) + " is not a function");
+    }
     cache.record(entry);
     return entry;
 }
@@ -6644,7 +6664,10 @@ namespace detail {
 [[nodiscard]] inline Value construct_weak_set(Args arguments);
 [[nodiscard]] inline Value construct_array_buffer(Args arguments);
 [[nodiscard]] inline Value construct_regexp(Args arguments);
+[[nodiscard]] inline Value array_buffer_slice_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value regexp_test_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value regexp_exec_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value regexp_string_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_date(Args arguments);
 [[nodiscard]] inline Value date_time_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value date_set_time_method(const Value& self, Args arguments);
@@ -6700,7 +6723,9 @@ inline const Class set_class{"Set",
                               {"entries", &detail::collection_entries_method}},
                              {},
                              &detail::construct_set,
-                             {}};
+                             {},
+                             {"union", "intersection", "difference", "symmetricDifference",
+                              "isSubsetOf", "isSupersetOf", "isDisjointFrom"}};
 inline const Class weak_map_class{"WeakMap",
                                   nullptr,
                                   {{"get", &detail::collection_get_method},
@@ -6719,9 +6744,23 @@ inline const Class weak_set_class{"WeakSet",
                                   &detail::construct_weak_set,
                                   {}};
 inline const Class array_buffer_class{
-    "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
+    "ArrayBuffer",
+    nullptr,
+    {{"slice", &detail::array_buffer_slice_method}},
+    {},
+    &detail::construct_array_buffer,
+    {},
+    {"resize", "resizable", "maxByteLength", "transfer", "transferToFixedLength"}};
 inline const Class regexp_class{
-    "RegExp", nullptr, {{"test", &detail::regexp_test_method}}, {}, &detail::construct_regexp, {}};
+    "RegExp",
+    nullptr,
+    {{"test", &detail::regexp_test_method},
+     {"exec", &detail::regexp_exec_method},
+     {"toString", &detail::regexp_string_method}},
+    {},
+    &detail::construct_regexp,
+    {},
+    {"compile", "dotAll", "hasIndices", "multiline", "sticky", "unicodeSets"}};
 /** Date: its time value and its UTC fields; local time is the platform's, which this runtime is not. */
 inline const Class date_class{
     "Date",
@@ -6748,7 +6787,33 @@ inline const Class date_class{
      {"setUTCMilliseconds", &detail::date_set_utc_method<js::DateField::milliseconds, 1>}},
     {},
     &detail::construct_date,
-    {}};
+    {},
+    {"getDate",
+     "getDay",
+     "getFullYear",
+     "getHours",
+     "getMilliseconds",
+     "getMinutes",
+     "getMonth",
+     "getSeconds",
+     "getTimezoneOffset",
+     "getYear",
+     "setDate",
+     "setFullYear",
+     "setHours",
+     "setMilliseconds",
+     "setMinutes",
+     "setMonth",
+     "setSeconds",
+     "setYear",
+     "toDateString",
+     "toGMTString",
+     "toLocaleDateString",
+     "toLocaleString",
+     "toLocaleTimeString",
+     "toString",
+     "toTimeString",
+     "toUTCString"}};
 
 namespace detail {
 /** A typed array class's table, by its element type. */
@@ -6761,7 +6826,15 @@ template <typename T> struct TypedClass;
             {},                                                                                    \
             {},                                                                                    \
             &construct_typed<TYPE>,                                                                \
-            {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}}};                 \
+            {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}},                  \
+            {"at",       "copyWithin",    "entries",        "every",                               \
+             "fill",     "filter",        "find",           "findIndex",                           \
+             "findLast", "findLastIndex", "forEach",        "includes",                            \
+             "indexOf",  "join",          "keys",           "lastIndexOf",                         \
+             "map",      "reduce",        "reduceRight",    "reverse",                             \
+             "set",      "slice",         "some",           "sort",                                \
+             "subarray", "toReversed",    "toLocaleString", "toSorted",                            \
+             "toString", "values",        "with",           "BYTES_PER_ELEMENT"}};                 \
     };
 BBL_IR_TYPED_CLASS(std::int8_t, "Int8Array")
 BBL_IR_TYPED_CLASS(std::uint8_t, "Uint8Array")
@@ -7284,8 +7357,14 @@ inline Value iterator_next(const Value& self, Args) {
 }
 } // namespace detail
 
-inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterator_next}},
-                                  {},         nullptr, {}};
+inline const Class iterator_class{"Iterator",
+                                  nullptr,
+                                  {{"next", &detail::iterator_next}},
+                                  {},
+                                  nullptr,
+                                  {},
+                                  {"map", "filter", "take", "drop", "flatMap", "reduce", "toArray",
+                                   "forEach", "some", "every", "find"}};
 
 /** An iterator object over `source`: `map.keys()`, `set.entries()`, `array.values()`. */
 [[nodiscard]] inline Value make_iterator(const Value& source, IteratorState::Kind kind) {
@@ -7312,7 +7391,9 @@ inline const Class generator_class{
     {{"next", &detail::generator_next}, {"return", &detail::generator_return}},
     {},
     nullptr,
-    {}};
+    {},
+    {"throw", "map", "filter", "take", "drop", "flatMap", "reduce", "toArray", "forEach", "some",
+     "every", "find"}};
 
 /** A generator function's call: the object of its coroutine's iterator, which has run nothing yet. */
 [[nodiscard]] inline Value make_generator(js::Iterator<Value> iterator) {
@@ -9143,6 +9224,13 @@ inline Value construct_regexp(Args arguments) {
 inline Value regexp_test_method(const Value& self, Args arguments) {
     return Value(regexp_test(self, to_string(argument(arguments, 0))));
 }
+inline Value regexp_exec_method(const Value& self, Args arguments) {
+    return regexp_exec(self, to_string(argument(arguments, 0)));
+}
+inline Value regexp_string_method(const Value& self, Args) {
+    static_cast<void>(receiver_of<RegExpState>(self, "RegExp.prototype.toString"));
+    return Value(to_string(self));
+}
 } // namespace detail
 
 /** `new RegExp(pattern, flags)` made at run time (`detail::construct_regexp`). */
@@ -9151,6 +9239,12 @@ inline Value regexp_test_method(const Value& self, Args arguments) {
 }
 
 namespace detail {
+inline Value array_buffer_slice_method(const Value& self, Args arguments) {
+    const Value end = argument(arguments, 1);
+    return array_buffer_slice(self, to_number(argument(arguments, 0)),
+                              end.is<Undefined>() ? std::numeric_limits<double>::infinity()
+                                                  : to_number(end));
+}
 template <typename T> Value construct_typed(Args arguments) {
     return make_typed<T>(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2));
 }
@@ -9173,16 +9267,18 @@ inline Value search_params_delete_method(const Value& self, Args arguments);
 inline Value search_params_string_method(const Value& self, Args arguments);
 } // namespace detail
 
-inline const Class search_params_class{"URLSearchParams",
-                                       nullptr,
-                                       {{"get", &detail::search_params_get_method},
-                                        {"has", &detail::search_params_has_method},
-                                        {"set", &detail::search_params_set_method},
-                                        {"delete", &detail::search_params_delete_method},
-                                        {"toString", &detail::search_params_string_method}},
-                                       {},
-                                       &detail::construct_search_params,
-                                       {}};
+inline const Class search_params_class{
+    "URLSearchParams",
+    nullptr,
+    {{"get", &detail::search_params_get_method},
+     {"has", &detail::search_params_has_method},
+     {"set", &detail::search_params_set_method},
+     {"delete", &detail::search_params_delete_method},
+     {"toString", &detail::search_params_string_method}},
+    {},
+    &detail::construct_search_params,
+    {},
+    {"append", "getAll", "entries", "forEach", "keys", "values", "sort", "size"}};
 
 /** The query list of the URLSearchParams `value` is; a TypeError for another value. */
 [[nodiscard]] inline const js::SearchParams& search_params_of(const Value& value) {
@@ -12815,7 +12911,8 @@ inline const Class async_generator_class{"AsyncGenerator",
                                           {"@@asyncIterator", &detail::async_generator_self}},
                                          {},
                                          nullptr,
-                                         {}};
+                                         {},
+                                         {"throw"}};
 
 /** An async generator function's call: the object of its coroutine's async iterator. */
 [[nodiscard]] inline Value make_async_generator(js::AsyncIterator<Value> iterator) {

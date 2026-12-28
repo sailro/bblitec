@@ -124,21 +124,24 @@ inline const Class data_view_class{
      {"byteOffset", &detail::data_view_byte_offset, nullptr},
      {"buffer", &detail::data_view_buffer, nullptr}},
     &detail::construct_data_view,
-    {}};
+    {},
+    {"getBigInt64", "getBigUint64", "getFloat16", "setBigInt64", "setBigUint64", "setFloat16"}};
 
 inline const Class text_decoder_class{"TextDecoder",
                                       nullptr,
                                       {{"decode", &detail::text_decoder_decode_method}},
                                       {},
                                       &detail::construct_text_decoder,
-                                      {}};
+                                      {},
+                                      {"encoding", "fatal", "ignoreBOM"}};
 
 inline const Class text_encoder_class{"TextEncoder",
                                       nullptr,
                                       {{"encode", &detail::text_encoder_encode_method}},
                                       {},
                                       &detail::construct_text_encoder,
-                                      {}};
+                                      {},
+                                      {"encoding", "encodeInto"}};
 
 /** DOMRectReadOnly.prototype: the origin, the size and the edges read, and `toJSON`. */
 inline const Class dom_rect_read_only_class{
@@ -201,7 +204,8 @@ inline const Class form_data_class{"FormData",
                                     {"delete", &detail::form_data_delete_method}},
                                    {},
                                    &detail::construct_form_data,
-                                   {}};
+                                   {},
+                                   {"entries", "forEach", "keys", "values"}};
 
 /** AbortSignal.prototype: its state read, and `throwIfAborted`. */
 inline const Class abort_signal_class{
@@ -211,7 +215,8 @@ inline const Class abort_signal_class{
     {{"aborted", &detail::abort_signal_aborted, nullptr},
      {"reason", &detail::abort_signal_reason, nullptr}},
     nullptr,
-    {}};
+    {},
+    {"addEventListener", "removeEventListener", "dispatchEvent", "onabort"}};
 
 /** AbortController.prototype: its signal, and `abort`. */
 inline const Class abort_controller_class{"AbortController",

@@ -65,12 +65,15 @@ namespace detail {
  * read completes inside `readAsText`, as `js::FileReader`'s does: the bytes decoded as UTF-8 without a label,
  * then `onload` called on the reader.
  */
-inline const Class file_reader_class{"FileReader",
-                                     nullptr,
-                                     {{"readAsText", &detail::file_reader_read_as_text}},
-                                     {},
-                                     &detail::construct_file_reader,
-                                     {}};
+inline const Class file_reader_class{
+    "FileReader",
+    nullptr,
+    {{"readAsText", &detail::file_reader_read_as_text}},
+    {},
+    &detail::construct_file_reader,
+    {},
+    {"abort", "addEventListener", "dispatchEvent", "error", "onabort", "onloadend", "onloadstart",
+     "onprogress", "readAsArrayBuffer", "readAsDataURL", "readyState", "removeEventListener"}};
 
 namespace detail {
 inline Value construct_file_reader(Args) {

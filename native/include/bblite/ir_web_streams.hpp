@@ -127,9 +127,15 @@ inline const Class blob_class{
     {{"stream", &detail::blob_stream_method}},
     {{"size", &detail::blob_size, nullptr}, {"type", &detail::blob_type, nullptr}},
     &detail::construct_blob,
-    {}};
-inline const Class file_class{"File",  &blob_class, {}, {{"name", &detail::file_name, nullptr}},
-                              nullptr, {}};
+    {},
+    {"arrayBuffer", "bytes", "slice", "text"}};
+inline const Class file_class{"File",
+                              &blob_class,
+                              {},
+                              {{"name", &detail::file_name, nullptr}},
+                              nullptr,
+                              {},
+                              {"lastModified", "webkitRelativePath"}};
 
 [[nodiscard]] inline Value blob_value(js::Blob blob) {
     const auto& cls = blob.name() ? file_class : blob_class;
@@ -143,7 +149,8 @@ inline const Class readable_stream_class{"ReadableStream",
                                           {"cancel", &detail::stream_cancel_method}},
                                          {{"locked", &detail::stream_locked, nullptr}},
                                          &detail::construct_readable_stream,
-                                         {}};
+                                         {},
+                                         {"pipeTo", "tee", "values"}};
 inline const Class readable_stream_reader_class{
     "ReadableStreamDefaultReader",
     nullptr,
@@ -152,7 +159,8 @@ inline const Class readable_stream_reader_class{
      {"releaseLock", &detail::reader_release_lock_method}},
     {},
     nullptr,
-    {}};
+    {},
+    {"closed"}};
 inline const Class readable_stream_controller_class{
     "ReadableStreamDefaultController",
     nullptr,
@@ -161,9 +169,17 @@ inline const Class readable_stream_controller_class{
      {"error", &detail::controller_error_method}},
     {},
     nullptr,
-    {}};
+    {},
+    {"desiredSize"}};
 /** A response's Headers, which a Response init copies. */
-inline const Class headers_class{"Headers", nullptr, {}, {}, nullptr, {}};
+inline const Class headers_class{"Headers",
+                                 nullptr,
+                                 {},
+                                 {},
+                                 nullptr,
+                                 {},
+                                 {"append", "delete", "entries", "forEach", "get", "getSetCookie",
+                                  "has", "keys", "set", "values"}};
 /** A library's request init (`web_platform::RequestInit`), handed to a program's fetch. */
 inline const Class request_init_class{"RequestInit",
                                       nullptr,
@@ -176,18 +192,20 @@ inline const Class request_init_class{"RequestInit",
                                        {"credentials", &detail::request_init_credentials, nullptr}},
                                       nullptr,
                                       {}};
-inline const Class response_class{"Response",
-                                  nullptr,
-                                  {{"arrayBuffer", &detail::response_array_buffer_method},
-                                   {"text", &detail::response_text_method},
-                                   {"json", &detail::response_json_method}},
-                                  {{"ok", &detail::response_ok, nullptr},
-                                   {"status", &detail::response_status, nullptr},
-                                   {"statusText", &detail::response_status_text, nullptr},
-                                   {"headers", &detail::response_headers, nullptr},
-                                   {"body", &detail::response_body, nullptr}},
-                                  &detail::construct_response,
-                                  {}};
+inline const Class response_class{
+    "Response",
+    nullptr,
+    {{"arrayBuffer", &detail::response_array_buffer_method},
+     {"text", &detail::response_text_method},
+     {"json", &detail::response_json_method}},
+    {{"ok", &detail::response_ok, nullptr},
+     {"status", &detail::response_status, nullptr},
+     {"statusText", &detail::response_status_text, nullptr},
+     {"headers", &detail::response_headers, nullptr},
+     {"body", &detail::response_body, nullptr}},
+    &detail::construct_response,
+    {},
+    {"blob", "bodyUsed", "bytes", "clone", "formData", "redirected", "type", "url"}};
 
 /**
  * `new Blob(parts, { type })`: its parts' bytes in order (an ArrayBuffer's, a
