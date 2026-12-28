@@ -50,13 +50,13 @@ for (const make of [upTo, dynamic]) {
     for (const v of delegating()) if (v === 1) break;
     console.log("delegated", closed);
 }
-const throwing: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return(): any { throw new Error("return"); } }; } };
+const throwing: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return(): never { throw new Error("return"); } }; } };
 console.log(said(() => { for (const _v of throwing) break; }), said(() => { for (const _v of throwing) throw new Error("wins"); }));
-const primitive: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return(): any { return 1; } }; } };
+const primitive: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { return 1 as unknown as IteratorResult<number>; } }; } };
 console.log(said(() => { for (const _v of primitive) break; }));
 const without: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; } }; } };
 console.log(said(() => { for (const _v of without) break; }));
-const stepless: Iterable<number> = { [Symbol.iterator]() { return { next(): any { return 1; }, return() { closed = -1; return { value: 0, done: true }; } }; } };
+const stepless: Iterable<number> = { [Symbol.iterator]() { return { next() { return 1 as unknown as IteratorResult<number>; }, return() { closed = -1; return { value: 0, done: true }; } }; } };
 console.log(said(() => { for (const _v of stepless) break; }), closed);
 interface Row { n: number }
 const rows: Row[] = [{ n: 1 }, { n: 2 }];
