@@ -795,10 +795,14 @@ export type IrRepresentation =
       }
     | {
           readonly kind: "array";
+          /** Resolved to find a type that holds itself, which is dynamic (`representationOf`). */
+          readonly element: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     | {
           readonly kind: "function";
+          /** Resolved as an array's `element` is. */
+          readonly parameters: readonly IrRepresentation[];
           readonly result: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
       }

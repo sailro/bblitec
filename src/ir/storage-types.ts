@@ -1770,14 +1770,32 @@ function computeRepresentationOf(
                 : absent === "both"
                   ? { kind: "variant", members: [{ kind }], absent: "both" }
                   : { kind: "optional", value: { kind }, absent };
-        case "array":
-            return { kind: "array", absent };
+        case "array": {
+            const elements = present.map(
+                (member) =>
+                    arrayElementType(checker, member) ?? checker.getAnyType(),
+            );
+            const element =
+                elements.length === 1
+                    ? representationOf(checker, elements[0]!, bakedVideos)
+                    : { kind: "dynamic" as const };
+            return { kind: "array", element, absent };
+        }
         case "function": {
             const signatures = callSignatures(checker, type, "present");
             if (signatures.length !== 1) return { kind: "dynamic" };
             const signature = signatures[0]!;
             return {
                 kind: "function",
+                parameters: signature
+                    .getParameters()
+                    .map((parameter) =>
+                        representationOf(
+                            checker,
+                            checker.getTypeOfSymbol(parameter),
+                            bakedVideos,
+                        ),
+                    ),
                 result: representationOf(
                     checker,
                     signature.getReturnType(),
