@@ -11,6 +11,96 @@ import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 
 const module = "src/physics/havok.ts";
 
+/**
+ * `createPhysicsConstraint`: each setter of the Havok joint fills the joint
+ * description, and enabling it creates the PAL's joint.
+ */
+function lowerConstraintConstruction(
+    context: LoweringContext,
+    factory: ReturnType<LoweringContext["functionDeclaration"]>,
+): string {
+    const statements = factory.declaration.body!.statements;
+    context.assertStatementShapes(
+        factory.declaration,
+        statements.slice(0, 2),
+        `
+        const hknp = world._hknp;
+        const joint = hknp.HP_Constraint_Create()[1];
+    `,
+        "constraint joint creation",
+    );
+    // Of the record, the handle and the disposed flag are kept; nothing
+    // compiled reads the world's discovery list (`assertAccessedOnlyIn`).
+    context.assertStatementShapes(
+        factory.declaration,
+        statements.slice(-3),
+        `
+        const constraint = { _hkConstraint: joint, _isDisposed: false, bodyA, bodyB, type, options: { ...options, axisA, axisB, perpAxisA, perpAxisB }, limits };
+        (world._constraints ??= []).push(constraint);
+        return constraint;
+    `,
+        "constraint record and discovery list",
+    );
+    const option = (cpp: string): PinnedBinding => ({
+        cpp: `(*options.${cpp})`,
+        type: "vec3",
+        nullish: `!options.${cpp}`,
+    });
+    const opaque = (cpp: string): PinnedBinding => ({ cpp, type: "opaque" });
+    const setter =
+        (member: string) =>
+        (args: readonly string[]): string =>
+            `${args[0]}.${member} = ${args.length === 2 ? args[1] : `{${args.slice(1).join(", ")}}`}`;
+    const body = lowerPinnedBody(factory.file, statements.slice(2, -3), {
+        bindings: new Map<string, PinnedBinding>([
+            ["hknp", opaque("hknp")],
+            ["joint", opaque("joint")],
+            ["bodyA._hkBody", opaque("body_a.handle")],
+            ["bodyB._hkBody", opaque("body_b.handle")],
+            ["type", { cpp: "type", type: "scalar" }],
+            ["options", opaque("options")],
+            ["options.pivotA", option("pivot_a")],
+            ["options.pivotB", option("pivot_b")],
+            ["options.axisA", option("axis_a")],
+            ["options.axisB", option("axis_b")],
+            ["options.perpAxisA", option("perp_axis_a")],
+            ["options.perpAxisB", option("perp_axis_b")],
+            ["options.collision", { cpp: "options.collision", type: "bool" }],
+            ["limits", opaque("limits")],
+        ]),
+        recordLiteral: recordLiteralCpp,
+        callShapes: new Map([["normalTo", "vec3" as const]]),
+        calls: new Map<string, (args: readonly string[]) => string>([
+            ["normalTo", (args) => `constraint_normal_to(${args.join(", ")})`],
+            [
+                "vec3Array",
+                (args) => `constraint_vec3_array(${args.join(", ")})`,
+            ],
+            ["hknp.HP_Constraint_SetParentBody", setter("parent")],
+            ["hknp.HP_Constraint_SetChildBody", setter("child")],
+            ["hknp.HP_Constraint_SetAnchorInParent", setter("parent_anchor")],
+            ["hknp.HP_Constraint_SetAnchorInChild", setter("child_anchor")],
+            [
+                "configureConstraintAxes",
+                ([, joint, ...args]) =>
+                    `${joint}.axes = physics_constraint_axes(${args.join(", ")})`,
+            ],
+            ["hknp.HP_Constraint_SetCollisionsEnabled", setter("collisions")],
+            [
+                "hknp.HP_Constraint_SetEnabled",
+                ([joint, enabled]) =>
+                    enabled === "true"
+                        ? `${joint}.handle = pal::physics_world_create_constraint(physics_world_record(world).handle, ${joint}.parent, ${joint}.child, ${joint}.parent_anchor, ${joint}.child_anchor, ${joint}.axes, ${joint}.collisions)`
+                        : context.contractError(
+                              factory.declaration,
+                              "A created constraint must be enabled.",
+                          ),
+            ],
+        ]),
+    });
+    return `    ConstraintJoint joint;\n${body}\n    return PhysicsConstraint{joint.handle};`;
+}
+
 /** Babylon selects axes and anchor defaults; the PAL supplies the joint solver. */
 export function lowerPhysicsConstraints(context: LoweringContext): {
     header: string;
@@ -29,48 +119,6 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
         factory.declaration.parameters[5]!.initializer!,
         "[]",
         "constraint limits default",
-    );
-    context.assertStatementShapes(
-        factory.declaration,
-        factory.declaration.body!.statements,
-        `
-        const hknp = world._hknp;
-        const joint = hknp.HP_Constraint_Create()[1];
-        hknp.HP_Constraint_SetParentBody(joint, bodyA._hkBody);
-        hknp.HP_Constraint_SetChildBody(joint, bodyB._hkBody);
-        const pivotA = options.pivotA ?? ZERO_VEC3;
-        const pivotB = options.pivotB ?? ZERO_VEC3;
-        const axisA = options.axisA ?? X_AXIS;
-        const axisB = options.axisB ?? X_AXIS;
-        const perpAxisA = options.perpAxisA ?? normalTo(axisA);
-        const perpAxisB = options.perpAxisB ?? normalTo(axisB);
-        hknp.HP_Constraint_SetAnchorInParent(joint, vec3Array(pivotA), vec3Array(axisA), vec3Array(perpAxisA));
-        hknp.HP_Constraint_SetAnchorInChild(joint, vec3Array(pivotB), vec3Array(axisB), vec3Array(perpAxisB));
-        configureConstraintAxes(hknp, joint, type, options, limits);
-        hknp.HP_Constraint_SetCollisionsEnabled(joint, !!options.collision);
-        hknp.HP_Constraint_SetEnabled(joint, true);
-        const constraint = { _hkConstraint: joint, _isDisposed: false, bodyA, bodyB, type, options: { ...options, axisA, axisB, perpAxisA, perpAxisB }, limits };
-        (world._constraints ??= []).push(constraint);
-        return constraint;
-    `,
-        "constraint construction, anchor order, configuration and enabled ownership",
-    );
-    for (const [name, expression] of [
-        ["ZERO_VEC3", "{x:0,y:0,z:0}"],
-        ["X_AXIS", "{x:1,y:0,z:0}"],
-    ]) {
-        context.assertExpressionShape(
-            context.variableInitializer(factory.file, name!),
-            expression!,
-            `${name} constraint default`,
-        );
-    }
-    const array = context.functionDeclaration(module, "vec3Array").declaration;
-    context.assertStatementShapes(
-        array,
-        array.body!.statements,
-        "return [v.x,v.y,v.z];",
-        "constraint anchor array order",
     );
     const configure = context.functionDeclaration(
         module,
@@ -102,31 +150,6 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
         select.expression,
         "type",
         "constraint type selection",
-    );
-    const hinge = select.caseBlock.clauses.find(
-        (clause) =>
-            ts.isCaseClause(clause) &&
-            ts.isPropertyAccessExpression(clause.expression) &&
-            clause.expression.name.text === "HINGE",
-    );
-    if (!hinge || !ts.isCaseClause(hinge))
-        context.contractError(
-            select,
-            "Expected the HINGE constraint configuration.",
-        );
-    context.assertExpressionShape(
-        hinge.expression,
-        "PhysicsConstraintType.HINGE",
-        "hinge constraint selection",
-    );
-    context.assertStatementShapes(
-        hinge,
-        hinge.statements,
-        `
-        lock(axis.LINEAR_X); lock(axis.LINEAR_Y); lock(axis.LINEAR_Z);
-        lock(axis.ANGULAR_Y); lock(axis.ANGULAR_Z); break;
-    `,
-        "hinge locked and free axes",
     );
     const enumMembers = (name: string) => [
         ...context.numericObject(factory.file, name),
@@ -377,6 +400,23 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
             )}\n}`;
         })
         .join("\n");
+    const vectorArray = context.functionDeclaration(module, "vec3Array");
+    const vectorArrayBody = lowerPinnedBody(
+        vectorArray.file,
+        vectorArray.declaration.body!.statements,
+        {
+            bindings: new Map([["v", { cpp: "v", type: "vec3" as const }]]),
+            calls: new Map(),
+            returnValue: (value, lowerer) =>
+                value && ts.isArrayLiteralExpression(value)
+                    ? `{${value.elements.map((element) => lowerer.expression(element)).join(", ")}}`
+                    : context.contractError(
+                          vectorArray.declaration,
+                          "A constraint anchor array must be an array literal.",
+                      ),
+        },
+    );
+    const construction = lowerConstraintConstruction(context, factory);
     const header = `
 struct PhysicsConstraint {
     pal::PhysicsConstraintHandle handle;
@@ -458,7 +498,18 @@ void release_physics_constraint([[maybe_unused]] PhysicsWorldHandle world, Physi
 ${releaseBody}
 }
 namespace {
+/** The joint \`HP_Constraint_Create\` returns, as the pin's setters fill it before it is enabled. */
+struct ConstraintJoint {
+    pal::PhysicsBodyHandle parent, child;
+    pal::PhysicsConstraintAnchor parent_anchor, child_anchor;
+    pal::PhysicsConstraintAxes axes;
+    bool collisions = false;
+    pal::PhysicsConstraintHandle handle;
+};
 ${normalFunctions}
+std::array<double, 3> constraint_vec3_array(Vec3d v) {
+${vectorArrayBody}
+}
 ${nativeAxis}
 }
 pal::PhysicsConstraintAxes physics_constraint_axes(double type, const PhysicsConstraintOptions& options, const std::vector<PhysicsConstraintLimit>& limits) {
@@ -466,21 +517,9 @@ pal::PhysicsConstraintAxes physics_constraint_axes(double type, const PhysicsCon
 ${configurations}
     throw std::runtime_error("Unknown constraint type.");
 }
-// ${context.provenance(module, "createPhysicsConstraint", "anchor defaults and source-selected axes; PAL joint solver")}
+// ${context.provenance(module, "createPhysicsConstraint", "PAL joint solver")}
 PhysicsConstraint create_physics_constraint(PhysicsWorldHandle world, PhysicsBody body_a, PhysicsBody body_b, double type, const PhysicsConstraintOptions& options, const std::vector<PhysicsConstraintLimit>& limits) {
-    const Vec3d pivot_a = options.pivot_a ? *options.pivot_a : Vec3d{0, 0, 0};
-    const Vec3d pivot_b = options.pivot_b ? *options.pivot_b : Vec3d{0, 0, 0};
-    const Vec3d axis_a = options.axis_a ? *options.axis_a : Vec3d{1, 0, 0};
-    const Vec3d axis_b = options.axis_b ? *options.axis_b : Vec3d{1, 0, 0};
-    const Vec3d perpendicular_a = options.perp_axis_a ? *options.perp_axis_a : constraint_normal_to(axis_a);
-    const Vec3d perpendicular_b = options.perp_axis_b ? *options.perp_axis_b : constraint_normal_to(axis_b);
-    const pal::PhysicsConstraintAnchor parent{{pivot_a.x, pivot_a.y, pivot_a.z}, {axis_a.x, axis_a.y, axis_a.z}, {perpendicular_a.x, perpendicular_a.y, perpendicular_a.z}};
-    const pal::PhysicsConstraintAnchor child{{pivot_b.x, pivot_b.y, pivot_b.z}, {axis_b.x, axis_b.y, axis_b.z}, {perpendicular_b.x, perpendicular_b.y, perpendicular_b.z}};
-    if (type == ${typeMembers.find(([name]) => name === "HINGE")![1]}.0) {
-        return PhysicsConstraint{pal::physics_world_create_hinge(physics_world_record(world).handle, body_a.handle, body_b.handle, parent, child, options.collision)};
-    } else {
-        return PhysicsConstraint{pal::physics_world_create_constraint(physics_world_record(world).handle, body_a.handle, body_b.handle, parent, child, physics_constraint_axes(type, options, limits), options.collision)};
-    }
+${construction}
 }
 `;
     return { header, source };

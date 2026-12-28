@@ -6548,11 +6548,11 @@ struct Engine {
         std::string label;
     };
     std::vector<StorageBufferRecord> storage_buffers;
-    /** Retired CPU storage-buffer slots `create_storage_buffer` reuses. */
+    /** Disposed storage-buffer slots `store_storage_buffer_record` reuses. */
     std::vector<std::uint32_t> free_storage_buffer_slots;
     std::function<void(Engine&)> dispose_storage_buffers;
     /** The pin's `_getStorageBufferHandle` checks of one record; installed with the first allocation. */
-    void (*assert_storage_buffer_handle)(const Engine&, std::uint32_t) = nullptr;
+    void (*assert_storage_buffer_handle)(const Engine&, const StorageBufferHandle&) = nullptr;
     /** Creation-ordered handles retained for source values that escape scope. */
     std::vector<MaterialHandle> scene_material_slots;
     std::vector<LightRecord> lights;
@@ -8273,6 +8273,31 @@ template <typename Data>
     }
 }
 
+/** Stores a storage buffer in a disposed slot (at the next generation) or appends one. */
+[[nodiscard]] inline StorageBufferHandle
+store_storage_buffer_record(Engine& engine, Engine::StorageBufferRecord record) {
+    const auto slot = detail::allocate_generational_slot(
+        engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
+        "Native storage buffer handle space exhausted.",
+        [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
+            next.version = existing.version + 1;
+        });
+    return StorageBufferHandle{slot.index, {}, slot.generation};
+}
+
+/** The record `handle` names; a disposed one once its slot holds a later buffer. */
+[[nodiscard]] inline const Engine::StorageBufferRecord&
+storage_buffer_record(const Engine& engine, const StorageBufferHandle& handle) {
+    static const Engine::StorageBufferRecord disposed = [] {
+        Engine::StorageBufferRecord record;
+        record.registered = false;
+        record.disposed = true;
+        return record;
+    }();
+    const Engine::StorageBufferRecord* const found = handle_find(engine.storage_buffers, handle);
+    return found ? *found : disposed;
+}
+
 /** Copy a typed-array view into an engine-owned GPU storage record. */
 template <typename Data>
 [[nodiscard]] inline StorageBufferHandle create_storage_buffer(Engine& engine, const Data& data,
@@ -8285,13 +8310,7 @@ template <typename Data>
         std::memcpy(record.bytes.data(), bytes.data(), byte_length);
     }
     record.label = std::move(label);
-    const auto slot = detail::allocate_generational_slot(
-        engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
-        "Native storage buffer handle space exhausted.",
-        [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
-            next.version = existing.version + 1;
-        });
-    return StorageBufferHandle{slot.index, {}, slot.generation};
+    return store_storage_buffer_record(engine, std::move(record));
 }
 
 /** Apply a typed-array byte range update with WebGPU-style bounds checks. */
@@ -8304,14 +8323,13 @@ inline void update_storage_buffer(Engine& engine, StorageBufferHandle handle, co
         found->gpu->update(engine, handle.value, bytes, byte_offset);
         return;
     }
-    if (!found || !std::isfinite(byte_offset) || byte_offset < 0.0 ||
+    if (!found || found->disposed)
+        throw std::runtime_error("Cannot update a disposed storage buffer.");
+    if (!std::isfinite(byte_offset) || byte_offset < 0.0 ||
         std::floor(byte_offset) != byte_offset) {
         throw std::runtime_error("Invalid storage-buffer update.");
     }
     auto& record = *found;
-    if (record.disposed) {
-        throw std::runtime_error("Cannot update a disposed storage buffer.");
-    }
     const std::size_t offset = static_cast<std::size_t>(byte_offset);
     const std::size_t byte_length = bytes.size();
     if (offset > record.bytes.size() || byte_length > record.bytes.size() - offset) {
@@ -8325,15 +8343,11 @@ inline void update_storage_buffer(Engine& engine, StorageBufferHandle handle, co
 
 inline void dispose_storage_buffer(Engine& engine, StorageBufferHandle handle) {
     Engine::StorageBufferRecord* found = handle_find(engine.storage_buffers, handle);
-    if (!found)
+    if (!found || found->disposed)
         return;
     auto& record = *found;
-    if (record.gpu) {
+    if (record.gpu)
         record.gpu->dispose(engine, handle.value);
-        return;
-    }
-    if (record.disposed)
-        return;
     record.disposed = true;
     record.registered = false;
     release_storage(record.bytes);

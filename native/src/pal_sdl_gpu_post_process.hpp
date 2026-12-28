@@ -1,5 +1,6 @@
 #pragma once
 #include <bblite/features/has_post_process.hpp>
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 
 #if BBLITE_HAS_POST_PROCESS
@@ -40,25 +41,12 @@ inline GpuPostProcessProgram build_sdl_gpu_post_process_program(SDL_GPUDevice* d
     // The generated table names the pin's factors; turning them into this
     // API's enums is the backend's own `blend_state_from`.
     const upstream::PostProcessBlend blend = upstream::post_process_blend(alpha_mode);
-    SDL_GPUColorTargetDescription target{};
-    target.format = format;
-    if (blend.enabled) {
-        target.blend_state = blend_state_from(blend.factors);
-    }
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = samples;
-    info.target_info.color_target_descriptions = &target;
-    info.target_info.num_color_targets = 1;
-    program.pipeline =
-        OwnedSdlPipeline{create_sdl_gpu_graphics_pipeline(device, vertex_shader, &info), {device}};
-    if (!program.pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline post-process");
-    }
+    SdlFullscreenState pipeline_state{.samples = samples};
+    if (blend.enabled)
+        pipeline_state.blend = blend_state_from(blend.factors);
+    program.pipeline = create_sdl_fullscreen_pipeline(
+        device, vertex_shader, fragment_shader, {&format, 1},
+        "SDL_CreateGPUGraphicsPipeline post-process", pipeline_state);
     return program;
 }
 

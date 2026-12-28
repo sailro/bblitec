@@ -42,6 +42,7 @@
 
 #include "pal_gpu_targets.hpp"
 #include "pal_sdl_gpu_commands.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 #include "pal_effect_pixels.hpp"
 
@@ -176,30 +177,16 @@ create_effect_pipeline_entry(SDL_GPUDevice* device, std::uint32_t variant,
     PinnedStage vertex =
         load_pinned_stage(device, std::string(entry.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX);
 
-    SDL_GPUColorTargetDescription color{};
-    color.format = format;
-    // `blend: options.blend`.
-    if (entry.blend_enabled)
-        color.blend_state = blend_state_from(entry.blend);
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex.shader.get();
-    info.fragment_shader = fragment.shader.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     // The caller's actual count, translated — not collapsed to 4: the
     // Dawn twin passes the value through, and a gated task count must
     // match the texture it renders into.
-    info.multisample_state.sample_count = gpu_sample_count_from(samples);
-    info.target_info.num_color_targets = 1;
-    info.target_info.color_target_descriptions = &color;
-    info.target_info.has_depth_stencil_target = false;
+    SdlFullscreenState pipeline_state{.samples = gpu_sample_count_from(samples)};
+    // `blend: options.blend`.
+    if (entry.blend_enabled)
+        pipeline_state.blend = blend_state_from(entry.blend);
     compiled->pipeline =
-        OwnedSdlPipeline{create_sdl_gpu_graphics_pipeline(device, vertex.shader, &info), {device}};
-    vertex.shader.reset();
-    fragment.shader.reset();
-    if (!compiled->pipeline)
-        gpu_error("SDL_CreateGPUGraphicsPipeline effect");
+        create_sdl_fullscreen_pipeline(device, vertex.shader, fragment.shader, {&format, 1},
+                                       "SDL_CreateGPUGraphicsPipeline effect", pipeline_state);
     compiled->fragment_slots = std::move(fragment.slots);
     return compiled;
 }

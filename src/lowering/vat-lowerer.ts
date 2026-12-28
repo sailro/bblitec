@@ -744,7 +744,7 @@ ${body}
                 [
                     "buffer._destroyed",
                     {
-                        cpp: "(buffer->value >= engine.storage_buffers.size() || engine.storage_buffers[buffer->value].disposed)",
+                        cpp: "storage_buffer_record(engine, *buffer).disposed",
                         type: "bool",
                     },
                 ],
@@ -766,7 +766,7 @@ ${body}
                     ts.isCallExpression(unwrapped) &&
                     sameSource(unwrapped, "engine._storageBuffers?.has(buffer)")
                 ) {
-                    return "(buffer->value < engine.storage_buffers.size() && engine.storage_buffers[buffer->value].registered)";
+                    return "storage_buffer_record(engine, *buffer).registered";
                 }
                 return undefined;
             },

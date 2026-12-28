@@ -295,8 +295,7 @@ void finish_animation_turn(Engine& engine);
  * capture can still be outstanding: a topology update defers it by a
  * frame, and a null swapchain acquisition advances scene callbacks
  * without consuming one. Both backends therefore extend the loop by a
- * bounded grace period, and both used to carry their own copy of the
- * rule -- including the comment saying it matched the other one.
+ * bounded grace period.
  */
 class CaptureGate {
 public:

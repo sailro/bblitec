@@ -6,6 +6,8 @@ import { lowerProceduralSkyAtmosphere } from "../src/lowering/procedural-sky-atm
 import { lowerProceduralSkyLoader } from "../src/lowering/procedural-sky-loader.js";
 import { lowerProceduralSkyUpdate } from "../src/lowering/procedural-sky-update.js";
 import { proceduralSkyGpuSource } from "../src/lowering/procedural-sky-gpu.js";
+import { computeTextureSamplingHeader } from "../src/lowering/compute-texture-descriptor.js";
+import { textureOwnershipHeader } from "../src/lowering/compute-texture-lowerer.js";
 import { lowerComputeTextureMipmaps } from "../src/lowering/compute-texture-mipmaps-lowerer.js";
 import {
     optionalNativeFixtureTools,
@@ -27,6 +29,14 @@ test("source sky lifecycle preserves publication, revision cancellation, resourc
     writeFileSync(
         join(directory, "bblite/upstream/procedural_sky_atmosphere.hpp"),
         atmosphere.header,
+    );
+    writeFileSync(
+        join(directory, "bblite/upstream/texture_ownership.hpp"),
+        textureOwnershipHeader(context),
+    );
+    writeFileSync(
+        join(directory, "bblite/upstream/compute_texture_sampling.hpp"),
+        computeTextureSamplingHeader(context),
     );
     runGeneratedProgram(
         tools,

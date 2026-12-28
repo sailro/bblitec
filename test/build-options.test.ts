@@ -1015,6 +1015,23 @@ test("the scene-invariant PAL units compile in their own object library", () => 
     );
 });
 
+test("the headers precompiled for every scene reach no generated header", () => {
+    const root = "native/include";
+    const reached = new Set(["bblite/runtime.hpp", "bblite/pal_image.hpp"]);
+    for (const header of reached) {
+        const path = join(root, header);
+        assert.ok(
+            existsSync(path),
+            `a precompiled header reaches generated ${header}`,
+        );
+        for (const [, included] of readFileSync(path, "utf8").matchAll(
+            /^\s*#include <(bblite\/[^>]+)>/gm,
+        ))
+            reached.add(included!);
+    }
+    assert.ok(reached.size > 10);
+});
+
 test("the shipping presets spell the documented minimal recipe", () => {
     const presets = JSON.parse(
         readFileSync("native/CMakePresets.json", "utf8"),

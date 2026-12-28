@@ -423,34 +423,15 @@ upload_textures_batch(SDL_GPUDevice* device, std::span<const PreparedSceneTextur
 
 SDL_GPUTexture* upload_cube_texture(SDL_GPUDevice* device,
                                     const std::array<TextureData, 6>* texture_data) {
-    std::array<DecodedImage, 6> images;
-    int width = 1;
-    int height = 1;
-    for (std::size_t index = 0; index < images.size(); ++index) {
-        if (texture_data && !(*texture_data)[index].bytes.empty()) {
-            images[index] = decode_image(std::span<const std::uint8_t>{
-                (*texture_data)[index].bytes.data(), (*texture_data)[index].bytes.size()});
-        } else {
-            images[index].width = 1;
-            images[index].height = 1;
-            images[index].rgba = {0, 0, 0, 255};
-        }
-        if (index == 0) {
-            width = images[index].width;
-            height = images[index].height;
-        } else if (images[index].width != width || images[index].height != height) {
-            throw std::runtime_error("Cube texture faces must have matching dimensions.");
-        }
-    }
+    const std::array<DecodedImage, 6> images = decode_cube_faces(texture_data);
     SDL_GPUTextureCreateInfo texture_info{};
     texture_info.type = SDL_GPU_TEXTURETYPE_CUBE;
     texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texture_info.width = static_cast<Uint32>(width);
-    texture_info.height = static_cast<Uint32>(height);
+    texture_info.width = static_cast<Uint32>(images[0].width);
+    texture_info.height = static_cast<Uint32>(images[0].height);
     texture_info.layer_count_or_depth = 6;
-    texture_info.num_levels =
-        full_mip_chain(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+    texture_info.num_levels = full_mip_chain(texture_info.width, texture_info.height);
     texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
     OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
     auto* texture = texture_owner.get();
@@ -676,13 +657,8 @@ SDL_GPUTexture* upload_brdf_lut(SDL_GPUDevice* device, const EnvironmentState& e
     if (!environment.brdf_lut_rgba16f) {
         return upload_rgbd_texture(device, environment.brdf_lut);
     }
-    const std::size_t expected_size =
-        static_cast<std::size_t>(environment.brdf_lut_width) * environment.brdf_lut_width * 8;
-    if (environment.brdf_lut_width == 0 || environment.brdf_lut.bytes.size() != expected_size) {
-        throw std::runtime_error("Compiled BRDF LUT has invalid RGBA16F dimensions.");
-    }
-    return upload_2d_texture(device, environment.brdf_lut.bytes.data(),
-                             environment.brdf_lut.bytes.size(), environment.brdf_lut_width,
+    const std::span<const std::uint8_t> texels = compiled_brdf_lut_texels(environment);
+    return upload_2d_texture(device, texels.data(), texels.size(), environment.brdf_lut_width,
                              environment.brdf_lut_width, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                              "upload BRDF LUT");
 }
@@ -774,11 +750,10 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
             const std::uint8_t* source_bytes = nullptr;
             std::size_t byte_size = 0;
             if (environment.specular_rgba16f && face_data) {
-                byte_size = static_cast<std::size_t>(image_width) * image_height * 8;
-                if (face_data->bytes.size() != byte_size) {
-                    throw std::runtime_error("Compiled HDR cubemap face has an invalid size.");
-                }
-                source_bytes = face_data->bytes.data();
+                const auto texels =
+                    compiled_cube_face_texels(*face_data, static_cast<std::uint32_t>(image_width));
+                source_bytes = texels.data();
+                byte_size = texels.size();
             } else if (!ready_faces.empty()) {
                 const DecodedRgbdFace& decoded = ready_faces[face_index];
                 image_width = decoded.width;
@@ -841,10 +816,7 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_BACKGROUNDS
 SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState& environment) {
     const TextureData& data = environment.skybox_texture;
-    if (!environment.has_skybox || environment.skybox_width == 0 ||
-        environment.skybox_mip_count == 0 || environment.skybox_data_offset >= data.bytes.size()) {
-        throw std::runtime_error("DDS skybox metadata is incomplete.");
-    }
+    require_dds_skybox(environment);
     SDL_GPUTextureCreateInfo texture_info{};
     texture_info.type = SDL_GPU_TEXTURETYPE_CUBE;
     texture_info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;

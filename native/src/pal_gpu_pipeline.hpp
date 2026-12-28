@@ -8,9 +8,11 @@
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 #if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/renderer_plan.hpp>
@@ -281,6 +283,52 @@ DiagnosticIdUniforms diagnostic_id_uniforms(std::uint32_t draw_id,
 
 DiagnosticClusterUniforms diagnostic_cluster_uniforms(std::uint32_t cluster_base,
                                                       const std::array<float, 4>& alpha_options);
+
+/** One draw of a diagnostic id or cluster pass. */
+struct DiagnosticDraw {
+    std::size_t mesh_index = 0;
+    const upstream::RenderItem& item;
+    /** The pipeline to bind before this draw, or nothing when the last draw's stays. */
+    std::optional<DiagnosticPipeline> bind{};
+    /** The fragment's `DiagnosticIdUniforms` or `DiagnosticClusterUniforms`. */
+    std::array<std::byte, sizeof(DiagnosticIdUniforms)> uniforms{};
+};
+static_assert(sizeof(DiagnosticIdUniforms) == sizeof(DiagnosticClusterUniforms));
+
+/**
+ * Every draw of a diagnostic id or cluster pass: the culled items, then the
+ * double-sided ones, each numbered by its place in `render_plan`, whose rows
+ * `meshes` parallels.
+ */
+template <class Meshes, class Draw>
+void for_each_diagnostic_draw(const Engine& engine, const Meshes& meshes,
+                              std::span<const upstream::RenderItem> render_plan, bool cluster_ids,
+                              Draw&& draw) {
+    std::optional<DiagnosticPipeline> bound;
+    for (const bool double_sided : {false, true}) {
+        std::uint32_t cluster_id_base = 1;
+        for (std::size_t index = 0; index < meshes.size() && index < render_plan.size(); ++index) {
+            const ClusterRange cluster =
+                advance_cluster_range(meshes[index].index_count, cluster_id_base);
+            const upstream::RenderItem& item = render_plan[index];
+            const DiagnosticPipeline pipeline = diagnostic_pipeline(item);
+            if ((pipeline == DiagnosticPipeline::double_sided) != double_sided)
+                continue;
+            DiagnosticDraw entry{.mesh_index = index, .item = item};
+            if (bound != pipeline)
+                entry.bind = bound = pipeline;
+            const std::array<float, 4> alpha_options =
+                diagnostic_alpha_options(item, handle_find(engine.materials, item.material));
+            using Bytes = std::array<std::byte, sizeof(DiagnosticIdUniforms)>;
+            entry.uniforms = cluster_ids
+                                 ? std::bit_cast<Bytes>(
+                                       diagnostic_cluster_uniforms(cluster.id_start, alpha_options))
+                                 : std::bit_cast<Bytes>(diagnostic_id_uniforms(
+                                       static_cast<std::uint32_t>(index + 1), alpha_options));
+            draw(entry);
+        }
+    }
+}
 #endif
 
 } // namespace bbl::pal

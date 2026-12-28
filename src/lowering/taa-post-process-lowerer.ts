@@ -124,32 +124,15 @@ export class TaaPostProcessLowerer {
         // This resource prefix belongs to the PAL. Assert it as a whole so
         // an inserted operation cannot disappear behind the callback seam.
         const prefix = declaration.body.statements.slice(0, 6);
-        const prefixFile = ts.createSourceFile(
-            `${file.fileName}-record-resources`,
-            `const record_resources = () => {${prefix.map((statement) => statement.getText(file)).join("\n")}};`,
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        const shape = this.context.variableInitializer(
-            prefixFile,
-            "record_resources",
-        );
-        if (
-            !this.context.expressionMatchesShape(
-                shape,
-                `() => {
-            const { width: w, height: h } = resolveSourceSize(task.sourceTexture);
+        this.context.assertStatementShapes(
+            declaration,
+            prefix,
+            `const { width: w, height: h } = resolveSourceSize(task.sourceTexture);
             ensurePersistentTarget(history, engine, w, h);
             ensurePersistentTarget(temp, engine, w, h);
-            ${children.map((child) => `${child.name}.record();`).join("\n")}
-        }`,
-            )
-        ) {
-            this.context.contractError(
-                declaration,
-                "TAA record resource prefix changed; its PAL callback must be re-read.",
-            );
-        }
+            ${children.map((child) => `${child.name}.record();`).join("\n")}`,
+            "TAA record resource prefix",
+        );
 
         const body = lowerPinnedBody(
             file,
@@ -255,24 +238,17 @@ ${body}
                 "Post-process leaf needs a draw count.",
             );
         const count = this.context.numericValue(last.expression, file);
-        const parsed = ts.createSourceFile(
-            "post-process-leaf.ts",
-            `const body = () => ${declaration.body.getText(file)}`,
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(parsed, "body"),
-            `() => {
-            applyColorAttachmentState(task._colorAttachment, task.outputTexture, task.resolveTexture, task.clear);
+        this.context.assertStatementShapes(
+            declaration,
+            declaration.body.statements,
+            `applyColorAttachmentState(task._colorAttachment, task.outputTexture, task.resolveTexture, task.clear);
             const pass = engine._currentEncoder!.beginRenderPass(task._renderPassDescriptor);
             applyViewport(pass, task.viewport, task.outputTexture);
             pass.setPipeline(task._pipeline!);
             pass.setBindGroup(0, task._bindGroup!);
             pass.draw(3);
             pass.end();
-            return ${count};
-        }`,
+            return ${count};`,
             "Deferred post-process leaf device operations",
         );
         return `inline constexpr double post_process_leaf_draw_count() { return ${this.context.doubleLiteral(count)}; }`;

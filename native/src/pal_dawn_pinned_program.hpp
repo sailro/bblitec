@@ -1,19 +1,17 @@
 #pragma once
-// A pinned GPU program's Dawn objects from the layout and stages a generated
-// plan carries (`PinnedLayoutEntry`): its group-0 layout through the WebGPU
-// layout converter and its full-screen render pipeline. The screen-space
-// stages and the SSAO programs build theirs here.
+// A pinned GPU program's Dawn layouts from the entries a generated plan
+// carries (`PinnedLayoutEntry`), through the WebGPU layout converter. The
+// screen-space stages and the SSAO programs build theirs here.
 
 #include "pal_dawn_compute_pipeline.hpp"
+#include "pal_dawn_fullscreen.hpp"
 
 #include <bblite/pinned_layout.hpp>
 
 #include <memory>
 #include <span>
 #include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace bbl::pal {
 
@@ -57,43 +55,6 @@ create_dawn_pinned_pipeline_layout(WGPUDevice device, WGPUBindGroupLayout group,
     layout.bindGroupLayouts = &group;
     return DawnPipelineLayout{
         require_dawn_resource(wgpuDeviceCreatePipelineLayout(device, &layout), what)};
-}
-
-/**
- * A full-screen pass's pipeline over one module's two entry points: a
- * triangle list, no cull, one sample, unblended targets of `formats`, the
- * fragment stage specialized by `constants`.
- */
-inline DawnRenderPipeline
-create_dawn_fullscreen_pipeline(WGPUDevice device, WGPUPipelineLayout layout,
-                                WGPUShaderModule module, std::string_view vertex_entry,
-                                std::string_view fragment_entry,
-                                std::span<const WGPUConstantEntry> constants,
-                                std::span<const WGPUTextureFormat> formats, const char* what) {
-    std::vector<WGPUColorTargetState> targets;
-    targets.reserve(formats.size());
-    for (const WGPUTextureFormat format : formats) {
-        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-        target.format = format;
-        targets.push_back(target);
-    }
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = module;
-    fragment.entryPoint = WGPUStringView{fragment_entry.data(), fragment_entry.size()};
-    fragment.constantCount = constants.size();
-    fragment.constants = constants.data();
-    fragment.targetCount = targets.size();
-    fragment.targets = targets.data();
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = layout;
-    descriptor.vertex.module = module;
-    descriptor.vertex.entryPoint = WGPUStringView{vertex_entry.data(), vertex_entry.size()};
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
-    descriptor.multisample.count = 1;
-    descriptor.fragment = &fragment;
-    return DawnRenderPipeline{
-        require_dawn_resource(wgpuDeviceCreateRenderPipeline(device, &descriptor), what)};
 }
 
 } // namespace bbl::pal

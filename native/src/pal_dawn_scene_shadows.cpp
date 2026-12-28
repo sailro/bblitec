@@ -5,6 +5,7 @@
 #include "pal_gpu_shadows.hpp"
 #include <bblite/features/has_pbr_renderer.hpp>
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 
 namespace bbl::pal {
@@ -81,31 +82,16 @@ DawnState::EsmBlur& ensure_esm_blur(DawnState& state, WGPUTextureView source,
     create_half(blur.blur_v, blur.blur_v_view);
 
     const std::string stem = "shadow-blur-" + std::to_string(esm_index);
-    DawnShaderModule vertex_module{load_wgsl_module(state, stem + ".vert")};
-    DawnShaderModule fragment_module{load_wgsl_module(state, stem + ".frag")};
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    // The one target `blurPipeline` declares, as the factory declared it.
-    target.format = esm_texture_format(resources.blur_target_format);
-    target.writeMask = WGPUColorWriteMask_All;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = fragment_module;
-    fragment.entryPoint = {"main", WGPU_STRLEN};
-    fragment.targetCount = 1;
-    fragment.targets = &target;
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    // No explicit layout: the composed WGSL already declares the group, and
-    // taking the pipeline's own is what every other pass here does.
-    descriptor.vertex.module = vertex_module;
-    descriptor.vertex.entryPoint = {"main", WGPU_STRLEN};
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
-    descriptor.fragment = &fragment;
-    blur.pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-    if (!blur.pipeline)
-        dawn_error("ESM blur pipeline creation failed.");
+    const DawnShaderModule vertex_module{load_wgsl_module(state, stem + ".vert")};
+    const DawnShaderModule fragment_module{load_wgsl_module(state, stem + ".frag")};
+    // The one target `blurPipeline` declares, as the factory declared it. No
+    // explicit layout: the composed WGSL already declares the group.
+    const WGPUTextureFormat format = esm_texture_format(resources.blur_target_format);
+    blur.pipeline = create_dawn_fullscreen_pipeline(state.device, nullptr, {vertex_module, "main"},
+                                                    {fragment_module, "main"}, {&format, 1},
+                                                    "ESM blur pipeline")
+                        .release();
     blur.layout = wgpuRenderPipelineGetBindGroupLayout(blur.pipeline, 0);
-    vertex_module.reset();
-    fragment_module.reset();
 
     ensure_shadow_samplers(state);
     const auto bind = [&](WGPUBuffer& uniforms, WGPUBindGroup& group,
@@ -186,16 +172,15 @@ DawnCsmReceiverBinding csm_receiver_binding(DawnState& state, const Engine& engi
     return {shadow_map_view(state, engine, generator), state.shadow_comparison_sampler};
 }
 
-std::vector<ShadowGeneratorHandle> shadow_generators_in_light_order(const Scene& scene,
-                                                                    const Engine& engine) {
+void shadow_generators_in_light_order(const Scene& scene, const Engine& engine,
+                                      std::vector<ShadowGeneratorHandle>& generators) {
     // One entry per scene light, so a row's light slot indexes it directly.
     // A light with no generator keeps the default invalid handle, which is
     // what the caller's bounds test reads.
-    std::vector<ShadowGeneratorHandle> generators(scene.lights.size());
+    generators.assign(scene.lights.size(), {});
     pal::for_each_shadow_generator(scene, engine,
                                    [&](ShadowGeneratorHandle handle, LightHandle,
                                        std::size_t slot) { generators[slot] = handle; });
-    return generators;
 }
 
 WGPUBindGroupLayoutEntry shadow_layout_entry(const upstream::PinnedShadowBinding& row) {
@@ -305,18 +290,18 @@ WGPUBindGroupLayout shadow_layout_for(DawnState& state, DawnLayoutFamily family,
 
 WGPUBindGroup shadow_group_for(DawnState& state, const Scene& scene, const Engine& engine,
                                DawnLayoutFamily family, std::size_t variant) {
-    const DawnLayoutKey key{family, variant};
+    DawnShadowGroupKey& key = state.shadow_group_lookup;
+    key.layout = {family, variant};
+    shadow_generators_in_light_order(scene, engine, key.generators);
     if (const auto found = state.shadow_groups.find(key); found != state.shadow_groups.end())
         return found->second;
     ensure_shadow_samplers(state);
-    const std::vector<ShadowGeneratorHandle> generators =
-        shadow_generators_in_light_order(scene, engine);
     const std::span<const upstream::PinnedShadowBinding> rows =
         receiver_shadow_rows(family, variant);
     std::vector<WGPUBindGroupEntry> entries;
     entries.reserve(rows.size());
     for (const upstream::PinnedShadowBinding& row : rows) {
-        entries.push_back(shadow_group_entry(state, engine, generators, row));
+        entries.push_back(shadow_group_entry(state, engine, key.generators, row));
     }
     WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     descriptor.layout = shadow_layout_for(state, family, variant);

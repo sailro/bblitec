@@ -190,13 +190,11 @@ inline const std::vector<std::uint32_t>& mesh_gpu_indices(const ModelGeometry& g
  * What identifies one immutable shader-geometry upload in a backend cache.
  *
  * The cache exists so short-lived custom-shader meshes that repeat one
- * geometry -- particles, falling blocks, mob parts -- share a buffer. It
- * used to keep a CPU copy of every cached geometry to compare against,
- * which for a streaming voxel world meant a copy of every chunk mesh held
- * for the whole time the mesh was drawn, hundreds of megabytes that never
- * matched anything. A 64-bit content hash beside the two counts is the
- * identity now; the bytes are kept only for a small geometry, where an
- * exact compare confirms the hash and where sharing actually happens.
+ * geometry -- particles, falling blocks, mob parts -- share a buffer. A
+ * 64-bit content hash beside the two counts is the identity; the bytes are
+ * kept only for a small geometry, where an exact compare confirms the hash,
+ * because a copy of every chunk mesh of a streaming voxel world would take
+ * hundreds of megabytes.
  */
 struct SharedGeometryIdentity {
     std::size_t vertex_count = 0;
@@ -262,6 +260,21 @@ shader_draw_textures(const std::vector<std::unique_ptr<SharedTextures>>& cache,
     if (!textures)
         throw std::runtime_error("Shader draw material textures were not prepared.");
     return *textures;
+}
+
+/**
+ * The entry of `cache` that `matches`, else the one `create()` uploads, with one
+ * more user ({@link release_shared_user}). An upload that throws adds no entry.
+ */
+template <typename Shared, typename Matches, typename Create>
+inline Shared* retain_shared_user(std::vector<std::unique_ptr<Shared>>& cache,
+                                  const Matches& matches, const Create& create) {
+    auto found = std::find_if(cache.begin(), cache.end(),
+                              [&](const auto& entry) { return matches(*entry); });
+    if (found == cache.end())
+        found = cache.insert(cache.end(), create());
+    ++(*found)->users;
+    return found->get();
 }
 
 /**

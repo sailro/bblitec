@@ -4,6 +4,7 @@
 #include "pal_gpu_shadows.hpp"
 #include <bblite/features/has_pbr_renderer.hpp>
 
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -24,24 +25,11 @@ SDL_GPUGraphicsPipeline* build_esm_blur_pipeline(SDL_GPUDevice* device, std::uin
         load_pinned_stage(device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX).shader;
     auto fragment_shader =
         load_pinned_stage(device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT).shader;
-    SDL_GPUColorTargetDescription color_target{};
     // The one target `blurPipeline` declares, as the factory declared it.
-    color_target.format = esm_texture_format(resources.blur_target_format);
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vertex_shader.get();
-    info.fragment_shader = fragment_shader.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    info.target_info.color_target_descriptions = &color_target;
-    info.target_info.num_color_targets = 1;
-    SDL_GPUGraphicsPipeline* pipeline =
-        create_sdl_gpu_graphics_pipeline(device, vertex_shader, &info);
-    if (!pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline ESM blur");
-    }
-    return pipeline;
+    const SDL_GPUTextureFormat format = esm_texture_format(resources.blur_target_format);
+    return create_sdl_fullscreen_pipeline(device, vertex_shader, fragment_shader, {&format, 1},
+                                          "SDL_CreateGPUGraphicsPipeline ESM blur")
+        .release();
 }
 } // namespace
 

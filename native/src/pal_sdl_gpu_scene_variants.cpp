@@ -466,27 +466,26 @@ void apply_geometry_color_targets(SDL_GPUGraphicsPipelineCreateInfo& info,
 GpuState::LocalCubemap* ensure_local_cubemap(GpuState& state, const MaterialRecord* material) {
     if (!material || !material->local_environment)
         return nullptr;
-    const auto& source = material->local_environment;
-    if (const auto found = state.local_cubemaps.find(source.get());
-        found != state.local_cubemaps.end())
-        return found->second.get();
-    auto gpu = std::make_unique<GpuState::LocalCubemap>();
-    gpu->device = state.device;
-    gpu->source = source;
-    gpu->texture =
-        upload_environment(state.device, local_cubemap_texture(*source), source->layers, true);
-    if (source->overrides_environment)
-        gpu->environment = upload_environment(state.device, *source->environments.at(0), 6, false,
-                                              &gpu->environment_gpu);
-    gpu->uniform = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                 source->uniform_data.data(),
-                                 source->uniform_data.size() * sizeof(std::uint32_t));
-    gpu->grid =
-        upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                      source->grid_data.data(), source->grid_data.size() * sizeof(std::uint32_t));
-    auto* result = gpu.get();
-    state.local_cubemaps.emplace(source.get(), std::move(gpu));
-    return result;
+    return &cached_source_upload<GpuState::LocalCubemap, LocalCubemapRecord>(
+        state.local_cubemaps, material->local_environment,
+        [&state](const std::shared_ptr<const LocalCubemapRecord>& source) {
+            auto gpu = std::make_unique<GpuState::LocalCubemap>();
+            gpu->device = state.device;
+            gpu->source = source;
+            gpu->texture = upload_environment(state.device, local_cubemap_texture(*source),
+                                              source->layers, true);
+            if (source->overrides_environment)
+                gpu->environment = upload_environment(state.device, *source->environments.at(0), 6,
+                                                      false, &gpu->environment_gpu);
+            gpu->uniform = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                                         source->uniform_data.data(),
+                                         source->uniform_data.size() * sizeof(std::uint32_t));
+            gpu->grid = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                                      source->grid_data.data(),
+                                      source->grid_data.size() * sizeof(std::uint32_t));
+            return gpu;
+        },
+        [](const auto&) {});
 }
 #endif
 
@@ -764,7 +763,7 @@ pinned_resource_for(GpuState& state, [[maybe_unused]] const Scene& scene, const 
         const upstream::MaterialTextureSlot* slot = resolved.slot;
 #if BBLITE_LOCAL_CUBEMAP
         if (material && material->local_environment) {
-            const auto& local = *state.local_cubemaps.at(material->local_environment.get());
+            const auto& local = *ensure_local_cubemap(state, material);
             if (slot->source == upstream::MaterialTextureSource::local_probe_cube)
                 return {local.texture, state.sampler};
             if (slot->source == upstream::MaterialTextureSource::environment_cube &&
@@ -1835,11 +1834,10 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
     const auto resolve_texture =
         [&](const std::string& name, [[maybe_unused]] bool fragment_stage,
             [[maybe_unused]] std::size_t texture_slot) -> SDL_GPUTextureSamplerBinding {
-        const auto& shader_textures = mesh_shader_textures(mesh);
+        const auto shader_textures = mesh_shader_textures(mesh);
         // The prefix is stripped once rather than re-concatenated onto every
         // candidate: this runs per declared name, per stage, per draw, per
-        // frame, and building the comparison strings there allocated three
-        // times a binding.
+        // frame, and building the comparison strings there would allocate.
         std::string_view declared(name);
         const bool prefixed = declared.starts_with("nodeTex_") ? (declared.remove_prefix(8), true)
                               : declared.starts_with("nodeSamp_")

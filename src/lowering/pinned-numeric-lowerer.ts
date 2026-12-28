@@ -1546,7 +1546,7 @@ export class PinnedNumericLowerer {
 
     /**
      * A statement list, stopped at the first statement that definitely
-     * returns. What follows a `return` is unreachable in the pin too; it
+     * returns or throws. What follows one is unreachable in the pin too; it
      * matters here because a shape test that folded to its returning arm
      * leaves behind the arms for the other shapes, which read members the
      * selected shape does not have.
@@ -1570,6 +1570,12 @@ export class PinnedNumericLowerer {
                 !statement.label)
         ) {
             return true;
+        }
+        if (ts.isExpressionStatement(statement)) {
+            const call = unwrapExpression(statement.expression);
+            return (
+                ts.isCallExpression(call) && isPinnedErrorCall(this.file, call)
+            );
         }
         if (ts.isBlock(statement)) {
             const last = statement.statements[statement.statements.length - 1];
@@ -3052,6 +3058,8 @@ export class PinnedNumericLowerer {
      *    caller performs over the arm returned here.
      *  - A call the caller declared record-valued declares the record it
      *    returns (`const min = minGetter(i)`).
+     *  - A nullable record beside its default (`options.axis ?? X_AXIS`)
+     *    declares the record it yields.
      */
     private specializedDeclaration(
         declaration: ts.VariableDeclaration,
@@ -3100,6 +3108,24 @@ export class PinnedNumericLowerer {
         if (source && (isRecordType(source.type) || source.staticallyAbsent)) {
             this.bindLocal(name, source);
             return [];
+        }
+        if (
+            ts.isBinaryExpression(initializer) &&
+            initializer.operatorToken.kind ===
+                ts.SyntaxKind.QuestionQuestionToken
+        ) {
+            const optional = this.binding(unwrapExpression(initializer.left));
+            if (
+                optional?.nullish !== undefined &&
+                isRecordType(optional.type)
+            ) {
+                this.bindLocal(name, { cpp, type: optional.type });
+                return [
+                    `${indent}${isConst ? "const " : ""}` +
+                        `${RECORD_SHAPES.get(optional.type)!.storage} ${cpp} = ` +
+                        `${this.expression(initializer)};`,
+                ];
+            }
         }
         if (ts.isCallExpression(initializer)) {
             const shape = callShapeOf(this.scope.callShapes, initializer);

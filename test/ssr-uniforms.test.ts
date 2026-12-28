@@ -70,7 +70,7 @@ interface PinTask {
 }
 
 test(
-    "the reflections, their composite and the cube prefilter pack the pin's blocks",
+    "the reflections, their composite and the cube prefilter pack the pin's blocks, and a disabled task clears as the pin does",
     { skip: !nativeTools },
     async () => {
         assert.ok(nativeTools);
@@ -138,7 +138,7 @@ test(
         };
         const width = 200;
         const height = 120;
-        const target = (format: string, mipLevelCount = 1): object => ({
+        const target = (format: string, mipLevelCount = 1) => ({
             _descriptor: { samples: 1, format },
             _width: width,
             _height: height,
@@ -160,18 +160,24 @@ test(
             usage: 0,
         });
         const camera = createArcRotateCamera(0.4, 1.1, 7, { x: 0, y: 1, z: 0 });
+        const inputs = [
+            target("rgba16float", 8),
+            target("rgba16float"),
+            target("rgba8unorm"),
+        ];
+        const [sourceTexture, normalTexture, reflectivityTexture] = inputs;
         const reflections = createScreenSpaceReflectionTask(
             {
                 name: "reflections",
-                sourceTexture: target("rgba16float", 8),
+                sourceTexture,
                 depthPyramid: {
                     texture: { texture: pyramid, view: pyramid.createView() },
                     source: { texture: depth, view: depth.createView() },
                     width,
                     height,
                 },
-                normalTexture: target("rgba16float"),
-                reflectivityTexture: target("rgba8unorm"),
+                normalTexture,
+                reflectivityTexture,
                 camera,
                 maxDistance: 12.5,
                 maxSteps: 96,
@@ -239,6 +245,30 @@ test(
             ...prefilter.map((write) => [...writtenFloats(write), 0, 0]),
         );
 
+        // Frames of a disabled task: which of them clear the output, over a
+        // traced frame and a resize of its inputs.
+        const frames = [
+            { enabled: false },
+            { enabled: false },
+            { enabled: true },
+            { enabled: false },
+            { enabled: false, width: width * 2 },
+            { enabled: false },
+        ];
+        expected.push(
+            frames.flatMap((frame) => {
+                reflections.enabled = frame.enabled;
+                for (const input of inputs)
+                    input._width = frame.width ?? input._width;
+                const passes = recorder.renderPasses.length;
+                reflections.execute();
+                return frame.enabled
+                    ? []
+                    : [recorder.renderPasses.length - passes];
+            }),
+        );
+        assert.deepEqual(expected.at(-1), [1, 0, 1, 1, 0]);
+
         const context = new LoweringContext();
         const output = runGeneratedProgram(
             nativeTools,
@@ -304,6 +334,20 @@ int main() {
     print(pal::pack_ssr_composite_uniforms(composite, options, frame));
     for (std::uint32_t mip = 0; mip < 6u; ++mip)
         print(pal::pack_prefilter_cube_params(${size}u, 6u, mip, true));
+    pal::SsrDisabledClear clear{};
+    std::uint32_t allocation = 1;
+    std::vector<float> clears;
+${frames
+    .map((frame) =>
+        [
+            ...(frame.width ? ["    ++allocation;"] : []),
+            frame.enabled
+                ? "    clear.cleared.reset();"
+                : "    clears.push_back(clear.takes(allocation) ? 1.0f : 0.0f);",
+        ].join("\n"),
+    )
+    .join("\n")}
+    print(clears);
 }
 `,
         );

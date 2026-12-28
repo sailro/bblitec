@@ -455,7 +455,7 @@ PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scen
     if (slot != nullptr) {
 #if BBLITE_LOCAL_CUBEMAP
         if (material && material->local_environment) {
-            const auto& local = *state.local_cubemaps.at(material->local_environment.get());
+            const auto& local = *ensure_local_cubemap(state, material);
             if (slot->source == upstream::MaterialTextureSource::local_probe_cube)
                 return {local.array_view, state.default_sampler};
             if (slot->source == upstream::MaterialTextureSource::environment_cube &&
@@ -2189,7 +2189,7 @@ WGPUBindGroup build_node_draw_group(
     // The images the scene supplied, uploaded with the mesh: the variant
     // table's order is the pin's allocation order, and the material's slots
     // were filled in that same order by `create_node_material`.
-    const auto& shader_textures = mesh_shader_textures(mesh);
+    const auto shader_textures = mesh_shader_textures(mesh);
     for (std::size_t index = 0; index < view.texture_count; ++index) {
         const upstream::NodeVariantTexture& binding =
             upstream::node_variant_textures[view.first_texture + index];
@@ -2292,8 +2292,8 @@ WGPUBindGroup build_node_draw_group(
         // given mesh receives is the `meshU.receivesShadow` lane, not a
         // selection, so every draw of this graph binds them.
         ensure_shadow_samplers(state);
-        const std::vector<ShadowGeneratorHandle> generators =
-            shadow_generators_in_light_order(scene, engine);
+        std::vector<ShadowGeneratorHandle> generators;
+        shadow_generators_in_light_order(scene, engine, generators);
         for (const upstream::PinnedShadowBinding& row : pal::node_shadow_rows(view)) {
             entries.push_back(shadow_group_entry(state, engine, generators, row));
         }

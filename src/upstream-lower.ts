@@ -108,7 +108,11 @@ import {
 } from "./lowering/thin-instance-lowerer.js";
 import { lowerGpuTaskTiming } from "./lowering/gpu-task-timing-lowerer.js";
 import { lowerScreenshotReadback } from "./lowering/screenshot-readback-lowerer.js";
-import { lowerComputeTexture } from "./lowering/compute-texture-lowerer.js";
+import {
+    lowerComputeTexture,
+    textureOwnershipHeader,
+} from "./lowering/compute-texture-lowerer.js";
+import { computeTextureSamplingHeader } from "./lowering/compute-texture-descriptor.js";
 import { lowerComputeTextureMipmaps } from "./lowering/compute-texture-mipmaps-lowerer.js";
 import { lowerStorageBuffer } from "./lowering/storage-buffer-lowerer.js";
 import { lowerStorageReadback } from "./lowering/storage-readback-lowerer.js";
@@ -1332,6 +1336,25 @@ ${lowerThinInstanceSync(context)}
 }
 `,
         }));
+        const reachesComputeTexture = this.reaches(
+            "upstream/src/compute_texture.cpp",
+        );
+        if (
+            reachesComputeTexture ||
+            this.reaches("upstream/src/compute_texture_mipmaps.cpp")
+        )
+            this.tree.write(
+                "upstream/include/bblite/upstream/compute_texture_sampling.hpp",
+                computeTextureSamplingHeader(context),
+            );
+        if (
+            reachesComputeTexture ||
+            this.reaches("upstream/src/procedural_sky_loader.cpp")
+        )
+            this.tree.write(
+                "upstream/include/bblite/upstream/texture_ownership.hpp",
+                textureOwnershipHeader(context),
+            );
         emitReached("upstream/src/compute_texture.cpp", () =>
             lowerComputeTexture(context),
         );

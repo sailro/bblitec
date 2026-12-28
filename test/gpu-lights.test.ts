@@ -439,6 +439,61 @@ int main() {
 );
 
 test(
+    "replacing a light cookie's texture keeps only the sources its layers sample",
+    { skip: !nativeTools },
+    () => {
+        assert.ok(nativeTools);
+        const output = runGeneratedProgram(
+            nativeTools,
+            "gpu-lights-cookie-sources",
+            `${cookieTools()}
+int main() {
+    Engine engine;
+    Scene scene;
+    for (std::uint32_t index = 0; index < 2; ++index) {
+        LightRecord light;
+        light.kind = LightKind::point;
+        engine.lights.push_back(light);
+        scene.lights.push_back(LightHandle{index});
+    }
+    const auto image = [](std::uint8_t value) {
+        FileTexture file{};
+        file.data.bytes = SharedTextureBytes::Storage{value};
+        return StoredTexture{file};
+    };
+    const auto first = enable_light_cookie(engine, scene, scene.lights[0], {image(0)});
+    const auto second = enable_light_cookie(engine, scene, scene.lights[1], {image(0)});
+    LightCookieCpuState state;
+    LightCookieSources<int> sources;
+    int uploads = 0;
+    std::size_t most = 0;
+    const auto frame = [&] {
+        const auto result = state.update(engine, scene, [](const StoredTexture&) { return LightCookieBacking{}; });
+        for (const std::uint32_t index : result.layers_to_copy) {
+            LightCookieLayer& layer = *state.layers[index];
+            layer.source = sources.get(layer.texture, [&](const TextureData&) { return ++uploads; });
+            layer.copied = true;
+        }
+        most = (std::max)(most, sources.size());
+    };
+    for (std::uint8_t round = 1; round <= 100; ++round) {
+        // Two regions of one source take two layers and one upload.
+        const StoredTexture texture = image(round);
+        handle_at(engine.light_cookies, first).texture = texture;
+        handle_at(engine.light_cookies, second).texture = texture;
+        handle_at(engine.light_cookies, second).uv_rect = {0, 0, 0.5, 0.5};
+        frame();
+        frame();
+    }
+    std::printf("uploads %d, most held %s\\n", uploads, most <= 2 ? "bounded" : "unbounded");
+}
+`,
+        );
+        assert.equal(output.trim(), "uploads 100, most held bounded");
+    },
+);
+
+test(
     "light cookies refuse what the pin refuses",
     { skip: !nativeTools },
     () => {

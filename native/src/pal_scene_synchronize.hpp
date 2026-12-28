@@ -246,7 +246,6 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         }
     };
     std::unordered_set<VisitedMaterialKey, VisitedMaterialKeyHash> visited_materials;
-    static const TextureData empty_texture{};
     const auto collect_material = [&](const MaterialRecord* material,
                                       upstream::RenderMaterialKind kind) {
         if (!material)
@@ -255,13 +254,10 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
             return;
         const bool standard = kind == upstream::RenderMaterialKind::standard;
         if (standard || kind == upstream::RenderMaterialKind::pbr)
-            for (const auto& slot : upstream::material_texture_slots)
-                if (slot.slot != upstream::material_texture_no_slot) {
-                    const auto* data = material_slot_texture(*material, slot.source, standard);
-                    const TextureData& image_data = data ? *data : empty_texture;
-                    add(image_data, material_slot_srgb(data, slot.fallback, material, standard),
-                        material_slot_fallback(slot.fallback, material, standard));
-                }
+            for_each_material_texture(material, standard,
+                                      [&](const ComposedMaterialTexture& texture) {
+                                          add(texture.image(), texture.srgb, texture.fallback);
+                                      });
         if (material->node_material) {
             for (const auto& texture : material->shader_textures)
                 add(texture.data, texture.data.srgb, {255, 255, 255, 255});

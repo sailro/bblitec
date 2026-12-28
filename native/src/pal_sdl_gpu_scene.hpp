@@ -443,9 +443,8 @@ struct GpuMeshResources {
     SDL_GPUSampler* parallax_height_sampler = nullptr;
 #endif
     // A shader material's own sampler slots, bound as fragment samplers
-    // 0..n in the order its `samplers` option declared them. Empty for
-    // every other material family.
-    std::vector<SDL_GPUTextureSamplerBinding> shader_textures;
+    // 0..n in the order its `samplers` option declared them, or a node
+    // graph's images. Shared per material; null for every other family.
     SharedShaderMaterialTextures* shared_shader_textures = nullptr;
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     // The textures this mesh's material plugins bound, in the order the
@@ -550,10 +549,12 @@ struct SharedComposedMaterialTextures : SdlSampledTextures {
     std::size_t users = 0;
 };
 
-[[nodiscard]] inline const std::vector<SDL_GPUTextureSamplerBinding>&
+/** The caller-owned textures of a mesh's shader or node material; none for other families. */
+[[nodiscard]] inline std::span<const SDL_GPUTextureSamplerBinding>
 mesh_shader_textures(const GpuMesh& mesh) {
-    return mesh.shared_shader_textures ? mesh.shared_shader_textures->bindings
-                                       : mesh.shader_textures;
+    if (!mesh.shared_shader_textures)
+        return {};
+    return mesh.shared_shader_textures->bindings;
 }
 
 /**
@@ -1175,12 +1176,9 @@ struct PinnedResource {
 /**
  * One stage's composed shadow rows, parallel to its `.slots` lists.
  *
- * This backend binds by NAME, so a receiving draw used to walk the
- * variant's reflected rows per binding name per stage -- ~100 string
- * compares a frame on scene 22, growing as bindings x shadow-lights x
- * receiving draws. The rows and the slot name list are both fixed per
- * variant, so each list here is resolved once beside the slot cache and
- * per-draw resolution becomes an index: entry i answers for slot i, null
+ * This backend binds by NAME. The rows and the slot name list are both
+ * fixed per variant, so each list here is resolved once beside the slot
+ * cache and per-draw resolution is an index: entry i answers for slot i, null
  * where that slot is not a shadow binding. `texture_samplers` carries the
  * sampler row declared beside each map row's light, resolved with it so
  * the draw keeps only the comparison-versus-filtering choice.
@@ -1227,7 +1225,7 @@ struct GpuState : SdlGpuDevice {
                 SDL_ReleaseGPUBuffer(device, grid);
         }
     };
-    std::unordered_map<const LocalCubemapRecord*, std::unique_ptr<LocalCubemap>> local_cubemaps;
+    std::vector<std::unique_ptr<LocalCubemap>> local_cubemaps;
 #endif
 #if BBLITE_HAS_TEXT
     std::unique_ptr<SdlTextRenderer> text;
@@ -1716,7 +1714,8 @@ struct GpuState : SdlGpuDevice {
     std::uint64_t billboard_renderable_version = 0;
 #endif
 #if BBLITE_HAS_SPLATS
-    std::vector<SplatPass> splat_passes;
+    SdlSplatPipelines splat_pipelines;
+    SplatScenes<SplatPass> splats;
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
     /** Lowered renderables drawn in the scene's own pass and each task's (pal_external_renderables.hpp). */
@@ -1946,19 +1945,6 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
         a2c, state.pipeline_cache_mutex.get(), effective_no_discard);
 }
 
-#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
-    BBLITE_DEPTH_RESOLVE_TASK || BBLITE_RENDERER_VOLUMETRIC_FOG
-/**
- * A single-sample fullscreen triangle, the pin's utility passes: into one colour target of
- * `format`, or with `depth` into a depth target of `format` alone, written under `always`.
- */
-SDL_GPUGraphicsPipeline* create_fullscreen_pipeline(SDL_GPUDevice* device,
-                                                    const PinnedStage& vertex,
-                                                    const PinnedStage& fragment,
-                                                    SDL_GPUTextureFormat format, const char* label,
-                                                    bool depth = false);
-#endif
-
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION
 /**
  * One grab pass (`blitToTransmission`, the depth grab's resolve): the
@@ -2133,8 +2119,7 @@ shadow_sampler_row_for(std::span<const upstream::PinnedShadowBinding> rows, std:
  * resolved with it -- SDL_GPU binds a texture and its sampler as one pair,
  * and which sampler a map takes is the paired row's to say: a PCF map's
  * companion is declared `sampler_comparison`, an ESM map's a plain
- * `sampler`. A map row with no sampler row beside it fails here by name,
- * the same refusal the draw path used to make.
+ * `sampler`. A map row with no sampler row beside it fails here by name.
  */
 PinnedStageShadowRows
 resolve_stage_shadow_rows(const PinnedStageSlots& slots,
@@ -2227,10 +2212,8 @@ const GpuState::EsmBlur* esm_caster_params_for(const GpuState& state, const Engi
  * `createShadowRenderTarget` is the pin's ONE exception to this port's
  * depth convention, and it moves three things at once: the compare, the
  * sample count and the attachment format. A caster is drawn through
- * whichever family its own material belongs to, so a builder that answered
- * this for itself would be right only for the casters that family happens
- * to own -- which is how the PBR family came to draw its casters under the
- * main pass's reverse-Z state.
+ * whichever family its own material belongs to, so no family's builder
+ * answers this for itself.
  */
 [[maybe_unused]] void apply_pass_depth_state(SDL_GPUGraphicsPipelineCreateInfo& info,
                                              const GpuState& state, bool shadow_pass,
@@ -3330,9 +3313,9 @@ void ensure_pick_pipelines(GpuState& state);
  * after its clip position and the pick colour in place of the blended one.
  */
 void record_cloud_pick_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                            const GpuState& state, const Engine& engine, const SplatPass& splat,
-                            const CameraRecord& camera, std::uint32_t pick_id, double sample_x,
-                            double sample_y, double width, double height);
+                            const GpuState& state, const SplatPass& splat,
+                            const upstream::SplatUniforms& uniforms,
+                            const upstream::PickPointer& pointer, std::uint32_t pick_id);
 #endif
 #endif
 
@@ -3358,6 +3341,13 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
                                BillboardPickContributor& billboard_pick
 #endif
 );
+#endif
+
+#if BBLITE_HAS_SPLATS
+/** Builds the pass of a cloud its scene has none for yet. */
+inline auto splat_pass_builder(GpuState& state, Engine& engine) {
+    return [&](SplatMeshHandle handle) { return create_splat_pass(state.device, engine, handle); };
+}
 #endif
 
 } // namespace bbl::pal

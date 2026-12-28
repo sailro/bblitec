@@ -113,6 +113,43 @@ bbl::js::Promise<bbl::js::PromiseVoid> checks(bbl::pal::EventLoop& loop, bool& d
     assert(!engine->storage_buffers[buffer.value].gpu->readback_state->pending);
     assert(co_await rejected(bbl::read_gpu_storage_buffer(buffer), "not a live registered"));
     bbl::dispose_storage_buffer(*engine, readonly);
+    // A disposed buffer's slot serves the next one; its own handle stays the disposed buffer's.
+    const auto refusal = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::exception& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const auto records = engine->storage_buffers.size();
+    const std::string disposed =
+        refusal([&] { engine->assert_storage_buffer_handle(*engine, readonly); });
+    assert(!disposed.empty());
+    for (int round = 0; round < 50; ++round) {
+        const auto next_buffer = bbl::create_gpu_storage_buffer(engine, {8, true, {}}, options);
+        engine->assert_storage_buffer_handle(*engine, next_buffer);
+        bbl::update_storage_buffer(*engine, next_buffer, std::vector<std::uint32_t>{7}, 4);
+        for (const auto& stale : {buffer, readonly})
+            if (stale.value == next_buffer.value) {
+                assert(!(stale == next_buffer));
+                assert(refusal([&] { engine->assert_storage_buffer_handle(*engine, stale); }) ==
+                       disposed);
+                assert(!refusal([&] {
+                            bbl::update_storage_buffer(*engine, stale,
+                                                       std::vector<std::uint32_t>{7}, 0);
+                        }).empty());
+                bbl::dispose_storage_buffer(*engine, stale);
+                assert(bbl::storage_buffer_record(*engine, stale).disposed &&
+                       !bbl::storage_buffer_record(*engine, next_buffer).disposed);
+            }
+        bbl::dispose_storage_buffer(*engine, next_buffer);
+    }
+    assert(engine->storage_buffers.size() == records);
+    // The engine's disposal reaches a buffer in a reused slot.
+    const auto last = bbl::create_gpu_storage_buffer(engine, {8, true, {}}, options);
+    engine->dispose_storage_buffers(*engine);
+    assert(bbl::storage_buffer_record(*engine, last).disposed);
     done = true;
     loop.close();
     co_return bbl::js::PromiseVoid{};

@@ -950,8 +950,7 @@ void set_shader_storage_buffer(
     std::uint32_t slot,
     StorageBufferHandle buffer) {
     MaterialRecord& record = shader_material(engine, material);
-    if (buffer.value >= engine.storage_buffers.size() ||
-        ${recordAt("engine.storage_buffers", "buffer")}.disposed) {
+    if (storage_buffer_record(engine, buffer).disposed) {
         throw std::runtime_error("Invalid shader storage buffer.");
     }
     const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::storage_buffers, slot);

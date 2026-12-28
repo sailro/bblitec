@@ -126,8 +126,8 @@ const DawnSsaoProgram& ssao_program(DawnState& state, DawnSsaoState& ssao, std::
         for (const std::string_view format : info.targets)
             formats.push_back(dawn_named_texture_format(format));
         program.render = create_dawn_fullscreen_pipeline(
-            ssao.device, program.pipeline_layout, module, info.vertex_entry, info.entry, constants,
-            formats, "SSAO render pipeline");
+            ssao.device, program.pipeline_layout, {module, info.vertex_entry}, {module, info.entry},
+            formats, "SSAO render pipeline", {.constants = constants});
     }
     slot = std::move(program);
     return *slot;

@@ -11,7 +11,7 @@
 
 #include "pal_gpu_volumetric_fog.hpp"
 #include "pal_sdl_gpu_compute_pipeline.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -96,31 +96,10 @@ SdlFogCompositeProgram build_sdl_fog_composite(SDL_GPUDevice* device, const std:
     auto vs = load_shader(device, vstem, SDL_GPU_SHADERSTAGE_VERTEX, vertex_slots);
     auto fs = load_shader(device, fstem, SDL_GPU_SHADERSTAGE_FRAGMENT, prog.fragment_slots);
 
-    SDL_GPUColorTargetDescription target{};
-    target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-    target.blend_state.enable_blend = true;
-    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
-    target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                                          SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
-
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vs.get();
-    info.fragment_shader = fs.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = sample_count;
-    info.target_info.color_target_descriptions = &target;
-    info.target_info.num_color_targets = 1;
-    prog.pipeline = OwnedSdlPipeline{SDL_CreateGPUGraphicsPipeline(device, &info), {device}};
-    if (!prog.pipeline) {
-        gpu_error("SDL_CreateGPUGraphicsPipeline volumetric-fog-composite");
-    }
+    const SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    prog.pipeline = create_sdl_fullscreen_pipeline(
+        device, vs, fs, {&format, 1}, "SDL_CreateGPUGraphicsPipeline volumetric-fog-composite",
+        {.samples = sample_count, .blend = blend_state_from(fog_composite_blend)});
     return prog;
 }
 
@@ -836,35 +815,14 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
             continue;
 
         SdlVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
-        const std::uint32_t tile_size =
-            (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.tile_size)));
-        const std::uint32_t grid_w = (target_w + tile_size - 1u) / tile_size;
-        const std::uint32_t grid_h = (target_h + tile_size - 1u) / tile_size;
-        const std::uint32_t grid_d =
-            (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.depth_slices)));
-
-        if (inst.injected.width != grid_w || inst.injected.height != grid_h ||
-            inst.injected.depth != grid_d) {
-            inst.injected = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                  "SDL_CreateGPUTexture fog-injection");
-            inst.integrated = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                    "SDL_CreateGPUTexture fog-integrated");
-            if (fog.temporal_reprojection) {
-                inst.history_a = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                       "SDL_CreateGPUTexture fog-tmp-a");
-                inst.history_b = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                       "SDL_CreateGPUTexture fog-tmp-b");
-                inst.cpu.temporal.reset();
-            }
-            inst.cpu.temporal_reset = true;
-            inst.cpu.params_initialized = false;
-        }
+        const VolumetricFogGrid grid = volumetric_fog_grid_extent(fog, target_w, target_h);
+        size_fog_volumes(inst, fog, grid, [&](const char* label) {
+            return create_sdl_3d_rgba16f(state.device, grid.width, grid.height, grid.depth, label);
+        });
 
         // Upload volume masks ahead of the fog's first frame; that frame commits its
         // volumes block whether or not it uploads a mask.
         if (fog.volumes_enabled && fog.volume_mask_count > 0 && !inst.cpu.volumes_initialized) {
-            if (inst.volume_masks.size() < fog.volume_mask_count)
-                inst.volume_masks.resize(fog.volume_mask_count);
             sync_volumetric_fog_volume_masks(
                 inst.cpu, fog, engine, [&](std::size_t idx, const PixelsTexture& tex) {
                     inst.volume_masks[idx] =

@@ -9,6 +9,7 @@
 
 #if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_VOLUMETRIC_FOG
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 #include "pal_gpu_volumetric_fog.hpp"
 
@@ -67,13 +68,7 @@ DawnFogVolume3D create_3d_rgba16f(DawnState& state, std::uint32_t width, std::ui
 
 DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std::string& stem,
                                                      const char* label,
-                                                     const char* entry_point = "main",
-                                                     bool* out_has_light_cookies = nullptr) {
-    if (out_has_light_cookies) {
-        const auto bytes = read_binary_file(gpu_shader_path(stem + ".native.wgsl"));
-        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        *out_has_light_cookies = text.find("lightCookies") != std::string_view::npos;
-    }
+                                                     const char* entry_point = "main") {
     DawnShaderModule mod{load_wgsl_module(state, stem)};
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.label = string_view(label);
@@ -88,39 +83,12 @@ DawnOwnedComputePipeline create_fog_compute_pipeline(DawnState& state, const std
 
 DawnRenderPipeline create_fog_composite_pipeline(DawnState& state, const std::string& stem,
                                                  std::uint32_t samples) {
-    DawnShaderModule mod{load_wgsl_module(state, stem)};
-    WGPUBlendState blend{};
-    blend.color.srcFactor = WGPUBlendFactor_One;
-    blend.color.dstFactor = WGPUBlendFactor_SrcAlpha;
-    blend.color.operation = WGPUBlendOperation_Add;
-    blend.alpha.srcFactor = WGPUBlendFactor_Zero;
-    blend.alpha.dstFactor = WGPUBlendFactor_One;
-    blend.alpha.operation = WGPUBlendOperation_Add;
-
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = WGPUTextureFormat_RGBA16Float;
-    target.blend = &blend;
-    target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = mod;
-    frag.entryPoint = string_view("fs");
-    frag.targetCount = 1;
-    frag.targets = &target;
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.label = string_view("volumetric-fog-composite");
-    desc.vertex.module = mod;
-    desc.vertex.entryPoint = string_view("vs");
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.multisample.count = (std::max)(1u, samples);
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &frag;
-    DawnRenderPipeline pipe{wgpuDeviceCreateRenderPipeline(state.device, &desc)};
-    if (!pipe) {
-        dawn_error("wgpuDeviceCreateRenderPipeline volumetric-fog-composite");
-    }
-    return pipe;
+    const DawnShaderModule module{load_wgsl_module(state, stem)};
+    const WGPUTextureFormat format = WGPUTextureFormat_RGBA16Float;
+    return create_dawn_fullscreen_pipeline(
+        state.device, nullptr, {module, "vs"}, {module, "fs"}, {&format, 1},
+        "volumetric-fog-composite",
+        {.samples = samples, .blend = blend_state_from(fog_composite_blend)});
 }
 
 struct DawnVolumetricFogInstance {
@@ -289,11 +257,16 @@ DawnVolumetricFogInstance& ensure_fog_instance(DawnState& state, VolumetricFogHa
     DawnVolumetricFogInstance& inst = vfs.instances[handle.value];
     if (inst.program_id != fog.program_id) {
         const std::string prefix = "volumetric-fog-" + std::to_string(fog.program_id);
-        inst.inject_pipeline = create_fog_compute_pipeline(
-            state, prefix + "-inject.comp", "fog-inject", "main", &inst.inject_has_light_cookies);
+        inst.inject_pipeline =
+            create_fog_compute_pipeline(state, prefix + "-inject.comp", "fog-inject");
         inst.integrate_pipeline =
-            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate", "main",
-                                        &inst.integrate_has_light_cookies);
+            create_fog_compute_pipeline(state, prefix + "-integrate.comp", "fog-integrate");
+#if BBLITE_LIGHT_COOKIES
+        inst.inject_has_light_cookies =
+            dawn_compute_stage_binds(prefix + "-inject.comp", "lightCookies");
+        inst.integrate_has_light_cookies =
+            dawn_compute_stage_binds(prefix + "-integrate.comp", "lightCookies");
+#endif
         inst.composite_pipeline.reset();
         inst.composite_samples = 0;
         if (fog.temporal_reprojection) {
@@ -412,17 +385,9 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
             if (cam && state.surface_width > 0 && state.surface_height > 0) {
                 const VolumetricFogGrid grid =
                     make_volumetric_fog_grid(fog, *cam, state.surface_width, state.surface_height);
-                inst.injected =
-                    create_3d_rgba16f(state, grid.width, grid.height, grid.depth, "fog-injection");
-                inst.integrated =
-                    create_3d_rgba16f(state, grid.width, grid.height, grid.depth, "fog-integrated");
-                if (fog.temporal_reprojection) {
-                    inst.history_a = create_3d_rgba16f(state, grid.width, grid.height, grid.depth,
-                                                       "fog-temporal-a");
-                    inst.history_b = create_3d_rgba16f(state, grid.width, grid.height, grid.depth,
-                                                       "fog-temporal-b");
-                    inst.cpu.temporal.reset();
-                }
+                size_fog_volumes(inst, fog, grid, [&](const char* label) {
+                    return create_3d_rgba16f(state, grid.width, grid.height, grid.depth, label);
+                });
             }
         }
         if (inst.integrated.view && inst.params_buffer && inst.transfer_control_buffer) {

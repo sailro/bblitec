@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { textureOwnershipCpp } from "./compute-texture-lowerer.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -331,7 +330,7 @@ export function lowerProceduralSkyLoader(
                             `${indent}state->gpu=co_await create_procedural_sky_gpu(state->engine,${descriptorCpp});`,
                             `${indent}state->texture=state->gpu->texture;`,
                             `${indent}state->parameter_buffer=state->gpu->parameter_buffer;`,
-                            `${indent}state->texture_source=procedural_sky_texture_source(state->engine->offscreen_run,state->texture,sky_acquire_gpu_texture_source,sky_release_gpu_texture_source);`,
+                            `${indent}state->texture_source=procedural_sky_texture_source(state->engine->offscreen_run,state->texture,acquire_gpu_texture_source,release_gpu_texture_source);`,
                             // Native validation adds an await inside the pin's synchronous
                             // allocation block. Re-enter its source guard after retaining all
                             // completed resources, so cancellation can dispose them safely.
@@ -413,7 +412,7 @@ export function lowerProceduralSkyLoader(
                                       `${indent}state->texture_lease=std::make_shared<GpuTextureLease>(state->texture_source);`,
                                   ]
                                 : [
-                                      `${indent}state->brdf_source=procedural_sky_texture_source(state->engine->offscreen_run,std::make_shared<ProceduralSkyBrdfAllocation>(state->brdf),sky_acquire_gpu_texture_source,sky_release_gpu_texture_source);`,
+                                      `${indent}state->brdf_source=procedural_sky_texture_source(state->engine->offscreen_run,std::make_shared<ProceduralSkyBrdfAllocation>(state->brdf),acquire_gpu_texture_source,release_gpu_texture_source);`,
                                       `${indent}state->brdf_lease=std::make_shared<GpuTextureLease>(state->brdf_source);`,
                                   ];
                         }
@@ -644,9 +643,9 @@ export function lowerProceduralSkyLoader(
         symbolName: "loadProceduralSkyEnvironment",
         header: "",
         source: `#include <bblite/pal_procedural_sky_environment.hpp>
+#include <bblite/upstream/texture_ownership.hpp>
 namespace bbl {
 ${descriptorSource}
-${textureOwnershipCpp(context, "sky_")}
 ${lowerBrdfImage(context)}
 // ${context.provenance(proceduralSkyModule, "loadProceduralSkyEnvironment")}
 js::Promise<std::shared_ptr<ProceduralSkyEnvironment>> load_procedural_sky_environment(Scene scene,ProceduralSkyOptions options,std::string brdf_path) {

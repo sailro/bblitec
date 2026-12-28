@@ -11,7 +11,7 @@
 
 #include "pal_gpu_ssr.hpp"
 #include "pal_sdl_gpu_compute_pipeline.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -72,7 +72,7 @@ struct SdlSsrTaskEntry {
     OwnedSdlTexture reduced{};
     std::uint32_t reduced_width = 0;
     std::uint32_t reduced_height = 0;
-    bool disabled_cleared = false;
+    SsrDisabledClear disabled_clear{};
 };
 
 SdlSsrProgram build_ssr_program(SDL_GPUDevice* device, const std::string& vertex_stem,
@@ -898,7 +898,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
     const GpuRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
     if (!opts.enabled) {
-        if (!entry.disabled_cleared) {
+        if (entry.disabled_clear.takes(output.allocation)) {
             const auto timed = sdl_timed_pass(command, timing_sequence.pass());
             SDL_GPUColorTargetInfo clear_color{};
             clear_color.texture = output.color;
@@ -907,13 +907,12 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             clear_color.store_op = SDL_GPU_STOREOP_STORE;
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &clear_color, 1, nullptr)};
             pass.end();
-            entry.disabled_cleared = true;
         } else {
             timing_sequence.passless();
         }
         return;
     }
-    entry.disabled_cleared = false;
+    entry.disabled_clear.cleared.reset();
     const auto timed = sdl_timed_pass(command, timing_sequence.pass());
 
     if (opts.depth_pyramid.value >= ssr.pyramids.size() ||

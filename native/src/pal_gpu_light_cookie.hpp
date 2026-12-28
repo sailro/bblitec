@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -101,6 +102,8 @@ struct LightCookieLayer {
     bool invert_y = false;
     bool used = false;
     bool copied = false;
+    /** Its entry of `LightCookieSources`, kept for the copies a larger array asks for. */
+    std::shared_ptr<const void> source{};
 };
 
 struct LightCookieUpdateResult {
@@ -198,7 +201,8 @@ struct LightCookieCpuState {
                                                 entry.gamma(),
                                                 stored_texture_invert_y(entry.cookie->texture),
                                                 true,
-                                                false};
+                                                false,
+                                                {}};
                 entry.layer = free;
             }
             assignment.push_back({entry.handle, entry.light, *entry.layer});
@@ -286,6 +290,35 @@ private:
     data.bytes = SharedTextureBytes::Storage(solid->texel.begin(), solid->texel.end());
     return data;
 }
+
+/**
+ * The stored cookie sources a device holds uploaded, one per source however many
+ * layers sample it. An entry lives as long as its layers' `source`.
+ */
+template <class Source> class LightCookieSources {
+public:
+    /** `texture`'s upload, made by `upload(pixels)` when no layer holds one. */
+    template <class Upload>
+    std::shared_ptr<const Source> get(const StoredTexture& texture, Upload&& upload) {
+        std::erase_if(entries_, [](const Entry& entry) { return entry.uploaded.expired(); });
+        for (const Entry& entry : entries_)
+            if (stored_texture_same_source(entry.texture, texture))
+                return entry.uploaded.lock();
+        const auto uploaded =
+            std::make_shared<const Source>(upload(light_cookie_source_pixels(texture)));
+        entries_.push_back({texture, uploaded});
+        return uploaded;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+
+private:
+    struct Entry {
+        StoredTexture texture{};
+        std::weak_ptr<const Source> uploaded{};
+    };
+    std::vector<Entry> entries_{};
+};
 
 /** The render target a cookie samples, for a source that is one. */
 [[nodiscard]] inline std::optional<RenderTargetHandle>

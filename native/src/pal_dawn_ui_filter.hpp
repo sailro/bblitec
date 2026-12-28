@@ -97,20 +97,11 @@ struct UiFilterDawnResources {
             return;
         DawnShaderModule vertex{load_wgsl_module(device, "ui-filter.vert")};
         DawnShaderModule fragment{load_wgsl_module(device, "ui-filter.frag")};
-        WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.vertex.module = vertex;
-        descriptor.vertex.entryPoint = string_view("mainVertex");
-        descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-        target.format = WGPUTextureFormat_RGBA16Float;
-        WGPUFragmentState stage = WGPU_FRAGMENT_STATE_INIT;
-        stage.module = fragment;
-        stage.entryPoint = string_view("mainFragment");
-        stage.targetCount = 1;
-        stage.targets = &target;
-        descriptor.fragment = &stage;
-        pipeline = require_dawn_resource(wgpuDeviceCreateRenderPipeline(device, &descriptor),
-                                         "UI filter pipeline");
+        const WGPUTextureFormat format = WGPUTextureFormat_RGBA16Float;
+        pipeline = create_dawn_fullscreen_pipeline(device, nullptr, {vertex, "mainVertex"},
+                                                   {fragment, "mainFragment"}, {&format, 1},
+                                                   "UI filter pipeline")
+                       .release();
         texture_layout = wgpuRenderPipelineGetBindGroupLayout(pipeline, 2);
         uniform_layout = wgpuRenderPipelineGetBindGroupLayout(pipeline, 3);
     }

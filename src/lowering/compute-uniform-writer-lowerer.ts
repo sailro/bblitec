@@ -33,9 +33,9 @@ const writerFields: Record<string, string> = {
     _f32: "f32",
     _u32: "u32",
     _i32: "i32",
-    _dataView: "data_view",
-    _f16Scratch: "f16_scratch",
 };
+/** Read only by the opt-in f16 writer module, which no program reaches. */
+const f16WriterFields = ["_dataView", "_f16Scratch"];
 const functions: Record<
     string,
     { cpp: string; result: string; parameters: string }
@@ -54,7 +54,7 @@ const functions: Record<
         cpp: "make_uniform_writer",
         result: "std::shared_ptr<ComputeUniformWriter>",
         parameters:
-            "const std::shared_ptr<ComputeUniformArena>& arena,double slot,const std::shared_ptr<const ComputeUniformLayout>& layout,std::optional<js::DataView> f16Scratch = {}",
+            "const std::shared_ptr<ComputeUniformArena>& arena,double slot,const std::shared_ptr<const ComputeUniformLayout>& layout",
     },
     createComputeUniformWriter: {
         cpp: "create_compute_uniform_writer",
@@ -155,21 +155,19 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
                 ),
         ),
     );
-    bindings.set("f16Scratch", {
-        cpp: "f16Scratch",
-        type: "opaque",
-        absentCpp: "!f16Scratch.has_value()",
-    });
-    bindings.set("_writeF16", {
-        cpp: "uniform_write_f16",
-        type: "opaque",
-        absentCpp: "!uniform_write_f16",
-    });
-    bindings.set("writer._f16Scratch", {
-        cpp: "writer->f16_scratch",
-        type: "opaque",
-        absentCpp: "!writer->f16_scratch.has_value()",
-    });
+    // `createComputeUniformF16Writer` alone supplies the scratch and installs
+    // the write, so an f16 field takes the pin's refusals.
+    for (const [key, absentValue] of [
+        ["f16Scratch", "undefined"],
+        ["_writeF16", "null"],
+        ["writer._f16Scratch", "undefined"],
+    ] as const)
+        bindings.set(key, {
+            cpp: key,
+            type: "opaque",
+            staticallyAbsent: true,
+            absentValue,
+        });
     bindings.set("writer.arena._destroyed", {
         cpp: "writer->arena->destroyed",
         type: "bool",
@@ -214,7 +212,6 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
         (args) => `compute_uniform_slot_offset(${args.join(", ")})`,
     );
     calls.set("Object.freeze", (args) => args[0]!);
-    calls.set("_writeF16", (args) => `uniform_write_f16(${args.join(", ")})`);
     return {
         bindings,
         calls,
@@ -236,7 +233,6 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
                     F32: "js::TypedArray<float>",
                     U32: "js::TypedArray<std::uint32_t>",
                     I32: "js::TypedArray<std::int32_t>",
-                    DV: "js::DataView",
                 };
                 const type = cpp[node.expression.text];
                 if (!type) return undefined;
@@ -258,12 +254,10 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
                 );
                 context.assertExpressionShape(
                     args[2]!,
-                    node.expression.text === "DV"
-                        ? "data.byteLength"
-                        : "data.byteLength / 4",
+                    "data.byteLength / 4",
                     "Uniform staging view length",
                 );
-                return `${type}(data.buffer(), ${node.expression.text === "DV" ? "data.byte_offset()" : "static_cast<double>(data.byte_offset())"}, ${node.expression.text === "DV" ? "data.byte_length()" : "static_cast<double>(data.byte_length()) / 4.0"})`;
+                return `${type}(data.buffer(), static_cast<double>(data.byte_offset()), static_cast<double>(data.byte_length()) / 4.0)`;
             }
             return undefined;
         },
@@ -343,7 +337,10 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
                         expression,
                         "Expected uniform writer descriptors.",
                     );
-                const expected = new Set(Object.keys(writerFields)),
+                const expected = new Set([
+                        ...Object.keys(writerFields),
+                        ...f16WriterFields,
+                    ]),
                     lines: string[] = [];
                 for (const property of expression.arguments[1].properties) {
                     if (
@@ -384,6 +381,7 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
                             property,
                             "Missing uniform descriptor value.",
                         );
+                    if (f16WriterFields.includes(key)) continue;
                     lines.push(
                         `${indent}writer->${writerFields[key]} = ${lowerer.expression(initializer)};`,
                     );
@@ -447,6 +445,6 @@ export function lowerComputeUniformWriter(
         modulePath: path,
         symbolName: "createComputeUniformWriter",
         header: "",
-        source: `#include <bblite/pal_compute_uniform_writer.hpp>\nnamespace bbl {\nstatic std::function<void(const std::shared_ptr<ComputeUniformWriter>&,double,double)> uniform_write_f16;\n${output.join("\n")}\n}\n`,
+        source: `#include <bblite/pal_compute_uniform_writer.hpp>\nnamespace bbl {\n${output.join("\n")}\n}\n`,
     };
 }

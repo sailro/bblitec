@@ -19,7 +19,7 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 namespace bbl::pal {
@@ -554,36 +554,16 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
     depth_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &target, 1, &depth_target)};
     const auto& pipelines = cluster_ids ? state.cluster_pipelines : state.id_pipelines;
-    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-    for (int sided_mode = 0; sided_mode < 2; ++sided_mode) {
-        std::uint32_t cluster_id_base = 1;
-        for (std::size_t mesh_index = 0;
-             mesh_index < state.meshes.size() && mesh_index < render_plan.size(); ++mesh_index) {
-            const GpuMesh& mesh = state.meshes[mesh_index];
-            const ClusterRange cluster = advance_cluster_range(mesh.index_count, cluster_id_base);
-            const std::uint32_t current_cluster_base = cluster.id_start;
-            const upstream::RenderItem& item = render_plan[mesh_index];
-            const MaterialRecord* material = handle_find(engine.materials, item.material);
-            const DiagnosticPipeline culling = diagnostic_pipeline(item);
-            if ((culling == DiagnosticPipeline::double_sided) != (sided_mode == 1))
-                continue;
-            if (pipelines[static_cast<std::size_t>(culling)] != bound_pipeline) {
-                bound_pipeline = pipelines[static_cast<std::size_t>(culling)];
-                SDL_BindGPUGraphicsPipeline(pass, bound_pipeline);
-            }
+    for_each_diagnostic_draw(
+        engine, state.meshes, render_plan, cluster_ids, [&](const DiagnosticDraw& draw) {
+            const GpuMesh& mesh = state.meshes[draw.mesh_index];
+            if (draw.bind)
+                SDL_BindGPUGraphicsPipeline(pass, pipelines[static_cast<std::size_t>(*draw.bind)]);
+            SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, draw.uniforms.data(),
+                                                       draw.uniforms.size());
 
-            const std::array<float, 4> alpha_options = diagnostic_alpha_options(item, material);
-            if (cluster_ids) {
-                const DiagnosticClusterUniforms uniforms =
-                    diagnostic_cluster_uniforms(current_cluster_base, alpha_options);
-                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &uniforms, sizeof(uniforms));
-            } else {
-                const DiagnosticIdUniforms uniforms = diagnostic_id_uniforms(
-                    static_cast<std::uint32_t>(mesh_index + 1), alpha_options);
-                SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, &uniforms, sizeof(uniforms));
-            }
-
-            push_mesh_stage_blocks(command, scene, engine, handle_at(engine.meshes, item.mesh));
+            push_mesh_stage_blocks(command, scene, engine,
+                                   handle_at(engine.meshes, draw.item.mesh));
             const SDL_GPUBufferBinding index_binding{mesh.indices, 0};
             const SDL_GPUTextureSamplerBinding texture_binding{
                 mesh.base_color,
@@ -598,13 +578,13 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
 #if BBLITE_GPU_DEFORMATION
 #if BBLITE_GPU_MORPH_STORAGE
             const std::array<SDL_GPUBuffer*, 3> storage{
-                diagnostic_bone_buffers[mesh_index],
+                diagnostic_bone_buffers[draw.mesh_index],
                 mesh.morph_deltas,
                 mesh.morph_weights,
             };
 #else
             const std::array<SDL_GPUBuffer*, 1> storage{
-                diagnostic_bone_buffers[mesh_index],
+                diagnostic_bone_buffers[draw.mesh_index],
             };
 #endif
             SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
@@ -615,46 +595,12 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
             encode_sdl_gpu_indexed_draw(pass, mesh.index_count,
                                         mesh.indirect_args ? 0u : mesh.instance_count(),
                                         mesh.indirect_args);
-        }
-    }
+        });
     pass.end();
     save_texture_png(state.device, command, color, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, width,
                      height, path);
     depth_owner.reset();
     color_owner.reset();
-}
-#endif
-
-#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
-    BBLITE_DEPTH_RESOLVE_TASK || BBLITE_RENDERER_VOLUMETRIC_FOG
-SDL_GPUGraphicsPipeline* create_fullscreen_pipeline(SDL_GPUDevice* device,
-                                                    const PinnedStage& vertex,
-                                                    const PinnedStage& fragment,
-                                                    SDL_GPUTextureFormat format, const char* label,
-                                                    bool depth) {
-    SDL_GPUColorTargetDescription target{};
-    target.format = format;
-    SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.fragment_shader = fragment.shader.get();
-    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    if (depth) {
-        info.depth_stencil_state.enable_depth_test = true;
-        info.depth_stencil_state.enable_depth_write = true;
-        info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-        info.target_info.has_depth_stencil_target = true;
-        info.target_info.depth_stencil_format = format;
-    } else {
-        info.target_info.color_target_descriptions = &target;
-        info.target_info.num_color_targets = 1;
-    }
-    SDL_GPUGraphicsPipeline* pipeline =
-        create_sdl_gpu_graphics_pipeline(device, vertex.shader, &info);
-    if (!pipeline)
-        gpu_error(label);
-    return pipeline;
 }
 #endif
 
@@ -688,10 +634,9 @@ OwnedSdlPipeline build_depth_resolve_pipeline(SDL_GPUDevice* device,
         load_pinned_stage(device, "depth-resolve.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
     // The pin's pipeline: no colour target, the target's depth written
     // under `always`.
-    return OwnedSdlPipeline{
-        create_fullscreen_pipeline(device, vertex, fragment, depth_format,
-                                   "SDL_CreateGPUGraphicsPipeline depth resolve", true),
-        {device}};
+    return create_sdl_fullscreen_pipeline(device, vertex.shader, fragment.shader, {},
+                                          "SDL_CreateGPUGraphicsPipeline depth resolve",
+                                          {.depth = depth_format});
 }
 
 void encode_depth_resolve(GpuState& state, const Engine& engine, SDL_GPUCommandBuffer* command,
@@ -737,10 +682,13 @@ namespace {
 /** A pinned utility module's single-sample pipeline, from its deployed stage pair. */
 SDL_GPUGraphicsPipeline* task_grab_pipeline(GpuState& state, const std::string& stem,
                                             SDL_GPUTextureFormat format, const char* label) {
-    return create_fullscreen_pipeline(
-        state.device, load_pinned_stage(state.device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX),
-        load_pinned_stage(state.device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT), format,
-        label);
+    const PinnedStage vertex =
+        load_pinned_stage(state.device, stem + ".vert", SDL_GPU_SHADERSTAGE_VERTEX);
+    const PinnedStage fragment =
+        load_pinned_stage(state.device, stem + ".frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    return create_sdl_fullscreen_pipeline(state.device, vertex.shader, fragment.shader,
+                                          {&format, 1}, label)
+        .release();
 }
 
 /** transmission-depth-grab.ts: the snapshot's nearest, clamped sampler. */

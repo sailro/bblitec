@@ -89,7 +89,7 @@ class NodeGpuCapture;
 #include <bblite/upstream/renderer_plan.hpp>
 #if BBLITE_HAS_SPLATS
 #include <bblite/js_data.hpp>
-#include <bblite/upstream/splat_sort.hpp>
+#include "pal_gpu_splats.hpp"
 #endif
 #if BBLITE_HAS_BILLBOARDS
 // The system UBO builder, the instance layout and the pinned quad the
@@ -1089,14 +1089,8 @@ inline void write_splat_list(JsonWriter& json, const Scene& scene, const Engine&
  * either mesh draw list. Capture it at that same boundary so a splat-only
  * scene reports the indexed instanced draw and the exact UBO its pass writes.
  */
-inline void
-write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine,
-                      // The frame's own factors, built once by the caller: the pin's splat
-                      // UBO stores the view and the projection separately.
-                      const std::array<float, 16>& view, const std::array<float, 16>& projection,
-                      // The eye a cloud carrying harmonics builds its view direction from.
-                      [[maybe_unused]] const std::array<float, 4>& camera_position, int width,
-                      int height) {
+inline void write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine,
+                                  const CameraRecord& camera, int width, int height) {
     for (const SplatMeshHandle handle : scene.splat_meshes) {
         if (handle.value >= engine.splat_meshes.size())
             continue;
@@ -1104,16 +1098,8 @@ write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine
         if (splat.vertex_count == 0)
             continue;
 
-        upstream::SplatUniforms uniforms;
-        upstream::write_splat_uniforms(uniforms, upstream::build_splat_world(splat), view,
-                                       projection, static_cast<double>(width),
-                                       static_cast<double>(height), splat.texture_width,
-                                       splat.texture_height
-#if BBLITE_SPLAT_SH
-                                       ,
-                                       camera_position
-#endif
-        );
+        const upstream::SplatUniforms uniforms = splat_uniforms(
+            scene, engine, camera, splat, static_cast<double>(width), static_cast<double>(height));
 
         json.begin_object();
         json.field("stage", "transparent");
@@ -1939,8 +1925,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     write_draw_list(json, "transparent", render_plan.draw_lists.transparent, scene, engine,
                     view_projection, frame_pass_matrices);
 #if BBLITE_HAS_SPLATS
-    write_splat_draw_list(json, scene, engine, frame_view, frame_projection, frame_camera_position,
-                          width, height);
+    write_splat_draw_list(json, scene, engine, camera, width, height);
 #endif
 #if BBLITE_HAS_BILLBOARDS
     write_billboard_draw_list(json, scene, engine, camera, view_projection);

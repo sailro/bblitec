@@ -147,6 +147,59 @@ std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data
     }
     return half_pixels;
 }
+
+namespace {
+
+/** `texels` as `extent` squared RGBA16F texels, or nothing when it is not that. */
+std::optional<std::span<const std::uint8_t>> square_half_texels(const TextureData& texels,
+                                                                std::uint32_t extent) {
+    const std::span<const std::uint8_t> bytes{texels.bytes.data(), texels.bytes.size()};
+    if (extent == 0 || bytes.size() != static_cast<std::size_t>(extent) * extent * 8)
+        return std::nullopt;
+    return bytes;
+}
+
+} // namespace
+
+std::span<const std::uint8_t> compiled_brdf_lut_texels(const EnvironmentState& environment) {
+    const auto texels = square_half_texels(environment.brdf_lut, environment.brdf_lut_width);
+    if (!texels)
+        throw std::runtime_error("Compiled BRDF LUT has invalid RGBA16F dimensions.");
+    return *texels;
+}
+
+std::span<const std::uint8_t> compiled_cube_face_texels(const TextureData& face,
+                                                        std::uint32_t extent) {
+    const auto texels = square_half_texels(face, extent);
+    if (!texels)
+        throw std::runtime_error("Compiled HDR cubemap face has an invalid size.");
+    return *texels;
+}
+
+std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* faces) {
+    std::array<DecodedImage, 6> images;
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        DecodedImage& image = images[index];
+        if (faces && !(*faces)[index].bytes.empty()) {
+            image = decode_image(std::span<const std::uint8_t>{(*faces)[index].bytes.data(),
+                                                               (*faces)[index].bytes.size()});
+        } else {
+            image.width = 1;
+            image.height = 1;
+            image.rgba = {0, 0, 0, 255};
+        }
+        if (image.width != images[0].width || image.height != images[0].height)
+            throw std::runtime_error("Cube texture faces must have matching dimensions.");
+    }
+    return images;
+}
+
+void require_dds_skybox(const EnvironmentState& environment) {
+    if (!environment.has_skybox || environment.skybox_width == 0 ||
+        environment.skybox_mip_count == 0 ||
+        environment.skybox_data_offset >= environment.skybox_texture.bytes.size())
+        throw std::runtime_error("DDS skybox metadata is incomplete.");
+}
 #endif
 
 bool environment_cube_present(const EnvironmentState& environment) {
@@ -1980,10 +2033,10 @@ void validate_pick_contributors([[maybe_unused]] const Engine& engine,
 #endif
 
 #if BBLITE_HAS_PICKING && BBLITE_HAS_SPLATS
-std::array<float, 3> encode_pick_id_to_color(std::uint32_t id) {
+std::array<float, 4> cloud_pick_color(std::uint32_t id) {
     const std::array<double, 3> color = upstream::encode_id_to_color(static_cast<double>(id));
     return {static_cast<float>(color[0]), static_cast<float>(color[1]),
-            static_cast<float>(color[2])};
+            static_cast<float>(color[2]), 0.0f};
 }
 #endif
 

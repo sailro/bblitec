@@ -286,37 +286,12 @@ dawn_render_target_texture(DawnState& state, const Engine& engine, RenderTargetH
 }
 
 namespace {
-/**
- * A pinned utility module's single-sample pipeline, one fullscreen triangle: into one colour
- * target of `format`, or with `depth` into a depth target of `format` alone, written under
- * `always`.
- */
-WGPURenderPipeline fullscreen_grab_pipeline(DawnState& state, const char* stem,
-                                            WGPUTextureFormat format, bool depth = false) {
-    DawnShaderModule module{load_wgsl_module(state, stem)};
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.vertex.module = module;
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = format;
-    WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-    depth_stencil.format = format;
-    depth_stencil.depthWriteEnabled = WGPUOptionalBool_True;
-    depth_stencil.depthCompare = WGPUCompareFunction_Always;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = module;
-    if (depth) {
-        descriptor.depthStencil = &depth_stencil;
-    } else {
-        fragment.targetCount = 1;
-        fragment.targets = &color_target;
-    }
-    descriptor.fragment = &fragment;
-    WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-    if (!pipeline)
-        dawn_error(depth ? "depth resolve pipeline creation failed."
-                         : "transmission grab pipeline creation failed.");
-    return pipeline;
+/** A pinned utility module's single-sample pipeline into one colour target of `format`. */
+DawnRenderPipeline fullscreen_grab_pipeline(DawnState& state, const char* stem,
+                                            WGPUTextureFormat format) {
+    const DawnShaderModule module{load_wgsl_module(state, stem)};
+    return create_dawn_fullscreen_pipeline(state.device, nullptr, {module}, {module}, {&format, 1},
+                                           stem);
 }
 
 /** The single-sample grab's bilinear source sampler (`getBilinearSampler`). */
@@ -372,9 +347,11 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
     if (cached == state.depth_resolve_pipelines.end()) {
         // The pin's pipeline: no colour target, the target's depth written
         // under `always`.
-        DawnRenderPipeline pipeline{
-            fullscreen_grab_pipeline(state, "depth-resolve.frag", target.depth_format, true)};
-        state.depth_resolve_pipelines.emplace_back(target.depth_format, std::move(pipeline));
+        const DawnShaderModule module{load_wgsl_module(state, "depth-resolve.frag")};
+        state.depth_resolve_pipelines.emplace_back(
+            target.depth_format, create_dawn_fullscreen_pipeline(
+                                     state.device, nullptr, {module}, {module}, {},
+                                     "depth resolve pipeline", {.depth = target.depth_format}));
         cached = std::prev(state.depth_resolve_pipelines.end());
     }
     // The source's depth aspect, as the pin's `createView({ aspect: "depth-only" })`.
@@ -401,10 +378,12 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
 
 void encode_transmission_grab(DawnState& state, WGPUCommandEncoder encoder) {
     if (!state.transmission_grab_pipeline)
-        state.transmission_grab_pipeline = fullscreen_grab_pipeline(
-            state,
-            state.multisampled() ? "transmission-grab.frag" : "transmission-grab-single.frag",
-            WGPUTextureFormat_RGBA16Float);
+        state.transmission_grab_pipeline =
+            fullscreen_grab_pipeline(state,
+                                     state.multisampled() ? "transmission-grab.frag"
+                                                          : "transmission-grab-single.frag",
+                                     WGPUTextureFormat_RGBA16Float)
+                .release();
     std::array<WGPUBindGroupEntry, 2> entries{};
     entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
     entries[0].binding = 0;
@@ -443,20 +422,10 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
     if (!pipeline) {
         module = load_wgsl_module(state,
                                   msaa ? "image-processing.frag" : "image-processing-single.frag");
-        WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.vertex.module = module;
-        descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-        color_target.format = state.surface_format;
-        WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-        fragment.module = module;
-        fragment.targetCount = 1;
-        fragment.targets = &color_target;
-        descriptor.fragment = &fragment;
-        pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!pipeline) {
-            dawn_error("image processing pipeline creation failed.");
-        }
+        pipeline =
+            create_dawn_fullscreen_pipeline(state.device, nullptr, {module}, {module},
+                                            {&state.surface_format, 1}, "image processing pipeline")
+                .release();
     }
     if (!state.image_processing_params) {
         state.image_processing_params = create_buffer(state, WGPUBufferUsage_Uniform, nullptr, 16);
@@ -539,7 +508,7 @@ void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
         const DawnShaderModule module{load_wgsl_module(state, "depth-copy.frag")};
         const WGPUTextureFormat format = WGPUTextureFormat_R32Float;
         state.depth_copy_pipeline =
-            create_dawn_fullscreen_pipeline(state.device, nullptr, module.get(), "vs", "fs", {},
+            create_dawn_fullscreen_pipeline(state.device, nullptr, {module, "vs"}, {module, "fs"},
                                             {&format, 1}, "depth copy pipeline")
                 .release();
     }
@@ -580,24 +549,10 @@ WGPURenderPipeline blit_pipeline_for(DawnState& state, WGPUTextureFormat format,
         state.blit_vertex_module = load_wgsl_module(state, "blit.vert");
         state.blit_fragment_module = load_wgsl_module(state, "blit.frag");
     }
-    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.vertex.module = state.blit_vertex_module;
-    descriptor.vertex.entryPoint = string_view("mainVertex");
-    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    descriptor.primitive.cullMode = WGPUCullMode_None;
-    descriptor.multisample.count = samples;
-    descriptor.multisample.mask = ~0u;
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = format;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = state.blit_fragment_module;
-    fragment.entryPoint = string_view("mainFragment");
-    fragment.targetCount = 1;
-    fragment.targets = &color_target;
-    descriptor.fragment = &fragment;
-    DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
-    if (!pipeline)
-        dawn_error("blit pipeline creation failed.");
+    DawnRenderPipeline pipeline = create_dawn_fullscreen_pipeline(
+        state.device, nullptr, {state.blit_vertex_module, "mainVertex"},
+        {state.blit_fragment_module, "mainFragment"}, {&format, 1}, "blit pipeline",
+        {.samples = samples});
     auto& slot = state.blit_pipelines[key];
     slot = pipeline.release();
     return slot;
@@ -726,45 +681,18 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
     pass_descriptor.colorAttachments = &color_attachment;
     pass_descriptor.depthStencilAttachment = &depth_attachment;
     DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
-    WGPURenderPipeline bound_pipeline = nullptr;
-    for (int sided_mode = 0; sided_mode < 2; ++sided_mode) {
-        std::uint32_t cluster_id_base = 1;
-        for (std::size_t mesh_index = 0;
-             mesh_index < state.meshes.size() && mesh_index < render_plan.size(); ++mesh_index) {
-            DawnMesh& mesh = state.meshes[mesh_index];
-            const ClusterRange cluster = advance_cluster_range(mesh.index_count, cluster_id_base);
-
-            const std::uint32_t current_cluster_base = cluster.id_start;
-            const upstream::RenderItem& item = render_plan[mesh_index];
-            const MaterialRecord* material = handle_find(engine.materials, item.material);
-            const DiagnosticPipeline culling = diagnostic_pipeline(item);
-            if ((culling == DiagnosticPipeline::double_sided) != (sided_mode == 1))
-                continue;
-            if (pipelines[static_cast<std::size_t>(culling)] != bound_pipeline) {
-                bound_pipeline = pipelines[static_cast<std::size_t>(culling)];
-                wgpuRenderPassEncoderSetPipeline(pass, bound_pipeline);
-            }
-
-            const std::array<float, 4> alpha_options = diagnostic_alpha_options(item, material);
-            WGPUBufferDescriptor uniform_descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
-            uniform_descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-            uniform_descriptor.size = 32;
-            DawnBuffer uniform_buffer{wgpuDeviceCreateBuffer(state.device, &uniform_descriptor)};
-            if (cluster_ids) {
-                const DiagnosticClusterUniforms uniforms =
-                    diagnostic_cluster_uniforms(current_cluster_base, alpha_options);
-                DawnGpuDevice{state.queue}.write_buffer(uniform_buffer, 0, &uniforms,
-                                                        sizeof(uniforms));
-            } else {
-                const DiagnosticIdUniforms uniforms = diagnostic_id_uniforms(
-                    static_cast<std::uint32_t>(mesh_index + 1), alpha_options);
-                DawnGpuDevice{state.queue}.write_buffer(uniform_buffer, 0, &uniforms,
-                                                        sizeof(uniforms));
-            }
+    for_each_diagnostic_draw(
+        engine, state.meshes, render_plan, cluster_ids, [&](const DiagnosticDraw& draw) {
+            DawnMesh& mesh = state.meshes[draw.mesh_index];
+            if (draw.bind)
+                wgpuRenderPassEncoderSetPipeline(pass,
+                                                 pipelines[static_cast<std::size_t>(*draw.bind)]);
+            DawnBuffer uniform_buffer{create_buffer(state, WGPUBufferUsage_Uniform,
+                                                    draw.uniforms.data(), draw.uniforms.size())};
             WGPUBindGroupEntry uniform_entry = WGPU_BIND_GROUP_ENTRY_INIT;
             uniform_entry.binding = 0;
             uniform_entry.buffer = uniform_buffer;
-            uniform_entry.size = 32;
+            uniform_entry.size = draw.uniforms.size();
             WGPUBindGroupDescriptor group_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             group_descriptor.layout = diagnostic_group_layout(state, 3);
             group_descriptor.entryCount = 1;
@@ -778,7 +706,7 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
             transient_buffers.push_back(std::move(uniform_buffer));
             transient_groups.push_back(std::move(uniform_group));
 #if BBLITE_GPU_DEFORMATION
-            const MeshRecord& record = handle_at(engine.meshes, item.mesh);
+            const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
             const std::array<float, 16> identity_bone{
                 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
                 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
@@ -838,8 +766,7 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
 #else
                                      1, nullptr);
 #endif
-        }
-    }
+        });
     wgpuRenderPassEncoderEnd(pass);
     pass.reset();
     DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};
