@@ -3058,6 +3058,8 @@ export class PinnedNumericLowerer {
      *    caller performs over the arm returned here.
      *  - A call the caller declared record-valued declares the record it
      *    returns (`const min = minGetter(i)`).
+     *  - A nullable record beside its default (`options.axis ?? X_AXIS`)
+     *    declares the record it yields.
      */
     private specializedDeclaration(
         declaration: ts.VariableDeclaration,
@@ -3106,6 +3108,24 @@ export class PinnedNumericLowerer {
         if (source && (isRecordType(source.type) || source.staticallyAbsent)) {
             this.bindLocal(name, source);
             return [];
+        }
+        if (
+            ts.isBinaryExpression(initializer) &&
+            initializer.operatorToken.kind ===
+                ts.SyntaxKind.QuestionQuestionToken
+        ) {
+            const optional = this.binding(unwrapExpression(initializer.left));
+            if (
+                optional?.nullish !== undefined &&
+                isRecordType(optional.type)
+            ) {
+                this.bindLocal(name, { cpp, type: optional.type });
+                return [
+                    `${indent}${isConst ? "const " : ""}` +
+                        `${RECORD_SHAPES.get(optional.type)!.storage} ${cpp} = ` +
+                        `${this.expression(initializer)};`,
+                ];
+            }
         }
         if (ts.isCallExpression(initializer)) {
             const shape = callShapeOf(this.scope.callShapes, initializer);

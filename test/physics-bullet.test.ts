@@ -87,6 +87,8 @@ test(
                 value: number,
             ): void;
         }
+        type Vector = { x: number; y: number; z: number };
+        type Anchor = [joint: object, ...vectors: number[][]];
         const pin = await importPinnedModuleWithExports<{
             PhysicsConstraintType: Record<string, number>;
             PhysicsConstraintAxis: Record<string, number>;
@@ -98,6 +100,13 @@ test(
                 options: { maxDistance?: number },
                 limits: Limit[],
             ): void;
+            createPhysicsConstraint(
+                world: object,
+                bodyA: object,
+                bodyB: object,
+                type: number,
+                options?: Record<string, Vector>,
+            ): object;
         }>("physics/havok.js", ["configureConstraintAxes"]);
         const names = [
             "LINEAR_X",
@@ -166,12 +175,85 @@ test(
                         "\n}",
                 );
             }
+        const vector = (value: readonly number[]) => `{${value.join(", ")}}`;
+        const anchorCases = [
+            {},
+            {
+                pivot_a: [0.5, -1, 2],
+                pivot_b: [0, 0.25, 0],
+                axis_a: [0, 1, 0],
+                axis_b: [0.6, 0, 0.8],
+            },
+            {
+                axis_b: [0, 0, 1],
+                perp_axis_a: [0, 0.6, 0.8],
+                perp_axis_b: [0, 1, 0],
+            },
+        ].map((options: Record<string, number[]>) => {
+            const anchors: Record<string, number[][]> = {};
+            pin.createPhysicsConstraint(
+                {
+                    _hknp: {
+                        ConstraintAxis: {},
+                        ConstraintAxisLimitMode: {},
+                        HP_Constraint_Create: () => [0, {}],
+                        HP_Constraint_SetParentBody: () => {},
+                        HP_Constraint_SetChildBody: () => {},
+                        HP_Constraint_SetAnchorInParent: (
+                            ...[, ...parent]: Anchor
+                        ) => {
+                            anchors.parent = parent;
+                        },
+                        HP_Constraint_SetAnchorInChild: (
+                            ...[, ...child]: Anchor
+                        ) => {
+                            anchors.child = child;
+                        },
+                        HP_Constraint_SetAxisMode: () => {},
+                        HP_Constraint_SetCollisionsEnabled: () => {},
+                        HP_Constraint_SetEnabled: () => {},
+                    },
+                },
+                {},
+                {},
+                pin.PhysicsConstraintType.HINGE!,
+                Object.fromEntries(
+                    Object.entries(options).map(([name, [x, y, z]]) => [
+                        name.replace(/_([a-z])/g, (_all, letter: string) =>
+                            letter.toUpperCase(),
+                        ),
+                        { x: x!, y: y!, z: z! },
+                    ]),
+                ),
+            );
+            const native = [
+                "pivot_a",
+                "pivot_b",
+                "axis_a",
+                "axis_b",
+                "perp_axis_a",
+                "perp_axis_b",
+            ]
+                .filter((name) => options[name])
+                .map((name) => `.${name} = Vec3d${vector(options[name]!)}`);
+            return `{
+    const auto joint = u::create_physics_constraint(source_handle, source_a, source_b, hinge_type, {${native.join(", ")}});
+    check_anchor(world.ownership->hinges.front().parent_anchor, {${anchors.parent!.map(vector).join(", ")}});
+    check_anchor(world.ownership->hinges.front().child_anchor, {${anchors.child!.map(vector).join(", ")}});
+    u::release_physics_constraint(source_handle, joint);
+}`;
+        });
         assert.match(
             runGeneratedPhysicsFixture(
                 tools!,
                 "physics-hinge",
                 ["physics:world", "physics:constraints"],
-                { files: { "constraint-axis-cases.inc": cases.join("\n") } },
+                {
+                    files: {
+                        "constraint-axis-cases.inc": cases.join("\n"),
+                        "constraint-anchor-cases.inc": anchorCases.join("\n"),
+                    },
+                },
             ),
             /physics-hinge: ok/,
         );

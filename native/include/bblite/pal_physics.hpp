@@ -108,10 +108,6 @@ struct PhysicsConstraintAxisLimit {
 using PhysicsConstraintAxes = std::array<PhysicsConstraintAxisLimit, 7>;
 void physics_constraint_release(PhysicsConstraintHandle constraint);
 #if BBLITE_HAS_PHYSICS_CONSTRAINTS
-PhysicsConstraintHandle
-physics_world_create_hinge(PhysicsWorldHandle world, PhysicsBodyHandle parent,
-                           PhysicsBodyHandle child, const PhysicsConstraintAnchor& parent_anchor,
-                           const PhysicsConstraintAnchor& child_anchor, bool collisions);
 PhysicsConstraintHandle physics_world_create_constraint(
     PhysicsWorldHandle world, PhysicsBodyHandle parent, PhysicsBodyHandle child,
     const PhysicsConstraintAnchor& parent_anchor, const PhysicsConstraintAnchor& child_anchor,
