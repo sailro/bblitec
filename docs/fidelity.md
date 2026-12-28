@@ -12,7 +12,7 @@ anything not listed here must match it.
 | Asserted element reads | An asserted number-array read past the end yields NaN for numeric consumers, truth tests and equality with a known number; other asserted reads throw (JS yields `undefined`) |
 | Records | Record types one value is stored as share one layout; copies only where unobservable |
 | Class instances as records | A class instance stored as an interface-typed element or field is a view bound to the instance; enumerating the view lists the interface's members |
-| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws |
+| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws; so does an indexed write that leaves a hole in a native array of numbers, strings, booleans, BigInts or containers. `new Array(n)` and a `length` increase fill the new slots of one with 0, `""`, `false`, `0n` or an empty one |
 | Strings/ICU | UTF-16 over WTF-8; `Intl.NumberFormat` formats through host ICU/CLDR |
 | Math | `Math.random` is deterministic |
 | Error | `stack` is undefined; `cause`/`errors` reads are unadmitted |
