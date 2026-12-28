@@ -815,35 +815,14 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
             continue;
 
         SdlVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
-        const std::uint32_t tile_size =
-            (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.tile_size)));
-        const std::uint32_t grid_w = (target_w + tile_size - 1u) / tile_size;
-        const std::uint32_t grid_h = (target_h + tile_size - 1u) / tile_size;
-        const std::uint32_t grid_d =
-            (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.depth_slices)));
-
-        if (inst.injected.width != grid_w || inst.injected.height != grid_h ||
-            inst.injected.depth != grid_d) {
-            inst.injected = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                  "SDL_CreateGPUTexture fog-injection");
-            inst.integrated = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                    "SDL_CreateGPUTexture fog-integrated");
-            if (fog.temporal_reprojection) {
-                inst.history_a = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                       "SDL_CreateGPUTexture fog-tmp-a");
-                inst.history_b = create_sdl_3d_rgba16f(state.device, grid_w, grid_h, grid_d,
-                                                       "SDL_CreateGPUTexture fog-tmp-b");
-                inst.cpu.temporal.reset();
-            }
-            inst.cpu.temporal_reset = true;
-            inst.cpu.params_initialized = false;
-        }
+        const VolumetricFogGrid grid = volumetric_fog_grid_extent(fog, target_w, target_h);
+        size_fog_volumes(inst, fog, grid, [&](const char* label) {
+            return create_sdl_3d_rgba16f(state.device, grid.width, grid.height, grid.depth, label);
+        });
 
         // Upload volume masks ahead of the fog's first frame; that frame commits its
         // volumes block whether or not it uploads a mask.
         if (fog.volumes_enabled && fog.volume_mask_count > 0 && !inst.cpu.volumes_initialized) {
-            if (inst.volume_masks.size() < fog.volume_mask_count)
-                inst.volume_masks.resize(fog.volume_mask_count);
             sync_volumetric_fog_volume_masks(
                 inst.cpu, fog, engine, [&](std::size_t idx, const PixelsTexture& tex) {
                     inst.volume_masks[idx] =

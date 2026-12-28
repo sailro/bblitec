@@ -89,10 +89,10 @@ struct VolumetricFogGrid {
 inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor::src_alpha,
                                                   BlendFactor::zero, BlendFactor::one};
 
-[[nodiscard]] inline VolumetricFogGrid make_volumetric_fog_grid(const VolumetricFogRecord& fog,
-                                                                const CameraRecord& camera,
-                                                                std::uint32_t target_width,
-                                                                std::uint32_t target_height) {
+/** The froxels a fog divides its target into: all of the grid that sizes its volumes. */
+[[nodiscard]] inline VolumetricFogGrid volumetric_fog_grid_extent(const VolumetricFogRecord& fog,
+                                                                  std::uint32_t target_width,
+                                                                  std::uint32_t target_height) {
     VolumetricFogGrid grid{};
     grid.target_width = (std::max)(1u, target_width);
     grid.target_height = (std::max)(1u, target_height);
@@ -100,6 +100,14 @@ inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor:
     grid.width = (grid.target_width + grid.tile_size - 1u) / grid.tile_size;
     grid.height = (grid.target_height + grid.tile_size - 1u) / grid.tile_size;
     grid.depth = (std::max)(1u, static_cast<std::uint32_t>(std::round(fog.depth_slices)));
+    return grid;
+}
+
+[[nodiscard]] inline VolumetricFogGrid make_volumetric_fog_grid(const VolumetricFogRecord& fog,
+                                                                const CameraRecord& camera,
+                                                                std::uint32_t target_width,
+                                                                std::uint32_t target_height) {
+    VolumetricFogGrid grid = volumetric_fog_grid_extent(fog, target_width, target_height);
     grid.near_depth = camera.near_plane;
     grid.far_depth = volumetric_fog_far_depth(fog, camera, grid.target_width, grid.target_height);
     grid.depth_mapping_kind = fog.depth_mapping_kind;

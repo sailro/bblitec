@@ -386,17 +386,9 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
             if (cam && state.surface_width > 0 && state.surface_height > 0) {
                 const VolumetricFogGrid grid =
                     make_volumetric_fog_grid(fog, *cam, state.surface_width, state.surface_height);
-                inst.injected =
-                    create_3d_rgba16f(state, grid.width, grid.height, grid.depth, "fog-injection");
-                inst.integrated =
-                    create_3d_rgba16f(state, grid.width, grid.height, grid.depth, "fog-integrated");
-                if (fog.temporal_reprojection) {
-                    inst.history_a = create_3d_rgba16f(state, grid.width, grid.height, grid.depth,
-                                                       "fog-temporal-a");
-                    inst.history_b = create_3d_rgba16f(state, grid.width, grid.height, grid.depth,
-                                                       "fog-temporal-b");
-                    inst.cpu.temporal.reset();
-                }
+                size_fog_volumes(inst, fog, grid, [&](const char* label) {
+                    return create_3d_rgba16f(state, grid.width, grid.height, grid.depth, label);
+                });
             }
         }
         if (inst.integrated.view && inst.params_buffer && inst.transfer_control_buffer) {
