@@ -8413,6 +8413,36 @@ test("a frame-graph task's options are read at run time, a depth pyramid's sourc
     );
 });
 
+test("a frame callback makes a mipmap task and a screen-space task, reached once at their sites", () => {
+    const { manifest } = compileIrSource(
+        engineProgram(
+            `    const camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const target = createRenderTarget({ lbl: "scene", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: engine });
+    canvas.addEventListener("click", () => {
+        const mips = createMipMappedRenderTarget({ lbl: "mips", format: "rgba16float", samples: 1, size: engine });
+        addTask(scene, createGenerateMipMapsTask({ targetTexture: mips }, engine, scene));
+        addTask(scene, createScreenSpaceContactShadowsPostProcessTask({ name: "contact", sourceTexture: target, camera, lightDirection: { x: 0, y: -1, z: 0 } }, engine, scene));
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    canvas.dataset.ready = "true";
+`,
+            {
+                imports: [
+                    "addTask",
+                    "createArcRotateCamera",
+                    "createGenerateMipMapsTask",
+                    "createMipMappedRenderTarget",
+                    "createRenderTarget",
+                    "createScreenSpaceContactShadowsPostProcessTask",
+                ],
+            },
+        ),
+        { fileName: "tasks-in-a-callback.ts" },
+    );
+    assert.equal(manifest.screenSpaceTasks.length, 1);
+});
+
 test("a GPU device's error listener is removed by its function, and its error scopes are statements or null promises", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`
