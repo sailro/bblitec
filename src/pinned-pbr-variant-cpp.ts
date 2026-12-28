@@ -40,6 +40,7 @@ import {
     wgslVector,
     type WgslTypeShape,
 } from "./wgsl-layout.js";
+import { shadowFilterSignatureCpp } from "./pinned-shadow-slots.js";
 import { pinnedLightModeCpp } from "./pinned-light-mode.js";
 import { pinnedSceneLayoutCpp } from "./pinned-scene-layout.js";
 import { pbrAlphaBlendFeatures } from "./lowering/render-bucket.js";
@@ -2225,6 +2226,8 @@ struct PbrVariantEntry {
 };
 
 ${cpp.table("PbrVariantEntry", "pbr_variants", variants.length, `${table.join("\n")}`)}
+
+${shadowFilterSignatureCpp(shadowFilterKeyed)}
 
 // The pin's own composition key, per composed variant.
 //
