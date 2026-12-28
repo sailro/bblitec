@@ -5530,7 +5530,15 @@ js::Array<T> native_sort_text(js::Array<T> values) {
     return values;
 }
 
-/** A dynamic array's `map` whose results native code holds, which are none for a hole. */
+namespace detail {
+/** `map` leaves a hole for each element its source has no more: a native result holds none. */
+inline void require_every_element_mapped(std::size_t mapped, std::size_t size) {
+    if (mapped != size)
+        throw Unsupported("A native array has no hole a `map` skips.");
+}
+} // namespace detail
+
+/** A dynamic array's `map` whose results native code holds. */
 template <typename F> auto native_map(const Value& array, F&& callback);
 
 template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
@@ -5540,6 +5548,7 @@ template <typename T, typename F> auto native_map(js::Array<T> values, F&& callb
         const T element = read_now(values[index]);
         mapped.push_back(callback(element, static_cast<double>(index)));
     }
+    detail::require_every_element_mapped(mapped.size(), size);
     return mapped;
 }
 
@@ -9929,14 +9938,13 @@ template <typename Fn>
 
 template <typename F> auto native_map(const Value& array, F&& callback) {
     const auto values = detail::list_view(array);
+    const auto size = values.size();
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
     detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
-        if (mapped.size() != index)
-            throw Unsupported("A native array has no hole a `map` skips.");
+        detail::require_every_element_mapped(mapped.size(), index);
         mapped.push_back(callback(element, static_cast<double>(index)));
     });
-    if (mapped.size() != values.size())
-        throw Unsupported("A native array has no hole a `map` skips.");
+    detail::require_every_element_mapped(mapped.size(), size);
     return mapped;
 }
 

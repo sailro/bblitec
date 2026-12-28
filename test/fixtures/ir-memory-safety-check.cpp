@@ -405,6 +405,27 @@ void check_held_environment_lifetime() {
     assert(dropped.expired());
 }
 
+/** A native array holds no hole, which `map` leaves for an element its callback removed. */
+void check_map_over_a_shortened_array() {
+    const js::RealmScope realm;
+    const js::Array<double> values{1.0, 2.0, 3.0};
+    bool refused = false;
+    try {
+        static_cast<void>(native_map(values, [&](double value, double) {
+            js::Array<double>(values).resize(2);
+            return value;
+        }));
+    } catch (const Unsupported&) {
+        refused = true;
+    }
+    assert(refused);
+    const auto grown = native_map(values, [&](double value, double) {
+        js::Array<double>(values).push_back(value);
+        return value;
+    });
+    assert(grown.size() == 2 && values.size() == 4);
+}
+
 struct LateScratch {
     int uses = 0;
 };
@@ -1033,6 +1054,7 @@ int main() {
     check_function_property_lifetime();
     check_held_environment_lifetime();
     check_scratch_made_during_teardown();
+    check_map_over_a_shortened_array();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
