@@ -1,96 +1,223 @@
 # Audit
 
-Scope: [pinned Babylon Lite](upstream/babylon-lite.json), `src/ir/` and `src/lowering/`, native PALs, generated C++, docs, CLI/tooling, and native/shipping builds. Open work lives in [TODO](TODO.md); single-owner documentation lives in [architecture](docs/architecture.md), [development](docs/development.md), [backends](docs/backends.md), and [status](docs/status.md).
+Open findings against the [pinned Babylon Lite](upstream/babylon-lite.json). A finding is deleted when its fix and its
+proof are merged; planned work that is not a defect lives in [TODO](TODO.md).
 
-## Assessment
+- **P1** wrong or silently dropped behaviour, memory unsafety, or a build that fails.
+- **P2** a second implementation of something that has an owner, or behaviour restated instead of lowered.
+- **P3** dead code, false text, small duplication.
 
-| Area | Owner & verification | Status |
+## Features and activation
+
+| Finding | Priority | What is wrong |
 | --- | --- | --- |
-| **Features & Babylon Lite ownership** | [architecture](docs/architecture.md#activation), [audit-features.test.ts](test/audit-features.test.ts), [audit-ft6.test.ts](test/audit-ft6.test.ts) | 9/9 (`FT-1`–`FT-9`) verified |
-| **Transpiler, IR & dead code** | [architecture](docs/architecture.md#compiler-srcir), [audit-lowering.test.ts](test/audit-lowering.test.ts) | 9/9 (`TR-1`–`TR-9`) verified |
-| **Native PAL & patches** | [backends](docs/backends.md), [manifest.json](native/patches/manifest.json), `npm run patches:check` | 9/9 (`NT-1`–`NT-9`) verified |
-| **Generated C++** | [architecture](docs/architecture.md#runtime-and-memory), [debugging](docs/debugging.md#memory) | 8/8 (`CPP-1`–`CPP-8`) verified |
-| **Documentation & TODO** | [README](README.md#documentation), [development](docs/development.md#validation), `npm run test:upstream` | 6/6 (`DOC-1`–`DOC-6`) verified |
-| **Tooling & CLI** | [development](docs/development.md#core-workflow), [package.json](package.json) | 8/8 (`TL-1`–`TL-8`) verified |
-| **Building & minimal builds** | [development](docs/development.md#native-builds), [audit-building.test.ts](test/audit-building.test.ts) | 9/9 (`BD-1`–`BD-9`) verified |
+| FEAT-1 | P1 | Runtime glTF materials with a normal, occlusion or emissive texture have no composed variant, because the composition tests feature names that do not exist |
+| FEAT-4 | P1 | `selectVariant` applies to every glTF that has the variant name, not to the selected container |
+| FEAT-5 | P2 | The inventory's "checked" rows often compare an expression with itself |
+| FEAT-6 | P2 | The tone-mapping rule is restated by feature name, twice |
+| FEAT-7 | P2 | The distinct-image ORM refusal re-derives a pinned predicate that generation already runs |
+| FEAT-8 | P2 | CMake restates feature unions that TypeScript already owns |
+| FEAT-9 | P3 | Twenty-four features select nothing |
+| FEAT-10 | P3 | Inventory text is false in places |
+| FEAT-11 | P3 | Small leftovers |
 
-## Remediation
+## Babylon Lite behaviour restated here
 
-### Features & Babylon Lite ownership
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| DERIV-1 | P1 | The dead-blend pass zeroes the alpha that alpha-to-coverage reads |
+| LOWA-1 | P1 | Shadows, physics and scene reads give `.babylon` meshes a box the pin does not have |
+| LOWB-1 | P1 | `setParent` on a mesh drops the exact affine local matrix (shear lost) |
+| LOWB-2 | P1 | Cloning an imported hierarchy leaves its transform nodes under the source names |
+| LOWB-4 | P1 | A physics body on a node rotated through `rotation` starts at identity rotation |
+| LOWB-5 | P1 | On a mesh, a `rotation` write after a quaternion write is ignored |
+| LOWB-6 | P1 | `exportSceneAsGlb` is a 1,337-line hand-written rewrite that silently drops scene content |
+| LOWB-7 | P1 | A second glTF loader, hand-written, for runtime bytes |
+| LOWB-8 | P1 | An animated imported camera never changes its camera key |
+| LOWB-10 | P1 | Environment sizing ignores assigned mesh bounds |
+| DERIV-2 | P2 | A shader optimizer of about 9,000 lines with no counterpart in Babylon Lite |
+| DERIV-3 | P2 | The ShaderMaterial prelude is rewritten by hand; the pin's builder already runs in generation |
+| DERIV-4 | P2 | `<name>.vert.wgsl` / `.frag.wgsl` claim to be the pin's text, are ours, and have no reader |
+| DERIV-5 | P2 | A private mini-compiler lowers `_computeStandardMaterialFeatures` |
+| DERIV-6 | P2 | `isStandardUvInverted` and the texture-level rule are transcribed C++ |
+| DERIV-7 | P2 | The shadow-filter signature is encoded twice, in TypeScript and in C++ |
+| DERIV-8 | P2 | Volumetric fog has its own recording device, and it does not check anything |
+| DERIV-9 | P2 | The one-face prefilter shader is made by text replacement over pinned WGSL |
+| DERIV-10 | P2 | The pinned instance-cull shaders have two readers |
+| DERIV-11 | P2 | The Standard texture binding names are a hand-made table |
+| LOWA-2 | P2 | Two complete TypeScript-to-C++ compilers lower pinned code |
+| LOWA-3 | P2 | `composeMat4IntoBuffer` is lowered three times |
+| LOWA-4 | P2 | Every prepared glTF product has a second implementation in `load_gltf` |
+| LOWA-5 | P2 | The record lowerer looks for `co_await` in the C++ it wrote |
+| LOWA-9 | P2 | The `.babylon` loader keeps its own mesh upload |
+| LOWA-10 | P2 | Morph weights are spread by hand in several places |
+| LOWB-11 | P2 | Two scene-node accessors skip the handle generation check |
+| LOWB-12 | P2 | `scene-lowerer.ts` restates the pinned scene modules behind shape assertions |
+| LOWB-13 | P2 | `physics-lowerer.ts` asserts `havok.ts` and then writes it again |
+| LOWB-14 | P2 | Thin-instance physics copies its pinned bodies as text, then writes them by hand |
+| LOWB-15 | P2 | CSM static cache: coverage test and frame are hand-written |
+| LOWB-16 | P2 | VAT bake and upload are templates behind inventories |
+| LOWB-17 | P2 | Line system: three pinned functions restated |
+| LOWB-18 | P2 | The sprite handle machine is hand-written twice |
+| LOWB-19 | P2 | `registerNodeParticleSet2D` is written three times |
+| LOWB-20 | P2 | Property animation creation and weight fades are hand-written |
+| LOWB-21 | P2 | Skeleton shadow bounds: pinned bodies as text plus a hand-written copy |
+| LOWB-22 | P2 | Small pinned formulas asserted, then typed again |
+| LOWB-23 | P2 | The little-endian reader is emitted four times |
+| DERIV-12 | P3 | `LightEntry` is the one mirrored block whose layout is typed by hand |
+| DERIV-13 | P3 | Pinned numbers retyped in lowering tables |
+| DERIV-14 | P3 | Defaults of pinned factories typed in `engine-operations.ts` |
+| DERIV-15 | P3 | Three tables of WebGPU blend factors |
+| DERIV-16 | P3 | `rebuildSingle`'s light mode is restated beside the assertion that guards it |
+| DERIV-17 | P3 | 1,033 lines project the full PBR vertex stage for two opt-in debug shaders that read only `uv` |
+| DERIV-18 | P3 | `demotableUniformBlocks` is a list of 21 pinned block names |
+| DERIV-19 | P3 | Exports that only tests call |
+| DERIV-20 | P3 | Comments and emitted header text that describe a finished migration |
+| DERIV-21 | P3 | Regexes over emitted C++ |
+| LOWA-6 | P3 | The partial evaluator ignores default values |
+| LOWA-7 | P3 | Record comparisons differ from JavaScript, without refusing |
+| LOWA-8 | P3 | A store into an `Int32Array` element has no ToInt32 in the numeric lowerer |
+| LOWA-11 | P3 | Dead and unreachable code |
+| LOWA-12 | P3 | Repeated bodies in the factories |
+| LOWA-13 | P3 | Vector helpers have several owners |
+| LOWA-14 | P3 | Hand-written C++ where lowering would do |
+| LOWA-15 | P3 | Two native families of array algorithms |
+| LOWA-16 | P3 | Text replacement over emitted C++ |
+| LOWA-17 | P3 | False or orphan text |
+| LOWB-3 | P3 | `PbrUniforms`, `build_pbr_uniforms` and `camera_basis` are a retired shader's block, still emitted |
+| LOWB-9 | P3 | The version of a mesh parented to a camera is a made-up sum |
+| LOWB-24 | P3 | Fixed C++ kept in TypeScript strings |
+| LOWB-25 | P3 | Whole pinned bodies copied as contract text |
+| LOWB-26 | P3 | Duplicated reader helpers between lowerers |
+| LOWB-27 | P3 | Whitespace-normalized text comparison of pinned bodies |
+| LOWB-28 | P3 | `mat4_invert_array` is never called |
+| LOWB-29 | P3 | Three core lowerers have no caller outside tests |
 
-- [x] **FT-1** `scene-arms:tone-mapping` predicates on `emit.imageBasedLighting` in [feature-activation.ts](src/feature-activation.ts) alongside [asset-feature-join.ts](src/asset-feature-join.ts) and [compose-pipeline.ts](src/compose-pipeline.ts).
-- [x] **FT-2** Composed text pipelines merge/deduplicate signatures in [cli.ts](src/cli.ts) and thread `text:weight` in [pinned-text-pipeline-cpp.ts](src/pinned-text-pipeline-cpp.ts) matching [pal_text_pipeline.hpp](native/src/pal_text_pipeline.hpp).
-- [x] **FT-3** `loaderLeavesToneMappingOff` includes `environment:procedural-sky` in [compose-pipeline.ts](src/compose-pipeline.ts).
-- [x] **FT-4** `.babylon` `lightMode === 0` composition predicates on `assetJoin.standardLightLists` in [compose-pipeline.ts](src/compose-pipeline.ts).
-- [x] **FT-5** `animationPointerMaterials` gates on `loader.animationPointer` in [asset-specializer.ts](src/asset-specializer.ts); unused `textureTransform` removed from [upstream-lower.ts](src/upstream-lower.ts); emit-option rows use `checkedRow()` in [feature-activation.ts](src/feature-activation.ts); [babylon-asset-features.ts](src/babylon-asset-features.ts) reuses [pinned-babylon-materials.ts](src/pinned-babylon-materials.ts).
-- [x] **FT-6** Legacy `materialVertexWgsl` retired across [shader-builtins-standard.ts](src/shader-builtins-standard.ts), [pal_dawn.cpp](native/src/pal_dawn.cpp), [pal_sdl_gpu.cpp](native/src/pal_sdl_gpu.cpp), and [pal_gpu_vertex.hpp](native/src/pal_gpu_vertex.hpp); 8-influence `JOINTS_1`/`WEIGHTS_1` transport added in [gltf-loader-cpp.ts](src/lowering/templates/gltf-loader-cpp.ts).
-- [x] **FT-7** `EnvironmentState` defaults lower from pinned sources in [environment-lowerer.ts](src/lowering/environment-lowerer.ts) rather than hardcoded values in [runtime.hpp](native/include/bblite/runtime.hpp).
-- [x] **FT-8** `sort_transparent_draws` delegates to [transparent-order-lowerer.ts](src/lowering/transparent-order-lowerer.ts) and transparent order stamps lower from AST in [renderer-lowerer.ts](src/lowering/renderer-lowerer.ts).
-- [x] **FT-9** Cubemap suffixes reuse `CUBE_FACE_SUFFIXES` ([cube-face-suffixes.ts](src/cube-face-suffixes.ts)) in [babylon-loader-cpp.ts](src/lowering/templates/babylon-loader-cpp.ts); hand-written templates in [renderer-lowerer.ts](src/lowering/renderer-lowerer.ts), [vat-lowerer.ts](src/lowering/vat-lowerer.ts), and [flow-graph-lowerer.ts](src/lowering/flow-graph-lowerer.ts) lowered through AST/record owners.
+## Compiler
 
-### Transpiler, IR & dead code
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| IR-1 | P1 | A defaulted parameter given a property of a parsed JSON document never takes its default |
+| IR-2 | P1 | A defaulted parameter whose argument is a variant holding `undefined` never takes its default |
+| IR-3 | P1 | Generation folds `f(undefined)` without the parameter's default |
+| IR-4 | P1 | A generation-known call folds into an engine option and its side effects are dropped |
+| IR-5 | P1 | An async function whose text contains `co_await` in a string is not a coroutine (TR-5 is still open) |
+| IR-6 | P1 | `closedGenerationValue` is a second evaluator that ignores mutation: shader text is composed from stale values |
+| IR-7 | P1 | WeakMap recipe specialization misses a `set` in a loop, `try` or `switch` and selects another material's shader |
+| IR-8 | P1 | A store past the end of a native array fills the gap with zeros or empty strings |
+| IR-9 | P1 | Volumetric fog has its own evaluator, which skips `if` and reassignment: wrong density shader |
+| IR-10 | P1 | `innerHTML` of a run-time string shows the markup as text |
+| COMP-1 | P1 | `mesh.material` null tests fold to a constant and `mesh.material?.x` dereferences an empty handle |
+| COMP-7 | P1 | A second hand-written property table answers the dynamic reads and writes, and differs from the static one |
+| COMP-8 | P1 | Typed engine reads that answer a made-up value instead of refusing |
+| IR-11 | P2 | One construct, many sites |
+| IR-12 | P2 | Copied helpers and predicates |
+| IR-13 | P2 | Emission recovers its own structure by scanning the C++ it wrote |
+| IR-14 | P2 | A user helper is recognized by the shape of the Tetris demo's source |
+| IR-15 | P2 | Four functions hold 17,700 lines; seams for the largest files |
+| IR-16 | P2 | `document.title` can be written and `+=`-ed but not read |
+| COMP-2 | P2 | `ProgramObservations` walks the whole program for 26 indices; two are read |
+| COMP-3 | P2 | The property table keeps the previous emitter's vocabulary: 15 row fields nobody reads |
+| COMP-4 | P2 | Two type descriptors: `DataType` declares 93 kinds, 16 are ever built |
+| COMP-5 | P2 | `Value`, `ValueKind` and `ValueFields` are the previous compiler's value model, kept for a dozen scalar facts |
+| COMP-9 | P2 | `string-domain.ts` is 1,116 lines for one question that needs two of its fields |
+| COMP-10 | P2 | Tests exercise lowerings and analyses the product never runs |
+| COMP-11 | P2 | Duplicated small owners |
+| IR-17 | P3 | Members nothing reads |
+| IR-18 | P3 | Comments naming a plan that no longer exists |
+| COMP-6 | P3 | `LoweringServices` still describes the removed lowering context |
+| COMP-12 | P3 | Fields and methods without a reader |
+| COMP-13 | P3 | Parameters no caller passes |
+| COMP-14 | P3 | Fixture programs no test opens, still counted as API evidence |
+| COMP-15 | P3 | Orphan example, stale macros and needless exports |
+| COMP-17 | P3 | Legacy `Value` built only to be taken apart |
 
-- [x] **TR-1** Shared C++ spelling owners consolidated across `src/ir/` and [pinned-record-lowerer.ts](src/lowering/pinned-record-lowerer.ts), [pinned-numeric-lowerer.ts](src/lowering/pinned-numeric-lowerer.ts), and [pinned-partial-evaluator.ts](src/lowering/pinned-partial-evaluator.ts).
-- [x] **TR-2** `analyzeStorage` ([storage.ts](src/ir/storage.ts)), `engineEmission` ([emit-engine.ts](src/ir/emit-engine.ts)), and reach ([engine-reach.ts](src/ir/engine-reach.ts)) decomposed into concern modules over typed dispatch keys ([engine-dispatch.ts](src/ir/engine-dispatch.ts)); module inventory owned by [architecture](docs/architecture.md#compiler-srcir).
-- [x] **TR-3** Stringly-typed `Held` replaced by a discriminated union across [emit-cpp.ts](src/ir/emit-cpp.ts) and [intrinsics.ts](src/ir/intrinsics.ts).
-- [x] **TR-4** `VEC3_MATH` in [engine-operations.ts](src/engine-operations.ts) lowers from pinned `src/math/` sources via `lowerPinnedFunction`, aligned with [math-intrinsics.ts](src/compiler/math-intrinsics.ts).
-- [x] **TR-5** Emitted-C++ `co_await` text scans in [emit-cpp.ts](src/ir/emit-cpp.ts) replaced with structured `Spelled` flags.
-- [x] **TR-6** String `.replace()` and literal `Math.PI` removed in [ssao-lowerer.ts](src/lowering/ssao-lowerer.ts); WGSL prelude emission unified between [shader-material-programs.ts](src/shader-material-programs.ts) and [shader-wgsl-emitter.ts](src/shader-wgsl-emitter.ts).
-- [x] **TR-7** Post-IR dead files, unused `ValueFields` entries in [types.ts](src/compiler/types.ts) and [metadata.ts](src/compiler/values/metadata.ts), and dead exports removed.
-- [x] **TR-8** Material-plugin extraction in [material-plugins.ts](src/ir/material-plugins.ts) reads IR directly; legacy `src/compiler/material-plugin.ts` removed.
-- [x] **TR-9** Single-idiom handle/DOM folds in [engine.ts](src/ir/engine.ts) and stale plan-file comments in [model.ts](src/ir/model.ts), [frontend.ts](src/ir/frontend.ts), and [emit-cpp.ts](src/ir/emit-cpp.ts) cleaned up.
+## Native platform layers
 
-### Native PAL & patches
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| GPU-1 | P1 | Volumetric fog reuses a stale integrated volume: shadow, clustered-light, cookie and self-shadow changes never invalidate it |
+| GPU-3 | P1 | `LightCookie.parent` is dropped silently |
+| GPU-6 | P1 | Under floating origin, a parented point or spot light is placed at its local position |
+| GPU-12 | P1 | Light cookies are kept per device, not per scene: a second scene replaces the first one's cookies |
+| GPU-13 | P1 | Dawn: geometry tasks share one scene block, so the last one written wins |
+| GPU-14 | P1 | Dawn: the tent-mipmap pipeline and the SSR composite buffer are shared where they must not be |
+| PAL-1 | P1 | The `json` dependency is not selected for `export:gltf` and `loader:gltf-runtime` |
+| PAL-2 | P1 | `attachGeospatialControls` is accepted and does nothing |
+| PAL-3 | P1 | localStorage keys and IndexedDB names that differ only in case share one file |
+| PAL-4 | P1 | Concurrent transfers share one libcurl connection cache, which libcurl does not support |
+| PAL-5 | P1 | Changing `loop`, `loopStart` or `loopEnd` on a playing buffer source has no effect |
+| GPU-2 | P2 | 1,261 lines of Babylon Lite's volumetric fog are transcribed by hand, and have already diverged |
+| GPU-4 | P2 | Light cookies, SSR blocks and the thin-instance cull are transcribed by hand in the PAL |
+| GPU-5 | P2 | The scene uniform block has two implementations: one generated, one by hand |
+| GPU-7 | P2 | The UI overlay repaint planner is backend-neutral but lives in the SDL_GPU file, so Dawn repaints everything |
+| GPU-8 | P2 | The binding plan of the volumetric-fog passes is written twice |
+| GPU-9 | P2 | A disposed volumetric fog keeps its GPU memory until the renderer stops |
+| GPU-15 | P2 | SDL_GPU writes each SSR allocation and pipeline twice: once to prewarm, once to record |
+| GPU-16 | P2 | Three SDL_GPU material pipeline builders repeat the same body |
+| GPU-17 | P2 | Frame-graph policy is repeated in both drivers |
+| PAL-6 | P2 | Touch handling for cameras is hand-written and differs from the pinned handlers |
+| PAL-7 | P2 | Four pinned navigation queries are written by hand beside lowered ones |
+| PAL-8 | P2 | The feature-to-dependency mapping is stated in four places |
+| PAL-9 | P2 | Errors a browser names are thrown as plain `Error` |
+| PAL-10 | P2 | A physics body that was once ANIMATED never sleeps again |
+| PAL-11 | P2 | Decoded audio is resampled by a hand-written cubic interpolator |
+| GPU-10 | P3 | Dead code in the shared GPU files |
+| GPU-18 | P3 | The depth-copy shader is written by hand twice, outside the shader pipeline |
+| GPU-19 | P3 | Dawn: a failed UI buffer growth leaves a released handle |
+| PAL-12 | P3 | The un-owned camera control path is unreachable |
+| PAL-13 | P3 | SDL's D3D12 patches rewrite each other |
+| PAL-14 | P3 | Confirmed duplicate blocks |
+| PAL-15 | P3 | Environment variables are read around the shared helper |
+| PAL-16 | P3 | Two patches of the trimmed SDL sit in the vcpkg port directory |
+| PAL-17 | P3 | The upstream state of three RmlUi patches is incomplete |
+| PAL-18 | P3 | The same Dawn options are listed in three scripts |
+| PAL-19 | P3 | The UI default font families are a chain of platform branches |
+| PAL-20 | P3 | Small leftovers |
 
-- [x] **NT-1** [pal_sdl_gpu_library_textures.cpp](native/src/pal_sdl_gpu_library_textures.cpp) and [pal_sdl_gpu_scene.hpp](native/src/pal_sdl_gpu_scene.hpp) guard PBR includes and `BBLITE_NODE_GEOMETRY_VARIANTS` consistently when `BBLITE_HAS_PBR_RENDERER=0`.
-- [x] **NT-2** `DawnOffscreenDevice` guard in [pal_dawn_shared.hpp](native/src/pal_dawn_shared.hpp) includes `BBLITE_ENGINE_WEBGPU`.
-- [x] **NT-3** `submit_compute_commands` guards in [pal_dawn_shared.hpp](native/src/pal_dawn_shared.hpp) include `BBLITE_GPU_TASK_TIMING`.
-- [x] **NT-4** Shared `dawn_backend_driver_name(WGPUAdapter)` replaces hardcoded `"D3D12"` strings across [pal_dawn.cpp](native/src/pal_dawn.cpp), [pal_dawn_effect.cpp](native/src/pal_dawn_effect.cpp), [pal_dawn_frame_graph.cpp](native/src/pal_dawn_frame_graph.cpp), and [pal_dawn_sprite.cpp](native/src/pal_dawn_sprite.cpp).
-- [x] **NT-5** [CMakeLists.txt](native/CMakeLists.txt) declares `BBLITE_BACKEND`/`BBLITE_MINSIZE` before `project()` and gates Dawn lookup/linking/PCH/verification on non-empty `BBLITE_DAWN_SOURCES`; single-backend compile matrix verified in [audit-building.test.ts](test/audit-building.test.ts).
-- [x] **NT-6** Shared GPU driver orchestration factored into `pal_gpu_*.hpp` helpers across frame-graph, sprite, text, UI filter, and scene loops (`pal_sdl_gpu*`, `pal_dawn*`).
-- [x] **NT-7** Monolithic non-GPU PALs ([pal_ui_rml.cpp](native/src/pal_ui_rml.cpp), [pal_physics_bullet.cpp](native/src/pal_physics_bullet.cpp), [pal_audio_labsound.cpp](native/src/pal_audio_labsound.cpp)) split by subsystem.
-- [x] **NT-8** RmlUi patches consolidated into domain patches under [manifest.json](native/patches/manifest.json) and [patch-identity.cmake](native/patch-identity.cmake) (`npm run patches:check`).
-- [x] **NT-9** [ios.ps1](tools/ios.ps1) LabSound variant hashing, mobile post-build `Assert-PatchIdentity` ([android.ps1](tools/android.ps1), [ios.ps1](tools/ios.ps1)), unified `sdl3` patch locations, [freetype/portfile.cmake](native/vcpkg-overlay-ports/freetype/portfile.cmake), and [build-rmlui.ps1](tools/build-rmlui.ps1) comment fixed.
+## Runtime and generated C++
 
-### Generated C++
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| MEM-1 | P1 | A method that replaces the field or global holding its receiver destroys or swaps its own `this` |
+| MEM-2 | P1 | `typedArray.sort(compare)` reads out of bounds with an inconsistent comparator |
+| MEM-3 | P1 | `Symbol()` is compiled to a string |
+| MEM-4 | P1 | `requestIdleCallback` gives a constant deadline and ignores its timeout |
+| MEM-5 | P1 | `map.get(event.target)` misses an entry keyed by the same element |
+| MEM-6 | P1 | Material and frame-task records are never recycled |
+| MEM-7 | P2 | `held_environments()` keeps every loaded environment for the life of the process |
+| MEM-8 | P2 | Properties set on a function are never freed |
+| MEM-9 | P2 | `array.map` drops elements when its callback shortens the array |
+| MEM-10 | P2 | Hand-built library objects answer silently wrong |
+| MEM-11 | P2 | A realm value made while the realm is being cleared survives into the next realm |
+| MEM-12 | P3 | 219 unused definitions, about 1,600 lines, in the runtime headers |
+| MEM-13 | P3 | Every object literal emits a shape accessor, nearly all unused |
+| MEM-14 | P3 | Unreached class methods are emitted |
+| MEM-15 | P3 | Redundant code in generated expressions |
+| MEM-16 | P3 | Event methods called from a camera predicate have no dispatch guard |
+| MEM-17 | P3 | Shipping builds pass the folding option the speed build forbids |
 
-- [x] **CPP-1** Realm state, ICs, `global_window`, and `texture_references` isolated as `thread_local` realm-owned state cleared on `RealmScope` teardown; per-engine maps moved onto `Engine` across [ir_runtime.hpp](native/include/bblite/ir_runtime.hpp), [ir_engine.hpp](native/include/bblite/ir_engine.hpp), [library_runtime.hpp](native/include/bblite/library_runtime.hpp), and [emit-cpp.ts](src/ir/emit-cpp.ts).
-- [x] **CPP-2** IR `WeakMap`/`WeakSet` in [ir_runtime.hpp](native/include/bblite/ir_runtime.hpp) trace ephemerons via `visitor.ephemeron(...)` matching [js_gc_ephemerons.hpp](native/include/bblite/js_gc_ephemerons.hpp).
-- [x] **CPP-3** `referenceArgument` in [emit-cpp.ts](src/ir/emit-cpp.ts) copies mutable lvalue struct fields and array elements before binding to `const Value&`.
-- [x] **CPP-4** Raw `Engine*` captures replaced with lifetime-safe owners and untraced callbacks replaced with `js::make_closure` in [ir_engine.hpp](native/include/bblite/ir_engine.hpp) and [library_runtime.hpp](native/include/bblite/library_runtime.hpp).
-- [x] **CPP-5** `Shape` transition chains in [ir_runtime.hpp](native/include/bblite/ir_runtime.hpp) fall back to dictionary mode past the cap.
-- [x] **CPP-6** Generational slot recycling and disposal eviction added for churned `Engine` handle tables in [runtime.hpp](native/include/bblite/runtime.hpp).
-- [x] **CPP-7** Coroutine frame ownership tightened in [js_generator.hpp](native/include/bblite/js_generator.hpp) and [js_data.hpp](native/include/bblite/js_data.hpp); sanitizer presets documented in [development](docs/development.md#native-builds) and [debugging](docs/debugging.md#memory) (follow-up qualification in [TODO](TODO.md#qualification)).
-- [x] **CPP-8** `Value::destroy()` in [ir_runtime.hpp](native/include/bblite/ir_runtime.hpp) uses clean variant destruction.
+## Tooling
 
-### Documentation & TODO
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| TOOL-1 | P2 | sceneUsesNativeFeature matches a feature by substring of features.cmake |
+| TOOL-2 | P2 | clean --orphans deletes the documented macOS shipping trees |
+| TOOL-14 | P2 | npm run corpus:verify fails on main (exit 1) |
+| TOOL-3 | P3 | --help is not uniform |
+| TOOL-4 | P3 | npm test:scenes is sweep spelled twice |
+| TOOL-5 | P3 | ARTIFACT_ROOTS names dropped tools |
+| TOOL-6 | P3 | two tools size an external program |
+| TOOL-7 | P3 | scene-command.ts holds five concerns in 3868 lines |
+| TOOL-8 | P3 | tests named after an audit |
+| TOOL-9 | P3 | runtime switches read but undocumented |
+| TOOL-10 | P3 | validate cannot select a compiler or shader target, process can |
+| TOOL-11 | P3 | docs/backends.md code layout is stale |
+| TOOL-12 | P3 | docs/architecture.md restates file lists of src/ir that drift |
+| TOOL-13 | P3 | audit.md is a log of done work |
 
-- [x] **DOC-1** `npm run test:upstream` fixed in [package.json](package.json) and documented once in [development](docs/development.md#validation).
-- [x] **DOC-2** IR storage invariants rewritten in [architecture](docs/architecture.md#compiler-invariants) to match [storage.ts](src/ir/storage.ts).
-- [x] **DOC-3** Mojibake and broken `#compiler-invariants` anchor fixed in [features](docs/features.md).
-- [x] **DOC-4** `ssao` added to [backends](docs/backends.md) and shared PAL glob corrected in [architecture](docs/architecture.md#ownership).
-- [x] **DOC-5** Cross-document duplicates collapsed to single owners per [README](README.md#documentation); [features](docs/features.md) and [ui](docs/ui.md) compressed.
-- [x] **DOC-6** Machine-local text and bundled checkboxes cleaned up in [TODO](TODO.md) and [development](docs/development.md#setup).
+## Documentation
 
-### Tooling & CLI
-
-- [x] **TL-1** `scene -- clean --orphans` in [scene-command.ts](src/scene-command.ts) preserves Android/iOS build trees.
-- [x] **TL-2** Standalone `tools/*.mjs` CLIs acquire `holdDistLock`, write JSON via `writeReport`, and validate inputs ([ir-corpus.mjs](tools/ir-corpus.mjs), [ios-smoke.mjs](tools/ios-smoke.mjs)).
-- [x] **TL-3** [scene-compose-report.ts](src/scene-compose-report.ts) reads `scene.output` instead of hardcoded `generated/<id>/assets`.
-- [x] **TL-4** Backend and diagnostic flags aligned across [bblite-tools.psm1](tools/bblite-tools.psm1) and [scene-command.ts](src/scene-command.ts).
-- [x] **TL-5** `--help`/`-h` and `parseFlags`/`usageFromSpec` unified across `src/` and `tools/*.mjs` CLIs.
-- [x] **TL-6** Multi-mode `scene` subcommands use mode-scoped `FlagSpec`s and usage.
-- [x] **TL-7** Script list consolidated in [package.json](package.json) and `tools/ir-corpus.mjs` scoped cleanly.
-- [x] **TL-8** JSON report envelopes standardized in [code-quality.ts](src/code-quality.ts) and stale shebang removed from [parity-scene.ts](src/parity-scene.ts).
-
-### Building & minimal builds
-
-- [x] **BD-1** `ninjaBuildCostMs` ([build-scheduling.ts](src/build-scheduling.ts)) filters active outputs and [native-header-cache.cmake](native/native-header-cache.cmake) prunes orphaned hashed objects.
-- [x] **BD-2** Windows `clang-cl` PCH restored via forced-include exception records in [CMakeLists.txt](native/CMakeLists.txt) and [native-header-cache.cmake](native/native-header-cache.cmake) (matching [native-fixture.ts](test/native-fixture.ts)).
-- [x] **BD-3** Incremental `src`/`test` TS builds active in [build-if-stale.mjs](tools/build-if-stale.mjs); generation stamps narrowed to compiler closure in [generation-stamp.ts](src/generation-stamp.ts).
-- [x] **BD-4** Optional scene stages split in [backend-sources.cmake](native/backend-sources.cmake) and reconfigure checks aligned in [build-stamp.ts](src/build-stamp.ts) and [native-header-cache.cmake](native/native-header-cache.cmake).
-- [x] **BD-5** Parallel DXC shader compilation and digesting active in [compile-shaders.ts](src/compile-shaders.ts).
-- [x] **BD-6** `scene -- clean` prunes stray `dist-*` and superseded `vcpkg-installed/*` ([scene-command.ts](src/scene-command.ts)); cached tool paths validated in [build-stamp.ts](src/build-stamp.ts); `bblite_assets` uses stamp-driven copy in [CMakeLists.txt](native/CMakeLists.txt).
-- [x] **BD-7** Windows SDL_GPU minimal-size shipping packages built, verified, and smoke-tested across all 24 `applicationScenes` (published recipes in [development](docs/development.md#minimal-size-shipping-builds), measurements in [status](docs/status.md)).
-- [x] **BD-8** Shipping throughput and dependency builders unified across [shipping-demos.ts](src/shipping-demos.ts), [prepare-shipping-dependency.ps1](tools/prepare-shipping-dependency.ps1), [bblite-tools.psm1](tools/bblite-tools.psm1), [build-sdl-min.ps1](tools/build-sdl-min.ps1), [build-labsound.ps1](tools/build-labsound.ps1), [build-dawn-min.ps1](tools/build-dawn-min.ps1), and [build-rmlui.ps1](tools/build-rmlui.ps1).
-- [x] **BD-9** `BBLITE_PAL_COMMON_PATTERN` expanded and `pal_image.cpp`/non-entry app sources partitioned in [CMakeLists.txt](native/CMakeLists.txt); `nlohmann-json` gated in [vcpkg.json](native/vcpkg.json); camera math split in [generated-sources.ts](src/generated-sources.ts).
+| Finding | Priority | What is wrong |
+| --- | --- | --- |
+| DOC | P2 | [features](docs/features.md), [ui](docs/ui.md) and [fidelity](docs/fidelity.md) hold 25 false, 15 missing, 8 duplicate and 23 verbose statements |
