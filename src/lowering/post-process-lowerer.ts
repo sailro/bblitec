@@ -1,3 +1,4 @@
+import { pixelViewportResolverCpp } from "./pixel-viewport.js";
 import ts from "typescript";
 import { nativeTextureFormats } from "../native-texture-format.js";
 import {
@@ -186,27 +187,10 @@ export class PostProcessLowerer {
             );
         }
 
-        // The viewport rectangle. It is NOT the copy task's: the far edges
-        // round up here and down there, so the two cannot share a resolver.
         const { declaration: applyViewport } = this.context.functionDeclaration(
             TASK_MODULE,
             "applyViewport",
         );
-        for (const [name, expected] of [
-            ["x", "Math.floor(viewport.x * rt._width)"],
-            [
-                "y",
-                "Math.floor((1 - viewport.y - viewport.height) * rt._height)",
-            ],
-            ["w", "Math.ceil((viewport.x + viewport.width) * rt._width) - x"],
-            ["h", "Math.ceil((1 - viewport.y) * rt._height) - y"],
-        ] as const) {
-            this.context.assertExpressionShape(
-                this.context.variableInitializer(applyViewport, name),
-                expected,
-                `Post-process viewport '${name}'`,
-            );
-        }
         if (
             !this.context.hasNode(
                 applyViewport,
@@ -538,6 +522,34 @@ void require_post_process_source(
             .join("");
     }
 
+    /** The rectangle `applyViewport` hands the pass. */
+    private viewportResolver(): string {
+        const { declaration } = this.context.functionDeclaration(
+            TASK_MODULE,
+            "applyViewport",
+        );
+        const [setViewport] = this.context.findNodes(
+            declaration,
+            (node): node is ts.CallExpression =>
+                ts.isCallExpression(node) &&
+                ts.isPropertyAccessExpression(node.expression) &&
+                node.expression.name.text === "setViewport",
+        );
+        if (!setViewport)
+            return this.context.contractError(
+                declaration,
+                "Expected the post-process viewport to set the pass's rectangle.",
+            );
+        return pixelViewportResolverCpp(this.context, {
+            cppName: "resolve_post_process_viewport",
+            scope: declaration,
+            viewport: "viewport",
+            target: "rt",
+            locals: ["x", "y", "w", "h"],
+            rectangle: setViewport.arguments.slice(0, 4),
+        });
+    }
+
     private source(effects: readonly PostProcessEffect[]): string {
         const provenance = this.context.provenance(
             TASK_MODULE,
@@ -559,27 +571,7 @@ void require_post_process_source(
 
 namespace bbl::upstream {
 
-PixelViewport resolve_post_process_viewport(
-    const NormalizedViewport& viewport,
-    std::uint32_t target_width,
-    std::uint32_t target_height) {
-    const double width = static_cast<double>(target_width);
-    const double height = static_cast<double>(target_height);
-    const std::int32_t x =
-        static_cast<std::int32_t>(std::floor(viewport.x * width));
-    const std::int32_t y = static_cast<std::int32_t>(
-        std::floor((1.0 - viewport.y - viewport.height) * height));
-    return PixelViewport{
-        x,
-        y,
-        static_cast<std::int32_t>(
-            std::ceil((viewport.x + viewport.width) * width)) -
-            x,
-        static_cast<std::int32_t>(
-            std::ceil((1.0 - viewport.y) * height)) -
-            y,
-    };
-}
+${this.viewportResolver()}
 
 PostProcessBlend post_process_blend(std::uint32_t alpha_mode) {
     switch (alpha_mode) {

@@ -1,3 +1,4 @@
+import { PinnedNumericLowerer, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import {
     WRAPPER_CORE,
     wrapperModule,
@@ -330,6 +331,44 @@ function navigationArmDispatch(arms: readonly NavigationBuildArm[]): string {
 export class NavigationLowerer {
     public constructor(private readonly context: LoweringContext) {}
 
+    /** The lanes of the hit point `raycast` returns, over its hit parameter. */
+    private raycastHitPoint(): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            NAVIGATION_MODULE,
+            "raycast",
+        );
+        const lowerer = new PinnedNumericLowerer(file, {
+            calls: new Map(),
+            bindings: new Map<string, PinnedBinding>([
+                ["t", { cpp: "t", type: "scalar" }],
+                ...["start", "end"].flatMap((point) =>
+                    ["x", "y", "z"].map(
+                        (lane) =>
+                            [
+                                `${point}.${lane}`,
+                                { cpp: `${point}.${lane}`, type: "scalar" },
+                            ] as const,
+                    ),
+                ),
+            ]),
+        });
+        const hitPoint = this.context.namedPropertyInitializer(
+            declaration,
+            "hitPoint",
+        );
+        if (!hitPoint || !ts.isObjectLiteralExpression(hitPoint))
+            return this.context.contractError(
+                declaration,
+                "Expected raycast to return its hit point.",
+            );
+        return ["x", "y", "z"]
+            .map(
+                (lane) =>
+                    `            ${lowerer.expression(this.context.propertyInitializer(hitPoint, lane))},`,
+            )
+            .join("\n");
+    }
+
     /**
      * @param arms The build arms reached builds take. Generation decided
      * each it could: one arm emits one call and one surface, not a
@@ -470,22 +509,6 @@ export class NavigationLowerer {
                 "Expected the hit window to stay 0 < t < 1.",
             );
         }
-        for (const lane of ["x", "y", "z"] as const) {
-            if (
-                !this.context.hasNode(raycast, (node) =>
-                    this.context.expressionMatchesShape(
-                        node as ts.Expression,
-                        `start.${lane} + (end.${lane} - start.${lane}) * t`,
-                    ),
-                )
-            ) {
-                this.context.contractError(
-                    raycast,
-                    `Expected the hit point to lerp ${lane}.`,
-                );
-            }
-        }
-
         // getClosestPoint: the pinned half-extents and the point read
         // straight off the result. The pin inspects no status here —
         // `findClosestPointWithin` is the arm that does — so the
@@ -839,9 +862,7 @@ NavRaycastResult nav_raycast(
     return NavRaycastResult{
         true,
         Vec3d{
-            start.x + (end.x - start.x) * t,
-            start.y + (end.y - start.y) * t,
-            start.z + (end.z - start.z) * t,
+${this.raycastHitPoint()}
         },
     };
 }
