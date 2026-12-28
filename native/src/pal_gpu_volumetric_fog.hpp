@@ -1,6 +1,7 @@
-// Backend-neutral volumetric fog grid, radiance scaling, uniform packing,
-// temporal reprojection state, self-shadow space snapping, and environment SH
-// convolution — mirrored directly from Babylon Lite's `src/volumetric-fog/*.ts`.
+// The volumetric fog's frame, once for both backends: the grid, the packed
+// blocks, the temporal and self-shadow state, and the plan of the compute
+// passes. It follows the pin's `src/volumetric-fog/*.ts`; the volume functions
+// are the generated ones (`fog_volume.hpp`).
 #pragma once
 
 #include <bblite/features/light_cookies.hpp>
@@ -10,6 +11,7 @@
 #include <bblite/upstream/fog_volume.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
+#include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #if BBLITE_LIGHT_COOKIES
 #include "pal_gpu_light_cookie.hpp"
@@ -396,6 +398,7 @@ struct VolumetricFogCpuState {
     /** The last frame composited an integrated volume, which dust reads. */
     bool transfers = false;
     VolumetricFogTemporalCpuState temporal{};
+    std::array<float, 32> temporal_params{};
     FogVolumesCpuState volumes{};
     std::vector<float> volumes_data;
     std::vector<float> uploaded_volumes;
@@ -1376,6 +1379,317 @@ prepare_volumetric_fog_self_shadow(VolumetricFogCpuState& cpu, const VolumetricF
         cpu.self_shadow_initialized = true;
     }
     return prep;
+}
+
+/** The fog `scene` composites; one switched off interrupts what its instance accumulated. */
+template <class Instances>
+[[nodiscard]] const VolumetricFogRecord*
+composited_scene_fog(const Engine& engine, const Scene& scene, Instances& instances) {
+    const VolumetricFogRecord* const fog =
+        scene.volumetric_fog ? handle_find(engine.volumetric_fogs, *scene.volumetric_fog) : nullptr;
+    if (!fog || (fog->enabled && !fog->disposed))
+        return fog;
+    if (scene.volumetric_fog->value < instances.size())
+        interrupt_volumetric_fog(instances[scene.volumetric_fog->value].cpu);
+    return nullptr;
+}
+
+/** Sizes a fog's volumes to `grid`, each made by `make(label)`: a new one holds no history. */
+template <class Instance, class Make>
+void size_fog_volumes(Instance& instance, const VolumetricFogRecord& fog,
+                      const VolumetricFogGrid& grid, Make&& make) {
+    if (fog.volumes_enabled && instance.volume_masks.size() < fog.volume_mask_count)
+        instance.volume_masks.resize(fog.volume_mask_count);
+    if (instance.injected.width == grid.width && instance.injected.height == grid.height &&
+        instance.injected.depth == grid.depth)
+        return;
+    instance.injected = make("fog-injection");
+    instance.integrated = make("fog-integrated");
+    if (fog.temporal_reprojection) {
+        instance.history_a = make("fog-temporal-a");
+        instance.history_b = make("fog-temporal-b");
+        instance.cpu.temporal.reset();
+    }
+    instance.cpu.temporal_reset = true;
+    instance.cpu.params_initialized = false;
+}
+
+/** What a fog pass binds. The blocks this file packs come first (`fog_block`). */
+enum class FogResource : std::uint8_t {
+    params,
+    volumes,
+    density_uniforms,
+    selected_lights,
+    shadow_controls,
+    cluster_control,
+    self_shadow_space,
+    temporal_params,
+    color_field,
+    environment_sh,
+    emission_field,
+    injected,
+    integrated,
+    /** `index` 0 or 1. */
+    history,
+    self_shadow_volume,
+    volume_mask,
+    volume_mask_sampler,
+    linear_sampler,
+    /** `index` is the generator's, for the three. */
+    shadow_map,
+    shadow_sampler,
+    shadow_block,
+    cluster_params,
+    cluster_lights,
+    cluster_cells,
+    cluster_indices,
+    cookie_block,
+    cookie_atlas,
+    cookie_sampler,
+};
+
+struct FogBinding {
+    std::uint32_t group;
+    std::uint32_t binding;
+    FogResource resource;
+    std::uint32_t index = 0;
+    /** The pass writes the texture. */
+    bool written = false;
+};
+
+/** The floats of a block this file packs; empty for any other resource. */
+[[nodiscard]] inline std::span<const float>
+fog_block(const VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog, FogResource resource) {
+    switch (resource) {
+    case FogResource::params:
+        return cpu.params_data;
+    case FogResource::volumes:
+        return cpu.volumes_data;
+    case FogResource::density_uniforms:
+        return cpu.density_uniforms_data;
+    case FogResource::selected_lights:
+        return cpu.selected_lights_data;
+    case FogResource::shadow_controls:
+        return cpu.shadow_controls_data;
+    case FogResource::cluster_control:
+        return cpu.cluster_control_data;
+    case FogResource::self_shadow_space:
+        return cpu.self_shadow_space;
+    case FogResource::temporal_params:
+        return std::span{cpu.temporal_params}.first(fog.ray_distance_sampling ? 32u : 28u);
+    case FogResource::color_field:
+        return cpu.color_field_data;
+    case FogResource::environment_sh:
+        return cpu.env_sh_data;
+    case FogResource::emission_field:
+        return cpu.emission_field_data;
+    default:
+        return {};
+    }
+}
+
+enum class FogPassKind : std::uint8_t { self_shadow, inject, temporal, integrate };
+
+struct FogPass {
+    FogPassKind kind;
+    std::array<std::uint32_t, 3> workgroups;
+    std::vector<FogBinding> bindings;
+};
+
+/** What the backend has of the optional resources the passes may read. */
+struct FogPassResources {
+    bool clustered = false;
+    bool inject_cookies = false;
+    bool integrate_cookies = false;
+    std::uint32_t self_shadow_resolution = 0;
+};
+
+struct FogPassPlan {
+    std::vector<FogPass> passes;
+    bool self_shadow_space_changed = false;
+    /** The surfaces' copy of the self-shadow space is stale once the passes ran. */
+    bool self_shadow_surface_changed = false;
+};
+
+/** The density a pass evaluates: the volumes and their masks, or the source's own uniforms. */
+inline void bind_fog_density(std::vector<FogBinding>& bindings, const VolumetricFogCpuState& cpu,
+                             const VolumetricFogRecord& fog) {
+    if (!fog.volumes_enabled) {
+        if (!cpu.density_uniforms_data.empty())
+            bindings.push_back({0, 2, FogResource::density_uniforms});
+        return;
+    }
+    if (cpu.volumes_data.empty())
+        return;
+    bindings.push_back({0, 2, FogResource::volumes});
+    if (fog.volume_mask_count > 0)
+        bindings.push_back({0, 64, FogResource::volume_mask_sampler});
+    for (std::uint32_t mask = 0; mask < fog.volume_mask_count; ++mask)
+        bindings.push_back({0, 65u + mask, FogResource::volume_mask, mask});
+}
+
+/** A generator's map, sampler and block, at three consecutive bindings. */
+inline void bind_fog_shadow(std::vector<FogBinding>& bindings, std::uint32_t group,
+                            std::uint32_t first, ShadowGeneratorHandle generator) {
+    bindings.push_back({group, first, FogResource::shadow_map, generator.value});
+    bindings.push_back({group, first + 1u, FogResource::shadow_sampler, generator.value});
+    bindings.push_back({group, first + 2u, FogResource::shadow_block, generator.value});
+}
+
+inline void bind_fog_self_shadow(std::vector<FogBinding>& bindings, std::uint32_t group) {
+    bindings.push_back({group, 72, FogResource::self_shadow_volume});
+    bindings.push_back({group, 73, FogResource::linear_sampler});
+    bindings.push_back({group, 74, FogResource::self_shadow_space});
+}
+
+inline void bind_fog_cookies(std::vector<FogBinding>& bindings, std::uint32_t group) {
+    bindings.push_back({group, 80, FogResource::cookie_block});
+    bindings.push_back({group, 81, FogResource::cookie_atlas});
+    bindings.push_back({group, 82, FogResource::cookie_sampler});
+}
+
+[[nodiscard]] inline std::vector<FogBinding>
+fog_injection_bindings(const VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                       [[maybe_unused]] const Engine& engine,
+                       [[maybe_unused]] const VolumetricFogFramePrep& prep,
+                       const FogPassResources& resources) {
+    std::vector<FogBinding> bindings{{0, 0, FogResource::params},
+                                     {0, 1, FogResource::injected, 0, true}};
+    bind_fog_density(bindings, cpu, fog);
+    std::uint32_t next = 3;
+    if (fog.uses_selected_lights())
+        bindings.push_back({0, next++, FogResource::selected_lights});
+    if (fog.shadow_controls_enabled) {
+        bindings.push_back({0, 4, FogResource::shadow_controls});
+        next = 5;
+    }
+#if BBLITE_SHADOW_RECEIVERS
+    if (fog.selected_lights_enabled) {
+        for (const auto& entry : fog.selected_lights) {
+            const LightRecord* const light =
+                entry.shadows ? handle_find(engine.lights, entry.light) : nullptr;
+            if (!light || !handle_find(engine.shadow_generators, light->shadow_generator))
+                continue;
+            bind_fog_shadow(bindings, 0, next, light->shadow_generator);
+            next += 3u;
+        }
+    } else if (prep.sun_shadow) {
+        bind_fog_shadow(bindings, 0, next, *prep.sun_shadow);
+        next += 3u;
+    }
+#endif
+    if (fog.clustered_lights_enabled && resources.clustered) {
+        for (const FogResource resource :
+             {FogResource::cluster_params, FogResource::cluster_lights, FogResource::cluster_cells,
+              FogResource::cluster_indices, FogResource::cluster_control})
+            bindings.push_back({0, next++, resource});
+    }
+    if (fog.self_shadow_enabled)
+        bind_fog_self_shadow(bindings, 0);
+    if (resources.inject_cookies)
+        bind_fog_cookies(bindings, 0);
+    return bindings;
+}
+
+[[nodiscard]] inline std::vector<FogBinding>
+fog_integration_bindings(const VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                         [[maybe_unused]] const VolumetricFogFramePrep& prep,
+                         const FogPassResources& resources, const FogBinding& input) {
+    std::vector<FogBinding> bindings{
+        {0, 0, FogResource::params}, input, {0, 2, FogResource::integrated, 0, true}};
+    std::uint32_t medium_group = 1;
+    if (fog.shadow_controls_enabled) {
+        medium_group = 2;
+        bindings.push_back({1, 0, FogResource::shadow_controls});
+#if BBLITE_SHADOW_RECEIVERS
+        if (!fog.phase_free() && prep.sun_shadow)
+            bind_fog_shadow(bindings, 1, 1, *prep.sun_shadow);
+#endif
+        if (fog.phase_free() && fog.self_shadow_enabled)
+            bind_fog_self_shadow(bindings, 1);
+        if (fog.phase_free() && resources.integrate_cookies)
+            bind_fog_cookies(bindings, 1);
+    }
+    std::uint32_t next = 0;
+    for (const VolumetricFogMediumTermKind term : fog.medium_term_order) {
+        const FogResource resource =
+            term == VolumetricFogMediumTermKind::color_field      ? FogResource::color_field
+            : term == VolumetricFogMediumTermKind::emission_field ? FogResource::emission_field
+                                                                  : FogResource::environment_sh;
+        if (!fog_block(cpu, fog, resource).empty())
+            bindings.push_back({medium_group, next++, resource});
+    }
+    return bindings;
+}
+
+/**
+ * The compute passes that rebuild the volume this frame, in their order, with the blocks they
+ * read packed. The backend uploads the blocks and encodes the passes.
+ */
+[[nodiscard]] inline FogPassPlan
+plan_volumetric_fog_passes(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog,
+                           const Engine& engine, const CameraRecord& camera,
+                           const VolumetricFogGrid& grid, const VolumetricFogFramePrep& prep,
+                           const FogPassResources& resources) {
+    FogPassPlan plan;
+    const std::uint32_t columns = (grid.width + 7u) / 8u;
+    const std::uint32_t rows = (grid.height + 7u) / 8u;
+    FogBinding input{0, 1, FogResource::injected};
+    if (prep.injects()) {
+        if (fog.temporal_reprojection)
+            cpu.params_data[35] = static_cast<float>(pack_fog_temporal_params(
+                cpu.temporal_params, cpu.temporal, fog, camera, grid, prep.reset));
+        if (fog.self_shadow_enabled) {
+            const VolumetricFogSelfShadowPrep shadow =
+                prepare_volumetric_fog_self_shadow(cpu, fog, engine, camera);
+            plan.self_shadow_space_changed = shadow.buffer_changed;
+            if (shadow.active) {
+                const std::uint32_t side = (resources.self_shadow_resolution + 7u) / 8u;
+                FogPass march{FogPassKind::self_shadow, {side, side, 1u}, {}};
+                march.bindings.push_back({0, 0, FogResource::params});
+                bind_fog_density(march.bindings, cpu, fog);
+                march.bindings.push_back({0, 73, FogResource::self_shadow_volume, 0, true});
+                march.bindings.push_back({0, 74, FogResource::self_shadow_space});
+                plan.passes.push_back(std::move(march));
+                plan.self_shadow_surface_changed =
+                    fog.self_shadow_surfaces && shadow.mapping_changed;
+            }
+        }
+        plan.passes.push_back({FogPassKind::inject,
+                               {columns, rows, grid.depth},
+                               fog_injection_bindings(cpu, fog, engine, prep, resources)});
+        if (fog.temporal_reprojection) {
+            const std::uint32_t read = cpu.temporal.read_index;
+            const std::uint32_t write = 1u - read;
+            plan.passes.push_back({FogPassKind::temporal,
+                                   {columns, rows, grid.depth},
+                                   {{0, 0, FogResource::params},
+                                    {0, 1, FogResource::injected},
+                                    {0, 2, FogResource::history, read},
+                                    {0, 3, FogResource::history, write, true},
+                                    {0, 4, FogResource::linear_sampler},
+                                    {0, 5, FogResource::temporal_params}}});
+            advance_fog_temporal_state(cpu.temporal);
+            input = {0, 1, FogResource::history, write};
+        }
+    }
+    plan.passes.push_back({FogPassKind::integrate,
+                           {columns, rows, 1u},
+                           fog_integration_bindings(cpu, fog, prep, resources, input)});
+    cpu.uploaded_params = cpu.params_data;
+    cpu.params_initialized = true;
+    return plan;
+}
+
+/**
+ * How many floats of the self-shadow space the surfaces' copy takes: all of it once, then all
+ * but the strength, which eases on its own (`fog_self_shadow_surface_strength`).
+ */
+[[nodiscard]] inline std::size_t publish_fog_self_shadow_surface(VolumetricFogCpuState& cpu) {
+    if (std::exchange(cpu.self_shadow_surface_ready, true))
+        return 15;
+    cpu.self_shadow_surface_strength = cpu.self_shadow_space[15];
+    return 16;
 }
 
 inline constexpr std::uint32_t kFogDustMaxMotes = 16777216u;

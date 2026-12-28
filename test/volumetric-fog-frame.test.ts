@@ -322,6 +322,7 @@ VolumetricFogFramePrep frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
 }
 `;
 const macros = `#define BBLITE_LIGHT_COOKIES 0
+#define BBLITE_SHADOW_RECEIVERS 0
 `;
 
 test(
