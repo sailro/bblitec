@@ -996,8 +996,9 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
     draw_state.material_upload = upload;
 }
 
-void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene, const Engine& engine,
-                                const FrameTaskRecord& task, DawnGeometryTask& geometry,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene,
+                                const Engine& engine, const FrameTaskRecord& task,
+                                DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
         for (const upstream::RenderDrawCommand& draw : list->commands) {
@@ -1462,7 +1463,8 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
     material_state.material_upload = upload;
 }
 
-void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene, const Engine& engine,
+void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                  const Scene& scene, const Engine& engine,
                                   const FrameTaskRecord& task, DawnGeometryTask& geometry,
                                   const upstream::RenderDrawLists& draw_lists) {
     for (const auto* list : {&draw_lists.opaque, &draw_lists.transparent}) {
@@ -2500,7 +2502,8 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0 &&                    \
     BBLITE_NODE_GEOMETRY_VARIANTS > 0
-void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                              NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists) {

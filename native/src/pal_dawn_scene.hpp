@@ -2706,13 +2706,11 @@ inline WGPUBindGroup geometry_pinned_frame_group(DawnState& state, DawnGeometryT
  * and the previous view-projection tracking. Both writers used to carry
  * this sequence verbatim.
  */
-[[maybe_unused]] void write_pinned_geometry_prologue(DawnState& state, const Scene& scene,
-                                                     const Engine& engine,
-                                                     const CameraRecord& camera,
-                                                     const GeometryTaskOptions& task,
-                                                     DawnGeometryTask& geometry,
-                                                     const std::array<float, 16>& geometry_matrix,
-                                                     WGPUBuffer lights);
+[[maybe_unused]] void
+write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
+                               const CameraRecord& camera, const GeometryTaskOptions& task,
+                               DawnGeometryTask& geometry,
+                               const std::array<float, 16>& geometry_matrix, WGPUBuffer lights);
 
 #if BBLITE_PINNED_MATERIALS
 struct PinnedResource {
@@ -2848,9 +2846,9 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
  * and the camera's near/far; and every PBR draw's mesh and material blocks
  * are written against the MRT variant the selector table keys on this task.
  */
-void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
-                                const Scene& scene, const Engine& engine,
-                                const FrameTaskRecord& task, DawnGeometryTask& geometry,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene,
+                                const Engine& engine, const FrameTaskRecord& task,
+                                DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists);
 
 #endif
@@ -3147,8 +3145,7 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
  * two tasks' groups.
  */
 [[maybe_unused]] void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
-                                                   const Scene& scene,
-                                                   const Engine& engine,
+                                                   const Scene& scene, const Engine& engine,
                                                    const FrameTaskRecord& task,
                                                    DawnGeometryTask& geometry,
                                                    const upstream::RenderDrawLists& draw_lists);

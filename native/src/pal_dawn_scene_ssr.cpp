@@ -552,8 +552,8 @@ DawnSsrTaskEntry& ssr_task_entry(DawnSsrState& ssr, TaskHandle handle, std::size
         WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
         descriptor.size = uniform_bytes;
         descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-        entry.uniform =
-            DawnBuffer{require_dawn_resource(wgpuDeviceCreateBuffer(ssr.device, &descriptor), label)};
+        entry.uniform = DawnBuffer{
+            require_dawn_resource(wgpuDeviceCreateBuffer(ssr.device, &descriptor), label)};
     }
     return entry;
 }
@@ -568,8 +568,7 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
     const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
     const SsrTaskOptions& opts = task.ssr;
     DawnSsrState& ssr = ensure_dawn_ssr_state(state);
-    DawnSsrTaskEntry& entry =
-        ssr_task_entry(ssr, handle, 72u * sizeof(float), "SSR uniform");
+    DawnSsrTaskEntry& entry = ssr_task_entry(ssr, handle, 72u * sizeof(float), "SSR uniform");
 
     const DawnRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));

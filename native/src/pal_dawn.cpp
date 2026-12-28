@@ -2083,11 +2083,10 @@ public:
                         // decides only whether it is written at all.
                         if (pinned_lists_have_pinned_draws(
                                 handle_at(state.render_tasks, handle).draw_lists)) {
-                            write_pinned_geometry_prologue(state, graph_scene, engine,
-                                                           *geometry_pass.camera, task.geometry,
-                                                           handle_at(state.geometry_tasks, handle),
-                                                           geometry_pass.matrices.view_projection,
-                                                           graph_lights);
+                            write_pinned_geometry_prologue(
+                                state, graph_scene, engine, *geometry_pass.camera, task.geometry,
+                                handle_at(state.geometry_tasks, handle),
+                                geometry_pass.matrices.view_projection, graph_lights);
                         }
 #endif
 #if BBLITE_STANDARD_VARIANTS > 0 || BBLITE_GEOMETRY_VELOCITY
@@ -2123,7 +2122,8 @@ public:
                         // The node family's own MRT arm, third and last: the
                         // view composed for this task, its mesh block and the
                         // group carrying the task's gpUniforms.
-                        write_node_geometry_task(state, *pass_meshes, node_mesh_blocks, graph_scene, engine, task,
+                        write_node_geometry_task(state, *pass_meshes, node_mesh_blocks, graph_scene,
+                                                 engine, task,
                                                  handle_at(state.geometry_tasks, handle),
                                                  handle_at(state.render_tasks, handle).draw_lists);
 #endif
