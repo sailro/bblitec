@@ -2350,18 +2350,18 @@ const LayoutSnapshot& window_measure_element_layout(UiElementHandle element,
         throw std::out_of_range("Window element has no layout box.");
     return *layout;
 }
-UiClientRect measure_window_element(UiElementHandle element,
-                                    std::span<const UiElementHandle> batch = {}) {
+UiContentBox measure_content_box(UiElementHandle element,
+                                 std::span<const UiElementHandle> batch = {}) {
     const auto& layout = window_measure_element_layout(element, batch);
-    return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
+    return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
 }
 } // namespace
 UiClientRect window_element_size(UiElementHandle element) {
-    return measure_window_element(element);
+    const auto& layout = window_measure_element_layout(element);
+    return handle_at(layout.elements, element).rectangle.scaled(1.0 / layout.pixel_ratio);
 }
 UiContentBox window_element_content_box(UiElementHandle element) {
-    const auto& layout = window_measure_element_layout(element);
-    return handle_at(layout.elements, element).content_box.scaled(1.0 / layout.pixel_ratio);
+    return measure_content_box(element);
 }
 std::shared_ptr<CanvasElement> window_canvas(UiElementHandle element) {
     auto& doc = current_document();
@@ -2400,9 +2400,9 @@ void ResizeObserver::observe(UiElementHandle element) {
             throw std::logic_error("ResizeObserver must be created by its Window realm.");
         current_document().observers.push_back(std::move(owner));
     }
-    if (std::ranges::find(observed_, element, &std::pair<UiElementHandle, UiClientRect>::first) ==
+    if (std::ranges::find(observed_, element, &std::pair<UiElementHandle, UiContentBox>::first) ==
         observed_.end())
-        observed_.emplace_back(element, UiClientRect{-1, -1, -1, -1});
+        observed_.emplace_back(element, UiContentBox{-1, -1, -1, -1});
 }
 void ResizeObserver::unobserve(UiElementHandle element) {
     if (std::erase_if(observed_, [&](const auto& entry) { return entry.first == element; }) &&
@@ -2452,7 +2452,7 @@ void ResizeObserver::deliver() {
                 ++run;
         }
         const auto batch = std::span<const UiElementHandle>(upcoming).subspan(position + 1, run);
-        const auto next = measure_window_element(element, batch);
+        const auto next = measure_content_box(element, batch);
         changed |= prior.width != next.width || prior.height != next.height;
         prior = next;
         ++position;

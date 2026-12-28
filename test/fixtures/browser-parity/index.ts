@@ -1,9 +1,11 @@
 import { lines } from "./log.js";
 import { markup } from "./markup.js";
+import { resizes } from "./resize.js";
 
 // Every line this program logs is Chromium's as well: the test runs it in both.
 async function main(): Promise<void> {
     markup();
+    await resizes();
     const log = document.createElement("div");
     log.id = "log";
     log.textContent = lines.join("\n");
