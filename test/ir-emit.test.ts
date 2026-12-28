@@ -6527,3 +6527,13 @@ console.log(JSON.stringify(frozen), Object.isFrozen(frozen));`;
     );
     return expectNodeOutput(t, "literal-shapes", cpp, source);
 });
+
+test("reads a field of a class's instance only the top level reads, as Node does", (t) => {
+    const source = `class Counter { n = 3; }
+class Sub extends Counter { override n = 4; }
+const counter = new Counter();
+const sub = new Sub();
+console.log(counter.n, sub.n);`;
+    const { cpp } = compileIrSource(source, { fileName: "entry-shape.ts" });
+    return expectNodeOutput(t, "entry-shape", cpp, source);
+});

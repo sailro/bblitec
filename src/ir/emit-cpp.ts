@@ -2622,7 +2622,6 @@ class ProgramEmitter {
             ...classes.flatMap((cls) =>
                 this.lines(cls, () => this.privateDefinitionsOf(cls)),
             ),
-            ...this.classShapes.values(),
         ];
 
         const unitCacheLines = (
@@ -2651,6 +2650,8 @@ class ProgramEmitter {
                 ...leafDefinitionEntries.map((entry) => entry.text),
                 "",
                 ...classDefs,
+                // The entry's own reads name some too.
+                ...this.classShapes.values(),
                 ...allUnits.flatMap((u) => u.lines),
                 ...entryLines,
             ];
