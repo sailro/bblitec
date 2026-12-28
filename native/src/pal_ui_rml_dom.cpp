@@ -2274,6 +2274,31 @@ bool ui_activates_link(const UiElementRecord& record) {
     return ui_is_link(record) && ui_link_targets_this_context(record);
 }
 
+static bool ui_is_hidden_input(const UiElementRecord& record) {
+    const auto type = record.attributes.find("type");
+    return record.tag == "input" && type != record.attributes.end() &&
+           ascii_iequals(type->second, "hidden");
+}
+
+static bool ui_is_labelable(const UiElementRecord& record) {
+    return !record.svg_namespace && !ui_is_hidden_input(record) &&
+           (record.tag == "input" || record.tag == "button" || record.tag == "select" ||
+            record.tag == "textarea" || record.tag == "output" || record.tag == "progress" ||
+            record.tag == "meter");
+}
+
+/** The first of HTML's labelable elements among `node`'s descendants, in tree order. */
+static UiElementHandle ui_first_labelable(const Engine& engine, const UiElementRecord& node) {
+    for (const UiElementHandle child : node.children) {
+        const auto& record = handle_at(engine.ui_elements, child);
+        if (ui_is_labelable(record))
+            return child;
+        if (const auto found = ui_first_labelable(engine, record); found.value != invalid_handle)
+            return found;
+    }
+    return {};
+}
+
 /**
  * A label naming a control (`for`) or holding one activates it (RmlUi's label element): clicks
  * reach it as they reach a listener.
@@ -2283,15 +2308,7 @@ bool ui_activates_label(const Engine& engine, const UiElementRecord& record) {
         return false;
     if (record.attributes.contains("for"))
         return true;
-    const auto holds_control = [&engine](const auto& self, const UiElementRecord& node) -> bool {
-        return std::any_of(node.children.begin(), node.children.end(), [&](UiElementHandle child) {
-            const auto& descendant = handle_at(engine.ui_elements, child);
-            return descendant.tag == "input" || descendant.tag == "textarea" ||
-                   descendant.tag == "select" || descendant.tag == "button" ||
-                   self(self, descendant);
-        });
-    };
-    return holds_control(holds_control, record);
+    return ui_first_labelable(engine, record).value != invalid_handle;
 }
 
 bool ui_needs_click_listener(const Engine& engine, const UiElementRecord& record) {
@@ -2336,8 +2353,69 @@ bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bo
     return true;
 }
 
+namespace {
+/** HTML's interactive content: a click on it does not activate the label around it. */
+bool ui_is_interactive(const UiElementRecord& record) {
+    if (record.svg_namespace || ui_is_hidden_input(record))
+        return false;
+    return ui_is_link(record) || record.tag == "button" || record.tag == "details" ||
+           record.tag == "iframe" || record.tag == "input" || record.tag == "select" ||
+           record.tag == "textarea" ||
+           (record.tag == "video" && record.attributes.contains("controls"));
+}
+
+/** Activates the control of the label a click on `target` reaches: it takes focus and a click. */
+void activate_ui_label(Engine& engine, UiElementHandle target) {
+    for (auto node = target; node.value != invalid_handle; node = ui_element(engine, node).parent) {
+        const auto& record = ui_element(engine, node);
+        if (record.tag == "label" && !record.svg_namespace) {
+            UiElementRef control;
+            if (const auto name = record.attributes.find("for"); name != record.attributes.end()) {
+                if (const auto named = ui_find_element_by_id(engine, name->second);
+                    named && ui_is_labelable(ui_element(engine, *named)))
+                    control = *named;
+            } else
+                control = ui_element_ref(engine, ui_first_labelable(engine, record));
+            if (control.value == invalid_handle ||
+                ui_activation_disabled(ui_element(engine, control)))
+                return;
+            ui_focus(engine, control);
+            ui_click(engine, control, true);
+            return;
+        }
+        if (ui_is_interactive(record))
+            return;
+    }
+}
+} // namespace
+
 void ui_click(Engine& engine, UiElementHandle element, bool trusted) {
-    static_cast<void>(dispatch_ui_click(engine, element, trusted, true));
+    // A listener may take the element out of its last place.
+    const UiElementRef kept = ui_element_ref(engine, element);
+    if (ui_activation_disabled(ui_element(engine, element)))
+        return;
+    const std::string type =
+        ui_element(engine, element).tag == "input" ? ui_element_type(engine, element) : "";
+    if (type == "radio" || type == "color")
+        throw std::runtime_error("click() on an <input type=\"" + type +
+                                 "\"> has no native activation.");
+    // The listeners of the click read the state it gives; canceling it takes the state back.
+    const bool checkbox = type == "checkbox";
+    const bool checked = checkbox && ui_get_checked(engine, element);
+    if (checkbox)
+        ui_set_checked(engine, element, !checked);
+    if (!dispatch_ui_click(engine, element, trusted, true)) {
+        if (checkbox)
+            ui_set_checked(engine, element, checked);
+        return;
+    }
+    if (checkbox) {
+        if (ui_is_connected(engine, element))
+            for (const char* name : {"input", "change"})
+                pal::UiEventListener::dispatch_form_event(engine, element, name);
+        return;
+    }
+    activate_ui_label(engine, element);
 }
 
 void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& url)) {

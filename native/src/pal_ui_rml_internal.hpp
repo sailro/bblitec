@@ -676,12 +676,12 @@ public:
     void OnDetach(Rml::Element*) override { detached = true; }
     bool unused() const { return detached && !dispatching; }
 
+    /** A bubbling, non-cancelable event an edit fires at the control. */
+    static void dispatch_form_event(Engine& engine, UiElementHandle element, const char* name);
+
 private:
     bool detached = false;
     bool dispatching = false;
-
-    /** A bubbling, non-cancelable event a native edit fires at the control. */
-    static void dispatch_form_event(Engine& engine, UiElementHandle element, const char* name);
 
     Engine& engine;
     UiElementHandle element;
