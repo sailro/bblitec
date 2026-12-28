@@ -32,8 +32,7 @@ constexpr const char* kEntrySuffix = ".localstorage";
 constexpr std::uintmax_t kMaximumEntryBytes = 64u * 1024u * 1024u;
 
 [[nodiscard]] std::filesystem::path entry_path(const std::string& key) {
-    return detail::storage_root() /
-           (detail::encode_storage_name(key, "Local storage key") + kEntrySuffix);
+    return detail::storage_file(detail::storage_root(), key, kEntrySuffix, "Local storage key");
 }
 
 } // namespace
