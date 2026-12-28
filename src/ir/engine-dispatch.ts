@@ -409,6 +409,7 @@ export const ENGINE_METHOD_DISPATCH = {
     createSampler: "createSampler",
     createView: "createView",
     disable: "disable",
+    removeEventListener: "removeEventListener",
     set: "set",
     setInstances: "setInstances",
     updateData: "updateData",

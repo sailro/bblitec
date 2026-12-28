@@ -2890,7 +2890,8 @@ export function reachMemberFeature(
     else if (
         value.kind === "call" &&
         value.callee.kind === "method" &&
-        value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener &&
+        (value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener ||
+            value.callee.name === ENGINE_METHOD_DISPATCH.removeEventListener) &&
         helperReadHandle(value.callee.receiver) === "gpu-device"
     )
         reachFeature(state, GPU_ERROR_LISTENER.feature, value.node);

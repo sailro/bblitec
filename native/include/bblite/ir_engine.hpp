@@ -381,6 +381,27 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
                         Value(gpu_default_limits.max_buffer_size)});
 }
 
+/** `device.addEventListener("uncapturederror", listener, options)`, its event `gpu_error_event`'s. */
+inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener,
+                                   const Value& options = Value()) {
+    const std::size_t identity = listener_identity(listener);
+    with_optional_abort_signal(
+        options,
+        [&] {
+            bbl::add_gpu_error_listener(
+                device, identity,
+                js::Callback<void(const std::string&)>(
+                    event_callback<std::string>(listener, &gpu_error_event)),
+                listener_option_once(options));
+        },
+        [device, identity] { bbl::remove_gpu_error_listener(device, identity); });
+}
+
+/** `device.removeEventListener("uncapturederror", listener)`. */
+inline void remove_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener) {
+    bbl::remove_gpu_error_listener(device, listener_identity(listener));
+}
+
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
 inline void remember_engine_canvas(const Engine& engine, UiElementRef canvas) {
     engine.ir_realm_canvas = std::move(canvas);

@@ -8173,6 +8173,44 @@ test("spells a right-handed program's container entities as scene nodes, its roo
     );
 });
 
+test("a GPU device's error listener is removed by its function, and its error scopes are statements or null promises", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`
+    const device = engine._device;
+    const events = new AbortController();
+    const failed = (event: GPUUncapturedErrorEvent): void => {
+        canvas.dataset.error = event.error.message;
+    };
+    device.addEventListener("uncapturederror", failed, { once: true, signal: events.signal });
+    device.removeEventListener("uncapturederror", failed);
+    device.pushErrorScope("validation");
+    device.pushErrorScope("validation");
+    device.popErrorScope();
+    void device.popErrorScope().then((error) => {
+        canvas.dataset.scope = String(error?.message);
+    });
+`),
+        { fileName: "gpu-error-scopes.ts" },
+    );
+    const added =
+        /bbl::ir::add_gpu_error_listener\((.+?), (bbl::ir::\w*\(?\w+\)?|\w+), (.+)\);/.exec(
+            cpp,
+        );
+    assert.ok(added, cpp);
+    assert.ok(
+        cpp.includes(
+            `bbl::ir::remove_gpu_error_listener(${added[1]}, ${added[2]});`,
+        ),
+    );
+    assert.ok(manifest.features.includes("engine:device-recovery"));
+    buildIrNative(
+        t,
+        "ir-engine-native/gpu-error-scopes",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
     const source = (
         event: string,
@@ -8196,11 +8234,7 @@ main().catch(console.error);
     const { cpp, manifest } = compile("uncapturederror");
     assert.match(
         cpp,
-        /bbl::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)[^;]*, bbl::ir::event_callback<std::string>\(/,
-    );
-    assert.match(
-        cpp,
-        /\[\]\(const std::string& (\w+)\) \{ return bbl::ir::gpu_error_event\(\1\); \}/,
+        /bbl::ir::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)/,
     );
     assert.doesNotMatch(cpp, /call_method\([^;]*"addEventListener"/);
     assert.ok(manifest.features.includes("engine:device-recovery"));

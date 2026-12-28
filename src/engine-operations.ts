@@ -327,17 +327,18 @@ export interface SpelledField {
 }
 
 /**
- * `device.addEventListener("uncapturederror", listener)` on the engine's
- * GPU device: the one event the native device reports, its feature, and
- * the native registration over a `std::function<void(const std::string&)>`
- * listener of the error's message.
+ * `addEventListener` and `removeEventListener` of `uncapturederror` on the
+ * engine's GPU device: the one event the native device reports, its
+ * feature, and the native calls over the program's values.
  */
 export const GPU_ERROR_LISTENER = {
     event: "uncapturederror",
     feature: "engine:device-recovery",
     refusal: "Only GPU uncapturederror listeners are represented.",
-    cpp: (device: string, listener: string): string =>
-        `bbl::add_gpu_error_listener(${device}, ${listener})`,
+    addCpp: (device: string, args: readonly string[]): string =>
+        `bbl::ir::add_gpu_error_listener(${[device, ...args].join(", ")})`,
+    removeCpp: (device: string, listener: string): string =>
+        `bbl::ir::remove_gpu_error_listener(${device}, ${listener})`,
 } as const;
 
 /**

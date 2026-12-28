@@ -674,12 +674,15 @@ export function emitEngineMethod(
             ),
         )};`;
     if (object.handle === "gpu-device") {
-        if (method === ENGINE_METHOD_DISPATCH.addEventListener)
-            return gpuErrorListenerCpp(object, args, node);
-        if (method === "removeEventListener" || method === "pushErrorScope")
-            return "static_cast<void>(0);";
-        if (method === "popErrorScope")
-            return "bbl::ir::promise_resolve(bbl::ir::Value(bbl::js::Null{}))";
+        const removing = method === ENGINE_METHOD_DISPATCH.removeEventListener;
+        if (removing || method === ENGINE_METHOD_DISPATCH.addEventListener)
+            return gpuErrorListenerCpp(object, args, removing, node);
+        // A native failure throws from the call or the frame it is of: no scope holds one.
+        if (method === "pushErrorScope" || method === "popErrorScope")
+            return args
+                .map((arg) => `static_cast<void>(${arg.cpp});`)
+                .concat("static_cast<void>(0);")
+                .join(" ");
     }
     if (
         object.handle === "device-recovery" &&
