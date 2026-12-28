@@ -1707,10 +1707,10 @@ export const NATIVE_SET_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...(["values", "keys"] as const).map((method): [string, Speller] => [
         `Set.prototype.${method}`,
         (call, spelling) => {
-            const member = nativeMembers(call, spelling);
+            nativeMembers(call, spelling);
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::native_set_values_iterator(${call.receiver!.cpp}, [&](const auto& member) { return ${spelling.convert({ cpp: "member", held: member, spread: false, constant: undefined }, "value")}; })`,
+                cpp: `bbl::ir::collection_iterator(${spelling.convert(call.receiver!, "value")}, bbl::ir::IteratorState::Kind::${method})`,
                 held: "value",
             };
         },

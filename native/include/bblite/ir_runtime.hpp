@@ -7655,15 +7655,6 @@ void native_append_iterable(js::Array<T>& out, const Value& source, Convert&& co
     out.append_range(items);
 }
 
-/** `set.values()` / `set.keys()` on a native `js::Set<T>` as a JS iterator object. */
-template <typename T, typename Box>
-[[nodiscard]] Value native_set_values_iterator(const js::Set<T>& set, Box&& box_member) {
-    Array<Value> items;
-    for (const auto& member : set)
-        items.push_back(box_member(member));
-    return make_iterator(Value(std::move(items)), IteratorState::Kind::values);
-}
-
 [[nodiscard]] inline Value make_weak_map() {
     return detail::make_builtin(weak_map_class, Collection(Collection::Kind::weak_map));
 }
