@@ -5320,10 +5320,13 @@ export function fragmentHasSideEffects(
  * multiplies by zero and never references through destination factors, so
  * Tint and DXC dead-code-eliminate unreachable lighting, shadow and texture
  * work (and `pruneUnusedVertexOutputs` drops now-unused vertex outputs).
+ * `alphaToCoverage` keeps the alpha: the coverage mask reads it before the
+ * blend does.
  */
 export function stripDeadBlendFragment(
     program: ShaderIrProgram,
     blend: CompiledBlendState | undefined,
+    alphaToCoverage: boolean,
 ): ShaderIrProgram {
     if (!blend) return program;
     const [srcColor, dstColor, srcAlpha, dstAlpha] = blend;
@@ -5339,6 +5342,7 @@ export function stripDeadBlendFragment(
         !usesSrcColor(srcAlpha) &&
         !usesSrcColor(dstAlpha);
     const alphaDead =
+        !alphaToCoverage &&
         srcAlpha === "zero" &&
         !usesSrcAlpha(srcColor) &&
         !usesSrcAlpha(dstColor) &&

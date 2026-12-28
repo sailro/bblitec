@@ -2643,6 +2643,12 @@ export function reachRenderOperation(
                     call.node,
                     "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
                 );
+            if (target === "shader")
+                reachFeature(
+                    state,
+                    "material:shader-alpha-to-coverage",
+                    call.node,
+                );
             state.preparedCalls.set(
                 call,
                 preparedCall(

@@ -851,6 +851,12 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "(_uniformValues, _textureSlots, _storageBufferSlots)",
         consumers: CMAKE,
     },
+    // The composed fragments keep the alpha a blend state ignores: the
+    // coverage mask reads it.
+    "material:shader-alpha-to-coverage": {
+        provenance: "src/render/alpha-to-coverage.ts#setAlphaToCoverage",
+        consumers: CMAKE,
+    },
     "material:shader-storage": {
         provenance:
             "src/material/shader/storage-buffer.ts + " +

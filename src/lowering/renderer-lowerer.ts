@@ -743,7 +743,11 @@ export class RendererLowerer {
         LoweredShaderProgram
     >();
 
-    public constructor(private readonly context: LoweringContext) {}
+    public constructor(
+        private readonly context: LoweringContext,
+        /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
+        private readonly shaderAlphaToCoverage = false,
+    ) {}
 
     /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
     private pinnedCullWgsl(name: string): string {
@@ -784,6 +788,7 @@ export class RendererLowerer {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
                 source.blend,
+                this.shaderAlphaToCoverage,
             );
             lowered = {
                 program,

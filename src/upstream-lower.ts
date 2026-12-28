@@ -3575,7 +3575,10 @@ ${wgsl}`,
         deployMipBlit: () => void,
     ): void {
         if (features.includes("renderer:scene")) {
-            const renderer = new RendererLowerer(context);
+            const renderer = new RendererLowerer(
+                context,
+                features.includes("material:shader-alpha-to-coverage"),
+            );
             // Only the GPU cull runs an instance stage: without it no staged
             // variant is tabled or compiled.
             const thinInstanceGpuCulling = features.includes(

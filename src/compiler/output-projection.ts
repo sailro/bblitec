@@ -151,6 +151,7 @@ export const featureSources: Record<Feature, string[]> = {
     "material:shader-declaration-lists": [],
     "material:shader-uniform-creation-lanes": [],
     "material:shader-slot-maps": [],
+    "material:shader-alpha-to-coverage": [],
     // Storage buffers are owned by the common runtime record and uploaded by
     // whichever already-reached scene renderer is selected.
     "material:shader-storage": [],
