@@ -22,7 +22,13 @@ import {
     readLocal,
 } from "./created-functions.js";
 import { IR_INTRINSICS } from "./intrinsics.js";
-import { getterField, ITERATOR_FIELD, unview, isCopy } from "./model.js";
+import {
+    fieldNameOf,
+    getterField,
+    ITERATOR_FIELD,
+    unview,
+    isCopy,
+} from "./model.js";
 import type {
     IrCallee,
     IrExpression,
@@ -161,7 +167,11 @@ export function callLiteralMembers(
             )
         );
     };
-    /** The loops' and the spreads' values that are such literals, each with its iterator's type. */
+    /**
+     * The loops' and the spreads' values that are such literals, each with
+     * its iterator's type: one that iterates itself, as a generator does. The
+     * run time takes another's steps (`bbl::ir::Iteration`).
+     */
     const loopedOver = new Map<IrExpression, ts.Type>();
     const loopOver = (value: IrExpression): void => {
         if (!iterable || !allHave(value, ITERATOR_FIELD)) return;
@@ -169,7 +179,13 @@ export function callLiteralMembers(
             .map(iteratorOf)[0]
             ?.type.getCallSignatures()[0]
             ?.getReturnType();
-        if (type) loopedOver.set(value, type);
+        if (
+            type &&
+            checker
+                .getPropertiesOfType(type)
+                .some(({ name }) => fieldNameOf(name) === ITERATOR_FIELD)
+        )
+            loopedOver.set(value, type);
     };
 
     // The reads of each name; a store, a delete, a call through the property

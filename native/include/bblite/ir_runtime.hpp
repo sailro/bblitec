@@ -7271,20 +7271,29 @@ inline Value generator_return(const Value& generator, const Value& value) {
     return detail::generator_return(generator, Args{value});
 }
 
+namespace detail {
+/** Whether `value` is an object the program gives a `Symbol.iterator`. */
+[[nodiscard]] inline bool has_own_iterator(const Value& value) {
+    return is_program_object(value) && has_property(value, Value(std::string("@@iterator")));
+}
+} // namespace detail
+
 /**
  * A `for...of`, a spread, `Array.from`: the values of an array (its live
  * length), a string's code points, a typed array's numbers, a Map's
- * entries, a Set's values, or what an iterator object or a generator has
- * left. A generator it leaves before its end is closed (its finally blocks
- * run), an exception already unwinding keeping precedence over a close's.
+ * entries, a Set's values, or what an iterator object, a generator or the
+ * iterator of a program's own object has left. A generator it leaves before
+ * its end is closed (its finally blocks run) and a program's iterator has
+ * its `return()` called, an exception already unwinding keeping precedence
+ * over a close's.
  */
 class Iteration {
 public:
     Iteration(const Iteration&) = delete;
     Iteration& operator=(const Iteration&) = delete;
     ~Iteration() noexcept(false) {
-        if (generator_ && !done_)
-            js::close_iterator([&] { generator_->close(); }, exceptions_);
+        if (open())
+            js::close_iterator([&] { close(); }, exceptions_);
     }
     explicit Iteration(const Value& iterable) {
         if (const auto* values = iterable.get_if<Array<Value>>()) {
@@ -7310,8 +7319,7 @@ public:
         } else if (const auto* generator = detail::internal_of<GeneratorState>(iterable)) {
             generator_ = generator->iterator;
             exceptions_ = std::uncaught_exceptions();
-        } else if (iterable.is<ObjectRef>() &&
-                   has_property(iterable, Value(std::string("@@iterator")))) {
+        } else if (detail::has_own_iterator(iterable)) {
             PropertyCache cache;
             const Value fn = get(iterable, "@@iterator", cache);
             if (!fn.is<Function>())
@@ -7325,6 +7333,7 @@ public:
             } else {
                 custom_iterator_ = std::move(custom);
                 custom_caches_ = std::make_unique<CustomCaches>();
+                exceptions_ = std::uncaught_exceptions();
             }
         } else {
             throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
@@ -7332,17 +7341,17 @@ public:
     }
 
     /**
-     * A loop over a generator left by `pending`, what it caught: the
-     * generator not done is closed, its close's error winning over a
+     * A loop over a generator or a program's iterator left by `pending`, what
+     * it caught: one not done is closed, its close's error winning over a
      * return completion (the loop's own generator closed) but not over a
      * throw. The emitter calls it where a yield can close the loop.
      */
     void leave(const std::exception_ptr& pending) {
-        if (!generator_ || done_)
+        if (!open())
             return;
         done_ = true;
         try {
-            generator_->close();
+            close();
         } catch (...) {
             if (!js::is_throw_completion(pending))
                 throw;
@@ -7367,11 +7376,18 @@ public:
             return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
         }
         if (!custom_iterator_.is<Undefined>()) {
+            // A step that throws ends the iteration: its iterator is not closed.
+            done_ = true;
             const Value step =
                 call_method(custom_iterator_, "next", custom_caches_->next_cache, Args{});
+            if (!is_object_like(step))
+                throw js::NamedError("TypeError",
+                                     "Iterator result " + to_string(step) + " is not an object");
             if (truthy(get(step, "done", custom_caches_->done_cache)))
                 return std::nullopt;
-            return get(step, "value", custom_caches_->val_cache);
+            Value value = get(step, "value", custom_caches_->val_cache);
+            done_ = false;
+            return value;
         }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
@@ -7382,6 +7398,23 @@ private:
         PropertyCache done_cache;
         PropertyCache val_cache;
     };
+    /** Whether it holds an iterator to close that has more to give. */
+    [[nodiscard]] bool open() const {
+        return !done_ && (generator_ || !custom_iterator_.is<Undefined>());
+    }
+    void close() const {
+        if (generator_) {
+            generator_->close();
+            return;
+        }
+        PropertyCache cache;
+        const Value method = get(custom_iterator_, "return", cache);
+        if (is_nullish(method))
+            return;
+        const Value result = call(method, custom_iterator_, Args{});
+        if (!is_object_like(result))
+            throw js::NamedError("TypeError", to_string(result) + " is not an object");
+    }
     std::optional<Array<Value>> fast_array_;
     std::size_t fast_index_ = 0;
     std::optional<IteratorState> state_;
@@ -7397,9 +7430,7 @@ private:
  * What array destructuring takes off a value that is not statically an
  * array (`iterated`): a new array of its iteration's first `count` values
  * (fewer when it is done first; no step after it is), with `rest` all of
- * them. Without `rest`, an iteration not done is closed: the runtime's
- * iterators have no `return()`, so closing releases a collection's
- * iteration (its compaction waits for none).
+ * them. Without `rest`, an iteration not done is closed.
  */
 [[nodiscard]] inline Value iterated(const Value& value, double count, bool rest) {
     Array<Value> values;
@@ -7423,7 +7454,7 @@ namespace detail {
     if (internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
         typed_values(value) || value.is<Array<Value>>() || value.is<std::string>())
         return true;
-    return value.is<ObjectRef>() && has_property(value, Value(std::string("@@iterator")));
+    return has_own_iterator(value);
 }
 } // namespace detail
 

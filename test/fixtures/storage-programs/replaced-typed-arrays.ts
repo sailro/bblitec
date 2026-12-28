@@ -10,7 +10,7 @@ const replaced = (): Float32Array => {
     return new Float32Array(1);
 };
 
-let dynamic = new Float32Array([3, 1, 2]);
+let dynamic: Float32Array = new Float32Array([3, 1, 2]);
 if (Math.random() > 2) Object.defineProperty(dynamic, String(dynamic), { value: 1 });
 console.log(dynamic.map((x) => { dynamic = replaced(); return x * 2; }).join());
 dynamic = new Float32Array([3, 1, 2]);
@@ -28,7 +28,7 @@ console.log(dynamic.some((x) => { dynamic = replaced(); return x === 2; }));
 dynamic = new Float32Array([3, 1, 2]);
 console.log(dynamic.sort((a, b) => { dynamic = replaced(); return a - b; }).join());
 
-let native = new Float32Array([3, 1, 2]);
+let native: Float32Array = new Float32Array([3, 1, 2]);
 console.log(native.map((x) => { native = new Float32Array(1); return x * 2; }).join(), native.length);
 native = new Float32Array([3, 1, 2]);
 native.forEach((x, i) => { native = new Float32Array(1); console.log(x, i); });
