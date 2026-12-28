@@ -7,6 +7,7 @@ import { lowerGltfAnimationEvaluator } from "../src/lowering/gltf/animation-eval
 import { lowerGltfAnimationMask } from "../src/lowering/gltf/animation-mask.js";
 import { lowerGltfAnimationPlayback } from "../src/lowering/gltf/animation-playback.js";
 import { lowerGltfWeightedAnimationRuntime } from "../src/lowering/gltf/weighted-animation-runtime.js";
+import { doctoredContext } from "./doctored-store.js";
 import { lowerGltfWeightedAnimationPasses } from "../src/lowering/gltf/weighted-animation-passes.js";
 
 test("emits a group's speed-ratio and mask writers only when reached", () => {
@@ -26,6 +27,23 @@ test("emits a group's speed-ratio and mask writers only when reached", () => {
     assert.match(
         reached.source,
         /asset\.set_clip_mask\(record\.clip, names, include\)/,
+    );
+});
+
+test("an equivalent rewrite of the pin's mask membership still lowers", () => {
+    const context = doctoredContext(
+        "src/animation/animation-group-mask.ts",
+        "return (mask.names.indexOf(name) !== -1) === (mask.mode === AnimationGroupMaskMode.Include);",
+        "return (mask.mode === AnimationGroupMaskMode.Include) === (mask.names.indexOf(name) !== -1);",
+    );
+    assert.match(
+        new AnimationLowerer(context).lowerGroupOperations({ groupMask: true })
+            .source,
+        /void set_animation_mask\(/,
+    );
+    assert.match(
+        lowerGltfAnimationMask(context),
+        /return \(?\(?mask->mode == [\d.]+\)? == /,
     );
 });
 

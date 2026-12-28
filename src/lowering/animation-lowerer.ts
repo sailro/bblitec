@@ -609,74 +609,11 @@ void set_animation_additive_from_frame(
     }
 
     /**
-     * `group.mask = createAnimationGroupMask(names, mode)`: the names the
-     * factory copied, resolved against the asset's own node names.
-     *
-     * The membership rule is the pin's own
-     * `animationGroupMaskRetainsTarget` -- a listed name is retained in
-     * Include mode and dropped in Exclude mode, and a disabled mask retains
-     * everything -- asserted here rather than restated loosely, because it is
-     * the one place the two modes are told apart. What the runtime stores is
-     * the pin's own `resolveAnimationMask` output: a skip flag per node, so
-     * the controller's per-channel test is one lookup. `disabled` is folded
-     * to its factory default of false, which no reached scene writes -- so the
-     * disabled arm is asserted to return exactly that default's answer.
+     * `group.mask = createAnimationGroupMask(names, mode)`: the names and
+     * mode the loader's own mask lowering stores on the clip
+     * (`gltf/animation-mask.ts`).
      */
     private lowerSetAnimationMask(): string {
-        const maskModule = "src/animation/animation-group-mask.ts";
-        const { file, declaration: retains } = this.context.functionDeclaration(
-            maskModule,
-            "animationGroupMaskRetainsTarget",
-        );
-        const returns = this.context.findNodes(
-            retains,
-            (node): node is ts.ReturnStatement => ts.isReturnStatement(node),
-        );
-        if (returns.length !== 2 || !returns[1]?.expression) {
-            this.context.contractError(
-                retains,
-                "Expected the disabled guard and the membership return.",
-            );
-        }
-        // A disabled mask retains every name, which is what makes folding
-        // `disabled` to false safe: the folded-away arm is a no-op.
-        if (returns[0]?.expression?.kind !== ts.SyntaxKind.TrueKeyword) {
-            this.context.contractError(
-                returns[0] ?? retains,
-                "Expected a disabled mask to retain every target.",
-            );
-        }
-        this.context.assertExpressionShape(
-            returns[1].expression,
-            "(mask.names.indexOf(name) !== -1) === " +
-                "(mask.mode === AnimationGroupMaskMode.Include)",
-            "animation group mask membership",
-        );
-        // The enum's two members, from its own declaration: Include is what
-        // the membership test compares against, and a third member would
-        // make the boolean this port carries insufficient.
-        const modes = this.context.findNodes(
-            file,
-            (node): node is ts.EnumDeclaration =>
-                ts.isEnumDeclaration(node) &&
-                node.name.text === "AnimationGroupMaskMode",
-        )[0];
-        const members = modes
-            ? modes.members.map((member) =>
-                  this.context.propertyName(member.name),
-              )
-            : [];
-        if (
-            members.length !== 2 ||
-            members[0] !== "Include" ||
-            members[1] !== "Exclude"
-        ) {
-            this.context.contractError(
-                modes ?? retains,
-                "Expected AnimationGroupMaskMode to declare Include and " +
-                    "Exclude alone.",
-            );
-        }
         return `void set_animation_mask(
     Engine& engine,
     AnimationGroupHandle group,
