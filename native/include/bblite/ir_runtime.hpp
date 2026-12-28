@@ -2225,6 +2225,14 @@ struct Object {
     }
 };
 
+namespace detail {
+/** A function's key in a weak collection: by its identity where other values hold the same function. */
+[[nodiscard]] inline js::WeakKey function_key(const Function& function) {
+    return function.shares_identity() ? js::WeakKey::from_identity(function.identity())
+                                      : js::WeakKey(function.weak_identity());
+}
+} // namespace detail
+
 inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
     if (const auto* object = key.get_if<ObjectRef>()) {
         if (*object) {
@@ -2239,8 +2247,7 @@ inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
     if (const auto* array = key.get_if<Array<Value>>())
         return js::WeakKey(array->retained_storage());
     if (const auto* function = key.get_if<Function>())
-        return function->shares_identity() ? js::WeakKey::from_identity(function->identity())
-                                           : js::WeakKey(function->weak_identity());
+        return detail::function_key(*function);
     if (const auto* engine = key.get_if<EngineObject>())
         return engine->lifetime_key();
     return std::nullopt;
@@ -4493,36 +4500,25 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 /** The class a function value is, if it is one. */
 [[nodiscard]] inline const Class* class_of(const Function& function);
 
-/**
- * The properties a program gives its function values (`fn.x = 1`,
- * `Object.assign(fn, ...)`): an object per function, by the function's
- * identity, which a realm never reuses. A function given none has none.
- */
-inline std::map<std::size_t, Value>& function_properties() {
-    struct FunctionPropertyTable {
-        std::map<std::size_t, Value> table;
-    };
-    return js::realm_scratch<FunctionPropertyTable>().table;
-}
-[[nodiscard]] inline const Value* function_own_properties(const Function& function) {
-    const auto found = function_properties().find(function.identity());
-    return found == function_properties().end() ? nullptr : &found->second;
-}
 } // namespace detail
 
 /** A new object literal of no properties, to add them to. */
 [[nodiscard]] inline Value make_literal();
 
 namespace detail {
-/** Named properties follow the array storage across aliases and growth.
- * A weak key lets a property refer back to the array without rooting it. */
-[[nodiscard]] inline Value array_properties(const Array<Value>& values, bool create = false) {
+/**
+ * The named properties a program gives an array or a function: an object of
+ * their own, none until one is written or `create` asks for it. Its weak key
+ * follows the array's storage or the function across copies, and lets a
+ * property refer back to its owner without rooting it.
+ */
+[[nodiscard]] inline Value named_properties(const js::WeakKey& owner, bool create) {
     struct Table {
         std::optional<js::WeakMap<Value>> properties;
     };
     auto& table = js::realm_scratch<Table>().properties;
     if (table) {
-        const auto own = table->get(values.retained_storage());
+        const auto own = table->get(owner);
         if (own.has_value())
             return *own;
     }
@@ -4531,8 +4527,14 @@ namespace detail {
     if (!table)
         table.emplace();
     Value own = make_literal();
-    table->set(values.retained_storage(), own);
+    table->set(owner, own);
     return own;
+}
+[[nodiscard]] inline Value array_properties(const Array<Value>& values, bool create = false) {
+    return named_properties(values.retained_storage(), create);
+}
+[[nodiscard]] inline Value function_properties(const Function& function, bool create = false) {
+    return named_properties(function_key(function), create);
 }
 } // namespace detail
 
@@ -4680,10 +4682,11 @@ namespace detail {
     }
     if (const auto* function = object.get_if<Function>()) {
         // Its own properties, which the program gave it, first.
-        if (const Value* own = detail::function_own_properties(*function))
-            if ((*own->get_if<ObjectRef>())->shape->find(key)) {
+        const Value own = detail::function_properties(*function);
+        if (const auto* properties = own.get_if<ObjectRef>())
+            if ((*properties)->shape->find(key)) {
                 PropertyCache own_cache;
-                return get(*own, key, own_cache);
+                return get(own, key, own_cache);
             }
         // A class's value answers its static methods.
         if (const Class* cls = detail::class_of(*function))
@@ -4956,11 +4959,8 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     }
     // A function is an object: its properties are its own object's.
     if (const auto* function = object.get_if<Function>()) {
-        auto [own, created] = detail::function_properties().try_emplace(function->identity());
-        if (created)
-            own->second = make_literal();
         PropertyCache own_cache;
-        set(own->second, key, value, own_cache, strictness);
+        set(detail::function_properties(*function, true), key, value, own_cache, strictness);
         return;
     }
     detail::failed_write(strictness, "Cannot create property '" + std::string(key) + "' on " +
@@ -6305,10 +6305,12 @@ template <typename... Arguments>
         return std::find(members.begin(), members.end(), name) != members.end() ||
                name == "@@iterator" || js::object_prototype_has_property(name);
     }
-    if (const auto* function = object.get_if<Function>())
-        if (const Value* own = detail::function_own_properties(*function))
-            if ((*own->get_if<ObjectRef>())->shape->find(name))
+    if (const auto* function = object.get_if<Function>()) {
+        const Value own = detail::function_properties(*function);
+        if (const auto* properties = own.get_if<ObjectRef>())
+            if ((*properties)->shape->find(name))
                 return true;
+    }
     if (const auto* engine_object = object.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
             return has_property(*view, key);
@@ -9390,8 +9392,9 @@ void each_own_property(Value source, std::initializer_list<std::string_view> exc
             },
             visit, excluded);
     } else if (const auto* function = source.get_if<Function>()) {
-        if (const Value* own = detail::function_own_properties(*function))
-            detail::NamedKeys(**own->get_if<ObjectRef>(), detail::Enumerability::at_visit)
+        const Value own = detail::function_properties(*function);
+        if (const auto* properties = own.get_if<ObjectRef>())
+            detail::NamedKeys(**properties, detail::Enumerability::at_visit)
                 .each(source, visit, excluded);
     } else if (const auto* text = source.get_if<std::string>()) {
         const auto characters = js::string_split(*text, "");
@@ -10946,8 +10949,9 @@ own_keys(const Object& object, bool enumerable_only) {
         for (std::size_t index = 0; index < length; ++index)
             keys.push_back(std::to_string(index));
     } else if (const auto* function = value.get_if<Function>()) {
-        if (const Value* own = detail::function_own_properties(*function))
-            return key_names(*own);
+        const Value own = detail::function_properties(*function);
+        if (own.is<ObjectRef>())
+            return key_names(own);
     } else if (is_nullish(value)) {
         js::throw_nullish_access("Cannot convert undefined or null to object");
     }
@@ -11167,8 +11171,9 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     if (is_nullish(value))
         js::throw_nullish_access("Cannot convert undefined or null to object");
     if (const auto* function = value.get_if<Function>()) {
-        const Value* own = detail::function_own_properties(*function);
-        return own && (*own->get_if<ObjectRef>())->shape->find(key).has_value();
+        const Value own = detail::function_properties(*function);
+        const auto* properties = own.get_if<ObjectRef>();
+        return properties && (*properties)->shape->find(key).has_value();
     }
     if (const auto* engine_object = value.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
@@ -11239,10 +11244,7 @@ inline Value object_freeze(const Value value) {
         if (own.is<ObjectRef>())
             static_cast<void>(object_freeze(own));
     } else if (const auto* function = value.get_if<Function>()) {
-        auto [own, created] = detail::function_properties().try_emplace(function->identity());
-        if (created)
-            own->second = make_literal();
-        static_cast<void>(object_freeze(own->second));
+        static_cast<void>(object_freeze(detail::function_properties(*function, true)));
     }
     return value;
 }
@@ -11254,8 +11256,9 @@ inline Value object_freeze(const Value value) {
     if (const auto* values = value.get_if<Array<Value>>())
         return detail::frozen(*values);
     if (const auto* function = value.get_if<Function>()) {
-        const Value* own = detail::function_own_properties(*function);
-        return own && (*own->get_if<ObjectRef>())->frozen();
+        const Value own = detail::function_properties(*function);
+        const auto* properties = own.get_if<ObjectRef>();
+        return properties && (*properties)->frozen();
     }
     // Storage keeps dynamic an object frozen, then asked whether it is.
     return !value.is<EngineObject>();

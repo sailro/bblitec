@@ -6155,7 +6155,12 @@ struct EnvironmentIdentity {
     Engine* engine = nullptr;
     std::shared_ptr<SceneState> scene;
     std::uint64_t value = 0;
-    friend bool operator==(const EnvironmentIdentity&, const EnvironmentIdentity&) = default;
+    /** What a `loadEnvironment` the program holds the result of made (`ir::hold_environment`). */
+    std::shared_ptr<const EnvironmentState> state{};
+    friend bool operator==(const EnvironmentIdentity& left, const EnvironmentIdentity& right) {
+        return left.engine == right.engine && left.scene == right.scene &&
+               left.value == right.value;
+    }
 };
 struct DeviceRecoveryRegistration {
     Engine* engine = nullptr;

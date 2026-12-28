@@ -1,5 +1,6 @@
 #include <bblite/ir_clone.hpp>
 #include <bblite/ir_engine.hpp>
+#include <bblite/ir_local_cubemap.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_generator.hpp>
 #include <bblite/library_runtime.hpp>
@@ -361,6 +362,68 @@ void check_array_property_cycles() {
         assert(js::gc::registry.weak_maps == 0);
     }
     assert(js::gc::registry.nodes.empty());
+}
+
+/** A function's own properties go with it, also where they refer back to it. */
+void check_function_property_lifetime() {
+    {
+        const js::RealmScope realm;
+        const auto held = std::make_shared<int>(0);
+        for (int index = 0; index < 100; ++index) {
+            const Value function(Function(
+                js::make_closure(std::tuple{held}, [](auto&, Value, Args) { return Value(); })));
+            PropertyCache cache;
+            set(function, "self", function, cache);
+            assert(get(function, "self") == function);
+        }
+        static_cast<void>(js::collect_cycles());
+        assert(held.use_count() == 1);
+        assert(js::gc::registry.weak_maps == 0);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+/** A loaded environment lives as long as the program holds the load's result. */
+void check_held_environment_lifetime() {
+    const js::RealmScope realm;
+    Engine engine;
+    Scene scene;
+    scene.engine = &engine;
+    std::weak_ptr<const EnvironmentState> dropped;
+    for (int load = 0; load < 3; ++load) {
+        scene.state->environment_identity = next_scene_uniform_object_identity();
+        auto state = std::make_shared<const EnvironmentState>();
+        const std::weak_ptr<const EnvironmentState> loaded = state;
+        const EnvironmentIdentity environment = hold_environment(scene, std::move(state));
+        assert(dropped.expired());
+        assert(held_environment(environment) == loaded.lock());
+        const EnvironmentIdentity named{scene.engine, scene.state,
+                                        scene.state->environment_identity};
+        assert(environment == named);
+        dropped = loaded;
+    }
+    assert(dropped.expired());
+}
+
+struct LateScratch {
+    int uses = 0;
+};
+struct ScratchUser {
+    bool armed = false;
+    ~ScratchUser() {
+        if (armed)
+            ++js::realm_scratch<LateScratch>().uses;
+    }
+};
+/** A value made while a realm clears its own is cleared with it. */
+void check_scratch_made_during_teardown() {
+    {
+        const js::RealmScope realm;
+        js::realm_scratch<ScratchUser>().armed = true;
+    }
+    assert(js::realm_state.clear_scratch.empty());
+    const js::RealmScope realm;
+    assert(js::realm_scratch<LateScratch>().uses == 0);
 }
 
 void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
@@ -951,8 +1014,8 @@ void check_inconsistent_comparators() {
     for (std::size_t index = 0; index < 64; ++index)
         values.push_back(static_cast<double>(index));
     std::size_t calls = 0;
-    static_cast<void>(pinned::array_sort(
-        values, [&](double, double) { return calls++ % 60 == 0 ? 1.0 : -1.0; }));
+    static_cast<void>(
+        pinned::array_sort(values, [&](double, double) { return calls++ % 60 == 0 ? 1.0 : -1.0; }));
     double sum = 0.0;
     for (const double value : values)
         sum += value;
@@ -967,6 +1030,9 @@ int main() {
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();
+    check_function_property_lifetime();
+    check_held_environment_lifetime();
+    check_scratch_made_during_teardown();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
