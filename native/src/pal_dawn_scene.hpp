@@ -2542,7 +2542,6 @@ constexpr std::uint32_t base_vertex_attribute_count = 6;
 void fill_base_vertex_attributes(WGPUVertexAttribute* attributes);
 
 struct PipelineKindTraits {
-    bool standard = false;
     bool transparent = false;
     WGPUCullMode cull = WGPUCullMode_Back;
     WGPUFrontFace front = WGPUFrontFace_CCW;

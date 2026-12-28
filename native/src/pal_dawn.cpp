@@ -150,12 +150,7 @@ void fill_base_vertex_attributes(WGPUVertexAttribute* attributes) {
 
 PipelineKindTraits pipeline_traits(upstream::RenderPipelineKind kind) {
     const RenderPipelineKindTraits traits = pipeline_kind_traits(kind);
-    if (traits.family == upstream::RenderMaterialKind::node) {
-        dawn_error("render pipeline arm " + std::to_string(static_cast<int>(kind.arm)) +
-                   " is not implemented yet.");
-    }
     PipelineKindTraits result;
-    result.standard = traits.family == upstream::RenderMaterialKind::standard;
     result.transparent = traits.transparent;
     result.cull = dawn_cull_mode(traits.cull);
     result.front = dawn_front_face(traits.clockwise_front_face);
@@ -307,10 +302,9 @@ DawnPipeline& pipeline_for(DawnState& state, upstream::RenderPipelineKind kind,
     // Every other family draws through its composed variant pipelines;
     // this one builds ShaderMaterial pipelines alone.
     if (!traits.shader) {
-        dawn_error(traits.standard ? "transcribed Standard pipeline requested; the composed "
-                                     "variants own every Standard draw."
-                                   : "transcribed PBR pipeline requested; the composed "
-                                     "variants own every PBR draw.");
+        dawn_error("a ShaderMaterial pipeline was requested for render pipeline arm " +
+                   std::to_string(static_cast<int>(kind.arm)) +
+                   ", whose draws the composed variants own.");
     }
     const upstream::ShaderVariantInfo& shader_info = upstream::shader_variant_info(shader_variant);
     if (!shader_info.draw_reachable)
