@@ -631,6 +631,12 @@ function engineProgram(
                 ? spelling
                 : undefined;
         },
+        foldedRead: (read) => {
+            const spelling = lowered.reach.storeSpellings.get(read);
+            return spelling?.kind === STORE_SPELLING_KIND.foldedRead
+                ? spelling
+                : undefined;
+        },
         factoredCallKey: (call) => {
             if (lowered.reach.runtimeMeshes.has(call)) return undefined;
             return lowered.reach.preparedCalls.get(call)?.factored?.key;

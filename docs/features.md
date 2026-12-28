@@ -154,7 +154,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
   - Views, flags & shadows: `createStandardNoColorMaterialView` works in runtime pass loops; depth-only tasks use each material's pipeline (`depthOnlyFragment` discards). `needAlphaBlending`/`depthWrite` read shader factory flags (`undefined` on other families). Alpha-to-coverage works on Standard/PBR/shader (`NodeMaterial` refuses). Storage uploads preserve typed-array/`DataView`/`ArrayBufferView` byte ranges. `setShadowCasterMaterial` binds alternate casters (PCF/CSM caches shader no-color views and follows override chains; shader ESM views unsupported).
 - **External video textures**: closed zero-parameter producer before engine start.
 - **Node materials**: closed NME graphs; live scalar input writes; vector writes and topology changes refuse. Geometry MRTs require static packed `FLOAT` attributes.
-- **Material plugins**: explicit enablement and constant priorities; priority mutation and dynamic shader signatures refuse.
+- **Material plugins**: explicit enablement and constant priorities; priority mutation and dynamic shader signatures refuse. WGSL composed from the canvas size or the camera `fov` holds the configured window's and the program's one stored value; a run that reads another throws at the plugin store.
 
 ## Animation and deformation
 

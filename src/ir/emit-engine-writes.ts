@@ -437,22 +437,30 @@ export function emitEngineWrite(
         object.handle === "material" &&
         name === ENGINE_MEMBER_DISPATCH.plugins &&
         spelling?.kind === STORE_SPELLING_KIND.materialPlugins
-    )
-        return spelling.signature < 0
-            ? `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`
-            : spelling.members.length === 0
-              ? materialPluginsAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                )
-              : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                    spelling.members,
-                    "plugin_list",
-                )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
+    ) {
+        if (spelling.signature < 0)
+            return `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`;
+        const check =
+            spelling.checked === undefined
+                ? ""
+                : `bbl::ir::check_folded_reads<${spelling.checked}>(); `;
+        return (
+            check +
+            (spelling.members.length === 0
+                ? materialPluginsAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                  )
+                : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                      spelling.members,
+                      "plugin_list",
+                  )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`)
+        );
+    }
     // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
     // store (`meshIdsDefinition`; the engine reach refuses an id
     // written after a set resolved).

@@ -378,6 +378,10 @@ export interface EngineProgram {
     readonly flatMarkup: (
         store: IrExpression,
     ) => Extract<StoreSpelling, { kind: "lowered-flat" }> | undefined;
+    /** The value generation composed a plugin's WGSL with for this read (its `folded-read` spelling). */
+    readonly foldedRead: (
+        read: IrExpression,
+    ) => Extract<StoreSpelling, { kind: "folded-read" }> | undefined;
     /** Factoring key for prepared calls whose post-creation writes can be hoisted across arms. */
     readonly factoredCallKey?: (call: IrExpression) => string | undefined;
     /** Whether an expression has site-specific engine lowering that must not be merged across arms. */
@@ -12390,8 +12394,23 @@ class ProgramEmitter {
         return `native_${struct}`;
     }
 
-    /** The expression's C++ as it is naturally held. */
+    /** The expression's C++ as it is naturally held; one a fold took a value for is compared with it (`folded-read`). */
     private natural(
+        expression: IrExpression,
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const folded = this.engineProgram?.foldedRead(expression);
+        const spelled = this.spellNatural(expression, kind, scope);
+        return folded
+            ? {
+                  cpp: `bbl::ir::folded_read<${folded.fold}>(${this.convertSpelled(spelled, "number", expression.node)}, ${numberLiteral(folded.value)})`,
+                  held: "number",
+              }
+            : spelled;
+    }
+
+    private spellNatural(
         expression: IrExpression,
         kind: Held,
         scope: Scope,

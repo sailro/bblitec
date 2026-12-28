@@ -1318,6 +1318,24 @@ struct PluginSamplerNames {
     const char* sampler;
 };
 
+/** Whether each read that the plugin fold `Fold` took a value for gave the run that value. */
+template <std::size_t Fold> inline bool folded_reads_hold = true;
+
+/** A read whose value generation composed a plugin's WGSL with, `folded`: the run's, compared with it. */
+template <std::size_t Fold> [[nodiscard]] double folded_read(double value, double folded) {
+    if (value != folded)
+        folded_reads_hold<Fold> = false;
+    return value;
+}
+
+/** Before the plugin list of `Fold` is attached: its WGSL holds the values the reads gave. */
+template <std::size_t Fold> void check_folded_reads() {
+    if (!folded_reads_hold<Fold>)
+        throw std::runtime_error(
+            "A material plugin's WGSL was composed for the window size and the camera "
+            "fov the program was generated with; this run reads others.");
+}
+
 /**
  * The textures a material plugin binds, added to `material` after its list's
  * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called

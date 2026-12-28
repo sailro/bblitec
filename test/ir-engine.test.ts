@@ -4048,6 +4048,66 @@ test("a custom post-process task refuses an option its native pass lacks", () =>
     task("resolveTexture: null");
 });
 
+test("plugin WGSL folded with the canvas size and the camera fov is checked against the run's", (t) => {
+    const compile = (cameraStores: string) =>
+        compileIrSource(
+            `
+import { addToScene, createBox, createEngine, createFreeCamera, createPbrMaterial, createSceneContext, registerScene, startEngine, type MaterialPlugin, type PbrMaterialProps } from "@babylonjs/lite";
+function install(material: PbrMaterialProps, values: readonly number[]): void {
+    const parts: string[] = [];
+    for (const value of values) parts.push(value.toFixed(4));
+    const text = parts.join(",");
+    const plugin: MaterialPlugin = {
+        name: "sized",
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: \`color=color*vec3f(\${text});\` } : null),
+    };
+    material.plugins = [...(material.plugins ?? []), plugin];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
+    ${cameraStores}
+    scene.camera = camera;
+    const material = createPbrMaterial({});
+    install(material, [canvas.width, canvas.height, camera.fov]);
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+            { fileName: "sized-plugin.ts", width: 800, height: 400 },
+        );
+    const { cpp, manifest } = compile("camera.fov = 0.5;");
+    assert.match(
+        JSON.stringify(manifest.scenePbrMaterials),
+        /vec3f\(800\.0000,400\.0000,0\.5000\)/,
+    );
+    for (const value of ["800\\.0", "400\\.0", "0\\.5"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::folded_read<0>\\([^;]*?, ${value}\\)`),
+        );
+    assert.match(
+        cpp,
+        /bbl::ir::check_folded_reads<0>\(\); bbl::set_material_plugins\(/,
+    );
+    buildIrNative(t, "ir-engine-native/sized-plugin", cpp, manifest.features, {
+        flags: HEADLESS_REALM_FLAGS,
+    });
+    // A fov the program stores twice is not one value.
+    assert.match(
+        compile("camera.fov = 0.5; camera.fov = 0.6;").cpp,
+        /Runtime-generated MaterialPlugin WGSL is not supported natively/,
+    );
+});
+
 test("an engine record read whole is the record's own object, or a frozen copy of its numbers", (t) => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(

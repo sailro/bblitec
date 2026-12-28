@@ -1624,6 +1624,8 @@ export class ReachState {
     readonly taskTargets: Map<IrExpression, TaskTarget>;
     readonly pickInputs = new Map<IrExpression, Set<string>>();
     readonly keyedStores: Map<IrExpression, readonly KeyedStore[]>;
+    /** The plugin stores whose fold took a value for a read (`folded-read`), each at its fold's index. */
+    readonly checkedFolds: IrExpression[] = [];
     /** Whether a live pure-2D binding draws from the seeded JS generator. */
     jsRandomReached: boolean;
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
