@@ -241,12 +241,14 @@ import {
     isReadOnlyLiteral,
     knownOptionRecord,
     literalOf,
+    keepsDeclaredElements,
     localInitializer,
     numberLanes,
     objectField,
     objectFields,
     type OptionLiteral,
     programCallee,
+    readsAsDeclared,
     UNKNOWN_AT_GENERATION,
     unview,
     unwrittenField,
@@ -308,6 +310,21 @@ function mayInvokeGetter(
     return getter;
 }
 
+/** Refuses `operation`'s options held by a local whose literal the program may change before the call: the call reads them then. */
+function refuseChangedOptions(
+    operation: string,
+    options: IrExpression,
+    names: Iterable<string>,
+): void {
+    if (options.kind !== "local") return;
+    for (const name of names)
+        if (!readsAsDeclared(options.local, undefined, name))
+            refuse(
+                options.node,
+                `${operation}'s '${name}' may change after its options' literal, which is not reached yet.`,
+            );
+}
+
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -340,6 +357,7 @@ export function sceneShaderMaterial(
             "createShaderMaterial's options are an object literal here.",
         );
     const fail = (message: string): never => refuse(site, message);
+    refuseChangedOptions("createShaderMaterial", rawOptions, fields.keys());
     const known: Record<string, GenerationValue> = {};
     /** The uniforms literal's entries whose `defaultValue` only the run knows (flattened index -> original element location). */
     const runtimeDefaultEntries = new Map<
@@ -669,7 +687,9 @@ function spreadUniformArray(
     if (node.kind === "array") return node;
     if (node.kind === "local" && !node.local.reassigned) {
         const init = localInitializer(node.local);
-        return init ? spreadUniformArray(init, checker, depth + 1) : undefined;
+        return init && keepsDeclaredElements(node.local)
+            ? spreadUniformArray(init, checker, depth + 1)
+            : undefined;
     }
     if (node.kind === "conditional") {
         const test = closedGenerationValue(node.test, checker);
@@ -870,6 +890,7 @@ export function effectWrapperDescriptor(
             return fail(
                 "createEffectWrapper's descriptor is not an object generation knows here.",
             );
+        refuseChangedOptions("createEffectWrapper", raw, fields.keys());
         known = {};
         for (const [fieldName, part] of fields) {
             if (!allowed.includes(fieldName as (typeof allowed)[number]))

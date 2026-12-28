@@ -31,6 +31,7 @@ import {
     accessorNames,
     definesAccessors,
     hasEffects,
+    hasOwnEffect,
     type AccessorReads,
 } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
@@ -88,17 +89,31 @@ import {
     canvasSizeAxis,
     NATIVE_FUNCTION_GLOBALS,
 } from "../compiler/canvas.js";
-import { foldMathCall } from "../compiler/math-intrinsics.js";
 import {
-    foldNumberFormat,
-    numberFormatOf,
-} from "../compiler/number-intrinsics.js";
+    BIGINT_ARRAY_KINDS,
+    TYPED_ARRAY_KINDS,
+} from "../compiler/data-types/typed-arrays.js";
+import { numberFormatOf } from "../compiler/number-intrinsics.js";
+import {
+    foldBinary,
+    foldLibraryCall,
+    foldTemplate,
+    foldUnary,
+    generationTruthy,
+    knownMethodCall,
+    UNKNOWN_AT_GENERATION,
+    type GenerationValue,
+} from "./fold.js";
 import { isSampleCount } from "../compiler/option-helpers.js";
 import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import {
     admitsUndefined,
     holdsOnly,
     presentMembers,
+    recordObjectType,
+    valueKindOf,
+    valueKinds,
+    type ValueKind,
 } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
@@ -139,7 +154,13 @@ import {
     soleClassMethod,
     unview,
 } from "./model.js";
-export { engineCallName, localInitializer, unview };
+export {
+    engineCallName,
+    localInitializer,
+    UNKNOWN_AT_GENERATION,
+    unview,
+    type GenerationValue,
+};
 import {
     argumentAt,
     containsReturn,
@@ -880,20 +901,6 @@ function hostPresentation(
 export type IrEntryOptions = EntryOptions &
     Pick<ResolvedCompileOptions, "hostPage" | "runtimeLocationSearch">;
 
-/** A value generation knows: a constant, or an array or object literal of known values. */
-export type GenerationValue =
-    | number
-    | string
-    | boolean
-    | bigint
-    | null
-    | undefined
-    | readonly GenerationValue[]
-    | { readonly [key: string]: GenerationValue };
-
-/** What `generationValue` answers for a value only the run time knows. */
-export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
-
 /**
  * The locals never reassigned whose every read leaves their value as it is:
  * an element read's object, a `length` read's, an engine operation's
@@ -932,6 +939,38 @@ const programFields = new WeakMap<
 function engineObjectStore(object: IrExpression): boolean {
     return (
         object.kind !== "view" && engineHandleKind(object.type) !== undefined
+    );
+}
+
+/**
+ * Whether evaluating the expression itself, once its operands are, leaves
+ * every object of the program as it is: one without effects, a store to a
+ * local or an engine object, or an engine operation that writes none of its
+ * arguments and is given no function to call.
+ */
+export function leavesObjects(
+    expression: IrExpression,
+    reads: AccessorReads,
+): boolean {
+    if (!hasOwnEffect(expression, reads)) return true;
+    if (expression.kind === "assign" || expression.kind === "update")
+        return (
+            expression.target.kind === "local" ||
+            (expression.target.kind === "property" &&
+                engineObjectStore(expression.target.object))
+        );
+    if (expression.kind !== "call") return false;
+    const operation = engineOperation(engineCallName(expression) ?? "");
+    return (
+        operation !== undefined &&
+        !operation.parameters.some(
+            (parameter) => parameter.kind === "bag" && parameter.writesFields,
+        ) &&
+        !expression.arguments.some(
+            ({ value }) =>
+                value.kind === "closure" ||
+                value.type.getCallSignatures().length > 0,
+        )
     );
 }
 
@@ -1240,6 +1279,231 @@ let wholeLiterals = new WeakSet<IrLocal>();
  */
 let changedLiterals = new WeakSet<IrLocal>();
 
+/**
+ * What the program's stores (`LiteralStore`) may change of a literal,
+ * whichever alias they go through.
+ */
+interface LiteralWrites {
+    /** The property names they write; undefined where one may write any. */
+    readonly names: ReadonlySet<string> | undefined;
+    /** Whether one writes a key only the run knows of an object that is no array. */
+    readonly keyed: boolean;
+    /** The kinds of the elements of the arrays they change. */
+    readonly elements: ReadonlySet<ValueKind>;
+}
+let literalWrites: LiteralWrites = {
+    names: undefined,
+    keyed: true,
+    elements: new Set(["unknown"]),
+};
+
+function literalWritesOf(
+    names: ReadonlySet<string> | undefined,
+    stores: readonly LiteralStore[],
+): LiteralWrites {
+    const elements = new Set<ValueKind>();
+    let keyed = false;
+    for (const { object, name } of stores)
+        for (const member of presentMembers(object.type)) {
+            const library = libraryName(member) ?? "";
+            if (
+                TYPED_ARRAY_KINDS.has(library) ||
+                BIGINT_ARRAY_KINDS.has(library)
+            )
+                continue;
+            const element = member.getNumberIndexType();
+            const kind = valueKindOf(member);
+            if (element && !member.getStringIndexType())
+                for (const each of valueKinds(element)) elements.add(each);
+            else if (kind === "unknown") elements.add(kind);
+            if (name === undefined && (!element || member.getStringIndexType()))
+                keyed = true;
+        }
+    return { names, keyed, elements };
+}
+
+/** Whether no store of the program can reach an object or array generation read off a literal (`literalWrites`), at any depth. */
+function unwrittenValue(value: GenerationValue): boolean {
+    if (typeof value !== "object" || value === null) return true;
+    const { names, keyed, elements } = literalWrites;
+    if (isGenerationList(value))
+        return (
+            (elements.size === 0 ||
+                (value.length > 0 &&
+                    !elements.has("unknown") &&
+                    value.every(
+                        (each) =>
+                            !elements.has(
+                                each === null
+                                    ? "null"
+                                    : (typeof each as ValueKind),
+                            ),
+                    ))) &&
+            value.every(unwrittenValue)
+        );
+    return (
+        names !== undefined &&
+        !keyed &&
+        Object.entries(value).every(
+            ([name, each]) => !names.has(name) && unwrittenValue(each),
+        )
+    );
+}
+
+/**
+ * Whether the run reads of the literal a local holds from its start what
+ * generation does: `value`, the whole of it or, for a `name`, that
+ * property. A primitive, a decoded document (which no run reads, so none
+ * changes), a literal of primitives, or of records of them, no read of the
+ * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the program can
+ * reach (`unwrittenValue`).
+ */
+export function readsAsDeclared(
+    local: IrLocal,
+    value: GenerationValue,
+    name?: string,
+): boolean {
+    const nested = typeof value === "object" && value !== null;
+    if (name === undefined && !nested) return true;
+    if (nested && documentObjects.has(value)) return true;
+    if (wholeLiterals.has(local)) return true;
+    if (
+        readOnlyLiterals.has(local) &&
+        (name === undefined
+            ? holdsFields(value) ||
+              (isGenerationList(value) &&
+                  value.every((each) => holdsFields(each)) &&
+                  writesElements(local))
+            : !nested)
+    )
+        return true;
+    return unwrittenValue(name === undefined ? value : { [name]: value });
+}
+
+/** Whether a value generation knows is a primitive, or an array or a record of primitives. */
+function holdsFields(value: GenerationValue): boolean {
+    return (
+        typeof value !== "object" ||
+        value === null ||
+        Object.values(value).every(
+            (field) => typeof field !== "object" || field === null,
+        )
+    );
+}
+
+/** Whether a local's array literal writes each of its objects in place: one a local holds there has another name (`literalOf`). */
+function writesElements(local: IrLocal): boolean {
+    const initializer = localInitializer(local);
+    const array = initializer && unview(initializer);
+    return (
+        array?.kind === "array" &&
+        array.elements.every(
+            ({ spread, value }) =>
+                !spread &&
+                (holdsPrimitives(value.type) ||
+                    ["object", "array"].includes(unview(value).kind)),
+        )
+    );
+}
+
+/** Whether the array literal a local holds from its start keeps its elements: `readsAsDeclared` of a list whose elements only the run knows. */
+export function keepsDeclaredElements(local: IrLocal): boolean {
+    const element = local.type.getNumberIndexType();
+    return (
+        wholeLiterals.has(local) ||
+        readOnlyLiterals.has(local) ||
+        (element !== undefined &&
+            !literalWrites.elements.has("unknown") &&
+            [...valueKinds(element)].every(
+                (kind) => !literalWrites.elements.has(kind),
+            ))
+    );
+}
+
+/**
+ * The locals never reassigned whose literal no read hands out and no store
+ * goes through: each reads a primitive of it, at any depth, or copies it
+ * (`COPYING_CALLS`).
+ */
+let privateLiterals = new WeakSet<IrLocal>();
+
+/** The library functions that read an argument whole and keep none of it. */
+const COPYING_CALLS: ReadonlySet<string> = new Set([
+    "structuredClone",
+    "JSON.stringify",
+]);
+
+/** The locals never reassigned, by the name declaring each (`recordLocalInitializers`). */
+const declaredLocals = new WeakMap<ts.Node, IrLocal>();
+
+/**
+ * Whether a store of the program may change the array or record the constant
+ * `name` declares holds from its start: one `readsAsDeclared` answers for
+ * where generation knows the whole, else one whose type holds what a store
+ * writes (`literalWrites`), at any depth.
+ */
+export function constantWritten(
+    name: ts.Node,
+    checker: ts.TypeChecker,
+): boolean {
+    const local = declaredLocals.get(name);
+    const initializer = local && localInitializer(local);
+    if (
+        !local ||
+        !initializer ||
+        wholeLiterals.has(local) ||
+        privateLiterals.has(local)
+    )
+        return false;
+    const value = generationValue(initializer);
+    return value === UNKNOWN_AT_GENERATION
+        ? typeWritten(local.type, checker, new Set())
+        : !readsAsDeclared(local, value);
+}
+
+/** Whether a store of the program writes what an array or a plain record of a type holds (`literalWrites`), at any depth. */
+function typeWritten(
+    type: ts.Type,
+    checker: ts.TypeChecker,
+    seen: Set<ts.Type>,
+): boolean {
+    const { names, elements } = literalWrites;
+    return presentMembers(type).some((member) => {
+        if (seen.has(member) || valueKindOf(member) !== "object") return false;
+        seen.add(member);
+        const keyed = member.getStringIndexType();
+        const element = keyed ?? member.getNumberIndexType();
+        if (element)
+            return (
+                (keyed
+                    ? names === undefined ||
+                      names.size > 0 ||
+                      literalWrites.keyed
+                    : elements.has("unknown") ||
+                      [...valueKinds(element)].some((kind) =>
+                          elements.has(kind),
+                      )) || typeWritten(element, checker, seen)
+            );
+        // A class of the library changes through its methods, no store.
+        return (
+            recordObjectType(checker, member) &&
+            libraryName(member) === undefined &&
+            member
+                .getProperties()
+                .some(
+                    (property) =>
+                        names === undefined ||
+                        names.has(property.name) ||
+                        typeWritten(
+                            checker.getTypeOfSymbol(property),
+                            checker,
+                            seen,
+                        ),
+                )
+        );
+    });
+}
+
 /** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
 export function isReadOnlyLiteral(local: IrLocal): boolean {
     return readOnlyLiterals.has(local);
@@ -1252,10 +1516,8 @@ export function isChangedLiteral(local: IrLocal): boolean {
 
 /**
  * A local's value from the expression it holds from its start (its
- * initializer, or the literal a followed call passes it): a primitive's,
- * a decoded document's (which no run reads, so none changes), or, for an
- * object or an array the program may mutate after, a literal of
- * primitives no read changes (`readOnlyLiterals`, `wholeLiterals`).
+ * initializer, or the literal a followed call passes it), where its reads
+ * read that (`readsAsDeclared`).
  */
 function readOnlyValue(
     local: IrLocal,
@@ -1265,14 +1527,7 @@ function readOnlyValue(
     readingLocals.add(local);
     try {
         const value = generationValue(source);
-        return typeof value !== "object" ||
-            value === null ||
-            wholeLiterals.has(local) ||
-            documentObjects.has(value) ||
-            (readOnlyLiterals.has(local) &&
-                Object.values(value).every(
-                    (field) => typeof field !== "object" || field === null,
-                ))
+        return value === UNKNOWN_AT_GENERATION || readsAsDeclared(local, value)
             ? value
             : UNKNOWN_AT_GENERATION;
     } finally {
@@ -1463,6 +1718,17 @@ function unchangedElements(
             })
         );
     });
+}
+
+/** Whether every value of a type is a number, a string, a boolean, null or undefined. */
+function holdsPrimitives(type: ts.Type): boolean {
+    return holdsOnly(type, [
+        "number",
+        "string",
+        "boolean",
+        "null",
+        "undefined",
+    ]);
 }
 
 /**
@@ -2221,7 +2487,15 @@ function recordLocalInitializers(program: IrProgram): void {
     // The element reads a property read or a taker counts, and the other
     // element reads of each local.
     const readElements = new Set<IrExpression>();
+    // The `find` calls a property read or a declared local reads the found
+    // element of, and the locals holding one, by the list it is an element of.
+    const readFinds = new Set<IrExpression>();
+    const foundElements = new Map<IrLocal, IrLocal[]>();
     const elementReads = new Map<IrLocal, number>();
+    // The reads of a primitive of a local, at any depth, or that copy it
+    // (`privateLiterals`), and the member reads one of them goes through.
+    const privateReads = new Map<IrLocal, number>();
+    const throughReads = new Set<IrExpression>();
     // The reads that are an engine operation's operand (`wholeLiterals`).
     const operandReads = new Map<IrLocal, number>();
     // A store, an update or a delete through a property or an element of
@@ -2231,8 +2505,13 @@ function recordLocalInitializers(program: IrProgram): void {
     const storeThrough = (value: IrExpression, name?: string): void => {
         stores.push({ object: value, name });
         let object = unview(value);
-        while (object.kind === "property" || object.kind === "element")
-            object = unview(object.object);
+        for (;;) {
+            const found = iterationElementTaker(object, "find");
+            if (found) object = unview(found.receiver);
+            else if (object.kind === "property" || object.kind === "element")
+                object = unview(object.object);
+            else break;
+        }
         if (object.kind === "local") stored.add(object.local);
     };
     const storeMember = (object: IrExpression, name: string): void => {
@@ -2303,9 +2582,36 @@ function recordLocalInitializers(program: IrProgram): void {
                                     : undefined,
                         });
                 }
+                if (
+                    (expression.kind === "property" ||
+                        expression.kind === "element") &&
+                    !throughReads.has(expression) &&
+                    holdsPrimitives(expression.type)
+                ) {
+                    let object = unview(expression.object);
+                    while (
+                        object.kind === "property" ||
+                        object.kind === "element"
+                    ) {
+                        throughReads.add(object);
+                        object = unview(object.object);
+                    }
+                    if (object.kind === "local")
+                        count(privateReads, object.local);
+                } else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    COPYING_CALLS.has(expression.callee.name)
+                )
+                    for (const argument of expression.arguments) {
+                        const copied = unview(argument.value);
+                        if (!argument.spread && copied.kind === "local")
+                            count(privateReads, copied.local);
+                    }
                 if (expression.kind === "local") count(reads, expression.local);
                 else if (
                     (expression.kind === "assign" ||
+                        expression.kind === "update" ||
                         expression.kind === "delete") &&
                     expression.target.kind === "property" &&
                     !engineObjectStore(expression.target.object)
@@ -2362,7 +2668,7 @@ function recordLocalInitializers(program: IrProgram): void {
                             count(literalReads, array.local);
                             readElements.add(object);
                         }
-                    }
+                    } else readFinds.add(object);
                     if (expression.name === "length")
                         unchanging(expression.object);
                 } else if (expression.kind === "element") {
@@ -2389,8 +2695,8 @@ function recordLocalInitializers(program: IrProgram): void {
                                 parameter?.kind === "bag" &&
                                 parameter.writesFields
                             ) {
-                                storeThrough(argument.value);
                                 for (const name of parameter.writesFields) {
+                                    storeThrough(argument.value, name);
                                     storeMember(argument.value, name);
                                     writtenFields.add(name);
                                 }
@@ -2425,7 +2731,13 @@ function recordLocalInitializers(program: IrProgram): void {
                         }
                 } else if (taker) {
                     unchanging(taker.receiver);
-                    takenBy(taker.receiver, taker.element);
+                    // The element a `find` answers with is the list's own.
+                    if (
+                        !iterationElementTaker(expression, "find") ||
+                        readFinds.has(expression) ||
+                        holdsPrimitives(expression.type)
+                    )
+                        takenBy(taker.receiver, taker.element);
                     iteratedLists.set(taker.element, taker.receiver);
                 } else if (expression.kind === "call") calls.push(expression);
                 else if (
@@ -2475,17 +2787,30 @@ function recordLocalInitializers(program: IrProgram): void {
                     } else if (element.kind === "local")
                         // An alias (`const A = B`) holds the same literal.
                         takenBy(element, statement.local);
+                    const list = iterationElementTaker(element, "find");
+                    const from = list && unview(list.receiver);
+                    if (from?.kind === "local") {
+                        readFinds.add(element);
+                        if (!holdsPrimitives(element.type)) {
+                            const found = foundElements.get(from.local) ?? [];
+                            found.push(statement.local);
+                            foundElements.set(from.local, found);
+                        }
+                    }
                 }
                 if (
                     statement.kind === "declare" &&
                     statement.initializer &&
                     !statement.local.reassigned
-                )
+                ) {
                     recordLocalInitializer(
                         statement.local,
                         statement.initializer,
                     );
-                else if (statement.kind === "for-of") {
+                    const { declaration } = statement.local;
+                    if (ts.isVariableDeclaration(declaration))
+                        declaredLocals.set(declaration.name, statement.local);
+                } else if (statement.kind === "for-of") {
                     // Iterating a value leaves it as it is; its local takes
                     // each element, as a declaration of one does: a
                     // primitive or a function aliasing nothing.
@@ -2511,6 +2836,12 @@ function recordLocalInitializers(program: IrProgram): void {
                 }
             },
         );
+    readOnlyLiterals = new WeakSet();
+    wholeLiterals = new WeakSet();
+    literalWrites = literalWritesOf(
+        assignsAny ? undefined : writtenFields,
+        stores,
+    );
     for (const { local, value } of typeAssigns) {
         let types = storedTypes.get(local);
         if (!types) storedTypes.set(local, (types = []));
@@ -2603,14 +2934,7 @@ function recordLocalInitializers(program: IrProgram): void {
     // literal whose fields/elements are all primitives (or an alias of one)
     // cannot be mutated at run time regardless of how callers use it.
     const isPrimitiveType = (value: IrExpression | undefined): boolean =>
-        value !== undefined &&
-        holdsOnly(value.type, [
-            "number",
-            "string",
-            "boolean",
-            "null",
-            "undefined",
-        ]);
+        value !== undefined && holdsPrimitives(value.type);
     const isFrozenPrimitiveLiteral = (
         local: IrLocal,
         seen = new Set<IrLocal>(),
@@ -2648,36 +2972,38 @@ function recordLocalInitializers(program: IrProgram): void {
     // The greatest set of locals whose every read reads a literal of them
     // or is taken by a local of the set (plus frozen primitive literals).
     const candidates = new Set(
-        [...reads.keys(), ...[...literalTakers.values()].flat()].filter(
-            (local) => {
-                if (local.reassigned || stored.has(local)) return false;
-                if (isFrozenPrimitiveLiteral(local)) {
-                    frozenPrimitiveLocals.add(local);
-                    return true;
-                }
-                return (
-                    (reads.get(local) ?? 0) ===
-                    (literalReads.get(local) ?? 0) +
-                        (literalTakers.get(local)?.length ?? 0) +
-                        (elementReads.has(local) &&
-                        unchangedElements(
-                            local,
-                            assignsAny ? undefined : writtenFields,
-                        )
-                            ? elementReads.get(local)!
-                            : 0)
-                );
-            },
-        ),
+        [
+            ...reads.keys(),
+            ...[...literalTakers.values(), ...foundElements.values()].flat(),
+        ].filter((local) => {
+            if (local.reassigned || stored.has(local)) return false;
+            if (isFrozenPrimitiveLiteral(local)) {
+                frozenPrimitiveLocals.add(local);
+                return true;
+            }
+            return (
+                (reads.get(local) ?? 0) ===
+                (literalReads.get(local) ?? 0) +
+                    (literalTakers.get(local)?.length ?? 0) +
+                    (elementReads.has(local) &&
+                    unchangedElements(
+                        local,
+                        assignsAny ? undefined : writtenFields,
+                    )
+                        ? elementReads.get(local)!
+                        : 0)
+            );
+        }),
     );
     for (let changed = true; changed;) {
         changed = false;
         for (const local of candidates)
             if (
                 !frozenPrimitiveLocals.has(local) &&
-                literalTakers
-                    .get(local)
-                    ?.some((taker) => !candidates.has(taker))
+                [
+                    ...(literalTakers.get(local) ?? []),
+                    ...(foundElements.get(local) ?? []),
+                ].some((taker) => !candidates.has(taker))
             ) {
                 candidates.delete(local);
                 changed = true;
@@ -2692,6 +3018,14 @@ function recordLocalInitializers(program: IrProgram): void {
         if (source?.kind === "local") stored.add(source.local);
     }
     changedLiterals = new WeakSet(stored);
+    privateLiterals = new WeakSet(
+        [...privateReads.keys()].filter(
+            (local) =>
+                !local.reassigned &&
+                !stored.has(local) &&
+                reads.get(local) === privateReads.get(local),
+        ),
+    );
     wholeLiterals = new WeakSet(
         [...candidates].filter(
             (local) => (reads.get(local) ?? 0) === operandReads.get(local),
@@ -2855,62 +3189,37 @@ export function generationValue(
         // strings with `String` of each value.
         case "tagged-template":
             return pinnedWgslTemplate(expression)
-                ? generationTemplate(expression.strings, expression.values)
+                ? foldTemplate(
+                      expression.strings,
+                      expression.values,
+                      generationValue,
+                  )
                 : UNKNOWN_AT_GENERATION;
         // A template literal joins its strings with `String` of each value.
         case "template":
-            return generationTemplate(expression.strings, expression.values);
+            return foldTemplate(
+                expression.strings,
+                expression.values,
+                generationValue,
+            );
         case "unary": {
             if (expression.operator === "typeof") {
                 const native = nativeTypeof(expression.operand);
                 if (native) return native;
             }
             const operand = generationValue(expression.operand);
-            if (expression.operator === "typeof")
-                return operand === UNKNOWN_AT_GENERATION
-                    ? isPathPartialRecord(expression.operand)
-                        ? "object"
-                        : operand
-                    : typeof operand;
-            if (expression.operator === "!")
-                return operand === UNKNOWN_AT_GENERATION
-                    ? isPathPartialRecord(expression.operand)
-                        ? false
-                        : operand
-                    : !generationTruthy(operand);
-            if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;
-            return expression.operator === "-"
-                ? -operand
-                : expression.operator === "+"
-                  ? operand
-                  : UNKNOWN_AT_GENERATION;
+            if (
+                operand === UNKNOWN_AT_GENERATION &&
+                isPathPartialRecord(expression.operand)
+            ) {
+                if (expression.operator === "typeof") return "object";
+                if (expression.operator === "!") return false;
+            }
+            return foldUnary(expression.operator, operand);
         }
         case "binary": {
             const left = generationValue(expression.left);
             const right = generationValue(expression.right);
-            // A string concatenation, its parts as JavaScript's `String` writes them.
-            const part = (value: typeof left) =>
-                typeof value === "string" ||
-                typeof value === "number" ||
-                typeof value === "boolean";
-            if (
-                expression.operator === "+" &&
-                (typeof left === "string" || typeof right === "string") &&
-                part(left) &&
-                part(right)
-            )
-                return String(left) + String(right);
-            // A strict comparison of two primitives generation knows.
-            const primitive = (value: typeof left) =>
-                value === null ||
-                (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
-            if (
-                (expression.operator === "===" ||
-                    expression.operator === "!==") &&
-                primitive(left) &&
-                primitive(right)
-            )
-                return (left === right) === (expression.operator === "===");
             if (
                 (expression.operator === "===" ||
                     expression.operator === "!==" ||
@@ -2927,44 +3236,7 @@ export function generationValue(
                     expression.operator === "!==" ||
                     expression.operator === "!="
                 );
-            if (typeof left !== "number" || typeof right !== "number")
-                return UNKNOWN_AT_GENERATION;
-            switch (expression.operator) {
-                case "+":
-                    return left + right;
-                case "-":
-                    return left - right;
-                case "*":
-                    return left * right;
-                case "/":
-                    return left / right;
-                case "%":
-                    return left % right;
-                case "<":
-                    return left < right;
-                case "<=":
-                    return left <= right;
-                case ">":
-                    return left > right;
-                case ">=":
-                    return left >= right;
-                case "**":
-                    return left ** right;
-                case "<<":
-                    return left << right;
-                case ">>":
-                    return left >> right;
-                case ">>>":
-                    return left >>> right;
-                case "&":
-                    return left & right;
-                case "|":
-                    return left | right;
-                case "^":
-                    return left ^ right;
-                default:
-                    return UNKNOWN_AT_GENERATION;
-            }
+            return foldBinary(expression.operator, left, right);
         }
         // The branch a known test takes.
         case "conditional": {
@@ -3559,6 +3831,7 @@ function generationCall(
         if (
             name !== "replace" &&
             name !== "replaceAll" &&
+            name !== "toString" &&
             !numberFormatOf(name) &&
             !PURE_STRING_METHODS.has(name)
         )
@@ -3596,52 +3869,18 @@ function generationCall(
     );
     if (method && call.callee.receiver)
         return knownReceiverCall(call.callee.receiver, method[1]!);
-    // A `Math` member of numbers generation knows (`foldMathCall`, the one
-    // table).
-    const math = /^Math\.(\w+)$/.exec(call.callee.name);
-    if (math) {
-        const numbers: number[] = [];
-        for (const argument of call.arguments) {
-            const value = generationValue(argument.value);
-            if (typeof value !== "number") return UNKNOWN_AT_GENERATION;
-            numbers.push(value);
-        }
-        return (
-            foldMathCall(math[1]!, numbers, formattedMath) ??
-            UNKNOWN_AT_GENERATION
-        );
-    }
+    const folded = foldLibraryCall(
+        call.callee.name,
+        call.arguments.map((argument) => generationValue(argument.value)),
+        formattedMath,
+    );
+    if (folded !== UNKNOWN_AT_GENERATION) return folded;
     switch (call.callee.name) {
         case "Object.freeze": {
             if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
             const frozen = generationValue(call.arguments[0]!.value);
             if (isGenerationRecord(frozen)) frozenGenerationRecords.add(frozen);
             return frozen;
-        }
-        case "parseFloat": {
-            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
-            const first = generationValue(call.arguments[0]!.value);
-            return typeof first === "string"
-                ? parseFloat(first)
-                : UNKNOWN_AT_GENERATION;
-        }
-        // ToNumber of a primitive generation knows.
-        case "Number": {
-            if (call.arguments.length === 0) return 0;
-            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
-            const first = generationValue(call.arguments[0]!.value);
-            return first === null ||
-                first === undefined ||
-                ["number", "string", "boolean"].includes(typeof first)
-                ? Number(first)
-                : UNKNOWN_AT_GENERATION;
-        }
-        case "Number.isFinite": {
-            if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
-            const first = generationValue(call.arguments[0]!.value);
-            return first !== UNKNOWN_AT_GENERATION
-                ? Number.isFinite(first)
-                : UNKNOWN_AT_GENERATION;
         }
         case "RegExp.prototype.test": {
             if (!call.callee.receiver || call.arguments.length !== 1)
@@ -3687,70 +3926,6 @@ function generationCall(
         default:
             return UNKNOWN_AT_GENERATION;
     }
-}
-
-/**
- * A method of a number or a string generation knows, called with values it
- * knows, as JavaScript answers it: a number's `toFixed`, `toExponential` or
- * `toPrecision` (`${x.toFixed(1)}` in a shader source), a string's
- * `replace` or `replaceAll` of a string by a string. A call JavaScript
- * throws for (a digit count out of range) is unknown.
- */
-export function knownMethodCall(
-    receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
-    name: string,
-    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
-    pattern?: RegExp,
-): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    const [first, second] = values;
-    try {
-        if (
-            typeof receiver === "string" &&
-            pattern &&
-            values.length === 2 &&
-            typeof second === "string"
-        ) {
-            if (name === "replace") return receiver.replace(pattern, second);
-            if (name === "replaceAll")
-                return receiver.replaceAll(pattern, second);
-        }
-        if (
-            typeof receiver === "number" &&
-            values.length <= 1 &&
-            (first === undefined || typeof first === "number")
-        ) {
-            const format = numberFormatOf(name);
-            if (format) {
-                const formatted = foldNumberFormat(format, receiver, first);
-                return formatted ?? UNKNOWN_AT_GENERATION;
-            }
-        }
-        const pure = PURE_STRING_METHODS.get(name);
-        if (typeof receiver === "string" && pure) {
-            const primitives = values.filter(
-                (value) =>
-                    typeof value === "string" ||
-                    typeof value === "number" ||
-                    typeof value === "boolean",
-            );
-            return primitives.length === values.length
-                ? pure(receiver, primitives)
-                : UNKNOWN_AT_GENERATION;
-        }
-        if (
-            typeof receiver === "string" &&
-            values.length === 2 &&
-            typeof first === "string" &&
-            typeof second === "string"
-        ) {
-            if (name === "replace") return receiver.replace(first, second);
-            if (name === "replaceAll")
-                return receiver.replaceAll(first, second);
-        }
-    } catch {
-        return UNKNOWN_AT_GENERATION;
-    }
-    return UNKNOWN_AT_GENERATION;
 }
 
 /** A regular expression literal's object (a fresh one, as each evaluation makes); undefined for one generation cannot make. */
@@ -7683,33 +7858,6 @@ function foldQueries(program: IrProgram): void {
                 ? null
                 : undefined,
         );
-}
-
-/**
- * Cooked template strings joined with `String` of each value, where
- * generation knows each as a primitive `String` writes as JavaScript does.
- */
-function generationTemplate(
-    strings: readonly string[],
-    values: readonly IrExpression[],
-): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    let joined = strings[0] ?? "";
-    for (const [index, part] of values.entries()) {
-        const value = generationValue(part);
-        if (
-            typeof value !== "string" &&
-            typeof value !== "number" &&
-            typeof value !== "boolean"
-        )
-            return UNKNOWN_AT_GENERATION;
-        joined += String(value) + (strings[index + 1] ?? "");
-    }
-    return joined;
-}
-
-/** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
-function generationTruthy(value: GenerationValue): boolean {
-    return (typeof value === "object" && value !== null) || Boolean(value);
 }
 
 /**

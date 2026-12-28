@@ -10,6 +10,7 @@
  * a `bbl::ir::Value`, boxed and unboxed at the boundary. A construct
  * emission cannot spell is refused at the source its IR node lowers.
  */
+import { foldBinary, foldUnary } from "./fold.js";
 import { memo } from "./memo.js";
 import { site as irSite } from "./print.js";
 import { createHash } from "node:crypto";
@@ -1401,10 +1402,11 @@ function foldedConstant(
     expression: IrExpression,
     known: ReadonlyMap<IrLocal, number | boolean>,
 ): number | boolean | undefined {
-    const settled = (value: number | boolean): number | boolean | undefined =>
-        typeof value === "number" && !Number.isFinite(value)
-            ? undefined
-            : value;
+    const settled = (value: unknown): number | boolean | undefined =>
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+            ? value
+            : undefined;
     switch (expression.kind) {
         case "constant":
             return typeof expression.value === "number" ||
@@ -1417,65 +1419,18 @@ function foldedConstant(
             return known.get(expression.local);
         case "unary": {
             const operand = foldedConstant(expression.operand, known);
-            if (operand === undefined) return undefined;
-            if (expression.operator === "!") return !operand;
-            if (typeof operand !== "number") return undefined;
-            switch (expression.operator) {
-                case "-":
-                    return -operand;
-                case "+":
-                    return operand;
-                case "~":
-                    return ~operand;
-                default:
-                    return undefined;
-            }
+            return operand === undefined
+                ? undefined
+                : settled(foldUnary(expression.operator, operand));
         }
         case "binary": {
             const left = foldedConstant(expression.left, known);
             const right = foldedConstant(expression.right, known);
-            if (typeof left !== "number" || typeof right !== "number")
-                return undefined;
-            switch (expression.operator) {
-                case "+":
-                    return settled(left + right);
-                case "-":
-                    return settled(left - right);
-                case "*":
-                    return settled(left * right);
-                case "/":
-                    return settled(left / right);
-                case "%":
-                    return settled(left % right);
-                case "<<":
-                    return left << right;
-                case ">>":
-                    return left >> right;
-                case ">>>":
-                    return left >>> right;
-                case "&":
-                    return left & right;
-                case "|":
-                    return left | right;
-                case "^":
-                    return left ^ right;
-                case "<":
-                    return left < right;
-                case "<=":
-                    return left <= right;
-                case ">":
-                    return left > right;
-                case ">=":
-                    return left >= right;
-                case "==":
-                case "===":
-                    return left === right;
-                case "!=":
-                case "!==":
-                    return left !== right;
-                default:
-                    return undefined;
-            }
+            return typeof left === "number" &&
+                typeof right === "number" &&
+                expression.operator !== "**"
+                ? settled(foldBinary(expression.operator, left, right))
+                : undefined;
         }
         default:
             return undefined;

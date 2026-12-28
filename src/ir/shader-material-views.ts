@@ -53,6 +53,7 @@ import {
     localInitializer,
     objectField,
     unview,
+    readsAsDeclared,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
@@ -483,7 +484,7 @@ function resolveObjectFieldExprs(
     }
     if (obj.kind === "local" && !obj.local.reassigned) {
         const init = localInitializer(obj.local);
-        if (init)
+        if (init && readsAsDeclared(obj.local, undefined, fieldName))
             return resolveObjectFieldExprs(init, fieldName, depth - 1, seen);
     }
     if (obj.kind === "call" && obj.callee.kind === "function") {
