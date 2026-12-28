@@ -40,8 +40,9 @@ scene_node_name(Engine& engine, const SceneNodeHandle& node) {
 }
 
 /**
- * Lightweight live 3-lane view for LightHandle.position and ClusteredLightHandle
- * position/diffuse/direction: boxed as a non-traceable EngineObject (recycled
+ * Lightweight live 3-lane view for LightHandle.position, ClusteredLightHandle
+ * position/diffuse/direction and CameraHandle position/target, whose lanes
+ * only read: boxed as a non-traceable EngineObject (recycled
  * thread-local block, zero closures, zero define_accessor calls).
  */
 struct LiveVec3 {
@@ -50,16 +51,20 @@ struct LiveVec3 {
         clustered_position,
         clustered_diffuse,
         clustered_direction,
+        camera_position,
+        camera_target,
     };
     WeakEngine engine;
     LightHandle light{};
     ClusteredLightHandle clustered{};
     Kind kind = Kind::light_position;
+    CameraHandle camera{};
+    [[nodiscard]] bool of_camera() const noexcept {
+        return kind == Kind::camera_position || kind == Kind::camera_target;
+    }
     [[nodiscard]] bool operator==(const LiveVec3& other) const noexcept {
-        return kind == other.kind &&
-               (kind == Kind::light_position ? light == other.light
-                                             : clustered == other.clustered) &&
-               engine == other.engine;
+        return kind == other.kind && light == other.light && clustered == other.clustered &&
+               camera == other.camera && engine == other.engine;
     }
 };
 
@@ -101,6 +106,11 @@ template <class Record>
         const auto& p = handle_at(eng.lights, lv.light).position;
         return Value(static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z));
     }
+    if (lv.of_camera()) {
+        const auto& rec = handle_at(eng.cameras, lv.camera);
+        const Vec3d& v = lv.kind == LiveVec3::Kind::camera_target ? rec.target : rec.position;
+        return Value(ax == 0 ? v.x : ax == 1 ? v.y : v.z);
+    }
     const auto& cl = clustered_light_at(eng, lv.clustered);
     return Value(live_vec3_clustered_field(cl, lv.kind)[static_cast<std::size_t>(ax)]);
 }
@@ -108,7 +118,7 @@ template <class Record>
 BBLITE_IR_ENGINE_INLINE bool live_vec3_set(const LiveVec3& lv, std::string_view key,
                                            const Value& value) {
     const int ax = live_vec3_axis(key);
-    if (ax < 0)
+    if (ax < 0 || lv.of_camera())
         return false;
     const double number = to_number(value);
     Engine& eng = *lv.engine;
@@ -154,6 +164,18 @@ template <typename Body>
     });
 }
 #endif
+
+/** A PBR material's `baseColorFactor`: the array the program gave it, else its record's lanes. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value
+material_base_color_factor_value(const MaterialRecord& rec) {
+    if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {
+        const auto& f = *rec.source_base_color_factor;
+        return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});
+    }
+    const Color4& f = rec.base_color_factor;
+    return make_array({Value(static_cast<double>(f.r)), Value(static_cast<double>(f.g)),
+                       Value(static_cast<double>(f.b)), Value(static_cast<double>(f.a))});
+}
 
 } // namespace bbl::ir::detail
 
@@ -483,7 +505,9 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 engine->materials.push_back(std::move(cloned));
                 const MaterialHandle next{static_cast<std::uint32_t>(engine->materials.size() - 1)};
                 each_own_property(value, {}, [&](const std::string& prop, const Value& prop_val) {
-                    static_cast<void>(material_set(*engine, next, prop, prop_val));
+                    if (!material_set(*engine, next, prop, prop_val))
+                        throw Unsupported("A mesh's material given as an object with the property '" +
+                                          prop + "'.");
                 });
                 handle_at(engine->meshes, *mesh).material = next;
                 return true;

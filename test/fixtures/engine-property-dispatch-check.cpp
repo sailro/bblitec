@@ -1,0 +1,183 @@
+#include <bblite/ir_engine.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/runtime.hpp>
+
+#include <algorithm>
+#include <cassert>
+#include <iostream>
+#include <string>
+
+namespace {
+
+using namespace bbl;
+using namespace bbl::ir;
+
+Value read(const Value& object, std::string_view key) {
+    PropertyCache cache;
+    return get(object, key, cache);
+}
+
+void write(const Value& object, std::string_view key, const Value& value) {
+    PropertyCache cache;
+    set(object, key, value, cache);
+}
+
+template <class Run> std::string refusal(Run run) {
+    try {
+        run();
+    } catch (const Unsupported& error) {
+        return error.what();
+    }
+    return "";
+}
+
+/** Asserts that writing `key` refuses, naming it. */
+void refuses_write(const Value& object, std::string_view key, const Value& value) {
+    assert(refusal([&] { write(object, key, value); }).find(key) != std::string::npos);
+}
+
+FileTexture texture(std::uint64_t identity, std::uint8_t texel) {
+    FileTexture made;
+    made.data.bytes = {texel, texel, texel, 255};
+    made.data.rgba_width = made.data.rgba_height = 1;
+    made.width = made.height = 1;
+    made.identity = identity;
+    return made;
+}
+
+MaterialHandle add_material(Engine& engine, MaterialRecord record) {
+    engine.materials.push_back(std::move(record));
+    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+}
+
+/** A PBR texture held as a value fills the slot the typed store fills, and only with a texture. */
+void check_base_color_texture(Engine& engine) {
+    const MaterialHandle typed = add_material(engine, {});
+    const MaterialHandle dynamic = add_material(engine, {});
+    const Value material = box_engine(dynamic);
+    const StoredTexture first{texture(1, 10)};
+    assert(is_nullish(read(material, "baseColorTexture")));
+    write(material, "baseColorTexture", Value());
+
+    set_pbr_texture(engine, typed, MaterialTextureSlot::base_color, first);
+    write(material, "baseColorTexture", box_engine(first));
+    const MaterialRecord& a = engine.materials[typed.value];
+    const MaterialRecord& b = engine.materials[dynamic.value];
+    assert(std::ranges::equal(b.base_color_texture.bytes, a.base_color_texture.bytes));
+    assert(b.base_color_texture.has_image() && b.has_public_base_color_texture);
+    assert(read(material, "baseColorTexture") == box_engine(first));
+
+    refuses_write(material, "baseColorTexture", Value(3.0));
+    refuses_write(material, "baseColorTexture", Value(Null{}));
+    assert(read(material, "baseColorTexture") == box_engine(first));
+}
+
+/** An emissive texture's presence composes: only the one the material holds is stored again. */
+void check_emissive_texture(Engine& engine) {
+    MaterialRecord record;
+    record.source_emissive_texture = StoredTexture{texture(2, 20)};
+    const Value material = box_engine(add_material(engine, record));
+    write(material, "emissiveTexture", read(material, "emissiveTexture"));
+    refuses_write(material, "emissiveTexture", box_engine(StoredTexture{texture(3, 30)}));
+    refuses_write(material, "emissiveTexture", Value());
+}
+
+/** A family's member is absent from another family's material, whose write of it refuses. */
+void check_material_families(Engine& engine) {
+    MaterialRecord record;
+    record.standard_material = true;
+    record.alpha_cutoff = 0.0f;
+    const MaterialHandle standard = add_material(engine, record);
+    const MaterialHandle pbr = add_material(engine, {});
+    const Value standard_value = box_engine(standard);
+    const Value pbr_value = box_engine(pbr);
+
+    assert(to_number(read(standard_value, "alphaCutOff")) == 0.0);
+    write(standard_value, "alphaCutOff", Value(0.5));
+    assert(to_number(read(standard_value, "alphaCutOff")) == 0.5);
+    assert(engine.materials[standard.value].alpha_mode == MaterialAlphaMode::opaque);
+    assert(!engine.materials[standard.value].has_alpha_cutoff);
+    // The pin's PBR reads `_alphaCutOff`: a public one is kept and draws nothing.
+    assert(is_nullish(read(pbr_value, "alphaCutOff")));
+    write(pbr_value, "alphaCutOff", Value(0.5));
+    assert(to_number(read(pbr_value, "alphaCutOff")) == 0.5);
+    assert(engine.materials[pbr.value].alpha_mode == MaterialAlphaMode::opaque);
+    assert(!engine.materials[pbr.value].has_alpha_cutoff);
+    refuses_write(pbr_value, "alphaCutOff", Value(std::string("half")));
+
+    for (const std::string_view key : {"alphaBlend", "doubleSided", "baseColorFactor"}) {
+        assert(is_nullish(read(standard_value, key)));
+        refuses_write(standard_value, key, Value(true));
+    }
+    write(pbr_value, "alphaBlend", Value(true));
+    assert(engine.materials[pbr.value].alpha_mode == MaterialAlphaMode::blend);
+    write(pbr_value, "alpha", Value(0.25));
+    assert(to_number(read(pbr_value, "alpha")) == 0.25);
+}
+
+/** A camera's vector read as a value stays the camera's: it reads its later moves. */
+void check_camera(Engine& engine) {
+    CameraRecord record;
+    record.target = Vec3d{1.0, 2.0, 3.0};
+    record.position = Vec3d{7.0, 8.0, 9.0};
+    engine.cameras.push_back(record);
+    const Value camera = box_engine(CameraHandle{0});
+    const Value target = read(camera, "target");
+    assert(to_number(read(target, "y")) == 2.0);
+    assert(to_number(read(read(camera, "position"), "z")) == 9.0);
+    engine.cameras[0].target.y = 5.0;
+    assert(to_number(read(target, "y")) == 5.0);
+    refuses_write(target, "x", Value(4.0));
+}
+
+void check_engine_and_light(StoredEngine& engine) {
+    assert(refusal([&] {
+               static_cast<void>(read(box_engine(engine), "format"));
+           }).find("format") != std::string::npos);
+    engine->lights.emplace_back();
+    engine->lights[0].parented_meshes.push_back(MeshHandle{0});
+    const Value light = box_engine(LightHandle{0});
+    assert(refusal([&] {
+               static_cast<void>(read(light, "children"));
+           }).find("children") != std::string::npos);
+}
+
+/** `mesh.material = { ...mesh.material, <key>: value }`: each property is stored, or refuses. */
+void check_material_object(Engine& engine) {
+    MaterialRecord record;
+    record.name = "oak";
+    set_pbr_texture(engine, add_material(engine, record), MaterialTextureSlot::base_color,
+                    StoredTexture{texture(4, 40)});
+    const MaterialHandle source{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    engine.meshes.emplace_back();
+    engine.meshes[0].material = source;
+    const Value mesh = box_engine(MeshHandle{0});
+    const auto spread = [&](std::string_view key, const Value& value) {
+        const Value made = make_literal();
+        define_spread(made, read(mesh, "material"));
+        PropertyCache cache;
+        define(made, key, value, cache);
+        write(mesh, "material", made);
+    };
+    spread("plugins", Value());
+    const MaterialHandle clone = engine.meshes[0].material;
+    assert(clone != source && engine.materials[clone.value].name == "oak");
+    assert(engine.materials[clone.value].base_color_texture.has_image());
+    assert(refusal([&] { spread("shine", Value(1.0)); }).find("shine") != std::string::npos);
+    assert(engine.meshes[0].material == clone);
+}
+
+} // namespace
+
+int main() {
+    js::RealmScope realm;
+    StoredEngine engine(std::make_shared<Engine>());
+    const auto reads = install_engine_object_reads(*engine);
+    check_base_color_texture(*engine);
+    check_emissive_texture(*engine);
+    check_material_families(*engine);
+    check_camera(*engine);
+    check_engine_and_light(engine);
+    check_material_object(*engine);
+    std::cout << "ok\n";
+}

@@ -18,8 +18,14 @@ loaded_light_get(Engine& engine, LightHandle handle, std::string_view key) {
     }
     if (key == "diffuse")
         return make_array({Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)});
-    if (key == "children")
-        return Value(Array<Value>{});
+    if (key == "children") {
+#if BBLITE_SCENE_NODE_TRANSFORMS
+        return scene_node_children_value(engine, SceneNodeHandle(handle));
+#else
+        if (rec.parented_meshes.empty())
+            return Value(Array<Value>{});
+#endif
+    }
     if (key == "_gpu" || key == "material" || key == "skeleton" || key == "thinInstances" || key == "metadata")
         return Value();
     if (key == "name")
@@ -168,13 +174,13 @@ picking_info_get(const PickingInfo& picking, std::string_view key) {
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-camera_get(const Engine& engine, CameraHandle handle, std::string_view key) {
+camera_get(Engine& engine, CameraHandle handle, std::string_view key) {
     const auto& rec = handle_at(engine.cameras, handle);
     if (key == "target" || key == "position") {
-        const auto& v = key == "target" ? rec.target : rec.position;
-        static const Shape& v3_shape = Shape::literal({"x", "y", "z", "0", "1", "2"});
-        return make_object(v3_shape, {Value(v.x), Value(v.y), Value(v.z), Value(v.x),
-                                      Value(v.y), Value(v.z)});
+        LiveVec3 live{WeakEngine{engine}, {}, {}, LiveVec3::Kind::camera_position, handle};
+        if (key == "target")
+            live.kind = LiveVec3::Kind::camera_target;
+        return box_engine(live);
     }
     if (key == "alpha")
         return Value(rec.alpha);
@@ -362,8 +368,6 @@ stored_engine_get(const StoredEngine& se, std::string_view key) {
         return Value(canvas_backing_width(e));
     if (key == "height")
         return Value(canvas_backing_height(e));
-    if (key == "format")
-        return Value(std::string("bgra8unorm"));
     if (key == "_renderFn") {
         auto fn = engine_render_function(e);
         if (!fn)
@@ -395,7 +399,7 @@ BBLITE_IR_ENGINE_INLINE bool stored_engine_set(const StoredEngine& se,
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool stored_engine_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 7> kKeys{{"surface", "scRT", "canvas", "width", "height", "format", "_renderFn"}};
+    static constexpr std::array<std::string_view, 6> kKeys{{"surface", "scRT", "canvas", "width", "height", "_renderFn"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
@@ -405,56 +409,54 @@ BBLITE_IR_ENGINE_INLINE bool stored_engine_set(const StoredEngine& se,
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::vector<std::string>
 material_keys(const Engine& engine, MaterialHandle handle) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
-    std::vector<std::string> out{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided"};
+    std::vector<std::string> out{"name"};
+    if (material_family_name(rec) == "standard" || material_family_name(rec) == "pbr")
+        out.emplace_back("alpha");
     if (rec.source_environment_intensity.has_value())
         out.emplace_back("environmentIntensity");
-    if (rec.source_albedo_texture.has_value())
-        out.emplace_back("baseColorTexture");
-    if (rec.source_emissive_texture.has_value())
-        out.emplace_back("emissiveTexture");
-    if (rec.has_alpha_cutoff)
+    if (material_family_name(rec) == "pbr")
+        out.emplace_back("baseColorFactor");
+    if (material_family_name(rec) == "pbr")
+        out.emplace_back("alphaBlend");
+    if ((material_family_name(rec) == "pbr") && rec.source_double_sided.has_value())
+        out.emplace_back("doubleSided");
+    if (material_family_name(rec) == "standard" || rec.undrawn_alpha_cutoff.has_value())
         out.emplace_back("alphaCutOff");
+    if ((material_family_name(rec) == "pbr") && rec.has_public_base_color_texture)
+        out.emplace_back("baseColorTexture");
+    if ((material_family_name(rec) == "pbr") && rec.source_emissive_texture.has_value())
+        out.emplace_back("emissiveTexture");
     return out;
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 material_get(const Engine& engine, MaterialHandle handle, std::string_view key) {
     const MaterialRecord& rec = handle_at(engine.materials, handle);
-    if (key == "environmentIntensity")
-        return rec.source_environment_intensity ? Value(*rec.source_environment_intensity) : Value();
     if (key == "name")
         return Value(rec.name);
-    if (key == "baseColorFactor") {
-        if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {
-            const auto& f = *rec.source_base_color_factor;
-            return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});
-        }
-        return make_array({Value(static_cast<double>(rec.base_color_factor.r)),
-                           Value(static_cast<double>(rec.base_color_factor.g)),
-                           Value(static_cast<double>(rec.base_color_factor.b)),
-                           Value(static_cast<double>(rec.base_color_factor.a))});
-    }
-    if (key == "alphaBlend")
-        return Value(rec.alpha_mode == MaterialAlphaMode::blend);
     if (key == "alpha")
-        return Value(static_cast<double>(rec.alpha));
+        return (material_family_name(rec) == "standard" || material_family_name(rec) == "pbr") ? Value(static_cast<double>(rec.alpha)) : Value();
+    if (key == "environmentIntensity")
+        return rec.source_environment_intensity ? Value(*rec.source_environment_intensity) : Value();
+    if (key == "baseColorFactor")
+        return (material_family_name(rec) == "pbr") ? material_base_color_factor_value(rec) : Value();
+    if (key == "alphaBlend")
+        return (material_family_name(rec) == "pbr") ? Value(rec.alpha_mode == MaterialAlphaMode::blend) : Value();
     if (key == "doubleSided")
-        return Value(rec.double_sided);
-    if (key == "type")
-        return Value(std::string(rec.shader_material ? "shader" : rec.standard_material ? "standard" : "pbr"));
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture ? box_engine(*rec.source_albedo_texture) : Value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value();
+        return (material_family_name(rec) == "pbr") ? rec.source_double_sided ? Value(*rec.source_double_sided) : Value() : Value();
     if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff ? Value(static_cast<double>(rec.alpha_cutoff)) : Value();
+        return material_family_name(rec) == "standard" ? Value(static_cast<double>(rec.alpha_cutoff)) : rec.undrawn_alpha_cutoff ? Value(*rec.undrawn_alpha_cutoff) : Value();
+    if (key == "baseColorTexture")
+        return (material_family_name(rec) == "pbr") ? rec.has_public_base_color_texture ? box_engine(material_source_texture(engine, handle, MaterialTextureSlot::base_color)) : Value() : Value();
+    if (key == "emissiveTexture")
+        return (material_family_name(rec) == "pbr") ? rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value() : Value();
     if (key == "plugins")
         return Value();
     return std::nullopt;
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool material_has_always(std::string_view key) {
-    static constexpr std::array<std::string_view, 6> kKeys{{"name", "baseColorFactor", "alphaBlend", "alpha", "doubleSided", "type"}};
+    static constexpr std::array<std::string_view, 1> kKeys{{"name"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
@@ -466,88 +468,102 @@ material_get(const Engine& engine, MaterialHandle handle, std::string_view key) 
     if (material_has_always(key))
         return true;
     const MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "alpha")
+        return material_family_name(rec) == "standard" || material_family_name(rec) == "pbr";
     if (key == "environmentIntensity")
         return rec.source_environment_intensity.has_value();
-    if (key == "baseColorTexture")
-        return rec.source_albedo_texture.has_value();
-    if (key == "emissiveTexture")
-        return rec.source_emissive_texture.has_value();
+    if (key == "baseColorFactor")
+        return material_family_name(rec) == "pbr";
+    if (key == "alphaBlend")
+        return material_family_name(rec) == "pbr";
+    if (key == "doubleSided")
+        return (material_family_name(rec) == "pbr") && rec.source_double_sided.has_value();
     if (key == "alphaCutOff")
-        return rec.has_alpha_cutoff;
+        return material_family_name(rec) == "standard" || rec.undrawn_alpha_cutoff.has_value();
+    if (key == "baseColorTexture")
+        return (material_family_name(rec) == "pbr") && rec.has_public_base_color_texture;
+    if (key == "emissiveTexture")
+        return (material_family_name(rec) == "pbr") && rec.source_emissive_texture.has_value();
     return false;
 }
 
 BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
                                           std::string_view key, const Value& value) {
     MaterialRecord& rec = handle_at(engine.materials, handle);
+    if (key == "name") {
+        rec.name = to_string(value);
+        return true;
+    }
+    if (key == "alpha") {
+        if (!(material_family_name(rec) == "standard" || material_family_name(rec) == "pbr"))
+            return false;
+        rec.alpha = static_cast<float>(to_number(value));
+        ++rec.ubo_version;
+        return true;
+    }
     if (key == "environmentIntensity") {
         rec.environment_intensity = static_cast<float>(*(rec.source_environment_intensity = unbox<double>(value)));
         ++rec.ubo_version;
         return true;
     }
-    if (key == "name") {
-        rec.name = to_string(value);
-        return true;
-    }
     if (key == "baseColorFactor") {
-        if (!is_nullish(value)) {
-            const auto lanes = tuple_numbers(value, 4);
-            rec.base_color_factor =
-                Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
-                       static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};
-            rec.source_base_color_factor = std::make_shared<std::vector<double>>(
-                std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});
-            rec.base_color_factor_written = true;
-            ++rec.ubo_version;
-        }
-        return true;
-    }
-    if (key == "alphaBlend") {
-        rec.alpha_mode = truthy(value)          ? MaterialAlphaMode::blend
-                         : rec.has_alpha_cutoff ? MaterialAlphaMode::mask
-                                                : MaterialAlphaMode::opaque;
-        return true;
-    }
-    if (key == "alpha") {
-        rec.alpha = static_cast<float>(to_number(value));
+        if (!(material_family_name(rec) == "pbr"))
+            return false;
+        if (is_nullish(value))
+            return false;
+        const auto lanes = tuple_numbers(value, 4);
+        rec.base_color_factor =
+            Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),
+                   static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};
+        rec.source_base_color_factor = std::make_shared<std::vector<double>>(
+            std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});
+        rec.base_color_factor_written = true;
         ++rec.ubo_version;
         return true;
     }
+    if (key == "alphaBlend") {
+        if (!(material_family_name(rec) == "pbr"))
+            return false;
+        set_pbr_alpha_blend(engine, handle, truthy(value));
+        return true;
+    }
     if (key == "doubleSided") {
+        if (!(material_family_name(rec) == "pbr"))
+            return false;
         rec.double_sided = truthy(value);
         rec.source_double_sided = rec.double_sided;
         return true;
     }
-    if (key == "baseColorTexture") {
-        if (is_nullish(value)) {
-            rec.source_albedo_texture.reset();
-            rec.has_public_base_color_texture = false;
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_albedo_texture = *tex;
-            rec.has_public_base_color_texture = true;
+    if (key == "alphaCutOff") {
+        if (type_of(value) != "number")
+            return false;
+        if (material_family_name(rec) == "standard") {
+            rec.alpha_cutoff = static_cast<float>(to_number(value));
+            ++rec.ubo_version;
+        } else {
+            rec.undrawn_alpha_cutoff = to_number(value);
         }
+        return true;
+    }
+    if (key == "baseColorTexture") {
+        if (!(material_family_name(rec) == "pbr"))
+            return false;
+        if (is_nullish(value))
+            return !rec.has_public_base_color_texture;
+        const auto texture = engine_handle_if<StoredTexture>(value);
+        if (!texture)
+            return false;
+        set_pbr_texture(engine, handle, MaterialTextureSlot::base_color, *texture);
         return true;
     }
     if (key == "emissiveTexture") {
-        if (is_nullish(value)) {
-            rec.source_emissive_texture.reset();
-        } else if (const auto tex = engine_handle_if<StoredTexture>(value)) {
-            rec.source_emissive_texture = *tex;
-        }
-        return true;
-    }
-    if (key == "alphaCutOff") {
-        if (is_nullish(value)) {
-            rec.has_alpha_cutoff = false;
-            if (rec.alpha_mode == MaterialAlphaMode::mask)
-                rec.alpha_mode = MaterialAlphaMode::opaque;
-        } else {
-            rec.has_alpha_cutoff = true;
-            rec.alpha_cutoff = static_cast<float>(to_number(value));
-            if (rec.alpha_mode == MaterialAlphaMode::opaque)
-                rec.alpha_mode = MaterialAlphaMode::mask;
-        }
-        ++rec.ubo_version;
+        if (!(material_family_name(rec) == "pbr"))
+            return false;
+        if (is_nullish(value))
+            return !rec.source_emissive_texture.has_value();
+        const auto texture = engine_handle_if<StoredTexture>(value);
+        if (!texture || rec.source_emissive_texture != *texture)
+            return false;
         return true;
     }
     if (key == "plugins")

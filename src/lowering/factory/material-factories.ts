@@ -1698,47 +1698,6 @@ SolidTexture create_solid_texture(
 namespace bbl {
 
 ${lowerPbrGammaAlbedo(this.context)}${options.alphaCutoff ? lowerPbrAlphaCutoff(this.context) : ""}
-// createPbrMaterial's texture props and their assignments: the slot takes
-// the texture whole, whatever its storage -- texels, sampler and the
-// texture-object properties (a base colour's encoding travels with the
-// image, as upstream keeps the format on the Texture2D its caller made) --
-// and the base colour keeps its source texture for reads. The pinned
-// collector binds each slot with its own sampler; a counted slot rebinds.
-void set_pbr_texture(
-    Engine& engine,
-    MaterialHandle material,
-    MaterialTextureSlot slot,
-    StoredTexture texture) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    TextureData data = stored_texture_data(texture);
-    switch (slot) {
-    case MaterialTextureSlot::base_color:
-        record.base_color_texture = std::move(data);
-        record.source_albedo_texture = std::move(texture);
-        record.has_public_base_color_texture = true;
-        return;
-    case MaterialTextureSlot::orm:
-        record.metallic_roughness_texture = std::move(data);
-        ++record.orm_texture_generation;
-        return;
-    case MaterialTextureSlot::normal:
-        record.normal_texture = std::move(data);
-        return;
-    case MaterialTextureSlot::occlusion:
-        record.has_occlusion_texture = data.has_image();
-        record.occlusion_texture = std::move(data);
-        ++record.occlusion_texture_generation;
-        return;
-    case MaterialTextureSlot::bent_normal:
-        record.bent_normal_texture = std::move(data);
-        return;
-    case MaterialTextureSlot::emissive:
-    case MaterialTextureSlot::diffuse:
-        break;
-    }
-    throw std::runtime_error("The texture slot is no PBR texture prop.");
-}
-
 // src/material/pbr/set-unlit.ts and set-skybox.ts: the optional PBR
 // features are opt-in setters that flag an existing material and
 // register their fragment extension.
