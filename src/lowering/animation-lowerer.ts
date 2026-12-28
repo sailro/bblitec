@@ -9,6 +9,13 @@ import { cameraScalarWrite } from "../compiler/camera-setters.js";
 import { lowerAnimationManagerClock } from "./animation-manager.js";
 import { lowerGltfAnimationEvaluator } from "./gltf/animation-evaluator.js";
 import { lowerAnimationGroupRegistration } from "./gltf/animation-group-registration.js";
+import {
+    lowerPropertyClip,
+    lowerPropertyGroup,
+    lowerSetAnimationWeight,
+    lowerWeightFades,
+    removeFade,
+} from "./animation-group-creation.js";
 import { lowerPropertyAnimationPlayback } from "./animation-property-playback.js";
 import { lowerAnimationManagerDispatch } from "./animation-manager-dispatch.js";
 import {
@@ -1013,16 +1020,13 @@ ${lowerPropertyAnimationMixer(this.context)}`;
                 methods: new Map([
                     [
                         "splice",
-                        (receiver: string, args: readonly string[]): string =>
-                            args.length === 2 && args[1] === "1.0"
-                                ? `${receiver}.erase(${receiver}.begin() + static_cast<std::ptrdiff_t>(${args[0]}))`
-                                : this.context.contractError(
-                                      this.context.functionDeclaration(
-                                          fadeModule,
-                                          "updateFades",
-                                      ).declaration,
-                                      "Expected updateFades to remove one fade.",
-                                  ),
+                        removeFade(
+                            this.context,
+                            this.context.functionDeclaration(
+                                fadeModule,
+                                "updateFades",
+                            ).declaration,
+                        ),
                     ],
                 ]),
                 memberBindings: new Map<string, PinnedBinding>([
@@ -1143,8 +1147,7 @@ void set_animation_weight(
         throw std::runtime_error(
             "Invalid animation group handle.");
     }
-    ${recordAt("engine.animation_groups", "group")}.weight =
-        checked_animation_weight(weight);
+    store_animation_weight(${recordAt("engine.animation_groups", "group")}.weight, weight);
 }
 
 void enable_animation_blending(
@@ -1200,48 +1203,6 @@ void enable_animation_blending(
             "startAnimationManager",
         );
         if (weightFades) {
-            const { declaration: crossFade } = this.context.functionDeclaration(
-                fadeModule,
-                "crossFadeAnimationGroups",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "validateWeight(options.toWeight ?? 1)",
-                "cross-fade destination-weight validation",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "fadeAnimationWeight(manager, fromGroup, { to: 0, durationMs: options.durationMs })",
-                "cross-fade source job",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "fadeAnimationWeight(manager, toGroup, { to: toWeight, durationMs: options.durationMs })",
-                "cross-fade destination job",
-            );
-
-            const { declaration: scheduleFade } =
-                this.context.functionDeclaration(
-                    fadeModule,
-                    "fadeAnimationWeight",
-                );
-            this.expectOneShape(
-                scheduleFade,
-                "!(options.durationMs > 0) || !Number.isFinite(options.durationMs)",
-                "weight-fade duration guard",
-            );
-            this.context.expectShapeCount(
-                scheduleFade,
-                "fades[i].group === group",
-                "same-group fade replacement",
-            );
-            if (!this.context.hasCall(scheduleFade, "installWeightFadeHook")) {
-                this.context.contractError(
-                    scheduleFade,
-                    "Expected a scheduled fade to install the stable pre-update hook.",
-                );
-            }
-
             const { declaration: installFadeHook } =
                 this.context.functionDeclaration(
                     fadeModule,
@@ -1384,7 +1345,7 @@ void set_animation_weight(
         throw std::runtime_error(
             "Property animation group is null.");
     }
-    group->weight = checked_animation_weight(weight);
+    store_animation_weight(group->weight, weight);
 }
 
 void enable_property_animation_blending(
@@ -1394,11 +1355,12 @@ void enable_property_animation_blending(
 }
 `
             : "";
+        const fades = weightFades ? lowerWeightFades(this.context) : undefined;
         // The fade updater occupies the pin's one stable pre-update slot.
         // Installation compares the stored function target, preserves a
         // prior callback separately, and never wraps an already-installed
         // updater, so repeated scheduling cannot grow a wrapper chain.
-        const weightFadeSource = weightFades
+        const weightFadeSource = fades
             ? `
 bool same_animation_weight_fade_target(
     const AnimationWeightFadeTarget& left,
@@ -1456,66 +1418,9 @@ void install_weight_fade_hook(
     manager.pre_update = &run_manager_weight_fades;
 }
 
-void schedule_animation_weight_fade(
-    Engine& engine,
-    PropertyAnimationManager manager,
-    AnimationWeightFadeTarget target,
-    double to,
-    double duration_ms) {
-    const double checked_to = checked_animation_weight(to);
-    const double from = checked_animation_weight(
-        animation_weight_fade_target_weight(engine, target));
-    if (!std::isfinite(duration_ms) || !(duration_ms > 0.0)) {
-        throw std::runtime_error(
-            "Animation weight fade duration must be a finite "
-            "positive number, got " +
-            bbl::js::number_to_string(duration_ms));
-    }
-    PropertyAnimationManagerRecord& owner =
-        bind_manager_engine(manager, engine);
-    for (
-        std::size_t index = owner.weight_fades.size();
-        index > 0;
-        --index) {
-        const std::size_t fade_index = index - 1;
-        if (same_animation_weight_fade_target(
-                owner.weight_fades[fade_index].target,
-                target)) {
-            owner.weight_fades.erase(
-                owner.weight_fades.begin() +
-                static_cast<std::ptrdiff_t>(fade_index));
-        }
-    }
-    owner.weight_fades.push_back(
-        PropertyAnimationWeightFade{
-            std::move(target),
-            from,
-            checked_to,
-            duration_ms,
-            0.0});
-    install_weight_fade_hook(owner);
-}
-`
+${fades.schedule}`
             : "";
-        const weightFadeEntryPoints = weightFades
-            ? `
-void cross_fade_animation_groups(
-    PropertyAnimationManager manager,
-    Engine& engine,
-    AnimationWeightFadeTarget from_group,
-    AnimationWeightFadeTarget to_group,
-    double duration_ms,
-    double to_weight) {
-    // Validate the destination before either source weight is touched,
-    // matching crossFadeAnimationGroups' ordering in the pin.
-    const double checked_to = checked_animation_weight(to_weight);
-    schedule_animation_weight_fade(
-        engine, manager, std::move(from_group), 0.0, duration_ms);
-    schedule_animation_weight_fade(
-        engine, manager, std::move(to_group), checked_to, duration_ms);
-}
-`
-            : "";
+        const weightFadeEntryPoints = fades?.crossFade ?? "";
         // The pin's category handler returns whether it drove the
         // animation-group tasks this tick; when it did, the manager skips
         // exactly those tasks, which here is every group it owns.
@@ -1545,21 +1450,8 @@ void cross_fade_animation_groups(
         // Manager validation and engine binding are unconditional because
         // even a plain property group associates its manager with a target.
         const weightValidationHelper =
-            blending || weightFades || managedGroups
-                ? `double checked_animation_weight(double weight) {
-    if (
-        !std::isfinite(weight) ||
-        weight < 0.0 ||
-        weight > 1.0) {
-        throw std::runtime_error(
-            "Animation weight must be a finite number between 0 "
-            "and 1, got " +
-            bbl::js::number_to_string(weight));
-    }
-    return weight;
-}
-
-`
+            blending || managedGroups
+                ? lowerSetAnimationWeight(this.context)
                 : "";
         const weightHelpers = `${weightValidationHelper}
 
@@ -1622,6 +1514,7 @@ ${lowerAnimationManagerDispatch(this.context)}
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1808,6 +1701,20 @@ void seek_manager_groups(
     }
 }
 
+/** addAnimationGroup over a property group. */
+void add_property_animation_group(
+    Engine& engine,
+    const PropertyAnimationManager& manager,
+    const PropertyAnimationGroup& group) {
+    PropertyAnimationManagerRecord& owner = bind_manager_engine(manager, engine);
+    register_animation_group(manager, group->animation_owner, group->animation_order, group->clip.name,
+        [&](double index) { return animation_group_order(engine, owner.ordered_groups.at(static_cast<std::size_t>(index))); },
+        [&](std::size_t index) {
+        owner.ordered_groups.insert(owner.ordered_groups.begin() + static_cast<std::ptrdiff_t>(index), AnimationGroupReference::from_property(group));
+        owner.groups.push_back(group);
+    });
+}
+
 std::size_t queue_manager_tick(PropertyAnimationManager manager, Engine& engine) {
     return request_animation_frame(engine, js::make_closure(
         std::tuple{manager, &engine}, [](auto& captures, double now_ms) {
@@ -1880,51 +1787,17 @@ void seek_animation_manager(
 }
 ${managerEntryPoints}${weightEntryPoints}${weightFadeEntryPoints}
 
-PropertyAnimationClip create_property_animation_clip(
-    std::string name,
-    std::vector<PropertyAnimationTrack> tracks,
-    double frame_rate) {
-    if (tracks.empty()) {
-        throw std::runtime_error(
-            "createPropertyAnimationClip requires at least one track.");
-    }
-    if (!(frame_rate > 0.0)) {
-        throw std::runtime_error(
-            "Property animation frame rate must be positive.");
-    }
-    PropertyAnimationClip clip;
-    clip.name = std::move(name);
-    clip.tracks = std::move(tracks);
-    clip.frame_rate = frame_rate;
-    for (const PropertyAnimationTrack& track : clip.tracks) {
-        if (track.keys.empty()) {
-            throw std::runtime_error(
-                "Property animation track requires at least one key.");
-        }
-        // The last Float32Array input time, read as a JavaScript number.
-        clip.duration = std::max(
-            clip.duration,
-            static_cast<double>(track.keys.back().time));
-    }
-    return clip;
-}
-
+${lowerPropertyClip(this.context)}
 PropertyAnimationGroup create_property_animation_group(
     PropertyAnimationManager manager,
     Engine& engine,
     std::vector<PropertyAnimationTarget> targets,
     PropertyAnimationClip clip,
     PropertyAnimationGroupOptions options) {
-    PropertyAnimationManagerRecord& owner =
-        bind_manager_engine(manager, engine);
     // resolvePropertyBinding refuses a path whose owner is missing at creation.
     for (const auto& target : targets)
         if (target.resolve_object_identity)
             static_cast<void>(target.resolve_object_identity(false));
-    if (!(options.to_time > options.from_time)) {
-        throw std::runtime_error(
-            "Animation play range must have toTime greater than fromTime.");
-    }
     if (targets.size() != clip.tracks.size()) {
         throw std::runtime_error(
             "Property animation target count must match the clip tracks.");
@@ -1946,17 +1819,7 @@ PropertyAnimationGroup create_property_animation_group(
     group->clip = std::move(clip);
     group->from_time = options.from_time;
     group->to_time = options.to_time;
-    group->current_time = options.from_time;
-    group->speed_ratio = options.speed_ratio;
-    group->loop = options.loop;
-    property_playAnimation(*group);
-    register_animation_group(manager, group->animation_owner, group->animation_order, group->clip.name,
-        [&](double index) { return animation_group_order(engine, owner.ordered_groups.at(static_cast<std::size_t>(index))); },
-        [&](std::size_t index) {
-        owner.ordered_groups.insert(owner.ordered_groups.begin() + static_cast<std::ptrdiff_t>(index), AnimationGroupReference::from_property(group));
-        owner.groups.push_back(group);
-    });
-    return group;
+${lowerPropertyGroup(this.context)}
 }
 
 void start_animation_manager(
