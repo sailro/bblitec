@@ -755,8 +755,6 @@ void normalize_select_selection(Engine& engine, UiElementHandle parent, UiElemen
     UiElementHandle first;
     for (const auto& child : ui_element(engine, parent).children) {
         const auto& option = ui_element(engine, child);
-        if (option.tag != "option")
-            throw std::runtime_error("Native select supports direct option children.");
         if (first.value == invalid_handle && !option.attributes.contains("disabled"))
             first = child;
         if (ui_get_selected(engine, child) && preferred.value == invalid_handle)
@@ -1841,6 +1839,8 @@ void require_insertable(Engine& engine, UiElementHandle parent, UiElementHandle 
         (node == engine.ui_document_roots.html || node == engine.ui_document_roots.head ||
          node == engine.ui_document_roots.body))
         throw std::runtime_error("Reparenting document roots is not supported.");
+    if (record.tag != "option" && ui_element(engine, parent).tag == "select")
+        throw std::runtime_error("Native select supports direct option children.");
 }
 bool ui_subtree_has_style(const Engine& engine, UiElementHandle handle) {
     if (handle.value >= engine.ui_elements.size())
