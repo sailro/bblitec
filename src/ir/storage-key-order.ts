@@ -40,9 +40,14 @@ export function createMadeKeys({
     const byLayout = new Map(literals.map((each) => [each.layout, each]));
     const known = new Map<IrLayout, MadeKeys | undefined>();
     // A literal copying objects it made itself adds no key by them.
-    const making = new Map<IrLayout, number>();
-    /** How many literals enclose the outermost one still being made that a copy met. */
-    let met = Infinity;
+    const making = new Set<IrLayout>();
+    /** The literals still being made whose keys the current one's copies left out. */
+    let unmade = new Set<IrLayout>();
+    /** The keys found while others were being made, and those they left out. */
+    const partial = new Map<
+        IrLayout,
+        { readonly keys: MadeKeys; readonly unmade: ReadonlySet<IrLayout> }
+    >();
     const make = (layout: IrLayout): MadeKeys | undefined => {
         if (isRead(layout)) return undefined;
         const literal = byLayout.get(layout);
@@ -65,9 +70,8 @@ export function createMadeKeys({
                 // A document's own order.
                 if (isJsonSite(source)) return undefined;
                 if (!isLayout(source)) continue;
-                const enclosing = making.get(source);
-                if (enclosing !== undefined) {
-                    met = Math.min(met, enclosing);
+                if (making.has(source)) {
+                    unmade.add(source);
                     continue;
                 }
                 const copied = madeKeys(source);
@@ -93,18 +97,27 @@ export function createMadeKeys({
     };
     const madeKeys = (layout: IrLayout): MadeKeys | undefined => {
         if (known.has(layout)) return known.get(layout);
-        const depth = making.size;
-        const before = met;
-        met = Infinity;
-        making.set(layout, depth);
+        const found = partial.get(layout);
+        if (found) {
+            // What it left out is made since: the order of both is not told.
+            if (![...found.unmade].every((each) => making.has(each)))
+                return undefined;
+            for (const each of found.unmade) unmade.add(each);
+            return found.keys;
+        }
+        const enclosing = unmade;
+        unmade = new Set();
+        making.add(layout);
         const keys = make(layout);
         making.delete(layout);
-        // What copies a literal still being made is not all known.
-        if (met < depth) met = Math.min(met, before);
+        unmade.delete(layout);
+        if (!keys || unmade.size === 0) known.set(layout, keys);
         else {
-            known.set(layout, keys);
-            met = before;
+            partial.set(layout, { keys, unmade });
+            for (const each of unmade) enclosing.add(each);
         }
+        unmade = enclosing;
+        if (making.size === 0) partial.clear();
         return keys;
     };
     return madeKeys;

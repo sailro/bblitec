@@ -12,7 +12,7 @@ UI_FIXTURE(ui_grid_tracks) {
     };
     const auto grid = make(
         "position:absolute;left:10px;top:10px;display:grid;width:200px;gap:10px;grid-template-columns:minmax(0,1fr) minmax(80px,1fr);");
-    std::vector<UiElementHandle> cells;
+    std::vector<UiElementRef> cells;
     for (int i = 0; i < 4; ++i) {
         auto cell = make("height:20px;background-color:#00ff00;");
         ui_set_attribute(engine, cell, "class", "cell");
@@ -77,7 +77,7 @@ UI_FIXTURE(ui_grid_tracks) {
     const auto inner = make("display:grid;");
     const auto actions =
         make("display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:7px;");
-    std::vector<UiElementHandle> buttons;
+    std::vector<UiElementRef> buttons;
     for (int i = 0; i < 3; ++i) {
         buttons.push_back(make("height:20px;"));
         ui_append_child(engine, actions, buttons.back());

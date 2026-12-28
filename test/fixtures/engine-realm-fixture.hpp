@@ -8,6 +8,7 @@
 #include "pal_window_realm.cpp"
 #include "pal_media_query.cpp"
 #include "window-frame-unit-fixture.hpp"
+#include <bblite/pal_async_engine.hpp>
 #include <cassert>
 
 namespace {
@@ -47,6 +48,7 @@ std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
     auto engine = std::make_shared<Engine>();
     engine->options = std::move(options);
     engine->realm_owner = engine;
+    announce_engine_device(*engine);
     return engine;
 }
 js::Promise<js::PromiseVoid> start_realm_engine(std::shared_ptr<Engine>) {

@@ -527,6 +527,25 @@ export function shaderExternalTextureSlot(
 }
 
 /**
+ * What a program's own vertex source reads of its draw's instances: their
+ * matrices, their colours, or the pin's `getFinalColor`
+ * (`enableShaderMaterialFinalColor`), which follows a pool's colours.
+ */
+function instanceReads({
+    vertexSource,
+}: Pick<CompiledShaderProgram, "vertexSource">): {
+    readonly matrices: boolean;
+    readonly colors: boolean;
+    readonly finalColor: boolean;
+} {
+    return {
+        matrices: /\.\s*world[0-3]\b/.test(vertexSource),
+        colors: /\.\s*instanceColor\b/.test(vertexSource),
+        finalColor: /\bgetFinalColor\s*\(/.test(vertexSource),
+    };
+}
+
+/**
  * The instance lanes a program's own vertex source reads. The pin appends
  * `world0`..`world3` (and `instanceColor` with a colour pool) to the vertex
  * input only for a thin-instanced draw, so a source reading them compiles,
@@ -535,8 +554,31 @@ export function shaderExternalTextureSlot(
 export function sourceInstanceLanes(
     program: Pick<CompiledShaderProgram, "vertexSource">,
 ): { colors: boolean } | undefined {
-    if (!/\.\s*world[0-3]\b/.test(program.vertexSource)) return undefined;
-    return { colors: /\.\s*instanceColor\b/.test(program.vertexSource) };
+    const { matrices, colors } = instanceReads(program);
+    return matrices ? { colors } : undefined;
+}
+
+/**
+ * Whether what a program draws depends on the instance lanes of its mesh.
+ * Another draws any mesh: the lanes the pin appends go unread.
+ */
+function followsInstanceLanes(
+    program: Pick<CompiledShaderProgram, "vertexSource">,
+): boolean {
+    return Object.values(instanceReads(program)).some(Boolean);
+}
+
+/** Whether a draw of a program asks its mesh, at run time, for the instance lanes it was compiled for. */
+export function checksInstanceLayout(
+    program: Pick<
+        CompiledShaderProgram,
+        "vertexSource" | "runtimeInstanceLayoutCheck"
+    >,
+): boolean {
+    return (
+        program.runtimeInstanceLayoutCheck === true &&
+        followsInstanceLanes(program)
+    );
 }
 
 /**
@@ -580,9 +622,7 @@ export function shaderThinInstanceLanes(
         programs.map((program) => [
             program.name,
             {
-                readsLanes: sourceInstanceLanes(program) !== undefined,
-                followsPool: /\bgetFinalColor\b/.test(program.vertexSource),
-                readsColor: /\.\s*instanceColor\b/.test(program.vertexSource),
+                ...instanceReads(program),
                 colorOption: program.thinInstanceColorOption,
             },
         ]),
@@ -600,14 +640,14 @@ export function shaderThinInstanceLanes(
             const source = sources.get(variant);
             const colors =
                 source !== undefined &&
-                (source.followsPool
+                (source.finalColor
                     ? mesh.thinInstanceColors === true
-                    : source.readsColor) &&
+                    : source.colors) &&
                 source.colorOption !== false;
             // A program whose source reads the lanes draws only with them:
             // a mesh that may acquire its pool later draws it once it has,
             // and on one that never has a pool its stage cannot compile.
-            if (source?.readsLanes) {
+            if (source?.matrices) {
                 if (
                     mesh.thinInstances === undefined &&
                     !unknownThinInstanceMesh

@@ -197,7 +197,8 @@ std::optional<PixelViewport> equal_surface_pane(const Engine& engine, const Scen
 std::optional<PixelViewport> scene_surface_pane(const Engine& engine, const Scene& scene,
                                                 std::uint32_t width, std::uint32_t height) {
     if (!engine.surface_panes.empty())
-        return engine.surface_panes.at(scene.surface_canvas.value_or(UiElementHandle{}).value);
+        return engine.surface_panes.at(scene.surface_canvas ? scene.surface_canvas->value
+                                                            : invalid_handle);
 #if BBLITE_HAS_UI
     if (scene.surface_canvas && surface_canvas_laid_out(engine, *scene.surface_canvas)) {
         return laid_out_canvas_pane(engine, *scene.surface_canvas, width, height);

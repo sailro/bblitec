@@ -1,3 +1,4 @@
+#include "ui-let-go.hpp"
 #include "pal_ui_rml.cpp"
 #include "window-frame-clock-fixture.hpp"
 #include <cassert>
@@ -147,9 +148,9 @@ static void check_focus_visibility(Engine& engine, UiElementHandle button) {
     const auto item = ui_create_element(engine, "button");
     ui_append_child(engine, host, item);
     int focuses = 0, blurs = 0;
-    on_dom_pointer(engine, DomEventTarget::node(button.value), "blur", 916,
+    on_dom_pointer(engine, DomEventTarget::node(button), "blur", 916,
                    [&](const PlatformMouseEvent&) { ++blurs; });
-    on_dom_pointer(engine, DomEventTarget::node(item.value), "focus", 915,
+    on_dom_pointer(engine, DomEventTarget::node(item), "focus", 915,
                    [&](const PlatformMouseEvent&) { ++focuses; });
     ui_focus(engine, item, true);
     assert(ui_active_element(engine) == button && focuses == 0 && blurs == 0 &&
@@ -172,9 +173,9 @@ static void check_focus_visibility(Engine& engine, UiElementHandle button) {
                      "visibility:visible;opacity:0;width:0;height:0;padding:0;border:none;");
     ui_focus(engine, item);
     assert(ui_active_element(engine) == item && focuses == 3 && blurs == 3);
-    off_dom_pointer(engine, DomEventTarget::node(item.value), "focus", 915);
+    off_dom_pointer(engine, DomEventTarget::node(item), "focus", 915);
     ui_focus(engine, button, false);
-    off_dom_pointer(engine, DomEventTarget::node(button.value), "blur", 916);
+    off_dom_pointer(engine, DomEventTarget::node(button), "blur", 916);
     ui_remove(engine, host);
     ui_remove(engine, sheet);
 }
@@ -364,7 +365,7 @@ int main() {
         // A canceled DOM click withholds the native activation, not the end of :active.
         int clicks = 0, activations = 0;
         ui_on_click(engine, button, [&] { ++activations; });
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 903,
+        on_dom_pointer(engine, DomEventTarget::node(button), "click", 903,
                        [&](const PlatformMouseEvent& click) {
                            if (++clicks == 1)
                                click.prevent_default();
@@ -493,10 +494,10 @@ int main() {
         const auto child = ui_create_element(engine, "div");
         ui_set_attribute(engine, child, "style", "width:40px;height:40px;");
         ui_append_child(engine, panel, child);
-        on_dom_pointer(engine, DomEventTarget::node(child.value), "pointerdown", 902,
+        on_dom_pointer(engine, DomEventTarget::node(child), "pointerdown", 902,
                        [](const PlatformMouseEvent&) {});
         const auto check_hit = [&](int pos, UiElementHandle expected) {
-            const auto target = DomEventTarget::node(expected.value);
+            const auto target = DomEventTarget::node(expected);
             assert(engine.dom_input->hit_path(pos, pos).front() == target);
             assert(ui_element_from_point(engine, pos, pos) == target);
         };
@@ -559,7 +560,7 @@ int main() {
         std::string events;
         int port_activations = 0;
         ui_on_click(engine, port, [&] { ++port_activations; });
-        const auto owner = DomEventTarget::node(port.value);
+        const auto owner = DomEventTarget::node(port);
         for (const auto* name :
              {"pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"})
             on_dom_pointer(engine, owner, name, 904, [&, name](const PlatformMouseEvent& e) {
@@ -625,8 +626,8 @@ int main() {
         ui_append_to_root(engine, under);
         ui_set_style_property(engine, port, "z-index", "12");
         std::string crossings;
-        const auto exposed = DomEventTarget::node(under.value);
-        const auto inside = DomEventTarget::node(inner.value);
+        const auto exposed = DomEventTarget::node(under);
+        const auto inside = DomEventTarget::node(inner);
         const auto listen = [&](DomEventTarget target, const char* type, DomEventTarget related) {
             on_dom_pointer(engine, target, type, 906,
                            [&, type, related](const PlatformMouseEvent& e) {
@@ -661,12 +662,12 @@ int main() {
                           true)
             ->dispatch(engine);
         ui_remove(engine, first);
-        retire_ui_element_record(engine, first);
+        let_go_of(engine, first);
         const auto next = ui_create_element(engine, "div");
         assert(first.value == next.value && first.generation != next.generation);
         ui_append_to_root(engine, next);
         int releases = 0;
-        on_dom_pointer(engine, DomEventTarget::node(next.value), "pointerup", 908,
+        on_dom_pointer(engine, DomEventTarget::node(next), "pointerup", 908,
                        [&](const PlatformMouseEvent&) { ++releases; });
         dom_pointer_input(engine, DomPointerAction::Up, PlatformMouseEvent{},
                           dom_ui_path(engine, next))
@@ -752,7 +753,7 @@ int main() {
         assert(projected(item).element && projected(first).branch_changed);
         assert(!projected(quiet).branch_changed);
         assert(ui_element(display, leaf).client_rect.offset_width == 47);
-        on_dom_pointer(source, DomEventTarget::node(quiet.value), "pointerdown", 902,
+        on_dom_pointer(source, DomEventTarget::node(quiet), "pointerdown", 902,
                        [](const PlatformMouseEvent&) {});
         ui_append_child(source, other, leaf);
         publish();
@@ -773,7 +774,7 @@ int main() {
         Engine source, display;
         const auto input = ui_create_element(source, "input");
         ui_append_to_root(source, input);
-        on_dom_pointer(source, DomEventTarget::node(input.value), "input", 801,
+        on_dom_pointer(source, DomEventTarget::node(input), "input", 801,
                        [](const PlatformMouseEvent&) {});
         std::unique_ptr<ExternalEvent> packet;
         apply_document(display, std::move(*snapshot_document(source)),
@@ -787,7 +788,7 @@ int main() {
                transported->mouse.dom == form.dom);
         ui_set_form_value(display, input, "later");
         assert(transported->form_value == "selected");
-        off_dom_pointer(source, DomEventTarget::node(input.value), "input", 801);
+        off_dom_pointer(source, DomEventTarget::node(input), "input", 801);
         const auto label = ui_create_element(source, "span");
         ui_set_text(source, label, "First");
         ui_append_to_root(source, label);
@@ -847,7 +848,7 @@ int main() {
         ui_canvas_fill_rect(source, canvas, 0, 0, 20, 20);
         auto stale = snapshot_document(source, source.ui_text_revision, canvas_since);
         ui_remove(display, canvas);
-        retire_ui_element_record(display, canvas);
+        let_go_of(display, canvas);
         const auto next = ui_create_element(display, "canvas");
         assert(next.value == canvas.value && next.generation != canvas.generation);
         bool refused = false;
@@ -866,8 +867,9 @@ int main() {
         ui_append_to_root(source, second);
         const auto child = ui_create_element(source, "span");
         ui_append_child(source, first, child);
+        std::vector<UiElementRef> unrelated;
         for (int i = 0; i < 256; ++i)
-            ui_create_element(source, "div");
+            unrelated.push_back(ui_create_element(source, "div"));
         apply_document(display, std::move(*snapshot_document(source)), {});
         const auto since = source.ui_record_revision;
         ui_append_child(source, second, child);
@@ -885,7 +887,7 @@ int main() {
         assert(moved.click_callbacks.size() == 1 && moved.attributes.at("title") == "test");
         const auto next = source.ui_record_revision;
         ui_remove(source, child);
-        retire_ui_element_record(source, child);
+        let_go_of(source, child);
         const auto replacement = ui_create_element(source, "b");
         assert(replacement.value == child.value && replacement.generation != child.generation);
         ui_set_class(source, replacement, "current", true);
@@ -912,7 +914,7 @@ int main() {
         // The listener index travels with a record delta, even without element writes.
         const auto before_input = source.ui_revision;
         const auto input_records = source.ui_record_revision;
-        on_dom_pointer(source, DomEventTarget::node(replacement.value), "pointerdown", 901,
+        on_dom_pointer(source, DomEventTarget::node(replacement), "pointerdown", 901,
                        [](const PlatformMouseEvent&) {});
         assert(source.ui_only_records_changed_since(before_input, input_records));
         auto input_update = snapshot_document(source, std::nullopt, 0, input_records);
@@ -997,7 +999,7 @@ int main() {
             },
             true);
         on_dom_pointer(
-            engine, DomEventTarget::node(button.value), "pointerdown", 1,
+            engine, DomEventTarget::node(button), "pointerdown", 1,
             [button, canvas, frame](const PlatformMouseEvent& pointer) {
                 assert(window_document_engine().ui_focus_visible);
                 // A repeated hidden state dispatches no second change.
@@ -1017,7 +1019,7 @@ int main() {
                 const auto box = window_element_size(button);
                 assert(ui_element_from_point(window_document_engine(), box.left + box.width / 2,
                                              box.top + box.height / 2) ==
-                       DomEventTarget::node(button.value));
+                       DomEventTarget::node(button));
                 assert(!ui_element_from_point(window_document_engine(), -1, -1));
                 // A first computed style read publishes its request and
                 // adopts the display's serialization.
@@ -1098,7 +1100,7 @@ int main() {
             clicked = true;
             realm.close();
         };
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "click", 2,
+        on_dom_pointer(engine, DomEventTarget::node(button), "click", 2,
                        [finish](const PlatformMouseEvent&) {
                            assert(input_phase.load() == 1 && animation_count == animation_at_down);
                            assert(moved == motion_count);

@@ -139,11 +139,19 @@ BBLITE_IR_ENGINE_INLINE bool live_vec3_set(const LiveVec3& lv, std::string_view 
 #endif
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<UiElementHandle>
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<UiElementRef>
 ui_handle_of(const EngineObject& object) {
-    if (const auto* ui = object.get_if<UiElementHandle>())
+    if (const auto* ui = object.get_if<UiElementRef>())
         return *ui;
-    return HandleUnion<UiElementHandle>::widen(object);
+    return HandleUnion<UiElementRef>::widen(object);
+}
+
+/** A method read from an element as a function value, which keeps the element. */
+template <typename Body>
+[[nodiscard]] Value ui_element_method(Engine& engine, const UiElementRef& element, Body) {
+    return native_function(std::tuple{&engine, element}, [](auto& held, Args args) {
+        return Body{}(*std::get<0>(held), std::get<1>(held), args);
+    });
 }
 #endif
 
@@ -237,7 +245,7 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         if (key == "head")
             return box_engine(ui_document_root(document, UiDocumentPart::Head));
         if (key == "activeElement") {
-            const UiElementHandle active = ui_active_element(document);
+            const UiElementRef active = ui_active_element(document);
             return active.value != invalid_handle ? box_engine(active) : Value(Null{});
         }
 #endif

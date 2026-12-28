@@ -58,12 +58,12 @@ int main() try {
           "inserting beside a node returns the inserted element");
     ui_insert_adjacent_element(engine, coin, "beforebegin", shallow);
     check(ui_element(engine, footer).children ==
-              std::vector<UiElementHandle>{shallow, coin, deep, box},
+              std::vector<UiElementRef>{shallow, coin, deep, box},
           "sibling insertions retain document order");
     ui_insert_adjacent_element(engine, footer, "afterbegin", deep);
     ui_insert_adjacent_element(engine, footer, "beforeend", shallow);
     check(ui_element(engine, footer).children ==
-              std::vector<UiElementHandle>{deep, coin, box, shallow},
+              std::vector<UiElementRef>{deep, coin, box, shallow},
           "moving a child to either end does not duplicate it");
 
     const auto markup = ui_create_element(engine, "div");

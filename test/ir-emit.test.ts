@@ -495,6 +495,37 @@ console.log(sum(plain), sum({ bonus: 1 }), sum(plain));
     return expectNodeOutput(t, "site-caches", cpp, source);
 });
 
+test("JSON.stringify of undefined or a function answers undefined, whatever its declared result", (t) => {
+    const source = `
+interface Tower { x: number; roof?: string; tint?: number[] }
+const changed = (before: Tower, after: Tower): string[] => {
+    const out: string[] = [];
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        const previous = (before as unknown as Record<string, unknown>)[key];
+        const next = (after as unknown as Record<string, unknown>)[key];
+        if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+        out.push(key);
+    }
+    return out;
+};
+console.log(changed({ x: 1, roof: "a" }, { x: 1, tint: [1, 2] }).join());
+console.log(changed({ x: 1, roof: undefined }, { x: 2 }).join());
+const given: unknown[] = [undefined, () => 1, null, "a", { b: [1] }];
+for (const each of given) {
+    const text = JSON.stringify(each);
+    console.log(text === undefined, text ?? "none", JSON.stringify(each) ?? "none");
+}
+const known: number | undefined = given.length > 9 ? 1 : undefined;
+console.log(JSON.stringify(known) === JSON.stringify(undefined), JSON.stringify([known]));
+const document = JSON.parse('{"a":1}');
+console.log(JSON.stringify(document.a), JSON.stringify(document.b) === undefined);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "stringify-nothing.ts",
+    });
+    return expectNodeOutput(t, "stringify-nothing", cpp, source);
+});
+
 test("a small function of numbers is defined inline in every unit that calls it or holds it as a value", async (t) => {
     const source = `
 const HALF = 0.5;
@@ -4782,7 +4813,7 @@ test("keeps unchecked DOM element array ?? null and ?. reads dynamic instead of 
     });
     assert.doesNotMatch(
         cpp,
-        /bbl::ir::unbox_engine<bbl::UiElementHandle>\(bbl::ir::Value\((?:bbl::js::Null\{\})?\)/,
+        /bbl::ir::unbox_engine<bbl::UiElementRef>\(bbl::ir::Value\((?:bbl::js::Null\{\})?\)/,
     );
 });
 

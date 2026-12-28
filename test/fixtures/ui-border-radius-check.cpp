@@ -185,6 +185,9 @@ int main() {
             auto* ring = state->element.get();
             assert(ring->GetAbsoluteOffset(Rml::BoxArea::Border) == Rml::Vector2f(46, 48));
             assert(ring->GetBox().GetSize(Rml::BoxArea::Border) == Rml::Vector2f(203, 40));
+            // A square corner stays square, whatever the offset.
+            for (const auto radius : ring->GetRenderBox(Rml::BoxArea::Border).GetBorderRadius())
+                assert(radius == Rml::Vector2f(0));
             assert(std::ranges::any_of(paint.draws, [&](const auto& draw) {
                 if (draw.texture_id || !draw.index_count)
                     return false;

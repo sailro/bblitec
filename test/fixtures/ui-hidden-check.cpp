@@ -8,6 +8,9 @@ UI_FIXTURE(ui_hidden) {
     const auto panel = ui_create_element(engine, "div");
     ui_set_attribute(engine, panel, "style", "width:100px;height:40px;");
     ui_set_boolean_attribute(engine, panel, "hidden", true);
+    const auto child = ui_create_element(engine, "div");
+    ui_set_attribute(engine, child, "style", "height:10px;");
+    ui_append_child(engine, panel, child);
     ui_append_to_root(engine, panel);
     pal::UiRmlRuntime runtime(engine, window, 640, 480);
     auto* raw = runtime.projected_elements.at(panel.value).element;
@@ -15,6 +18,9 @@ UI_FIXTURE(ui_hidden) {
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(runtime.projected_elements.at(panel.value).element == raw);
         assert(raw->GetComputedValues().display() == expected);
+        // A hidden parent leaves what it holds without a box, whatever its last layout was.
+        const bool shown = expected != Rml::Style::Display::None;
+        assert(ui_get_client_rect(engine, child).height == (shown ? 10.0 : 0.0));
     };
     display(Rml::Style::Display::None);
     assert(ui_has_attribute(engine, panel, "hidden"));

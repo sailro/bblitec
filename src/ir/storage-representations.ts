@@ -2,9 +2,11 @@ import ts from "typescript";
 import { TestedReads } from "./tested-reads.js";
 import { libraryName } from "../compiler/symbols.js";
 import {
+    admitsUndefined,
     arrayElementType,
     stringLiteralValues,
     absentOf,
+    mayStringifyNothing,
     type Absent,
 } from "../compiler/type-facts.js";
 import {
@@ -50,6 +52,7 @@ import {
     isDictionarySite,
     isFunction,
     isJsonSite,
+    isHostType,
     isLayout,
     isMapSite,
     isPrimitiveRep,
@@ -160,6 +163,9 @@ export function createRepresentationResolver(
         nodes,
         returns,
         fieldsOf,
+        fieldFunctions,
+        valueFunctions,
+        readsLacked,
         storedNode,
         storesOf,
     } = flow;
@@ -748,6 +754,14 @@ export function createRepresentationResolver(
                     (value.kind === "array" || value.kind === "object"),
             );
             if (native) return native;
+            // The program's own object, given for one of the browser's.
+            if (
+                isHostType(value.type) &&
+                !engineHandleKind(checker.getNonNullableType(value.type)) &&
+                nativeState?.opaque.has(place) &&
+                place.values.some(isLayout)
+            )
+                return { kind: "dynamic" };
         }
         // A map or dictionary entry a `for...of` gives (`entryLoops`).
         const entryLocal = !("kind" in value)
@@ -847,6 +861,13 @@ export function createRepresentationResolver(
                     ? undefined
                     : nativeField(value.object, name);
             if (field?.kind === "held") return field.representation;
+            if (
+                value.kind === "property" &&
+                nativeState &&
+                !field &&
+                readsLacked(value)
+            )
+                return { kind: "dynamic" };
         }
         if (isPublishedGeometryTexture(value)) return { kind: "dynamic" };
         // A WebIDL constructor's `.prototype` is typed as its interface in
@@ -1356,6 +1377,17 @@ export function createRepresentationResolver(
         );
     };
 
+    /** The functions a call of a value or of an object's field runs whose results are its own. */
+    const heldFunctions = (
+        callee: (IrExpression & { kind: "call" })["callee"],
+    ): readonly IrFunction[] =>
+        (callee.kind === "value"
+            ? valueFunctions(callee.value)
+            : callee.kind === "method"
+              ? fieldFunctions(callee.receiver, callee.name)
+              : []
+        ).filter((each) => !each.async && !each.generator);
+
     const computeMayBeUnchecked = (value: IrExpression): boolean => {
         const proven = testedReads.kind(value);
         if (
@@ -1417,9 +1449,15 @@ export function createRepresentationResolver(
             // partial record): the read is undefined until the analysis
             // proves the field present.
             case "property": {
-                // A native struct's (or struct-variant's) primitive field is always present.
+                // A native struct's (or struct-variant's) field is present,
+                // but one some of its objects lack though their type names it.
                 const field = nativeField(value.object, value.name);
-                if (field) return field.kind === "value";
+                if (field)
+                    return (
+                        field.kind === "value" ||
+                        (!admitsUndefined(value.type) &&
+                            mayFieldBeUndefined(field))
+                    );
                 const objVariant = representation(value.object);
                 if (
                     objVariant.kind === "variant" &&
@@ -1440,23 +1478,34 @@ export function createRepresentationResolver(
                     isGuaranteedPresentProperty(value) || boxedFieldHeld(value)
                 );
             }
-            case "call":
+            case "call": {
                 if (value.optional) return true;
                 if (value.callee.kind === "function")
                     return returnsUnchecked(value.callee.function);
+                if (
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "JSON.stringify"
+                )
+                    return value.arguments
+                        .slice(0, 1)
+                        .some(
+                            ({ value: given }) =>
+                                mayStringifyNothing(checker, given.type) ||
+                                mayBeUnchecked(given),
+                        );
                 // A function held in a local or passed as a callback returns
-                // the same value as when called by its declaration.
-                if (value.callee.kind === "value")
-                    for (const target of storedNode(value.callee.value)
-                        ?.values ?? [])
-                        if (
-                            isFunction(target) &&
-                            !target.async &&
-                            !target.generator &&
-                            returnsUnchecked(target)
-                        )
-                            return true;
-                return false;
+                // the same value as when called by its declaration, and one
+                // asserted to return more returns what it says itself.
+                const targets = heldFunctions(value.callee);
+                return (
+                    (value.callee.kind === "value" &&
+                        targets.some(returnsUnchecked)) ||
+                    (!admitsUndefined(value.type) &&
+                        targets.some((target) =>
+                            admitsUndefined(target.returnType),
+                        ))
+                );
+            }
             case "local":
                 return (
                     unchecked.has(value.local) ||
@@ -1580,17 +1629,11 @@ export function createRepresentationResolver(
                 if (value.optional) return true;
                 if (value.callee.kind === "function")
                     return returnsUndefined(value.callee.function);
-                if (value.callee.kind === "value")
-                    for (const target of storedNode(value.callee.value)
-                        ?.values ?? [])
-                        if (
-                            isFunction(target) &&
-                            !target.async &&
-                            !target.generator &&
-                            returnsUndefined(target)
-                        )
-                            return true;
-                return mayRepBeUndefined(representation(value));
+                return (
+                    (value.callee.kind === "value" &&
+                        heldFunctions(value.callee).some(returnsUndefined)) ||
+                    mayRepBeUndefined(representation(value))
+                );
             case "local":
                 return (
                     unchecked.has(value.local) ||
@@ -1693,12 +1736,46 @@ export function createRepresentationResolver(
     // Locals declared without an initializer start as `undefined`, which
     // `optional<null, T>` cannot distinguish from `null`.
     const uninitializedLocals = new Set<IrLocal>();
+    // The primitive parameters a method's caller gives an absence their type
+    // leaves out: methods are bivariant, so one taking a `string` stands
+    // where its interface says `string | null`.
+    const absentParameters = new Set<IrLocal>();
+    // The fields given to primitive parameters whose type admits no absence.
+    const fieldArguments: [IrLocal, IrExpression][] = [];
     const logicalAssignStores: [IrLocal, IrExpression][] = [];
     const compoundAssignStores: [IrLocal, string, IrExpression][] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
+                if (expression.kind === "call")
+                    for (const { parameters } of expression.callee.kind ===
+                    "function"
+                        ? [expression.callee.function]
+                        : heldFunctions(expression.callee))
+                        for (const [index, { local }] of parameters.entries()) {
+                            const arg = expression.arguments[index];
+                            if (
+                                !arg ||
+                                arg.spread ||
+                                absentOf(local.type) !== "none" ||
+                                !isPrimitiveRep(
+                                    representationOf(
+                                        checker,
+                                        local.type,
+                                        bakedVideos,
+                                    ),
+                                )
+                            )
+                                continue;
+                            if (unview(arg.value).kind === "property")
+                                fieldArguments.push([local, arg.value]);
+                            if (
+                                expression.callee.kind !== "function" &&
+                                absentOf(arg.value.type) !== "none"
+                            )
+                                absentParameters.add(local);
+                        }
                 if (
                     expression.kind === "call" &&
                     expression.callee.kind === "function"
@@ -1782,6 +1859,7 @@ export function createRepresentationResolver(
         unchecked.clear();
         promotedOptional.clear();
         uncheckedFields.clear();
+        for (const local of absentParameters) unchecked.add(local);
         for (const local of uninitializedLocals) {
             const held = produced(local.type, producedLocals.get(local));
             if (
@@ -1802,20 +1880,16 @@ export function createRepresentationResolver(
             if (raw.kind === "local")
                 return absentOf(raw.local.type) !== "none";
             if (raw.kind === "property") {
-                const ownerLayouts = storedNode(raw.object)?.values.filter(
-                    isLayout,
+                // The program tested one its type says may be absent; an
+                // object lacking one it says is present goes untested.
+                const declared = checker.getPropertyOfType(
+                    checker.getNonNullableType(raw.object.type),
+                    raw.name,
                 );
-                if (
-                    ownerLayouts &&
-                    ownerLayouts.length > 0 &&
-                    ownerLayouts.some((layout) => {
-                        const f = layout.fields.find(
-                            (each) => each.name === raw.name,
-                        );
-                        return !f || absentOf(f.type) !== "none";
-                    })
-                )
-                    return true;
+                return (
+                    declared !== undefined &&
+                    absentOf(checker.getTypeOfSymbol(declared)) !== "none"
+                );
             }
             return false;
         };
@@ -1943,6 +2017,20 @@ export function createRepresentationResolver(
                 ) {
                     demote(local);
                 }
+            }
+            // One some objects lack is undefined in the parameter too.
+            for (const [local, value] of fieldArguments) {
+                const given = representation(value);
+                if (
+                    !unchecked.has(local) &&
+                    given.kind === "optional" &&
+                    given.absent === "undefined" &&
+                    isSinglePrimitive(given.value) &&
+                    given.value.kind ===
+                        produced(local.type, producedLocals.get(local)).kind &&
+                    !isNarrowedPresent(value)
+                )
+                    promote(local, given.value.kind);
             }
             for (const [local, value] of logicalAssignStores) {
                 if (unchecked.has(local)) continue;

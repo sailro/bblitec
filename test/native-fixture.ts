@@ -1015,7 +1015,7 @@ function thrownClasses(tools: WindowsBuildTools, object: string): string[] {
         execFileSync(command, args, {
             encoding: "utf8",
             windowsHide: true,
-            maxBuffer: 256 * 1024 * 1024,
+            maxBuffer: 512 * 1024 * 1024,
         }),
     );
 }

@@ -1,3 +1,4 @@
+#include "ui-let-go.hpp"
 #include "pal_ui_rml.cpp"
 #include <cassert>
 
@@ -21,7 +22,7 @@ int main() {
         const auto label = ui_create_element(engine, "label");
         // A native press must resolve the live generation, not the slot's first owner.
         const auto retired = ui_create_element(engine, "button");
-        retire_ui_element_record(engine, retired);
+        let_go_of(engine, retired);
         const auto input = ui_create_element(engine, "input");
         assert(input.value == retired.value && input.generation != retired.generation);
         ui_set_attribute(engine, input, "type", "range");
@@ -39,17 +40,17 @@ int main() {
         int input_focuses = 0, ancestor_focuses = 0, changes = 0, clicks = 0;
         int input_blurs = 0, bubbled_blurs = 0;
         ui_on_event(engine, input, "focus", [&](const PlatformMouseEvent&) { ++input_focuses; });
-        for (const auto ancestor : {panel, label})
+        for (const auto& ancestor : {panel, label})
             ui_on_event(engine, ancestor, "focus",
                         [&](const PlatformMouseEvent&) { ++ancestor_focuses; });
         ui_on_event(engine, input, "input", [&](const PlatformMouseEvent&) { ++changes; });
         on_dom_pointer(engine, DomEventTarget::document(), "click", 1,
                        [&](const PlatformMouseEvent&) { ++clicks; });
-        on_dom_pointer(engine, DomEventTarget::node(input.value), "blur", 2,
+        on_dom_pointer(engine, DomEventTarget::node(input), "blur", 2,
                        [&](const PlatformMouseEvent& event) {
                            ++input_blurs;
                            assert(!event.dom->bubbles && !event.dom->cancelable);
-                           assert(event.dom->related_target == DomEventTarget::node(button.value));
+                           assert(event.dom->related_target == DomEventTarget::node(button));
                            assert(ui_active_element(engine).value == invalid_handle);
                        });
         on_dom_pointer(engine, DomEventTarget::document(), "blur", 3,
@@ -145,11 +146,11 @@ int main() {
         assert(runtime.context->GetFocusElement() ==
                runtime.projected_elements.at(button.value).element);
         assert(ui_active_element(engine) == button && ancestor_focuses == 0);
-        off_dom_pointer(engine, DomEventTarget::node(input.value), "blur", 2);
+        off_dom_pointer(engine, DomEventTarget::node(input), "blur", 2);
         ui_focus(engine, input);
         ui_focus(engine, button);
         assert(input_blurs == 1);
-        on_dom_pointer(engine, DomEventTarget::node(button.value), "blur", 4,
+        on_dom_pointer(engine, DomEventTarget::node(button), "blur", 4,
                        [&](const PlatformMouseEvent&) { ui_focus(engine, input); });
         assert(!ui_clear_focus(engine));
         assert(ui_active_element(engine) == input);
@@ -172,14 +173,12 @@ int main() {
                 event.prevent_default();
         });
         ui_on_event(engine, field, "blur", [&](const PlatformMouseEvent&) { ++blurs; });
-        on_dom_pointer(engine, DomEventTarget::node(group.value), "focusout", 5,
+        on_dom_pointer(engine, DomEventTarget::node(group), "focusout", 5,
                        [&](const PlatformMouseEvent& event) {
                            ++focusouts;
                            assert(event.dom->bubbles);
                            assert(!event.dom->related_target);
                        });
-        ui_focus(engine, field, true);
-        pal::update_ui_rml_runtime(runtime, 640, 480);
         const auto click_group = [&] {
             press.button.x = 280;
             press.button.y = 140;
@@ -188,18 +187,27 @@ int main() {
             press.type = SDL_EVENT_MOUSE_BUTTON_UP;
             send(press);
         };
-        click_group();
-        assert(ui_active_element(engine) == field && blurs == 0 && focusouts == 0);
-        cancel = false;
-        click_group();
-        assert(ui_active_element(engine).value == invalid_handle);
-        assert(blurs == 1 && focusouts == 1);
-        assert(!runtime.projected_elements.at(field.value).element->IsPseudoClassSet("focus"));
+        // Every button's press moves focus, not the primary one alone.
+        for (const auto button : {SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE}) {
+            press.button.button = static_cast<Uint8>(button);
+            ui_focus(engine, field, true);
+            pal::update_ui_rml_runtime(runtime, 640, 480);
+            cancel = true;
+            blurs = focusouts = 0;
+            click_group();
+            assert(ui_active_element(engine) == field && blurs == 0 && focusouts == 0);
+            cancel = false;
+            click_group();
+            assert(ui_active_element(engine).value == invalid_handle);
+            assert(blurs == 1 && focusouts == 1);
+            assert(!runtime.projected_elements.at(field.value).element->IsPseudoClassSet("focus"));
+        }
+        press.button.button = SDL_BUTTON_LEFT;
         ui_set_tab_index(engine, group, -1);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         click_group();
         assert(ui_active_element(engine) == group);
-        off_dom_pointer(engine, DomEventTarget::node(group.value), "focusout", 5);
+        off_dom_pointer(engine, DomEventTarget::node(group), "focusout", 5);
 
         assert(!engine.ui_focus_visible);
         ui_focus(engine, group, true);

@@ -16,12 +16,17 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <deque>
 #include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -377,8 +382,11 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
  * resumes the same recording instead of replaying it from the beginning.
  * A Window realm's document also answers `Dataset@key=value` (its primary
  * canvas's data attribute), `GlobalCall@name` (a function the program
- * hung on the Window, `define_window_hook`) and, in recovery builds,
- * `DeviceLoss` (its primary canvas's engine's forced loss).
+ * hung on the Window, `define_window_hook`), `Page@name` (the document's
+ * elements, written to stdout as one `[page] name json` line) and, in
+ * recovery builds, `DeviceLoss` (its primary canvas's engine's forced loss).
+ * `BBLITE_INPUT_REPLAY=stdin` reads the tape while the program runs: each
+ * line of the standard input is a tape that plays after the previous ones.
  */
 class PlatformInputReplay {
 public:
@@ -390,7 +398,14 @@ public:
         const std::string source = environment_variable("BBLITE_INPUT_REPLAY");
         if (source.empty())
             return;
-        const std::string_view tape = source;
+        if (source == "stdin") {
+            live_ = &standard_input();
+            return;
+        }
+        append(source);
+    }
+
+    void append(std::string_view tape) {
         std::size_t begin = 0;
         while (begin <= tape.size()) {
             const std::size_t end = tape.find(',', begin);
@@ -414,15 +429,17 @@ public:
     /** The Window realm's own entries' prefixes and names (`answer_replay_entry`). */
     static constexpr std::string_view dataset_prefix = "Dataset@";
     static constexpr std::string_view global_call_prefix = "GlobalCall@";
+    static constexpr std::string_view page_prefix = "Page@";
     static constexpr std::string_view device_loss_entry = "DeviceLoss";
 
-    /** `Dataset@key=value`, `GlobalCall@name` and `DeviceLoss`. */
+    /** `Dataset@key=value`, `GlobalCall@name`, `Page@name` and `DeviceLoss`. */
     static bool is_document_entry(std::string_view code) {
         return code.starts_with(dataset_prefix) || code.starts_with(global_call_prefix) ||
-               code == device_loss_entry;
+               code.starts_with(page_prefix) || code == device_loss_entry;
     }
 
-    [[nodiscard]] bool has_pending(const Engine& engine) const noexcept {
+    [[nodiscard]] bool has_pending(const Engine& engine) {
+        take_live_lines(engine);
         return engine.input_replay_next_frame < entries_.size();
     }
 
@@ -431,6 +448,7 @@ public:
         if (OffscreenRun::current())
             return; // The Window owns the input tape.
 #endif
+        take_live_lines(engine);
         if (entries_.empty() || frame < 0 || frame == last_frame_)
             return;
         last_frame_ = frame;
@@ -443,6 +461,41 @@ public:
     }
 
 private:
+    /** The standard input's lines not yet on the tape. */
+    struct LiveTape {
+        std::mutex mutex;
+        std::deque<std::string> lines;
+    };
+
+    /** The one reader of the standard input: a document that replaces another goes on with its lines. */
+    static LiveTape& standard_input() {
+        // The thread waits on the standard input for as long as the program runs, so its tape outlives all.
+        static LiveTape& tape = *[] {
+            auto* const live = new LiveTape;
+            std::thread([live] {
+                for (std::string line; std::getline(std::cin, line);) {
+                    if (line.ends_with('\r'))
+                        line.pop_back();
+                    const std::lock_guard lock(live->mutex);
+                    live->lines.push_back(std::move(line));
+                }
+            }).detach();
+            return live;
+        }();
+        return tape;
+    }
+
+    /** Takes the next line once the previous ones have played: a replaced document leaves the rest. */
+    void take_live_lines(const Engine& engine) {
+        if (!live_)
+            return;
+        const std::lock_guard lock(live_->mutex);
+        while (engine.input_replay_next_frame >= entries_.size() && !live_->lines.empty()) {
+            append(live_->lines.front());
+            live_->lines.pop_front();
+        }
+    }
+
     struct Noop {};
     struct DocumentEntry {
         std::string code;
@@ -593,7 +646,7 @@ private:
         input.type = SDL_EVENT_TEXT_INPUT;
         input.text.reserved = ~0u;
         input.text.windowID = window_id(window);
-        // `entries_` is immutable after construction, so `entry.text` outlives queued events.
+        // `entries_` never moves or drops an entry, so `entry.text` outlives queued events.
         input.text.text = entry.text.c_str();
         queue(input);
     }
@@ -760,7 +813,8 @@ private:
         return std::pair{parse(value.substr(0, separator)), parse(value.substr(separator + 1))};
     }
 
-    std::vector<Entry> entries_;
+    std::deque<Entry> entries_;
+    LiveTape* live_ = nullptr;
     long last_frame_ = -1;
     std::function<void(const std::string&)> document_entries_;
 };

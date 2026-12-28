@@ -1043,6 +1043,12 @@ export interface IrStorage {
     taken(args: readonly IrArgument[]): number | undefined;
     /** How many parameters the functions `value` may be have at most; undefined where it may be one the analysis does not follow. */
     parametersOf(value: IrExpression): number | undefined;
+    /** The functions a value may be that have a parameter. */
+    functionsTaking(value: IrExpression): readonly IrFunction[];
+    /** Whether `JSON.stringify` of a value may answer undefined, by its type (`mayStringifyNothing`). */
+    stringifiesNothing(value: IrExpression): boolean;
+    /** Whether `value` reads a property nothing gives any of the literals its object may be: it is undefined. */
+    readsLacked(value: IrExpression): boolean;
     /** Whether none of the literals and instances `value` holds has a field `name`. */
     lacksField(value: IrStored, name: string): boolean;
     /** Whether a spread of `value` gives a field `name`: a literal it holds has one, or its type says so of a document. */

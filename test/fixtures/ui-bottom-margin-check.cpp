@@ -16,9 +16,9 @@ int main() try {
         Engine engine;
         struct Case {
             const char* name;
-            UiElementHandle parent, next;
+            UiElementRef parent, next;
             float height, next_y;
-            UiElementHandle first{};
+            UiElementRef first{};
             float parent_y = 0, first_y = 0;
         };
         std::vector<Case> cases;

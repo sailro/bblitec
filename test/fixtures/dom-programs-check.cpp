@@ -69,11 +69,11 @@ void target_elements(bbl::Engine& engine) {
     const auto canvas = ui_primary_canvas(engine, "target-canvas");
     assert(element(DomEventTarget::canvas()) == canvas);
     const auto text = ui_create_text_node(engine, "text");
-    assert(refuses([&] { static_cast<void>(element(DomEventTarget::node(text.value))); }));
+    assert(refuses([&] { static_cast<void>(element(DomEventTarget::node(text))); }));
     DomEventTargetValue stale;
     {
         Engine owner;
-        stale = dom_target_value(owner, DomEventTarget::node(0));
+        stale = dom_target_value(owner, DomEventTarget::node(UiElementHandle{0, 0}));
     }
     assert(refuses([&] { static_cast<void>(dom_target_element(stale)); }));
     assert(dom_target_is_node(dom_target_value(engine, DomEventTarget::document())));

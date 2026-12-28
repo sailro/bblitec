@@ -26,7 +26,7 @@ int main() {
     {
         std::unique_ptr<Engine> engine;
         std::unique_ptr<UiRmlRuntime> runtime;
-        UiElementHandle parent{}, canvas{};
+        UiElementRef parent{}, canvas{};
         for (const auto& test : canvas_layout_cases) {
             if (test.first) {
                 runtime.reset();

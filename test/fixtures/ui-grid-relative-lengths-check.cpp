@@ -13,7 +13,7 @@ UI_FIXTURE(ui_grid_relative_lengths) {
     const auto grid = make(
         "position:absolute;display:grid;width:500px;font-size:20px;grid-template-columns:2em 2rem 10vw 10vh;grid-template-rows:2em;grid-auto-rows:1em;");
     ui_append_to_root(engine, grid);
-    std::vector<UiElementHandle> cells;
+    std::vector<UiElementRef> cells;
     for (int i = 0; i < 8; ++i) {
         const auto cell = make("min-width:0;min-height:0;");
         ui_append_child(engine, grid, cell);

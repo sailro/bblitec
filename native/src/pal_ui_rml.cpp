@@ -812,6 +812,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
                                                record.style_properties.at(name));
         }
     }
+    // The projection took the records as they are, retirements included.
+    offer_retired_ui_slots(runtime.engine);
     cpu.split(cpu.sample.projection, checkpoint);
     runtime.listen_transitions();
     runtime.listen_scrolls();

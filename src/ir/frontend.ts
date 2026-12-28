@@ -86,6 +86,7 @@ function loweredSourceFile(file: ts.SourceFile): boolean {
     );
 }
 import { addLiteralLayout, typeFields } from "./literals.js";
+import { windowInterfaceTypeof } from "../compiler/dom-targets.js";
 import { memo } from "./memo.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import {
@@ -107,6 +108,7 @@ import {
     isPhysicsEngineModuleImport,
     physicsEngineModulePackage,
     declarationInDefaultLibrary,
+    declaredIn,
     declaredInDefaultLibrary,
     GLOBAL_OBJECT_NAMES,
     isTopLevelWindow,
@@ -3123,7 +3125,7 @@ class Frontend {
             const operand = unwrapExpression(node.expression);
             if (
                 ts.isIdentifier(operand) &&
-                (isAbsentTypeofIdentifier(this.checker, operand) ||
+                (this.absentGlobal(operand) ||
                     ABSENT_LIBRARY_GLOBALS.has(
                         libraryGlobal(this.checker, operand) ?? "",
                     ))
@@ -3284,6 +3286,22 @@ class Frontend {
             : { kind: "global", name };
     }
 
+    /** A WebGPU interface native represents, which the program's `@webgpu/types` declare. */
+    private webGpuInterface(node: ts.Identifier): boolean {
+        return (
+            windowInterfaceTypeof(node.text, undefined) === "function" &&
+            declaredIn(valueSymbolOf(this.checker, node), "webgpu")
+        );
+    }
+
+    /** A global only ambient declarations name, which native does not provide. */
+    private absentGlobal(node: ts.Identifier): boolean {
+        return (
+            isAbsentTypeofIdentifier(this.checker, node) &&
+            !this.webGpuInterface(node)
+        );
+    }
+
     private identifier(node: ts.Identifier): IrExpression {
         if (this.browserHelpers.readsErasedResult(node))
             this.fail(node, "a read of an erased browser helper's result");
@@ -3346,8 +3364,10 @@ class Frontend {
         if (!symbol?.declarations?.length && node.text === "globalThis")
             return this.at(node, this.globalRead(node, "globalThis"));
         // An ambient declaration nothing provides: its read throws.
-        if (isAbsentTypeofIdentifier(this.checker, node))
+        if (this.absentGlobal(node))
             return this.at(node, { kind: "unbound", name: node.text });
+        if (this.webGpuInterface(node))
+            return this.at(node, this.globalRead(node, node.text));
         return this.fail(
             node,
             "a read of a binding no program declaration lowers",
@@ -3533,6 +3553,19 @@ class Frontend {
                 continue;
             }
             const key = keyOf(member);
+            // One that spreads an `any` has no type to name its fields: it
+            // sets each by its key.
+            if (
+                (literalType.flags & ts.TypeFlags.Any) !== 0 &&
+                member.kind !== "accessor"
+            ) {
+                result.push({
+                    kind: "keyed",
+                    key: this.constant(member.node, key),
+                    value: value(member),
+                });
+                continue;
+            }
             const field = fieldIndex(key, member.node);
             if (member.kind !== "accessor") {
                 result.push({ kind: "field", field, value: value(member) });

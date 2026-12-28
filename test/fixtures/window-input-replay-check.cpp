@@ -1,11 +1,17 @@
 // A Window display plays BBLITE_INPUT_REPLAY: every input entry reaches the realm's document
-// listeners as a device's events do, one entry per presentation.
+// listeners as a device's events do, one entry per presentation; so does a tape read from the standard input.
 #include <SDL3/SDL.h>
 #include <atomic>
 #include <cassert>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <sstream>
 
 namespace {
 std::atomic<int> presentations = 0;
+bool live_tape = false;
 SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
 }
@@ -33,6 +39,8 @@ std::string environment_variable(const char* name) {
         return "1";
     if (key == "BBLITE_MAX_FRAMES")
         return "200";
+    if (key == "BBLITE_INPUT_REPLAY" && live_tape)
+        return "stdin";
     if (key == "BBLITE_INPUT_REPLAY")
         return "-,-,KeyA,+Space,-,-Space,Ctrl+KeyZ,UiKey@B,MouseLeft,+MouseRight,MouseMoveRight,"
                "-MouseRight,+ControlLeft,MouseLeft,KeyC,-ControlLeft,MouseLeft,Enter";
@@ -138,4 +146,38 @@ int main() {
                                 "17 keyup Enter 'Enter'",
                             }));
     }
+    live_tape = true;
+    received.clear();
+    first_presentation.reset();
+    // The display presents on while a document closes, and before the next one listens.
+    std::string idle;
+    for (int frame = 0; frame < 40; ++frame)
+        idle += ",-";
+    std::istringstream tape("KeyA,KeyC\r\nPage@seen,Enter" + idle + "\n-" + idle +
+                            ",KeyB\nEnter\n");
+    std::cin.rdbuf(tape.rdbuf());
+    constexpr auto described = "artifacts/window-input-replay/page.txt";
+    assert(std::freopen(described, "w", stdout));
+    assert(run_window_application(initialize, options) == 0);
+    assert((received == std::vector<std::string>{
+                            "2 keydown KeyA 'a'",
+                            "2 keyup KeyA 'a'",
+                            "3 keydown KeyC 'c'",
+                            "3 keyup KeyC 'c'",
+                            "5 keydown Enter 'Enter'",
+                            "5 keyup Enter 'Enter'",
+                        }));
+    // The document that comes next goes on with the lines the closed one left; the line it was at ends with it.
+    received.clear();
+    first_presentation.reset();
+    assert(run_window_application(initialize, options) == 0);
+    assert((received == std::vector<std::string>{
+                            "2 keydown KeyB 'b'",
+                            "2 keyup KeyB 'b'",
+                            "3 keydown Enter 'Enter'",
+                            "3 keyup Enter 'Enter'",
+                        }));
+    std::ifstream file(described);
+    const std::string page{std::istreambuf_iterator<char>(file), {}};
+    assert(page.find("[page] seen [{\"depth\":0,\"tag\":\"body\",\"rect\":[") != std::string::npos);
 }

@@ -42,9 +42,9 @@ bool inner_rml_can_match(const std::string& markup,
 
 } // namespace
 
-js::Array<UiElementHandle>
-ui_query_elements(Engine& engine, UiElementHandle root,
-                  const std::vector<std::vector<UiSelectorStep>>& selectors, UiQueryMode mode) {
+js::Array<UiElementRef> ui_query_elements(Engine& engine, UiElementHandle root,
+                                          const std::vector<std::vector<UiSelectorStep>>& selectors,
+                                          UiQueryMode mode) {
     if (selectors.empty())
         throw std::runtime_error("A DOM query needs a selector.");
     static_cast<void>(ui_document_root(engine, UiDocumentPart::Html));
@@ -66,7 +66,7 @@ ui_query_elements(Engine& engine, UiElementHandle root,
     // An element's query, matches() and closest() scope :scope to that element.
     const pal::UiSelectorMatcher matcher{
         tree, root.value == invalid_handle ? std::nullopt : std::optional<UiElementHandle>{root}};
-    js::Array<UiElementHandle> result;
+    js::Array<UiElementRef> result;
     const auto accept = [&](UiElementHandle candidate) {
         if (!tree.element(candidate))
             return false;
@@ -74,7 +74,7 @@ ui_query_elements(Engine& engine, UiElementHandle root,
                 return matcher.sequence(candidate, sequence);
             }))
             return false;
-        result.push_back(candidate);
+        result.push_back(ui_element_ref(engine, candidate));
         return mode != UiQueryMode::All;
     };
     if (mode == UiQueryMode::Matches || mode == UiQueryMode::Closest) {
@@ -101,11 +101,11 @@ ui_query_elements(Engine& engine, UiElementHandle root,
     return result;
 }
 
-js::Nullable<UiElementHandle>
+js::Nullable<UiElementRef>
 ui_query_element(Engine& engine, UiElementHandle root,
                  const std::vector<std::vector<UiSelectorStep>>& selectors, UiQueryMode mode) {
     const auto result = ui_query_elements(engine, root, selectors, mode);
-    return result.empty() ? std::nullopt : js::Nullable<UiElementHandle>{result.front()};
+    return result.empty() ? std::nullopt : js::Nullable<UiElementRef>{result.front()};
 }
 
 bool ui_matches_element(Engine& engine, UiElementHandle element,
@@ -113,8 +113,8 @@ bool ui_matches_element(Engine& engine, UiElementHandle element,
     return !ui_query_elements(engine, element, selectors, UiQueryMode::Matches).empty();
 }
 
-js::Nullable<UiElementHandle> ui_form_named_item(Engine& engine, UiElementHandle form,
-                                                 const std::string& name) {
+js::Nullable<UiElementRef> ui_form_named_item(Engine& engine, UiElementHandle form,
+                                              const std::string& name) {
     if (name.empty())
         return std::nullopt;
     const RetainedUiSelectorTree tree{engine};
@@ -130,7 +130,7 @@ js::Nullable<UiElementHandle> ui_form_named_item(Engine& engine, UiElementHandle
                          ascii_iequals(tree.attribute(node, "type").value_or(""), "image"));
         return false;
     };
-    js::Nullable<UiElementHandle> found;
+    js::Nullable<UiElementRef> found;
     const auto visit = [&](const auto& self, UiElementHandle parent) -> void {
         for (std::size_t index = 0; index < tree.child_count(parent); ++index) {
             const auto candidate = tree.child(parent, index);
@@ -142,7 +142,7 @@ js::Nullable<UiElementHandle> ui_form_named_item(Engine& engine, UiElementHandle
                             "') names several controls, a RadioNodeList, which is not "
                             "represented natively.",
                         "NotSupportedError");
-                found = candidate;
+                found = ui_element_ref(engine, candidate);
             }
             self(self, candidate);
         }
@@ -183,7 +183,7 @@ std::vector<std::array<std::string, 2>> ui_form_entries(Engine& engine, UiElemen
             } else if (named && tree.matches_tag(node, "textarea")) {
                 entries.push_back({name, ui_get_form_value(engine, node)});
             } else if (named && tree.matches_tag(node, "select")) {
-                for (const auto option : record.children)
+                for (const auto& option : record.children)
                     if (tree.matches_tag(option, "option") &&
                         !ui_activation_disabled(ui_element(engine, option)) &&
                         ui_get_selected(engine, option))
@@ -196,7 +196,7 @@ std::vector<std::array<std::string, 2>> ui_form_entries(Engine& engine, UiElemen
     return entries;
 }
 
-UiElementHandle ui_create_element(Engine& engine, std::string_view tag) {
+UiElementRef ui_create_element(Engine& engine, std::string_view tag) {
     if (tag.empty()) {
         throw std::runtime_error("Native UI element tag cannot be empty.");
     }
@@ -206,12 +206,12 @@ UiElementHandle ui_create_element(Engine& engine, std::string_view tag) {
         element.canvas.emplace();
     if (tag == "script")
         engine.ui_has_scripts = true;
-    const UiElementHandle handle = store_ui_element_record(engine, std::move(element));
+    const UiElementRef handle = store_ui_element_record(engine, std::move(element));
     mark_ui_records_changed(engine, {handle});
     return handle;
 }
 
-UiElementHandle ui_create_compiled_script(Engine& engine) {
+UiElementRef ui_create_compiled_script(Engine& engine) {
     const auto handle = ui_create_element(engine, "script");
     auto& record = ui_element(engine, handle);
     record.script_started = true;
@@ -219,7 +219,7 @@ UiElementHandle ui_create_compiled_script(Engine& engine) {
     return handle;
 }
 
-UiElementHandle ui_create_svg_element(Engine& engine, std::string_view tag) {
+UiElementRef ui_create_svg_element(Engine& engine, std::string_view tag) {
     if (tag != "svg" && tag != "path" && tag != "rect" && tag != "circle" && tag != "line" &&
         tag != "ellipse" && tag != "polyline" && tag != "polygon" && tag != "text" &&
         tag != "textPath" && tag != "image")
@@ -229,7 +229,7 @@ UiElementHandle ui_create_svg_element(Engine& engine, std::string_view tag) {
     return handle;
 }
 
-UiElementHandle ui_document_root(Engine& engine, UiDocumentPart part) {
+UiElementRef ui_document_root(Engine& engine, UiDocumentPart part) {
     if (!engine.ui_document_roots.active()) {
         auto previous = std::move(engine.ui_root_children);
         const auto html = ui_create_element(engine, "html");
@@ -241,7 +241,7 @@ UiElementHandle ui_document_root(Engine& engine, UiDocumentPart part) {
         ui_element(engine, head).parent = html;
         ui_element(engine, body).parent = html;
         ui_element(engine, body).children = std::move(previous);
-        for (const auto child : ui_element(engine, body).children) {
+        for (const auto& child : ui_element(engine, body).children) {
             ui_element(engine, child).parent = body;
             ui_element(engine, child).attached_to_root = false;
         }
@@ -271,7 +271,7 @@ const UiElementRecord& ui_traversable(Engine& engine, UiElementHandle node) {
 }
 
 /** An element's child nodes, its leaf text among them; those of markup with comments refuse. */
-const std::vector<UiElementHandle>& ui_child_nodes(Engine& engine, UiElementHandle node) {
+const std::vector<UiElementRef>& ui_child_nodes(Engine& engine, UiElementHandle node) {
     if (ui_element(engine, node).omits_comments)
         throw std::runtime_error("Child nodes of innerHTML with comments are not represented.");
     static_cast<void>(ui_first_child_node(engine, node));
@@ -292,8 +292,7 @@ std::optional<UiElementHandle> ui_svg_root(const Engine& engine, UiElementHandle
     return std::nullopt;
 }
 
-js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle node,
-                                              UiTreeRead read) {
+js::Nullable<UiElementRef> ui_tree_element(Engine& engine, UiElementHandle node, UiTreeRead read) {
     const bool nodes = read == UiTreeRead::FirstNode || read == UiTreeRead::LastNode ||
                        read == UiTreeRead::PreviousNode || read == UiTreeRead::NextNode;
     if ((read == UiTreeRead::FirstNode || read == UiTreeRead::LastNode) &&
@@ -308,10 +307,10 @@ js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle no
             nodes ? ui_child_nodes(engine, node) : ui_traversable(engine, node).children;
         if (read == UiTreeRead::FirstChild || read == UiTreeRead::FirstNode) {
             const auto found = std::find_if(children.begin(), children.end(), element);
-            return found == children.end() ? js::Nullable<UiElementHandle>{} : *found;
+            return found == children.end() ? js::Nullable<UiElementRef>{} : *found;
         }
         const auto found = std::find_if(children.rbegin(), children.rend(), element);
-        return found == children.rend() ? js::Nullable<UiElementHandle>{} : *found;
+        return found == children.rend() ? js::Nullable<UiElementRef>{} : *found;
     }
     // A node appended to the document before its roots existed belongs to the body; asking for it
     // creates the roots as document.body does.
@@ -323,16 +322,16 @@ js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle no
     if (parent.value == invalid_handle)
         return std::nullopt;
     if (read == UiTreeRead::Parent)
-        return parent;
+        return ui_element_ref(engine, parent);
     const auto& siblings =
         nodes ? ui_child_nodes(engine, parent) : ui_element(engine, parent).children;
     const auto at = std::find(siblings.begin(), siblings.end(), node);
     if (read == UiTreeRead::NextSibling || read == UiTreeRead::NextNode) {
         const auto found = std::find_if(std::next(at), siblings.end(), element);
-        return found == siblings.end() ? js::Nullable<UiElementHandle>{} : *found;
+        return found == siblings.end() ? js::Nullable<UiElementRef>{} : *found;
     }
     const auto found = std::find_if(std::make_reverse_iterator(at), siblings.rend(), element);
-    return found == siblings.rend() ? js::Nullable<UiElementHandle>{} : *found;
+    return found == siblings.rend() ? js::Nullable<UiElementRef>{} : *found;
 }
 
 double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only) {
@@ -346,12 +345,12 @@ double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only) 
     }));
 }
 
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
-                                               bool elements_only) {
-    js::Array<UiElementHandle> elements;
+js::Array<UiElementRef> ui_element_children(Engine& engine, UiElementHandle node,
+                                            bool elements_only) {
+    js::Array<UiElementRef> elements;
     if (ui_element(engine, node).tag == "#text")
         return elements;
-    for (const UiElementHandle child :
+    for (const auto& child :
          elements_only ? ui_traversable(engine, node).children : ui_child_nodes(engine, node))
         if (!elements_only || ui_element(engine, child).tag != "#text")
             elements.push_back(child);
@@ -374,18 +373,18 @@ std::string ui_text_content(Engine& engine, UiElementHandle node) {
     if (record.tag == "style")
         throw std::runtime_error("A retained <style> element's text is not represented.");
     std::string text = record.text;
-    for (const auto child : record.children)
+    for (const auto& child : record.children)
         text += ui_text_content(engine, child);
     return text;
 }
 
-UiElementHandle ui_create_text_node(Engine& engine, std::string text) {
+UiElementRef ui_create_text_node(Engine& engine, std::string text) {
     const auto handle = ui_create_element(engine, "#text");
     ui_set_text(engine, handle, std::move(text));
     return handle;
 }
 
-UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
+UiElementRef ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
     std::string tag;
     {
         const UiElementRecord& source = ui_element(engine, node);
@@ -402,8 +401,8 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
     }
     // Create before copying fields so engine.ui_elements growth never invalidates references,
     // without copying the full UiElementRecord by value.
-    const UiElementHandle clone = ui_create_element(engine, tag);
-    std::vector<UiElementHandle> children;
+    const UiElementRef clone = ui_create_element(engine, tag);
+    std::vector<UiElementRef> children;
 #if BBLITE_WORKERS && BBLITE_HAS_BROWSER_FILE
     bool clone_object_url = false;
 #endif
@@ -433,7 +432,7 @@ UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep) {
     if (clone_object_url)
         static_cast<void>(image_request(engine, clone, true));
 #endif
-    for (const UiElementHandle child : children)
+    for (const auto& child : children)
         static_cast<void>(ui_append_child(engine, clone, ui_clone_node(engine, child, true)));
     return clone;
 }
@@ -462,26 +461,26 @@ void ui_append_text(Engine& engine, UiElementHandle parent, std::string text) {
         ui_append_child(engine, parent, child);
 }
 
-js::Nullable<UiElementHandle> ui_find_element_by_id(Engine& engine, std::string_view id) {
+js::Nullable<UiElementRef> ui_find_element_by_id(Engine& engine, std::string_view id) {
     if (id.empty())
         return std::nullopt;
-    const auto visit = [&](auto&& self, UiElementHandle handle) -> js::Nullable<UiElementHandle> {
+    const auto visit = [&](auto&& self, UiElementHandle handle) -> js::Nullable<UiElementRef> {
         const auto& record = ui_element(engine, handle);
         const auto attribute = record.attributes.find("id");
         if (attribute != record.attributes.end() && attribute->second == id)
-            return handle;
-        for (const auto child : record.children)
+            return ui_element_ref(engine, handle);
+        for (const auto& child : record.children)
             if (const auto found = self(self, child))
                 return found;
         return std::nullopt;
     };
-    for (const auto root : engine.ui_root_children)
+    for (const auto& root : engine.ui_root_children)
         if (const auto found = visit(visit, root))
             return found;
     return std::nullopt;
 }
 
-UiElementHandle ui_get_element_by_id(Engine& engine, std::string_view id) {
+UiElementRef ui_get_element_by_id(Engine& engine, std::string_view id) {
     if (const auto found = ui_find_element_by_id(engine, id))
         return *found;
     throw std::runtime_error("Host page element id was not materialized: " + std::string(id));
@@ -541,7 +540,7 @@ std::optional<DomEventTarget> ui_element_from_point(Engine& engine, double x, do
         throw std::logic_error("document.elementFromPoint requires a laid-out document.");
     // The root element answers where the page lays nothing else at the point.
     if (target && target->kind == DomEventTargetKind::Document)
-        return DomEventTarget::node(ui_document_root(engine, UiDocumentPart::Html).value);
+        return DomEventTarget::node(ui_document_root(engine, UiDocumentPart::Html));
     return target;
 }
 
@@ -640,7 +639,7 @@ std::string ui_get_form_value(Engine& engine, UiElementHandle element) {
     if (record.tag == "output")
         return record.text;
     if (record.tag == "select") {
-        for (const auto child : record.children)
+        for (const auto& child : record.children)
             if (ui_element(engine, child).tag == "option" && ui_get_selected(engine, child))
                 return ui_get_form_value(engine, child);
         return {};
@@ -664,7 +663,7 @@ double ui_get_selected_index(Engine& engine, UiElementHandle element) {
     if (record.tag != "select")
         return -1.0;
     std::int32_t index = 0;
-    for (const auto child : record.children) {
+    for (const auto& child : record.children) {
         if (ui_element(engine, child).tag == "option") {
             if (ui_get_selected(engine, child))
                 return static_cast<double>(index);
@@ -674,21 +673,21 @@ double ui_get_selected_index(Engine& engine, UiElementHandle element) {
     return -1.0;
 }
 
-std::vector<UiElementHandle> ui_select_options(Engine& engine, UiElementHandle element) {
+std::vector<UiElementRef> ui_select_options(Engine& engine, UiElementHandle element) {
     const auto& record = ui_element(engine, element);
-    std::vector<UiElementHandle> out;
+    std::vector<UiElementRef> out;
     if (record.tag != "select")
         return out;
-    for (const auto child : record.children) {
+    for (const auto& child : record.children) {
         if (ui_element(engine, child).tag == "option")
             out.push_back(child);
     }
     return out;
 }
 
-UiElementHandle ui_create_option(Engine& engine, std::string text, std::optional<std::string> value,
-                                 bool default_selected, bool selected) {
-    const UiElementHandle option = ui_create_element(engine, "option");
+UiElementRef ui_create_option(Engine& engine, std::string text, std::optional<std::string> value,
+                              bool default_selected, bool selected) {
+    const UiElementRef option = ui_create_element(engine, "option");
     if (!text.empty())
         ui_set_text(engine, option, std::move(text));
     if (value)
@@ -728,7 +727,7 @@ void ui_set_selected(Engine& engine, UiElementHandle element, bool selected) {
         throw std::runtime_error("selected requires an option element.");
     if (selected && record.parent.value != invalid_handle &&
         ui_element(engine, record.parent).tag == "select") {
-        for (const auto sibling : ui_element(engine, record.parent).children) {
+        for (const auto& sibling : ui_element(engine, record.parent).children) {
             auto& option = ui_element(engine, sibling);
             if (sibling != element && option.tag == "option" && ui_get_selected(engine, sibling)) {
                 option.selected = false;
@@ -746,7 +745,7 @@ void normalize_select_selection(Engine& engine, UiElementHandle parent, UiElemen
     if (parent.value == invalid_handle || ui_element(engine, parent).tag != "select")
         return;
     UiElementHandle first;
-    for (const auto child : ui_element(engine, parent).children) {
+    for (const auto& child : ui_element(engine, parent).children) {
         const auto& option = ui_element(engine, child);
         if (option.tag != "option")
             throw std::runtime_error("Native select supports direct option children.");
@@ -766,7 +765,7 @@ void ui_set_selection(Engine& engine, UiElementHandle select, UiElementHandle op
     if (record.tag != "select" ||
         (option.value != invalid_handle && ui_element(engine, option).parent != select))
         throw std::runtime_error("Native select selection requires one of its option children.");
-    for (const auto child : record.children)
+    for (const auto& child : record.children)
         if (ui_element(engine, child).tag == "option")
             ui_set_selected(engine, child, child == option);
 }
@@ -779,7 +778,7 @@ void ui_set_form_value(Engine& engine, UiElementHandle element, std::string valu
     }
     if (ui_element(engine, element).tag == "select") {
         bool matched = false;
-        for (const auto child : ui_element(engine, element).children) {
+        for (const auto& child : ui_element(engine, element).children) {
             if (ui_element(engine, child).tag != "option")
                 continue;
             const bool selected = !matched && ui_get_form_value(engine, child) == value;
@@ -796,7 +795,7 @@ void ui_set_form_value(Engine& engine, UiElementHandle element, std::string valu
 bool ui_prepare_content_replacement(Engine& engine, UiElementRecord& record) {
     bool queried_descendants = !record.markup_children.empty();
     if (record.markup_owner.value != invalid_handle) {
-        for (const auto child : ui_element(engine, record.markup_owner).markup_children) {
+        for (const auto& child : ui_element(engine, record.markup_owner).markup_children) {
             const auto& candidate = ui_element(engine, child);
             queried_descendants |= candidate.markup_begin > record.markup_begin &&
                                    candidate.markup_begin < record.markup_end;
@@ -1014,7 +1013,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         const std::string lower_tag = js::string_lower(std::string(raw_tag));
         const bool child_svg = stack.back().svg || lower_tag == "svg";
         std::string svg_tag = lower_tag == "textpath" ? std::string("textPath") : lower_tag;
-        UiElementHandle child{};
+        UiElementRef child;
         if (child_svg && is_retained_svg_tag(svg_tag)) {
             child = ui_create_svg_element(engine, svg_tag);
         } else {
@@ -1085,7 +1084,7 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
 
 namespace {
 bool ui_markup_replaced(Engine& engine, UiElementHandle owner, std::size_t position) {
-    for (const auto child : ui_element(engine, owner).markup_children) {
+    for (const auto& child : ui_element(engine, owner).markup_children) {
         const auto& record = ui_element(engine, child);
         if (record.markup_content_overridden && position > record.markup_begin &&
             position < record.markup_end)
@@ -1154,8 +1153,7 @@ UiElementRecord ui_markup_record(Engine& engine, UiElementHandle owner, std::uin
 
     UiElementRecord record;
     record.tag = std::string(expected_tag);
-    record.parent = owner;
-    record.markup_owner = owner;
+    record.parent = record.markup_owner = ui_element_ref(engine, owner);
     record.markup_node_id = node_id;
     record.markup_begin = marker_at;
     while (cursor < closing) {
@@ -1220,7 +1218,7 @@ bool ui_markup_test(const UiElementRecord& record, const UiSelectorTest& test) {
 
 bool ui_markup_matches(Engine& engine, UiElementHandle owner, const UiMarkupNode& node,
                        const UiSelectorTest& test) {
-    for (const auto child : ui_element(engine, owner).markup_children) {
+    for (const auto& child : ui_element(engine, owner).markup_children) {
         const auto& record = ui_element(engine, child);
         if (record.markup_node_id == node.id)
             return ui_markup_test(record, test);
@@ -1229,9 +1227,9 @@ bool ui_markup_matches(Engine& engine, UiElementHandle owner, const UiMarkupNode
 }
 } // namespace
 
-UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
-                                std::string_view expected_tag) {
-    for (const auto child : ui_element(engine, owner).markup_children) {
+UiElementRef ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
+                             std::string_view expected_tag) {
+    for (const auto& child : ui_element(engine, owner).markup_children) {
         const auto& record = ui_element(engine, child);
         if (record.markup_node_id == node_id) {
             if (record.tag != expected_tag)
@@ -1242,15 +1240,15 @@ UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint
     auto record = ui_markup_record(engine, owner, node_id, expected_tag);
     record.markup_end =
         ui_markup_subtree_end(ui_element(engine, owner).inner_rml, record.markup_begin);
-    const UiElementHandle handle = store_ui_element_record(engine, std::move(record));
+    const UiElementRef handle = store_ui_element_record(engine, std::move(record));
     handle_at(engine.ui_elements, owner).markup_children.push_back(handle);
     mark_ui_records_changed(engine, {handle, owner});
     return handle;
 }
 
-js::Array<UiElementHandle> ui_query_markup_all(Engine& engine, UiElementHandle owner,
-                                               std::initializer_list<UiMarkupNode> candidates,
-                                               const UiSelectorTest& test) {
+js::Array<UiElementRef> ui_query_markup_all(Engine& engine, UiElementHandle owner,
+                                            std::initializer_list<UiMarkupNode> candidates,
+                                            const UiSelectorTest& test) {
     std::vector<std::pair<std::size_t, UiMarkupNode>> present;
     const auto& source = ui_element(engine, owner).inner_rml;
     for (const auto candidate : candidates) {
@@ -1261,7 +1259,7 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine& engine, UiElementHandle o
     }
     std::sort(present.begin(), present.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-    js::Array<UiElementHandle> result;
+    js::Array<UiElementRef> result;
     for (const auto& [position, node] : present) {
         static_cast<void>(position);
         result.push_back(ui_query_markup(engine, owner, node.id, node.tag));
@@ -1269,9 +1267,9 @@ js::Array<UiElementHandle> ui_query_markup_all(Engine& engine, UiElementHandle o
     return result;
 }
 
-js::Nullable<UiElementHandle> ui_query_markup_first(Engine& engine, UiElementHandle owner,
-                                                    std::initializer_list<UiMarkupNode> candidates,
-                                                    const UiSelectorTest& test) {
+js::Nullable<UiElementRef> ui_query_markup_first(Engine& engine, UiElementHandle owner,
+                                                 std::initializer_list<UiMarkupNode> candidates,
+                                                 const UiSelectorTest& test) {
     const auto& source = ui_element(engine, owner).inner_rml;
     auto first = std::string::npos;
     const UiMarkupNode* selected = nullptr;
@@ -1283,9 +1281,9 @@ js::Nullable<UiElementHandle> ui_query_markup_first(Engine& engine, UiElementHan
             selected = &candidate;
         }
     }
-    return selected ? js::Nullable<UiElementHandle>{ui_query_markup(engine, owner, selected->id,
-                                                                    selected->tag)}
-                    : js::Nullable<UiElementHandle>{};
+    return selected ? js::Nullable<UiElementRef>{ui_query_markup(engine, owner, selected->id,
+                                                                 selected->tag)}
+                    : js::Nullable<UiElementRef>{};
 }
 
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name) {
@@ -1376,7 +1374,9 @@ void queue_details_toggle(Engine& engine, UiElementHandle element) {
         engine.ui_details_toggled(element);
         return;
     }
-    const auto fire = [&engine, element] { fire_element_event(engine, element, "toggle"); };
+    const auto fire = [&engine, element = ui_element_ref(engine, element)] {
+        fire_element_event(engine, element, "toggle");
+    };
 #if BBLITE_WORKERS
     pal::EventLoop::current().post(fire);
 #else
@@ -1440,8 +1440,9 @@ void prepare_script(Engine& engine, UiElementHandle element) {
             "Inline script text does not run natively: there is no JavaScript engine.",
             "NotSupportedError");
 #if BBLITE_WORKERS
-    pal::EventLoop::current().post(
-        [&engine, element] { fire_element_event(engine, element, "error"); });
+    pal::EventLoop::current().post([&engine, element = ui_element_ref(engine, element)] {
+        fire_element_event(engine, element, "error");
+    });
 #else
     throw std::logic_error("External scripts load in an application realm.");
 #endif
@@ -1450,7 +1451,7 @@ void prepare_script(Engine& engine, UiElementHandle element) {
 void prepare_subtree_scripts(Engine& engine, UiElementHandle node) {
     prepare_script(engine, node);
     // Preparing a script runs no code, so the children cannot change underneath.
-    for (const auto child : ui_element(engine, node).children)
+    for (const auto& child : ui_element(engine, node).children)
         prepare_subtree_scripts(engine, child);
 }
 
@@ -1829,9 +1830,9 @@ std::string ui_remove_style_property(Engine& engine, UiElementHandle element,
 }
 
 namespace {
-/** classList.toggle: `force` selects presence, else the class flips; returns presence. */
 /**
- * DOMTokenList on the class attribute: `always` runs its update steps even when the token set
+ * DOMTokenList on the class attribute: `force` selects presence, else the class flips; returns
+ * presence. `always` runs its update steps even when the token set
  * keeps its tokens (add and remove do, toggle does not), which set the attribute to the set's
  * serialization, a class attribute mutation, unless there is neither an attribute nor a token.
  */
@@ -1864,7 +1865,8 @@ bool toggle_ui_class(Engine& engine, UiElementHandle element, std::string name,
         (!always || (attribute == record.attributes.end() && classes.empty())))
         return enabled;
     if (enabled) {
-        classes.push_back(std::move(name));
+        if (!present)
+            classes.push_back(std::move(name));
     } else {
         classes.erase(std::remove(classes.begin(), classes.end(), name), classes.end());
     }
@@ -1958,15 +1960,15 @@ void ui_add_style_rule(Engine& engine, UiElementHandle stylesheet, UiStyleRule r
     mark_ui_records_changed(engine, {stylesheet}, true);
 }
 
-js::Array<UiElementHandle> ui_query_class(Engine& engine, UiElementHandle root,
-                                          std::string_view class_name) {
+js::Array<UiElementRef> ui_query_class(Engine& engine, UiElementHandle root,
+                                       std::string_view class_name) {
     if (class_name.empty()) {
         throw std::runtime_error("Native UI class query cannot be empty.");
     }
     static_cast<void>(ui_element(engine, root));
-    js::Array<UiElementHandle> result;
+    js::Array<UiElementRef> result;
     const auto visit = [&](const auto& self, UiElementHandle parent) -> void {
-        for (const UiElementHandle child : ui_element(engine, parent).children) {
+        for (const auto& child : ui_element(engine, parent).children) {
             if (ui_record_has_class(ui_element(engine, child), class_name)) {
                 result.push_back(child);
             }
@@ -2006,15 +2008,17 @@ bool ui_subtree_has_style(const Engine& engine, UiElementHandle handle) {
 }
 } // namespace
 
-UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
+UiElementRef ui_append_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
     if (ui_element(engine, parent).markup_owner.value != invalid_handle)
         throw std::runtime_error(
             "Reparenting queried innerHTML nodes requires an authored markup tree.");
     require_insertable(engine, parent, child);
+    // Its place in the tree may be the only one to keep it.
+    UiElementRef kept = ui_element_ref(engine, child);
     UiElementRecord& parent_record = ui_element(engine, parent);
     UiElementRecord& child_record = ui_element(engine, child);
     bool style_changed = parent_record.tag == "style" || ui_subtree_has_style(engine, child);
-    const auto previous_parent = child_record.parent;
+    const UiElementRef previous_parent = child_record.parent;
     if (previous_parent.value != invalid_handle) {
         if (ui_element(engine, previous_parent).tag == "style")
             style_changed = true;
@@ -2024,8 +2028,8 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     if (child_record.attached_to_root)
         std::erase(engine.ui_root_children, child);
     child_record.attached_to_root = false;
-    child_record.parent = parent;
-    parent_record.children.push_back(child);
+    child_record.parent = ui_element_ref(engine, parent);
+    parent_record.children.push_back(kept);
     normalize_select_selection(
         engine, parent,
         child_record.tag == "option" && ui_get_selected(engine, child) ? child : UiElementHandle{});
@@ -2033,22 +2037,22 @@ UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElemen
     prepare_connected_scripts(engine, child);
     // A node inserted into a connected script is its children changing.
     prepare_script(engine, parent);
-    return child;
+    return kept;
 }
 
-UiElementHandle ui_insert_child(Engine& engine, UiElementHandle parent, UiElementHandle child,
-                                UiElementHandle reference) {
+UiElementRef ui_insert_child(Engine& engine, UiElementHandle parent, UiElementHandle child,
+                             UiElementHandle reference) {
     if (reference.value != invalid_handle && ui_element(engine, reference).parent != parent)
         throw std::runtime_error("The node before which to insert is not a child of this node.");
     if (reference == child)
-        return child;
-    ui_append_child(engine, parent, child);
+        return ui_element_ref(engine, child);
+    auto kept = ui_append_child(engine, parent, child);
     if (reference.value == invalid_handle)
-        return child;
+        return kept;
     auto& children = ui_element(engine, parent).children;
     const auto at = std::find(children.begin(), children.end(), reference);
     std::rotate(at, std::prev(children.end()), children.end());
-    return child;
+    return kept;
 }
 
 void ui_insert_text(Engine& engine, UiElementHandle parent, std::string text,
@@ -2057,8 +2061,8 @@ void ui_insert_text(Engine& engine, UiElementHandle parent, std::string text,
         ui_insert_child(engine, parent, ui_create_text_node(engine, std::move(text)), reference));
 }
 
-UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
-                                    std::initializer_list<UiElementHandle> inserted) {
+UiElementRef ui_first_child_node(Engine& engine, UiElementHandle parent,
+                                 std::initializer_list<UiElementHandle> inserted) {
     {
         const UiElementRecord& record = ui_element(engine, parent);
         if (!record.inner_rml.empty() || record.markup_owner.value != invalid_handle)
@@ -2070,7 +2074,7 @@ UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
                 record.children.begin(), record.children.end(), [&](UiElementHandle child) {
                     return std::find(inserted.begin(), inserted.end(), child) == inserted.end();
                 });
-            return found == record.children.end() ? UiElementHandle{} : *found;
+            return found == record.children.end() ? UiElementRef{} : *found;
         }
     }
     // Leaf text renders before any children: it becomes the first text node.
@@ -2083,9 +2087,10 @@ UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
     return ui_insert_child(engine, parent, node, first);
 }
 
-UiElementHandle ui_append_to_root(Engine& engine, UiElementHandle child) {
+UiElementRef ui_append_to_root(Engine& engine, UiElementHandle child) {
     if (engine.ui_document_roots.active())
         return ui_append_child(engine, engine.ui_document_roots.body, child);
+    UiElementRef kept = ui_element_ref(engine, child);
     UiElementRecord& record = ui_element(engine, child);
     const bool subtree_has_style = ui_subtree_has_style(engine, child);
     if (record.parent.value != invalid_handle) {
@@ -2103,24 +2108,24 @@ UiElementHandle ui_append_to_root(Engine& engine, UiElementHandle child) {
             [child](UiElementHandle candidate) { return candidate.value == child.value; });
         if (existing != engine.ui_root_children.end() &&
             std::next(existing) == engine.ui_root_children.end()) {
-            return child;
+            return kept;
         }
         if (existing != engine.ui_root_children.end()) {
             engine.ui_root_children.erase(existing);
         }
-        engine.ui_root_children.push_back(child);
+        engine.ui_root_children.push_back(kept);
         if (subtree_has_style && record.tag != "style")
             ++engine.ui_style_revision;
         mark_ui_changed(engine, record);
-        return child;
+        return kept;
     }
     record.attached_to_root = true;
-    engine.ui_root_children.push_back(child);
+    engine.ui_root_children.push_back(kept);
     if (subtree_has_style && record.tag != "style")
         ++engine.ui_style_revision;
     mark_ui_changed(engine, record);
     prepare_connected_scripts(engine, child);
-    return child;
+    return kept;
 }
 
 void ui_replace_children(Engine& engine, UiElementHandle parent) {
@@ -2148,15 +2153,16 @@ void ui_replace_children(Engine& engine, UiElementHandle parent) {
     mark_ui_record_changed(engine, parent, style_changed);
 }
 
-UiElementHandle ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
+UiElementRef ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child) {
     const auto current = ui_tree_element(engine, child, UiTreeRead::Parent);
     if (!current || *current != parent)
         std::rethrow_exception(js::dom_exception_error(
             "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of "
             "this node.",
             "NotFoundError"));
+    auto kept = ui_element_ref(engine, child);
     ui_remove(engine, child);
-    return child;
+    return kept;
 }
 
 void ui_remove(Engine& engine, UiElementHandle element) {
@@ -2202,7 +2208,7 @@ void ui_remove(Engine& engine, UiElementHandle element) {
 
 namespace {
 /** The parent a sibling insertion uses: a document child belongs to the body, html to none. */
-UiElementHandle ui_sibling_parent(Engine& engine, UiElementHandle node) {
+UiElementRef ui_sibling_parent(Engine& engine, UiElementHandle node) {
     const UiElementRecord& record = ui_element(engine, node);
     if (record.markup_owner.value != invalid_handle)
         throw std::runtime_error(
@@ -2246,7 +2252,7 @@ void ui_insert_beside(Engine& engine, UiElementHandle node,
                 from = std::next(cursor);
     }
     const auto viable = std::find_if_not(from, siblings.end(), listed);
-    const UiElementHandle reference = viable == siblings.end() ? UiElementHandle{} : *viable;
+    const UiElementHandle reference = viable == siblings.end() ? UiElementRef{} : *viable;
     if (insertion == UiSiblingInsertion::replace && !listed(node))
         ui_remove(engine, node);
     for (const auto inserted : nodes)
@@ -2266,9 +2272,9 @@ void ui_insert_siblings(Engine& engine, UiElementHandle node,
                      after ? UiSiblingInsertion::after : UiSiblingInsertion::before);
 }
 
-js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
-                                                         std::string_view where,
-                                                         UiElementHandle element) {
+js::Nullable<UiElementRef> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
+                                                      std::string_view where,
+                                                      UiElementHandle element) {
     if (ascii_iequals(where, "beforebegin") || ascii_iequals(where, "afterend")) {
         const auto parent = ui_sibling_parent(engine, target);
         if (parent.value == invalid_handle)
@@ -2278,7 +2284,7 @@ js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiEleme
         if (ascii_iequals(where, "afterend")) {
             const auto& siblings = ui_element(engine, parent).children;
             const auto after = std::next(std::find(siblings.begin(), siblings.end(), target));
-            reference = after == siblings.end() ? UiElementHandle{} : *after;
+            reference = after == siblings.end() ? UiElementHandle{} : UiElementHandle{*after};
         }
         return ui_insert_child(engine, parent, element, reference);
     }
@@ -2383,7 +2389,7 @@ void ui_set_tab_index(Engine& engine, UiElementHandle element, double value) {
     ui_set_attribute(engine, element, "tabindex", std::to_string(order));
 }
 
-void ui_on_click(Engine& engine, UiElementHandle element, std::function<void()> callback) {
+void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback) {
     if (!callback) {
         throw std::runtime_error("Native UI click callback is empty.");
     }
@@ -2531,7 +2537,7 @@ std::vector<UiElementHandle> ui_svg_tree(const Engine& engine, UiElementHandle r
     std::vector<UiElementHandle> order;
     const auto visit = [&](const auto& self, UiElementHandle node) -> void {
         order.push_back(node);
-        for (const auto child : handle_at(engine.ui_elements, node).children)
+        for (const auto& child : handle_at(engine.ui_elements, node).children)
             self(self, child);
     };
     visit(visit, root);
@@ -2564,22 +2570,22 @@ std::optional<UiElementHandle> ui_svg_next_tab_stop(Engine& engine, UiElementHan
     return std::nullopt;
 }
 
-UiElementHandle ui_active_element(Engine& engine) {
+UiElementRef ui_active_element(Engine& engine) {
     if (!ui_focusable(engine, engine.ui_focused_element)) {
         if (engine.ui_focused_element.value != invalid_handle)
             ++engine.ui_focus_revision;
         engine.ui_focused_element = {};
     }
-    return engine.ui_focused_element;
+    return ui_element_ref(engine, engine.ui_focused_element);
 }
 
 namespace {
 void dispatch_ui_focus(Engine& engine, UiElementHandle element, std::string type,
                        UiElementHandle related, bool bubbles = false) {
-    auto event = dom_event(PlatformMouseEvent{}, type, dom_ui_path(engine, element), bubbles, false,
-                           related.value == invalid_handle
-                               ? std::nullopt
-                               : std::optional{DomEventTarget::node(related.value)});
+    auto event =
+        dom_event(PlatformMouseEvent{}, type, dom_ui_path(engine, element), bubbles, false,
+                  related.value == invalid_handle ? std::nullopt
+                                                  : std::optional{DomEventTarget::node(related)});
     event.dom->trusted = true;
     dispatch_dom_pointer(engine, event);
     dispatch_ui_listeners(ui_element(engine, element), type, event);
@@ -2753,7 +2759,7 @@ void ui_on_event(Engine& engine, UiElementHandle element, const std::string& eve
     auto& listeners = *ui_listener_slot(ui_element(engine, element), event, true);
     const bool listening = static_cast<bool>(listeners);
     if (!listening)
-        listeners = std::make_shared<UiEventListeners>();
+        listeners = js::make_gc_shared<UiEventListeners>();
     listeners->add(std::move(callback));
     if (!listening)
         mark_ui_records_changed(engine, {element});
@@ -2767,7 +2773,7 @@ void ui_set_event_handler(Engine& engine, UiElementHandle element, const std::st
         return;
     const bool listening = static_cast<bool>(*listeners);
     if (!listening)
-        *listeners = std::make_shared<UiEventListeners>();
+        *listeners = js::make_gc_shared<UiEventListeners>();
     (*listeners)->set_handler(std::move(callback));
     // An emptied list stops listening; a list a dispatch still walks empties once it returns.
     const bool emptied = (*listeners)->empty();

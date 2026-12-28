@@ -17,6 +17,7 @@ async function main(): Promise<void> {
     if (canvas.id !== "renderCanvas" || canvas === before)
         throw new Error("host canvas identity");
     const engine = await createEngine(canvas);
+    canvas.dataset.visibility = `${document.hidden} ${document.visibilityState}`;
     document.body.appendChild(document.createElement("canvas"));
     if (document.querySelector("canvas") !== canvas)
         throw new Error("later canvas identity");

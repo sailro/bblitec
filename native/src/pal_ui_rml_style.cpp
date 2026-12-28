@@ -2704,6 +2704,9 @@ bool UiRmlRuntime::sync_outlines(bool styles_changed,
             Rml::PropertyId::BorderBottomRightRadius, Rml::PropertyId::BorderBottomLeftRadius};
         std::array<Rml::Vector2f, 4> next_radii{};
         for (std::size_t corner = 0; corner < radii.size(); ++corner) {
+            // An author outline keeps a square corner square.
+            if (!automatic && (radii[corner].x <= 0 || radii[corner].y <= 0))
+                continue;
             next_radii[corner] = Rml::Math::Max(
                 radii[corner] + Rml::Vector2f(static_cast<float>(extent) * ring_ratio),
                 Rml::Vector2f(0));

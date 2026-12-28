@@ -43,7 +43,7 @@ void drive_page() {
     pal::UiRmlRuntime runtime(engine, window, 640, 480);
     pal::update_ui_rml_runtime(runtime, 640, 480);
     const auto log = ui_get_element_by_id(engine, "log"), pad = ui_get_element_by_id(engine, "pad");
-    assert(engine.dom_input->hit_path(60, 60).front() == DomEventTarget::node(pad.value));
+    assert(engine.dom_input->hit_path(60, 60).front() == DomEventTarget::node(pad));
     const auto send = [&](SDL_Event event) {
         const auto batch = pal::prepare_dom_platform_input(engine, event);
         assert(batch);

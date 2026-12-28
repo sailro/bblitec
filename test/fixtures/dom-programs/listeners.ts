@@ -995,3 +995,80 @@ export function animationFrames(): Promise<void> {
             reject(new Error("RAF registration"));
     });
 }
+
+/** Listeners the run selects, held with functions of other parameters: only one that takes the event is given it. */
+export function selectedListeners(): void {
+    const calls: string[] = [];
+    const watchers: ((on: boolean) => string | void)[] = [];
+    const watch = (watcher: (on: boolean) => string | void): void => {
+        watchers.push(watcher);
+    };
+    const make = (name: string, available: boolean): HTMLElement => {
+        const button = document.createElement("div");
+        const refresh = available ? (): void => void calls.push(name) : undefined;
+        if (refresh) {
+            watch(refresh);
+            button.addEventListener("pointerenter", refresh);
+            button.addEventListener("click", refresh);
+        }
+        document.body.append(button);
+        return button;
+    };
+    watch((on) => (on ? "on" : "off"));
+    const available = make("available", true);
+    make("other", false).click();
+    available.click();
+    available.dispatchEvent(new PointerEvent("pointerenter"));
+    // A listener whose type hides its parameter is given the event there.
+    const close = (immediate = false): void => {
+        calls.push(immediate ? "event" : "none");
+    };
+    const onClose: () => void = close;
+    onClose();
+    available.addEventListener("click", onClose);
+    available.click();
+    const said = watchers.map((watcher) => watcher(true) ?? "-").join();
+    if (
+        said !== "on,-" ||
+        calls.join() !== "available,available,none,available,event,available"
+    )
+        throw new Error(`selected listeners ${said} ${calls.join()}`);
+}
+
+/** Events of any kind a page dispatches on its window and its document. */
+export function dispatchedOnThePage(): void {
+    const calls: string[] = [];
+    const onWindowKey = (event: KeyboardEvent): void => {
+        calls.push(`window ${event.type} ${event.key}`);
+        event.preventDefault();
+    };
+    const onResize = (event: Event): void => {
+        calls.push(`window ${event.type}`);
+    };
+    const onDocument = (event: KeyboardEvent): void => {
+        calls.push(`document ${event.type} ${event.key}`);
+        event.preventDefault();
+    };
+    window.addEventListener("keydown", onWindowKey);
+    window.addEventListener("resize", onResize);
+    document.addEventListener("keydown", onDocument);
+    const press = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+    });
+    const answers = [
+        document.dispatchEvent(press),
+        window.dispatchEvent(new Event("resize")),
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" })),
+    ];
+    window.removeEventListener("keydown", onWindowKey);
+    window.removeEventListener("resize", onResize);
+    document.removeEventListener("keydown", onDocument);
+    const said = `${calls.join()} ${answers.join()}`;
+    if (
+        said !==
+        "document keydown Escape,window keydown Escape,window resize,window keydown a false,true,true"
+    )
+        throw new Error(said);
+}

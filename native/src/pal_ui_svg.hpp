@@ -514,7 +514,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         if (href == on_path.attributes.end() || !href->second.starts_with("#"))
             throw std::runtime_error("A retained SVG textPath requires an href to a path.");
         const UiElementRecord* guide = nullptr;
-        for (const auto sibling : root.children) {
+        for (const auto& sibling : root.children) {
             const auto& candidate = handle_at(engine.ui_elements, sibling);
             const auto id = candidate.attributes.find("id");
             if (candidate.tag == "path" && id != candidate.attributes.end() &&
@@ -563,7 +563,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
     visit_children = [&](const UiElementRecord& container, const Presentation& parent_pres,
                          const Typography& parent_typo, const std::string& parent_pointer,
                          const std::string& parent_transform) {
-        for (const auto handle : container.children) {
+        for (const auto& handle : container.children) {
             const auto& child = handle_at(engine.ui_elements, handle);
             if (!ui_svg_shape(child) || child.tag == "textPath")
                 throw std::runtime_error("A retained SVG requires direct shape and text children.");

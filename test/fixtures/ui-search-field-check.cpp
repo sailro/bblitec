@@ -56,7 +56,7 @@ int main() try {
     int failures = 0;
     {
         Engine engine;
-        std::vector<UiElementHandle> fields;
+        std::vector<UiElementRef> fields;
         for (std::size_t index = 0; index < search_cases.size(); ++index) {
             const auto& item = search_cases[index];
             const auto field = ui_create_element(engine, "input");

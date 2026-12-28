@@ -2193,7 +2193,7 @@ ${options.pbrSceneHooks ? "    scene.state->source_material_publication = true;\
     return scene;
 }
 
-Surface create_surface(Engine& engine, UiElementHandle canvas) {
+Surface create_surface(Engine& engine, const UiElementRef& canvas) {
     Surface surface;
     surface.engine = &engine;
     surface.canvas = canvas;
@@ -2252,7 +2252,9 @@ Scene create_scene_context(Surface& surface) {
     }
     register_mesh_material_scene(scene, mesh);
     scene.meshes.push_back(mesh);
-    if (!scene.state->source_material_publication) ++scene.render_topology_version;
+    // A mesh without a material publishes no output: its membership is what moves the plan.
+    if (!scene.state->source_material_publication || ${recordAt("scene.engine->meshes", "mesh")}.material.value == invalid_handle)
+        ++scene.render_topology_version;
     if (!scene.state->source_material_publication) scene.material_family_mask |= material_family_bit(*scene.engine, mesh);
 ${options.nodeMaterials ? "    queue_node_material_group(scene, mesh);\n" : ""}\
 ${options.pbrSceneHooks ? "    queue_pbr_material_group(scene, mesh);\n" : ""}\

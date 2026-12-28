@@ -183,7 +183,7 @@ UI_FIXTURE(ui_svg) {
             throw std::runtime_error("SVG mixed currentColor: " + markup);
     }
     ui_remove(engine, circle);
-    on_dom_pointer(engine, DomEventTarget::node(circle.value), "click", 1,
+    on_dom_pointer(engine, DomEventTarget::node(circle), "click", 1,
                    [](const PlatformMouseEvent&) {});
     ui_append_child(engine, svg, circle);
     pal::update_ui_rml_runtime(runtime, 320, 240);
@@ -201,8 +201,8 @@ UI_FIXTURE(ui_svg) {
         auto* centre = runtime.context->GetElementAtPoint(at(12, 12));
         const auto centre_path = runtime.event_path(centre);
         auto* outside = runtime.context->GetElementAtPoint(at(1, 1));
-        if (centre != raw || centre_path.front() != DomEventTarget::node(circle.value) ||
-            centre_path.at(1) != DomEventTarget::node(svg.value) || outside == raw)
+        if (centre != raw || centre_path.front() != DomEventTarget::node(circle) ||
+            centre_path.at(1) != DomEventTarget::node(svg) || outside == raw)
             throw std::runtime_error("SVG shape hit testing");
     }
     {
@@ -213,7 +213,7 @@ UI_FIXTURE(ui_svg) {
         const auto run = ui_element(engine, label).children.at(0);
         ui_set_style_property(engine, labels, "pointer-events", "none");
         ui_set_style_property(engine, label, "pointer-events", "auto");
-        on_dom_pointer(engine, DomEventTarget::node(label.value), "pointerenter", 2,
+        on_dom_pointer(engine, DomEventTarget::node(label), "pointerenter", 2,
                        [](const PlatformMouseEvent&) {});
         static_cast<void>(ui_get_client_rect(engine, label));
         pal::update_ui_rml_runtime(runtime, 320, 240);
@@ -222,9 +222,8 @@ UI_FIXTURE(ui_svg) {
         // The user origin is the box centre; the label's baseline crosses the arc's top.
         auto* glyph = runtime.context->GetElementAtPoint(origin + Rml::Vector2f{50, 6});
         const auto path = runtime.event_path(glyph);
-        if (glyph != labels_raw || path.size() < 3 || path[0] != DomEventTarget::node(run.value) ||
-            path[1] != DomEventTarget::node(label.value) ||
-            path[2] != DomEventTarget::node(labels.value))
+        if (glyph != labels_raw || path.size() < 3 || path[0] != DomEventTarget::node(run) ||
+            path[1] != DomEventTarget::node(label) || path[2] != DomEventTarget::node(labels))
             throw std::runtime_error("SVG glyph hit testing");
         if (runtime.context->GetElementAtPoint(origin + Rml::Vector2f{50, 50}) == labels_raw)
             throw std::runtime_error("SVG root pointer-events none takes the pointer");

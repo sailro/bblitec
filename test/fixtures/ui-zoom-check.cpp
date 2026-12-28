@@ -58,7 +58,7 @@ int main() try {
         ui_append_child(engine, outer, scroller);
         ui_append_child(engine, scroller, content);
         ui_append_to_root(engine, outer);
-        for (const auto handle : {tile, nested})
+        for (const auto& handle : {tile, nested})
             static_cast<void>(ui_get_client_rect(engine, handle));
         pal::UiRmlRuntime runtime(engine, window, 1280, 720);
         const auto update = [&] { pal::update_ui_rml_runtime(runtime, 1280, 720); };

@@ -21,7 +21,7 @@ int main() {
                        [&](const PlatformMouseEvent&) { ++clicks; });
         const auto details = ui_create_element(engine, "details");
         int toggles = 0, bubbled = 0;
-        on_dom_pointer(engine, DomEventTarget::node(details.value), "toggle", 2,
+        on_dom_pointer(engine, DomEventTarget::node(details), "toggle", 2,
                        [&](const PlatformMouseEvent& event) {
                            assert(!event.dom->bubbles && !event.dom->cancelable);
                            ++toggles;
@@ -39,7 +39,7 @@ int main() {
         ui_append_child(engine, details, summary);
         const auto select = ui_create_element(engine, "select");
         ui_set_attribute(engine, select, "style", "width:120px;height:24px;");
-        std::vector<UiElementHandle> options;
+        std::vector<UiElementRef> options;
         for (const char* value : {"256", "128", "64"}) {
             const auto option = ui_create_element(engine, "option");
             ui_set_form_value(engine, option, value);
@@ -116,7 +116,7 @@ int main() {
         assert(!ui_has_attribute(engine, details, "open") && toggles == 4 && bubbled == 0);
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(raw_select->GetDisplay() == Rml::Style::Display::None);
-        off_dom_pointer(engine, DomEventTarget::node(details.value), "toggle", 2);
+        off_dom_pointer(engine, DomEventTarget::node(details), "toggle", 2);
         ui_set_boolean_attribute(engine, details, "open", true);
         assert(toggles == 4);
     }

@@ -40,6 +40,18 @@ interface DynamicPropertyEntry {
     readonly guard?: string;
 }
 
+/** The body reading a method of an element, which keeps the element it was read from: `body` answers a call. */
+function elementMethod(
+    body: readonly string[],
+    parameters = "Args args",
+): readonly string[] {
+    return [
+        `return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, ${parameters}) -> Value {`,
+        ...body.map((line) => `    ${line}`),
+        "});",
+    ];
+}
+
 function reflectedAttr(property: string): string {
     return UI_REFLECTED_ATTRIBUTES.get(property)?.attribute ?? property;
 }
@@ -697,14 +709,18 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         set: ["ui_set_scroll_offset(ui_engine, ui, false, to_number(value));"],
         has: "always",
     },
-    { keys: ["style"], get: "box_engine(ui)", has: "always" },
+    {
+        keys: ["style"],
+        get: "box_engine(ui_element_ref(ui_engine, ui))",
+        has: "always",
+    },
     {
         keys: ["parentElement", "parentNode"],
         getBody: [
             "const auto* rec = handle_find(ui_engine.ui_elements, ui);",
             "if (!rec)",
             "    return Value(Null{});",
-            "const UiElementHandle parent = ui_tree_parent(*rec);",
+            "const UiElementRef parent = ui_element_ref(ui_engine, ui_tree_parent(*rec));",
             "return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});",
         ],
         has: "always",
@@ -741,134 +757,101 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["dispatchEvent"],
         guard: "BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS",
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    return Value(dispatch_event(*target_engine, DomEventTarget::node(ui.value),",
-            "                                argument(args, 0)));",
-            "});",
-        ],
+        getBody: elementMethod([
+            "return Value(dispatch_event(owner, DomEventTarget::node(self),",
+            "                            argument(args, 0)));",
+        ]),
         has: "always",
     },
     {
         keys: ["setPointerCapture"],
         guard: "BBLITE_HAS_DOM_INPUT",
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
-            "                            to_number(argument(args, 0)));",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod([
+            "dom_set_pointer_capture(dom_target_value(owner, DomEventTarget::node(self)),",
+            "                        to_number(argument(args, 0)));",
+            "return Value();",
+        ]),
         has: "always",
     },
     {
         keys: ["releasePointerCapture"],
         guard: "BBLITE_HAS_DOM_INPUT",
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    dom_release_pointer_capture(",
-            "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
-            "        to_number(argument(args, 0)));",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod([
+            "dom_release_pointer_capture(",
+            "    dom_target_value(owner, DomEventTarget::node(self)),",
+            "    to_number(argument(args, 0)));",
+            "return Value();",
+        ]),
         has: "always",
     },
     {
         keys: ["hasPointerCapture"],
         guard: "BBLITE_HAS_DOM_INPUT",
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    return Value(dom_has_pointer_capture(",
-            "        dom_target_value(*target_engine, DomEventTarget::node(ui.value)),",
-            "        to_number(argument(args, 0))));",
-            "});",
-        ],
+        getBody: elementMethod([
+            "return Value(dom_has_pointer_capture(",
+            "    dom_target_value(owner, DomEventTarget::node(self)),",
+            "    to_number(argument(args, 0))));",
+        ]),
         has: "always",
     },
     {
         keys: ["focus"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    focus_element(*target_engine, ui, argument(args, 0));",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod([
+            "focus_element(owner, self, argument(args, 0));",
+            "return Value();",
+        ]),
         has: "always",
     },
     {
         keys: ["blur"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args) -> Value {",
-            "    ui_blur(*target_engine, ui);",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod(
+            ["ui_blur(owner, self);", "return Value();"],
+            "Args",
+        ),
         has: "always",
     },
     {
         keys: ["getAttribute"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    const std::string name = to_string(argument(args, 0));",
-            "    return ui_has_attribute(*target_engine, ui, name)",
-            "               ? Value(ui_get_attribute(*target_engine, ui, name))",
-            "               : Value(Null{});",
-            "});",
-        ],
+        getBody: elementMethod([
+            "const std::string name = to_string(argument(args, 0));",
+            "return ui_has_attribute(owner, self, name)",
+            "           ? Value(ui_get_attribute(owner, self, name))",
+            "           : Value(Null{});",
+        ]),
         has: "always",
     },
     {
         keys: ["setAttribute"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),",
-            "                     to_string(argument(args, 1)));",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod([
+            "ui_set_attribute(owner, self, to_string(argument(args, 0)),",
+            "                 to_string(argument(args, 1)));",
+            "return Value();",
+        ]),
         has: "always",
     },
     {
         keys: ["removeAttribute"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));",
-            "    return Value();",
-            "});",
-        ],
+        getBody: elementMethod([
+            "ui_remove_attribute(owner, self, to_string(argument(args, 0)));",
+            "return Value();",
+        ]),
         has: "always",
     },
     {
         keys: ["hasAttribute"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));",
-            "});",
-        ],
+        getBody: elementMethod([
+            "return Value(ui_has_attribute(owner, self, to_string(argument(args, 0))));",
+        ]),
         has: "always",
     },
     {
         keys: ["contains"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args args) -> Value {",
-            "    const Value other = argument(args, 0);",
-            "    const auto* obj = other.get_if<EngineObject>();",
-            "    const auto child = obj ? ui_handle_of(*obj) : std::nullopt;",
-            "    return Value(child.has_value() && ui_contains(*target_engine, ui, *child));",
-            "});",
-        ],
+        getBody: elementMethod([
+            "const Value other = argument(args, 0);",
+            "const auto* obj = other.get_if<EngineObject>();",
+            "const auto child = obj ? ui_handle_of(*obj) : std::nullopt;",
+            "return Value(child.has_value() && ui_contains(owner, self, *child));",
+        ]),
         has: "always",
     },
     {
@@ -904,18 +887,18 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
     {
         keys: ["getBoundingClientRect"],
-        getBody: [
-            "Engine* target_engine = &ui_engine;",
-            "return ir::native_function([target_engine, ui](Args) -> Value {",
-            "    const auto r = ui_get_client_rect(*target_engine, ui);",
-            "    static const Shape& rect_shape =",
-            '        Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',
-            "    return make_object(rect_shape,",
-            "                       {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),",
-            "                        Value(r.top + r.bounding_height), Value(r.bounding_width),",
-            "                        Value(r.bounding_height), Value(r.left), Value(r.top)});",
-            "});",
-        ],
+        getBody: elementMethod(
+            [
+                "const auto r = ui_get_client_rect(owner, self);",
+                "static const Shape& rect_shape =",
+                '    Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});',
+                "return make_object(rect_shape,",
+                "                   {Value(r.left), Value(r.top), Value(r.left + r.bounding_width),",
+                "                    Value(r.top + r.bounding_height), Value(r.bounding_width),",
+                "                    Value(r.bounding_height), Value(r.left), Value(r.top)});",
+            ],
+            "Args",
+        ),
         has: "always",
     },
 ];
@@ -1210,7 +1193,7 @@ export function renderEnginePropertyDispatch(): string {
         // UI Element
         "#if BBLITE_HAS_UI",
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
-        "ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {",
+        "ui_element_get(Engine& engine, const UiElementRef& ui, std::string_view key) {",
         "    Engine& ui_engine = ui_document_engine(engine);",
         ...renderGetBranches(UI_ELEMENT_PROPERTIES),
         "    return std::nullopt;",

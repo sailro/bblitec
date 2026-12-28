@@ -800,9 +800,9 @@ export function uiElementLoadErrorListenerCpp(
 ): string {
     const eventType = stringLiteral(eventName);
     if (removing) {
-        return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::off_dom_pointer(${engine}, bbl::DomEventTarget::node(el.value), ${eventType}, bbl::ir::listener_identity(listener), false)); }(${elExpr}, ${listenerExpr})`;
+        return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::off_dom_pointer(${engine}, bbl::DomEventTarget::node(el), ${eventType}, bbl::ir::listener_identity(listener), false)); }(${elExpr}, ${listenerExpr})`;
     }
-    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::on_dom_pointer(${engine}, bbl::DomEventTarget::node(el.value), ${eventType}, bbl::ir::listener_identity(listener), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>(listener), false, false, false)); }(${elExpr}, ${listenerExpr})`;
+    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::on_dom_pointer(${engine}, bbl::DomEventTarget::node(el), ${eventType}, bbl::ir::listener_identity(listener), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>(listener), false, false, false)); }(${elExpr}, ${listenerExpr})`;
 }
 
 /**

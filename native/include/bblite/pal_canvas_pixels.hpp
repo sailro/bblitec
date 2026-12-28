@@ -115,7 +115,7 @@ template <typename Number> void normalize_extent(Number& start, Number& extent) 
 
 /** A drawImage source: a canvas, or an image's pixels captured now. */
 struct CanvasImageSource {
-    UiElementHandle canvas{};
+    UiElementRef canvas{};
     std::shared_ptr<const UiElementRecord::CanvasBitmap> bitmap;
     double width = 0.0;
     double height = 0.0;

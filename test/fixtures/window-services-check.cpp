@@ -180,7 +180,7 @@ int fixture_run_window_application(WorkerEntry initialize, EngineOptions options
             auto& engine = window_document_engine();
             const auto button = ui_get_element_by_id(engine, "button");
             on_dom_pointer(
-                engine, DomEventTarget::node(button.value), "pointermove", 0x7ace,
+                engine, DomEventTarget::node(button), "pointermove", 0x7ace,
                 [&engine, button](const PlatformMouseEvent& event) {
                     if (event.dom->trusted)
                         return;

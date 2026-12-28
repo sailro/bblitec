@@ -378,8 +378,8 @@ inline std::uint32_t pick_candidate_instances([[maybe_unused]] const PickMeshCan
 }
 
 /**
- * The render-plan walk both pick passes share: which meshes are drawn, in
- * which order, under which id, and with which world matrix.
+ * The render-plan walk both pick passes share: which of the scene's meshes are
+ * drawn, in which order, under which id, and with which world matrix.
  *
  * The RENDER PLAN, not `scene.meshes`: the backend mesh list is indexed by
  * plan item, and the plan skips a mesh with no geometry -- so the two agree
@@ -430,10 +430,9 @@ collect_pick_mesh_candidates(const Engine& engine, [[maybe_unused]] const Scene&
                              [[maybe_unused]] bool detailed = false) {
     std::vector<PickMeshCandidate> candidates;
     for (std::size_t item_index = 0;
-         item_index < render_plan.scene_items().size() && item_index < gpu_mesh_count;
-         ++item_index) {
+         item_index < render_plan.items.size() && item_index < gpu_mesh_count; ++item_index) {
         const MeshHandle handle = render_plan.items[item_index].mesh;
-        if (!has_geometry(item_index))
+        if (!render_plan.items[item_index].scene_member || !has_geometry(item_index))
             continue;
         // A mesh the pin's picker would not take never enters the pass, so
         // it can neither answer a pick nor occlude one behind it. The

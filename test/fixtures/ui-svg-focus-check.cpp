@@ -472,17 +472,17 @@ int run() {
         ui_append_to_root(engine, sheet);
         std::vector<std::string> log;
         std::size_t identity = 10;
-        for (const auto& [shape, name] : std::array<std::pair<UiElementHandle, const char*>, 3>{
+        for (const auto& [shape, name] : std::array<std::pair<UiElementRef, const char*>, 3>{
                  {{first, "first"}, {skipped, "skipped"}, {second, "second"}}})
             for (const char* type : {"focus", "blur"})
-                on_dom_pointer(engine, DomEventTarget::node(shape.value), type, identity++,
+                on_dom_pointer(engine, DomEventTarget::node(shape), type, identity++,
                                [&log, name, type](const PlatformMouseEvent&) {
                                    log.push_back(std::string(type) + " " + name);
                                });
         int first_keys = 0;
-        on_dom_keyboard(engine, DomEventTarget::node(first.value), "keydown", 1,
+        on_dom_keyboard(engine, DomEventTarget::node(first), "keydown", 1,
                         [&](const PlatformKeyboardEvent&) { ++first_keys; });
-        on_dom_pointer(engine, DomEventTarget::node(skipped.value), "pointerdown", 2,
+        on_dom_pointer(engine, DomEventTarget::node(skipped), "pointerdown", 2,
                        [](const PlatformMouseEvent&) {});
         pal::UiRmlRuntime runtime(engine, window, 320, 240);
         pal::update_ui_rml_runtime(runtime, 320, 240);
@@ -602,7 +602,7 @@ int run() {
         // A shape-only edit can switch the retained root between literal paint and tint.
         ui_set_style_property(engine, svg, "color", "#123456");
         pal::update_ui_rml_runtime(runtime, 320, 240);
-        for (const auto shape : {first, skipped, second})
+        for (const auto& shape : {first, skipped, second})
             ui_set_attribute(engine, shape, "fill", "currentColor");
         assert(hits(25));
         assert(root->HasAttribute("data-bbl-current-color"));

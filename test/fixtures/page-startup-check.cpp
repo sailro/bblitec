@@ -39,7 +39,8 @@ int main() {
             if (record.tag != "script")
                 continue;
             assert(record.script_started && !record.script_force_async);
-            const bbl::UiElementHandle script{index};
+            const bbl::UiElementRef script =
+                bbl::ui_element_ref(engine, {index, record.generation});
             bbl::ui_remove(engine, script);
             bbl::ui_append_to_root(engine, script);
             ++scripts;

@@ -10,6 +10,7 @@
  * a `bbl::ir::Value`, boxed and unboxed at the boundary. A construct
  * emission cannot spell is refused at the source its IR node lowers.
  */
+import { memo } from "./memo.js";
 import { site as irSite } from "./print.js";
 import { createHash } from "node:crypto";
 import { dirname, relative, resolve } from "node:path";
@@ -136,6 +137,7 @@ import {
     heldHandle,
     heldMap,
     heldOptional,
+    orUndefined,
     heldPromise,
     heldSet,
     heldStruct,
@@ -158,6 +160,7 @@ import {
 } from "./intrinsics.js";
 import {
     eventMethodCalled,
+    onlyTestsParameter,
     eventParameterUse,
     type EventParameterUse,
 } from "./event-records.js";
@@ -1267,6 +1270,8 @@ interface SpelledPlace {
     /** Optional unboxed `double` store, skipping Value boxing on numeric writes. */
     readonly writeNumber?: (value: string) => string;
     readonly held: Held;
+    /** `read` of a place the program may never have written: absent there, where `read` refuses. */
+    readonly absentRead?: Spelled;
     /** Target held kind for writes when different from `held` (e.g. dictionary reads return optional, writes take value). */
     readonly writeHeld?: Held;
     /** Whether `read` is the C++ lvalue `write` assigns. */
@@ -3883,7 +3888,14 @@ class ProgramEmitter {
                         own(field.name, "true");
                         tests.push(at(field.name, "return true;"));
                     }
-                    reads.push(at(field.name, "return bbl::ir::Value();"));
+                    reads.push(
+                        at(
+                            field.name,
+                            struct.keyed
+                                ? "return bbl::ir::unnamed_member(object->keys_, key).value_or(bbl::ir::Value());"
+                                : "return bbl::ir::Value();",
+                        ),
+                    );
                     continue;
                 }
                 const cpp = `object->${nativeFieldName(field.name, index)}`;
@@ -3924,7 +3936,9 @@ class ProgramEmitter {
                 body: [
                     `${get} {`,
                     ...reads,
-                    "    return std::nullopt;",
+                    struct.keyed
+                        ? "    return bbl::ir::unnamed_member(object->keys_, key);"
+                        : "    return std::nullopt;",
                     "}",
                     `${set} {`,
                     ...(struct.frozen
@@ -3933,7 +3947,9 @@ class ProgramEmitter {
                           ]
                         : []),
                     ...stores,
-                    "    return false;",
+                    struct.keyed
+                        ? "    return bbl::ir::set_unnamed_member(object->keys_, key, value);"
+                        : "    return false;",
                     "}",
                     `${has} {`,
                     ...(struct.keyed
@@ -3946,6 +3962,9 @@ class ProgramEmitter {
                     "}",
                     `${remove} {`,
                     ...removals,
+                    ...(struct.keyed
+                        ? ["    bbl::ir::remove_key(object->keys_, key);"]
+                        : []),
                     "    return true;",
                     "}",
                     `${list} {`,
@@ -4018,13 +4037,14 @@ class ProgramEmitter {
     /** The statements deleting property `name` of a native literal's `object`: none where it never has it. */
     private fieldRemoval(id: number, name: string, object: string): string {
         const struct = this.nativeStruct(id);
-        const own = this.structField(id, name);
-        const removal =
-            !own || isElidedNeverSetField(struct, own.field)
-                ? ""
-                : own.field.unset
-                  ? `${struct.keyed ? `bbl::ir::remove_key(${object}->keys_, ${stringLiteral(name)}); ` : ""}${object}->${own.cpp} = {};`
-                  : `throw bbl::ir::Unsupported(${stringLiteral(`A delete of the property ${name}, which its type says every object has.`)});`;
+        const own = this.heldField(id, name);
+        const removal = !own
+            ? struct.keyed
+                ? `bbl::ir::remove_key(${object}->keys_, ${stringLiteral(name)});`
+                : ""
+            : own.field.unset
+              ? `${struct.keyed ? `bbl::ir::remove_key(${object}->keys_, ${stringLiteral(name)}); ` : ""}${object}->${own.cpp} = {};`
+              : `throw bbl::ir::Unsupported(${stringLiteral(`A delete of the property ${name}, which its type says every object has.`)});`;
         return struct.frozen && removal !== ""
             ? `if (${object}->frozen_) throw bbl::js::NamedError("TypeError", ${stringLiteral(`Cannot delete property '${name}' of #<Object>`)}); ${removal}`
             : removal;
@@ -4040,10 +4060,11 @@ class ProgramEmitter {
         );
         const field = struct.fields[index];
         if (
-            field?.unset &&
             struct.keyed &&
-            field.name === key &&
-            !isHiddenField(key)
+            !isHiddenField(key) &&
+            (field
+                ? field.unset && field.name === key
+                : !(key in Object.prototype))
         )
             return hasKeyCpp(object, key);
         if (!field || (field.unset && isElidedNeverSetField(struct, field)))
@@ -6138,7 +6159,9 @@ class ProgramEmitter {
         const cpp = this.temporary();
         bindings.push({
             expression: receiver,
-            statements: [`const auto ${cpp} = ${object.cpp};`],
+            statements: [
+                this.evaluatedOnce("auto", cpp, object.cpp, { isConst: true }),
+            ],
         });
         return {
             cpp,
@@ -6213,7 +6236,7 @@ class ProgramEmitter {
                       rml,
                   )
                 : uiSetInnerRmlCpp(engine, "markup_element", rml);
-            return `{ const auto markup_element = ${element.cpp}; ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${store}; }`;
+            return `{ ${this.evaluatedOnce("auto", "markup_element", element.cpp, { isConst: true })} ${texts.map((text) => this.evaluatedOnce("std::string", text.name, text.cpp, { isConst: true })).join(" ")} ${store}; }`;
         }
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).
@@ -6688,17 +6711,19 @@ class ProgramEmitter {
             : `bbl::ir::present_optional(${cpp}, ${site})`;
     }
 
-    /** Whether an optional held as `from` is made `to` by its value, present (`presentCpp`). */
+    /**
+     * Whether an optional held as `from` is made `to` by its value, present
+     * (`presentCpp`): a reference and a function have an undefined of their
+     * own, which their use finds.
+     */
     private takesPresent(from: Held, to: Held): boolean {
         const optional = optionalOf(from);
+        if (!optional || !heldEquals(to, optional.value)) return false;
+        if (optional.absent !== "undefined") return true;
         const struct = structOf(to);
-        return (
-            optional !== undefined &&
-            heldEquals(to, optional.value) &&
-            (optional.absent !== "undefined" ||
-                struct === undefined ||
-                this.nativeStruct(struct).absent !== "undefined")
-        );
+        return struct === undefined
+            ? functionRefOf(to) === undefined && closureOf(to) === undefined
+            : this.nativeStruct(struct).absent !== "undefined";
     }
 
     /**
@@ -6856,6 +6881,88 @@ class ProgramEmitter {
         return { memberPieces, structPieces, functionPieces, envPieces };
     }
 
+    /** The field `name` of a native struct where its objects have a place for it. */
+    private heldField(id: number, name: string) {
+        const own = this.structField(id, name);
+        return own && !isElidedNeverSetField(this.nativeStruct(id), own.field)
+            ? own
+            : undefined;
+    }
+
+    /** The names whose values a native struct has a field for. */
+    private heldNames(id: number): string[] {
+        const struct = this.nativeStruct(id);
+        return struct.fields
+            .filter((field) => !isElidedNeverSetField(struct, field))
+            .map((field) => getterProperty(field.name) ?? field.name);
+    }
+
+    /** `heldNames` as a C++ list. */
+    private heldKeys(id: number): string {
+        return `{${this.heldNames(id).map(stringLiteral).join(", ")}}`;
+    }
+
+    /** The value under `name`, one no field of the struct names, of an object that keeps its keys: undefined unless data gave it. */
+    private unnamedRead(
+        id: number,
+        object: string,
+        name: string,
+    ): string | undefined {
+        if (!this.nativeStruct(id).keyed || this.heldField(id, name))
+            return undefined;
+        this.keysFrom.asked.add(id);
+        return `bbl::ir::unnamed_member(${object}->keys_, ${stringLiteral(name)}).value_or(${UNDEFINED_VALUE_CPP})`;
+    }
+
+    /** The structs data gives keys to, and those whose values are asked for by key. */
+    private readonly keysFrom = {
+        data: new Set<number>(),
+        asked: new Set<number>(),
+        copies: new Map<number, Set<number>>(),
+    };
+
+    /** The statement copying the own keys of `from` into `to`: `overwritten`, the names a later member sets. */
+    private keysCopy(
+        to: { readonly struct: number; readonly ref: string },
+        from: { readonly struct: number; readonly ref: string },
+        excluded: readonly string[] = [],
+        overwritten: ReadonlySet<string> = new Set(),
+    ): string {
+        const { copies } = this.keysFrom;
+        copies.set(
+            from.struct,
+            (copies.get(from.struct) ?? new Set()).add(to.struct),
+        );
+        const given = new Set(this.heldNames(from.struct));
+        const lacking = this.heldNames(to.struct).filter(
+            (name) => !given.has(name) && !overwritten.has(name),
+        );
+        return `bbl::ir::copy_keys(${to.ref}, ${from.ref}, {${excluded.map(stringLiteral).join(", ")}}, {${lacking.map(stringLiteral).join(", ")}});`;
+    }
+
+    /**
+     * The structs whose objects hold what data gives under keys no field of
+     * theirs names (`bbl::ir::OwnKeys`): data reaches them, itself or by a
+     * copy, and so does what asks for a value by its key.
+     */
+    private unnamedHolders(): ReadonlySet<number> {
+        const { data, asked, copies } = this.keysFrom;
+        const reached = new Set([...data, ...this.readStructs]);
+        for (const from of reached)
+            for (const to of copies.get(from) ?? []) reached.add(to);
+        const wanted = new Set([...asked, ...this.boxedStructs]);
+        const sources = new Map<number, number[]>();
+        for (const [from, targets] of copies)
+            for (const to of targets) memo(sources, to, () => []).push(from);
+        for (const to of wanted)
+            for (const from of sources.get(to) ?? []) wanted.add(from);
+        return new Set(
+            [...reached].filter(
+                (id) => wanted.has(id) && this.nativeStruct(id).keyed,
+            ),
+        );
+    }
+
     /** Each struct's reader from plain data (`bbl::ir::read_document`): its fields, by name. */
     private readStructPieces(): {
         readonly name: string;
@@ -6879,7 +6986,7 @@ class ProgramEmitter {
                     `template <typename Source> static void read_fields_of([[maybe_unused]] ${reference}, [[maybe_unused]] const Source& source) {`,
                     ...(struct.keyed
                         ? [
-                              "    object->keys_ = &bbl::ir::document_shape(source);",
+                              `    bbl::ir::add_document_keys(object->keys_, source, ${this.heldKeys(id)});`,
                           ]
                         : []),
                     ...struct.fields.flatMap((field) => {
@@ -7339,9 +7446,12 @@ class ProgramEmitter {
         // An object native code holds is the same object in a dynamic place,
         // its reference boxed. An absent constant is a struct reference to none.
         if (nativeHeld(from) || nativeHeld(to)) {
-            // A field declared without a value holds its closure once set.
+            // A field declared without a value holds its closure once set, and
+            // one its object lacks is none, which a call finds no function.
             if (
-                (structOf(to) !== undefined || closureOf(to) !== undefined) &&
+                (structOf(to) !== undefined ||
+                    closureOf(to) !== undefined ||
+                    functionRefOf(to) !== undefined) &&
                 from === "value" &&
                 absent !== undefined
             )
@@ -12166,7 +12276,7 @@ class ProgramEmitter {
                 };
             case "unbound":
                 return {
-                    cpp: '([]() -> bbl::ir::Value { throw bbl::js::NamedError("ReferenceError", "Global is not defined"); }())',
+                    cpp: `([]() -> bbl::ir::Value { throw bbl::js::NamedError("ReferenceError", ${stringLiteral(`${expression.name} is not defined`)}); }())`,
                     held: "value",
                 };
             case "dynamic-import":
@@ -12367,7 +12477,7 @@ class ProgramEmitter {
                     const cache = this.cache("PropertyCache");
                     if (engineCpp) {
                         return {
-                            cpp: `[&](const bbl::ir::Value& s) -> std::string { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementHandle>(s)) return ${uiGetStylePropertyCpp(engineCpp, "*h", cssProp)}; return bbl::ir::to_string(bbl::ir::get(s, ${jsProp}, ${cache})); }(${styleVal})`,
+                            cpp: `[&](const bbl::ir::Value& s) -> std::string { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementRef>(s)) return ${uiGetStylePropertyCpp(engineCpp, "*h", cssProp)}; return bbl::ir::to_string(bbl::ir::get(s, ${jsProp}, ${cache})); }(${styleVal})`,
                             held: "string",
                         };
                     }
@@ -12650,15 +12760,21 @@ class ProgramEmitter {
                         held: "string",
                     };
                 // `typeof ResizeObserver`: a Window interface native
-                // represents.
+                // represents; `typeof navigator.getGamepads`: a function it
+                // calls.
                 const represented =
                     expression.operator === "typeof" && tested.kind === "global"
-                        ? windowInterfaceTypeof(
+                        ? (windowInterfaceTypeof(
                               tested.name,
                               this.engineProgram?.facts.realm
                                   ? { namespace: undefined }
                                   : undefined,
-                          )
+                          ) ??
+                          (tested.name.includes(".") &&
+                          IR_INTRINSICS.has(tested.name) &&
+                          tested.type.getCallSignatures().length > 0
+                              ? "function"
+                              : undefined))
                         : undefined;
                 const native =
                     expression.operator === "typeof"
@@ -13220,6 +13336,13 @@ class ProgramEmitter {
                             held: held(this.resultRepresentation(getter)),
                         };
                     const structMeta = this.nativeStruct(sid);
+                    const unnamed = this.unnamedRead(sid, "item", name);
+                    if (unnamed)
+                        return {
+                            cppType: this.heldType(m),
+                            expr: unnamed,
+                            held: "value",
+                        };
                     if (
                         isNeverSet(
                             structMeta,
@@ -13297,14 +13420,20 @@ class ProgramEmitter {
                     node,
                 );
             if (isNeverSet(structMeta, fieldMeta)) {
+                const temp = this.temporary();
+                const unnamed = this.unnamedRead(struct, temp, name);
                 if (structMeta.absent !== "none") {
-                    const temp = this.temporary();
                     return {
-                        cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${UNDEFINED_VALUE_CPP}; }(${from})`,
+                        cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${unnamed ?? UNDEFINED_VALUE_CPP}; }(${from})`,
                         held: "value",
-                        absent: "undefined",
+                        ...(unnamed ? {} : { absent: "undefined" as const }),
                     };
                 }
+                if (unnamed)
+                    return {
+                        cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { return ${unnamed}; }(${from})`,
+                        held: "value",
+                    };
                 return {
                     cpp: `(static_cast<void>(${from}), ${UNDEFINED_VALUE_CPP})`,
                     held: "value",
@@ -13779,7 +13908,7 @@ class ProgramEmitter {
         // A key its type says is a number, held dynamically, is read as one.
         const index: Operand =
             given.held === "number" ||
-            (expression.index.type.flags & ts.TypeFlags.NumberLike) === 0
+            !isStaticNumberType(expression.index.type)
                 ? given
                 : {
                       cpp: this.numeric(given, node),
@@ -14343,6 +14472,16 @@ class ProgramEmitter {
                                 ? `bbl::js::${typed ? "typed_array_write" : "number_index_write"}(${holder.cpp}, ${key}, ${value});`
                                 : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_index(${key})) = ${value};`,
                         held: elements,
+                        absentRead: this.nativeElement(
+                            holder.cpp,
+                            key,
+                            elements,
+                            // A struct's reference may be to none.
+                            structOf(elements) !== undefined
+                                ? elements
+                                : orUndefined(elements),
+                            node,
+                        ),
                         lvalue: false,
                     };
                 }
@@ -14577,19 +14716,11 @@ class ProgramEmitter {
                 held: kind,
             };
         }
-        const old = this.temporary();
-        const current: Operand = {
-            cpp: old,
-            held: place.held,
-            node,
-            effects: false,
-            constant: false,
-        };
-        const read = this.evaluatedOnce("auto", old, place.read);
+        const { current, read } = this.assignedCurrent(place, operator, node);
         if (operator === "&&" || operator === "||" || operator === "??") {
             const keep = this.keepsCurrent(operator, current);
-            let keptCpp = old;
-            let keptHeld = place.held;
+            let keptCpp = current.cpp;
+            let keptHeld = current.held;
             if (operator === "??" || operator === "||") {
                 let opt = optionalOf(keptHeld);
                 while (opt) {
@@ -14679,6 +14810,13 @@ class ProgramEmitter {
             : spelled;
     }
 
+    /** What reading a key an object lacks gives, held as `kind`: no struct, or undefined. */
+    private lackedAs(kind: Held, node: ts.Node): string {
+        return structOf(kind) !== undefined
+            ? `${this.heldType(kind)}{}`
+            : this.undefinedAs(kind, node);
+    }
+
     /** The field of a native struct a key names, where the key's type names them all, as `kind`. */
     private keyedFieldRead(
         struct: number,
@@ -14703,7 +14841,14 @@ class ProgramEmitter {
                 return `${named} { if (bbl::ir::is_nullish(${read})) return ${this.heldType(kind)}{}; throw bbl::ir::Unsupported("A native struct field is not nullish."); }`;
             return `${named} return ${this.convert(read, field.held, kind, node)};`;
         });
-        return `[&]() -> ${this.heldType(kind)} { const std::string& key = ${key}; ${reads.join(" ")} throw bbl::ir::Unsupported("A key names no field of its native struct."); }()`;
+        // Another key's value, one no field of the object has, is undefined.
+        const other =
+            kind === "value" ||
+            structOf(kind) !== undefined ||
+            optionalOf(kind)?.absent === "undefined"
+                ? `return ${this.lackedAs(kind, node)};`
+                : 'throw bbl::ir::Unsupported("A key names no field of its native struct.");';
+        return `[&]() -> ${this.heldType(kind)} { const std::string& key = ${key}; ${reads.join(" ")} ${other} }()`;
     }
 
     /** The statement storing `value` into `place`, a number through its number write. */
@@ -14721,6 +14866,34 @@ class ProgramEmitter {
                       node,
                   ),
               );
+    }
+
+    /**
+     * What a compound assignment starts from: its place's `current` value,
+     * read once. A logical one asks whether it is absent.
+     */
+    private assignedCurrent(
+        place: SpelledPlace,
+        operator: string,
+        node: ts.Node,
+    ): { readonly current: Operand; readonly read: string } {
+        const logical =
+            operator === "??" || operator === "||" || operator === "&&";
+        const { cpp, held } = (logical && place.absentRead) || {
+            cpp: place.read,
+            held: place.held,
+        };
+        const old = this.temporary();
+        return {
+            current: {
+                cpp: old,
+                held,
+                node,
+                effects: false,
+                constant: false,
+            },
+            read: this.evaluatedOnce("auto", old, cpp),
+        };
     }
 
     /** The test under which `&&=`, `||=` or `??=` keeps the place's `current` value. */
@@ -14920,15 +15093,7 @@ class ProgramEmitter {
                 return [`${place.read} ${operator}= ${right.cpp};`];
             }
         }
-        const old = this.temporary();
-        const current: Operand = {
-            cpp: old,
-            held: place.held,
-            node,
-            effects: false,
-            constant: false,
-        };
-        const read = this.evaluatedOnce("auto", old, place.read);
+        const { current, read } = this.assignedCurrent(place, operator, node);
         if (operator === "&&" || operator === "||" || operator === "??") {
             const keep = this.keepsCurrent(operator, current);
             const value = this.spell(expression.value, scope);
@@ -15512,6 +15677,57 @@ class ProgramEmitter {
         return absent === "null" || absent === "undefined" ? absent : undefined;
     }
 
+    /**
+     * The absent values a representation stands for, from the outside in, and
+     * the kind it holds past them; `spell` tests each on a named value.
+     */
+    private absenceLayers(held: Held): {
+        readonly value: Held;
+        readonly spell: (name: string) => {
+            readonly name: string;
+            readonly value: string;
+            readonly present: string;
+            readonly absences: readonly {
+                readonly absent: "null" | "undefined";
+                readonly test: string;
+            }[];
+        };
+    } {
+        const absents: ("null" | "undefined")[] = [];
+        let value = held;
+        for (let layer = optionalOf(value); layer; layer = optionalOf(value)) {
+            absents.push(layer.absent);
+            value = layer.value;
+        }
+        // A struct reference holds its own absent value.
+        const reference = this.heldAbsence(value);
+        return {
+            value,
+            spell: (name) => {
+                const reached = absents.map(
+                    (_, depth) => `${"*".repeat(depth)}${name}`,
+                );
+                const tests = reached.map((each) => `(${each}).has_value()`);
+                const inner = `(${"*".repeat(absents.length)}${name})`;
+                const all = reference ? [...tests, `!!${inner}`] : tests;
+                return {
+                    name,
+                    value: inner,
+                    present: all.join(" && "),
+                    absences: [
+                        ...absents,
+                        ...(reference ? [reference] : []),
+                    ].map((absent, depth) => ({
+                        absent,
+                        test: [...all.slice(0, depth), `!${all[depth]!}`].join(
+                            " && ",
+                        ),
+                    })),
+                };
+            },
+        };
+    }
+
     /** `===`: values compared unboxed where both are, else as dynamic values. */
     private strictEquality(
         left: Operand,
@@ -15654,53 +15870,40 @@ class ProgramEmitter {
                 held: "boolean",
             }));
         }
-        // Arrays are the same where their elements are (including optional arrays).
         const leftOptional = optionalOf(left.held);
         const rightOptional = optionalOf(right.held);
-        if (heldEquals(left.held, right.held) && elementsOf(left.held))
-            return compare((a, b) => ({
-                cpp: `${operand(a, left, CPP_PRECEDENCE.postfix)}.retained_storage() == ${operand(b, right, CPP_PRECEDENCE.postfix)}.retained_storage()`,
-                held: "boolean",
-                precedence: CPP_PRECEDENCE.equality,
-            }));
-        if (
-            leftOptional &&
-            rightOptional &&
-            heldEquals(left.held, right.held) &&
-            elementsOf(leftOptional.value)
-        )
-            return compare((a, b) => {
-                const lhs = this.temporary();
-                const rhs = this.temporary();
+        const leftLayers = this.absenceLayers(left.held);
+        const rightLayers = this.absenceLayers(right.held);
+        const sameValue = heldEquals(leftLayers.value, rightLayers.value);
+        // One kind behind absences of its own on each side (`T | null |
+        // undefined` against `T | undefined`): both present and the same, or
+        // both the same absent value. Arrays are the same where their
+        // elements are.
+        const layered = (): Spelled =>
+            compare((a, b) => {
+                const lhs = leftLayers.spell(this.temporary());
+                const rhs = rightLayers.spell(this.temporary());
+                const same = elementsOf(leftLayers.value)
+                    ? `${lhs.value}.retained_storage() == ${rhs.value}.retained_storage()`
+                    : `${lhs.value} == ${rhs.value}`;
+                const absences = lhs.absences.flatMap((one) =>
+                    rhs.absences
+                        .filter((other) => other.absent === one.absent)
+                        .map((other) => `(${one.test} && ${other.test})`),
+                );
                 return {
-                    cpp: `[&]() { const auto& ${lhs} = ${a}; const auto& ${rhs} = ${b}; return ${lhs}.has_value() == ${rhs}.has_value() && (!${lhs}.has_value() || ${lhs}->retained_storage() == ${rhs}->retained_storage()); }()`,
+                    cpp: `[&]() -> bool { const auto& ${lhs.name} = ${a}; const auto& ${rhs.name} = ${b}; return ${[`(${[lhs.present, rhs.present, same].filter(Boolean).join(" && ")})`, ...absences].join(" || ")}; }()`,
                     held: "boolean",
                 };
             });
-        if (
-            leftOptional &&
-            heldEquals(leftOptional.value, right.held) &&
-            elementsOf(right.held)
-        )
-            return compare((a, b) => {
-                const lhs = this.temporary();
-                return {
-                    cpp: `[&]() { const auto& ${lhs} = ${a}; return ${lhs}.has_value() && ${lhs}->retained_storage() == ${operand(b, right, CPP_PRECEDENCE.postfix)}.retained_storage(); }()`,
-                    held: "boolean",
-                };
-            });
-        if (
-            rightOptional &&
-            heldEquals(rightOptional.value, left.held) &&
-            elementsOf(left.held)
-        )
-            return compare((a, b) => {
-                const rhs = this.temporary();
-                return {
-                    cpp: `[&]() { const auto& ${rhs} = ${b}; return ${rhs}.has_value() && ${operand(a, left, CPP_PRECEDENCE.postfix)}.retained_storage() == ${rhs}->retained_storage(); }()`,
-                    held: "boolean",
-                };
-            });
+        if (sameValue && elementsOf(leftLayers.value))
+            return leftOptional || rightOptional
+                ? layered()
+                : compare((a, b) => ({
+                      cpp: `${operand(a, left, CPP_PRECEDENCE.postfix)}.retained_storage() == ${operand(b, right, CPP_PRECEDENCE.postfix)}.retained_storage()`,
+                      held: "boolean",
+                      precedence: CPP_PRECEDENCE.equality,
+                  }));
         if (heldEquals(left.held, right.held)) return compare(equals);
         // A primitive that may be absent against its value's kind: present
         // and equal; against one standing for the other absent value: boxed.
@@ -15709,16 +15912,7 @@ class ProgramEmitter {
             (rightOptional && heldEquals(rightOptional.value, left.held))
         )
             return compare(equals);
-        if (
-            leftOptional &&
-            rightOptional &&
-            heldEquals(leftOptional.value, rightOptional.value)
-        )
-            return compare((a, b) => ({
-                cpp: `${boxedOperand(a, left)} == ${boxedOperand(b, right)}`,
-                held: "boolean",
-                precedence: CPP_PRECEDENCE.equality,
-            }));
+        if (sameValue) return layered();
         // A scene node and a handle it unites (present or optional): compare
         // through boxed engine objects so matching handles and shared absence match.
         if (
@@ -16562,14 +16756,18 @@ class ProgramEmitter {
         };
     }
 
-    /** The struct `name`: `before`, its fields, `after`; one whose fields hold traced edges traces them. */
+    /** The struct `name`: `before`, its fields, `after`; one whose fields hold traced edges traces them, and `edges`. */
     private structPiece(
         name: string,
         fields: readonly StructPieceField[],
         before: readonly string[],
         after: readonly string[],
+        edges: readonly string[] = [],
     ): StructPiece {
-        const traced = fields.filter((field) => field.traced);
+        const traced = [
+            ...fields.filter((field) => field.traced).map(({ name }) => name),
+            ...edges,
+        ];
         const head = "gc_trace(const bbl::js::TraceVisitor& visitor) const";
         return {
             name,
@@ -16588,7 +16786,7 @@ class ProgramEmitter {
             ].join("\n"),
             ...(traced.length > 0
                 ? {
-                      gcTrace: `inline void ${name}::${head} { ${traced.map((field) => `visitor(${field.name});`).join(" ")} }`,
+                      gcTrace: `inline void ${name}::${head} { ${traced.map((each) => `visitor(${each});`).join(" ")} }`,
                   }
                 : {}),
         };
@@ -16596,8 +16794,10 @@ class ProgramEmitter {
 
     /** The native structs, declared first since their fields reference each other. */
     private nativeStructPieces(): StructPiece[] {
+        const holders = this.unnamedHolders();
         return [...this.nativeStructs.values()].map((struct) => {
             const boxed = this.boxedStructs.has(struct.id);
+            const holder = holders.has(struct.id);
             return this.structPiece(
                 `native_${struct.id}`,
                 struct.fields.flatMap((field, index) =>
@@ -16628,11 +16828,12 @@ class ProgramEmitter {
                     // Its own keys, in order (`IrNativeStruct.keyed`).
                     ...(struct.keyed
                         ? [
-                              "    const bbl::ir::Shape* keys_ = &bbl::ir::Shape::root(nullptr);",
+                              `    ${holder ? "bbl::ir::OwnKeys" : "const bbl::ir::Shape*"} keys_ = &bbl::ir::Shape::root(nullptr);`,
                           ]
                         : []),
                     ...(struct.frozen ? ["    bool frozen_ = false;"] : []),
                 ],
+                holder ? ["keys_"] : [],
             );
         });
     }
@@ -16903,9 +17104,9 @@ class ProgramEmitter {
 
     /**
      * `record[index]` of a native struct whose keys are array indices
-     * (`IrStorage`'s record by index): its field the index names, none
-     * where it names no field. Its reader is defined once
-     * (`recordReaders`).
+     * (`IrStorage`'s record by index): its field the index names, undefined
+     * (none for a struct's reference) where it names no field. Its reader
+     * is defined once (`recordReaders`).
      */
     private recordRead(
         struct: number,
@@ -16929,6 +17130,7 @@ class ProgramEmitter {
             )
         ) {
             const target = resultHeld === "void" ? "value" : resultHeld;
+            const none = this.lackedAs(target, node);
             const keyCpp =
                 indexHeld === "string"
                     ? index
@@ -16936,7 +17138,7 @@ class ProgramEmitter {
             const keyVar = this.temporary();
             const arms = fields.map((field, slot) => {
                 if (isElidedNeverSetField(structMeta, field))
-                    return `if (${keyVar} == ${stringLiteral(field.name)}) return ${structOf(target) !== undefined ? `${this.heldType(target)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", target, node)};`;
+                    return `if (${keyVar} == ${stringLiteral(field.name)}) return ${none};`;
                 const fHeld = this.storedHeld(field.representation);
                 const fCpp = `${record}->${nativeFieldName(field.name, slot)}`;
                 if (
@@ -16947,28 +17149,30 @@ class ProgramEmitter {
                 return `if (${keyVar} == ${stringLiteral(field.name)}) return ${this.convert(fCpp, fHeld, target, node)};`;
             });
             return {
-                cpp: `[&]() -> ${this.heldType(target)} { const std::string ${keyVar} = ${keyCpp}; ${arms.join(" ")} return ${this.heldType(target)}{}; }()`,
+                cpp: `[&]() -> ${this.heldType(target)} { const std::string ${keyVar} = ${keyCpp}; ${arms.join(" ")} return ${none}; }()`,
                 held: target,
             };
         }
         const name = `native_${struct}_at`;
+        const read = structOf(kind) !== undefined ? kind : orUndefined(kind);
+        const none = this.lackedAs(read, node);
         if (!this.recordReaders.has(struct))
             this.recordReaders.set(
                 struct,
                 // A switch over the index's integer: one jump.
                 [
-                    `inline ${this.heldType(kind)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
+                    `inline ${this.heldType(read)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
                     `    if (index >= 0.0 && index <= 999999999.0 && index == std::trunc(index)) {`,
                     "        switch (static_cast<std::int32_t>(index)) {",
                     ...fields.map((field, slot) =>
                         isElidedNeverSetField(structMeta, field)
-                            ? `        case ${field.name}: return ${this.heldType(kind)}{};`
-                            : `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
+                            ? `        case ${field.name}: return ${none};`
+                            : `        case ${field.name}: return ${this.convert(`record->${nativeFieldName(field.name, slot)}`, kind, read, node)};`,
                     ),
                     "        default: break;",
                     "        }",
                     "    }",
-                    `    return ${this.heldType(kind)}{};`,
+                    `    return ${none};`,
                     "}",
                 ].join("\n"),
             );
@@ -16976,7 +17180,7 @@ class ProgramEmitter {
             indexHeld === "number"
                 ? index
                 : this.numeric({ cpp: index, held: indexHeld }, node);
-        return { cpp: `${name}(${record}, ${numericIndex})`, held: kind };
+        return { cpp: `${name}(${record}, ${numericIndex})`, held: read };
     }
 
     /** A native class's accessor `name`, where the struct is a class's. */
@@ -17207,6 +17411,11 @@ class ProgramEmitter {
             const raw = unview(expr);
             if (isNoOpSpreadSource(raw))
                 return { cpp: "", guaranteed: new Set() };
+            if (this.storage.readsLacked(raw))
+                return {
+                    cpp: `static_cast<void>(${this.operand(raw, scope).cpp});`,
+                    guaranteed: new Set(),
+                };
             if (raw.kind === "conditional") {
                 const cond = this.test(raw.test, scope);
                 const thenPart = emitSpreadExpr(raw.then);
@@ -17228,8 +17437,13 @@ class ProgramEmitter {
                 };
             }
             if (raw.kind === "logical" && raw.operator === "??") {
-                const left = emitObjectCopies(raw.left);
                 const rightPart = emitSpreadExpr(raw.right);
+                if (this.storage.readsLacked(raw.left))
+                    return {
+                        ...rightPart,
+                        cpp: `${emitSpreadExpr(raw.left).cpp} ${rightPart.cpp}`,
+                    };
+                const left = emitObjectCopies(raw.left);
                 const guaranteed = new Set<string>();
                 for (const name of left.guaranteed)
                     if (rightPart.guaranteed.has(name)) guaranteed.add(name);
@@ -17368,9 +17582,10 @@ class ProgramEmitter {
                 copies.unshift(
                     `for (const char* const key : {${unnamed.join(", ")}}) if (${from === "json" ? `${copied}.has_own(key)` : `bbl::ir::has_own(${copied}, key)`}) throw bbl::ir::Unsupported("A spread gives the field '" + std::string(key) + "', which its type does not name.");`,
                 );
+            if (keyed) this.keysFrom.data.add(struct);
             if (keyed)
                 copies.unshift(
-                    `bbl::ir::add_keys(${object}->keys_, bbl::ir::document_shape(${copied})${excluded.length > 0 ? `, {${excluded.map(stringLiteral).join(", ")}}` : ""});`,
+                    `bbl::ir::add_document_keys(${object}->keys_, ${copied}, ${this.heldKeys(struct)}${excluded.length > 0 ? `, {${excluded.map(stringLiteral).join(", ")}}` : ""});`,
                 );
             return { cpp: copies.join(" "), guaranteed };
         };
@@ -17486,7 +17701,12 @@ class ProgramEmitter {
                 });
             if (keyed && source.keyed)
                 copies.unshift(
-                    `bbl::ir::add_keys(${object}->keys_, *${copiedExpr}->keys_${excluded.length > 0 ? `, {${excluded.map(stringLiteral).join(", ")}}` : ""});`,
+                    this.keysCopy(
+                        { struct, ref: object },
+                        { struct: from, ref: copiedExpr },
+                        excluded,
+                        overwritten,
+                    ),
                 );
             return { cpp: copies.join(" "), guaranteed };
         };
@@ -19101,7 +19321,11 @@ class ProgramEmitter {
             const cpp = this.temporary();
             bindings.push({
                 expression: target.value,
-                statements: [`const auto ${cpp} = ${object.cpp};`],
+                statements: [
+                    this.evaluatedOnce("auto", cpp, object.cpp, {
+                        isConst: true,
+                    }),
+                ],
             });
             object = { ...object, cpp };
         }
@@ -21672,6 +21896,8 @@ class ProgramEmitter {
         });
         const listed = this.temporary();
         const key = this.temporary();
+        const unnamed = this.temporary();
+        if (structMeta.keyed) this.keysFrom.asked.add(struct);
         return {
             cpp: this.immediate(
                 type,
@@ -21685,6 +21911,11 @@ class ProgramEmitter {
                                         .map(
                                             ({ name, cpp }) =>
                                                 `if (${key}.key == ${stringLiteral(name)}) ${listed}.push_back(${cpp});`,
+                                        )
+                                        .concat(
+                                            this.isDynamicBoxable(elements)
+                                                ? `if (const auto ${unnamed} = bbl::ir::unnamed_member(${value}->keys_, ${key}.key)) ${listed}.push_back(${this.convert(`(*${unnamed})`, "value", elements, node)});`
+                                                : [],
                                         )
                                         .join(" else ")} }`
                                   : fields
@@ -22002,7 +22233,7 @@ class ProgramEmitter {
             const awaitNode = source.awaitNode ?? indentOp?.awaitNode;
             return {
                 cpp: `bbl::ir::json_stringify_native(${source.cpp}${indentCpp})`,
-                held: "string",
+                held: heldOptional("undefined", "string"),
                 ...(awaitNode ? { awaitNode } : {}),
             };
         }
@@ -22128,7 +22359,10 @@ class ProgramEmitter {
                               : {}),
                       };
             }
-            if (unwrapped === "value" && elementsOf(result) === "string")
+            if (
+                (unwrapped === "value" || variantOf(unwrapped)) &&
+                elementsOf(result) === "string"
+            )
                 return {
                     cpp: `bbl::ir::key_names(${this.expression(keyed.value, "value", scope)})`,
                     held: result,
@@ -22274,7 +22508,10 @@ class ProgramEmitter {
                     );
                     if (keyed && this.nativeStruct(dstStruct).keyed)
                         copies.unshift(
-                            `bbl::ir::add_keys(${dst.ref}->keys_, *${src.ref}->keys_);`,
+                            this.keysCopy(
+                                { struct: dstStruct, ref: dst.ref },
+                                { struct: srcStruct, ref: src.ref },
+                            ),
                         );
                     bodyStmts.push(`if (${src.guard}) { ${copies.join(" ")} }`);
                 }
@@ -22615,7 +22852,7 @@ class ProgramEmitter {
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
-            const program = this.program;
+            const { program, storage } = this;
             return {
                 cpp,
                 held: operand.held,
@@ -22651,11 +22888,41 @@ class ProgramEmitter {
                     const called = getCalled();
                     if (called) return called.parameters.length;
                     const choices = getChoices();
-                    return choices?.every(
-                        (each) => each.parameters.length === 0,
-                    ) === true
-                        ? 0
-                        : undefined;
+                    // Of functions the run selects among, known only
+                    // where none takes a parameter.
+                    const none = choices
+                        ? choices.every((each) => each.parameters.length === 0)
+                        : argument !== undefined &&
+                          storage.parametersOf(argument.value) === 0;
+                    return none ? 0 : undefined;
+                },
+                get stringifiesNothing(): boolean {
+                    return (
+                        argument !== undefined &&
+                        storage.stringifiesNothing(argument.value)
+                    );
+                },
+                get hiddenEvent(): "tested boolean" | "other" | undefined {
+                    const signatures = argument
+                        ? presentMembers(argument.value.type).flatMap((each) =>
+                              each.getCallSignatures(),
+                          )
+                        : [];
+                    if (
+                        signatures.length === 0 ||
+                        signatures.some((each) => each.parameters.length > 0)
+                    )
+                        return undefined;
+                    const taking = storage.functionsTaking(argument!.value);
+                    if (taking.length === 0) return undefined;
+                    return taking.every(
+                        (fn) =>
+                            presentMembers(fn.parameters[0]!.local.type).every(
+                                (each) => each.flags & ts.TypeFlags.BooleanLike,
+                            ) && onlyTestsParameter(fn, program),
+                    )
+                        ? "tested boolean"
+                        : "other";
                 },
                 get eventUse(): EventParameterUse | undefined {
                     return getEventUse();

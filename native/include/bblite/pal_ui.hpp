@@ -30,11 +30,11 @@ namespace bbl {
 
 /** DOM-lowering entry points. They mutate only the retained UI IR. */
 enum class UiDocumentPart { Html, Head, Body };
-UiElementHandle ui_document_root(Engine& engine, UiDocumentPart part);
-UiElementHandle ui_create_element(Engine& engine, std::string_view tag);
+UiElementRef ui_document_root(Engine& engine, UiDocumentPart part);
+UiElementRef ui_create_element(Engine& engine, std::string_view tag);
 /** A parser script whose checked startup body is dispatched by generated code. */
-UiElementHandle ui_create_compiled_script(Engine& engine);
-UiElementHandle ui_create_svg_element(Engine& engine, std::string_view tag);
+UiElementRef ui_create_compiled_script(Engine& engine);
+UiElementRef ui_create_svg_element(Engine& engine, std::string_view tag);
 #if BBLITE_WORKERS
 bool ui_image_complete(Engine&, UiElementHandle);
 double ui_image_natural_width(Engine&, UiElementHandle);
@@ -63,24 +63,23 @@ void ui_video_load(Engine&, UiElementHandle);
 /** A reflected `unsigned long` attribute (a video's width/height): its value, or 0. */
 double ui_dimension_attribute(Engine&, UiElementHandle, std::string_view name);
 void ui_set_dimension_attribute(Engine&, UiElementHandle, std::string name, double value);
-UiElementHandle ui_create_text_node(Engine& engine, std::string text);
+UiElementRef ui_create_text_node(Engine& engine, std::string text);
 /**
  * `node.cloneNode(deep)`: a detached copy of an authored node's tag, text, attributes, inline
  * style, checkedness and stylesheet rules, without its listeners; `deep` clones its children.
  * innerHTML content refuses; a canvas, script, file input or object-URL link throws
  * NotSupportedError.
  */
-UiElementHandle ui_clone_node(Engine& engine, UiElementHandle node, bool deep);
+UiElementRef ui_clone_node(Engine& engine, UiElementHandle node, bool deep);
 // An invalid parent denotes the document root.
 void ui_append_text(Engine& engine, UiElementHandle parent, std::string text);
-js::Nullable<UiElementHandle> ui_find_element_by_id(Engine& engine, std::string_view id);
-UiElementHandle ui_get_element_by_id(Engine& engine, std::string_view id);
+js::Nullable<UiElementRef> ui_find_element_by_id(Engine& engine, std::string_view id);
+UiElementRef ui_get_element_by_id(Engine& engine, std::string_view id);
 enum class UiQueryMode { All, First, Closest, Matches };
-js::Array<UiElementHandle>
-ui_query_elements(Engine& engine, UiElementHandle root,
-                  const std::vector<std::vector<UiSelectorStep>>& selectors,
-                  UiQueryMode mode = UiQueryMode::All);
-js::Nullable<UiElementHandle>
+js::Array<UiElementRef> ui_query_elements(Engine& engine, UiElementHandle root,
+                                          const std::vector<std::vector<UiSelectorStep>>& selectors,
+                                          UiQueryMode mode = UiQueryMode::All);
+js::Nullable<UiElementRef>
 ui_query_element(Engine& engine, UiElementHandle root,
                  const std::vector<std::vector<UiSelectorStep>>& selectors,
                  UiQueryMode mode = UiQueryMode::First);
@@ -91,8 +90,8 @@ bool ui_matches_element(Engine& engine, UiElementHandle element,
  * order whose id or name is `name`, or null. Several (a RadioNodeList) throw
  * NotSupportedError.
  */
-js::Nullable<UiElementHandle> ui_form_named_item(Engine& engine, UiElementHandle form,
-                                                 const std::string& name);
+js::Nullable<UiElementRef> ui_form_named_item(Engine& engine, UiElementHandle form,
+                                              const std::string& name);
 /**
  * `new FormData(form)`: the form's entry list without a submitter, as
  * name/value pairs in tree order. A file input throws NotSupportedError.
@@ -112,17 +111,16 @@ enum class UiTreeRead {
 };
 double ui_child_count(Engine& engine, UiElementHandle node, bool elements_only);
 /** The current children in order; childNodes also materializes the text nodes. */
-js::Array<UiElementHandle> ui_element_children(Engine& engine, UiElementHandle node,
-                                               bool elements_only = true);
-js::Nullable<UiElementHandle> ui_tree_element(Engine& engine, UiElementHandle node,
-                                              UiTreeRead read);
+js::Array<UiElementRef> ui_element_children(Engine& engine, UiElementHandle node,
+                                            bool elements_only = true);
+js::Nullable<UiElementRef> ui_tree_element(Engine& engine, UiElementHandle node, UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);
 std::string ui_get_form_value(Engine& engine, UiElementHandle element);
 double ui_get_selected_index(Engine& engine, UiElementHandle element);
-std::vector<UiElementHandle> ui_select_options(Engine& engine, UiElementHandle element);
-UiElementHandle ui_create_option(Engine& engine, std::string text,
-                                 std::optional<std::string> value = std::nullopt,
-                                 bool default_selected = false, bool selected = false);
+std::vector<UiElementRef> ui_select_options(Engine& engine, UiElementHandle element);
+UiElementRef ui_create_option(Engine& engine, std::string text,
+                              std::optional<std::string> value = std::nullopt,
+                              bool default_selected = false, bool selected = false);
 bool ui_get_checked(Engine& engine, UiElementHandle element);
 void ui_set_checked(Engine& engine, UiElementHandle element, bool checked);
 bool ui_get_selected(Engine& engine, UiElementHandle element);
@@ -149,18 +147,18 @@ void ui_set_text(Engine& engine, UiElementHandle element, std::string text);
 void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string markup);
 /** Parse an HTML/SVG fragment at runtime into retained child elements. */
 void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html);
-UiElementHandle ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
-                                std::string_view tag);
+UiElementRef ui_query_markup(Engine& engine, UiElementHandle owner, std::uint32_t node_id,
+                             std::string_view tag);
 struct UiMarkupNode {
     std::uint32_t id;
     std::string_view tag;
 };
-js::Nullable<UiElementHandle> ui_query_markup_first(Engine&, UiElementHandle,
-                                                    std::initializer_list<UiMarkupNode>,
-                                                    const UiSelectorTest&);
-js::Array<UiElementHandle> ui_query_markup_all(Engine&, UiElementHandle,
-                                               std::initializer_list<UiMarkupNode>,
-                                               const UiSelectorTest&);
+js::Nullable<UiElementRef> ui_query_markup_first(Engine&, UiElementHandle,
+                                                 std::initializer_list<UiMarkupNode>,
+                                                 const UiSelectorTest&);
+js::Array<UiElementRef> ui_query_markup_all(Engine&, UiElementHandle,
+                                            std::initializer_list<UiMarkupNode>,
+                                            const UiSelectorTest&);
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
 /** The element's lowercase tag name (e.g. "div", "img", "#text"). */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
@@ -258,23 +256,23 @@ void ui_set_style_keyframes(Engine& engine, UiElementHandle stylesheet, std::str
 void ui_add_id_style(Engine& engine, UiElementHandle stylesheet, std::string id, std::string style);
 /** Appends `rule` to the `<style>` element `stylesheet`. */
 void ui_add_style_rule(Engine& engine, UiElementHandle stylesheet, UiStyleRule rule);
-js::Array<UiElementHandle> ui_query_class(Engine& engine, UiElementHandle root,
-                                          std::string_view class_name);
-UiElementHandle ui_append_child(Engine& engine, UiElementHandle parent, UiElementHandle child);
+js::Array<UiElementRef> ui_query_class(Engine& engine, UiElementHandle root,
+                                       std::string_view class_name);
+UiElementRef ui_append_child(Engine& engine, UiElementHandle parent, UiElementHandle child);
 /** The parent's first child node other than `inserted`, its leaf text becoming a text node;
  * invalid when it has none. */
-UiElementHandle ui_first_child_node(Engine& engine, UiElementHandle parent,
-                                    std::initializer_list<UiElementHandle> inserted = {});
+UiElementRef ui_first_child_node(Engine& engine, UiElementHandle parent,
+                                 std::initializer_list<UiElementHandle> inserted = {});
 /** Inserts before `reference`, a child of `parent`, or appends when the reference is invalid. */
-UiElementHandle ui_insert_child(Engine& engine, UiElementHandle parent, UiElementHandle child,
-                                UiElementHandle reference);
+UiElementRef ui_insert_child(Engine& engine, UiElementHandle parent, UiElementHandle child,
+                             UiElementHandle reference);
 void ui_insert_text(Engine& engine, UiElementHandle parent, std::string text,
                     UiElementHandle reference);
-UiElementHandle ui_append_to_root(Engine& engine, UiElementHandle child);
+UiElementRef ui_append_to_root(Engine& engine, UiElementHandle child);
 void ui_replace_children(Engine& engine, UiElementHandle parent);
 void ui_remove(Engine& engine, UiElementHandle element);
 /** Node.removeChild(child): `child`, removed, or NotFoundError when `parent` is not its parent. */
-UiElementHandle ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child);
+UiElementRef ui_remove_child(Engine& engine, UiElementHandle parent, UiElementHandle child);
 /** ChildNode.replaceWith(nodes...): a parentless node is left unchanged. */
 void ui_replace_with(Engine& engine, UiElementHandle node,
                      std::initializer_list<UiElementHandle> nodes);
@@ -282,9 +280,9 @@ void ui_replace_with(Engine& engine, UiElementHandle node,
 void ui_insert_siblings(Engine& engine, UiElementHandle node,
                         std::initializer_list<UiElementHandle> nodes, bool after);
 /** Element.insertAdjacentElement: null when beforebegin/afterend find no parent. */
-js::Nullable<UiElementHandle> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
-                                                         std::string_view where,
-                                                         UiElementHandle element);
+js::Nullable<UiElementRef> ui_insert_adjacent_element(Engine& engine, UiElementHandle target,
+                                                      std::string_view where,
+                                                      UiElementHandle element);
 /** Queue the converted scroll dictionary for projection in call order. */
 void ui_scroll_into_view(Engine& engine, UiElementHandle element, UiScrollIntoView request);
 /** Element.scrollIntoView(options); invalid enum values throw TypeError. */
@@ -296,7 +294,7 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_
 double ui_tab_index(Engine& engine, UiElementHandle element);
 /** Writes the tabindex attribute; positive values throw (navigation follows tree order). */
 void ui_set_tab_index(Engine& engine, UiElementHandle element, double value);
-void ui_on_click(Engine& engine, UiElementHandle element, std::function<void()> callback);
+void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback);
 /** Programmatic HTMLElement.click(), including reached default actions. */
 void ui_click(Engine& engine, UiElementHandle element, bool trusted = false);
 /** A link's default action: the realm's `location.assign` of its href. */
@@ -309,7 +307,7 @@ void ui_select_text(Engine& engine, UiElementHandle element);
 /** Records focus without focus or blur events: native focus a Window display resolved. */
 void ui_record_focus(Engine& engine, UiElementHandle element, bool visible);
 bool ui_clear_focus(Engine& engine, UiElementHandle next = {});
-UiElementHandle ui_active_element(Engine& engine);
+UiElementRef ui_active_element(Engine& engine);
 #if BBLITE_HAS_BROWSER_FILE
 void ui_set_download_url(Engine& engine, UiElementHandle element, ObjectUrlHandle url);
 void ui_set_download_name(Engine& engine, UiElementHandle element, std::string name);
@@ -324,7 +322,7 @@ void ui_set_event_handler(Engine& engine, UiElementHandle element, const std::st
                           UiEventListeners::Callback callback);
 
 /** Bounded Canvas2D command IR used by retained UI canvas elements. */
-UiElementHandle ui_primary_canvas(Engine&, std::string_view id);
+UiElementRef ui_primary_canvas(Engine&, std::string_view id);
 void ui_canvas_set_width(Engine&, UiElementHandle, double);
 void ui_canvas_set_height(Engine&, UiElementHandle, double);
 double ui_canvas_width(Engine&, UiElementHandle);

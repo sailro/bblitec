@@ -352,7 +352,7 @@ test("creating a camera during UI dispatch cannot invalidate the active camera",
 test("auxiliary surface scenes render in independent panes", () => {
     const runtime = readFileSync("native/include/bblite/runtime.hpp", "utf8");
     const shared = sharedGpuSource();
-    assert.match(runtime, /std::optional<UiElementHandle> surface_canvas;/);
+    assert.match(runtime, /std::optional<UiElementRef> surface_canvas;/);
     assert.match(shared, /scene_surface_pane\(/);
     assert.match(shared, /scene_surface_extent\(/);
     assert.match(shared, /scene_camera_viewport\(/);

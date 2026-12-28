@@ -36,7 +36,7 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
             const auto& children = ui_element(engine, target).children;
             ui_set_selection(engine, target,
                              index >= 0 ? children.at(static_cast<std::size_t>(index))
-                                        : UiElementHandle{});
+                                        : UiElementRef{});
         } else
             ui_set_form_value(engine, target, control->GetValue());
         // RmlUi's form change notification represents the native edit. The
@@ -223,7 +223,7 @@ std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) cons
         if (const auto root = event_targets.find(element); root != event_targets.end())
             for (auto node = *svg->hit_child; node.value != root->second.element;
                  node = ui_element(engine, node).parent)
-                path.push_back(DomEventTarget::node(node.value));
+                path.push_back(DomEventTarget::node(node));
 #endif
     for (auto* cursor = element; cursor; cursor = cursor->GetParentNode()) {
         if (const auto found = event_targets.find(cursor); found != event_targets.end())
@@ -477,7 +477,7 @@ UiElementHandle UiRmlRuntime::svg_focus_target([[maybe_unused]] Rml::Element& el
         }
         return root;
     }
-    const auto focused = ui_active_element(engine);
+    const UiElementHandle focused = ui_active_element(engine);
     return focused.value != invalid_handle && ui_svg_root(engine, focused) == root ? focused : root;
 #else
     return root;
@@ -595,7 +595,7 @@ bool UiRmlRuntime::sync_focus() {
             document->Focus(false);
     }
     // A shape's focus states select its SVG rules: both roots redraw.
-    for (const auto shape : {projected_focused, focused})
+    for (const UiElementHandle shape : {projected_focused, UiElementHandle{focused}})
         if (const auto root =
                 shape.value < projected_elements.size() ? ui_svg_root(engine, shape) : std::nullopt)
             if (auto* raw = handle_at(projected_elements, *root).element)
@@ -926,6 +926,14 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
         pointer_target = runtime.context->GetElementAtPoint(*pointer_position);
         canvas_target = is_canvas_target(pointer_target);
     }
+    // A press of any button moves focus. RmlUi moves it for the primary one alone.
+    if (runtime.pressing && event.button.button != SDL_BUTTON_LEFT) {
+        auto* focus = pointer_target;
+        while (focus && focus->GetComputedValues().focus() == Rml::Style::Focus::None)
+            focus = focus->GetParentNode();
+        if (focus && focus != previous_focus)
+            focus->Focus();
+    }
     const bool result =
         event.type == SDL_EVENT_MOUSE_WHEEL ? process_ui_wheel(runtime, pointer_target, event.wheel)
         : replay_key ? event.type == SDL_EVENT_KEY_DOWN
@@ -944,7 +952,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
         } else if (current_focus) {
             current_focus->Blur();
         }
-    } else if (runtime.pressing && event.button.button == SDL_BUTTON_LEFT && pointer_target) {
+    } else if (runtime.pressing && pointer_target) {
         // Moving focus to an ancestor already in the chain sends no new
         // focus event. Resolve the final leaf even without a listener signal.
         runtime.native_focus_pending = true;

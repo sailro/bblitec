@@ -137,7 +137,7 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_SCREENSHOT_FRAMES`                                                     | Window: ascending extra frames, written as `<stem>.frame-<n>.png`                                        |
 | `BBLITE_ANIMATION_SEEK_SECONDS`, `BBLITE_FRAME_DELTA_MS`                       | Deterministic pose/timing; pre-start timers keep wall time                                               |
 | `BBLITE_MSAA=1`, `BBLITE_CAPTURE_UI=0`                                         | Single-sample; canvas-only                                                                               |
-| `BBLITE_INPUT_REPLAY`, `BBLITE_RUNTIME_TRACE`, `BBLITE_RUNTIME_TRACE_INTERVAL` | Input tape; state trace                                                                                  |
+| `BBLITE_INPUT_REPLAY`, `BBLITE_RUNTIME_TRACE`, `BBLITE_RUNTIME_TRACE_INTERVAL` | Input tape, or `stdin` to read it line by line while the program runs (`Page@name` prints the page's elements); state trace |
 | `BBLITE_WINDOW_TRACE`, `BBLITE_CAPTURE_ENGINE_FRAMES=1`                        | Window trace; `1` starts capture and replay on the first engine frame when an engine is present          |
 | `BBLITE_UI_STYLE_TRACE`, `BBLITE_PHYSICS_TRACE`, `BBLITE_TRACE_PHYSICS_RAYS`   | UI boxes, body poses per step, ray queries                                                               |
 | `BBLITE_CPU_PROFILE`, `BBLITE_MEM_PROFILE`                                     | CPU stages and memory every 30 frames; memory also each page UI target allocation and run mix            |

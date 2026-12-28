@@ -93,7 +93,7 @@ int main() {
             test.contain.empty() ? std::string() : "contain:" + std::string(test.contain) + ";";
         ui_set_attribute(engine, box, "style", contain + std::string(contain_box_style));
         ui_append_child(engine, host, box);
-        std::vector<UiElementHandle> parts{box};
+        std::vector<UiElementRef> parts{box};
         for (const auto style : contain_child_styles) {
             const auto child = ui_create_element(engine, "div");
             ui_set_attribute(engine, child, "style", std::string(style));

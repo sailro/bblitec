@@ -5676,6 +5676,47 @@ main().catch(console.error);
     );
 });
 
+test("a canvas proxy an object keeps is the program's object where a pointer drag asks for a canvas", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createPositionGizmo, createSceneContext, createUtilityLayer, isGizmoDragging, registerPointerDrag, registerScene, registerUtilityLayer, startEngine } from "babylon-lite";
+interface Proxied { readonly canvas: HTMLCanvasElement; emit(type: string): void }
+function proxied(canvas: HTMLCanvasElement): Proxied {
+    const heard: string[] = [];
+    const proxy = {
+        get width(): number { return canvas.width; },
+        addEventListener(type: string): void { heard.push(type); },
+        removeEventListener(type: string): void { heard.splice(heard.indexOf(type), 1); },
+    } as unknown as HTMLCanvasElement;
+    return { canvas: proxy, emit: (type) => { heard.push(type); } };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const { rt, rst } = scene.defaultRenderTask!.config;
+    await registerScene(scene);
+    const layer = createUtilityLayer(scene, { rt, rst });
+    const gizmo = createPositionGizmo(engine, layer);
+    const proxy = proxied(canvas);
+    for (const axis of [gizmo.xGizmo, gizmo.yGizmo, gizmo.zGizmo]) {
+        axis._disposePointer();
+        axis._disposePointer = registerPointerDrag(layer, proxy.canvas, axis.drag);
+    }
+    if (!isGizmoDragging(proxy.canvas)) proxy.emit("idle");
+    await registerUtilityLayer(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "canvas-proxy.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::registered_pointer_dispatcher\(\w+, .*->f0_canvas/,
+    );
+    assert.match(cpp, /bbl::ir::pointer_dispatcher\(\w+, .*->f0_canvas/);
+});
+
 test("parents meshes under a node a bounding-box gizmo binds, and defers the camera to gizmo interaction", () => {
     const source = (
         deferrals: string,
@@ -13441,6 +13482,47 @@ test("object URL texture keys follow local bytes across same-size edits with res
             [`content/${contentKey(bytes)}.ktx`],
         );
     }
+});
+
+test("a KTX2 texture's run-time URL names a packaged file or an object URL", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ktx2-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "atlas.ktx2"),
+        Buffer.from("ab4b5458203230bb0d0a1a0a01", "hex"),
+    );
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    const shared = async (url: string) => (await loadKtx2Texture2D(engine, url, true)).width;
+    console.log(await shared(location.origin + "/atlas.ktx2"));`,
+            { imports: ["loadKtx2Texture2D"] },
+        ).replace(
+            "await startEngine(engine);",
+            'await startEngine(engine);\n    canvas.dataset.ready = "true";',
+        ),
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                { fileName: join(directory, "entry.ts") },
+            ),
+            publicDir: directory,
+            mirrorPublicDir: true,
+        },
+    );
+    assert.match(
+        cpp,
+        /load_realm_ktx2_texture\(.*is_object_url\(.*object_url_ktx2_path\(.*"\/atlas\.ktx2"/,
+    );
+    assert.deepEqual(
+        manifest.assets
+            .filter((asset) => asset.kind === "ktx2")
+            .map((asset) => asset.source),
+        ["atlas.ktx2"],
+    );
 });
 
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {

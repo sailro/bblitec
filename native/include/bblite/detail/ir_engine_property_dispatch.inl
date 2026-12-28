@@ -557,7 +557,7 @@ BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,
 
 #if BBLITE_HAS_UI
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
-ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
+ui_element_get(Engine& engine, const UiElementRef& ui, std::string_view key) {
     Engine& ui_engine = ui_document_engine(engine);
     if (key == "id")
         return Value(ui_get_attribute(ui_engine, ui, "id"));
@@ -604,12 +604,12 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     if (key == "scrollTop")
         return Value(ui_scroll_offset(ui_engine, ui, false));
     if (key == "style")
-        return box_engine(ui);
+        return box_engine(ui_element_ref(ui_engine, ui));
     if (key == "parentElement" || key == "parentNode") {
         const auto* rec = handle_find(ui_engine.ui_elements, ui);
         if (!rec)
             return Value(Null{});
-        const UiElementHandle parent = ui_tree_parent(*rec);
+        const UiElementRef parent = ui_element_ref(ui_engine, ui_tree_parent(*rec));
         return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});
     }
     if (key == "children" || key == "childNodes") {
@@ -671,18 +671,16 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
     }
 #if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
     if (key == "dispatchEvent") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            return Value(dispatch_event(*target_engine, DomEventTarget::node(ui.value),
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            return Value(dispatch_event(owner, DomEventTarget::node(self),
                                         argument(args, 0)));
         });
     }
 #endif
 #if BBLITE_HAS_DOM_INPUT
     if (key == "setPointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            dom_set_pointer_capture(dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            dom_set_pointer_capture(dom_target_value(owner, DomEventTarget::node(self)),
                                     to_number(argument(args, 0)));
             return Value();
         });
@@ -690,10 +688,9 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #endif
 #if BBLITE_HAS_DOM_INPUT
     if (key == "releasePointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
             dom_release_pointer_capture(
-                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+                dom_target_value(owner, DomEventTarget::node(self)),
                 to_number(argument(args, 0)));
             return Value();
         });
@@ -701,65 +698,57 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
 #endif
 #if BBLITE_HAS_DOM_INPUT
     if (key == "hasPointerCapture") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
             return Value(dom_has_pointer_capture(
-                dom_target_value(*target_engine, DomEventTarget::node(ui.value)),
+                dom_target_value(owner, DomEventTarget::node(self)),
                 to_number(argument(args, 0))));
         });
     }
 #endif
     if (key == "focus") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            focus_element(*target_engine, ui, argument(args, 0));
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            focus_element(owner, self, argument(args, 0));
             return Value();
         });
     }
     if (key == "blur") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args) -> Value {
-            ui_blur(*target_engine, ui);
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args) -> Value {
+            ui_blur(owner, self);
             return Value();
         });
     }
     if (key == "getAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
             const std::string name = to_string(argument(args, 0));
-            return ui_has_attribute(*target_engine, ui, name)
-                       ? Value(ui_get_attribute(*target_engine, ui, name))
+            return ui_has_attribute(owner, self, name)
+                       ? Value(ui_get_attribute(owner, self, name))
                        : Value(Null{});
         });
     }
     if (key == "setAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            ui_set_attribute(*target_engine, ui, to_string(argument(args, 0)),
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            ui_set_attribute(owner, self, to_string(argument(args, 0)),
                              to_string(argument(args, 1)));
             return Value();
         });
     }
     if (key == "removeAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            ui_remove_attribute(*target_engine, ui, to_string(argument(args, 0)));
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            ui_remove_attribute(owner, self, to_string(argument(args, 0)));
             return Value();
         });
     }
     if (key == "hasAttribute") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
-            return Value(ui_has_attribute(*target_engine, ui, to_string(argument(args, 0))));
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
+            return Value(ui_has_attribute(owner, self, to_string(argument(args, 0))));
         });
     }
     if (key == "contains") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args args) -> Value {
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args args) -> Value {
             const Value other = argument(args, 0);
             const auto* obj = other.get_if<EngineObject>();
             const auto child = obj ? ui_handle_of(*obj) : std::nullopt;
-            return Value(child.has_value() && ui_contains(*target_engine, ui, *child));
+            return Value(child.has_value() && ui_contains(owner, self, *child));
         });
     }
     if (key == "width" || key == "height") {
@@ -786,9 +775,8 @@ ui_element_get(Engine& engine, UiElementHandle ui, std::string_view key) {
         return Value(key == "clientWidth" ? r.width : r.height);
     }
     if (key == "getBoundingClientRect") {
-        Engine* target_engine = &ui_engine;
-        return ir::native_function([target_engine, ui](Args) -> Value {
-            const auto r = ui_get_client_rect(*target_engine, ui);
+        return ui_element_method(ui_engine, ui, [](Engine& owner, const UiElementRef& self, Args) -> Value {
+            const auto r = ui_get_client_rect(owner, self);
             static const Shape& rect_shape =
                 Shape::literal({"left", "top", "right", "bottom", "width", "height", "x", "y"});
             return make_object(rect_shape,

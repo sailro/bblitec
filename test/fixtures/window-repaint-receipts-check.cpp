@@ -202,9 +202,10 @@ int main() {
         const auto canvas = ui_create_element(engine, "canvas");
         ui_set_attribute(engine, canvas, "style", "width:40px;height:40px;");
         ui_append_to_root(engine, canvas);
-        marker = ui_create_element(engine, "div");
-        ui_set_attribute(engine, marker, "style", "width:44px;height:20px;background-color:red;");
-        ui_append_to_root(engine, marker);
+        const auto element = ui_create_element(engine, "div");
+        ui_set_attribute(engine, element, "style", "width:44px;height:20px;background-color:red;");
+        ui_append_to_root(engine, element);
+        marker = element;
         on_dom_pointer(engine, DomEventTarget::window(), "pointermove", 1,
                        [canvas](const PlatformMouseEvent& event) {
                            require(window_element_size(canvas).width == 40,

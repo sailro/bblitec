@@ -72,7 +72,7 @@ void check_capture_readiness(bool delayed) {
     WorkerRealm realm(loop, "", services);
     WindowDocument owner(services, {});
     document = &owner;
-    UiElementHandle canvas;
+    UiElementRef canvas;
     Engine engine;
     render_count = 0;
     loop.post([&] {

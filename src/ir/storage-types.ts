@@ -31,7 +31,7 @@ import {
 } from "./model.js";
 import { primitiveType } from "./effects.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
-import { outermostWrapper } from "../compiler/syntax.js";
+import { outermostWrapper, keyIndex } from "../compiler/syntax.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import {
     NATIVE_MAP_INTRINSICS,
@@ -426,8 +426,7 @@ export function isDataType(checker: ts.TypeChecker, type: ts.Type): boolean {
             )
                 return (
                     (member.flags &
-                        (ts.TypeFlags.TypeParameter |
-                            ts.TypeFlags.NonPrimitive |
+                        (ts.TypeFlags.NonPrimitive |
                             ts.TypeFlags.Instantiable)) ===
                     0
                 );
@@ -514,6 +513,8 @@ export function parsedMemberType(
     type: ts.Type,
     name?: string,
 ): ts.Type | undefined {
+    // A key an object of values by number (`Record<number, V>`) has.
+    const numbered = name === undefined || keyIndex(name) !== undefined;
     for (const each of [type, ...unionMembers(type)]) {
         const property =
             name === undefined
@@ -521,7 +522,10 @@ export function parsedMemberType(
                 : checker.getPropertyOfType(each, name);
         const member = property
             ? checker.getTypeOfSymbol(property)
-            : checker.getIndexTypeOfType(each, ts.IndexKind.String);
+            : (checker.getIndexTypeOfType(each, ts.IndexKind.String) ??
+              (numbered && !checker.getPropertyOfType(each, "length")
+                  ? checker.getIndexTypeOfType(each, ts.IndexKind.Number)
+                  : undefined));
         if (member) return member;
     }
     return undefined;
@@ -543,14 +547,14 @@ export function documentNames(
     );
 }
 
-/** Whether a type tells nothing of the objects it has (`unknown`, a type parameter, `object`, or `never`, which a view alone gives one). */
+/** Whether a type tells nothing of the objects it has (`unknown`, one an instantiation decides, `object`, or `never`, which a view alone gives one). */
 export function tellsNoFields(checker: ts.TypeChecker, type: ts.Type): boolean {
     const members = presentMembers(type);
     return (
         members.length === 0 ||
         members.some(
             (member) =>
-                (member.flags & ts.TypeFlags.TypeParameter) !== 0 ||
+                (member.flags & ts.TypeFlags.InstantiableNonPrimitive) !== 0 ||
                 isOpenType(checker, member),
         )
     );
@@ -1281,7 +1285,8 @@ export function arraySiteType(
 function namesArray(checker: ts.TypeChecker, type: ts.Type): boolean {
     const element = arrayElementType(checker, type);
     return (
-        element !== undefined && !(element.flags & ts.TypeFlags.TypeParameter)
+        element !== undefined &&
+        !(element.flags & ts.TypeFlags.InstantiableNonPrimitive)
     );
 }
 
@@ -1389,7 +1394,7 @@ export function objectDemand(
     const demand: ObjectDemand[number][] = [];
     for (const member of present) {
         if (primitiveType(member)) continue;
-        if (member.flags & ts.TypeFlags.TypeParameter) {
+        if (member.flags & ts.TypeFlags.InstantiableNonPrimitive) {
             const constraint = checker.getBaseConstraintOfType(member);
             const held = constraint && objectDemand(checker, constraint);
             if (!held) return undefined;
@@ -1705,10 +1710,7 @@ function computeRepresentationOf(
 ): IrRepresentation {
     // A generic type (`HTMLElementTagNameMap[K]`) is held as its constraint
     // is where that is an engine object, an element of whichever tag.
-    if (
-        type.flags &
-        (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)
-    ) {
+    if (type.flags & ts.TypeFlags.InstantiableNonPrimitive) {
         const constraint = checker.getBaseConstraintOfType(type);
         const held =
             constraint && constraint !== type

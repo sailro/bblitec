@@ -1,7 +1,6 @@
 #pragma once
 
 #include <bblite/features/has_ui.hpp>
-#include <bblite/features/workers.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
@@ -22,6 +21,12 @@
 #include <variant>
 
 namespace bbl {
+
+/** Whether the realm still has the element a target names; any other target always is. */
+[[nodiscard]] inline bool dom_target_current(const Engine& engine, DomEventTarget target) {
+    return target.kind != DomEventTargetKind::Element ||
+           ui_element_live(engine, {target.element, target.generation});
+}
 
 /** Target/type/capture identity and phase traversal share the ordinary registry's
  * mutation and once rules. The owning realm supplies callback cleanup/reporting. */
@@ -65,6 +70,11 @@ public:
         auto& state = *event.dom;
         const DomDispatchScope scope(state, owner,
                                      owner ? owner->lifetime.token() : std::weak_ptr<const int>{});
+        if (owner)
+            state.target_lease =
+                state.target.kind == DomEventTargetKind::Element
+                    ? ui_element_ref(*owner, {state.target.element, state.target.generation}).lease
+                    : nullptr;
         struct Reset {
             DomEventState& state;
             const Event& event;
@@ -76,6 +86,9 @@ public:
         const auto path = state.path;
         const auto deliver = [&](DomEventTarget target, bool capture, double phase) {
             if (state.propagation_stopped)
+                return;
+            // Input a display prepared can name an element the realm has let go of since.
+            if (owner && !dom_target_current(*owner, target))
                 return;
             state.phase = phase;
             state.current_target = target;
@@ -96,14 +109,26 @@ public:
         dispatch(event, [](Callback& callback, const Event& value) { callback(value); });
     }
 
-#if BBLITE_WORKERS
+    /** The listeners of what always lives; an element's lease traces the element's. */
     void gc_trace(const js::TraceVisitor& visitor) const {
-        for (const auto& [identity, listeners] : listeners_) {
-            (void)identity;
-            listeners.gc_trace(visitor);
-        }
+        for (const auto& [identity, listeners] : listeners_)
+            if (std::get<DomEventTargetKind>(identity) != DomEventTargetKind::Element)
+                listeners.gc_trace(visitor);
     }
-#endif
+    void trace_element(std::uint32_t element, const js::TraceVisitor& visitor) const {
+        for (auto entry = first_of(listeners_, element); is_of(entry, element); ++entry)
+            entry->second.gc_trace(visitor);
+    }
+    void forget_element(std::uint32_t element) {
+        const auto first = first_of(listeners_, element);
+        auto last = first;
+        while (is_of(last, element))
+            ++last;
+        // Destroyed once the map no longer holds them: a closure's end can reach this map.
+        std::map<Key, Listeners> ended;
+        for (auto entry = first; entry != last;)
+            ended.insert(listeners_.extract(entry++));
+    }
 
 private:
     struct Listener {
@@ -111,9 +136,7 @@ private:
             : callback(std::move(callback)), passive(passive) {}
         Callback callback;
         bool passive;
-#if BBLITE_WORKERS
         void gc_trace(const js::TraceVisitor& visitor) const { visitor(callback); }
-#endif
     };
     static Callback wrap(Callback callback, bool passive) {
         const auto entry = js::make_gc_shared<Listener>(std::move(callback), passive);
@@ -129,6 +152,14 @@ private:
     using Key = std::tuple<DomEventTargetKind, std::uint32_t, std::string, bool>;
     static Key key(DomEventTarget target, std::string type, bool capture) {
         return {target.kind, target.element, std::move(type), capture};
+    }
+    template <typename Map> static auto first_of(Map& listeners, std::uint32_t element) {
+        return listeners.lower_bound(Key{DomEventTargetKind::Element, element, {}, false});
+    }
+    template <typename Entry> [[nodiscard]] bool is_of(Entry entry, std::uint32_t element) const {
+        return entry != listeners_.end() &&
+               std::get<DomEventTargetKind>(entry->first) == DomEventTargetKind::Element &&
+               std::get<std::uint32_t>(entry->first) == element;
     }
     std::map<Key, Listeners> listeners_;
 };
@@ -249,7 +280,7 @@ struct DomPointerHit {
     bool scrollbar = false;
 };
 
-struct DomInput {
+struct DomInput final : UiElementListeners {
     DomEventListeners<PlatformMouseEvent> pointer;
     DomEventListeners<PlatformKeyboardEvent> keyboard;
     DomEventListeners<PlatformCustomEvent> custom;
@@ -282,7 +313,6 @@ struct DomInput {
     std::vector<DomEventTarget> hover_path;
     // The mouse can cross a boundary without moving when a box changes under it.
     std::optional<PlatformMouseEvent> hover_mouse;
-    UiElementHandle hover_element{};
     std::vector<DomEventTarget> pressed_path;
     std::optional<UiElementHandle> scrollbar_press;
     std::shared_ptr<DomPointerCaptures> pointer_captures = std::make_shared<DomPointerCaptures>();
@@ -303,23 +333,38 @@ struct DomInput {
     std::shared_ptr<std::atomic<bool>> drag_acceptance;
     double drag_x = 0, drag_y = 0;
 
-#if BBLITE_WORKERS
     void gc_trace(const js::TraceVisitor& visitor) const {
-        pointer.gc_trace(visitor);
-        keyboard.gc_trace(visitor);
-        custom.gc_trace(visitor);
-        transition.gc_trace(visitor);
-        drag.gc_trace(visitor);
-        storage.gc_trace(visitor);
-        gamepad.gc_trace(visitor);
-        touch.gc_trace(visitor);
+        each_registry(*this, [&](const auto& listeners) { listeners.gc_trace(visitor); });
     }
-#endif
+    void trace_element(std::uint32_t slot, const js::TraceVisitor& visitor) const override {
+        each_registry(*this,
+                      [&](const auto& listeners) { listeners.trace_element(slot, visitor); });
+    }
+    void forget_element(std::uint32_t slot) override {
+        each_registry(*this, [&](auto& listeners) { listeners.forget_element(slot); });
+        if (pointer_elements.erase(slot))
+            ++revision;
+    }
+
+private:
+    template <typename Self, typename Visit>
+    static void each_registry(Self& self, const Visit& visit) {
+        visit(self.pointer);
+        visit(self.keyboard);
+        visit(self.custom);
+        visit(self.transition);
+        visit(self.drag);
+        visit(self.storage);
+        visit(self.gamepad);
+        visit(self.touch);
+    }
 };
 
 inline DomInput& dom_input(Engine& engine) {
-    if (!engine.dom_input)
+    if (!engine.dom_input) {
         engine.dom_input = js::make_gc_shared<DomInput>();
+        engine.element_listeners = engine.dom_input.get();
+    }
     return *engine.dom_input;
 }
 
@@ -511,7 +556,8 @@ template <typename Event>
     if (path.empty())
         throw std::logic_error("DOM events require a target.");
     payload.default_prevented = payload.default_prevented.detached();
-    payload.dom = new_dom_event_state();
+    // A display prepares events too: their state belongs to no realm's collector.
+    payload.dom = stamped_event_state(std::make_shared<DomEventState>());
     payload.dom->type = std::move(type);
     payload.dom->target = path.front();
     payload.dom->path = std::move(path);
@@ -599,6 +645,30 @@ inline void dom_pointer_dispatched(DomPointerCaptures& captures, const PlatformM
 /** One physical input transaction. Only native payloads cross threads. The
  * display checks completion between frames, so callbacks can request layout
  * without deadlocking behind a synchronous input acknowledgement. */
+/**
+ * The state a prepared event has while the program sees it. The display that
+ * prepared it shares the prepared one, and could end there the lease an event
+ * the program keeps holds: the program gets a state of its own.
+ */
+class ProgramEventState {
+public:
+    explicit ProgramEventState(std::shared_ptr<DomEventState>& dom)
+        : dom_(dom),
+          prepared_(dom ? std::exchange(dom, js::make_gc_shared<DomEventState>(*dom)) : nullptr) {}
+    ProgramEventState(const ProgramEventState&) = delete;
+    ProgramEventState& operator=(const ProgramEventState&) = delete;
+    ~ProgramEventState() {
+        if (prepared_) {
+            prepared_->default_prevented = dom_->default_prevented;
+            dom_ = std::move(prepared_);
+        }
+    }
+
+private:
+    std::shared_ptr<DomEventState>& dom_;
+    std::shared_ptr<DomEventState> prepared_;
+};
+
 struct DomEventBatch {
 private:
     struct Dispatched {
@@ -648,8 +718,9 @@ public:
                 continue;
             }
             std::visit(
-                [&](const auto& event) {
+                [&](auto& event) {
                     if (engine.dom_input) {
+                        const ProgramEventState program_state(event.dom);
                         using PayloadType = std::decay_t<decltype(event)>;
                         if constexpr (std::is_same_v<PayloadType, PlatformMouseEvent>) {
                             const auto& type = event.dom->type;
@@ -722,6 +793,8 @@ inline Engine& dom_target_owner(DomEventTargetValue value) {
 
 /** Weak collections distinguish targets without extending their document's lifetime. */
 inline js::WeakIdentity dom_target_weak_identity(DomEventTargetValue value) {
+    if (value.element)
+        return value.element;
     auto& engine = dom_target_owner(value);
     return engine.dom_targets.identities.at(dom_target_identity_key(value.target));
 }
@@ -735,7 +808,7 @@ template <> struct JsonNativeBox<DomEventTargetValue> final : JsonNativeObject {
     bbl::js::Array<std::string> own_keys() const override { return {}; }
     const std::type_info& type() const override { return typeid(DomEventTargetValue); }
     const void* identity() const override { return dom_target_weak_identity(value).lock().get(); }
-    void gc_trace(const TraceVisitor&) const override {}
+    void gc_trace(const TraceVisitor& visitor) const override { visitor(value); }
 };
 
 [[nodiscard]] inline JsonValue json_value(const DomEventTargetValue& value) {
@@ -799,20 +872,16 @@ template <typename Event>
 }
 
 /** The retained element a target names, invalid for Document, Window and text targets. */
-inline UiElementHandle dom_target_retained_element(DomEventTargetValue value) {
+inline UiElementRef dom_target_retained_element(const DomEventTargetValue& value) {
     const auto& engine = dom_target_owner(value);
-    const auto element = value.target.kind == DomEventTargetKind::Element
-                             ? ui_element_handle_at(engine, value.target.element)
-                         : value.target.kind == DomEventTargetKind::Canvas ? engine.primary_canvas
-                                                                           : UiElementHandle{};
-    const auto* record = handle_find(engine.ui_elements, element);
-    if (!record || record->retired)
-        return {};
-    const auto& tag = record->tag;
-    return tag.empty() || tag.front() == '#' ? UiElementHandle{} : element;
+    auto element = dom_target_node(engine, value);
+    if (element.value == invalid_handle)
+        return element;
+    const auto& tag = handle_at(engine.ui_elements, element).tag;
+    return tag.empty() || tag.front() == '#' ? UiElementRef{} : element;
 }
 
-inline UiElementHandle dom_target_element(DomEventTargetValue value) {
+inline UiElementRef dom_target_element(const DomEventTargetValue& value) {
     const auto element = dom_target_retained_element(value);
     if (element.value == invalid_handle)
         throw std::runtime_error("The event target is not an Element of its owning document.");
@@ -885,8 +954,7 @@ inline bool dom_target_is_connected(DomEventTargetValue value) {
 inline bool dom_target_is_node(DomEventTargetValue value) {
     if (value.target.kind != DomEventTargetKind::Element)
         return value.target.kind != DomEventTargetKind::Window;
-    return ui_element_handle_at(dom_target_owner(value), value.target.element).value !=
-           invalid_handle;
+    return dom_target_node(dom_target_owner(value), value).value != invalid_handle;
 }
 
 inline bool dom_target_is_node(const js::Nullable<DomEventTargetValue>& value) {
@@ -907,7 +975,7 @@ inline std::vector<DomEventTarget> dom_ui_path(const Engine& engine, UiElementHa
     bool attached_to_root = false;
     while (target.value != invalid_handle) {
         const auto& record = handle_at(engine.ui_elements, target);
-        path.push_back(DomEventTarget::node(target.value));
+        path.push_back(DomEventTarget::node(target));
         attached_to_root = record.attached_to_root;
         target = ui_tree_parent(record);
     }
@@ -927,8 +995,8 @@ inline bool dom_capture_target_connected(const Engine& engine, DomEventTarget ta
         return true;
     if (target.kind != DomEventTargetKind::Element)
         return false;
-    const auto element = ui_element_handle_at(engine, target.element);
-    return element.value != invalid_handle && ui_is_connected(engine, element);
+    return dom_target_current(engine, target) &&
+           ui_is_connected(engine, {target.element, target.generation});
 }
 
 /** The event path of a pointer capture target, or the Document's once it left the tree. */
@@ -937,7 +1005,7 @@ inline std::vector<DomEventTarget> dom_capture_path(const Engine& engine, DomEve
         return dom_canvas_path();
     if (!dom_capture_target_connected(engine, target))
         return {DomEventTarget::document(), DomEventTarget::window()};
-    return dom_ui_path(engine, ui_element_handle_at(engine, target.element));
+    return dom_ui_path(engine, {target.element, target.generation});
 }
 
 namespace detail {
@@ -1144,7 +1212,6 @@ inline void remember_dom_mouse(Engine& engine, const PlatformMouseEvent& payload
     auto& mouse = input.hover_mouse.emplace(payload);
     mouse.button = -1;
     mouse.movement_x = mouse.movement_y = 0;
-    input.hover_element = dom_hover_element(engine, path);
 }
 
 /** Re-hit a stationary mouse against completed layout. No move or activation
@@ -1162,13 +1229,13 @@ inline void refresh_dom_mouse_hover(Engine& engine) {
     auto& previous = input.hover_path;
     if (previous.front().kind == DomEventTargetKind::Element) {
         // Never send an exit to the new occupant of a retired slot.
-        if (input.hover_element != dom_hover_element(engine, previous))
+        if (!dom_target_current(engine, previous.front()))
             previous.clear();
         else if (!path.empty() && previous.front() == path.front()) {
             previous = std::move(path);
             return;
-        } else if (input.hover_element.value != invalid_handle)
-            previous = dom_ui_path(engine, input.hover_element);
+        } else
+            previous = dom_ui_path(engine, dom_hover_element(engine, previous));
     }
     if (previous == path)
         return;
@@ -1176,7 +1243,6 @@ inline void refresh_dom_mouse_hover(Engine& engine) {
     for (auto events : {DomBoundaryEvents::Pointer, DomBoundaryEvents::Mouse})
         append_dom_pointer_boundary(*batch, mouse, previous, path, events);
     previous = std::move(path);
-    input.hover_element = dom_hover_element(engine, previous);
     dispatch_dom_batch(engine, batch);
 }
 
@@ -1209,7 +1275,7 @@ inline std::shared_ptr<DomEventBatch> dom_pointer_input(Engine& engine, DomPoint
         const auto owner = *input.scrollbar_press;
         input.scrollbar_press.reset();
         if (owner.value != invalid_handle && owner == ui_element_handle_at(engine, owner.value))
-            target = dom_capture_path(engine, DomEventTarget::node(owner.value));
+            target = dom_capture_path(engine, DomEventTarget::node(owner));
         else {
             // A retired owner cannot transfer the release to a replacement in its slot.
             input.hover_path.clear();
