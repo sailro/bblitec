@@ -1,3 +1,4 @@
+import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -8,6 +9,7 @@ import {
 import {
     collectionBinding,
     type PinnedBinding,
+    type PinnedRecordShape,
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import { soleBindingName } from "../compiler/syntax.js";
@@ -223,6 +225,170 @@ ${body("setHierarchyInstanceMatrix")}
 }
 void remove_hierarchy_pool_instance(Engine& engine, HierarchyInstancePoolRecord& pool, double index) {
 ${body("removeHierarchyInstance")}
+}
+`;
+}
+
+/**
+ * `createHierarchyInstancePool`, lowered from its pinned body. The imported
+ * root's record already holds the meshes `collectMeshes` walks to, in the same
+ * order, so the walk is its list.
+ */
+export function lowerHierarchyInstancePoolFactory(
+    context: LoweringContext,
+): string {
+    const { file, declaration } = context.functionDeclaration(
+        modulePath,
+        "createHierarchyInstancePool",
+    );
+    const member = (
+        name: string,
+        field: string,
+        type: PinnedBinding["type"],
+    ): PinnedRecordShape["members"][number] => ({
+        name,
+        read: (owner) => new Map([["", { cpp: `${owner}.${field}`, type }]]),
+        store: (value) => value,
+    });
+    const bindingShape: PinnedRecordShape = {
+        cpp: "HierarchyInstancePoolBinding",
+        members: [
+            member("mesh", "mesh", "opaque"),
+            member("matrices", "matrices", "f32"),
+            member("_meshWorld", "mesh_world", "f32"),
+            member("_meshWorldInverse", "mesh_world_inverse", "f32"),
+        ],
+    };
+    const meshElement = (name: string): Map<string, PinnedBinding> => {
+        const record = recordAt("engine.meshes", name);
+        return new Map<string, PinnedBinding>([
+            [name, { cpp: name, type: "opaque" }],
+            [`${name}.name`, { cpp: `${record}.name`, type: "string" }],
+            [
+                `${name}.thinInstances`,
+                {
+                    cpp: `${record}.thin_instances`,
+                    type: "opaque",
+                    absentCpp: `!${record}.thin_instances`,
+                },
+            ],
+            [
+                `${name}.worldMatrix`,
+                {
+                    cpp: `upstream::mesh_world_matrix(engine, ${record})`,
+                    type: "f32",
+                },
+            ],
+        ]);
+    };
+    const poolFields = new Map([
+        ["root", "root"],
+        ["capacity", "capacity"],
+        ["meshes", "meshes"],
+        ["count", "count"],
+        ["_bindings", "bindings"],
+    ]);
+    const body = lowerPinnedBody(file, declaration.body!.statements, {
+        bindings: new Map<string, PinnedBinding>([
+            ["root", { cpp: "root", type: "opaque" }],
+            ["capacity", { cpp: "capacity", type: "scalar" }],
+        ]),
+        recordTypes: new Map([["HierarchyInstancePoolBinding", bindingShape]]),
+        nullableMatrixCalls: new Set(["invertMat4"]),
+        matrixCalls: new Set(["copyMat4"]),
+        calls: new Map<string, (args: readonly string[]) => string>([
+            ["Number.isInteger", (args) => `js::number_is_integer(${args[0]})`],
+            // A copy of the matrix is its value here.
+            ["copyMat4", (args) => args[0]!],
+            ["invertMat4", (args) => `mat4_invert(${args[0]})`],
+            [
+                "setThinInstances",
+                (args) => `set_thin_instances(engine, ${args.join(", ")})`,
+            ],
+            [
+                "setThinInstanceCount",
+                (args) => `set_thin_instance_count(engine, ${args.join(", ")})`,
+            ],
+        ]),
+        statement: (statement, lowerer, indent) => {
+            if (
+                ts.isExpressionStatement(statement) &&
+                context.expressionMatchesShape(
+                    statement.expression,
+                    "collectMeshes(root, meshes)",
+                )
+            )
+                return [];
+            if (ts.isReturnStatement(statement)) {
+                const pool = statement.expression;
+                if (!pool || !ts.isObjectLiteralExpression(pool))
+                    return context.contractError(
+                        statement,
+                        "Expected createHierarchyInstancePool to return its pool literal.",
+                    );
+                const lines = [`${indent}HierarchyInstancePoolRecord pool;`];
+                for (const property of pool.properties) {
+                    const name = property.name?.getText(file) ?? "";
+                    const value = ts.isShorthandPropertyAssignment(property)
+                        ? property.name
+                        : ts.isPropertyAssignment(property)
+                          ? property.initializer
+                          : undefined;
+                    const field = poolFields.get(name);
+                    if (value && field)
+                        lines.push(
+                            `${indent}pool.${field} = ${lowerer.expression(value)};`,
+                        );
+                    // The record's scratch matrix is zeroed storage of its own.
+                    else if (
+                        name !== "_scratch" ||
+                        !value ||
+                        !context.expressionMatchesShape(value, "new F32(16)")
+                    )
+                        context.contractError(
+                            property,
+                            `Unsupported hierarchy instance pool member '${name}'.`,
+                        );
+                }
+                return [...lines, `${indent}return pool;`];
+            }
+            if (!ts.isVariableStatement(statement)) return undefined;
+            const declared = statement.declarationList.declarations[0]!;
+            if (!ts.isIdentifier(declared.name) || !declared.initializer)
+                return undefined;
+            if (declared.name.text === "meshes") {
+                lowerer.bindLocal(declared.name, {
+                    ...collectionBinding("meshes", meshElement),
+                });
+                lowerer.bindPorts(
+                    [["meshes.length", { cpp: "meshes.size()", type: "scalar" }]],
+                    declaration.body!,
+                );
+                return [
+                    `${indent}const std::vector<MeshHandle> meshes = ${recordAt("engine.assets", "root")}.meshes;`,
+                ];
+            }
+            const storage = declared.initializer;
+            if (
+                ts.isNewExpression(storage) &&
+                ts.isIdentifier(storage.expression) &&
+                storage.expression.text === "F32" &&
+                storage.arguments?.length === 1
+            ) {
+                // The pool and the mesh's thin instances share this array.
+                const name = declared.name.text;
+                const size = lowerer.expression(storage.arguments[0]!);
+                lowerer.bindLocal(declared.name, { cpp: name, type: "f32" });
+                return [
+                    `${indent}const js::F32Array ${name} = js::f32_array_sized(${size});`,
+                ];
+            }
+            return undefined;
+        },
+    });
+    return `// ${context.provenance(modulePath, "createHierarchyInstancePool")}
+HierarchyInstancePoolRecord build_hierarchy_instance_pool(Engine& engine, AssetHandle root, double capacity) {
+${body}
 }
 `;
 }

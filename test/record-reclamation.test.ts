@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
+import { lowerThinInstanceOwnership } from "../src/lowering/thin-instance-lowerer.js";
 import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
 import { renderTaskRemovalHeader } from "../src/lowering/render-task-removal.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
@@ -135,6 +136,7 @@ test(
             "void erase_first_mesh(",
             "void clear_mesh_parent(",
             "bool remove_mesh_from_scene_tasks(",
+            "MeshRecord mesh_record_clone(",
             "void remove_from_scene(Scene& scene, MeshHandle",
         ];
         runCheck(
@@ -143,7 +145,8 @@ test(
 #include <bblite/js_data.hpp>
 #include <cassert>
 #include <cstdio>
-namespace bbl { ${lowerMeshMaterialSetter(new LoweringContext())}
+namespace bbl { ${lowerThinInstanceOwnership(new LoweringContext())}
+${lowerMeshMaterialSetter(new LoweringContext())}
 ${cppFunction(renderTaskRemovalHeader(new LoweringContext()), "inline void remove_mesh_from_render_task(")}
 ${functions.map((signature) => cppFunction(core, signature)).join("\n")} }
 int main() {
@@ -189,6 +192,17 @@ int main() {
     assert(bbl::handle_at(engine.meshes, parent).retired);
     assert(bbl::handle_at(engine.meshes, follower).parent == parent);
     assert(engine.free_mesh_slots.size() == 1 && engine.free_mesh_slots[0] == child.value);
+    // A disposed mesh enters no scene and gives no clone: the pin's own
+    // refusals, before either touches the scene or an owner count.
+    const auto refusal = [](auto&& action) -> std::string {
+        try { action(); } catch (const std::runtime_error& error) { return error.what(); }
+        return {};
+    };
+    bbl::handle_at(engine.meshes, parent).name = "gone";
+    assert(refusal([&] { bbl::add_to_scene(scene, parent); }) == "#916");
+    assert(scene.meshes.size() == 1);
+    assert(refusal([&] { (void)bbl::mesh_record_clone(engine, parent); }) ==
+           "Mesh \\"gone\\" cannot be cloned: it was disposed when it left its last scene.");
     bbl::remove_from_scene(scene, follower);
     assert(engine.free_mesh_slots.size() == 3);
     std::puts("mesh-removal-pruning: ok");

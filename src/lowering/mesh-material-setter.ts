@@ -71,6 +71,20 @@ export function lowerMeshMaterialSetter(
         ...(meshOpacity
             ? []
             : ([["_materialValidator", absentBinding("null")]] as const)),
+        [
+            "mesh._disposed",
+            {
+                cpp: `${recordAt("engine.meshes", "mesh")}.retired`,
+                type: "bool",
+            },
+        ],
+        [
+            "mesh.name",
+            {
+                cpp: `${recordAt("engine.meshes", "mesh")}.name`,
+                type: "string",
+            },
+        ],
         ["v", { cpp: "material.value", type: "scalar" }],
         [
             "_mat",
@@ -247,17 +261,6 @@ export function lowerMeshMaterialSetter(
         module,
         "registerMeshScene",
     ).declaration;
-    const guard = register.body!.statements[0];
-    if (!guard || !ts.isIfStatement(guard))
-        context.contractError(
-            register,
-            "Expected disposed mesh validation before subscription.",
-        );
-    context.assertExpressionShape(
-        guard.expression,
-        "mesh._disposed",
-        "Mesh registration disposal guard",
-    );
     const unregister = context.functionDeclaration(
         module,
         "unregisterMeshScene",
@@ -274,9 +277,8 @@ void erase_mesh_material_scene(MeshMaterialSceneOwners& owners, const std::share
 }
 // ${context.provenance(module, "registerMeshScene")}
 void register_mesh_material_scene(Scene& scene, MeshHandle mesh) {
-    // add_to_scene has validated the native handle and disposed state.
     Engine& engine = *scene.engine;
-${body(register, register.body!.statements.slice(1))}
+${body(register, register.body!.statements)}
 }
 // ${context.provenance(module, "unregisterMeshScene")}
 bool unregister_mesh_material_scene(Scene& scene, MeshHandle mesh) {

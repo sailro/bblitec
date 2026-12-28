@@ -1,5 +1,9 @@
 import { lowerSceneBeforeRenderDispatch } from "./camera-control-attachment.js";
-import { lowerHierarchyInstanceOperations } from "./hierarchy-instance-lowerer.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import {
+    lowerHierarchyInstanceOperations,
+    lowerHierarchyInstancePoolFactory,
+} from "./hierarchy-instance-lowerer.js";
 import { renderingContextKind } from "./rendering-context-kind.js";
 import {
     assertOverlayComposition,
@@ -13,7 +17,10 @@ import {
     sceneNodeTransformsSource,
     sceneNodeTraversalSource,
 } from "./scene-node-transforms.js";
-import { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
+import {
+    type PinnedBinding,
+    PinnedNumericLowerer,
+} from "./pinned-numeric-lowerer.js";
 import { lowerAssetSceneAttachment } from "./asset-scene-attachment.js";
 import { lowerMeshMaterialSetter } from "./mesh-material-setter.js";
 import { lowerMeshGpuDisposal } from "./mesh-gpu-disposal.js";
@@ -1504,61 +1511,17 @@ std::array<float, 16> hierarchy_instance_matrix(
 }
 
 ${lowerHierarchyInstanceOperations(this.context)}
-
+${lowerHierarchyInstancePoolFactory(this.context)}
 } // namespace
 
-// src/mesh/hierarchy-instance-pool.ts, preserving its fixed-capacity
-// per-descendant pools and meshWorld^-1 * rootMatrix * meshWorld expansion.
 HierarchyInstancePoolHandle create_hierarchy_instance_pool(
     Engine& engine,
-    AssetHandle root_handle,
-    double capacity_value) {
-    if (
-        !std::isfinite(capacity_value) || capacity_value < 0.0 ||
-        std::floor(capacity_value) != capacity_value ||
-        capacity_value > static_cast<double>(
-            std::numeric_limits<std::uint32_t>::max())) {
-        throw std::runtime_error(
-            "createHierarchyInstancePool capacity must be a non-negative integer");
-    }
-    if (root_handle.value >= engine.assets.size()) {
-        throw std::runtime_error("Invalid imported root handle.");
-    }
-    HierarchyInstancePoolRecord pool;
-    pool.root = root_handle;
-    pool.capacity = capacity_value;
-    pool.meshes = ${recordAt("engine.assets", "root_handle")}.meshes;
-    if (pool.meshes.empty()) {
-        throw std::runtime_error(
-            "createHierarchyInstancePool requires at least one mesh in the source hierarchy");
-    }
-    pool.bindings.reserve(pool.meshes.size());
-    for (const MeshHandle handle : pool.meshes) {
-        MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-        if (mesh.thin_instances) {
-            throw std::runtime_error(
-                "createHierarchyInstancePool source mesh already has thin instances");
-        }
-        // The pin snapshots mesh.worldMatrix, including edits to the imported
-        // root: the instance conjugation uses the same world as the draw.
-        const std::array<float, 16> mesh_world =
-            upstream::mesh_world_matrix(engine, mesh);
-        const std::optional<std::array<float, 16>> inverse =
-            mat4_invert(mesh_world);
-        if (!inverse) {
-            throw std::runtime_error(
-                "createHierarchyInstancePool requires an invertible world matrix");
-        }
-        js::F32Array matrices = js::f32_array_sized(pool.capacity * 16.0);
-        set_thin_instances(engine, handle, matrices, pool.capacity);
-        set_thin_instance_count(engine, handle, 0.0);
-        pool.bindings.push_back(HierarchyInstancePoolBinding{
-            handle, matrices, mesh_world, *inverse});
-    }
-    const HierarchyInstancePoolHandle handle{
-        static_cast<std::uint32_t>(engine.hierarchy_instance_pools.size())};
-    engine.hierarchy_instance_pools.push_back(std::move(pool));
-    return handle;
+    AssetHandle root,
+    double capacity) {
+    engine.hierarchy_instance_pools.push_back(
+        build_hierarchy_instance_pool(engine, root, capacity));
+    return HierarchyInstancePoolHandle{
+        static_cast<std::uint32_t>(engine.hierarchy_instance_pools.size() - 1)};
 }
 
 void set_hierarchy_instance_count(Engine& engine, HierarchyInstancePoolHandle handle, double count) {
@@ -1673,30 +1636,16 @@ js::NumericArrayView scene_node_world_matrix_view(Engine& engine, const SceneNod
     }, node);
 }
 
-js::Array<double> mesh_bound_min_array(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    Vec3 bounds{};
-    if (record.geometry < engine.geometries.size()) {
-        bounds = engine.geometries[record.geometry].bounds_min;
-    }
-    Vec3 maximum{};
-    apply_mesh_bound_overrides(record, bounds, maximum);
-    return {bounds.x, bounds.y, bounds.z};
+js::Nullable<js::Array<double>> mesh_bound_min_array(const Engine& engine, MeshHandle mesh) {
+    const auto bound = mesh_local_bounds(engine, ${recordAt("engine.meshes", "mesh")}).minimum;
+    if (!bound) return {};
+    return js::Array<double>{bound->x, bound->y, bound->z};
 }
 
-js::Array<double> mesh_bound_max_array(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    Vec3 bounds{};
-    if (record.geometry < engine.geometries.size()) {
-        bounds = engine.geometries[record.geometry].bounds_max;
-    }
-    Vec3 minimum{};
-    apply_mesh_bound_overrides(record, minimum, bounds);
-    return {bounds.x, bounds.y, bounds.z};
+js::Nullable<js::Array<double>> mesh_bound_max_array(const Engine& engine, MeshHandle mesh) {
+    const auto bound = mesh_local_bounds(engine, ${recordAt("engine.meshes", "mesh")}).maximum;
+    if (!bound) return {};
+    return js::Array<double>{bound->x, bound->y, bound->z};
 }
 `
             : "";
@@ -1877,25 +1826,6 @@ Scene create_scene_context(Surface& surface) {
     private meshMembershipSource(options: SceneCoreOptions): string {
         return `void add_to_scene(Scene& scene, MeshHandle mesh) {
     require_scene_engine(scene);
-    if (mesh.value >= scene.engine->meshes.size()) {
-        throw std::runtime_error(
-            "Invalid mesh handle " + std::to_string(mesh.value) +
-            " for " + std::to_string(scene.engine->meshes.size()) +
-            " meshes.");
-    }
-    if (!mesh_handle_current(*scene.engine, mesh)) {
-        throw std::runtime_error(
-            "Mesh handle " + std::to_string(mesh.value) +
-            " names a mesh that was removed from the scene and whose slot "
-            "another mesh now holds; re-adding a removed mesh is outside the "
-            "reached subset.");
-    }
-    if (${recordAt("scene.engine->meshes", "mesh")}.retired) {
-        throw std::runtime_error(
-            "Mesh '" + ${recordAt("scene.engine->meshes", "mesh")}.name +
-            "' was removed from the scene and its geometry reclaimed; "
-            "re-adding a removed mesh is outside the reached subset.");
-    }
     register_mesh_material_scene(scene, mesh);
     scene.meshes.push_back(mesh);
     // A mesh without a material publishes no output: its membership is what moves the plan.
@@ -2084,6 +2014,49 @@ namespace {
 `;
     }
 
+    /**
+     * What cloneMeshNode does to every mesh it copies: its refusal of a
+     * disposed one, the `{ ...mesh }` spread under the clone's name, and the
+     * `retain` of each shared resource, whose native owner counts are the
+     * geometry's and the thin-instance pool's.
+     */
+    private meshRecordCloneSource(cloneSuffix: string): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            "src/scene/transform-node.ts",
+            "cloneMeshNode",
+        );
+        const refusals = declaration.body!.statements.filter(
+            (statement) =>
+                ts.isIfStatement(statement) &&
+                this.context.expressionMatchesShape(
+                    statement.expression,
+                    "mesh._disposed",
+                ),
+        );
+        if (refusals.length !== 1)
+            this.context.contractError(
+                declaration,
+                "Expected cloneMeshNode to refuse a disposed mesh once.",
+            );
+        return `MeshRecord mesh_record_clone(Engine& engine, MeshHandle mesh) {
+    MeshRecord record = ${recordAt("engine.meshes", "mesh")};
+${lowerPinnedBody(file, refusals, {
+    bindings: new Map<string, PinnedBinding>([
+        ["mesh._disposed", { cpp: "record.retired", type: "bool" }],
+        ["mesh.name", { cpp: "record.name", type: "string" }],
+    ]),
+    calls: new Map(),
+})}
+    if (record.geometry < engine.geometries.size()) {
+        ++engine.geometries[record.geometry].owners;
+    }
+    if (record.thin_instances) retain_thin_instance_pool(record.thin_instances);
+    record.name += "${cloneSuffix}";
+    return record;
+}
+`;
+    }
+
     private assetCloneSource(
         cloneSuffix: string,
         nodeHierarchy: boolean,
@@ -2095,6 +2068,7 @@ namespace {
     return engine.assets[asset];
 }
 
+${this.meshRecordCloneSource(cloneSuffix)}
 }  // namespace
 
 /**
@@ -2127,23 +2101,8 @@ AssetHandle clone_asset_root(Engine& engine, AssetHandle asset) {
     clone.clone_mesh_animation = clone_animation;
     clone.meshes.reserve(source_meshes.size());
     for (const MeshHandle source_mesh : source_meshes) {
-        if (source_mesh.value >= engine.meshes.size()) {
-            throw std::runtime_error("Invalid mesh handle in imported root.");
-        }
-        MeshRecord record = ${recordAt("engine.meshes", "source_mesh")};
-        if (record.retired) {
-            throw std::runtime_error(
-                "Mesh '" + record.name +
-                "' cannot be cloned: it was disposed when it left its last "
-                "scene.");
-        }
-        if (record.geometry < engine.geometries.size()) {
-            ++engine.geometries[record.geometry].owners;
-        }
-        if (record.thin_instances) retain_thin_instance_pool(record.thin_instances);
-        record.name += "${cloneSuffix}";
-        const MeshHandle cloned_mesh =
-            store_mesh_record(engine, std::move(record));
+        const MeshHandle cloned_mesh = store_mesh_record(
+            engine, mesh_record_clone(engine, source_mesh));
         clone.meshes.push_back(cloned_mesh);
         if (clone_animation) {
             clone_animation(source_mesh, cloned_mesh);
@@ -2173,43 +2132,22 @@ AssetHandle clone_asset_root(Engine& engine, AssetHandle asset) {
  * cloneTransformNode's own \`"_gpu" in src\` arm when the cloned node is a
  * mesh rather than an imported root. The record copy is the pin's
  * \`{ ...mesh }\` spread: position, rotation quaternion, scaling, material
- * and every GPU-backed reference travel with it, and the geometry owner
- * count is the native form of the pin's \`retain\`. The clone starts with
+ * and every GPU-backed reference travel with it. The clone starts with
  * no children of its own, exactly as the pin's \`children: []\` does.
  */
 MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh handle.");
-    }
-    if (!mesh_handle_current(engine, mesh)) {
-        throw std::runtime_error(
-            "Mesh handle " + std::to_string(mesh.value) +
-            " cannot be cloned: its mesh was disposed when it left its last "
-            "scene and another mesh now holds its slot.");
-    }
-    if (${recordAt("engine.meshes", "mesh")}.retired) {
-        throw std::runtime_error(
-            "Mesh '" + ${recordAt("engine.meshes", "mesh")}.name +
-            "' cannot be cloned: it was disposed when it left its last "
-            "scene.");
-    }
     if (!${recordAt("engine.meshes", "mesh")}.children.empty()) {
         throw std::runtime_error(
             "Mesh '" + ${recordAt("engine.meshes", "mesh")}.name +
             "' has children; the pin clones a node's children recursively "
             "and no reached scene clones a parented mesh.");
     }
-    MeshRecord record = ${recordAt("engine.meshes", "mesh")};
+    MeshRecord record = mesh_record_clone(engine, mesh);
     // The pin's clone starts a fresh world state with no parent: it keeps
     // the imported mesh's local lanes, its own TRS and its spread fields
     // (the winding mark, the authored sign) but leaves the node hierarchy,
     // root mirror included.
     record.parent_world.reset();
-    if (record.geometry < engine.geometries.size()) {
-        ++engine.geometries[record.geometry].owners;
-    }
-    if (record.thin_instances) retain_thin_instance_pool(record.thin_instances);
-    record.name += "${cloneSuffix}";
     record.parent = {};
     record.transform_parent = {};
     record.light_parent = {};

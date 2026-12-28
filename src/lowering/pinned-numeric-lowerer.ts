@@ -1251,6 +1251,7 @@ export class PinnedNumericLowerer {
         }
         if (ts.isThrowStatement(statement)) {
             const thrown = unwrapExpression(statement.expression);
+            // `throw Error(message)` constructs what `throw new Error(message)` does.
             if (
                 this.caughtSymbol &&
                 ts.isIdentifier(thrown) &&
@@ -1259,7 +1260,7 @@ export class PinnedNumericLowerer {
             )
                 return [`${indent}throw;`];
             if (
-                !ts.isNewExpression(thrown) ||
+                (!ts.isNewExpression(thrown) && !ts.isCallExpression(thrown)) ||
                 !ts.isIdentifier(thrown.expression) ||
                 !["Error", "RangeError", "TypeError"].includes(
                     thrown.expression.text,
