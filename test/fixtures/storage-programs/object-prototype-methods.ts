@@ -32,7 +32,7 @@ const values: unknown[] = [
 for (const value of values) console.log(tag(value));
 console.log(Object.prototype.toString.call([1]), Object.prototype === Object.prototype);
 
-const point: any = new Point();
+const point: unknown = new Point();
 const numbers: number[] = [3, 4];
 const described: Record<string, number> = { shown: 1 };
 Object.defineProperty(described, "hidden", { value: 2, enumerable: false });

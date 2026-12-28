@@ -211,20 +211,21 @@ owners[0]!.addEventListener(
     { once: true },
 );
 // An area held as a value reads and clears its own entries.
-const areas: any[] = [localStorage, sessionStorage];
+const size = (area: Storage): number => area.length;
+const areas: Storage[] = [localStorage, sessionStorage];
 for (const area of areas) {
     area.clear();
     area.setItem("b", "2");
-    area.setItem("a", 1);
-    if (area.length !== 2 || area.getItem("a") !== "1")
+    area.setItem("a", "1");
+    if (size(area) !== 2 || area.getItem("a") !== "1")
         throw new Error("stored area entries");
     const keys = [area.key(0), area.key(1), area.key(2)];
     if (keys.sort().join() !== "a,b," || keys[2] !== null)
         throw new Error("stored area keys " + keys.join());
     area.removeItem("a");
-    if (area.length !== 1) throw new Error("stored area removal");
+    if (size(area) !== 1) throw new Error("stored area removal");
     area.clear();
-    if (area.length !== 0 || area.getItem("b") !== null)
+    if (size(area) !== 0 || area.getItem("b") !== null)
         throw new Error("stored area clear");
 }
 if (areas[0] !== localStorage || areas[0] === areas[1])
