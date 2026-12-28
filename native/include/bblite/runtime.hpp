@@ -6250,12 +6250,6 @@ struct Engine {
     std::uint64_t frame_encoder_id = 0;
     OwnerLifetime lifetime;
     DomTargetState dom_targets;
-    /** One type-erased property table attached to this engine's objects (`engine_object_property`). */
-    struct ObjectPropertyTable {
-        std::shared_ptr<void> storage;
-        void (*erase)(void*, std::uint64_t) = nullptr;
-    };
-    std::unordered_map<const void*, ObjectPropertyTable> object_properties;
     /** The canvas element a realm engine was created on (`ir::remember_engine_canvas`). */
     mutable std::optional<UiElementRef> ir_realm_canvas;
     /** Per-engine tables owned by `ir_engine.hpp` (data sprite atlases, VAT clips, proxy drag dispatchers). */
@@ -6808,36 +6802,6 @@ inline void ensure_canvas_box(Engine& engine) {
     return static_cast<double>(engine.options.height);
 }
 
-/**
- * One property a program adds to engine objects of one kind, a JavaScript own
- * property the pin's type does not declare: the value each object that has it
- * holds, by the object's identity (`engine_object_identity`). An object with
- * no entry has no such property.
- */
-template <typename Value> using EngineObjectProperty = std::unordered_map<std::uint64_t, Value>;
-
-/** The property a generated accessor names by `key`, made empty on first use. */
-template <typename Value>
-EngineObjectProperty<Value>& engine_object_property(Engine& engine, const void* key) {
-    auto& entry = engine.object_properties[key];
-    if (!entry.storage) {
-        entry.storage = std::make_shared<EngineObjectProperty<Value>>();
-        entry.erase = [](void* table, std::uint64_t object) {
-            static_cast<EngineObjectProperty<Value>*>(table)->erase(object);
-        };
-    }
-    return *static_cast<EngineObjectProperty<Value>*>(entry.storage.get());
-}
-
-/** Evicts every dynamic property entry recorded against a retired engine object identity. */
-inline void evict_engine_object_properties(Engine& engine, std::uint64_t object) noexcept {
-    for (auto& [key, entry] : engine.object_properties) {
-        static_cast<void>(key);
-        if (entry.storage && entry.erase)
-            entry.erase(entry.storage.get(), object);
-    }
-}
-
 /** Per-engine table owned by IR runtime helpers; cleared with the engine. */
 template <typename Table> [[nodiscard]] Table& engine_ir_table(Engine& engine) {
     static const int key = 0;
@@ -6847,24 +6811,6 @@ template <typename Table> [[nodiscard]] Table& engine_ir_table(Engine& engine) {
     return *static_cast<Table*>(storage.get());
 }
 
-/** Clears dynamic per-engine property, identity, and IR caches on engine disposal. */
-inline void evict_engine_disposed_state(Engine& engine) {
-    engine.object_properties.clear();
-    engine.dom_targets.clear();
-    engine.mesh_identities.clear();
-    engine.ir_tables.clear();
-    engine.ir_realm_canvas.reset();
-    engine.ensure_canvas_box = {};
-}
-
-/** The value an object holds, or the absent value where it has no such property. */
-template <typename Value>
-[[nodiscard]] Value engine_object_property_value(const EngineObjectProperty<Value>& values,
-                                                 std::uint64_t object) {
-    const auto found = values.find(object);
-    return found == values.end() ? Value{} : found->second;
-}
-
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MaterialHandle material) noexcept {
     return (std::uint64_t{material.generation} << 32) | material.value;
@@ -6872,14 +6818,6 @@ template <typename Value>
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MeshHandle mesh) noexcept {
     return (std::uint64_t{mesh.generation} << 32) | mesh.value;
-}
-[[nodiscard]] inline std::uint64_t
-engine_object_identity(const TransformNodeHandle& node) noexcept {
-    return (std::uint64_t{node.generation} << 32) | node.value;
-}
-/** A reused slot takes the next generation, so the pair names one object. */
-[[nodiscard]] constexpr std::uint64_t engine_object_identity(UiElementHandle element) noexcept {
-    return (std::uint64_t{element.generation} << 32) | element.value;
 }
 
 inline void mark_ui_changed(Engine& engine, bool style_changed = false) {
@@ -7072,13 +7010,12 @@ inline MaterialHandle store_material_record(Engine& engine, MaterialRecord recor
     return MaterialHandle{slot.index, slot.generation};
 }
 
-/** Retires a material record, evicting its dynamic properties and offering its slot for reuse. */
+/** Retires a material record and offers its slot for reuse. */
 inline void retire_material_record(Engine& engine, MaterialHandle handle) {
     MaterialRecord* found = handle_find(engine.materials, handle);
     if (!found || found->retired)
         return;
     const std::uint32_t generation = found->generation;
-    evict_engine_object_properties(engine, engine_object_identity(handle));
     *found = MaterialRecord{};
     found->generation = generation;
     found->retired = true;
@@ -8020,7 +7957,6 @@ inline void reclaim_transform_nodes(Engine& engine) {
         record.children = {};
         record.parented_nodes = {};
         std::string().swap(record.name);
-        evict_engine_object_properties(engine, (std::uint64_t{generation} << 32) | slot);
         if (has_next_generation(generation))
             engine.free_transform_node_slots.push_back(slot);
     }
@@ -8092,7 +8028,6 @@ inline void reclaim_ui_elements(Engine& engine) {
         UiElementRecord* found = handle_find(engine.ui_elements, element);
         if (!found || found->retired)
             continue;
-        evict_engine_object_properties(engine, engine_object_identity(element));
         if (engine.element_listeners)
             engine.element_listeners->forget_element(slot);
         if (engine.ui_element_retired)
@@ -8271,7 +8206,6 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
         const std::uint64_t retired_identity =
             (static_cast<std::uint64_t>(retired.generation) << 32) | slot;
         engine.mesh_identities.erase(retired_identity);
-        evict_engine_object_properties(engine, retired_identity);
         record.generation = retired.generation + 1;
         retired = std::move(record);
         engine.mesh_material_scenes.erase(slot);

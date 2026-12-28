@@ -102,8 +102,10 @@ Executables start with authored live defaults; parity and checks apply the regis
 ## Runtime and memory
 
 - Handles reach engine records only through `bbl::handle_at` (bound and generation checked) or `bbl::handle_find`
-  (null when missing); dynamically churned handle tables (`ui_elements`, `storage_buffers`, `materials`, `render_targets`,
-  `frame_tasks`) recycle generational slots. Resolve again after storage growth.
+  (null when missing). `ui_elements`, `storage_buffers`, `render_targets`, `meshes`, `transform_nodes`, `geometries` and
+  `object_urls` reuse their slots, all but `geometries` under the next generation. `materials` and `frame_tasks` keep
+  every record until the engine ends: the pin disposes neither, and no lease follows their holders. Resolve again after
+  storage growth.
 - RAII owns locals; shared containers and `bbl::js::Ref<T>` keep JS identity.
 - Payloads that can own a traced edge join cycle collection at frame boundaries and teardown; others are reference
   counted. Past 2,048 nodes a frame surveys the heap for 0.25 ms at most (`gc::CycleGraph`); only the nodes the

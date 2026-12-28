@@ -505,16 +505,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_buf_threw);
 
-    // MaterialHandle generational recycling + object_properties eviction.
-    auto props = std::make_shared<std::unordered_map<std::uint64_t, int>>();
-    engine.object_properties[props.get()] = Engine::ObjectPropertyTable{
-        props, [](void* table, std::uint64_t key) {
-            static_cast<std::unordered_map<std::uint64_t, int>*>(table)->erase(key);
-        }};
+    // MaterialHandle generational recycling.
     MaterialHandle first_mat = store_material_record(engine, MaterialRecord{});
-    (*props)[engine_object_identity(first_mat)] = 123;
     retire_material_record(engine, first_mat);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         MaterialHandle h = store_material_record(engine, MaterialRecord{});
         assert(h.value == 0u);
@@ -586,11 +579,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_task_threw);
 
-    // UiElementRecord free-list recycling + property eviction.
+    // UiElementRecord free-list recycling.
     const UiElementRef first_ui = store_ui_element_record(engine, UiElementRecord{});
-    (*props)[engine_object_identity(first_ui)] = 456;
     let_go_of(engine, first_ui);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         const UiElementRef h = store_ui_element_record(engine, UiElementRecord{});
         assert(h.value == 0u);
