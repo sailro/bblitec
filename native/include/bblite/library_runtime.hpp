@@ -614,29 +614,31 @@ pbr_absent_plugins(const PbrMaterial&) {
     return js::realm_scratch<Store>().references;
 }
 
+/** texture-metadata.ts `TextureShape`: a texture's wrapper as the object the pin reads by name. */
+struct TextureShape {
+    std::string kind;
+    js::JsonValue wrapper;
+    js::JsonValue gpu_texture;
+};
+
 /**
- * texture-metadata.ts `hasTextureTransform`: `readTransform`'s fields, each
- * its identity when absent (offsets 0, scales 1, angle 0) and no transform at
- * all when one is not finite (`readTransformNumber`), against the identity
- * `isIdentityTransform` compares with; the pin reads them reflectively off
- * the wrapper. A material slot's texture is a 2D one, which
- * `supportsTransform` admits.
+ * texture-metadata.ts `detectTextureShape` of a material slot's texture:
+ * always a 2D one, whose GPU texture is an uploaded colour image
+ * (`pal::library_texture`) and so names no depth format.
  */
-[[nodiscard]] inline bool texture_has_transform(const std::shared_ptr<Texture2D>& texture) {
-    const std::array<std::pair<const js::Nullable<double>*, double>, 5> fields{{
-        {&texture->u_offset, 0},
-        {&texture->v_offset, 0},
-        {&texture->u_scale, 1},
-        {&texture->v_scale, 1},
-        {&texture->u_ang, 0},
-    }};
-    bool differs = false;
-    for (const auto& [value, identity] : fields) {
-        if (*value && !std::isfinite(**value))
-            return false;
-        differs = differs || (*value && **value != identity);
-    }
-    return differs;
+[[nodiscard]] inline js::Nullable<TextureShape>
+texture_shape(const std::shared_ptr<Texture2D>& texture) {
+    js::JsonValue::Object wrapper;
+    const auto member = [&](const char* name, const js::Nullable<double>& value) {
+        if (value)
+            wrapper.push_back({name, js::JsonValue::from_number(*value)});
+    };
+    member("uOffset", texture->u_offset);
+    member("vOffset", texture->v_offset);
+    member("uScale", texture->u_scale);
+    member("vScale", texture->v_scale);
+    member("uAng", texture->u_ang);
+    return TextureShape{"2d", js::JsonValue::from_object(std::move(wrapper)), {}};
 }
 
 /** A feature flag the pin's material leaves absent until it is set. */

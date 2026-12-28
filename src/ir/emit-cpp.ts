@@ -1329,6 +1329,15 @@ function catchInto(into: string): string[] {
     ];
 }
 
+/** `catchInto` for what a `finally` or an iterator close completes: a terminated realm runs neither. */
+function catchCompletion(into: string): string[] {
+    return [
+        "} catch (const bbl::pal::WorkerTerminated&) {",
+        `${indentUnit}throw;`,
+        ...catchInto(into),
+    ];
+}
+
 /** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
 function engineObjectLabel(kind: EngineObjectKind): string {
     return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
@@ -4250,7 +4259,12 @@ class ProgramEmitter {
                     ([name, accessor]) =>
                         `{${stringLiteral(name)}, ${thunk(accessor.get)}, ${thunk(accessor.set)}}`,
                 )
-                .join(", ")}}, &${this.constructorNames.get(cls)!}_new, {}};`,
+                .join(", ")}}, &${this.constructorNames.get(cls)!}_new, {${[
+                // The program reaches them by name; a dynamic use of one refuses.
+                ...cls.statics.keys(),
+            ]
+                .map((name) => `{${stringLiteral(name)}, nullptr}`)
+                .join(", ")}}};`,
             "",
         ];
     }
@@ -11280,7 +11294,7 @@ class ProgramEmitter {
                                     loop,
                                 ),
                             ),
-                            ...catchInto(pending),
+                            ...catchCompletion(pending),
                         ],
                         (pending) => [
                             `if (${iteration}.open()) {`,
@@ -11672,7 +11686,8 @@ class ProgramEmitter {
      * `try`: a source `catch` binds `bbl::ir::caught`, which lets what is no
      * JavaScript exception through; a `finally` block runs after the guarded
      * part however it ends, then rethrows what it caught or goes on with the
-     * return, break or continue its frame holds.
+     * return, break or continue its frame holds; a terminated realm drops
+     * the activation without it.
      */
     private tryStatement(
         statement: IrStatement & { kind: "try" },
@@ -11687,7 +11702,7 @@ class ProgramEmitter {
             const body = this.block(statement.body, scope);
             if (!statement.handler)
                 return pending
-                    ? ["try {", ...indent(body), ...catchInto(pending)]
+                    ? ["try {", ...indent(body), ...catchCompletion(pending)]
                     : body;
             const thrown = this.temporary();
             const caught = `bbl::ir::caught(${thrown})`;
@@ -11714,7 +11729,11 @@ class ProgramEmitter {
                 `if (${thrown}) {`,
                 ...indent(
                     pending
-                        ? ["try {", ...indent(handler), ...catchInto(pending)]
+                        ? [
+                              "try {",
+                              ...indent(handler),
+                              ...catchCompletion(pending),
+                          ]
                         : handler,
                 ),
                 "}",
@@ -14546,7 +14565,7 @@ class ProgramEmitter {
                         write: (value) =>
                             typed || alternatives
                                 ? `bbl::js::${typed ? "typed_array_write" : "number_index_write"}(${holder.cpp}, ${key}, ${value});`
-                                : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_index(${key})) = ${value};`,
+                                : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_write_index(${key})) = ${value};`,
                         held: elements,
                         absentRead: this.nativeElement(
                             holder.cpp,

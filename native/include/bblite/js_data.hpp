@@ -8,6 +8,7 @@
 #include <bblite/js_accessor.hpp>
 #include <bblite/js_case.hpp>
 #include <bblite/js_realm_state.hpp>
+#include <bblite/teardown.hpp>
 #include <bblite/dom_event_state.hpp>
 
 #if defined(_MSC_VER)
@@ -370,6 +371,14 @@ public:
         return bytes_ ? std::shared_ptr<const void>(bytes_)
                       : std::shared_ptr<const void>(external_owner_);
     }
+    /**
+     * The weak identity every handle of the buffer shares. Its address is inside the owner's
+     * allocation, not at its start, which names a typed array owning the same storage.
+     */
+    [[nodiscard]] std::shared_ptr<const void> shared_identity() const noexcept {
+        const auto owner = shared_owner();
+        return {owner, static_cast<const char*>(owner.get()) + 1};
+    }
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
@@ -409,6 +418,10 @@ public:
             throw std::runtime_error("Borrowed ArrayBuffer identity is not represented.");
         }
         return left.identity() == right.identity();
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(bytes_);
+        visitor.storage(external_owner_);
     }
 
 private:
@@ -454,6 +467,9 @@ private:
     bool shared_ = false;
     template <typename T> friend class TypedArray;
 };
+namespace gc {
+template <> struct Traceable<ArrayBuffer> : std::false_type {};
+} // namespace gc
 
 /** ToIndex: NaN reads 0 and a fraction truncates; a negative or unsafe value is no index. */
 [[nodiscard]] inline std::optional<std::size_t> to_index(double value) {
@@ -506,11 +522,13 @@ public:
         const std::optional<std::size_t> count =
             length ? std::optional<std::size_t>{buffer_view_index(*length)} : std::nullopt;
         if (offset % sizeof(T) != 0 || offset > buffer.byte_length()) {
-            throw std::runtime_error("TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
+            throw NamedError("RangeError",
+                             "TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
         }
         const std::size_t available = buffer.byte_length() - offset;
         if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
-            throw std::runtime_error("TypedArray length is unaligned or exceeds ArrayBuffer.");
+            throw NamedError("RangeError",
+                             "TypedArray length is unaligned or exceeds ArrayBuffer.");
         }
         view_ = std::allocate_shared<BufferView>(
             detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
@@ -544,6 +562,10 @@ public:
     }
     [[nodiscard]] std::shared_ptr<void> shared_identity() const {
         return view_ ? std::shared_ptr<void>(view_) : std::shared_ptr<void>(values_);
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(values_);
+        visitor.storage(view_);
     }
     [[nodiscard]] friend bool operator==(const TypedArray& left, const TypedArray& right) {
         return left.identity() == right.identity();
@@ -616,6 +638,7 @@ private:
         ArrayBuffer buffer;
         std::size_t offset = 0;
         std::size_t length = 0;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(buffer); }
     };
     [[nodiscard]] std::vector<T>& owned() const {
         if (view_) {
@@ -645,6 +668,9 @@ private:
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
 };
+namespace gc {
+template <typename T> struct Traceable<TypedArray<T>> : std::false_type {};
+} // namespace gc
 
 /** A typed array's bytes in place: its owned storage, or its view's range of the buffer. */
 template <typename T>
@@ -1170,7 +1196,7 @@ public:
     U8Array(const ArrayBuffer& buffer, std::size_t byte_offset, std::size_t length)
         : view_(std::make_shared<View>(View{buffer, byte_offset})), length_(length) {
         if (byte_offset > buffer.byte_length() || length > buffer.byte_length() - byte_offset) {
-            throw std::runtime_error("Uint8Array exceeds ArrayBuffer.");
+            throw NamedError("RangeError", "Uint8Array exceeds ArrayBuffer.");
         }
         data_ = view_->buffer.data() + byte_offset;
     }
@@ -1256,7 +1282,7 @@ public:
                       : byte_length) {
         buffer_.require_attached();
         if (offset_ > buffer.byte_length() || length_ > buffer.byte_length() - offset_) {
-            throw std::runtime_error("DataView exceeds ArrayBuffer.");
+            throw NamedError("RangeError", "DataView exceeds ArrayBuffer.");
         }
     }
 
@@ -1361,7 +1387,7 @@ private:
     void require(std::size_t offset, std::size_t width) const {
         const auto length = byte_length();
         if (offset > length || width > length - offset) {
-            throw std::runtime_error("DataView read exceeds buffer.");
+            throw NamedError("RangeError", "DataView read exceeds buffer.");
         }
     }
 
@@ -2129,7 +2155,7 @@ public:
     template <typename Group = std::string>
     [[nodiscard]] Array<Array<Group>> match_all(const std::string& input) const {
         if (!state().global) {
-            throw std::runtime_error("String.matchAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.matchAll requires a global RegExp.");
         }
         Array<Array<Group>> result;
         const auto units = wide(input);
@@ -2172,7 +2198,7 @@ public:
     [[nodiscard]] std::string replace_with(const std::string& input, Callback&& callback,
                                            bool require_global = false) const {
         if (require_global && !state().global)
-            throw std::runtime_error("String.replaceAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.replaceAll requires a global RegExp.");
         // Collect before invoking any callback: callback effects cannot change the match list.
         const auto units = string_code_units(input);
         std::vector<RegExpReplacement> matches;
@@ -3776,7 +3802,7 @@ inline double date_set_utc(const Date& date, DateField first, std::initializer_l
 
 [[nodiscard]] inline std::string date_iso_string(const Date& date) {
     if (!std::isfinite(*date))
-        throw std::runtime_error("Invalid time value");
+        throw NamedError("RangeError", "Invalid time value");
     using namespace date_detail;
     const auto [day, within_day] = day_time(*date);
     const auto civil = civil_from_days(day);
@@ -3844,17 +3870,11 @@ template <typename T> struct Traceable<Set<T>> : Traceable<T> {};
 
 template <typename T> struct GeneratorPromise;
 
-inline thread_local bool discarding_generator = false;
-struct GeneratorDisposal {
-    bool previous = std::exchange(discarding_generator, true);
-    ~GeneratorDisposal() { discarding_generator = previous; }
-};
-
 /** Internal completion bypasses source catch handlers while running finally. */
 struct GeneratorClose : AbruptCompletion {};
 
 template <typename Close> void close_iterator(Close&& close, int exceptions) {
-    if (discarding_generator)
+    if (dropping_activations)
         return;
     if (std::uncaught_exceptions() > exceptions) {
         try {
@@ -4053,7 +4073,7 @@ template <typename T> struct GeneratorFrame {
     }
     void destroy_handle() noexcept {
         if (handle) {
-            const GeneratorDisposal disposing;
+            const ActivationDrop dropping;
             std::exchange(handle, {}).destroy();
         }
     }
@@ -4584,8 +4604,8 @@ private:
 [[nodiscard]] inline int number_fraction_digits(double precision, const char* method) {
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 0 || integer > 100)
-        throw std::range_error(std::string("Number.") + method +
-                               " precision must be between 0 and 100");
+        throw NamedError("RangeError",
+                         std::string("Number.") + method + " precision must be between 0 and 100");
     return static_cast<int>(integer);
 }
 
@@ -4691,7 +4711,7 @@ private:
         return number_to_string(value);
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 1 || integer > 100)
-        throw std::range_error("Number.toPrecision precision must be between 1 and 100");
+        throw NamedError("RangeError", "Number.toPrecision precision must be between 1 and 100");
     const int digits = static_cast<int>(integer);
     const std::string exponential = number_to_exponential(value, digits - 1);
     const auto marker = exponential.find('e');
@@ -4962,9 +4982,8 @@ infinity_at(std::string_view value, std::size_t index) {
 
 /**
  * `Number.prototype.toString(radix)`: the radix as an integer (NaN is 0),
- * checked before anything else; the integer part by repeated division and
- * the fraction by repeated multiplication, to the precision a double
- * carries; radix 10 is the ordinary spelling.
+ * checked before anything else; the shortest fraction that names the number,
+ * as browsers spell it; radix 10 is the ordinary spelling.
  */
 [[nodiscard]] inline std::string number_to_string_radix(double value, double radix_value) {
     const double whole = std::isnan(radix_value) ? 0.0 : std::trunc(radix_value);
@@ -4973,34 +4992,49 @@ infinity_at(std::string_view value, std::size_t index) {
     const int radix = static_cast<int>(whole);
     if (radix == 10 || !std::isfinite(value))
         return number_to_string(value);
-    const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    const bool negative = value < 0.0;
-    double magnitude = std::fabs(value);
-    double integer_part = std::floor(magnitude);
-    double fraction = magnitude - integer_part;
-    std::string result;
-    result.reserve(64);
-    if (negative)
-        result += '-';
-    // The integer digits come out least significant first.
-    const auto integer_begin = static_cast<std::ptrdiff_t>(result.size());
-    if (integer_part == 0.0)
-        result += '0';
-    while (integer_part >= 1.0) {
-        const double remainder = std::fmod(integer_part, static_cast<double>(radix));
-        result += digits[static_cast<int>(remainder)];
-        integer_part = std::floor(integer_part / radix);
-    }
-    std::reverse(result.begin() + integer_begin, result.end());
-    if (fraction > 0.0) {
-        result += '.';
-        for (int count = 0; fraction > 0.0 && count < 52; ++count) {
-            fraction *= radix;
-            const int digit = static_cast<int>(std::floor(fraction));
-            result += digits[digit];
-            fraction -= digit;
+    constexpr std::string_view digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const double magnitude = std::fabs(value);
+    double integer = std::floor(magnitude);
+    double fraction = magnitude - integer;
+    // Half the distance to the next double: digits below it name no other number.
+    double delta = std::max(
+        std::numeric_limits<double>::denorm_min(),
+        0.5 * (std::nextafter(magnitude, std::numeric_limits<double>::infinity()) - magnitude));
+    std::string fraction_digits;
+    while (fraction >= delta) {
+        fraction *= radix;
+        delta *= radix;
+        const int digit = static_cast<int>(fraction);
+        fraction_digits += digits[static_cast<std::size_t>(digit)];
+        fraction -= digit;
+        if ((fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) && fraction + delta > 1.0) {
+            // Rounded up: a last digit that cannot grow carries to the one before.
+            while (!fraction_digits.empty() &&
+                   fraction_digits.back() == digits[static_cast<std::size_t>(radix - 1)])
+                fraction_digits.pop_back();
+            if (fraction_digits.empty())
+                integer += 1.0;
+            else
+                fraction_digits.back() = digits[digits.find(fraction_digits.back()) + 1];
+            break;
         }
     }
+    // The integer digits come out least significant first; those below a double's precision are 0.
+    std::string result;
+    while (integer / radix >= 9007199254740992.0) {
+        integer /= radix;
+        result += '0';
+    }
+    do {
+        const double remainder = std::fmod(integer, static_cast<double>(radix));
+        result += digits[static_cast<std::size_t>(remainder)];
+        integer = (integer - remainder) / radix;
+    } while (integer > 0.0);
+    if (value < 0.0)
+        result += '-';
+    std::reverse(result.begin(), result.end());
+    if (!fraction_digits.empty())
+        result += '.' + fraction_digits;
     return result;
 }
 
@@ -5399,13 +5433,13 @@ string_ends_with(const std::string& value, const std::string& suffix,
 [[nodiscard]] inline std::string string_repeat(const std::string& value, double count) {
     count = std::isnan(count) ? 0.0 : std::trunc(count);
     if (!std::isfinite(count) || count < 0.0)
-        throw std::runtime_error("String.repeat count out of range.");
+        throw NamedError("RangeError", "String.repeat count out of range.");
     if (value.empty() || count == 0.0)
         return {};
     std::string result;
-    const std::size_t maximum_repetitions = result.max_size() / value.size();
-    if (count >= static_cast<double>(maximum_repetitions))
-        throw std::runtime_error("String.repeat result is too large.");
+    // V8's longest string.
+    if (count * string_length(value) > 536870888.0)
+        throw NamedError("RangeError", "Invalid string length");
     const auto repetitions = static_cast<std::size_t>(count);
     result.reserve(value.size() * repetitions);
     for (std::size_t index = 0; index < repetitions; ++index)
@@ -5552,6 +5586,55 @@ template <typename Replacement>
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/**
+ * The number an integer's digits name. Ten digits are exact in every radix
+ * (36^10 < 2^53). Of more, radix 10 and the powers of two round once, to
+ * even; another radix is accumulated in parts of 32 bits, whose rounding is
+ * the one browsers give.
+ */
+[[nodiscard]] inline double digits_value(std::string_view digits, int radix) {
+    if (digits.size() <= 10) {
+        std::uint64_t value = 0;
+        for (const char each : digits)
+            value = value * static_cast<std::uint64_t>(radix) +
+                    static_cast<std::uint64_t>(radix_digit(each));
+        return static_cast<double>(value);
+    }
+    if (radix == 10)
+        return std::strtod(std::string(digits).c_str(), nullptr);
+    if (std::has_single_bit(static_cast<unsigned>(radix))) {
+        // 54 bits, then one that says whether any later one is set.
+        const int width = std::countr_zero(static_cast<unsigned>(radix));
+        std::uint64_t bits = 0;
+        int dropped = 0;
+        bool sticky = false;
+        for (const char each : digits)
+            for (int bit = width - 1; bit >= 0; --bit) {
+                const bool set = ((radix_digit(each) >> bit) & 1) != 0;
+                if ((bits >> 53u) == 0) {
+                    bits = bits * 2 + (set ? 1u : 0u);
+                } else {
+                    dropped += dropped < 4096 ? 1 : 0;
+                    sticky = sticky || set;
+                }
+            }
+        return std::ldexp(static_cast<double>(bits * 2 + (sticky ? 1u : 0u)), dropped - 1);
+    }
+    constexpr std::uint32_t maximum_multiplier = 0xffffffffu / 36u;
+    const auto base = static_cast<std::uint32_t>(radix);
+    double result = 0.0;
+    for (std::size_t index = 0; index < digits.size();) {
+        std::uint32_t part = 0;
+        std::uint32_t multiplier = 1;
+        for (; index < digits.size() && multiplier * base <= maximum_multiplier; ++index) {
+            part = part * base + static_cast<std::uint32_t>(radix_digit(digits[index]));
+            multiplier *= base;
+        }
+        result = result * multiplier + part;
+    }
+    return result;
+}
+
 /** JavaScript parseInt over a string and a validated literal radix. */
 [[nodiscard]] inline double parse_int(const std::string& value, int radix) {
     std::size_t index = trimmed_begin(value);
@@ -5568,19 +5651,13 @@ template <typename Replacement>
         index += 2;
         radix = 16;
     }
-    double parsed = 0.0;
-    bool found_digit = false;
-    while (index < value.size()) {
-        const int digit = radix_digit(value[index]);
-        if (digit < 0 || digit >= radix)
-            break;
-        found_digit = true;
-        parsed = parsed * radix + digit;
+    const std::size_t begin = index;
+    while (index < value.size() && radix_digit(value[index]) >= 0 &&
+           radix_digit(value[index]) < radix)
         ++index;
-    }
-    if (!found_digit) {
+    if (index == begin)
         return std::numeric_limits<double>::quiet_NaN();
-    }
+    const double parsed = digits_value(std::string_view(value).substr(begin, index - begin), radix);
     return negative ? -parsed : parsed;
 }
 
@@ -6233,13 +6310,13 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
     return array_splice_insertions(values, start, count, inserted);
 }
 
-// `new Array<T>(count).fill(value)`.
+/** The length of `Array.from({ length })`: ToLength of `count`, a RangeError past an array's. */
 [[nodiscard]] inline std::size_t array_from_length(double count) {
     if (std::isnan(count) || count <= 0.0)
         return 0;
     count = std::trunc(count);
     if (count > 4294967295.0)
-        throw std::runtime_error("Array.from length out of range.");
+        throw NamedError("RangeError", "Invalid array length");
     return static_cast<std::size_t>(count);
 }
 
@@ -6251,6 +6328,16 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
     // SIZE_MAX sentinel, which every internal range check rejects.
     return index >= 0.0 && index < 18446744073709551616.0 ? static_cast<std::size_t>(index)
                                                           : std::numeric_limits<std::size_t>::max();
+}
+
+/**
+ * The position `array[index] = value` writes, of an index nothing proved. A key that is no
+ * array index names a property, which an array of native elements has no place for: it throws.
+ */
+[[nodiscard]] inline std::size_t array_write_index(double index) {
+    if (const auto position = try_array_index(4294967295u, index)) [[likely]]
+        return *position;
+    throw std::runtime_error("Array index write out of range: " + number_to_string(index) + ".");
 }
 
 // `array.splice(index, 1)` — remove one element and shift the tail down,
@@ -6445,7 +6532,7 @@ inline void number_index_write(std::variant<Containers...>& values, double index
             if constexpr (requires { held.store(std::size_t{}, {}); })
                 typed_array_write(held, index, value);
             else
-                array_index_write(held, array_index(index)) = value;
+                array_index_write(held, array_write_index(index)) = value;
         },
         values);
 }

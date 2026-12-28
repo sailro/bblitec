@@ -221,6 +221,7 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
     ~EventLoop() {
         run_teardown("EventLoop teardown", [this] { discard(); });
+        dropping_activations = dropping_outside_;
     }
 
     std::shared_ptr<Inbox> inbox() const { return inbox_; }
@@ -281,9 +282,12 @@ public:
     /** The realm event loop this thread runs, if any. */
     static EventLoop* current_if_any() { return current_; }
 
+    /** Unwinds a terminated realm's program, whose activations are dropped from here on. */
     void checkpoint() const {
-        if (inbox_->terminated() && !closing_)
+        if (inbox_->terminated() && !closing_) {
+            dropping_activations = true;
             throw WorkerTerminated{};
+        }
     }
     bool aborting() const { return discarding_ || (inbox_->terminated() && !closing_); }
 
@@ -794,7 +798,8 @@ private:
         // suspended activation is released by this realm's owning thread.
         while (!continuations_.empty()) {
             const auto continuation = continuations_.begin()->second;
-            ContinuationScope scope(continuation.context);
+            const ContinuationScope scope(continuation.context);
+            const ActivationDrop dropping;
             continuation.handle.destroy();
         }
         auto cleanups = std::move(cleanups_);
@@ -1068,6 +1073,8 @@ private:
     }
 
     inline static thread_local EventLoop* current_ = nullptr;
+    /** `dropping_activations` where this loop was made, restored with it. */
+    bool dropping_outside_ = dropping_activations;
     std::shared_ptr<Inbox> inbox_;
     std::thread::id owner_;
     Clock::time_point origin_;

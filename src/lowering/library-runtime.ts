@@ -629,14 +629,18 @@ export function libraryRuntimeRecords(
             cpp: "library::Texture2D",
             reference: true,
             native: true,
-            omit: new Map(
-                ["_sampleType", "_uvTransformDisabled", "_recoverySource"].map(
-                    (name) => [
+            omit: new Map([
+                ...["_sampleType", "_recoverySource"].map(
+                    (name): [string, string] => [
                         name,
                         "a material or solid texture a lowered library binds is a sampled colour texture device-lost recovery does not capture",
                     ],
                 ),
-            ),
+                [
+                    "_uvTransformDisabled",
+                    "only createRenderTexture2D sets it, whose texture no material slot takes (stored_texture_data)",
+                ],
+            ]),
             members: members([
                 ["texture", field(record("GPUTexture"))],
                 ["view", field(gpuObject)],
@@ -1028,11 +1032,11 @@ export const libraryRuntimeAdapters: readonly (readonly [
         },
     ],
     [
-        // texture-metadata.ts reads a texture's transform reflectively.
-        "src/texture/texture-metadata.ts#hasTextureTransform",
+        // The wrapper texture-metadata.ts reads its transform from, by name.
+        "src/texture/texture-metadata.ts#detectTextureShape",
         {
-            cpp: (argument) =>
-                `${RUNTIME}::texture_has_transform(${argument(0)})`,
+            cpp: (argument) => `${RUNTIME}::texture_shape(${argument(0)})`,
+            parameters: [record("Texture2D")],
         },
     ],
     [

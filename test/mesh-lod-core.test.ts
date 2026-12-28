@@ -749,3 +749,80 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
     writeFileSync(resolve(directory, "printed.txt"), printed);
     assert.equal(printed, expected);
 });
+
+test("the MeshLoD material reads a texture's transform as the pin does", (t) => {
+    const metadata = "src/texture/texture-metadata.ts";
+    const directory = resolve("artifacts/test-mesh-lod-texture-transform");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "texture-transform",
+        "loader:mesh-lod",
+        MESH_LOD_LIBRARY,
+        [MESH_LOD_LIBRARY.provenance[0]],
+    );
+    for (const name of [
+        "hasTextureTransform",
+        "supportsTransform",
+        "readTransform",
+        "readTransformNumber",
+        "isIdentityTransform",
+    ])
+        assert.match(header, new RegExp(`${metadata}#${name}\\.`));
+    // `uOffset vOffset uScale vScale uAng`, `-` where the wrapper has none.
+    const rows: readonly (readonly (number | undefined)[])[] = [
+        [],
+        [0, 0, 1, 1, 0],
+        [0.5],
+        [undefined, 0.5],
+        [undefined, undefined, 2],
+        [undefined, undefined, undefined, -1],
+        [undefined, undefined, undefined, undefined, 0.1],
+        [undefined, undefined, 0, 0],
+        [NaN],
+        [0.5, Infinity],
+        [undefined, undefined, 2, undefined, -Infinity],
+    ];
+    const transforms = pinned(pinnedModules([metadata]), metadata);
+    const has = transforms.hasTextureTransform as unknown as (
+        texture: object,
+    ) => boolean;
+    const names = ["uOffset", "vOffset", "uScale", "vScale", "uAng"];
+    const expected = rows.map((row) =>
+        has({
+            texture: {},
+            view: {},
+            sampler: {},
+            width: 4,
+            height: 4,
+            ...Object.fromEntries(
+                row.flatMap((value, index) =>
+                    value === undefined ? [] : [[names[index]!, value]],
+                ),
+            ),
+        }),
+    );
+    assert.ok(expected.includes(true) && expected.includes(false));
+    const native = optionalNativeFixtureTools(true);
+    if (!native) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const exe = resolve(directory, "check.exe");
+    runNativeFixtureCompiler(native, [
+        ...includes,
+        resolve("test/fixtures/texture-transform-check.cpp"),
+        `/Fo${directory}/`,
+        `/Fe${exe}`,
+    ]);
+    const printed = runFixtureExecutable(exe, {
+        cwd: directory,
+        args: rows.flatMap((row) =>
+            names.map((_, index) => String(row[index] ?? "-")),
+        ),
+        env: native.environment,
+    });
+    assert.deepEqual(printed.trim().split(/\r?\n/), [
+        ...expected.map((value) => String(value)),
+        "refused",
+    ]);
+});

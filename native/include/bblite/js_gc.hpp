@@ -214,6 +214,11 @@ public:
             trace = trace_value<T>;
         sink_.shared(value, value.get(), trace);
     }
+    /** An edge to storage that owns no managed value: it matters only as a weak entry's key. */
+    template <typename T> void storage(const std::shared_ptr<T>& value) const {
+        if (sink_.follows_unregistered)
+            (*this)(value);
+    }
     template <typename T> void operator()(const std::weak_ptr<T>&) const {}
     template <typename T> void operator()(const std::optional<T>& value) const {
         if (value)

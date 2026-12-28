@@ -42,6 +42,7 @@ import {
     type IrStatement,
     type IrStored,
     isNullishConstant,
+    ITERATOR_FIELD,
     unview,
     fieldsSetAfter,
     getterProperty,
@@ -4657,6 +4658,17 @@ export function solveStorageFlow(
             const read = getterProperty(name);
             if (read !== undefined || IMPLICIT_CALL_FIELDS.has(name))
                 enterHeld(field(layout, name));
+            // It takes the steps of a program's own iterator, and may close it.
+            if (name === ITERATOR_FIELD)
+                rule(field(layout, name), (iterate) => {
+                    if (!isFunction(iterate)) return;
+                    rule(returned(iterate), (iterator) => {
+                        if (!isLayout(iterator)) return;
+                        const held = new FlowNode();
+                        add(held, iterator);
+                        release(held);
+                    });
+                });
             if (read !== undefined && IMPLICIT_CALL_FIELDS.has(read))
                 rule(field(layout, name), (getter) => {
                     if (isFunction(getter)) enterHeld(returned(getter));

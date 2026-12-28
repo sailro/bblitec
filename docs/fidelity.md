@@ -12,11 +12,11 @@ anything not listed here must match it.
 | Asserted element reads | An asserted number-array read past the end yields NaN for numeric consumers, truth tests and equality with a known number; other asserted reads throw (JS yields `undefined`) |
 | Records | Record types one value is stored as share one layout; copies only where unobservable |
 | Class instances as records | A class instance stored as an interface-typed element or field is a view bound to the instance; enumerating the view lists the interface's members |
-| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws; so does an indexed write that leaves a hole in a native array of numbers, strings, booleans, BigInts or containers. `new Array(n)` and a `length` increase fill the new slots of one with 0, `""`, `false`, `0n` or an empty one |
+| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws; so does an indexed write that leaves a hole in a native array of numbers, strings, booleans, BigInts or containers, or whose index is no array index (`xs[1.5] = v`). `new Array(n)` and a `length` increase fill the new slots of one with 0, `""`, `false`, `0n` or an empty one |
 | Strings/ICU | UTF-16 over WTF-8; `Intl.NumberFormat` formats through host ICU/CLDR |
 | Math | `Math.random` is deterministic |
 | Error | `stack` is undefined |
-| Weak collections | Object, array, function, and erased record/callback/DOM keys are weak GC ephemerons; other keys are strong |
+| Weak collections | Object, array, function, and erased record/callback/DOM keys are weak GC ephemerons; other keys are strong. A `WeakRef` holds its target as such a key |
 | Retired meshes | Kept while a child, shadow caster array, physics body or gizmo names them; afterwards access throws "Native handle refers to a retired record" |
 | Promises outside a realm | `await` reads the settlement in place; a pending one ends the activation without catch/finally; a later settlement throws. Where this order would be observable, the program takes a realm. A library operation's effects show only in its result |
 | Erased browser promises | In a realm an `await` of one takes a turn and reads the erased value; one under an erased browser-only guard refuses |

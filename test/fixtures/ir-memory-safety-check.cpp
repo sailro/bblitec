@@ -55,6 +55,72 @@ void check_view_properties() {
     assert(weak.expired());
 }
 
+/** A WeakRef keeps no target alive: an object, a native box, an array or a buffer goes, in a cycle too. */
+void check_weak_references() {
+    const js::RealmScope realm;
+    const auto deref = [](const Value& reference) { return weak_ref_deref(reference); };
+    const auto check = [&](Value target) {
+        const Value reference = make_weak_ref(target);
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference) == target);
+        const Value other = make_weak_ref(target);
+        target = Value();
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference).is<Undefined>());
+        assert(deref(other).is<Undefined>());
+    };
+    check(make_literal());
+    check(Value(Array<Value>{Value(1.0)}));
+    check(typed_value_from<float>(Array<double>{2.0}));
+    check(make_array_buffer(8.0));
+    // The native handles made here are gone before the check.
+    const auto boxed = [](const auto& make) { return box_native(make()); };
+    Value numbers = boxed([] { return js::Array<double>{1.0, 2.0}; });
+    check(std::move(numbers));
+    Value lanes = boxed([] { return js::F32Array(3); });
+    static_cast<void>(get(lanes, "buffer"));
+    check(std::move(lanes));
+    const Value cyclic = [] {
+        const Value object = make_literal();
+        PropertyCache cache;
+        set(object, "self", object, cache);
+        return make_weak_ref(object);
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(cyclic).is<Undefined>());
+    // The reference held by its own target.
+    const Value held = [] {
+        const Value object = make_literal();
+        const Value reference = make_weak_ref(object);
+        PropertyCache cache;
+        set(object, "reference", reference, cache);
+        return reference;
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(held).is<Undefined>());
+}
+
+/** An ArrayBuffer's weak entry is found through each view of it, apart from a typed array's own, and goes with it. */
+void check_buffer_weak_keys() {
+    const js::RealmScope realm;
+    js::WeakIdentity weak;
+    const Value map = make_weak_map();
+    {
+        const js::F32Array numbers(4);
+        const Value typed = box_native(numbers);
+        const Value buffer = get(typed, "buffer");
+        const Value payload = make_literal();
+        weak = payload.get_if<ObjectRef>()->weak_identity();
+        static_cast<void>(weak_map_set(map, weak_key_identity(buffer), payload));
+        assert(weak_map_get(map, weak_key_identity(typed)).is<Undefined>());
+        assert(weak_map_get(map, weak_key_identity(get(box_native(numbers), "buffer"))) == payload);
+        static_cast<void>(js::collect_cycles());
+        assert(!weak.expired());
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(weak.expired());
+}
+
 /** Freezing keeps an object on a shape its like share, which no write cache holds. */
 void check_frozen_shapes() {
     const Shape& shape = Shape::literal({"frozen_a", "frozen_b"});
@@ -783,6 +849,88 @@ void check_cpp7_generators_and_coroutine_teardown() {
     assert(js::gc::registry.nodes.empty());
 }
 
+js::AsyncIterator<double> terminating_async_gen(pal::EventLoop& loop, bool* destroyed) {
+    struct Guard {
+        bool* flag;
+        ~Guard() { *flag = true; }
+    } guard{destroyed};
+    static_cast<void>(co_await js::Promise<double>::resolved(1.0));
+    loop.inbox()->terminate();
+}
+
+/** A worker terminated while its async generator runs its last step ends that worker's realm alone. */
+void check_async_generator_ends_in_terminated_realm() {
+    for (const bool observed : {true, false}) {
+        bool destroyed = false;
+        bool reacted = false;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    auto generator = terminating_async_gen(loop, &destroyed);
+                    const auto step = generator.next();
+                    if (observed)
+                        static_cast<void>(step.then([&](const auto& result) {
+                            reacted = true;
+                            return result.done;
+                        }));
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(destroyed && !reacted);
+        assert(js::gc::registry.nodes.empty());
+    }
+}
+
+js::Iterator<Value> finally_gen(int* closed) {
+    try {
+        co_yield Value(1.0);
+        co_yield Value(2.0);
+    } catch (const js::GeneratorClose&) {
+        ++*closed;
+        throw;
+    }
+}
+
+js::Promise<js::PromiseVoid> awaiting_loop(js::Promise<double> pending, int* closed) {
+    Iteration iteration(make_generator(finally_gen(closed)));
+    while (auto value = iteration.next())
+        static_cast<void>(co_await pending);
+    co_return js::PromiseVoid{};
+}
+
+/** An activation dropped with its realm runs no more program code; one that ends closes its iterator. */
+void check_dropped_activation_closes_no_iterator() {
+    for (const bool terminate : {false, true}) {
+        int closed = 0;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    static_cast<void>(awaiting_loop(js::Promise<double>(), &closed));
+                    if (terminate)
+                        loop.inbox()->terminate();
+                    else
+                        loop.close();
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(closed == 0);
+        assert(js::gc::registry.nodes.empty());
+    }
+    int closed = 0;
+    {
+        const js::RealmScope realm;
+        Iteration iteration(make_generator(finally_gen(&closed)));
+        static_cast<void>(iteration.next());
+    }
+    assert(closed == 1);
+}
+
 void check_cpp8_value_variant_lifecycle() {
     {
         const js::RealmScope realm;
@@ -1081,6 +1229,8 @@ void check_inconsistent_comparators() {
 } // namespace
 
 int main() {
+    check_weak_references();
+    check_buffer_weak_keys();
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();
@@ -1093,6 +1243,8 @@ int main() {
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
     check_cpp7_generators_and_coroutine_teardown();
+    check_async_generator_ends_in_terminated_realm();
+    check_dropped_activation_closes_no_iterator();
     check_cpp8_value_variant_lifecycle();
     check_cpp9_object_slots_and_tagged_closure_retention();
     check_cpp10_boxed_mesh_lease_and_weak_identity();
