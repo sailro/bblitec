@@ -1040,7 +1040,7 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCH
         <sstream>
         <stdexcept>
     )
-    if(BBLITE_PAL_IMAGE_ACTIVE)
+    if("${BBLITE_NATIVE_ROOT}/src/pal_image.cpp" IN_LIST BBLITE_PAL_COMMON_SOURCES)
         list(PREPEND BBLITE_PCH_HEADERS <bblite/pal_image.hpp>)
     endif()
     if(BBLITE_BACKEND_SDL_GPU)

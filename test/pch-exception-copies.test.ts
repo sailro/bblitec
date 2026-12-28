@@ -318,3 +318,10 @@ test("the native build wires the forced-include exception records", () => {
     assert.match(headerCache, /bblite_pch_exceptions-/);
     assert.match(headerCache, /\/FI\$\{exception_name\}/);
 });
+
+test("the precompiled header carries the image header where the image unit compiles", () => {
+    assert.match(
+        readFileSync("native/CMakeLists.txt", "utf8"),
+        /if\("\$\{BBLITE_NATIVE_ROOT\}\/src\/pal_image\.cpp" IN_LIST BBLITE_PAL_COMMON_SOURCES\)\s+list\(PREPEND BBLITE_PCH_HEADERS <bblite\/pal_image\.hpp>\)/,
+    );
+});
