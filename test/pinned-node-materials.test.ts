@@ -297,14 +297,17 @@ test("both node backends apply alpha-combine blending without depth writes", () 
     );
     assert.match(
         sdl,
-        /info\.depth_stencil_state\.enable_depth_write = !transparent;/,
+        /enable_depth_write =\s*\(composed\.no_color_output \|\| !transparent\) &&/,
     );
 
     const dawn = sceneBackendSource("dawn");
     assert.match(dawn, opaqueView);
     assert.match(dawn, transparent);
     assert.match(dawn, /blend = blend_state_from\(transparent_blend\);/);
-    assert.match(dawn, /depth_stencil\.depthWriteEnabled = transparent/);
+    assert.match(
+        dawn,
+        /!composed\.no_color_output && transparent \? WGPUOptionalBool_False/,
+    );
 });
 
 test("emits the variant table and the pin's own mesh block", async () => {
