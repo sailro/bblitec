@@ -160,8 +160,8 @@ void check_stream_objects() {
     const auto tracks = media_stream_tracks(stream);
     assert(tracks.size() == 2 && tracks[0] == audio->tracks[0] && tracks[1] == video->tracks[0]);
     assert(media_stream_track_by_id(stream, video->tracks[0]->id).has_value());
-    media_stream_remove_track(stream, audio->tracks[0]);
-    assert(media_stream_tracks(stream, "audio").size() == 0);
+    assert(media_stream_tracks(stream, "audio").size() == 1);
+    media_stream_track_stop(audio->tracks[0]);
     assert(media_stream_active(stream));
     media_stream_track_stop(video->tracks[0]);
     media_stream_track_stop(video->tracks[0]);
@@ -169,7 +169,7 @@ void check_stream_objects() {
     // A clone of an ended track is ended.
     assert(media_stream_track_ready_state(media_stream_track_clone(video->tracks[0])) == "ended");
     const auto copy = media_stream_clone(stream);
-    assert(copy->tracks.size() == 1 && copy->tracks[0] != video->tracks[0]);
+    assert(copy->tracks.size() == 2 && copy->tracks[0] != video->tracks[0]);
     audio_close_context(context);
 }
 

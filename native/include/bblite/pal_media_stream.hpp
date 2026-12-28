@@ -120,11 +120,6 @@ inline js::Array<MediaStreamTrackHandle> media_stream_tracks(const MediaStreamHa
     return result;
 }
 
-inline void media_stream_remove_track(const MediaStreamHandle& stream,
-                                      const MediaStreamTrackHandle& track) {
-    std::erase(stream->tracks, track);
-}
-
 inline js::Nullable<MediaStreamTrackHandle>
 media_stream_track_by_id(const MediaStreamHandle& stream, const std::string& id) {
     for (const auto& track : stream->tracks)
