@@ -136,6 +136,29 @@ void check_sleep() {
     }
 }
 
+/** A body the node drove sleeps again once the solver, or nothing, moves it. */
+void check_sleep_after_node_driven() {
+    const auto world = physics_world_create();
+    physics_world_set_gravity(world, {0, 0, 0});
+    const auto floor = physics_shape_create_box({0, 0, 0}, {0, 0, 0, 1}, {20, 1, 20});
+    physics_world_add_body(world, make_body(floor, PhysicsMotionType::immovable), false);
+    const auto sphere = physics_shape_create_sphere({0, 0, 0}, .5);
+    const auto released = make_body(sphere, PhysicsMotionType::node_driven, {0, 1, 0});
+    const auto fixed = make_body(sphere, PhysicsMotionType::node_driven, {5, 1, 0});
+    physics_world_add_body(world, released, false);
+    physics_world_add_body(world, fixed, false);
+    for (int i = 0; i < 30; ++i)
+        physics_world_step(world, 1.0 / 60);
+    assert(body_at(released).body->isActive() && body_at(fixed).body->isActive());
+    physics_body_set_motion_type(released, PhysicsMotionType::simulated);
+    physics_body_set_mass_properties(released, {{0, 0, 0}, 1, {1, 1, 1}});
+    physics_body_set_motion_type(fixed, PhysicsMotionType::immovable);
+    for (int i = 0; i < 30; ++i)
+        physics_world_step(world, 1.0 / 60);
+    assert(body_at(released).body->getActivationState() == ISLAND_SLEEPING);
+    assert(body_at(fixed).body->getActivationState() == ISLAND_SLEEPING);
+}
+
 void velocities(PhysicsBodyHandle body) {
     const auto linear = physics_body_get_linear_velocity(body),
                angular = physics_body_get_angular_velocity(body);
@@ -151,6 +174,7 @@ int main() {
     check_mass_frame();
     check_filters();
     check_sleep();
+    check_sleep_after_node_driven();
     const auto world = physics_world_create();
     physics_world_set_gravity(world, {0, 0, 0});
     const auto limits = physics_world_get_speed_limit(world);
