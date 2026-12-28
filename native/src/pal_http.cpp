@@ -391,7 +391,10 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
     }
     exchange.finish();
 #else
-    /** Process-wide connection, DNS and TLS session caches shared across transfers. */
+    /**
+     * Process-wide DNS and TLS session caches shared across transfers. Connections are not shared:
+     * libcurl does not support one connection cache used by several threads at a time.
+     */
     struct CurlShare {
         CURLSH* value = nullptr;
         std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
@@ -400,10 +403,10 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
                 throw std::runtime_error("HTTP initialization failed.");
             value = curl_share_init();
             if (!value)
-                throw std::runtime_error("HTTP connection cache allocation failed.");
+                throw std::runtime_error("HTTP cache allocation failed.");
             const auto share = [&](CURLSHoption option, auto argument) {
                 if (curl_share_setopt(value, option, argument) != CURLSHE_OK)
-                    throw std::runtime_error("HTTP connection cache option failed.");
+                    throw std::runtime_error("HTTP cache option failed.");
             };
             share(
                 CURLSHOPT_LOCKFUNC, +[](CURL*, curl_lock_data data, curl_lock_access, void* self) {
@@ -414,7 +417,6 @@ void perform_http_transfer(const std::string& url, HttpRequest request, HttpExch
                     static_cast<CurlShare*>(self)->locks[static_cast<std::size_t>(data)].unlock();
                 });
             share(CURLSHOPT_USERDATA, static_cast<void*>(this));
-            share(CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
             share(CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
             share(CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
         }

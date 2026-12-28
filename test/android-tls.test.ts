@@ -187,3 +187,14 @@ int main() {
         { expectedOutput: "" },
     );
 });
+
+test("libcurl transfers of concurrent threads share no connection cache", () => {
+    // CURLSHOPT_SHARE: "It is not supported to share connections between multiple concurrent threads."
+    const http = readFileSync("native/src/pal_http.cpp", "utf8");
+    assert.deepEqual(
+        [...http.matchAll(/CURLSHOPT_SHARE, (CURL_LOCK_DATA_\w+)/g)].map(
+            (match) => match[1],
+        ),
+        ["CURL_LOCK_DATA_DNS", "CURL_LOCK_DATA_SSL_SESSION"],
+    );
+});
