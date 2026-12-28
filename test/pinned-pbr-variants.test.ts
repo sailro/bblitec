@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
-import { captureIsCurrent } from "../src/capture-instrumented.js";
+import { captureIsCurrent } from "./capture-evidence.js";
 import {
     composePinnedPbrVariant,
     registeredPbrExtensionIds,

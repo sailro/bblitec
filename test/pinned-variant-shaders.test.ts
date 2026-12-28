@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import test from "node:test";
-import { captureIsCurrent } from "../src/capture-instrumented.js";
+import { captureIsCurrent } from "./capture-evidence.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
 import { scenes } from "../src/scene-registry.js";
 import { findPinnedTint, tintToolMismatch } from "../src/tint-tool.js";

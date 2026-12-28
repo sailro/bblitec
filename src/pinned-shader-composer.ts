@@ -908,33 +908,3 @@ export function assertPinnedSync<T>(value: T, what: string): T {
     }
     return value;
 }
-
-/**
- * Extracts one top-level `fn` definition from composed WGSL, verbatim.
- *
- * Used to take a helper the renderer would otherwise transcribe — the coat's
- * `getR0RemappedForClearCoat` was the first — straight out of the pin's own
- * composed fragment, so a changed formula arrives here instead of drifting.
- * Braces nest only through the body, so a depth scan is enough.
- */
-export function extractWgslFunction(source: string, name: string): string {
-    const start = source.indexOf(`fn ${name}(`);
-    if (start < 0) {
-        throw new Error(`Pinned composed WGSL declares no function '${name}'.`);
-    }
-    let depth = 0;
-    let seenBody = false;
-    for (let index = start; index < source.length; index++) {
-        const character = source[index];
-        if (character === "{") {
-            depth++;
-            seenBody = true;
-        } else if (character === "}") {
-            depth--;
-            if (seenBody && depth === 0) {
-                return source.slice(start, index + 1);
-            }
-        }
-    }
-    throw new Error(`Pinned composed WGSL function '${name}' is unterminated.`);
-}
