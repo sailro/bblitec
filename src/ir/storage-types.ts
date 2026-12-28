@@ -1088,7 +1088,7 @@ export function callbackArgument(
 }
 
 /** Whether an operation gives its callback what it accumulates first. */
-export const isReduce = (name: string): boolean =>
+const isReduce = (name: string): boolean =>
     ELEMENT_CALLBACK_ROLES.get(name)?.returns === "accumulator";
 
 /**

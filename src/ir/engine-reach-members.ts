@@ -1995,7 +1995,7 @@ function materialTexture(name: string): Reached | undefined {
  * camera, its image processing, a container's entities, a material's
  * texture (`materialTexture`).
  */
-export function member(
+function member(
     state: ReachState,
     owner: Reached | undefined,
     name: string,

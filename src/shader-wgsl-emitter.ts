@@ -1200,7 +1200,7 @@ function statementsHaveSideEffect(
 }
 
 /** True when the fragment stage writes `@builtin(frag_depth)`. */
-export function fragmentWritesDepth(fragment: ShaderModule): boolean {
+function fragmentWritesDepth(fragment: ShaderModule): boolean {
     const entry = fragment.entryPoint;
     if (
         entry.returnAttribute?.kind === "builtin" &&
@@ -5292,7 +5292,7 @@ export function fragmentModifiesDepthOrDiscards(
 }
 
 /** True when the fragment stage writes storage buffers/textures or atomics. */
-export function fragmentHasSideEffects(
+function fragmentHasSideEffects(
     fragment: ShaderModule,
     storageBuffers: readonly { name: string; fragment: boolean }[],
 ): boolean {

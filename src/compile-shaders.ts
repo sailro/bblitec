@@ -102,7 +102,7 @@ const tintProductOptions: ReadonlyMap<string, string> = new Map([
  * `metal::level` and Metal rejects `level(level)`. Qualify those sampling
  * option constructors explicitly inside `.sample` / `.sample_compare` calls.
  */
-export function qualifyMetalSampleOptions(msl: string): string {
+function qualifyMetalSampleOptions(msl: string): string {
     return msl.replace(/\.(?:sample|sample_compare)\([^;\n]+/g, (call) =>
         call.replace(
             /(,\s*)(level|bias|gradient2d|gradient3d|gradientcube|min_lod_clamp)(?=\()/g,

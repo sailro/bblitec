@@ -3,10 +3,7 @@ import ts from "typescript";
 import { declaredIn, declaredInDomLibrary, libraryName } from "./symbols.js";
 import { inheritsFrom } from "./type-facts.js";
 export { handleCppType } from "./data-types/handles.js";
-export {
-    pinnedSourceHandleKind,
-    pinnedRecordHandleKind,
-} from "./data-types/pinned-handles.js";
+export { pinnedRecordHandleKind } from "./data-types/pinned-handles.js";
 
 export function propertyIsReadOnly(property: ts.Symbol): boolean {
     return (property.declarations ?? []).some(

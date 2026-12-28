@@ -144,7 +144,7 @@ function pinnedOcclusionUv2Bit(): number {
  * `writeStdMaterialData`) key every field off this map, which makes it the
  * authority on where each field sits.
  */
-export function plainUboSpec(spec: unknown): unknown {
+function plainUboSpec(spec: unknown): unknown {
     const record = spec as
         | { _totalBytes?: number; _offsets?: unknown; _structBody?: string }
         | undefined;

@@ -7,11 +7,6 @@
 #include <cstdlib>
 #include <unordered_set>
 
-#ifdef BBLITE_NAV_OOM_TRACE
-#include <Windows.h>
-#include <DbgHelp.h>
-#endif
-
 namespace {
 std::unordered_set<void*> allocations;
 unsigned allocation_count = 0;
@@ -21,24 +16,6 @@ bool injected = false;
 void* allocate(std::size_t bytes) {
     if (++allocation_count == fail_at) {
         injected = true;
-#ifdef BBLITE_NAV_OOM_TRACE
-        std::fprintf(stderr, "failed allocation: %zu bytes\n", bytes);
-        void* frames[32];
-        const auto count = CaptureStackBackTrace(0, 32, frames, nullptr);
-        const auto process = GetCurrentProcess();
-        SymInitialize(process, nullptr, TRUE);
-        for (unsigned i = 0; i < count; ++i) {
-            alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + MAX_SYM_NAME]{};
-            auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
-            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-            symbol->MaxNameLen = MAX_SYM_NAME;
-            DWORD64 displacement = 0;
-            if (SymFromAddr(process, reinterpret_cast<DWORD64>(frames[i]), &displacement, symbol)) {
-                std::fprintf(stderr, "%s + %llu\n", symbol->Name, displacement);
-            }
-        }
-        SymCleanup(process);
-#endif
         return nullptr;
     }
     void* pointer = std::malloc(bytes);

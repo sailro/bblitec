@@ -674,7 +674,7 @@ export function valueUse(value: ts.Expression): ValueUse {
  * the loop lives here once; a caller whose unwrap records what it strips
  * (the static evaluator's, which notes each `await`) passes its own.
  */
-export function rootExpression(
+function rootExpression(
     expression: ts.Expression,
     unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
     isRoot?: (access: MemberAccess) => boolean,
@@ -1339,7 +1339,7 @@ export function updateStep(node: UpdateExpression): 1 | -1 {
  * `false` or `null` as its word. Undefined for any other expression: only
  * the run time knows its key.
  */
-export function literalKey(expression: ts.Expression): string | undefined {
+function literalKey(expression: ts.Expression): string | undefined {
     const literal = unwrapExpression(expression);
     // The scanner already spells a numeric literal canonically.
     if (ts.isStringLiteralLike(literal) || ts.isNumericLiteral(literal))
@@ -1500,7 +1500,7 @@ export type ObjectMember =
  * the new object's prototype and creates no own key. A computed
  * `["__proto__"]`, a shorthand or a method named so are own keys.
  */
-export function isProtoSetter(member: ts.ObjectLiteralElementLike): boolean {
+function isProtoSetter(member: ts.ObjectLiteralElementLike): boolean {
     return (
         ts.isPropertyAssignment(member) &&
         !ts.isComputedPropertyName(member.name) &&

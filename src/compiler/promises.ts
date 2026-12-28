@@ -29,7 +29,7 @@ export function promiseStatic(
 }
 
 /** A reaction method of the library's Promise. */
-export type PromiseReaction = "then" | "catch" | "finally";
+type PromiseReaction = "then" | "catch" | "finally";
 
 /** Whether `name` is a reaction method: the members a promise has. */
 function isPromiseReaction(name: string): name is PromiseReaction {
