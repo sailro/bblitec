@@ -4980,9 +4980,8 @@ infinity_at(std::string_view value, std::size_t index) {
 
 /**
  * `Number.prototype.toString(radix)`: the radix as an integer (NaN is 0),
- * checked before anything else; the integer part by repeated division and
- * the fraction by repeated multiplication, to the precision a double
- * carries; radix 10 is the ordinary spelling.
+ * checked before anything else; the shortest fraction that names the number,
+ * as browsers spell it; radix 10 is the ordinary spelling.
  */
 [[nodiscard]] inline std::string number_to_string_radix(double value, double radix_value) {
     const double whole = std::isnan(radix_value) ? 0.0 : std::trunc(radix_value);
@@ -4991,34 +4990,49 @@ infinity_at(std::string_view value, std::size_t index) {
     const int radix = static_cast<int>(whole);
     if (radix == 10 || !std::isfinite(value))
         return number_to_string(value);
-    const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    const bool negative = value < 0.0;
-    double magnitude = std::fabs(value);
-    double integer_part = std::floor(magnitude);
-    double fraction = magnitude - integer_part;
-    std::string result;
-    result.reserve(64);
-    if (negative)
-        result += '-';
-    // The integer digits come out least significant first.
-    const auto integer_begin = static_cast<std::ptrdiff_t>(result.size());
-    if (integer_part == 0.0)
-        result += '0';
-    while (integer_part >= 1.0) {
-        const double remainder = std::fmod(integer_part, static_cast<double>(radix));
-        result += digits[static_cast<int>(remainder)];
-        integer_part = std::floor(integer_part / radix);
-    }
-    std::reverse(result.begin() + integer_begin, result.end());
-    if (fraction > 0.0) {
-        result += '.';
-        for (int count = 0; fraction > 0.0 && count < 52; ++count) {
-            fraction *= radix;
-            const int digit = static_cast<int>(std::floor(fraction));
-            result += digits[digit];
-            fraction -= digit;
+    constexpr std::string_view digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const double magnitude = std::fabs(value);
+    double integer = std::floor(magnitude);
+    double fraction = magnitude - integer;
+    // Half the distance to the next double: digits below it name no other number.
+    double delta = std::max(
+        std::numeric_limits<double>::denorm_min(),
+        0.5 * (std::nextafter(magnitude, std::numeric_limits<double>::infinity()) - magnitude));
+    std::string fraction_digits;
+    while (fraction >= delta) {
+        fraction *= radix;
+        delta *= radix;
+        const int digit = static_cast<int>(fraction);
+        fraction_digits += digits[static_cast<std::size_t>(digit)];
+        fraction -= digit;
+        if ((fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) && fraction + delta > 1.0) {
+            // Rounded up: a last digit that cannot grow carries to the one before.
+            while (!fraction_digits.empty() &&
+                   fraction_digits.back() == digits[static_cast<std::size_t>(radix - 1)])
+                fraction_digits.pop_back();
+            if (fraction_digits.empty())
+                integer += 1.0;
+            else
+                fraction_digits.back() = digits[digits.find(fraction_digits.back()) + 1];
+            break;
         }
     }
+    // The integer digits come out least significant first; those below a double's precision are 0.
+    std::string result;
+    while (integer / radix >= 9007199254740992.0) {
+        integer /= radix;
+        result += '0';
+    }
+    do {
+        const double remainder = std::fmod(integer, static_cast<double>(radix));
+        result += digits[static_cast<std::size_t>(remainder)];
+        integer = (integer - remainder) / radix;
+    } while (integer > 0.0);
+    if (value < 0.0)
+        result += '-';
+    std::reverse(result.begin(), result.end());
+    if (!fraction_digits.empty())
+        result += '.' + fraction_digits;
     return result;
 }
 
@@ -5570,6 +5584,47 @@ template <typename Replacement>
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/**
+ * The number an integer's digits name. Radix 10 and the powers of two round
+ * once, to even; another radix is accumulated in parts of 32 bits, whose
+ * rounding is the one browsers give.
+ */
+[[nodiscard]] inline double digits_value(std::string_view digits, int radix) {
+    if (radix == 10)
+        return std::strtod(std::string(digits).c_str(), nullptr);
+    if (std::has_single_bit(static_cast<unsigned>(radix))) {
+        // 54 bits, then one that says whether any later one is set.
+        const int width = std::countr_zero(static_cast<unsigned>(radix));
+        std::uint64_t bits = 0;
+        int dropped = 0;
+        bool sticky = false;
+        for (const char each : digits)
+            for (int bit = width - 1; bit >= 0; --bit) {
+                const bool set = ((radix_digit(each) >> bit) & 1) != 0;
+                if ((bits >> 53u) == 0) {
+                    bits = bits * 2 + (set ? 1u : 0u);
+                } else {
+                    dropped += dropped < 4096 ? 1 : 0;
+                    sticky = sticky || set;
+                }
+            }
+        return std::ldexp(static_cast<double>(bits * 2 + (sticky ? 1u : 0u)), dropped - 1);
+    }
+    constexpr std::uint32_t maximum_multiplier = 0xffffffffu / 36u;
+    const auto base = static_cast<std::uint32_t>(radix);
+    double result = 0.0;
+    for (std::size_t index = 0; index < digits.size();) {
+        std::uint32_t part = 0;
+        std::uint32_t multiplier = 1;
+        for (; index < digits.size() && multiplier * base <= maximum_multiplier; ++index) {
+            part = part * base + static_cast<std::uint32_t>(radix_digit(digits[index]));
+            multiplier *= base;
+        }
+        result = result * multiplier + part;
+    }
+    return result;
+}
+
 /** JavaScript parseInt over a string and a validated literal radix. */
 [[nodiscard]] inline double parse_int(const std::string& value, int radix) {
     std::size_t index = trimmed_begin(value);
@@ -5586,19 +5641,13 @@ template <typename Replacement>
         index += 2;
         radix = 16;
     }
-    double parsed = 0.0;
-    bool found_digit = false;
-    while (index < value.size()) {
-        const int digit = radix_digit(value[index]);
-        if (digit < 0 || digit >= radix)
-            break;
-        found_digit = true;
-        parsed = parsed * radix + digit;
+    const std::size_t begin = index;
+    while (index < value.size() && radix_digit(value[index]) >= 0 &&
+           radix_digit(value[index]) < radix)
         ++index;
-    }
-    if (!found_digit) {
+    if (index == begin)
         return std::numeric_limits<double>::quiet_NaN();
-    }
+    const double parsed = digits_value(std::string_view(value).substr(begin, index - begin), radix);
     return negative ? -parsed : parsed;
 }
 
