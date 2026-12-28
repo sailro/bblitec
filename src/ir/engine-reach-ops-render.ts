@@ -4808,8 +4808,12 @@ export function reachRenderOperation(
                                 envCubeCpp = ef.cpp;
                             } else if (ef.handle === "gpu-environment") {
                                 useSceneEnvCpp = "true";
-                            } else if (ef.asHandle?.("cube-texture")) {
-                                envCubeCpp = ef.asHandle("cube-texture")!;
+                            } else {
+                                envCubeCpp =
+                                    ef.asHandle?.("cube-texture") ??
+                                    bag.fail(
+                                        "createScreenSpaceReflectionTask requires environment to be a cube texture or a loaded environment.",
+                                    );
                             }
                         }
                         return (

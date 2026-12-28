@@ -59,6 +59,7 @@
 #endif
 #include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
+#include <bblite/upstream/thin_instance_cull.hpp>
 #if BBLITE_MESH_OPACITY
 #include <bblite/upstream/mesh_opacity.hpp>
 #endif
@@ -210,47 +211,34 @@ void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camer
     return clockwise ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
 }
 
-/** Local-space bounding sphere `{cx, cy, cz, radius}` from mesh geometry bounds and overrides. */
+/**
+ * Local-space bounding sphere `{cx, cy, cz, radius}`. A geometry's box, folded from its positions,
+ * is read before a bound the scene assigned, which only bounds a mesh without positions.
+ */
 [[nodiscard]] inline bool compute_mesh_local_bounding_sphere(const Engine& engine,
                                                              const MeshRecord& record,
                                                              std::array<float, 4>& out) {
-    bool has_min = false;
-    bool has_max = false;
-    Vec3 minimum{};
-    Vec3 maximum{};
-    if (record.has_bounds && record.geometry < engine.geometries.size()) {
-        const ModelGeometry& geometry = engine.geometries[record.geometry];
-        minimum = geometry.bounds_min;
-        maximum = geometry.bounds_max;
-        has_min = true;
-        has_max = true;
+    const ModelGeometry* const geometry =
+        record.geometry < engine.geometries.size() ? &engine.geometries[record.geometry] : nullptr;
+    const bool positioned = geometry && !geometry->vertices.empty();
+    std::optional<Vec3> minimum;
+    std::optional<Vec3> maximum;
+    if (geometry && record.has_bounds) {
+        minimum = geometry->bounds_min;
+        maximum = geometry->bounds_max;
     }
-    if (const auto override_min = read_mesh_bound_override(record.bounds_min_override)) {
-        minimum = *override_min;
-        has_min = true;
+    if (!positioned) {
+        if (const auto bound = read_mesh_bound_override(record.bounds_min_override))
+            minimum = *bound;
+        if (const auto bound = read_mesh_bound_override(record.bounds_max_override))
+            maximum = *bound;
     }
-    if (const auto override_max = read_mesh_bound_override(record.bounds_max_override)) {
-        maximum = *override_max;
-        has_max = true;
-    }
-    if (!has_min || !has_max)
+    if (!minimum || !maximum)
         return false;
-    if (!std::isfinite(minimum.x) || !std::isfinite(minimum.y) || !std::isfinite(minimum.z) ||
-        !std::isfinite(maximum.x) || !std::isfinite(maximum.y) || !std::isfinite(maximum.z) ||
-        minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z) {
-        return false;
-    }
-    const float cx = minimum.x * 0.5f + maximum.x * 0.5f;
-    const float cy = minimum.y * 0.5f + maximum.y * 0.5f;
-    const float cz = minimum.z * 0.5f + maximum.z * 0.5f;
-    const float dx = maximum.x - cx;
-    const float dy = maximum.y - cy;
-    const float dz = maximum.z - cz;
-    const float radius = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(radius))
-        return false;
-    out = {cx, cy, cz, radius};
-    return true;
+    return upstream::compute_thin_cull_local_sphere(
+        upstream::ThinCullBox{{minimum->x, minimum->y, minimum->z},
+                              {maximum->x, maximum->y, maximum->z}},
+        out);
 }
 
 struct SharedShaderGeometry;

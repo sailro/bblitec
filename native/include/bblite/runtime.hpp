@@ -10988,7 +10988,7 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
 void dispose_render_target(Engine& engine, RenderTargetHandle handle);
 
-inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options) {
+inline TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
     (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
     RenderTargetOptions output_desc;
     output_desc.samples = 1;
@@ -11002,6 +11002,7 @@ inline TaskHandle create_ssr_task(Engine& engine, Scene&, SsrTaskOptions options
     options.output_target = create_render_target(engine, output_desc);
     FrameTaskRecord task;
     task.kind = FrameTaskKind::ssr;
+    task.source_scene = scene.state;
     task.ssr = std::move(options);
     return append_frame_task(engine, std::move(task));
 }

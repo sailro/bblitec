@@ -31,7 +31,7 @@ inline namespace sdl_scene {
 
 /** Exact 192-byte uniform block matching `CullParams` in `thin-instance-gpu-culling.ts`. */
 struct ThinCullParams {
-    std::array<std::array<float, 4>, 6> planes{};
+    std::array<float, 24> planes{};
     std::array<float, 16> mesh_world{};
     std::array<float, 4> local_sphere{};
     std::uint32_t count = 0;
@@ -319,35 +319,6 @@ private:
 
 namespace detail {
 
-inline bool write_thin_cull_plane(std::array<float, 4>& out, float x, float y, float z,
-                                  float w) noexcept {
-    const float len_sq = x * x + y * y + z * z;
-    if (!std::isfinite(len_sq) || len_sq <= 0.0f)
-        return false;
-    const float inv_len = 1.0f / std::sqrt(len_sq);
-    out[0] = x * inv_len;
-    out[1] = y * inv_len;
-    out[2] = z * inv_len;
-    out[3] = w * inv_len;
-    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]) &&
-           std::isfinite(out[3]);
-}
-
-/**
- * Extracts 6 normalized frustum planes from a column-major [0, 1] NDC view-projection matrix
- * (matching `writeFrustumPlanes` in `thin-instance-gpu-culling.ts`). Works for both standard-Z
- * and reverse-Z because both map the visible depth volume to `0 <= z_clip <= w_clip`.
- */
-inline bool extract_thin_cull_frustum_planes(const std::array<float, 16>& m,
-                                             std::array<std::array<float, 4>, 6>& out) noexcept {
-    return write_thin_cull_plane(out[0], m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]) &&
-           write_thin_cull_plane(out[1], m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]) &&
-           write_thin_cull_plane(out[2], m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]) &&
-           write_thin_cull_plane(out[3], m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]) &&
-           write_thin_cull_plane(out[4], m[2], m[6], m[10], m[14]) &&
-           write_thin_cull_plane(out[5], m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
-}
-
 /** Takes one of the pin's own group-0 bindings; false for any other slot. */
 inline bool assign_thin_cull_slot(SdlThinCullPipelineLayout& layout, const SdlComputeSlot& slot) {
     if (slot.group != 0u)
@@ -563,9 +534,8 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
     if (!any_opted_in)
         return result;
 
-    std::array<std::array<float, 4>, 6> planes{};
-    if (!detail::extract_thin_cull_frustum_planes(view_projection, planes))
-        return result;
+    std::array<float, 24> planes{};
+    upstream::write_thin_cull_frustum_planes(planes, view_projection);
 
     // Sync source thin-instance buffers to GPU before the compute pass reads them.
     update_material_bindings(draw_context, engine, opaque_list, pass_matrices, draw_meshes,

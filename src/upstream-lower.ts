@@ -64,6 +64,11 @@ import {
 } from "./lowering/static-sound-library.js";
 import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
 import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
+import {
+    prefilterCubeParamsHeader,
+    ssrUniformsHeader,
+} from "./lowering/ssr-uniforms-lowerer.js";
+import { thinInstanceCullHeader } from "./lowering/thin-instance-cull-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
 import {
@@ -1241,6 +1246,25 @@ class GeneratedSourceWriter {
                 pinnedMat4InvertHeader(context),
             );
         }
+        if (features.includes("renderer:ssr")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_uniforms.hpp",
+                ssrUniformsHeader(context),
+            );
+        }
+        if (
+            features.includes("renderer:ssr") ||
+            features.includes("texture:prefilter-cube")
+        ) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/prefilter_cube_params.hpp",
+                prefilterCubeParamsHeader(context),
+            );
+        }
+        this.tree.write(
+            "upstream/include/bblite/upstream/thin_instance_cull.hpp",
+            thinInstanceCullHeader(context),
+        );
         if (features.includes("renderer:volumetric-fog")) {
             this.tree.write(
                 "upstream/include/bblite/upstream/fog_volume.hpp",

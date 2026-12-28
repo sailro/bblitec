@@ -437,14 +437,8 @@ using upstream::transmission_grab_size;
 using upstream::transmission_sampler_max_anisotropy;
 
 inline std::uint32_t render_target_mip_level_count(std::uint32_t width, std::uint32_t height) {
-    const std::uint32_t side = (std::max)(1u, (std::max)(width, height));
-    std::uint32_t levels = 1u;
-    std::uint32_t v = side;
-    while (v > 1u) {
-        v >>= 1u;
-        ++levels;
-    }
-    return levels;
+    return static_cast<std::uint32_t>(
+        upstream::mip_level_count((std::max)(1u, width), (std::max)(1u, height)));
 }
 
 inline std::uint32_t transmission_grab_mip_count() {
