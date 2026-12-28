@@ -474,6 +474,36 @@ void drive_page() {
         focus_canvas(engine);
         dispatch_dom_batch(engine, pal::prepare_dom_platform_input(engine, key));
         assert(canvas_keys == 2 && control_keys == 1);
+        // The pinned camera controls read a key its listeners canceled; the retained UI does not.
+        int scene_presses = 0, scene_releases = 0, ui_keys = 0;
+        const auto deliver_canceled_key = [&] {
+            for (const auto type : {SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP}) {
+                key.type = type;
+                key.key.which = ~0u;
+                assert(SDL_PushEvent(&key));
+            }
+            pal::poll_platform_events(
+                engine, running, false,
+                [&](SDL_Event& event) {
+                    ui_keys += event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+                    return true;
+                },
+                [&](const SDL_Event& event) {
+                    scene_presses += event.type == SDL_EVENT_KEY_DOWN;
+                    scene_releases += event.type == SDL_EVENT_KEY_UP;
+                });
+        };
+        on_dom_keyboard(engine, DomEventTarget::document(), "keydown", 43,
+                        [](const PlatformKeyboardEvent& event) { event.prevent_default(); });
+        on_dom_keyboard(engine, DomEventTarget::document(), "keyup", 43,
+                        [](const PlatformKeyboardEvent& event) { event.prevent_default(); });
+        deliver_canceled_key();
+        assert(scene_presses == 1 && scene_releases == 1 && ui_keys == 0);
+        // A focused control has the press; the release still ends what the scene holds.
+        ui_focus(engine, control, true);
+        pal::update_ui_rml_runtime(runtime, 640, 480);
+        deliver_canceled_key();
+        assert(scene_presses == 1 && scene_releases == 2 && ui_keys == 0);
     }
     {
         Engine engine;

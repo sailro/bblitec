@@ -1473,9 +1473,10 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
     if (!engine)
         return;
     const auto& event = packet.pointer;
-    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-        // The document's listeners already had the key; the display forwards it to the canvas
-        // holding keyboard focus only when neither they nor the retained UI consumed it.
+    if (is_key_event(event)) {
+        // The document's listeners already had the key. The display forwards it to the canvas
+        // holding keyboard focus unless the retained UI consumed it: the pinned controls read a
+        // key whether or not a listener canceled it.
 #if BBLITE_HAS_PBR_RENDERER
         dispatch_camera_controls(*engine, event, packet.element);
 #endif
@@ -2969,6 +2970,25 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             // away. A released key goes where its press went.
             UiElementHandle keyboard_canvas{};
             std::map<SDL_Scancode, UiElementHandle> held_keys;
+            const auto forward_canvas_key = [&](const SDL_Event& event, bool reaches_canvas) {
+                UiElementHandle target{};
+                if (event.type == SDL_EVENT_KEY_UP) {
+                    if (const auto held = held_keys.find(event.key.scancode);
+                        held != held_keys.end()) {
+                        target = held->second;
+                        held_keys.erase(held);
+                    }
+                } else if (reaches_canvas && keyboard_canvas.value != invalid_handle) {
+                    target = keyboard_canvas;
+                    held_keys.insert_or_assign(event.key.scancode, target);
+                }
+                if (target.value == invalid_handle)
+                    return;
+                auto packet = std::make_unique<WindowPointerEvent>();
+                packet->element = target;
+                packet->pointer = event;
+                services->inbox->post(std::move(packet));
+            };
             std::map<std::pair<std::uint64_t, std::uint64_t>, UiElementHandle> touch_captures;
             SDL_MouseButtonFlags pointer_buttons = 0;
             int width = 0, height = 0;
@@ -3395,6 +3415,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     // browser lays out before it fires `resize`.
                     if (is_window_resize_event(event))
                         update_layout();
+                    // A key goes to what had focus before its listeners ran, which may move it.
+                    const UiElementHandle key_target = display.ui_focused_element;
                     const bool key_visibility = display.ui_focus_visible;
                     const bool key_modality = display.ui_focus_modality_keyboard;
                     if (auto batch = prepare_dom_platform_input(display, event)) {
@@ -3413,6 +3435,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             break;
                         if (!move && batch->default_prevented) {
                             end_withheld_ui_press(display, event);
+                            // The retained UI alone loses a canceled key.
+                            if (is_key_event(event))
+                                forward_canvas_key(event, key_target.value == invalid_handle ||
+                                                              key_target == keyboard_canvas);
                             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                                 if (event.button.button == SDL_BUTTON_LEFT)
                                     ui_mutated_since_present = true;
@@ -3495,24 +3521,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         services->inbox->post(std::move(packet));
                         continue;
                     }
-                    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-                        UiElementHandle target{};
-                        if (event.type == SDL_EVENT_KEY_UP) {
-                            if (const auto held = held_keys.find(event.key.scancode);
-                                held != held_keys.end()) {
-                                target = held->second;
-                                held_keys.erase(held);
-                            }
-                        } else if (reaches_canvas && keyboard_canvas.value != invalid_handle) {
-                            target = keyboard_canvas;
-                            held_keys.insert_or_assign(event.key.scancode, target);
-                        }
-                        if (target.value != invalid_handle) {
-                            auto packet = std::make_unique<WindowPointerEvent>();
-                            packet->element = target;
-                            packet->pointer = event;
-                            services->inbox->post(std::move(packet));
-                        }
+                    if (is_key_event(event)) {
+                        forward_canvas_key(event, reaches_canvas || key_target == keyboard_canvas);
                         continue;
                     }
                     const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
