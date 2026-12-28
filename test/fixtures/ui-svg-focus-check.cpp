@@ -566,11 +566,23 @@ int run() {
         press.type = SDL_EVENT_MOUSE_BUTTON_UP;
         send(press);
         expect(skipped, "a press on a focusable shape");
+        // The shape under the pointer is on the pointer's path, not on the keys': the root has them.
+        const auto innermost = [&](std::vector<DomEventTarget> path) {
+            return ui_element_handle_at(engine, path.front().element);
+        };
+        assert(innermost(engine.dom_input->hit_test(70, 110).path) == skipped);
+        ui_set_attribute(engine, svg, "tabindex", "0");
+        ui_focus(engine, svg, false);
+        pal::update_ui_rml_runtime(runtime, 320, 240);
+        assert(innermost(engine.dom_input->focus_path()) == svg);
+        ui_focus(engine, skipped, false);
+        ui_remove_attribute(engine, svg, "tabindex");
         ui_focus(engine, second, false);
         pal::update_ui_rml_runtime(runtime, 320, 240);
         expect(second, "a source focus");
         assert(runtime.context->GetFocusElement() == root);
-        assert((log == std::vector<std::string>{"focus skipped", "blur skipped", "focus second"}));
+        assert((log == std::vector<std::string>{"focus skipped", "blur skipped", "focus skipped",
+                                                "blur skipped", "focus second"}));
         assert(ui_tab_index(engine, first) == 0 && ui_tab_index(engine, skipped) == -1);
         // Sequential navigation follows tree order only.
         bool refused = false;

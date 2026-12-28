@@ -1744,7 +1744,13 @@ struct UiRmlRuntime {
 
     void ensure_projection_size();
 
+    /** An event's path from `element` up. */
     std::vector<DomEventTarget> event_path(Rml::Element* element) const;
+    /**
+     * The path of a pointer event over `hit`, the element a hit test just found: the SVG shape
+     * that test found in a root and its ancestors below the root come first.
+     */
+    std::vector<DomEventTarget> pointer_path(Rml::Element* hit) const;
 
     /**
      * One walk per update syncs the cascaded state the user-agent sheet reads:

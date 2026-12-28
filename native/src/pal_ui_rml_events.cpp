@@ -220,20 +220,27 @@ UiTextInputProperties ui_text_input_properties(const Rml::Element& control) {
 
 std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) const {
     std::vector<DomEventTarget> path;
-#if BBLITE_UI_INLINE_SVG
-    // An SVG child the hit test found, and its SVG ancestors below the root.
-    if (auto* svg = dynamic_cast<UiSvgRootElement*>(element); svg && svg->hit_child)
-        if (const auto root = event_targets.find(element); root != event_targets.end())
-            for (auto node = *svg->hit_child; node.value != root->second.element;
-                 node = ui_element(engine, node).parent)
-                path.push_back(DomEventTarget::node(node));
-#endif
     for (auto* cursor = element; cursor; cursor = cursor->GetParentNode()) {
         if (const auto found = event_targets.find(cursor); found != event_targets.end())
             path.push_back(found->second);
     }
     path.push_back(DomEventTarget::document());
     path.push_back(DomEventTarget::window());
+    return path;
+}
+
+std::vector<DomEventTarget> UiRmlRuntime::pointer_path(Rml::Element* hit) const {
+    auto path = event_path(hit);
+#if BBLITE_UI_INLINE_SVG
+    if (auto* svg = dynamic_cast<UiSvgRootElement*>(hit); svg && svg->hit_child)
+        if (const auto root = event_targets.find(hit); root != event_targets.end()) {
+            std::vector<DomEventTarget> shapes;
+            for (auto node = *svg->hit_child; node.value != root->second.element;
+                 node = ui_element(engine, node).parent)
+                shapes.push_back(DomEventTarget::node(node));
+            path.insert(path.begin(), shapes.begin(), shapes.end());
+        }
+#endif
     return path;
 }
 

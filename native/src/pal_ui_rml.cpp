@@ -437,7 +437,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 return {dom_canvas_path()};
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
-            auto path = event_path(hit);
+            auto path = pointer_path(hit);
             if (ui_scene_overlay(this->engine) &&
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
@@ -453,7 +453,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             // A Window page needs no synthetic override. Use the same stacking
             // order, transformed bounds and clipping as actual pointer input.
             if (!ui_scene_overlay(this->engine))
-                return event_path(context->GetElementAtPoint(point)).front();
+                return pointer_path(context->GetElementAtPoint(point)).front();
             // Pure-read CSS hit test lifting the root document's synthetic
             // `pointer-events:none` without mutating document style or running
             // `context->Update()`.
@@ -548,7 +548,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();
             else
-                for (const auto target : event_path(hit))
+                for (const auto target : pointer_path(hit))
                     if (target.kind == DomEventTargetKind::Element) {
                         found = target;
                         break;
