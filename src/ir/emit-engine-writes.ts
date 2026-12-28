@@ -175,6 +175,7 @@ import {
     type EngineOperand,
     type EngineSpelled,
 } from "./emit-engine-args.js";
+import { volumetricFogDustField } from "./emit-engine-reads.js";
 import {
     ENGINE_MEMBER_DISPATCH,
     isSceneNodeHandle,
@@ -561,27 +562,9 @@ export function emitEngineWrite(
         if (options.realm && name === "kernel") {
             return `{ static_cast<void>(${object.cpp}); static_cast<void>(${spellDouble(value, name)}); throw std::runtime_error("Runtime bloom kernel changes require dynamic blur shader recompilation."); }`;
         }
-        const typeName =
-            object.expression.type.aliasSymbol?.name ??
-            object.expression.type.getSymbol()?.name;
-        if (typeName === "VolumetricFogDustTask") {
-            const rec = `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
-            const dustNum: Record<string, string> = {
-                count: "count",
-                radius: "radius",
-                size: "size",
-                intensity: "intensity",
-                turbulence: "turbulence",
-                twinkle: "twinkle",
-                timeScale: "time_scale",
-                time: "time",
-            };
-            const field = dustNum[name];
-            if (field) return `${rec}.${field} = ${spellDouble(value, name)};`;
-            if (name === "drift") {
-                return `${rec}.drift = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
-            }
-        }
+        const dust = volumetricFogDustField(object, name, engine);
+        if (dust)
+            return `${dust.location} = ${dust.vector ? spellArgument({ kind: "vec3", precision: "double" }, value, name) : spellDouble(value, name)};`;
     }
     // An SSAO record's setting, or a task's normal input: none, an
     // attachment, or a choice only run time makes.
@@ -765,8 +748,7 @@ export function emitEngineWrite(
     // A property group's time, the field its manager's next tick reads.
     if (
         object.handle === "property-animation-group" &&
-        name === ENGINE_MEMBER_DISPATCH.currentTime &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.currentTime
     )
         return propertyGroupCurrentTimeCpp(
             object.cpp,
@@ -831,8 +813,7 @@ export function emitEngineWrite(
     // or a mesh's dynamic parent / IWorldMatrixProvider (`set_mesh_parent_value`).
     if (
         PARENT_STORE.isChild(object.handle) &&
-        name === ENGINE_MEMBER_DISPATCH.parent &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.parent
     ) {
         const isNull = generationValue(value.expression) === null;
         const row = PARENT_STORE.row(
@@ -1055,8 +1036,6 @@ export function emitEngineWrite(
                 node,
                 "An engine's maxDevicePixelRatio is stored in an application realm, whose DOM canvas it sizes.",
             );
-        if (operator !== undefined)
-            return refuse(node, "maxDevicePixelRatio takes a plain store.");
         return `${surfaceMaxPixelRatioStoreCpp(
             object.cpp,
             spellDouble(value, name),
@@ -1072,8 +1051,6 @@ export function emitEngineWrite(
             ? MESH_PRIMITIVE_RECORD_FIELDS[name]
             : undefined;
     if (primitiveField) {
-        if (operator !== undefined)
-            return refuse(node, `Mesh.${name} takes a plain store.`);
         const arms = (expression: IrExpression): IrExpression[] => {
             const read = unview(expression);
             return read.kind === "conditional"
@@ -1780,18 +1757,6 @@ export function emitEngineVectorSet(
             object.cpp,
             components(transform.components.length, transform.precision),
         );
-    const kind =
-        object.handle === "light" ? lightKind(object.expression) : undefined;
-    const setter = kind && lightSetter({ lightKind: kind }, vector, "vector");
-    if (setter)
-        return [
-            lightSetterCpp(
-                setter,
-                engine(),
-                object.cpp,
-                `bbl::Vec3{${components(3, "float").join(", ")}}`,
-            ),
-        ];
     // A text renderable's transform record, through its pinned
     // setter; the arguments run first.
     const textTransform =

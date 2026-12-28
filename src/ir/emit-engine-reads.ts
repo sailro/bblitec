@@ -87,6 +87,40 @@ function recordNumbersCpp(place: string, lanes: "rgb" | "xyz"): string {
     return `bbl::ir::record_numbers({${[...lanes].map((lane) => `static_cast<double>(${place}.${lane})`).join(", ")}})`;
 }
 
+/** The numbers of a volumetric fog dust task, by its record's fields. */
+const VOLUMETRIC_FOG_DUST_NUMBERS: Readonly<Record<string, string>> = {
+    count: "count",
+    radius: "radius",
+    size: "size",
+    intensity: "intensity",
+    turbulence: "turbulence",
+    twinkle: "twinkle",
+    timeScale: "time_scale",
+    time: "time",
+};
+
+/** Where a volumetric fog dust task keeps `name`: a number, or a vector. */
+export function volumetricFogDustField(
+    object: EngineOperand,
+    name: string,
+    engine: () => string,
+): { readonly location: string; readonly vector: boolean } | undefined {
+    const type = object.expression.type;
+    if (
+        (type.aliasSymbol?.name ?? type.getSymbol()?.name) !==
+        "VolumetricFogDustTask"
+    )
+        return undefined;
+    const vector = name === "drift";
+    const field = vector ? name : VOLUMETRIC_FOG_DUST_NUMBERS[name];
+    return field === undefined
+        ? undefined
+        : {
+              location: `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust.${field}`,
+              vector,
+          };
+}
+
 /** Spells `key in object` on a handle-held object (`EngineEmission.inTest`). */
 export function emitEngineInTest(
     options: EngineEmissionOptions,
@@ -294,30 +328,11 @@ export function emitEngineRead(
                 primitive: "number",
             };
         }
-        const typeName =
-            object.expression.type.aliasSymbol?.name ??
-            object.expression.type.getSymbol()?.name;
-        if (typeName === "VolumetricFogDustTask") {
-            const rec = `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
-            const dustNum: Record<string, string> = {
-                count: "count",
-                radius: "radius",
-                size: "size",
-                intensity: "intensity",
-                turbulence: "turbulence",
-                twinkle: "twinkle",
-                timeScale: "time_scale",
-                time: "time",
-            };
-            const field = dustNum[name];
-            if (field) return { cpp: `${rec}.${field}`, primitive: "number" };
-            if (name === "drift") {
-                return {
-                    cpp: recordNumbersCpp(`${rec}.drift`, "xyz"),
-                    value: true,
-                };
-            }
-        }
+        const dust = volumetricFogDustField(object, name, engine);
+        if (dust)
+            return dust.vector
+                ? { cpp: recordNumbersCpp(dust.location, "xyz"), value: true }
+                : { cpp: dust.location, primitive: "number" };
     }
     if (spelling?.kind === STORE_SPELLING_KIND.ssaoNormal)
         return {
