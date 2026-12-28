@@ -361,13 +361,6 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-barrier-hygiene.patch",
-      "purpose": "D3D12 UAV barriers only on same-state UNORDERED_ACCESS syncs, skip redundant compute read-to-read transitions, and batch compute and copy pass ResourceBarrier calls",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["vcpkg", "trimmed"]
-    },
-    {
-      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
       "purpose": "D3D12 DiscardResource hints on tile-based (TBDR) renderers for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
       "upstream": { "state": "unsubmitted" },
@@ -376,7 +369,7 @@
     {
       "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
-      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion",
+      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion, UAV barriers only on same-state UNORDERED_ACCESS syncs, and batched compute and copy pass barriers",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },
