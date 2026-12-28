@@ -746,14 +746,13 @@ export function authoredMarkupCpp(
     const body =
         only && alternatives.length === 1
             ? build(only.nodes)
-            : `${alternatives
-                  .map(
-                      ({ source, nodes }) =>
-                          `if (stored == ${stringLiteral(source)}) { ${build(nodes)} return; }`,
-                  )
-                  .join(
-                      " ",
-                  )} throw std::logic_error("A stored markup is outside the alternatives generation found.");`;
+            : storedArmsCpp(
+                  "stored",
+                  alternatives.map(({ source, nodes }) => ({
+                      source,
+                      body: build(nodes),
+                  })),
+              );
     return only && alternatives.length === 1
         ? `[&](const bbl::UiElementHandle receiver) { ${body} }(${element});`
         : `[&](const bbl::UiElementHandle receiver, const std::string& stored) { ${body} }(${element}, ${text()});`;
@@ -770,13 +769,29 @@ function chosenLoweringCpp(
 ): string {
     const [only] = alternatives;
     if (only && alternatives.length === 1) return stringLiteral(only.lowered);
-    const arms = alternatives
+    const arms = storedArmsCpp(
+        "stored",
+        alternatives.map(({ source, lowered }) => ({
+            source,
+            body: `return ${stringLiteral(lowered)};`,
+        })),
+    );
+    return `[](const std::string& stored) -> std::string { ${arms} }(${text()})`;
+}
+
+/** What each string a store may store does, by the string the run stores (`text`), any other throwing. */
+export function storedArmsCpp(
+    text: string,
+    arms: readonly { readonly source: string; readonly body: string }[],
+): string {
+    return `${arms
         .map(
-            ({ source, lowered }) =>
-                `if (stored == ${stringLiteral(source)}) return ${stringLiteral(lowered)};`,
+            ({ source, body }) =>
+                `if (${text} == ${stringLiteral(source)}) { ${body} } else`,
         )
-        .join(" ");
-    return `[](const std::string& stored) -> std::string { ${arms} throw std::logic_error("A stored string is outside the alternatives generation found."); }(${text()})`;
+        .join(
+            " ",
+        )} throw std::logic_error("A stored string is outside the alternatives generation found.");`;
 }
 
 /** An element's `load` or `error` listener as its native callback. */

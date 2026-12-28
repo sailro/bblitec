@@ -16294,6 +16294,33 @@ test("builds markup of form controls as retained elements, and reads the locatio
     assert.match(cpp, /bbl::pal::window_location_search\(/);
 });
 
+test("a <style> element's text is one of the sheets generation knows, any other throwing", () => {
+    const program = (sheet: string): string =>
+        engineProgram(`
+    const add = (css: string): void => {
+        const style = document.createElement("style");
+        style.textContent = css;
+        document.head.appendChild(style);
+    };
+    add(".a { color: red; }");
+    add(${sheet});
+`);
+    const { cpp } = compileIrSource(program('".b { color: blue; }"'), {
+        fileName: "style-sheets.ts",
+    });
+    assert.match(
+        cpp,
+        /if \(bbl_css == "\.a \{ color: red; \}"\) \{[^}]*\} else if \(bbl_css == "\.b \{ color: blue; \}"\) \{[^}]*\} else throw std::logic_error\(/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(program('localStorage.getItem("css") ?? ""'), {
+                fileName: "style-sheets.ts",
+            }),
+        /A <style> element's text is a sheet generation knows here/,
+    );
+});
+
 test("runs a host page's startup script at its script element, in a window application", () => {
     const { cpp, manifest } = compileIrSource(
         STARTUP_ENTRY,
@@ -16394,9 +16421,9 @@ panel(${stack});
     });
     // Each markup the store may set, a superset of the run's: a reassigned
     // local holds any value written to it.
-    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
-        (match) => match[1]!.replace(/\\"/g, '"'),
-    );
+    const arms = [
+        ...cpp.matchAll(/if \(stored == "([^;]*?)"\) \{ return "/g),
+    ].map((match) => match[1]!.replace(/\\"/g, '"'));
     assert.ok(
         arms.includes(
             '<div class="choices stacked"><button class="go">Apply</button><button class="cancel">Apply</button></div>',
@@ -16448,9 +16475,9 @@ document.body.append(root);
 `,
         { fileName: "markup-loop.ts" },
     );
-    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
-        (match) => match[1]!.replace(/\\"/g, '"'),
-    );
+    const arms = [
+        ...cpp.matchAll(/if \(stored == "([^;]*?)"\) \{ return "/g),
+    ].map((match) => match[1]!.replace(/\\"/g, '"'));
     // Each element's markup, within the superset of each field's strings.
     assert.ok(
         arms.includes('<div>a</div><span class="key">1</span>'),

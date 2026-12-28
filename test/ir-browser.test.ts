@@ -1771,10 +1771,16 @@ function apply(css: string, side: boolean) {
 }
 apply(".a{color:red}.c{color:green}", true);
 apply(".b{color:blue}", false);
-apply(String(calls), true);
 console.log(calls);
 globalThis.close();`;
     const { cpp } = compileIrSource(source, { fileName: "styles.ts" });
+    assert.throws(
+        () =>
+            compileIrSource(source + "\napply(String(calls), true);", {
+                fileName: "styles.ts",
+            }),
+        /A <style> element's text is a sheet generation knows here/,
+    );
     assert.equal(cpp.match(/bbl::ui_clear_style_rules\(/g)?.length, 2);
     assert.equal(cpp.match(/bbl::ui_add_class_style\(/g)?.length, 3);
     assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
@@ -1813,9 +1819,7 @@ void ui_set_text(Engine&, UiElementHandle h, std::string text) {
                 "1:1a1c1.a{color:red}.c{color:green}",
                 "4:4b4.b{color:blue}",
                 "3:3b3.b{color:blue}",
-                "52", // Unrecognized text still reaches the setter, with no rule changes.
-                "5:5b5.b{color:blue}",
-                "3",
+                "2",
             ]);
         },
     );

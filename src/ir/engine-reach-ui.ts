@@ -74,7 +74,12 @@ import {
 } from "../host-page-parser.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { uiSelectorId } from "../ui-selector.js";
-import { childCollectionKeys, domViewOf, elementTypeTag } from "./emit-dom.js";
+import {
+    childCollectionKeys,
+    domViewOf,
+    elementTypeTag,
+    storedArmsCpp,
+} from "./emit-dom.js";
 import {
     functionCppName,
     STORE_SPELLING_KIND,
@@ -1988,15 +1993,11 @@ export function reachUiPostPasses(state: ReachState): {
                                           found.add(direct);
                                           continue;
                                       }
-                                      for (const alt of urlStringsOf(
-                                          state,
-                                          arg,
-                                      ) ?? [])
-                                          found.add(alt);
+                                      const known = urlStringsOf(state, arg);
+                                      if (!known) return undefined;
+                                      for (const alt of known) found.add(alt);
                                   }
-                                  return found.size > 0
-                                      ? [...found]
-                                      : undefined;
+                                  return [...found];
                               })())
                             : undefined;
                     if (!sheets || sheets.length === 0)
@@ -2019,11 +2020,21 @@ export function reachUiPostPasses(state: ReachState): {
                     state.storeSpellings.set(expression, {
                         kind: STORE_SPELLING_KIND.styleSheet,
                         dynamic: true,
-                        statements: (engine, element) =>
-                            loweredSheets.map(
-                                ({ source, lowered }, index) =>
-                                    `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                        statements: (engine, element) => [
+                            storedArmsCpp(
+                                "bbl_css",
+                                loweredSheets.map(({ source, lowered }) => ({
+                                    source,
+                                    body: state.uiStyles
+                                        .uiStyleSheetCpp(
+                                            engine,
+                                            element,
+                                            lowered,
+                                        )
+                                        .join(" "),
+                                })),
                             ),
+                        ],
                     });
                 },
                 () => undefined,
