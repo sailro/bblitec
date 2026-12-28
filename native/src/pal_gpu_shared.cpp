@@ -287,36 +287,21 @@ std::optional<PixelViewport> scene_camera_viewport(const Engine& engine, const S
 #endif
 
 #if BBLITE_FLOATING_ORIGIN
-void apply_light_floating_origin(std::span<upstream::LightEntry> entries, std::uint32_t count,
-                                 const Scene& scene, const Engine& engine) {
+void apply_light_floating_origin(std::span<upstream::LightEntry> entries, const Scene& scene,
+                                 const Engine& engine) {
     const Vec3d offset = floating_origin_offset(scene, engine);
-    std::uint32_t written = 0;
-    for (const LightHandle handle : scene.lights) {
-        if (written >= count)
-            break;
-        const LightRecord* light = handle_find(engine.lights, handle);
-        if (!light)
-            continue;
-        // The pin's own test: the type tag in `vLightData.w`, 0 for a point
-        // light and 2 for a spot. A direction-only entry is left alone.
-        const float type = entries[written].vLightData[3];
-        if (type == 0.0f || type == 2.0f) {
-            // From the light's WORLD translation, which is what
-            // `applyLightFoOffset` rewrites the slot from -- and what the
-            // writer beside it already reads. `light.position` agrees for
-            // an unparented light and would drift the moment one is not.
-            // From `light.position`, which is the field the entry writer
-            // composes its own local matrix from and the one every path
-            // fills -- the glTF punctual-light emission writes the
-            // flattened world there and leaves `local_matrix` alone, so
-            // reading that instead would put an imported light at the
-            // origin.
-            entries[written].vLightData[0] = static_cast<float>(light->position.x - offset.x);
-            entries[written].vLightData[1] = static_cast<float>(light->position.y - offset.y);
-            entries[written].vLightData[2] = static_cast<float>(light->position.z - offset.z);
-        }
-        ++written;
-    }
+    for_each_packed_light(
+        scene, engine, entries.size(), [&](const LightRecord& light, std::size_t slot) {
+            // The pin's own test: the type tag in `vLightData.w`, 1 for a
+            // directional light and 3 for a hemispheric one.
+            std::array<float, 4>& data = entries[slot].vLightData;
+            if (data[3] == 1.0f || data[3] == 3.0f)
+                return;
+            const std::array<double, 16> world = upstream::light_world_matrix_f64(light);
+            data[0] = static_cast<float>(world[12] - offset.x);
+            data[1] = static_cast<float>(world[13] - offset.y);
+            data[2] = static_cast<float>(world[14] - offset.z);
+        });
 }
 #endif
 
@@ -1919,7 +1904,7 @@ std::vector<std::uint8_t> pinned_lights_block(const Scene& scene, const Engine& 
                           });
     header[0] = count;
 #if BBLITE_FLOATING_ORIGIN
-    apply_light_floating_origin(entries, count, scene, engine);
+    apply_light_floating_origin(entries, scene, engine);
 #endif
     std::vector<std::uint8_t> bytes(sizeof(header) + entries.size() * sizeof(upstream::LightEntry));
     std::memcpy(bytes.data(), header.data(), sizeof(header));
