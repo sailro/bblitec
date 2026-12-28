@@ -922,7 +922,7 @@ struct VatData {
     std::uint32_t bake = invalid_handle;
     std::array<float, 8> settings{};
     std::uint64_t settings_version = 1;
-    float time = 0.0f;
+    double time = 0.0;
     std::vector<float> instance_params;
     std::uint32_t instance_texels = 0;
     std::uint64_t instance_version = 0;
@@ -5197,13 +5197,6 @@ struct AssetRecord {
      * controller is not ticked, with it the pose lands anyway.
      */
     std::function<void(std::size_t, bool)> apply_clip_pose;
-    /**
-     * One clip's duration in seconds. The VAT bake needs it to size the
-     * clip's row block -- `round(duration * frameRate) + 1` frames -- and
-     * the clip table lives inside the generated loader's own runtime, so
-     * this is the reader for it, beside the writers above.
-     */
-    std::function<float(std::size_t)> clip_duration;
     /** VAT binding lookup over the group's shared glTF skeleton bindings. */
     std::function<bool(MeshHandle)> animation_has_skeleton;
     /** Source goToFrameCpu, which seeks without publishing GPU palettes. */

@@ -1,10 +1,9 @@
 import ts from "typescript";
 import { pinnedErrorCode } from "./pinned-error.js";
 import { LoweredSource, LoweringContext } from "./context.js";
-import { lowerGltfVatBinding } from "./gltf/vat-binding.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
-import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
+import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
+import { lowerVatBake } from "./vat-bake.js";
 import { lowerPreparedVatValidation } from "./vat-prepared.js";
 
 import { recordAt } from "../compiler/record-access.js";
@@ -37,29 +36,18 @@ export class VatLowerer {
     }): LoweredSource {
         const file = this.context.sourceFile(VAT_MODULE);
         const defaultFrameRate = this.pinnedDefaultFrameRate(file);
-        // The per-clip bake loop `bake_vat` restates: the empty-clip refusal,
-        // the palette read, the row block per clip, and the rows themselves.
-        this.assertInventory(
-            this.context.functionDeclaration(VAT_MODULE, "prepareVatMany")
-                .declaration,
-            "prepareVatMany",
-            [
-                "if statement",
-                "variable statement",
-                "other statement",
-                "expression statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "for statement",
-                "return statement",
-            ],
+        const attach = this.context.functionDeclaration(
+            VAT_MODULE,
+            "attachVat",
+        ).declaration;
+        // The clip an attach starts, which `attach_vat` picks from the rows.
+        this.context.assertStatementShapes(
+            attach,
+            attach.body!.statements.slice(-2),
+            'handle.play(clip ?? Object.keys(baked.clips)[0] ?? ""); return handle;',
+            "VAT attach's first clip",
         );
-        this.assertInventory(
-            this.context.functionDeclaration(VAT_MODULE, "bakeVat").declaration,
-            "bakeVat",
-            ["return statement"],
-        );
+        const bake = options.baked ? lowerVatBake(this.context) : undefined;
         return {
             modulePath: VAT_MODULE,
             symbolName:
@@ -74,11 +62,10 @@ export class VatLowerer {
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_json.hpp>
-
+${(bake?.includes ?? []).map((path) => `#include <${path}>\n`).join("")}
 #include <algorithm>
 ${options.prepared ? "#include <array>\n" : ""}#include <cmath>
-${options.prepared ? "#include <compare>\n#include <cstring>\n#include <iterator>\n" : ""}#include <limits>
-#include <stdexcept>
+${options.prepared ? "#include <compare>\n#include <cstring>\n#include <iterator>\n" : ""}#include <stdexcept>
 ${options.prepared ? "#include <unordered_map>\n" : ""}
 namespace bbl {
 namespace {
@@ -121,7 +108,7 @@ const VatClipRow* vat_clip(
 
 } // namespace
 
-${options.baked ? this.lowerBake() : ""}VatHandle attach_vat(
+${bake?.source ?? ""}VatHandle attach_vat(
     Engine& engine,
     MeshHandle mesh,
     VatBake baked,
@@ -131,8 +118,7 @@ ${options.baked ? this.lowerBake() : ""}VatHandle attach_vat(
     }
     MeshRecord& record = vat_mesh(engine, mesh);
     if (!record.skinned) {
-        throw std::runtime_error(
-            "attachVat: mesh has no skeleton (bake first, attach before clearing it).");
+        throw std::runtime_error("#${pinnedErrorCode(this.context, attach)}");
     }
     record.has_vat = true;
     record.vat = VatData{};
@@ -177,13 +163,13 @@ void seek_vat(Engine& engine, double seconds) {
     // pose at full precision, which is what makes the frozen native frame
     // the frozen browser frame.
     const double frame = bbl::js::round_js(
-        seconds * static_cast<double>(kVatDefaultFrameRate));
+        seconds * kVatDefaultFrameRate);
     for (std::size_t mesh = 0; mesh < engine.meshes.size(); ++mesh) {
         MeshRecord& record = engine.meshes[mesh];
         if (!record.has_vat) continue;
         record.vat.settings[2] = static_cast<float>(frame);
         record.vat.settings[3] = 0.0f;
-        record.vat.time = 0.0f;
+        record.vat.time = 0.0;
         record.vat.settings[4] = 0.0f;
         record.vat.settings_version += 1;${
             options.instances
@@ -403,150 +389,6 @@ js::Array<VatBake> create_vat_bakes(
 `;
     }
 
-    /** `bakeVat`: the clip-by-clip pose bake into a new texture. */
-    private lowerBake(): string {
-        const clipFrames = lowerPinnedFunction(
-            this.context,
-            VAT_MODULE,
-            "clipFrameCount",
-            [
-                {
-                    pinned: "group",
-                    kind: "record",
-                    cpp: "group",
-                    annotation: "AnimationGroup",
-                    specialized: true,
-                    binding: { cpp: "group", type: "opaque" },
-                },
-            ],
-            {
-                cppName: "vat_clip_frames",
-                returns: "double",
-                leadingParameters: ["double duration"],
-                memberBindings: new Map([
-                    ["group.duration", { cpp: "duration", type: "scalar" }],
-                    // The glTF animation lowering refuses groups with an own frameRate.
-                    ["group.frameRate", absentBinding("undefined")],
-                    [
-                        "DEFAULT_FRAME_RATE",
-                        { cpp: "kVatDefaultFrameRate", type: "scalar" },
-                    ],
-                ]),
-            },
-        );
-        return `namespace {
-
-${lowerGltfVatBinding(this.context)}
-
-${clipFrames}
-
-} // namespace
-
-VatBake bake_vat(
-    Engine& engine,
-    MeshHandle mesh,
-    const std::vector<AnimationGroupHandle>& groups) {
-    MeshRecord& record = vat_mesh(engine, mesh);
-    gltf_vat_require_skeleton(record.skinned && !record.has_vat, record.name);
-    VatBakeRecord bake;
-    // Every clip contributes a contiguous row block, clip 0 first, in the
-    // order the container hands them over -- the pin's own layout, which
-    // the clip row map then indexes.
-    std::uint32_t total_frames = 0;
-    std::vector<std::uint32_t> frames_per_clip;
-    frames_per_clip.reserve(groups.size());
-    for (const AnimationGroupHandle group : groups) {
-        if (group.value >= engine.animation_groups.size()) {
-            throw std::runtime_error("bakeVat names no such clip.");
-        }
-        const AnimationGroupRecord& clip_record =
-            ${recordAt("engine.animation_groups", "group")};
-        if (clip_record.asset >= engine.assets.size()) {
-            throw std::runtime_error("bakeVat clip has no asset.");
-        }
-        const AssetRecord& asset = engine.assets[clip_record.asset];
-        const bool has_binding = gltf_vat_binding_of(
-            record.skinned && !record.has_vat,
-            static_cast<bool>(asset.animation_has_skeleton),
-            [&]() { return asset.animation_has_skeleton(mesh); });
-        const auto palette = has_binding && asset.animation_bone_palette
-            ? asset.animation_bone_palette(mesh)
-            : std::vector<std::array<float, 16>>{};
-        gltf_vat_require_binding(has_binding,
-            static_cast<double>(palette.size()),
-            static_cast<double>(record.bone_matrices.size()), record.name, clip_record.name);
-        if (!asset.animation_cpu_go_to_frame || !asset.animation_bone_palette) {
-            throw std::runtime_error("CPU-only animation evaluation is unavailable for this animation controller");
-        }
-        const float duration = asset.clip_duration
-            ? asset.clip_duration(clip_record.clip)
-            : 0.0f;
-        const double frame_count = vat_clip_frames(static_cast<double>(duration));
-        if (!std::isfinite(frame_count) || frame_count < 0.0 ||
-            frame_count > static_cast<double>(
-                std::numeric_limits<std::uint32_t>::max() - total_frames))
-            throw std::runtime_error("VAT frame count exceeds native texture storage.");
-        const auto frames = static_cast<std::uint32_t>(frame_count);
-        frames_per_clip.push_back(frames);
-        bake.clips.push_back(VatClipRow{
-            clip_record.name,
-            static_cast<double>(total_frames),
-            static_cast<double>(frames),
-            static_cast<double>(kVatDefaultFrameRate)});
-        total_frames += frames;
-    }
-    bake.frame_count = std::max(1u, total_frames);
-    // Refused before the seek, not after: a default-constructed handle is
-    // index 0, so seeking one would either throw group_record's own
-    // "Invalid animation group handle" -- naming the wrong thing -- or,
-    // when the engine holds groups from another asset, silently pose the
-    // mesh from an unrelated clip.
-    if (groups.empty()) {
-        throw std::runtime_error(
-            "bakeVat: the container published no animation groups, so "
-            "there is no clip to bake.");
-    }
-    bake.bone_count =
-        static_cast<std::uint32_t>(record.bone_matrices.size());
-    if (bake.bone_count == 0) {
-        throw std::runtime_error(
-            "bakeVat: the mesh published no bone palette to bake.");
-    }
-    const std::size_t floats_per_frame =
-        static_cast<std::size_t>(bake.bone_count) * 16u;
-    auto texels = std::make_shared<GpuTextureTexels>();
-    texels->width = bake.bone_count * 4u;
-    texels->height = bake.frame_count;
-    texels->rgba.assign(
-        static_cast<std::size_t>(bake.frame_count) * floats_per_frame,
-        0.0f);
-    std::size_t row = 0;
-    for (std::size_t index = 0; index < groups.size(); ++index) {
-        const AnimationGroupRecord& clip_record = ${recordAt("engine.animation_groups", "groups[index]")};
-        const AssetRecord& asset = engine.assets[clip_record.asset];
-        const std::uint32_t frames = frames_per_clip[index];
-        for (std::uint32_t frame = 0; frame < frames; ++frame) {
-            asset.animation_cpu_go_to_frame(clip_record.clip, static_cast<double>(frame));
-            const auto matrices = asset.animation_bone_palette(mesh);
-            for (std::size_t bone = 0; bone < bake.bone_count; ++bone) {
-                std::copy_n(
-                    matrices.at(bone).data(),
-                    16,
-                    texels->rgba.data() + row * floats_per_frame + bone * 16);
-            }
-            ++row;
-        }
-        // stopAnimation after each clip: the bake replaces live playback.
-        stop_animation(engine, groups[index]);
-    }
-    bake.texture = publish_gpu_texture_identity(engine);
-    bake.texture.texels = std::move(texels);
-    return vat_store_bake(engine, std::move(bake));
-}
-
-`;
-    }
-
     /** Look up one method on `attachVat`'s `handle` literal. */
     private attachHandleMethod(name: string): {
         file: ts.SourceFile;
@@ -674,7 +516,7 @@ VatBake bake_vat(
                         ? [
                               `${indent}// writeUbo uploads the whole block, whose clock lane is the handle's`,
                               `${indent}// own clock: a setVatTime write does not survive it.`,
-                              `${indent}vat.settings[4] = vat.time;`,
+                              `${indent}vat.settings[4] = static_cast<float>(vat.time);`,
                               `${indent}vat.settings_version += 1;`,
                           ]
                         : [`${indent}vat.settings_version += 1;`];
@@ -703,7 +545,7 @@ ${body}
         const { file, method } = this.attachHandleMethod("update");
         const body = lowerPinnedBody(file, method.body.statements, {
             bindings: new Map<string, PinnedBinding>([
-                ["time", { cpp: "time", type: "scalar" }],
+                ["time", { cpp: "vat.time", type: "scalar" }],
                 ["dt", { cpp: "delta_seconds", type: "scalar" }],
                 ["ubo", { cpp: "vat.settings", type: "f32" }],
             ]),
@@ -724,9 +566,7 @@ void vat_update(
     VatHandle handle,
     double delta_seconds) {
     VatData& vat = vat_data(engine, handle);
-    double time = static_cast<double>(vat.time);
 ${body}
-    vat.time = static_cast<float>(time);
 }
 `;
     }
@@ -1062,25 +902,6 @@ void vat_set_instances(
 ${expand}
 }
 `;
-    }
-
-    /**
-     * The statement inventory of a pinned body the emitted VAT functions
-     * restate: the shape checks above say each asserted statement is
-     * present, and only the inventory notices one the pin adds between them.
-     */
-    private assertInventory(
-        declaration: ts.FunctionDeclaration,
-        symbolName: string,
-        expected: readonly string[],
-    ): void {
-        this.context.assertStatementInventory(
-            declaration,
-            declaration.body!.statements,
-            symbolName,
-            "the emitted VAT bake restates a body",
-            expected,
-        );
     }
 
     private pinnedDefaultFrameRate(file: ts.SourceFile): number {
