@@ -1284,18 +1284,22 @@ export class PinnedRecordModel {
                     ),
                 };
             }
-            // A dictionary (`{ [key: string]: string }`): a Map by key, whose
-            // missing keys read `undefined` (noUncheckedIndexedAccess).
+            // A dictionary (`{ [key: string]: string }`, `Record<number,
+            // T>`): a Map by key, whose missing keys read `undefined`
+            // (noUncheckedIndexedAccess).
             const indexes = this.checker.getIndexInfosOfType(type);
+            const key = indexes[0]
+                ? primitiveRecordShape([indexes[0].keyType])
+                : undefined;
             if (
                 type.getProperties().length === 0 &&
                 signatures.length === 0 &&
                 indexes.length === 1 &&
-                indexes[0]!.keyType.flags & ts.TypeFlags.String
+                (key?.kind === "string" || key?.kind === "number")
             )
                 return {
                     kind: "map",
-                    key: { kind: "string" },
+                    key,
                     value: this.shapeOf(indexes[0]!.type, site),
                 };
             if (type.getProperties().length === 0 && signatures.length === 0)
@@ -6636,15 +6640,23 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
         }
         if (ts.isConditionalExpression(unwrapped)) {
-            // A value record where its absence is held too (`fragment: c ?
-            // {...} : undefined`): its literal arm is the optional's present
-            // value, so both arms are the optional.
-            const record = stripOptional(to);
+            const detected = this.detectedArm(unwrapped);
+            if (detected) return this.convert(detected, to);
+            // A value record, a dictionary or a typed array where its absence
+            // is held too (`fragment: c ? {...} : undefined`): the arm that
+            // builds one is the optional's present value, so both arms are
+            // the optional.
+            const held = stripOptional(to);
             const arm = (expression: ts.Expression) =>
                 to.kind === "optional" &&
-                record.kind === "record" &&
-                !this.model.record(record.name).spec.reference &&
-                ts.isObjectLiteralExpression(unwrapTypePreserving(expression))
+                (((held.kind === "map" ||
+                    (held.kind === "record" &&
+                        !this.model.record(held.name).spec.reference)) &&
+                    ts.isObjectLiteralExpression(
+                        unwrapTypePreserving(expression),
+                    )) ||
+                    (held.kind === "typed" &&
+                        ts.isNewExpression(unwrapTypePreserving(expression))))
                     ? `${this.cpp(to)}(${this.convert(expression, to)})`
                     : this.convert(expression, to);
             return `(${this.truthy(unwrapped.condition)} ? ${arm(unwrapped.whenTrue)} : ${arm(unwrapped.whenFalse)})`;
@@ -7167,9 +7179,15 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
 
     /** The C++ spelling of a pinned local or parameter an adapter names. */
     private localNamed(name: string, site: ts.Node): string {
-        const found = [...this.locals].filter(
-            ([symbol]) => symbol.name === name,
-        );
+        let found = [...this.locals].filter(([symbol]) => symbol.name === name);
+        // Sibling scopes may each declare the name: the one `site` sees.
+        if (found.length > 1) {
+            const visible = this.checker.getSymbolsInScope(
+                site,
+                ts.SymbolFlags.Variable,
+            );
+            found = found.filter(([symbol]) => visible.includes(symbol));
+        }
         if (found.length !== 1)
             return this.refuse(
                 site,
@@ -7735,20 +7753,44 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         return `${value}.strict_equals(${this.convert(other, otherShape)})`;
     }
 
-    private typeofTest(operand: ts.Expression, expected: string): string {
+    /** What `typeof` answers for a global the platform provides, which is always present. */
+    private platformTypeof(
+        operand: ts.Expression,
+    ): "function" | "object" | undefined {
         // Feature detection of a class the platform provides (`typeof
         // AudioBuffer !== "undefined"`), or of the language's own buffer.
         const library = this.libraryName(operand);
-        if (library !== undefined && this.classShape(library) !== undefined)
-            return expected === "function" ? "true" : "false";
-        // A platform object the schema reads members of (`typeof navigator`).
-        if (
-            library !== undefined &&
-            [...(this.model.schema.globalValues?.keys() ?? [])].some((key) =>
-                key.startsWith(`${library}.`),
-            )
-        )
-            return expected === "object" ? "true" : "false";
+        if (library === undefined) return undefined;
+        if (this.classShape(library) !== undefined) return "function";
+        // A platform object the schema reads or calls members of (`typeof
+        // navigator`, `typeof performance`).
+        return [
+            ...(this.model.schema.globalValues?.keys() ?? []),
+            ...(this.model.schema.globals?.keys() ?? []),
+        ].some((key) => key.startsWith(`${library}.`))
+            ? "object"
+            : undefined;
+    }
+
+    /** The arm a feature detection selects (`typeof performance !== "undefined" ? a : b`). */
+    private detectedArm(
+        node: ts.ConditionalExpression,
+    ): ts.Expression | undefined {
+        const condition = unwrapTypePreserving(node.condition);
+        const test = ts.isBinaryExpression(condition)
+            ? matchTypeofComparison(condition, unwrapTypePreserving)
+            : undefined;
+        if (!test || !ts.isStringLiteral(test.expected)) return undefined;
+        const platform = this.platformTypeof(test.operand);
+        if (platform === undefined) return undefined;
+        return (platform === test.expected.text) === test.equality.equal
+            ? node.whenTrue
+            : node.whenFalse;
+    }
+
+    private typeofTest(operand: ts.Expression, expected: string): string {
+        const platform = this.platformTypeof(operand);
+        if (platform !== undefined) return String(platform === expected);
         // A thenable check of a promise (`typeof result.then === "function"`).
         const member = unwrapTypePreserving(operand);
         if (
@@ -8193,11 +8235,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 return this.keyedMemberRead(node, shape.name, owner);
             case "map":
                 // A dictionary's entry, absent for a missing key.
-                if (stripOptional(shape.key).kind !== "string")
-                    return this.refuse(
-                        node,
-                        "Pinned element read of a non-dictionary map.",
-                    );
+                this.requireDictionary(node, shape);
                 return this.narrowed(
                     this.collectionResult(
                         `${owner}.get_owned(${this.convert(node.argumentExpression, shape.key)})`,
@@ -10825,15 +10863,33 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             : value;
     }
 
-    /** A dictionary literal: its entries set in source order. */
+    /** `owner[key]` names a dictionary's entry: a plain object's, by string or number. */
+    private requireDictionary(
+        node: ts.ElementAccessExpression,
+        shape: Extract<RecordShape, { kind: "map" }>,
+    ): void {
+        const key = stripOptional(shape.key).kind;
+        if (key !== "string" && key !== "number")
+            this.refuse(node, "Pinned element access of a non-dictionary map.");
+    }
+
+    /** A dictionary literal: its entries set in source order, a spread dictionary's among them. */
     private dictionaryLiteral(
         node: ts.ObjectLiteralExpression,
         shape: Extract<RecordShape, { kind: "map" }>,
     ): string {
+        if (node.properties.length === 0) return `${this.cpp(shape)}{}`;
         if (stripOptional(shape.key).kind !== "string")
             return this.refuse(node, "Pinned dictionary keyed by non-strings.");
         const map = this.temporary("dictionary");
         const entries = node.properties.map((property) => {
+            if (
+                ts.isSpreadAssignment(property) &&
+                this.same(this.shapeAt(property.expression), shape)
+            ) {
+                const entry = this.temporary("entry");
+                return `for (const auto& ${entry} : ${this.convert(property.expression, shape)}) ${map}.set(${entry}.first, ${entry}.second);`;
+            }
             const key = ts.isPropertyAssignment(property)
                 ? propertyKey(property.name)
                 : undefined;
@@ -11709,6 +11765,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     },
                 };
             }
+            if (shape.kind === "map") {
+                this.requireDictionary(node, shape);
+                return {
+                    storage: shape.value,
+                    store: (value) =>
+                        `static_cast<void>(${owner}.set(${this.convert(node.argumentExpression, shape.key)}, ${value}))`,
+                };
+            }
             return this.refuse(node, "Pinned element write to a non-array.");
         }
         return this.refuse(node, "Pinned assignment target.");
@@ -12073,12 +12137,19 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (
             shape.kind === "tuple" ||
             (shape.kind === "array" &&
-                this.checker.isTupleType(this.typeAt(initializer)))
+                (this.checker.isTupleType(this.typeAt(initializer)) ||
+                    // A tuple type the pin ships erased, in the schema's shape.
+                    this.typeAt(initializer).flags & ts.TypeFlags.Any))
         ) {
             const source = this.temporary("destructured");
             return [
                 `${indent}const ${this.cpp(shape)} ${source} = ${this.convert(initializer, shape)};`,
-                ...this.tuplePattern(pattern, source, indent, shape.kind),
+                ...this.tuplePattern(
+                    pattern,
+                    source,
+                    indent,
+                    shape.kind === "array" ? shape.element : undefined,
+                ),
             ];
         }
         return this.refuse(
@@ -12092,34 +12163,30 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         pattern: ts.ArrayBindingPattern,
         source: string,
         indent: string,
-        kind: "tuple" | "array" = "tuple",
+        element?: RecordShape,
     ): string[] {
         const lines: string[] = [];
-        for (const [index, element] of pattern.elements.entries()) {
-            if (ts.isOmittedExpression(element)) continue;
+        for (const [index, binding] of pattern.elements.entries()) {
+            if (ts.isOmittedExpression(binding)) continue;
             if (
-                element.dotDotDotToken ||
-                element.initializer ||
-                !ts.isIdentifier(element.name)
+                binding.dotDotDotToken ||
+                binding.initializer ||
+                !ts.isIdentifier(binding.name)
             )
-                return this.refuse(element, "Pinned destructuring element.");
-            const elementShape: RecordShape =
-                kind === "array"
-                    ? this.shapeAt(element.name)
-                    : { kind: "number" };
-            const value =
-                kind === "array"
-                    ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
-                    : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
-            const symbol = declaredSymbol(this.checker, element.name);
+                return this.refuse(binding, "Pinned destructuring element.");
+            const elementShape: RecordShape = element ?? { kind: "number" };
+            const value = element
+                ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
+                : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
+            const symbol = declaredSymbol(this.checker, binding.name);
             const captured = symbol ? this.locals.get(symbol) : undefined;
             if (captured?.captured) {
                 lines.push(`${indent}${this.localCpp(captured)} = ${value};`);
                 continue;
             }
-            const cpp = this.declare(element.name, elementShape);
+            const cpp = this.declare(binding.name, elementShape);
             lines.push(
-                `${indent}${this.mayBeUnread(element.name) ? "[[maybe_unused]] " : ""}${this.cpp(elementShape)} ${cpp} = ${value};`,
+                `${indent}${this.mayBeUnread(binding.name) ? "[[maybe_unused]] " : ""}${this.cpp(elementShape)} ${cpp} = ${value};`,
             );
         }
         return lines;

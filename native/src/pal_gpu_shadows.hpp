@@ -444,9 +444,9 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
 #endif
 #if BBLITE_SHADOWS_CSM
                             if (csm_fit) {
-                            upstream::update_csm_cascades(generator, light_record,
-                                                          handle_at(engine.cameras, scene.camera),
-                                                          aspect, refresh.casters);
+                            upstream::csm_fit_cascades(
+                                generator.csm_cascades, generator, light_record,
+                                handle_at(engine.cameras, scene.camera), aspect, refresh.casters);
                         } else
 #endif
                         {

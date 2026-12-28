@@ -26,9 +26,15 @@ namespace bbl::pinned {
 /** A JavaScript object the pin keeps only for its identity (`{}`). */
 struct PlainObject {};
 
-/** `x !== undefined && x !== null`: presence of an optional or a handle. */
+/**
+ * `x !== undefined && x !== null`: presence of an optional or a handle. A
+ * view held by value has no absent state.
+ */
 template <class T> [[nodiscard]] bool truthy_object(const T& value) {
-    return static_cast<bool>(value);
+    if constexpr (std::is_constructible_v<bool, const T&>)
+        return static_cast<bool>(value);
+    else
+        return true;
 }
 
 /** JavaScript truthiness of a lowered value. */

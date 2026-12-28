@@ -23,7 +23,9 @@ const MODULE = "src/fixture/record-collections.ts";
  * optional view of its own member, destructuring `for...of` over records
  * and map entries, an effectful optional-chain head evaluated once, a Map
  * seeded from a mapped list, a closure default reading an earlier
- * parameter, unread callback parameters, optional array elements and a
+ * parameter, unread callback parameters, optional array elements,
+ * dictionaries by string and number written by key, spread and held
+ * optionally, a detected platform global and a
  * `Promise<void>` taken as `Promise<unknown>`. `run` prints what it
  * computed.
  */
@@ -168,6 +170,28 @@ function slots(plans: Plan[]): string {
     return [list[0]?.id ?? -1, list[1]?.id ?? -1, list[5]?.id ?? -1].join(",");
 }
 
+function dictionaries(capture: boolean): string {
+    const lanes: Record<number, Float32Array> | undefined = capture ? {} : undefined;
+    const scratch = capture ? new Float32Array(2) : undefined;
+    if (lanes) {
+        lanes[4] = new Float32Array([1, 2]);
+        lanes[4] = new Float32Array([3, 5]);
+    }
+    const named: Record<string, number> = {};
+    named["b"] = 1;
+    named["a"] = 2;
+    named["b"] = 7;
+    const copied: Record<string, number> = { ...named, c: 9 };
+    named["a"] = 0;
+    const held = lanes ? lanes[4] : undefined;
+    const missing = lanes ? lanes[5] : undefined;
+    return [held ? held[1]! : -1, missing ? 1 : 0, scratch ? scratch.length : -1, copied["a"] ?? -1, copied["b"] ?? -1, copied["c"] ?? -1].join(",");
+}
+
+function clock(): number {
+    return typeof performance !== "undefined" ? performance.now() * 0 : Date.now();
+}
+
 async function idle(): Promise<void> {}
 
 async function settled(): Promise<string> {
@@ -203,6 +227,9 @@ export async function run(): Promise<string> {
         \`\${scaled([1, 2], 3).join(",")}|\${scaled([1, 2], 3, (value) => value - 1).join(",")}\`,
         slots(plans),
         String(ignore(5, "x")),
+        dictionaries(true),
+        dictionaries(false),
+        String(clock()),
         settledText,
     ];
     return lines.join("\\n");
@@ -242,6 +269,7 @@ function lowered(source: string): string {
             })),
             values: new Map(),
             adapters: new Map(),
+            globals: new Map([["performance.now", { cpp: () => "1.0" }]]),
             exported: new Set([`${MODULE}#run`]),
         },
     );

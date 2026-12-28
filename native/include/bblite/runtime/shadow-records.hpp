@@ -65,6 +65,8 @@ struct CsmCoverageState {
     double fit_pose = -1.0;
     /** The camera change the receivers were last notified of. */
     double notified_camera_version = -1.0;
+    /** The reused list a frame merges its missed and spread cascades in. */
+    js::Array<double> merged{};
 };
 
 /**
@@ -195,7 +197,7 @@ struct ShadowGeneratorRecord {
     /**
      * CSM only: the cascade configuration, and the fit it produces.
      *
-     * `csm_cascades` is refilled by `update_csm_cascades` on every frame
+     * `csm_cascades` is refilled by `csm_fit_cascades` on every frame
      * the pinned render gate finds due, and is what both the caster passes
      * and the receiver's 320-byte block are read from. An unset
      * `csm_shadow_max_z` is the pin's own `?? null`, resolved against the

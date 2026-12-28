@@ -18,10 +18,11 @@ import {
 } from "../compiler/syntax.js";
 
 const modulePath = "src/shadow/csm-shadow-task-hooks.ts";
+const cacheModule = "src/shadow/csm-shadow-cache.ts";
 
 type Shape =
     | { kind: "number" | "boolean" }
-    | { kind: "buffer"; width: "f32" | "f64-buffer" }
+    | { kind: "buffer"; width: "f32" | "f64-buffer" | "f64-list" }
     | { kind: "array"; element: Shape }
     | { kind: "record"; members: ReadonlyMap<string, Member> }
     | { kind: "optional"; value: Shape };
@@ -42,6 +43,7 @@ const number: Shape = { kind: "number" };
 const boolean: Shape = { kind: "boolean" };
 const f32: Shape = { kind: "buffer", width: "f32" };
 const f64: Shape = { kind: "buffer", width: "f64-buffer" };
+const grown: Shape = { kind: "buffer", width: "f64-list" };
 const optionalNumber: Shape = { kind: "optional", value: number };
 
 function record(members: Readonly<Record<string, Shape | Member>>): Shape {
@@ -842,6 +844,110 @@ ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statemen
 }`;
 }
 
+/**
+ * `cascadesLeavingCoverage`: the cascades whose published map no longer
+ * covers the camera's current slice, or nothing when every one still does.
+ * `ubo_data` is the receiver block the generator published
+ * (`state._uboData`) and `published_views` the owned copies of its light
+ * views; `project` is the camera's view-projection, as the cascade fit takes
+ * it. The reused scratch of the pin's coverage state is the call's own.
+ */
+export function lowerCascadesLeavingCoverage(context: LoweringContext): string {
+    const { file, declaration } = context.functionDeclaration(
+        cacheModule,
+        "cascadesLeavingCoverage",
+    );
+    const scope = numericScope();
+    scope.calls = new Map([
+        [
+            "invertMat4ToRefOrIdentity",
+            (args: readonly string[]) =>
+                `mat4_invert_to_ref_or_identity(${args.join(", ")})`,
+        ],
+        [
+            "_csmSliceCornersInto",
+            (args: readonly string[]) =>
+                `csm_slice_corners_into(${args.join(", ")})`,
+        ],
+    ]);
+    const lowerer = new CsmNumericAdapter(
+        context,
+        file,
+        scope,
+        new Map([
+            [
+                "getViewProjectionMatrix",
+                {
+                    shape: f64,
+                    cpp: (args: readonly string[]) =>
+                        `project(${args.join(", ")})`,
+                },
+            ],
+        ]),
+    );
+    bindParameters(context, lowerer, declaration, [
+        {
+            name: "state",
+            annotation: "CsmCachedTaskState",
+            cpp: "state",
+            shape: record({
+                _uboData: { shape: f32, cpp: () => "ubo_data" },
+                _cameras: { shape: f64, cpp: () => "published_views" },
+                _publishedViews: {
+                    shape: { kind: "array", element: f32 },
+                    cpp: () => "published_views",
+                },
+            }),
+        },
+        {
+            name: "camera",
+            annotation: "Camera",
+            cpp: "camera",
+            shape: cameraShape,
+        },
+        {
+            name: "aspect",
+            annotation: "number",
+            cpp: "effective_aspect",
+            shape: number,
+        },
+        {
+            name: "coverage",
+            annotation: "CsmCoverageState",
+            cpp: "coverage",
+            shape: record({
+                _invViewProj: { shape: f32, cpp: () => "inverse_projection" },
+                _corners: { shape: cornersShape, cpp: () => "slice_corners" },
+                _missed: { shape: grown, cpp: () => "missed" },
+            }),
+        },
+    ]);
+    scope.returnValue = (expression) => {
+        const returned = expression && context.unwrapExpression(expression);
+        if (
+            !returned ||
+            !ts.isConditionalExpression(returned) ||
+            context.unwrapExpression(returned.whenFalse).kind !==
+                ts.SyntaxKind.NullKeyword
+        )
+            return context.contractError(
+                expression ?? declaration,
+                "Expected the missed cascades, or null for none.",
+            );
+        return `${lowerer.truthTest(returned.condition)} ? js::Nullable<js::Array<double>>(${lowerer.expression(returned.whenTrue)}) : js::Nullable<js::Array<double>>()`;
+    };
+    return `// ${context.provenance(cacheModule, "cascadesLeavingCoverage")}
+template <typename Views, typename Camera, typename Project>
+inline js::Nullable<js::Array<double>> csm_cascades_leaving_coverage(
+    const std::array<float, 80>& ubo_data, const Views& published_views,
+    const Camera& camera, double effective_aspect, const Project project) {
+    std::array<float, 16> inverse_projection{};
+    std::array<std::array<double, 3>, 8> slice_corners{};
+    js::Array<double> missed;
+${declaration.body!.statements.flatMap((statement) => lowerer.statement(statement, "    ")).join("\n")}
+}`;
+}
+
 function lowerCascades(context: LoweringContext): string {
     const { file, declaration } = context.functionDeclaration(
         modulePath,
@@ -936,13 +1042,16 @@ function lowerCascades(context: LoweringContext): string {
                   declaration,
                   "Expected the CSM cascade result.",
               );
-    return `// ${context.provenance(modulePath, "_computeCsmCascades")}
+    return `/** \`_computeCsmCascades\`' own \`radiusScale\` default. */
+inline constexpr double csm_default_radius_scale = ${context.doubleLiteral(radiusDefault)};
+
+// ${context.provenance(modulePath, "_computeCsmCascades")}
 template <typename Camera, typename Light, typename Project>
 inline CsmCascades& csm_compute_cascades(
     double effective_aspect, const Camera& camera,
     const Light& light, const CsmConfig& cfg,
     const std::vector<ShadowCaster>& casters, CsmCascadeScratch& scratch,
-    const Project project, double radius_scale = ${context.doubleLiteral(radiusDefault)}) {
+    const Project project, double radius_scale = csm_default_radius_scale) {
 ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statement, "    ")).join("\n")}
 }`;
 }
