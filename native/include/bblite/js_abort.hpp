@@ -207,30 +207,4 @@ private:
     AbortSignal signal_;
 };
 
-/**
- * DOM "add an event listener" with a `signal` option. An empty signal (the option absent) adds
- * plainly; an aborted one adds nothing. Otherwise `add(lease)` adds the listener (false for a
- * duplicate, which the signal never removes) and abort removes exactly that listener, before the
- * signal's own `abort` listeners run.
- */
-template <typename Add> void add_event_listener(const AbortSignal& signal, Add&& add) {
-    if (!signal) {
-        static_cast<void>(add(ListenerLeasePtr{}));
-        return;
-    }
-    if (signal.aborted())
-        return;
-    auto lease = std::make_shared<ListenerLease>();
-    if (!add(lease))
-        return;
-    const auto algorithm =
-        signal.add_algorithm([weak = std::weak_ptr<ListenerLease>(lease)](const Error&) {
-            if (const auto held = weak.lock()) {
-                held->removed = true;
-                held->release = nullptr;
-            }
-        });
-    lease->release = signal.algorithm_release(algorithm);
-}
-
 } // namespace bbl::js
