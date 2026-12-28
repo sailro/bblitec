@@ -805,6 +805,8 @@ ModelGeometry decode_gltf_primitive(
     }
     geometry.has_tangents = tangents != nullptr;
     geometry.has_uvs = true;
+    geometry.gltf_flat_normals = flat_normal;
+    geometry.gltf_uv2s = texcoords1 != nullptr;
     geometry.has_vertex_colors = colors != nullptr;
     return geometry;
 }`;

@@ -3081,7 +3081,9 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         if (this.reaches("upstream/src/export_gltf.cpp")) {
             this.writeSource(
                 "upstream/src/export_gltf.cpp",
-                lowerExportGltf(context),
+                lowerExportGltf(context, {
+                    cameras: features.includes("renderer:scene"),
+                }),
                 generated,
             );
         }

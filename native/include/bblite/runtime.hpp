@@ -3548,6 +3548,10 @@ struct ModelGeometry {
      * present, which is what every procedural factory produces.
      */
     bool has_uvs = true;
+    /** `mesh._flatNormal`: a glTF primitive without NORMAL, whose lane holds generated normals. */
+    bool gltf_flat_normals = false;
+    /** A glTF primitive's TEXCOORD_1 stream, whether or not the CPU keeps it (`cpu_uv2s`). */
+    bool gltf_uv2s = false;
     bool has_vertex_colors = false;
     /** The object-local box `Mesh.boundMin`/`boundMax` hold. */
     Vec3 bounds_min{};

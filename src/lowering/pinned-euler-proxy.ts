@@ -22,8 +22,11 @@ export function pinnedQuaternionHeader(context: LoweringContext): string {
     );
 }
 
-/** The pin's quaternion conversions, shared by observable transform adapters. */
-export function pinnedQuaternionMath(context: LoweringContext): string {
+/** The pin's quaternion conversions, or the first alone for a unit that never reads Euler angles back. */
+export function pinnedQuaternionMath(
+    context: LoweringContext,
+    inverse = true,
+): string {
     const calls = new Map<string, PinnedCallSpelling>();
     return (
         [
@@ -36,6 +39,7 @@ export function pinnedQuaternionMath(context: LoweringContext): string {
             ],
         ] as const
     )
+        .slice(0, inverse ? 2 : 1)
         .map(([symbol, cppName, parameters, arity]) =>
             lowerPinnedFunction(
                 context,
