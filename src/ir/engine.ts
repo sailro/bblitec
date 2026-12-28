@@ -141,6 +141,7 @@ import {
 } from "./model.js";
 export { engineCallName, localInitializer, unview };
 import {
+    argumentAt,
     containsReturn,
     nestedBlocks,
     readsThis,
@@ -1731,14 +1732,7 @@ function recordParameterArguments(
             // Object literals each call passes a parameter its function
             // never writes through (`passedRecordArguments`).
             if (!parameter.local.captured) {
-                const records = list.map((call) =>
-                    call.kind === "call" &&
-                    call.arguments
-                        .slice(0, index + 1)
-                        .every((each) => !each.spread)
-                        ? call.arguments[index]?.value
-                        : undefined,
-                );
+                const records = list.map((call) => argumentAt(call, index));
                 if (records.every((record) => record && objectFields(record))) {
                     writtenThrough ??= writtenThroughLocals(fn);
                     if (!writtenThrough.has(parameter.local))
@@ -1814,14 +1808,7 @@ function recordEngineHandedArguments(
                 !parameter.initializer &&
                 !parameter.local.reassigned &&
                 engineOnly.has(parameter.local)
-                    ? list.map((call) =>
-                          call.kind === "call" &&
-                          call.arguments
-                              .slice(0, index + 1)
-                              .every((each) => !each.spread)
-                              ? call.arguments[index]?.value
-                              : undefined,
-                      )
+                    ? list.map((call) => argumentAt(call, index))
                     : [undefined];
             if (passed.every((argument) => argument !== undefined))
                 engineHandedArguments.set(parameter.local, passed);
@@ -2081,16 +2068,9 @@ function buildHeldValueIndex(
                 return;
             const required = new Set<IrLocal>();
             for (const site of sites) {
-                if (
-                    site.kind !== "call" ||
-                    site.arguments.length <= index ||
-                    site.arguments
-                        .slice(0, index + 1)
-                        .some((each) => each.spread)
-                )
-                    return;
-                const read = unview(site.arguments[index]!.value);
-                if (read.kind !== "local") return;
+                const argument = argumentAt(site, index);
+                const read = argument && unview(argument);
+                if (read?.kind !== "local") return;
                 required.add(read.local);
             }
             paramArgLocals.set(parameter.local, required);
@@ -4697,11 +4677,7 @@ function particleSetSystemCount(
     initializer: IrExpression,
     checker: ts.TypeChecker,
 ): number | undefined {
-    const unwrapAwait = (expr: IrExpression): IrExpression => {
-        const value = unview(expr);
-        return value.kind === "await" ? unview(value.value) : value;
-    };
-    const build = unwrapAwait(initializer);
+    const build = awaitedValue(initializer);
     const buildName = engineCallName(build);
     if (
         build.kind !== "call" ||
@@ -4711,14 +4687,14 @@ function particleSetSystemCount(
         return undefined;
     const graphArg = build.arguments[2];
     if (!graphArg || graphArg.spread) return undefined;
-    let parsed = unwrapAwait(graphArg.value);
+    let parsed = awaitedValue(graphArg.value);
     if (
         parsed.kind === "call" &&
         engineCallName(parsed) === "normalizeNodeParticleGraph" &&
         parsed.arguments[0] &&
         !parsed.arguments[0].spread
     )
-        parsed = unwrapAwait(parsed.arguments[0].value);
+        parsed = awaitedValue(parsed.arguments[0].value);
     if (
         parsed.kind !== "call" ||
         engineCallName(parsed) !== "parseNodeParticleSource" ||
@@ -4763,6 +4739,12 @@ function particleSetSystemCount(
     return parseNodeParticleSource(document).systemBlockIds.length;
 }
 
+/** What an expression awaits, or itself: an await the entry wrapper settled is its value already. */
+function awaitedValue(value: IrExpression): IrExpression {
+    const read = unview(value);
+    return read.kind === "await" ? unview(read.value) : read;
+}
+
 /**
  * Each `for...of` over `set.systems` for a generation-known node-particle set:
  * unrolled into one block per system (`const system_i = set.systems[i]; ...`)
@@ -4782,40 +4764,6 @@ function unrollParticleSystemLoops(
         counts.set(local, count);
         return count;
     };
-    const bodyJumpsOut = (statements: readonly IrStatement[]): boolean =>
-        statements.some((s) => {
-            if (
-                s.kind === "return" ||
-                s.kind === "break" ||
-                s.kind === "continue"
-            )
-                return true;
-            if (s.kind === "block") return bodyJumpsOut(s.body.statements);
-            if (s.kind === "if")
-                return (
-                    bodyJumpsOut(s.then.statements) ||
-                    (s.otherwise !== undefined &&
-                        bodyJumpsOut(s.otherwise.statements))
-                );
-            return false;
-        });
-    const collectDeclared = (
-        statements: readonly IrStatement[],
-        into: Set<IrLocal>,
-    ): void => {
-        for (const s of statements) {
-            if (s.kind === "declare") into.add(s.local);
-            else if (s.kind === "block")
-                collectDeclared(s.body.statements, into);
-            else if (s.kind === "if") {
-                collectDeclared(s.then.statements, into);
-                if (s.otherwise) collectDeclared(s.otherwise.statements, into);
-            } else if (s.kind === "loop" || s.kind === "for-of") {
-                if (s.kind === "for-of") into.add(s.local);
-                collectDeclared(s.body.statements, into);
-            }
-        }
-    };
     let unrolled = false;
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
@@ -4823,7 +4771,7 @@ function unrollParticleSystemLoops(
                 statement.kind !== "for-of" ||
                 statement.await ||
                 statement.local.reassigned ||
-                bodyJumpsOut(statement.body.statements)
+                statement.body.statements.some(holdsJump)
             )
                 return undefined;
             const iterable = unview(statement.iterable);
@@ -4835,7 +4783,19 @@ function unrollParticleSystemLoops(
             if (count === undefined || count > MAX_UNROLLED_ELEMENTS)
                 return undefined;
             const declaredInside = new Set<IrLocal>();
-            collectDeclared(statement.body.statements, declaredInside);
+            walker(
+                () => undefined,
+                (each) => {
+                    if (
+                        each.kind === "declare" ||
+                        each.kind === "for-of" ||
+                        each.kind === "for-in"
+                    )
+                        declaredInside.add(each.local);
+                    else if (each.kind === "try" && each.catchLocal)
+                        declaredInside.add(each.catchLocal);
+                },
+            ).block(statement.body);
             const fresh: IrLocal[] = [];
             const blocks: IrStatement[] = [];
             for (let index = 0; index < count; index++) {
@@ -6580,11 +6540,6 @@ function foldPackagedFetches(
             return undefined;
         });
     const urls = new Map<IrLocal, IrExpression>();
-    // An await the entry wrapper settled is its value already.
-    const awaitedValue = (value: IrExpression): IrExpression => {
-        const read = unview(value);
-        return read.kind === "await" ? unview(read.value) : read;
-    };
     for (const [local, initializer] of declared) {
         if (local.reassigned) continue;
         const url = isFoldableFetchCall(awaitedValue(initializer));
@@ -10850,15 +10805,8 @@ function withPassedParameters(
                 )
                     return;
                 const passed = list.every((call) => {
-                    if (call.kind !== "call" && call.kind !== "new")
-                        return false;
-                    const preceding = call.arguments.slice(0, index + 1);
-                    const argument = call.arguments[index];
-                    return (
-                        argument !== undefined &&
-                        preceding.every((each) => !each.spread) &&
-                        isHeld(argument.value)
-                    );
+                    const argument = argumentAt(call, index);
+                    return argument !== undefined && isHeld(argument);
                 });
                 if (passed) {
                     held.add(parameter.local);
@@ -11690,14 +11638,7 @@ function inlineGlobalAliases(
             fn.parameters.forEach(({ local, rest, initializer }, index) => {
                 if (rest || initializer || local.reassigned) return;
                 if (aliases.has(local)) return;
-                const passed = calls.map((call) =>
-                    call.kind === "call" &&
-                    call.arguments
-                        .slice(0, index + 1)
-                        .every((argument) => !argument.spread)
-                        ? call.arguments[index]?.value
-                        : undefined,
-                );
+                const passed = calls.map((call) => argumentAt(call, index));
                 const global = named(passed[0]);
                 if (!global || !passed.every(named)) return;
                 aliases.set(local, global);

@@ -398,6 +398,14 @@ function collectFogDensityChoices(opts: IrExpression): readonly {
     return [{ shader: null, uniformFloatCount: 0 }];
 }
 
+/** The C++ number of an options field `read` finds, or a fallback's where the options hold none. */
+const optionalNumbers =
+    (read: (field: string) => SpelledField | undefined) =>
+    (field: string, fallback: string): string => {
+        const held = read(field);
+        return held ? spelledNumber(held, field) : fallback;
+    };
+
 function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
     return filter === "esm"
         ? 1
@@ -5140,10 +5148,9 @@ export function reachRenderOperation(
                                 `createScreenSpaceReflectionTask ${field} is not a render texture.`,
                             );
                         };
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         const pyrField = bag.field?.("depthPyramid");
                         const pyrCpp =
                             pyrField?.handle === "depth-pyramid"
@@ -5536,13 +5543,7 @@ export function reachRenderOperation(
                             }
                             const getField = (field: string) =>
                                 bag.field?.(field);
-                            const optNum = (
-                                field: string,
-                                fallback: string,
-                            ) => {
-                                const f = getField(field);
-                                return f ? spelledNumber(f, field) : fallback;
-                            };
+                            const optNum = optionalNumbers(getField);
                             const optBool = (
                                 field: string,
                                 fallback: string,
@@ -6018,10 +6019,9 @@ export function reachRenderOperation(
                     (_engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         return (
                             `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
                             `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
@@ -6146,10 +6146,9 @@ export function reachRenderOperation(
                                       ))
                                 : fallback;
                         };
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag.field?.(field),
+                        );
                         const optBool = (field: string, fallback: string) => {
                             const f = bag.field?.(field);
                             return f
@@ -6651,10 +6650,9 @@ export function reachRenderOperation(
                                   ? `bbl::ir::to_string(${nameF.boxed()})`
                                   : stringLiteral("volumetric-fog-dust")))
                             : stringLiteral("volumetric-fog-dust");
-                        const optNum = (field: string, fallback: string) => {
-                            const f = bag?.field?.(field);
-                            return f ? spelledNumber(f, field) : fallback;
-                        };
+                        const optNum = optionalNumbers((field) =>
+                            bag?.field?.(field),
+                        );
                         const driftF = bag?.field?.("drift");
                         const driftCpp = driftF
                             ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +

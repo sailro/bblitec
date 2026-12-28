@@ -1,14 +1,15 @@
-import type {
-    IrArgument,
-    IrBlock,
-    IrCallee,
-    IrExpression,
-    IrFunction,
-    IrLocal,
-    IrObjectMember,
-    IrProgram,
-    IrPlace,
-    IrStatement,
+import {
+    unview,
+    type IrArgument,
+    type IrBlock,
+    type IrCallee,
+    type IrExpression,
+    type IrFunction,
+    type IrLocal,
+    type IrObjectMember,
+    type IrProgram,
+    type IrPlace,
+    type IrStatement,
 } from "./model.js";
 
 /**
@@ -745,4 +746,55 @@ export function returnedValues(fn: IrFunction): IrExpression[] {
         },
     ).block(fn.body);
     return returns;
+}
+
+/**
+ * The argument a call passes in place at `index`; undefined for a call that
+ * passes none there, or spreads one at or before it.
+ */
+export function argumentAt(
+    call: IrExpression,
+    index: number,
+): IrExpression | undefined {
+    return (call.kind === "call" || call.kind === "new") &&
+        !call.arguments.slice(0, index + 1).some((each) => each.spread)
+        ? call.arguments[index]?.value
+        : undefined;
+}
+
+/** Whether each of `calls` passes every argument in place, to a parameter of `fn` that takes it alone. */
+export function bindsByPosition(
+    fn: IrFunction,
+    calls: readonly IrExpression[],
+): boolean {
+    return (
+        !fn.parameters.some((parameter) => parameter.rest) &&
+        calls.every(
+            (call) =>
+                call.kind === "call" &&
+                call.arguments.length <= fn.parameters.length &&
+                !call.arguments.some((argument) => argument.spread),
+        )
+    );
+}
+
+/** What each local `functions` declare and never reassign is declared with. */
+export function declaredValues(
+    functions: readonly IrFunction[],
+): ReadonlyMap<IrLocal, IrExpression> {
+    const values = new Map<IrLocal, IrExpression>();
+    for (const fn of functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    values.set(statement.local, unview(statement.initializer));
+            },
+        );
+    return values;
 }
