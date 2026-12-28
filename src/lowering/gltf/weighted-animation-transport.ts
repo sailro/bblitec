@@ -82,14 +82,14 @@ bool update_weighted_gltf_animation_groups(Engine& native_engine,PropertyAnimati
         std::shared_ptr<GltfWeightedTarget> create_target(const GltfWeightedNodes& nodes,
             const GltfAnimationObjectRows<GltfAnimationPoseSkeleton>& skeletons,std::optional<std::size_t> overrides,
             std::optional<GltfAnimationFloats> base_rotation,GltfAnimationFloats trs,GltfAnimationFloats local,
-            GltfAnimationFloats world,std::vector<std::int32_t> order,GltfAnimationFloats translation_weights,
+            GltfAnimationFloats world,std::vector<double> order,GltfAnimationFloats translation_weights,
             GltfAnimationFloats rotation_weights,GltfAnimationFloats scale_weights,bool active) {
             auto result=std::make_shared<GltfWeightedTarget>();
             result->runtime=creating_runtime;result->nodes=nodes;result->skeletons=skeletons;
             result->override_asset=overrides;result->has_bone_overrides=overrides.has_value();
             result->baseRot=std::move(base_rotation);result->currentTRS=std::move(trs);
             result->localMat=std::move(local);result->worldMat=std::move(world);
-            result->topo_order.assign(order.begin(),order.end());
+            result->topo_order=std::move(order);
             result->tWeight=std::move(translation_weights);result->rWeight=std::move(rotation_weights);result->sWeight=std::move(scale_weights);
             result->active=active;result->ROOT_TRANSFORM=${rootFlip};
             return result;
