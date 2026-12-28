@@ -11,6 +11,12 @@ export interface RenderedCpp {
     precedence: number;
 }
 
+/**
+ * C++ operator precedence, carried on a spelled expression so that an outer
+ * one parenthesizes it only where the grammar or a warning
+ * (`-Wparentheses`, `-Wparentheses-equality`, `-Wlogical-op-parentheses`,
+ * `-Wlogical-not-parentheses`) requires it.
+ */
 export const cppPrecedence = {
     conditional: 0,
     logicalOr: 1,
@@ -20,8 +26,11 @@ export const cppPrecedence = {
     additive: 5,
     multiplicative: 6,
     unary: 7,
-    primary: 8,
+    postfix: 8,
+    primary: 9,
 } as const;
+
+export type CppPrecedence = (typeof cppPrecedence)[keyof typeof cppPrecedence];
 
 export interface PinnedExpressionSpelling {
     parentheses?: "grouped" | "source" | "minimal";

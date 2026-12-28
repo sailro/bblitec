@@ -1,9 +1,10 @@
 import ts from "typescript";
 import { LoweringContext } from "./context.js";
-import { renderCppExpression } from "./gltf/cpp-expression.js";
-import { cppPrecedence } from "./pinned-numeric-expression.js";
-import type { CppExpressionScope } from "./gltf/shared.js";
-import { sameSource } from "../compiler/syntax.js";
+import {
+    PinnedNumericLowerer,
+    type PinnedBinding,
+    type PinnedNumericScope,
+} from "./pinned-numeric-lowerer.js";
 
 /** The clock arithmetic and state writes come from the manager, while RAF
  * registration belongs to the PAL's existing ordered frame conductor. */
@@ -112,55 +113,33 @@ export function lowerAnimationManagerClock(context: LoweringContext): {
             "Manager tick operation order",
         );
     }
-    const fields = new Map([
-        ["fixedDeltaMs", "fixed_delta_ms"],
-        ["running", "started"],
-        ["_lastTime", "last_time_ms"],
-    ]);
-    const scope: CppExpressionScope = {
-        symbol: "AnimationManager clock",
-        file,
-        names: new Map([
-            ["deltaMs", "delta_ms"],
-            ["now", "now_ms"],
-            ["step", "step"],
+    const scope: PinnedNumericScope = {
+        bindings: new Map<string, PinnedBinding>([
+            [
+                "manager.fixedDeltaMs",
+                { cpp: "owner.fixed_delta_ms", type: "scalar" },
+            ],
+            ["manager.running", { cpp: "owner.started", type: "bool" }],
+            [
+                "manager._lastTime",
+                { cpp: "owner.last_time_ms", type: "scalar" },
+            ],
+            ["deltaMs", { cpp: "delta_ms", type: "scalar" }],
+            ["now", { cpp: "now_ms", type: "scalar" }],
+            ["step", { cpp: "step", type: "scalar" }],
         ]),
-        numeric: (literal) => context.doubleLiteral(Number(literal.text)),
-        propertyRead: (expression) => {
-            const field = fields.get(expression.name.text);
-            if (
-                !ts.isIdentifier(expression.expression) ||
-                expression.expression.text !== "manager" ||
-                !field
-            ) {
-                context.contractError(
-                    expression,
-                    "Animation manager clock reads an unmapped field.",
-                );
-            }
-            return {
-                text: `owner.${field}`,
-                precedence: cppPrecedence.primary,
-            };
-        },
-        callRead: (expression) => {
-            if (
-                !sameSource(expression.expression, "Number.isFinite") ||
-                expression.arguments.length !== 1
-            ) {
-                context.contractError(
-                    expression,
-                    "Animation manager clock calls an unmapped operation.",
-                );
-            }
-            return {
-                text: `std::isfinite(${renderCppExpression(scope, expression.arguments[0]!).text})`,
-                precedence: cppPrecedence.primary,
-            };
-        },
+        calls: new Map([
+            [
+                "Number.isFinite",
+                (args: readonly string[]) => `std::isfinite(${args[0]!})`,
+            ],
+        ]),
+        foldConditions: false,
+        expressionSpelling: { parentheses: "minimal", remainder: "integral" },
     };
+    // Each function binds its own `manager`, so each expression its own scope.
     const render = (expression: ts.Expression): string =>
-        renderCppExpression(scope, expression).text;
+        new PinnedNumericLowerer(file, scope).renderExpression(expression).text;
     const body = (
         function_: ts.FunctionDeclaration | ts.ArrowFunction,
     ): ts.Block => {
@@ -191,6 +170,7 @@ export function lowerAnimationManagerClock(context: LoweringContext): {
     };
     const writes = (
         function_: ts.FunctionDeclaration | ts.ArrowFunction,
+        indent = "    ",
     ): string => {
         const output: string[] = [];
         for (const statement of body(function_).statements) {
@@ -222,7 +202,7 @@ export function lowerAnimationManagerClock(context: LoweringContext): {
                 );
                 continue;
             }
-            output.push(`    ${render(left)} = ${render(right)};`);
+            output.push(`${indent}${render(left)} = ${render(right)};`);
         }
         return output.join("\n");
     };
@@ -250,7 +230,7 @@ export function lowerAnimationManagerClock(context: LoweringContext): {
         tickGuard: firstGuard(tick),
         stopGuard: firstGuard(stop),
         startWrites: writes(start),
-        tickWrites: writes(tick),
+        tickWrites: writes(tick, "            "),
         stopWrites: writes(stop),
     };
 }

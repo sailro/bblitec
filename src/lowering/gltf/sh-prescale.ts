@@ -1,7 +1,9 @@
 import ts from "typescript";
-import { renderCppExpression } from "./cpp-expression.js";
 import {
-    CppExpressionScope,
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "../pinned-numeric-lowerer.js";
+import {
     identifierParameters,
     pinnedDoubleLiteral,
     refuseNode,
@@ -43,13 +45,16 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
     }
     const polyName = parameters[0]!;
     const statements = declaration.body.statements;
-    const names = new Map<string, string>();
-    const scope: CppExpressionScope = {
-        symbol,
-        file,
-        names,
-        numeric: pinnedDoubleLiteral,
-    };
+    const bindings = new Map<string, PinnedBinding>();
+    const lowerer = new PinnedNumericLowerer(file, {
+        bindings,
+        calls: new Map(),
+        foldConditions: false,
+        expressionSpelling: {
+            parentheses: "minimal",
+            numeric: pinnedDoubleLiteral,
+        },
+    });
     const lines: string[] = [
         "std::array<Color3, 9> pre_scale_harmonics(",
         "    const std::array<Color3, 9>& polynomial) {",
@@ -72,7 +77,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `binds '${binding.name}', which has no lowering entry`,
             );
         }
-        names.set(binding.name, cpp);
+        bindings.set(binding.name, { cpp, type: "scalar" });
         lines.push(
             `    constexpr double ${cpp} = ${pinnedDoubleLiteral(value)};`,
         );
@@ -185,7 +190,10 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `no longer reads polynomial slot ${slot}`,
             );
         }
-        names.set(binding.name, binding.name);
+        bindings.set(binding.name, {
+            cpp: binding.name,
+            type: "scalar",
+        });
         lines.push(
             `        const double ${binding.name} =`,
             `            color_channel(polynomial[${slot}], channel);`,
@@ -220,7 +228,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `no longer stores harmonic slot ${slot}`,
             );
         }
-        const rendered = renderCppExpression(scope, assignment.right).text;
+        const rendered = lowerer.renderExpression(assignment.right).text;
         lines.push(
             "        set_color_channel(",
             `            result[${slot}],`,

@@ -1,4 +1,3 @@
-import type { RenderedCpp } from "../pinned-numeric-expression.js";
 import ts from "typescript";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
@@ -24,18 +23,8 @@ export interface CppExpressionScope {
     file: ts.SourceFile;
     /** Pin identifier → C++ identifier. Unknown identifiers refuse. */
     names: ReadonlyMap<string, string>;
-    /** Pin locals inlined at their use sites, pre-rendered per lane. */
-    substitutions?: ReadonlyMap<string, RenderedCpp>;
     /** How a numeric literal prints: a JavaScript double or a C++ enum. */
     numeric: (literal: ts.NumericLiteral) => string;
-    /** Resolves `buf[...]` element reads, e.g. to a vector member. */
-    elementRead?: (expression: ts.ElementAccessExpression) => RenderedCpp;
-    /** Resolves `s?.prop` optional reads (the sampler's enum locals). */
-    chainRead?: (expression: ts.PropertyAccessChain) => RenderedCpp;
-    /** Resolves a pinned record field through its native storage mapping. */
-    propertyRead?: (expression: ts.PropertyAccessExpression) => RenderedCpp;
-    /** Resolves a non-Math call whose host operation has a correspondence. */
-    callRead?: (expression: ts.CallExpression) => RenderedCpp;
 }
 
 export function refuseNode(
@@ -203,8 +192,7 @@ export function identifierText(expression: ts.Expression): string | undefined {
  * most one axis flipped by -1 and a unit homogeneous lane, and verified to
  * be the parent `computeNodeWorldMatrix` multiplies onto hierarchy roots.
  * The record folds this diagonal into its consumption sites instead of
- * multiplying it at the root — see the round-3 notes in
- * `matrix-leaves.ts`. A left-handed build's root flips one axis (RH→LH);
+ * multiplying it at the root. A left-handed build's root flips one axis (RH→LH);
  * a right-handed build's is the identity, which keeps glTF's own space.
  */
 export function pinnedRootFlip(file: ts.SourceFile):

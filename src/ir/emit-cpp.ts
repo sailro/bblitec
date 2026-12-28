@@ -298,6 +298,10 @@ import {
     walker,
     walkFunction,
 } from "./walk.js";
+import {
+    cppPrecedence as CPP_PRECEDENCE,
+    type CppPrecedence,
+} from "../lowering/pinned-numeric-expression.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import {
@@ -1030,24 +1034,7 @@ function numberLiteral(value: number): string {
     return value < 0 || Object.is(value, -0) ? `(${spelled})` : spelled;
 }
 
-/**
- * C++ operator precedence levels carried on spelled expressions so outer
- * contexts parenthesize only where C++ grammar or compiler warnings
- * (`-Wparentheses`, `-Wparentheses-equality`, `-Wlogical-op-parentheses`,
- * `-Wlogical-not-parentheses`) require it. Omitted precedence means primary.
- */
-const CPP_PRECEDENCE = {
-    logicalOr: 1,
-    logicalAnd: 2,
-    equality: 3,
-    relational: 4,
-    unary: 5,
-    postfix: 6,
-    primary: 7,
-} as const;
-
-type CppPrecedence = (typeof CPP_PRECEDENCE)[keyof typeof CPP_PRECEDENCE];
-
+/** An omitted precedence means primary. */
 function precedenceOf(spelled: {
     readonly precedence?: CppPrecedence;
 }): CppPrecedence {
