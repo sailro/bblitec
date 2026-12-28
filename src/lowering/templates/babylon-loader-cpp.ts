@@ -19,6 +19,8 @@ interface BabylonLoaderLoweredSegments {
     materialProperties: string;
     textureSlots: string;
     cubeTexture: string;
+    /** `defaultCubeFaceExtension`: the loader names no extension. */
+    cubeFaceExtension: string;
     fileTextureLoad: string;
     submeshDefaults: string;
     hierarchy: string;
@@ -41,6 +43,7 @@ export function babylonLoaderCpp(
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/mesh_vertex_packing.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <algorithm>
@@ -48,7 +51,6 @@ export function babylonLoaderCpp(
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -158,7 +160,7 @@ MaterialHandle load_material(
                 return existing->second;
             } else {
                 constexpr std::array<const char*, ${CUBE_FACE_SUFFIXES.length}> suffixes{
-${CUBE_FACE_SUFFIXES.map((suffix) => `                    "${suffix}.jpg",`).join("\n")}
+${CUBE_FACE_SUFFIXES.map((suffix) => `                    "${suffix}${lowered.cubeFaceExtension}",`).join("\n")}
                 };
                 std::array<TextureData, 6> faces;
                 for (std::size_t index = 0;
@@ -276,27 +278,14 @@ std::vector<std::uint32_t> babylon_u32(const Json& values) {
 std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& positions,
     const std::vector<float>& normals, const std::vector<std::uint32_t>& indices,
     const std::vector<float>& uvs, const std::vector<float>& uvs2) {
+    const auto vertex_count = positions.size() / 3;
     if (positions.size() % 3 != 0 || normals.size() != positions.size())
         throw std::runtime_error("A .babylon mesh requires matching position and normal triples.");
-    const auto vertex_count = positions.size() / 3;
+    if ((!uvs.empty() && uvs.size() < vertex_count * 2) || (!uvs2.empty() && uvs2.size() < vertex_count * 2))
+        throw std::runtime_error("A .babylon mesh requires a UV pair for each vertex.");
     ModelGeometry geometry;
-    geometry.vertices.resize(vertex_count);
-    geometry.bounds_min = Vec3{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-    geometry.bounds_max = Vec3{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
-    for (std::size_t index = 0; index < vertex_count; ++index) {
-        ModelVertex vertex;
-        vertex.position = Vec3{positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]};
-        vertex.normal = Vec3{normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2]};
-        if (!uvs.empty()) vertex.uv = Vec2{uvs.at(index * 2), uvs.at(index * 2 + 1)};
-        if (!uvs2.empty()) vertex.uv2 = Vec2{uvs2.at(index * 2), uvs2.at(index * 2 + 1)};
-        geometry.vertices[index] = vertex;
-        geometry.bounds_min.x = std::min(geometry.bounds_min.x, vertex.position.x);
-        geometry.bounds_min.y = std::min(geometry.bounds_min.y, vertex.position.y);
-        geometry.bounds_min.z = std::min(geometry.bounds_min.z, vertex.position.z);
-        geometry.bounds_max.x = std::max(geometry.bounds_max.x, vertex.position.x);
-        geometry.bounds_max.y = std::max(geometry.bounds_max.y, vertex.position.y);
-        geometry.bounds_max.z = std::max(geometry.bounds_max.z, vertex.position.z);
-    }
+    const std::vector<float> absent;
+    geometry.vertices = pal::pack_mesh_vertices(positions, normals, uvs, uvs2, absent, absent);
     geometry.indices = indices;
     return store_geometry_record(engine, std::move(geometry));
 }
@@ -348,6 +337,10 @@ ${
         if (found == meshes_by_id.end()) continue;
         for (const auto index : found->second) result.push_back(nodes.at(index).mesh);
     }
+    // The pin gates on the id set being non-empty, so an inclusion naming no
+    // mesh lights nothing: the invalid handle, which no mesh matches, keeps
+    // the list non-empty.
+    if (!ids.empty() && result.empty()) result.push_back(MeshHandle{});
     return result;
 }
 `

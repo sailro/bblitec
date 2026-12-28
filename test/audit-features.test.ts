@@ -156,6 +156,7 @@ test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () 
         materialProperties: "",
         textureSlots: "",
         cubeTexture: "",
+        cubeFaceExtension: ".face",
         fileTextureLoad: "",
         submeshDefaults: "",
         hierarchy: "",
@@ -171,8 +172,8 @@ test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () 
     );
     for (const suffix of CUBE_FACE_SUFFIXES) {
         assert.ok(
-            source.includes(`"${suffix}.jpg"`),
-            `expected babylonLoaderCpp to emit cubemap face suffix "${suffix}.jpg"`,
+            source.includes(`"${suffix}.face"`),
+            `expected babylonLoaderCpp to emit cubemap face suffix "${suffix}.face"`,
         );
     }
 });
