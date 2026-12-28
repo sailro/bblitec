@@ -4278,7 +4278,7 @@ native_application_error_listener(js::Callback<void(Value)> callback, bool rejec
  */
 enum class Strictness : bool { sloppy, strict };
 
-/** `Object.prototype.toString.call(value)` (`[object ...]`). */
+/** `Object.prototype.toString.call(value)` (`[object ...]`), of a value it has a tag for. */
 [[nodiscard]] inline std::string object_to_string(const Value& value) {
     if (value.is<Undefined>())
         return "[object Undefined]";
@@ -4290,13 +4290,41 @@ enum class Strictness : bool { sloppy, strict };
         return "[object Number]";
     if (value.is<std::string>())
         return "[object String]";
-    if (value.is<Array<Value>>())
+    if (value.is<js::Symbol>())
+        return "[object Symbol]";
+    if (value.is<BigInt>())
+        return "[object BigInt]";
+    if (is_array(value))
         return "[object Array]";
     if (value.is<Function>())
         return "[object Function]";
     if (is_error(value))
         return "[object Error]";
-    return "[object Object]";
+    if (const auto* native = value.get_if<EngineObject>()) {
+        if (const Value* view = native->typed_view())
+            return object_to_string(*view);
+        switch (native->kind()) {
+        case detail::NativeKind::map:
+            return "[object Map]";
+        case detail::NativeKind::set:
+            return "[object Set]";
+        case detail::NativeKind::handle:
+            throw Unsupported("An engine object's Object.prototype.toString is not represented.");
+        default:
+            return "[object Object]";
+        }
+    }
+    // A built-in's instance, which holds an internal slot, is tagged by its class; a program's
+    // class that extends one inherits the tag.
+    const Object& object = **value.get_if<ObjectRef>();
+    if (object.internal.index() == 0)
+        return "[object Object]";
+    const Class* cls = object.shape->owner();
+    if (!cls || std::holds_alternative<ProxyState>(object.internal))
+        throw Unsupported("This object's Object.prototype.toString is not represented.");
+    while (cls->base)
+        cls = cls->base;
+    return "[object " + std::string(cls->name) + "]";
 }
 
 /** Whether `key` is `value`'s own property (`has_own`, with the keys). */
@@ -4380,8 +4408,8 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
 
 /**
  * A member of `Object.prototype` read as a value (`o.toString`): its
- * function, one per name. `toString`, `hasOwnProperty` and `valueOf` run;
- * calling another refuses.
+ * function, one per name. `toString`, `hasOwnProperty`, `propertyIsEnumerable`
+ * and `valueOf` run; calling another refuses.
  */
 [[nodiscard]] inline Value object_prototype_member(std::string_view key);
 
@@ -6596,6 +6624,13 @@ template <typename Table>
                 return self;
             if (name == "hasOwnProperty")
                 return Value(has_own(self, property_key(argument(arguments, 0))));
+            if (name == "propertyIsEnumerable") {
+                const std::string key = property_key(argument(arguments, 0));
+                if (const auto* object = self.get_if<ObjectRef>())
+                    if (const auto slot = (*object)->shape->find(key))
+                        return Value((*object)->shape->properties()[*slot].enumerable);
+                return Value(has_own(self, key) && !(is_array(self) && key == "length"));
+            }
             throw Unsupported("Object.prototype." + name + " is not represented.");
         });
 }
@@ -13383,6 +13418,86 @@ inline void call_event_method(const Value& event, std::string_view name) {
     if (!method.is<Function>())
         return fallback;
     return call(method, event, Args{});
+}
+
+/** `Object.prototype` as a value: an object that has no property but those every object inherits. */
+[[nodiscard]] inline const Value& object_prototype() {
+    struct Slot {
+        Value prototype = make_literal();
+    };
+    return js::realm_scratch<Slot>().prototype;
+}
+
+/** `localStorage` or `sessionStorage` held as a value: one object per area and realm. */
+[[nodiscard]] inline Value storage_value(const js::Storage& area) {
+    struct Slot {
+        std::vector<std::pair<js::Storage, Value>> areas;
+    };
+    auto& areas = js::realm_scratch<Slot>().areas;
+    for (const auto& [held, value] : areas)
+        if (held == area)
+            return value;
+    static const Shape& shape =
+        Shape::literal({"getItem", "setItem", "removeItem", "clear", "key"});
+    const auto method = [&](auto body) { return detail::native_function(std::tuple{area}, body); };
+    Value value =
+        make_object(shape, {method([](auto& held, Args arguments) {
+                                const auto found =
+                                    std::get<0>(held)->get_item(to_string(argument(arguments, 0)));
+                                return found.has_value() ? Value(found.value()) : Value(Null{});
+                            }),
+                            method([](auto& held, Args arguments) {
+                                std::get<0>(held)->set_item(to_string(argument(arguments, 0)),
+                                                            to_string(argument(arguments, 1)));
+                                return Value();
+                            }),
+                            method([](auto& held, Args arguments) {
+                                std::get<0>(held)->remove_item(to_string(argument(arguments, 0)));
+                                return Value();
+                            }),
+                            method([](auto& held, Args) {
+                                for (const auto& key : std::get<0>(held)->keys())
+                                    std::get<0>(held)->remove_item(key);
+                                return Value();
+                            }),
+                            method([](auto& held, Args arguments) {
+                                const auto keys = std::get<0>(held)->keys();
+                                const auto index = js::to_uint32(to_number(argument(arguments, 0)));
+                                return index < keys.size() ? Value(keys[index]) : Value(Null{});
+                            })});
+    define_accessor(value, "length", method([](auto& held, Args) {
+                        return Value(static_cast<double>(std::get<0>(held)->keys().size()));
+                    }),
+                    {});
+    // A property written on the area would be an entry: the write refuses.
+    static_cast<void>(object_freeze(value));
+    areas.emplace_back(area, value);
+    return value;
+}
+
+/** `navigator.clipboard` as a value, whose `writeText` runs `Write`; reading the clipboard refuses. */
+template <typename Write> [[nodiscard]] Value clipboard_value(Write) {
+    static const Shape& shape = Shape::literal({"writeText", "readText"});
+    return make_object(shape,
+                       {native_function([](Args arguments) -> Value {
+                            return Write{}(to_string(argument(arguments, 0)));
+                        }),
+                        native_function([](Args) -> Value {
+                            throw Unsupported("navigator.clipboard.readText is not represented.");
+                        })});
+}
+
+/** `navigator` as a value. */
+[[nodiscard]] inline Value navigator_value(std::string platform, std::string language,
+                                           double processors, double touch_points, Value gpu,
+                                           Value clipboard) {
+    static const Shape& shape =
+        Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency",
+                        "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"});
+    return make_object(
+        shape, {Value(std::move(platform)), Value(std::string("Mozilla/5.0 (Native) BabylonLite")),
+                Value(language), Value(Array<Value>{Value(language)}), Value(processors),
+                Value(touch_points), Value(true), Value(), std::move(gpu), std::move(clipboard)});
 }
 
 inline std::string& document_title() {

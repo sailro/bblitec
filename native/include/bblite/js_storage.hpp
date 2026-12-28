@@ -3,7 +3,7 @@
 // Web Storage's JavaScript half. `localStorage` and `sessionStorage` are
 // browser objects with no Babylon declaration behind them, so like
 // `setTimeout` they are platform services rather than lowered pinned
-// modules. Each area object carries its own three operations, so a stored
+// modules. Each area object carries its own operations, so a stored
 // `Storage` reference calls the area it was read from.
 //
 // The shapes are the browser's. `getItem` answers a nullable string, so
@@ -20,11 +20,12 @@
 #include <bblite/js_data.hpp>
 #include <bblite/pal.hpp>
 
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace bbl::js {
 
@@ -43,8 +44,9 @@ inline void local_storage_remove_item(const std::string& key) { pal::remove_loca
 
 /** `localStorage`: one object per realm over the PAL's durable per-user store. */
 [[nodiscard]] inline Storage local_storage_object() {
-    static thread_local const auto instance = make_ref<StorageArea>(
-        StorageArea{&local_storage_get_item, &local_storage_set_item, &local_storage_remove_item});
+    static thread_local const auto instance =
+        make_ref<StorageArea>(StorageArea{&local_storage_get_item, &local_storage_set_item,
+                                          &local_storage_remove_item, &pal::local_storage_keys});
     return instance;
 }
 
@@ -57,7 +59,7 @@ namespace detail {
  */
 struct SessionStorageEntries {
     std::mutex mutex;
-    std::unordered_map<std::string, std::string> values;
+    std::map<std::string, std::string> values;
 };
 
 [[nodiscard]] inline SessionStorageEntries& session_storage_entries() {
@@ -88,10 +90,21 @@ inline void session_storage_remove_item(const std::string& key) {
     entries.values.erase(key);
 }
 
+[[nodiscard]] inline std::vector<std::string> session_storage_keys() {
+    auto& entries = detail::session_storage_entries();
+    const std::scoped_lock lock(entries.mutex);
+    std::vector<std::string> keys;
+    keys.reserve(entries.values.size());
+    for (const auto& [key, value] : entries.values)
+        keys.push_back(key);
+    return keys;
+}
+
 /** `sessionStorage`: one object per realm over the session's entries. */
 [[nodiscard]] inline Storage session_storage_object() {
-    static thread_local const auto instance = make_ref<StorageArea>(StorageArea{
-        &session_storage_get_item, &session_storage_set_item, &session_storage_remove_item});
+    static thread_local const auto instance =
+        make_ref<StorageArea>(StorageArea{&session_storage_get_item, &session_storage_set_item,
+                                          &session_storage_remove_item, &session_storage_keys});
     return instance;
 }
 

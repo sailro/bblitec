@@ -8,12 +8,14 @@
 
 #include <bblite/pal.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "pal_file_io.hpp"
 #include "pal_storage_root.hpp"
@@ -66,6 +68,20 @@ void remove_local_storage(const std::string& key) {
         throw std::runtime_error("Unable to remove a local storage entry: " + error.message() +
                                  ".");
     }
+}
+
+std::vector<std::string> local_storage_keys() {
+    require_runtime_execution("external storage input");
+    std::vector<std::string> encoded;
+    for (const auto& entry : std::filesystem::directory_iterator(detail::storage_root()))
+        if (entry.path().extension() == kEntrySuffix)
+            encoded.push_back(entry.path().stem().string());
+    std::ranges::sort(encoded);
+    std::vector<std::string> keys;
+    for (const auto& name : encoded)
+        if (auto key = detail::decode_storage_name(name))
+            keys.push_back(*std::move(key));
+    return keys;
 }
 
 } // namespace bbl::pal

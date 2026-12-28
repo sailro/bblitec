@@ -13,6 +13,7 @@
 #include <bblite/js_storage.hpp>
 #include <bblite/pal.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <iostream>
@@ -267,6 +268,11 @@ void check_storage() {
     bbl::pal::write_local_storage(unicode, "unicode");
     check_equal(bbl::pal::read_local_storage(unicode).value_or(""), "unicode",
                 "a non-ASCII key round-trips");
+    const auto keys = bbl::pal::local_storage_keys();
+    check(keys.size() == 5, "every entry has its key");
+    for (const std::string& written : {std::string("a/b"), std::string("a_b"),
+                                       std::string("../escape"), std::string(), unicode})
+        check(std::ranges::count(keys, written) == 1, "a stored key decodes: " + written);
     bool refused = false;
     try {
         bbl::pal::write_local_storage(std::string(4096, 'k'), "too long");

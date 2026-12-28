@@ -3607,6 +3607,8 @@ struct StorageArea {
     Nullable<std::string> (*get_item)(const std::string&) = nullptr;
     void (*set_item)(const std::string&, const std::string&) = nullptr;
     void (*remove_item)(const std::string&) = nullptr;
+    /** Every key it holds, in an order that stays the same while the keys do. */
+    std::vector<std::string> (*keys)() = nullptr;
 };
 using Storage = Ref<StorageArea>;
 using DateTimeFormat = Ref<std::string>;

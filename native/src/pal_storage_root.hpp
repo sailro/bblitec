@@ -15,8 +15,10 @@
 
 #include <bblite/pal.hpp>
 
+#include <charconv>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,6 +59,27 @@ inline constexpr std::size_t kMaximumEncodedNameLength = 180;
     if (encoded.size() > kMaximumEncodedNameLength)
         throw std::runtime_error(std::string(what) + " is too long to store on this platform.");
     return encoded;
+}
+
+/** The name `encode_storage_name` encoded; none for a file it did not name. */
+[[nodiscard]] inline std::optional<std::string> decode_storage_name(std::string_view encoded) {
+    if (!encoded.starts_with('k'))
+        return std::nullopt;
+    std::string name;
+    for (std::size_t index = 1; index < encoded.size(); ++index) {
+        if (encoded[index] != '_') {
+            name.push_back(encoded[index]);
+            continue;
+        }
+        unsigned byte = 0;
+        const char* const first = encoded.data() + index + 1;
+        if (encoded.size() - index < 3 ||
+            std::from_chars(first, first + 2, byte, 16).ptr != first + 2)
+            return std::nullopt;
+        name.push_back(static_cast<char>(byte));
+        index += 2;
+    }
+    return name;
 }
 
 /** `directory` and its parents, created unless they exist; `what` names it in the refusal. */

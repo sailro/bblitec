@@ -25,9 +25,19 @@ const void* window_document_identity() {
     static const int identity = 0;
     return &identity;
 }
-std::optional<std::string> read_local_storage(const std::string&) { return std::nullopt; }
-void write_local_storage(const std::string&, const std::string&) {}
-void remove_local_storage(const std::string&) {}
+static std::map<std::string, std::string> stored;
+std::optional<std::string> read_local_storage(const std::string& key) {
+    const auto found = stored.find(key);
+    return found == stored.end() ? std::nullopt : std::optional(found->second);
+}
+void write_local_storage(const std::string& key, const std::string& value) { stored[key] = value; }
+void remove_local_storage(const std::string& key) { stored.erase(key); }
+std::vector<std::string> local_storage_keys() {
+    std::vector<std::string> keys;
+    for (const auto& entry : stored)
+        keys.push_back(entry.first);
+    return keys;
+}
 } // namespace bbl::pal
 // The host drives the page while its realm lives.
 void drive_page();
