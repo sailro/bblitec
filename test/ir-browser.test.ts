@@ -1303,7 +1303,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         [
             "touchmove",
             "(e) => { const first = e.touches[0]; if (first) console.log(first.radiusX); }",
-            "A touch listener's read of a Touch's radiusX is not spelled yet.",
+            "SDL finger events report no contact geometry or stylus state, so Touch.radiusX is not lowered.",
         ],
         [
             "drop",
