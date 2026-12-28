@@ -10,7 +10,6 @@ import {
     mkdirSync,
     readFileSync,
     rmSync,
-    statSync,
     writeFileSync,
 } from "node:fs";
 import {
@@ -1273,40 +1272,52 @@ async function runValidate(
 }
 
 /**
- * `scene -- survey <entry.ts>`: how far an external entry is from
- * compiling, before any work on it: its API readiness
- * (`artifacts/survey/<directory>-<stem>/api/report.html`: the pinned
- * declarations the entry references, credited by the collected evidence).
+ * `scene -- survey <entry>`: how far a program is from compiling, before any
+ * work on it. `api/report.html` holds the pinned declarations it references,
+ * credited by the collected evidence; `inventory.md` and `inventory.json`
+ * what the compiler refuses over it. `all` inventories every registered
+ * scene, the refusals ranked by the scenes they block; `npm run api` reports
+ * their readiness.
  */
-async function runSurvey(entry: string, parsed: ParsedFlags): Promise<void> {
-    const entryPath = resolve(entry);
-    if (!existsSync(entryPath) || !statSync(entryPath).isFile()) {
-        throw new Error(
-            `survey: no TypeScript entry or HTML page at ${entryPath}.`,
-        );
-    }
+async function runSurvey(name: string, parsed: ParsedFlags): Promise<void> {
+    const all = name === "all";
+    const siteRoot = parsed.values.get("--site-root");
+    const publicDir = parsed.values.get("--public-dir");
+    const adHoc = {
+        ...(siteRoot !== undefined ? { siteRoot } : {}),
+        ...(publicDir !== undefined ? { publicDir } : {}),
+    };
+    if (!all) resolveScene(name);
+    const entryPath = resolve(name);
     const directory = resolve(
         artifactDirectory(
             "survey",
-            `${basename(dirname(entryPath))}-${parse(entryPath).name}`,
+            all || !existsSync(entryPath)
+                ? name
+                : `${basename(dirname(entryPath))}-${parse(entryPath).name}`,
         ),
     );
-    mkdirSync(directory, { recursive: true });
-    const { writeProjectApiReport } = await import("./api-command.js");
-    // A page's readiness is its entry's, whatever the page holds.
-    const { isHostPagePath, readHostPageEntry } =
-        await import("./host-page.js");
-    const siteRoot = parsed.values.get("--site-root");
-    const publicDir = parsed.values.get("--public-dir");
-    const apiEntry = isHostPagePath(entryPath)
-        ? readHostPageEntry({
-              path: entryPath,
-              ...(siteRoot !== undefined ? { root: siteRoot } : {}),
-              ...(publicDir !== undefined ? { publicDir } : {}),
-          })
-        : entryPath;
-    await writeProjectApiReport(apiEntry, join(directory, "api"));
+    if (!all) {
+        const { writeProjectApiReport } = await import("./api-command.js");
+        await writeProjectApiReport(
+            resolve(resolveScene(name).source),
+            join(directory, "api"),
+        );
+    }
+    const { surveyRefusals } = await import("./refusal-survey.js");
+    const previousPath = parsed.values.get("--previous");
+    const crashed = await surveyRefusals({
+        programs: all ? scenes.map(({ id }) => id) : [name],
+        adHoc,
+        directory,
+        rank: all ? "blocks" : "weight",
+        ...(previousPath !== undefined ? { previousPath } : {}),
+    });
     console.log(`Survey: ${directory}`);
+    if (crashed.length > 0)
+        throw new Error(
+            `survey: the compiler crashed on ${crashed.join(", ")}; inventory.json holds each trace.`,
+        );
 }
 
 /**
@@ -1687,10 +1698,10 @@ const COMMANDS: readonly CommandSpec[] = [
     },
     {
         name: "survey",
-        argument: "<entry.ts|page.html>",
-        flags: { value: [...AD_HOC_SOURCE_FLAGS] },
+        argument: "<id|source.ts|page.html|all>",
+        flags: { value: ["--previous", ...AD_HOC_SOURCE_FLAGS] },
         summary:
-            "API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
+            "API readiness and compiler refusals of a program into artifacts/survey/; --previous <inventory.json> adds the change since an earlier one",
         lock: true,
     },
 ];

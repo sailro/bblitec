@@ -177,7 +177,7 @@ test("refuses flag combinations across the consolidated readings", () => {
         ],
         [
             ["survey", "no-such-entry.ts"],
-            /survey: no TypeScript entry or HTML page at /,
+            /Unknown scene, TypeScript source or HTML page 'no-such-entry\.ts'/,
         ],
     ];
     for (const [invocation, message] of refusals) {

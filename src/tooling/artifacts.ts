@@ -52,7 +52,6 @@ export const ARTIFACT_ROOTS = [
         name: "generation-stamps",
         owner: "scene -- compile, bblitec --incremental",
     },
-    { name: "inventory", owner: "tools/ir-inventory.mjs" },
     { name: "ios", owner: "tools/ios.ps1" },
     { name: "ios-vcpkg", owner: "tools/ios.ps1 dependency install" },
     { name: "ios-vcpkg-min-", owner: "tools/ios.ps1 trimmed installs" },
