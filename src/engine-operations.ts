@@ -59,8 +59,14 @@ import {
     cameraLimitsWrite,
 } from "./compiler/camera-setters.js";
 import {
+    bankedFreeCameraUp,
     billboardSystemDefaults,
+    effectRendererClearColor,
+    effectRenderTaskClearColor,
+    hemisphericDirectionDefault,
+    lightIntensityDefault,
     sprite2DLayerDefaults,
+    spriteRendererClearColor,
 } from "./lowering/pinned-factory-defaults.js";
 import ts from "typescript";
 import {
@@ -2824,9 +2830,6 @@ function defaultOptionFields<Fields extends readonly string[]>(
     return options.initializer(options.fields(() => undefined, precision));
 }
 
-/** `createDirectionalLight`'s and the other positional lights' default intensity. */
-const LIGHT_INTENSITY_DEFAULT = "1.0f";
-
 /**
  * `attachControl`'s camera-deferral callbacks (the pinned
  * `AttachControlOptions`) in the native `bbl::CameraControlOptions` member
@@ -3579,8 +3582,10 @@ export function sprite2DLayerOptionsCpp(layer: Sprite2DLayerSpelling): string {
     );
 }
 
-/** The pinned opaque black a sprite renderer clears to without a `clearValue`. */
-const SPRITE_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+/** A pinned `{ r, g, b, a }` default, as a native colour. */
+function defaultColor4Cpp(lanes: readonly number[]): string {
+    return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
+}
 
 /**
  * `bbl::SpriteRendererOptions`: its layers, the clear flag, the colour and
@@ -3640,7 +3645,7 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
         {
             color: clearValue
                 ? clearColorCpp(clearValue)
-                : SPRITE_CLEAR_COLOR_DEFAULT,
+                : defaultColor4Cpp(spriteRendererClearColor()),
             reader: "{}",
         },
     );
@@ -4241,8 +4246,10 @@ export function subtreeVisibleCpp(
     return `bbl::${sceneNode ? "set_scene_node_visible" : "set_mesh_visible"}(${engine}, ${node}, ${visible})`;
 }
 
-/** The opaque black an effect renderer clears to without a `clearColor`. */
-export const EFFECT_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+/** The colour an effect renderer clears to without a `clearColor`. */
+export function effectRendererClearColorCpp(): string {
+    return defaultColor4Cpp(effectRendererClearColor());
+}
 
 /** `bbl::EffectRendererOptions`: whether it clears (the pin's default is true) and to what. */
 export function effectRendererOptionsCpp(clear: string, color: string): string {
@@ -5228,7 +5235,9 @@ function effectTaskOptionsFromBag(options: SpelledField): string {
         required("effect"),
         required("target"),
         field("clear")?.cpp ?? "true",
-        clearColor ? clearColorCpp(clearColor) : EFFECT_CLEAR_COLOR_DEFAULT,
+        clearColor
+            ? clearColorCpp(clearColor)
+            : defaultColor4Cpp(effectRenderTaskClearColor()),
     );
 }
 
@@ -6687,7 +6696,7 @@ function bankedFreeCameraCpp(
     target: string,
     up: string | undefined,
 ): string {
-    return `bbl::create_banked_free_camera(${engine}, ${position}, ${target}, ${up ?? "bbl::Vec3d{0.0, 1.0, 0.0}"})`;
+    return `bbl::create_banked_free_camera(${engine}, ${position}, ${target}, ${up ?? `bbl::Vec3d{${bankedFreeCameraUp().map(doubleLiteral).join(", ")}}`})`;
 }
 
 /** `createQuatFromLookDirectionRH`'s four lanes. */
@@ -9905,7 +9914,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 1,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? floatLiteral(lightIntensityDefault("directional"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9918,7 +9927,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 0,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_hemispheric_light(${engine}, ${direction ?? "bbl::Vec3{0.0f, 1.0f, 0.0f}"}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+            `bbl::create_hemispheric_light(${engine}, ${direction ?? `bbl::Vec3{${hemisphericDirectionDefault().map(floatLiteral).join(", ")}}`}, ${intensity ?? floatLiteral(lightIntensityDefault("hemispheric"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9931,7 +9940,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 1,
         spell: (engine, [position, intensity]) =>
-            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? floatLiteral(lightIntensityDefault("point"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9953,7 +9962,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 4,
         spell: (engine, [position, direction, angle, exponent, intensity]) =>
-            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? floatLiteral(lightIntensityDefault("spot"))})`,
         result: "light",
         synchronous: true,
     },
@@ -13623,7 +13632,7 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spellNoEngine: ([surface, wrapper, options]) =>
-            `bbl::create_effect_renderer(${surface}, ${wrapper}, ${options ?? effectRendererOptionsCpp("true", EFFECT_CLEAR_COLOR_DEFAULT)})`,
+            `bbl::create_effect_renderer(${surface}, ${wrapper}, ${options ?? effectRendererOptionsCpp("true", effectRendererClearColorCpp())})`,
         result: "effect-renderer",
         synchronous: true,
     },
