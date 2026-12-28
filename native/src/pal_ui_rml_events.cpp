@@ -116,6 +116,15 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         float fallback_y = 0.0f;
         const SDL_MouseButtonFlags pressed = SDL_GetMouseState(&fallback_x, &fallback_y);
         const int source_button = event.GetParameter<int>("button", -1);
+        // RmlUi's coordinates are the context's pixels, SDL's the window's.
+        const auto client = [&](const char* name, float window) {
+            const int position = event.GetParameter<int>(name, std::numeric_limits<int>::min());
+            return position == std::numeric_limits<int>::min()
+                       ? window * engine.canvas_window_to_client_scale
+                       : position / static_cast<double>(event.GetCurrentElement()
+                                                            ->GetContext()
+                                                            ->GetDensityIndependentPixelRatio());
+        };
         const PlatformMouseEvent pointer{
             .button = source_button == 1   ? 2.0
                       : source_button == 2 ? 1.0
@@ -125,10 +134,8 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
                        ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
                        ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
                        ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0),
-            .client_x = static_cast<double>(
-                event.GetParameter<int>("mouse_x", static_cast<int>(fallback_x))),
-            .client_y = static_cast<double>(
-                event.GetParameter<int>("mouse_y", static_cast<int>(fallback_y))),
+            .client_x = client("mouse_x", fallback_x),
+            .client_y = client("mouse_y", fallback_y),
         };
         dispatch_ui_listeners(record, event_type, pointer);
         if (pointer.default_prevented) {
@@ -823,8 +830,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
             const UiElementHandle handle{i, record.generation};
             const auto position = element->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto dimensions = element->GetBox().GetSize(Rml::BoxArea::Border);
-            const auto pointer =
-                Rml::Vector2f{event.button.x, event.button.y} * runtime.density_ratio;
+            const auto pointer = runtime.context_point(event.button.x, event.button.y);
             const auto grip = 16 * runtime.density_ratio;
             if (pointer.x < position.x + dimensions.x - grip ||
                 pointer.x > position.x + dimensions.x ||
@@ -846,9 +852,10 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     if (runtime.resizing.value != invalid_handle) {
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
             const auto height =
-                std::max(20.0f * runtime.density_ratio, runtime.resize_start_height +
-                                                            event.motion.y * runtime.density_ratio -
-                                                            runtime.resize_start_y);
+                std::max(20.0f * runtime.density_ratio,
+                         runtime.resize_start_height +
+                             runtime.context_point(event.motion.x, event.motion.y).y -
+                             runtime.resize_start_y);
             ui_set_style_property(runtime.engine, runtime.resizing, "height",
                                   std::to_string(height / runtime.density_ratio) + "px");
             return false;
@@ -869,11 +876,11 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     }
     const auto pointer_position = [&]() -> std::optional<Rml::Vector2f> {
         if (event.type == SDL_EVENT_MOUSE_MOTION)
-            return Rml::Vector2f{event.motion.x, event.motion.y} * runtime.density_ratio;
+            return runtime.context_point(event.motion.x, event.motion.y);
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
-            return Rml::Vector2f{event.button.x, event.button.y} * runtime.density_ratio;
+            return runtime.context_point(event.button.x, event.button.y);
         if (event.type == SDL_EVENT_MOUSE_WHEEL)
-            return Rml::Vector2f{event.wheel.mouse_x, event.wheel.mouse_y} * runtime.density_ratio;
+            return runtime.context_point(event.wheel.mouse_x, event.wheel.mouse_y);
         if (event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION ||
             event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED)
             return Rml::Vector2f{event.tfinger.x * static_cast<float>(runtime.viewport_width),

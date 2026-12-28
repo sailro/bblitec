@@ -1792,6 +1792,11 @@ struct UiRmlRuntime {
 
     bool update_density_ratio();
 
+    /** A window point in the context's pixels, the drawable's; a CSS pixel has `density_ratio`. */
+    Rml::Vector2f context_point(float x, float y) const {
+        return Rml::Vector2f{x, y} * SDL_GetWindowPixelDensity(window);
+    }
+
     /**
      * The insets env() reads: the page viewport's (`Engine::ui_page_viewport`) under
      * `viewport-fit=cover`, none otherwise (the page's viewport is then the safe rectangle).

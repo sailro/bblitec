@@ -377,6 +377,30 @@ struct LayoutSnapshot {
                elements == other.elements;
     }
 };
+/** Where a mouse event is, in the window's coordinates. */
+std::pair<float&, float&> mouse_position(SDL_Event& event) {
+    if (event.type == SDL_EVENT_MOUSE_MOTION)
+        return {event.motion.x, event.motion.y};
+    if (event.type == SDL_EVENT_MOUSE_WHEEL)
+        return {event.wheel.mouse_x, event.wheel.mouse_y};
+    return {event.button.x, event.button.y};
+}
+/** A mouse event for a canvas: its position in CSS pixels from the canvas's box. */
+std::unique_ptr<WindowPointerEvent>
+canvas_mouse_event(const Engine& display, const SDL_Event& event, UiElementHandle canvas,
+                   const LayoutSnapshot& layout, SDL_MouseButtonFlags buttons) {
+    const auto& box = handle_at(layout.elements, canvas).rectangle;
+    auto packet = std::make_unique<WindowPointerEvent>();
+    packet->element = canvas;
+    packet->pointer = event;
+    packet->buttons = buttons;
+    const auto [x, y] = mouse_position(packet->pointer);
+    x = static_cast<float>(x * display.canvas_window_to_client_scale -
+                           box.left / layout.pixel_ratio);
+    y = static_cast<float>(y * display.canvas_window_to_client_scale -
+                           box.top / layout.pixel_ratio);
+    return packet;
+}
 
 /**
  * `BBLITE_CAPTURE_SETTLE` (`data-attribute=value|value;milliseconds`): the
@@ -2594,6 +2618,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
         /** Runs until the user closes it: no fixed clock, frame budget or capture. */
         const bool interactive_run = !fixed_clock && frame_options.frame_budget() == 0 &&
                                      frame_options.screenshot_path.empty();
+        if (interactive_run)
+            scale_page_window(window.get(), options);
         const bool batched_repaints = compositor_clock.available() || fixed_clock;
         // Reload replaces realm-owned state while keeping the native window and device.
         const auto location = std::make_shared<WindowLocation>();
@@ -3424,19 +3450,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 if (!pointer_buttons)
                                     pointer_capture = {};
                                 if (prev_capture.value != invalid_handle && layout &&
-                                    prev_capture.value < layout->elements.size()) {
-                                    const auto& box =
-                                        handle_at(layout->elements, prev_capture).rectangle;
-                                    auto packet = std::make_unique<WindowPointerEvent>();
-                                    packet->element = prev_capture;
-                                    packet->pointer = event;
-                                    packet->buttons = pointer_buttons;
-                                    packet->pointer.button.x -=
-                                        static_cast<float>(box.left / layout->pixel_ratio);
-                                    packet->pointer.button.y -=
-                                        static_cast<float>(box.top / layout->pixel_ratio);
-                                    services->inbox->post(std::move(packet));
-                                }
+                                    prev_capture.value < layout->elements.size())
+                                    services->inbox->post(canvas_mouse_event(
+                                        display, event, prev_capture, *layout, pointer_buttons));
                             }
                             continue;
                         }
@@ -3544,15 +3560,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         continue;
                     if (!layout)
                         continue;
-                    const double x = move    ? event.motion.x
-                                     : wheel ? event.wheel.mouse_x
-                                             : event.button.x;
-                    const double y = move    ? event.motion.y
-                                     : wheel ? event.wheel.mouse_y
-                                             : event.button.y;
                     auto target = display.pointer_lock_canvas.value_or(pointer_capture);
-                    if (target.value == invalid_handle)
-                        target = canvas_at(x * layout->pixel_ratio, y * layout->pixel_ratio);
+                    if (target.value == invalid_handle) {
+                        // Layout boxes are in the drawable's pixels.
+                        const double to_drawable =
+                            display.canvas_window_to_client_scale * layout->pixel_ratio;
+                        const auto [x, y] = mouse_position(event);
+                        target = canvas_at(x * to_drawable, y * to_drawable);
+                    }
                     if (target.value == invalid_handle || target.value >= layout->elements.size())
                         continue;
                     if (down) {
@@ -3566,24 +3581,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         if (!pointer_buttons)
                             pointer_capture = {};
                     }
-                    const auto& box = handle_at(layout->elements, target).rectangle;
-                    auto packet = std::make_unique<WindowPointerEvent>();
-                    packet->element = target;
-                    packet->pointer = event;
-                    packet->buttons = pointer_buttons;
-                    const auto left = static_cast<float>(box.left / layout->pixel_ratio),
-                               top = static_cast<float>(box.top / layout->pixel_ratio);
-                    if (move) {
-                        packet->pointer.motion.x -= left;
-                        packet->pointer.motion.y -= top;
-                    } else if (wheel) {
-                        packet->pointer.wheel.mouse_x -= left;
-                        packet->pointer.wheel.mouse_y -= top;
-                    } else {
-                        packet->pointer.button.x -= left;
-                        packet->pointer.button.y -= top;
-                    }
-                    services->inbox->post(std::move(packet));
+                    services->inbox->post(
+                        canvas_mouse_event(display, event, target, *layout, pointer_buttons));
                 }
                 if (finished)
                     break;
