@@ -3173,7 +3173,6 @@ test(
             {
                 members: ["defaultPrevented", "currentTarget"],
                 methods: [],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },
@@ -3221,7 +3220,6 @@ test(
             {
                 members: ["clientX", "target"],
                 methods: ["getCoalescedEvents"],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },

@@ -651,13 +651,6 @@ export function createRepresentationResolver(
             );
             return {
                 kind: "function",
-                parameters: value.parameters.map((parameter) =>
-                    representationOf(
-                        checker,
-                        parameter.local.type,
-                        bakedVideos,
-                    ),
-                ),
                 // A result that may be an unchecked undefined is never
                 // unboxed; an allocation it returns may be native. A
                 // predicate callback's (`testedValues`) is a truth value.

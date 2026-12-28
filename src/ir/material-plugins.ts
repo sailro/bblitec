@@ -910,8 +910,7 @@ function foldMaterialPlugin(
         if (refusal !== undefined) {
             refuse(
                 property,
-                `MaterialPlugin.${member} ${refusal}, and no corpus scene ` +
-                    "reaches it.",
+                `MaterialPlugin.${member} ${refusal}, which is not lowered yet.`,
             );
         }
         if (member === "name") {
@@ -1765,7 +1764,7 @@ export function foldExecutedMaterialPlugins(
             if (refusal !== undefined) {
                 refuse(
                     site,
-                    `MaterialPlugin.${key} ${refusal}, and no corpus scene reaches it.`,
+                    `MaterialPlugin.${key} ${refusal}, which is not lowered yet.`,
                 );
             }
         }

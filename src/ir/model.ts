@@ -612,14 +612,12 @@ export type IrExpression = IrNode &
           }
         /**
          * `tag`a${x}b``: calls `callee` with the site's strings array (one frozen
-         * array per site, the same each evaluation, `raw` its raw strings)
-         * and then `values`.
+         * array per site, the same each evaluation) and then `values`.
          */
         | {
               readonly kind: "tagged-template";
               readonly callee: IrCallee;
               readonly strings: readonly string[];
-              readonly raw: readonly string[];
               readonly values: readonly IrExpression[];
           }
         /**
@@ -797,12 +795,10 @@ export type IrRepresentation =
       }
     | {
           readonly kind: "array";
-          readonly element: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     | {
           readonly kind: "function";
-          readonly parameters: readonly IrRepresentation[];
           readonly result: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
@@ -829,7 +825,7 @@ export type IrRepresentation =
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     /**
-     * An object literal storage holds natively (plan step 4): a struct of
+     * An object literal storage holds natively: a struct of
      * its group's fields (`IrStorage.nativeStructs`), by reference; null
      * where it may be absent (one absent kind).
      */
@@ -841,7 +837,6 @@ export type IrRepresentation =
     /** An array storage holds natively: a typed array of its elements. */
     | {
           readonly kind: "typed-array";
-          readonly id: number;
           readonly element: IrRepresentation;
       }
     /** A closure storage holds natively: the cells of the program's function at index `function`, called directly. */
@@ -880,13 +875,11 @@ export type IrRepresentation =
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";
-          readonly id: number;
           readonly type: string;
       }
     /** A `Map` or `WeakMap` storage holds natively: its keys' and values' kinds. */
     | {
           readonly kind: "typed-map";
-          readonly id: number;
           readonly key: IrRepresentation;
           readonly value: IrRepresentation;
           readonly weak?: true;
@@ -906,13 +899,11 @@ export type IrRepresentation =
      */
     | {
           readonly kind: "typed-dictionary";
-          readonly id: number;
           readonly value: IrRepresentation;
       }
     /** A `Set` storage holds natively: its members' kind. */
     | {
           readonly kind: "typed-set";
-          readonly id: number;
           readonly key: IrRepresentation;
       }
     | { readonly kind: "dynamic" };

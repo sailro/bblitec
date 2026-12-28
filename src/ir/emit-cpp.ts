@@ -118,7 +118,6 @@ import {
     IR_BODY_HEADERS,
     offscreen2DCall,
     intrinsicInterface,
-    servedEventMethodCalls,
     structuralListenerName,
     regexpLiteralCpp,
     closureOf,
@@ -221,7 +220,6 @@ import {
     statementUnit,
 } from "./refusal.js";
 import {
-    callbackFunction,
     callbackFunctions,
     engineCallName,
     generationValue,
@@ -18548,10 +18546,10 @@ class ProgramEmitter {
                     ? tested
                     : present;
             // A struct reference to none reaches the prologue, which takes
-            // the default there (`parameterPrologue`).
+            // the default there (`parameterPrologue`). A function declared
+            // without a value is none until it is set, and a call of it
+            // finds no function.
             case "struct":
-            // One declared without a value is none until it is set, and a
-            // call of it finds no function.
             case "closure":
             case "function-ref":
             case "handle":
@@ -21624,11 +21622,6 @@ class ProgramEmitter {
                 this.engineProgram !== undefined &&
                 call !== undefined &&
                 this.engine(node, scope).auditedStyle?.(call) === true,
-            servedEventMethod: () =>
-                (this.servedEventCalls ??= servedEventMethodCalls(
-                    this.program,
-                    (expression) => callbackFunction(expression, this.program),
-                )).has(node),
             runtimeLocation: () => this.engineProgram?.runtimeLocation,
             documentUrl: () => this.engineProgram?.documentUrl,
             nonNullStruct: (kind) => this.nonNullStruct(kind),
@@ -21640,8 +21633,6 @@ class ProgramEmitter {
         const id = structOf(kind);
         return id !== undefined && this.nativeStruct(id).absent === "none";
     }
-    /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
-    private servedEventCalls: Set<ts.Node> | undefined;
     private parameterCallArgs:
         Map<IrLocal, readonly GenerationValue[] | null> | undefined;
 

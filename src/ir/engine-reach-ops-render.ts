@@ -336,13 +336,10 @@ function fogOptionField(
  * from `enableVolumetricFog` options, supporting plain fields, conditionals,
  * and conditional spreads like `...(cond ? {} : { densitySource: cond2 ? a : b })`.
  */
-function collectFogDensityChoices(opts: IrExpression): {
-    readonly hasSpreadOrConditional: boolean;
-    readonly choices: readonly {
-        readonly shader: string | null;
-        readonly uniformFloatCount: number;
-    }[];
-} {
+function collectFogDensityChoices(opts: IrExpression): readonly {
+    readonly shader: string | null;
+    readonly uniformFloatCount: number;
+}[] {
     const out: { shader: string | null; uniformFloatCount: number }[] = [];
     const seen = new Set<string>();
     const addSpec = (shader: string | null, uniformFloatCount: number) => {
@@ -351,28 +348,27 @@ function collectFogDensityChoices(opts: IrExpression): {
         seen.add(k);
         out.push({ shader, uniformFloatCount });
     };
-    const collectExpr = (expr: IrExpression): boolean => {
+    const collectExpr = (expr: IrExpression): void => {
         const u = unview(expr);
         if (u.kind === "conditional") {
             collectExpr(u.then);
             collectExpr(u.otherwise);
-            return true;
+            return;
         }
         if (
             u.kind === "constant" &&
             (u.value === undefined || u.value === null)
         ) {
             addSpec(null, 0);
-            return false;
+            return;
         }
         const resolved = resolveFogDensitySourceSpec(u, false);
         addSpec(resolved.shader, resolved.uniformFloatCount);
-        return false;
     };
     const direct = fogOptionField(opts, "densitySource");
     if (direct) {
-        const isCond = collectExpr(direct);
-        return { hasSpreadOrConditional: isCond, choices: out };
+        collectExpr(direct);
+        return out;
     }
     const u = unview(opts);
     if (u.kind === "object-members") {
@@ -397,14 +393,9 @@ function collectFogDensityChoices(opts: IrExpression): {
                 visitSpreadObj(m.value);
             }
         }
-        if (foundInSpread) {
-            return { hasSpreadOrConditional: true, choices: out };
-        }
+        if (foundInSpread) return out;
     }
-    return {
-        hasSpreadOrConditional: false,
-        choices: [{ shader: null, uniformFloatCount: 0 }],
-    };
+    return [{ shader: null, uniformFloatCount: 0 }];
 }
 
 function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
@@ -816,10 +807,7 @@ function resolveReturnedObjectWithEnv(
 }
 
 /** Unwrap locals, property chains on static object literals, or helper calls returning an object literal. */
-function resolveReturnedObject(
-    expr: IrExpression,
-    _seen = new Set<IrExpression>(),
-): IrExpression {
+function resolveReturnedObject(expr: IrExpression): IrExpression {
     return resolveReturnedObjectWithEnv(expr).expr;
 }
 
@@ -5365,8 +5353,7 @@ export function reachRenderOperation(
             const opts =
                 argument(call, 2) ??
                 refuse(call.node, "enableVolumetricFog takes its options.");
-            const densityCollected = collectFogDensityChoices(opts);
-            const densityChoices = densityCollected.choices;
+            const densityChoices = collectFogDensityChoices(opts);
             const singleDensity =
                 densityChoices.length === 1 ? densityChoices[0]! : undefined;
             const densitySourceField = fogOptionField(opts, "densitySource");

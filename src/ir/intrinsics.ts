@@ -27,7 +27,7 @@ import {
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
-import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import type { IrArgument, IrExpression } from "./model.js";
 import {
     defineHostAccessor,
     globalDefinitionRefusal,
@@ -40,7 +40,6 @@ import {
     TYPED_ARRAY_KINDS,
     typedArrayClassElementCpp,
 } from "../compiler/data-types/typed-arrays.js";
-import { walkFunction } from "./walk.js";
 import { BUILTIN_ACCESSOR_KEYS } from "../compiler/shared-tables.js";
 import {
     STORAGE_METHODS,
@@ -49,13 +48,11 @@ import {
 } from "../compiler/web-storage.js";
 import {
     constructedEventFieldsCpp,
-    eventParameterUse,
     eventRecordCpp,
     isRecordEventFamily,
     passedEventUse,
     recordEventCpp,
     type EventParameterUse,
-    type EventProgram,
 } from "./event-records.js";
 import {
     createMutationObserverCpp,
@@ -735,12 +732,6 @@ export interface IntrinsicSpelling {
      * by the URL it selects with (`packagedFetchCpp`); undefined for another.
      */
     packagedFetch(): ((selected: string) => string) | undefined;
-    /**
-     * Whether the call is an event method call a record listener reading
-     * its event makes on it during its dispatch, which its record serves
-     * (`servedEventMethodCalls`).
-     */
-    servedEventMethod(): boolean;
     /**
      * The document's live location where the program navigates its window
      * (`runtimeLocationSearchCpp`, `runtimeLocationHrefCpp`); undefined where it does not.
@@ -3779,130 +3770,6 @@ function elementListenerFamily(
         !["load", "error", "resize"].includes(type)
         ? named
         : undefined;
-}
-
-/**
- * The listeners whose event a record serves (`eventReadingListener`): a
- * program function of one parameter, used only as the listener of an
- * element's or the window's record-family (`isRecordEventFamily`)
- * `addEventListener` or `removeEventListener` (the literal the call
- * creates, or a local or field whose every read is one), its use reading
- * members and calling methods during its call, not async where it calls
- * one. The calls of its methods on its parameter (`EventParameterUse.methodCalls`).
- */
-export function servedEventMethodCalls(
-    program: EventProgram,
-    listenerFunction: (expression: IrExpression) => IrFunction | undefined,
-): Set<ts.Node> {
-    const listenerArguments = new Set<IrExpression>();
-    // The fields listener arguments read, whose other reads may call them.
-    const listenerFields = new Set<string>();
-    const recordListeners = new Set<IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic"
-            )
-                return;
-            const name = expression.callee.name;
-            const familyOf = ELEMENT_LISTENER_CHANGES.has(name)
-                ? elementListenerFamily
-                : WINDOW_LISTENER_NAMES.has(name)
-                  ? windowDomListenerFamily
-                  : undefined;
-            const [type, listener] = expression.arguments;
-            if (!familyOf || !listener || listener.spread) return;
-            const held = unview(listener.value);
-            listenerArguments.add(held);
-            if (held.kind === "property") listenerFields.add(held.name);
-            const read = type && unview(type.value);
-            const called = listenerFunction(listener.value);
-            const family =
-                read?.kind === "constant" && typeof read.value === "string"
-                    ? familyOf(read.value)
-                    : undefined;
-            if (called && family && isRecordEventFamily(family))
-                recordListeners.add(called);
-        });
-    // The stores of a listener field (`this.onKey = (e) => {...}`), which
-    // make its closure, not read it.
-    const stores = new Set<object>();
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "assign") stores.add(expression.target);
-        });
-    // Memoize `listenerFunction` by local (`callbackFunction` on a local depends
-    // only on the local) so the single program walk below never re-walks local
-    // initializers per read.
-    const localResolved = new Map<object, IrFunction | undefined>();
-    const resolveLocal = (
-        expr: IrExpression & { kind: "local" },
-    ): IrFunction | undefined => {
-        if (localResolved.has(expr.local)) return localResolved.get(expr.local);
-        const fn = listenerFunction(expr);
-        localResolved.set(expr.local, fn);
-        return fn;
-    };
-    // Map each field name holding a record listener to those listeners so a
-    // single program walk checks every listener at once.
-    const listenersByField = new Map<string, Set<IrFunction>>();
-    for (const argument of listenerArguments) {
-        if (argument.kind !== "property") continue;
-        const listener = listenerFunction(argument);
-        if (!listener || !recordListeners.has(listener)) continue;
-        let set = listenersByField.get(argument.name);
-        if (!set) {
-            set = new Set();
-            listenersByField.set(argument.name, set);
-        }
-        set.add(listener);
-    }
-    // Single pass over the program to mark every record listener used anywhere
-    // other than as a listener argument: called by name, called as a method on
-    // a field holding it, or read through a local or listener field outside
-    // listener arguments and stores.
-    const elsewhereListeners = new Set<IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "call") {
-                if (
-                    expression.callee.kind === "function" &&
-                    recordListeners.has(expression.callee.function)
-                )
-                    elsewhereListeners.add(expression.callee.function);
-                else if (expression.callee.kind === "method") {
-                    const matched = listenersByField.get(
-                        expression.callee.name,
-                    );
-                    if (matched)
-                        for (const listener of matched)
-                            elsewhereListeners.add(listener);
-                }
-            }
-            if (!listenerArguments.has(expression) && !stores.has(expression)) {
-                if (expression.kind === "local") {
-                    const resolved = resolveLocal(expression);
-                    if (resolved && recordListeners.has(resolved))
-                        elsewhereListeners.add(resolved);
-                } else if (
-                    expression.kind === "property" &&
-                    listenerFields.has(expression.name)
-                ) {
-                    const resolved = listenerFunction(expression);
-                    if (resolved && recordListeners.has(resolved))
-                        elsewhereListeners.add(resolved);
-                }
-            }
-        });
-    const served = new Set<ts.Node>();
-    for (const listener of recordListeners) {
-        if (elsewhereListeners.has(listener)) continue;
-        const use = eventParameterUse(listener, program);
-        if (!use || (use.async && use.methods.length > 0)) continue;
-        for (const node of use.methodCalls) served.add(node);
-    }
-    return served;
 }
 
 /**
