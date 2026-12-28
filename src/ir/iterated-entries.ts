@@ -110,7 +110,8 @@ export function loopOverEntries(
             index: () => IrExpression,
             ...given: IrExpression[]
         ) => IrExpression,
-        ...given: IrExpression[]
+        given: readonly IrExpression[] = [],
+        holes?: "skipped",
     ): IrExpression => {
         const fn = created.create("entries", at.node, at.type);
         const read = (local: IrLocal): IrExpression =>
@@ -184,6 +185,7 @@ export function loopOverEntries(
                 iterable: iterated!,
                 body,
                 await: false,
+                ...(holes ? { skipsHoles: true as const } : {}),
             },
             { kind: "return", value: read(filled) },
         );
@@ -237,12 +239,12 @@ export function loopOverEntries(
                 return store(filled, part(0), part(1));
             },
         );
-    /** `array.push(value)`, of each value of one that is `spread`. */
+    /** `array.push(value)`, of each value of one that is `spread`, or `flattened` into it, its holes left out. */
     const push = (
         node: ts.Node,
         array: IrExpression,
         value: IrExpression,
-        spread: boolean,
+        spread: boolean | "flattened",
     ): IrExpression => ({
         node,
         type: checker.getNumberType(),
@@ -253,7 +255,15 @@ export function loopOverEntries(
             receiver: array,
             optional: false,
         },
-        arguments: [{ value, spread }],
+        arguments: [
+            {
+                value,
+                spread: spread !== false,
+                ...(spread === "flattened"
+                    ? { skipsHoles: true as const }
+                    : {}),
+            },
+        ],
         optional: false,
     });
     const arrays = (type: ts.Type | undefined): type is ts.Type =>
@@ -407,7 +417,9 @@ export function loopOverEntries(
                       () => empty,
                       receiver,
                       element,
-                      (filled, list) => push(member, filled, list, true),
+                      (filled, list) => push(member, filled, list, "flattened"),
+                      [],
+                      "skipped",
                   )
                 : undefined;
         const [mapper, ...others] = at.arguments;
@@ -544,7 +556,7 @@ export function loopOverEntries(
                     optional: false,
                 },
             }),
-            mapper.value,
+            [mapper.value],
         );
     };
     const replace = (at: IrExpression): IrExpression | undefined => {

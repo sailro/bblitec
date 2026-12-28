@@ -363,6 +363,8 @@ export type IrStatement =
            * each value awaited), each step's result awaited.
            */
           readonly await: boolean;
+          /** Whether it passes over the holes of the array it iterates (`flat`). */
+          readonly skipsHoles?: true;
       }
     | {
           readonly kind: "for-in";
@@ -1072,6 +1074,8 @@ export interface IrStorage {
      * condition, a local only such places read).
      */
     lenient(value: IrExpression): boolean;
+    /** Whether every read of a number local is one: it may hold undefined as NaN. */
+    lenientLocal(local: IrLocal): boolean;
     /**
      * How an async function's promise holds its value where each `await`
      * of its call reads it natively: its coroutine settles a native
@@ -1144,6 +1148,8 @@ export type IrObjectMember =
 export interface IrArgument {
     readonly value: IrExpression;
     readonly spread: boolean;
+    /** Whether a spread array leaves out its holes (`flat`). */
+    readonly skipsHoles?: true;
 }
 
 /** `expression` through its views. */

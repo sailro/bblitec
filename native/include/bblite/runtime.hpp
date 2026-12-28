@@ -2583,7 +2583,7 @@ struct PbrMaterialOptions {
     SolidTexture base_color;
     Color4 base_color_factor;
     bool has_base_color_texture;
-    std::shared_ptr<std::vector<double>> source_base_color_factor;
+    std::shared_ptr<js::NumberStorage> source_base_color_factor;
     SolidTexture orm;
     float metallic_factor;
     float roughness_factor;
@@ -4300,8 +4300,8 @@ struct MaterialRecord {
     Color4 base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
     // Public source arrays are distinct from the packed float render fields.
     // Null means the producer omitted the property; copies retain JS identity.
-    std::shared_ptr<std::vector<double>> source_base_color_factor{};
-    std::shared_ptr<std::vector<double>> source_diffuse_color{};
+    std::shared_ptr<js::NumberStorage> source_base_color_factor{};
+    std::shared_ptr<js::NumberStorage> source_diffuse_color{};
     /**
      * `baseColorFactor` written after the material was made: the pin composes the factor's
      * presence, so a write can move a PBR material to another composed row.

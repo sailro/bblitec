@@ -471,20 +471,16 @@ void check_held_environment_lifetime() {
     assert(dropped.expired());
 }
 
-/** A native array holds no hole, which `map` leaves for an element its callback removed. */
+/** `map` leaves a hole for an element its callback removed, and visits none it added. */
 void check_map_over_a_shortened_array() {
     const js::RealmScope realm;
     const js::Array<double> values{1.0, 2.0, 3.0};
-    bool refused = false;
-    try {
-        static_cast<void>(native_map(values, [&](double value, double) {
-            js::Array<double>(values).resize(2);
-            return value;
-        }));
-    } catch (const std::runtime_error&) {
-        refused = true;
-    }
-    assert(refused);
+    const auto shortened = native_map(values, [&](double value, double) {
+        js::Array<double>(values).resize(2);
+        return value;
+    });
+    assert(shortened.size() == 3 && shortened.slot(2) == js::Slot::hole);
+    assert(js::array_holds(shortened, 1.0) && !js::array_holds(shortened, 2.0));
     const auto grown = native_map(values, [&](double value, double) {
         js::Array<double>(values).push_back(value);
         return value;

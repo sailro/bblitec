@@ -10,7 +10,7 @@ struct GltfPbrFloat32View {
 class GltfPbrValue {
     using Storage = std::variant<std::monostate, std::nullptr_t, bool, double, std::string,
         std::shared_ptr<const ts::JsonValue>, std::shared_ptr<GltfPbrArray>, std::shared_ptr<GltfPbrObject>, GltfMaterialImage, GltfPbrFloat32View,
-        std::shared_ptr<std::vector<double>>>;
+        std::shared_ptr<bbl::js::NumberStorage>>;
     Storage value_;
     template<class T, class... Args>
     explicit GltfPbrValue(std::in_place_type_t<T> type, Args&&... args)
@@ -35,7 +35,7 @@ public:
     GltfPbrValue(ts::JsonValue value);
     GltfPbrValue(const std::optional<ts::JsonValue>& value);
     GltfPbrValue(const std::vector<double>& value);
-    GltfPbrValue(std::shared_ptr<std::vector<double>> value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
+    GltfPbrValue(std::shared_ptr<bbl::js::NumberStorage> value) : value_(value ? Storage{std::move(value)} : Storage{nullptr}) {}
     GltfPbrValue(GltfMaterialTexture value);
     static GltfPbrValue object();
     static GltfPbrValue array(GltfPbrArray values);
@@ -66,7 +66,7 @@ public:
     bool equals(const GltfPbrValue& other) const;
     bool includes(const GltfPbrValue& value) const;
     GltfPbrArray elements() const;
-    std::shared_ptr<std::vector<double>> numeric_array() const;
+    std::shared_ptr<bbl::js::NumberStorage> numeric_array() const;
     void push(GltfPbrValue value) const;
     GltfPbrValue add(const GltfPbrValue& other) const;
 };
@@ -108,7 +108,7 @@ GltfPbrValue GltfPbrValue::float32(const std::vector<float>& values) {
 }
 bool GltfPbrValue::is_array() const {
     if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) return (*source)->is_array();
-    return std::holds_alternative<std::shared_ptr<GltfPbrArray>>(value_) || std::holds_alternative<std::shared_ptr<std::vector<double>>>(value_);
+    return std::holds_alternative<std::shared_ptr<GltfPbrArray>>(value_) || std::holds_alternative<std::shared_ptr<bbl::js::NumberStorage>>(value_);
 }
 bool GltfPbrValue::truthy() const {
     if (nullish()) return false;
@@ -157,7 +157,7 @@ std::size_t GltfPbrValue::size() const {
         return (*source)->object_size();
     }
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return (*array)->size();
-    if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) return (*array)->size();
+    if (const auto* array = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) return (*array)->size();
     if (const auto* object = std::get_if<std::shared_ptr<GltfPbrObject>>(&value_)) return (*object)->fields.size();
     if (const auto* text = std::get_if<std::string>(&value_)) return text->size();
     throw std::runtime_error("Expected a glTF material array or object.");
@@ -191,7 +191,7 @@ GltfPbrValue GltfPbrValue::at(double index, bool optional) const {
     if (const auto* view = std::get_if<GltfPbrFloat32View>(&value_)) return GltfPbrValue{double(view->data[offset])};
     if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_)) return GltfPbrValue{(*source)->array_at(offset)};
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return (**array)[offset];
-    if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) return GltfPbrValue{(**array)[offset]};
+    if (const auto* array = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) return GltfPbrValue{(**array)[offset]};
     throw std::runtime_error("Expected an indexed glTF material array.");
 }
 GltfPbrValue& GltfPbrValue::mutable_field(std::string_view key) const {
@@ -220,7 +220,7 @@ GltfPbrValue GltfPbrValue::set_at(double index, GltfPbrValue value) const {
         (**array)[offset] = value;
         return value;
     }
-    if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) {
+    if (const auto* array = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) {
         const auto offset = static_cast<std::size_t>(index);
         if ((*array)->size() <= offset) (*array)->resize(offset + 1, std::numeric_limits<double>::quiet_NaN());
         (**array)[offset] = value.number();
@@ -272,7 +272,7 @@ bool GltfPbrValue::equals(const GltfPbrValue& other) const {
 template<class Predicate> bool GltfPbrValue::any_element(Predicate predicate) const {
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) {
         for (const auto& element : **array) if (predicate(element)) return true;
-    } else if (const auto* numbers = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) {
+    } else if (const auto* numbers = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) {
         for (double element : **numbers) if (predicate(GltfPbrValue{element})) return true;
     } else if (const auto* source = std::get_if<std::shared_ptr<const ts::JsonValue>>(&value_); source && (*source)->is_array()) {
         bool matched = false;
@@ -294,7 +294,7 @@ GltfPbrArray GltfPbrValue::elements() const {
     if (!is_array()) throw std::runtime_error("Expected a glTF material array.");
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) return **array;
     GltfPbrArray result;
-    if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) {
+    if (const auto* array = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) {
         result.reserve((*array)->size());
         for (double element : **array) result.emplace_back(element);
         return result;
@@ -308,10 +308,10 @@ void GltfPbrValue::push(GltfPbrValue value) const {
     if (const auto* array = std::get_if<std::shared_ptr<GltfPbrArray>>(&value_)) { (*array)->push_back(std::move(value)); return; }
     throw std::runtime_error("Expected a mutable glTF material array.");
 }
-std::shared_ptr<std::vector<double>> GltfPbrValue::numeric_array() const {
-    if (const auto* array = std::get_if<std::shared_ptr<std::vector<double>>>(&value_)) return *array;
+std::shared_ptr<bbl::js::NumberStorage> GltfPbrValue::numeric_array() const {
+    if (const auto* array = std::get_if<std::shared_ptr<bbl::js::NumberStorage>>(&value_)) return *array;
     if (!is_array()) throw std::runtime_error("Expected a numeric glTF material array.");
-    auto result = std::make_shared<std::vector<double>>();
+    auto result = std::make_shared<bbl::js::NumberStorage>();
     result->reserve(size());
     any_element([&result](const GltfPbrValue& value) { result->push_back(value.number()); return false; });
     return result;

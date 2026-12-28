@@ -16,5 +16,4 @@
 - [ ] Share one `JSON.stringify` writer between native and dynamic values.
 - [ ] Measure large style, text and object-copy workloads before batching style-observer retirement, narrowing text invalidation or bulk-inserting keys (`OwnKeys`).
 - [ ] Give the window and UI native fixtures a common host, then one runner for their element-lifetime checks (`test/fixtures/ui-let-go.hpp`).
-- [ ] Represent a hole in a native `number[]` written past its end.
 - [ ] Read the instance lanes a shader follows from parsed WGSL that keeps the program's names, not from patterns.

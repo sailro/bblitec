@@ -855,7 +855,7 @@ for (const [variant, context] of [
                 const auto array = GltfPbrValue::array({GltfPbrValue{1.0}, GltfPbrValue{2.0}, GltfPbrValue{3.0}});
                 const auto document = ts::json_parse("[1,2,3]");
                 const GltfPbrValue source{document};
-                const auto storage = std::make_shared<std::vector<double>>(std::initializer_list<double>{1.0, 2.0, 3.0});
+                const auto storage = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{1.0, 2.0, 3.0});
                 const GltfPbrValue native{storage};
                 const auto before = allocation_count;
                 for (const auto& values : {array, source, native}) {

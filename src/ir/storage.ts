@@ -393,6 +393,7 @@ export function analyzeStorage(
     return {
         libraryClass,
         lenient,
+        lenientLocal: (local) => flow.numericLocals.has(local),
         settled,
         calledOnly: (local) => natives.calledLocals.has(local),
         instances: (cls) => {

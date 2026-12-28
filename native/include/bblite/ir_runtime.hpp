@@ -490,6 +490,7 @@ struct ArrayElements : js::TwinnedMembers<Value> {
 namespace bbl::js {
 template <> struct ArrayStorage<ir::Value> {
     using type = ir::ArrayElements;
+    [[nodiscard]] static ir::Value empty(Slot slot);
 };
 } // namespace bbl::js
 
@@ -5374,14 +5375,26 @@ auto native_pop_optional(Values&& values)
     using T = typename std::remove_cvref_t<Values>::value_type;
     if (values.empty())
         return std::nullopt;
+    const bool held = js::slot_holds(values, values.size() - 1);
     T last = std::move(values.back());
     values.pop_back();
+    if (!held)
+        return std::nullopt;
     if constexpr (NullIsHole) {
         if (!last)
             return std::nullopt;
     }
     return last;
 }
+
+namespace detail {
+/** The element a removal takes out of a native array: an empty slot's as `js::array_item` reads it, NaN as a number. */
+template <typename T> [[nodiscard]] T taken_item(js::Array<T>& values, std::size_t index) {
+    if constexpr (!std::is_same_v<T, double>)
+        static_cast<void>(js::array_item(values, index));
+    return std::move(values[index]);
+}
+} // namespace detail
 
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
 template <typename Values>
@@ -5393,7 +5406,7 @@ auto native_pop(Values&& values) -> typename std::remove_cvref_t<Values>::value_
         else
             return T();
     }
-    T last = std::move(values.back());
+    T last = detail::taken_item(values, values.size() - 1);
     values.pop_back();
     return last;
 }
@@ -5405,8 +5418,11 @@ auto native_shift_optional(Values&& values)
     using T = typename std::remove_cvref_t<Values>::value_type;
     if (values.empty())
         return std::nullopt;
+    const bool held = js::slot_holds(values, 0);
     T first = std::move(values.front());
-    values.erase(values.begin());
+    values.erase(values.elements().begin());
+    if (!held)
+        return std::nullopt;
     if constexpr (NullIsHole) {
         if (!first)
             return std::nullopt;
@@ -5424,8 +5440,8 @@ auto native_shift(Values&& values) -> typename std::remove_cvref_t<Values>::valu
         else
             return T();
     }
-    T first = std::move(values.front());
-    values.erase(values.begin());
+    T first = detail::taken_item(values, 0);
+    values.erase(values.elements().begin());
     return first;
 }
 
@@ -5434,7 +5450,7 @@ template <typename T, typename... Items>
 double native_unshift(js::Array<T>& values, Items&&... items) {
     if constexpr (sizeof...(Items) > 0) {
         std::array<T, sizeof...(Items)> inserted{T(std::forward<Items>(items))...};
-        values.insert(values.begin(), std::make_move_iterator(inserted.begin()),
+        values.insert(values.elements().begin(), std::make_move_iterator(inserted.begin()),
                       std::make_move_iterator(inserted.end()));
     }
     return static_cast<double>(values.size());
@@ -5462,9 +5478,10 @@ js::Array<T> native_splice(js::Array<T> values, double start, std::optional<doub
 template <typename T>
 js::Array<T> native_splice_spread(js::Array<T> values, double start, std::optional<double> count,
                                   const js::Array<T>& spread) {
-    return js::array_splice_insertions(values, start,
-                                       count.value_or(std::numeric_limits<double>::infinity()),
-                                       std::vector<T>(spread.begin(), spread.end()));
+    js::Array<T> items;
+    items.append_range(spread);
+    return js::array_splice_insertions(
+        values, start, count.value_or(std::numeric_limits<double>::infinity()), items);
 }
 
 /** `values.fill(value, start, end)` of a native array: the array. */
@@ -5487,6 +5504,12 @@ Out native_slice(const js::Array<T>& values, Project&& project,
         values.size(), start.value_or(0.0), end.value_or(std::numeric_limits<double>::infinity()));
     Out sliced;
     sliced.reserve(last - first);
+    if (values.has_empty_slots()) [[unlikely]] {
+        js::array_append_projected(
+            sliced, js::array_slice(values, static_cast<double>(first), static_cast<double>(last)),
+            project, js::Holes::kept);
+        return sliced;
+    }
     for (std::size_t index = first; index < last; ++index)
         sliced.push_back(project(values[index]));
     return sliced;
@@ -5552,6 +5575,30 @@ template <bool AbsentIsUndefined, typename T, typename Before>
 bool goes_before(const T& b, const T& a, Before&& before) {
     return !sorts_last<AbsentIsUndefined>(b) && (sorts_last<AbsentIsUndefined>(a) || before());
 }
+/**
+ * The elements a sort orders, copied: with empty slots, those leave their
+ * places first, the undefined ones after the elements, then the holes.
+ */
+template <typename T> std::vector<T> sorted_items(js::Array<T>& values) {
+    const auto& elements = values.elements();
+    if (!values.has_empty_slots()) [[likely]]
+        return std::vector<T>(elements.begin(), elements.end());
+    std::vector<T> items;
+    std::size_t undefined = 0;
+    const std::size_t size = values.size();
+    for (std::size_t index = 0; index < size; ++index) {
+        if (values.slot(index) == js::Slot::element)
+            items.push_back(values[index]);
+        undefined += values.slot(index) == js::Slot::undefined ? 1u : 0u;
+    }
+    values.clear();
+    values.append_range(js::Array<T>(items.begin(), items.end()));
+    if constexpr (std::default_initializable<T>) {
+        values.grow_empty(items.size() + undefined, js::Slot::undefined);
+        values.grow_empty(size);
+    }
+    return items;
+}
 /** The text a sort without a comparator orders an element by; an absent one's is null's, undefined going last anyway. */
 template <typename T> std::string sorted_text(const T& element) {
     if constexpr (is_native_optional<T>)
@@ -5573,7 +5620,7 @@ template <typename T> std::string sorted_text(const T& element) {
  */
 template <bool UndefinedLast = false, typename T, typename F>
 js::Array<T> native_sort(js::Array<T> values, F&& compare) {
-    std::vector<T> items(values.begin(), values.end());
+    auto items = detail::sorted_items(values);
     js::merge_sort(items, [&](const T& b, const T& a) {
         return detail::goes_before<UndefinedLast>(b, a, [&] { return compare(b, a) < 0; });
     });
@@ -5586,13 +5633,13 @@ js::Array<T> native_sort(js::Array<T> values, F&& compare) {
 template <bool UndefinedLast = false, typename T>
 js::Array<T> native_sort_text(js::Array<T> values) {
     if constexpr (std::is_convertible_v<const T&, std::string_view>) {
-        std::vector<T> items(values.begin(), values.end());
+        auto items = detail::sorted_items(values);
         js::merge_sort(items, [](const T& b, const T& a) { return string_less(b, a); });
-        std::ranges::move(items, values.begin());
+        std::ranges::move(items, values.elements().begin());
     } else {
         std::vector<std::pair<std::string, T>> items;
         items.reserve(values.size());
-        for (const auto& value : values)
+        for (const auto& value : detail::sorted_items(values))
             items.emplace_back(detail::sorted_text(value), value);
         js::merge_sort(items, [](const auto& b, const auto& a) {
             return detail::goes_before<UndefinedLast>(
@@ -5603,14 +5650,6 @@ js::Array<T> native_sort_text(js::Array<T> values) {
     }
     return values;
 }
-
-namespace detail {
-/** `map` leaves a hole for each element its source has no more: a native result holds none. */
-inline void require_every_element_mapped(std::size_t mapped, std::size_t size) {
-    if (mapped != size)
-        throw Unsupported("A native array has no hole a `map` skips.");
-}
-} // namespace detail
 
 /** A dynamic array's `map` whose results native code holds. */
 template <typename F> auto native_map(const Value array, F&& callback);
@@ -5635,8 +5674,12 @@ template <typename T, typename Range>
     js::Array<T> out;
     if constexpr (requires { range.size(); })
         out.reserve(range.size());
-    for (const auto& item : range)
-        out.push_back(static_cast<T>(item));
+    if constexpr (detail::is_native_array<Range>)
+        js::array_append_projected(out, range,
+                                   [](const auto& item) { return static_cast<T>(item); });
+    else
+        for (const auto& item : range)
+            out.push_back(static_cast<T>(item));
     return out;
 }
 
@@ -5647,7 +5690,8 @@ template <typename T, typename S, typename Project>
     out.reserve(range.size());
     for (std::size_t index = 0; index < range.size(); ++index) {
         const S item = read_now(range[index]);
-        out.push_back(project(item, static_cast<double>(index)));
+        out.push_back(js::call_for_element(project, item, static_cast<double>(index),
+                                           js::slot_holds(range, index)));
     }
     return out;
 }
@@ -5675,16 +5719,18 @@ template <typename T, typename Range, typename Project>
 template <typename Out, typename T, typename F, typename Append>
 Out native_flat_map(js::Array<T> values, F&& callback, Append&& append) {
     Out out;
-    js::array_for_each(std::move(values), [&](const T& element, double index) {
-        append(out, callback(element, index));
+    js::array_visit(values, [&](const T& element, double index, bool held) {
+        append(out, js::call_for_element(callback, element, index, held));
+        return false;
     });
     return out;
 }
 
 template <typename T, typename F> auto native_flat_map(js::Array<T> values, F&& callback) {
-    using Out = std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>;
-    return native_flat_map<Out>(std::move(values), callback,
-                                [](Out& out, const Out& chunk) { js::array_append(out, chunk); });
+    using Out = js::ElementResult<F, T>;
+    return native_flat_map<Out>(std::move(values), callback, [](Out& out, const Out& chunk) {
+        js::array_append(out, chunk, js::Holes::skipped);
+    });
 }
 
 /** `values.reduce(callback, initial)` over a native array. */
@@ -5701,7 +5747,7 @@ Acc native_reduce_right(js::Array<T> values, F&& callback, Acc acc) {
 
 /** A native primitive or engine-handle array's `values[index]` as a value: undefined out of range. */
 template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& values, double index) {
-    if (!js::array_has_index(values, index))
+    if (!js::array_holds(values, index))
         return Value();
     if constexpr (HeldUnboxed<T> || std::is_same_v<T, Value>)
         return box(T(values[js::array_index(index)]));
@@ -5724,7 +5770,7 @@ template <typename T>
 /** A native array's `values[index]` its program says is present: none (`native_element_optional`) is refused (`throw_absent`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] T native_element_present(const js::Array<T>& values, double index, const char* site) {
-    if (!js::array_has_index(values, index)) [[unlikely]]
+    if (!js::array_holds(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     if constexpr (NullIsHole)
         if (!values[js::accepted_index(index)]) [[unlikely]]
@@ -5736,7 +5782,7 @@ template <bool NullIsHole = false, typename T>
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] const js::Ref<T>& native_element_present_in(const js::Array<js::Ref<T>>& values,
                                                           double index, const char* site) {
-    if (!js::array_has_index(values, index)) [[unlikely]]
+    if (!js::array_holds(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     const js::Ref<T>& entry = values[js::accepted_index(index)];
     if constexpr (NullIsHole)
@@ -5756,7 +5802,7 @@ template <typename T>
 /** A native array's `values[index]` held as an optional: none out of range (or at a null hole when `NullIsHole`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] std::optional<T> native_element_optional(const js::Array<T>& values, double index) {
-    if (!js::array_has_index(values, index))
+    if (!js::array_holds(values, index))
         return std::nullopt;
     T entry(values[js::array_index(index)]);
     if constexpr (NullIsHole) {
@@ -5963,7 +6009,7 @@ template <typename T> constexpr NativeKind native_kind() {
 }
 template <typename T> std::optional<Value> native_item(const T& object, double index) {
     if constexpr (is_native_array<T>)
-        return js::array_has_index(object, index)
+        return js::array_holds(object, index)
                    ? box_native<typename T::value_type>(object[js::array_index(index)])
                    : Value();
     else if constexpr (is_native_typed<T>)
@@ -6355,7 +6401,8 @@ template <typename... Arguments>
                find_unrepresented(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
-    if (object.is<Array<Value>>()) {
+    const auto* engine_object = object.get_if<EngineObject>();
+    if (object.is<Array<Value>>() || (engine_object && engine_object->is_array())) {
         if (has_own(object, name))
             return true;
         const auto& members = detail::array_prototype_members;
@@ -6373,7 +6420,7 @@ template <typename... Arguments>
                std::find(members.begin(), members.end(), name) != members.end() ||
                js::object_prototype_has_property(name);
     }
-    if (const auto* engine_object = object.get_if<EngineObject>()) {
+    if (engine_object) {
         if (const Value* view = engine_object->typed_view())
             return has_property(*view, key);
         if (const auto answered = engine_object->has_member(name))
@@ -7311,9 +7358,14 @@ public:
     [[nodiscard]] std::optional<Value> present(std::size_t index) const {
         if (index >= size())
             return std::nullopt;
-        if (!values_)
-            return numbers_ ? typed_element(*numbers_, static_cast<double>(index))
-                            : native_->item(static_cast<double>(index));
+        if (numbers_)
+            return typed_element(*numbers_, static_cast<double>(index));
+        if (native_) {
+            auto item = native_->item(static_cast<double>(index));
+            const bool hole = (!item || item->is<Undefined>()) &&
+                              native_->has_own(std::to_string(index)) == false;
+            return hole ? std::nullopt : std::move(item);
+        }
         // The slot is read once: a mirrored array reads its element from what it mirrors.
         const Value& slot = (*values_)[index];
         return slot.is<Hole>() ? std::nullopt : std::optional<Value>(slot);
@@ -8150,7 +8202,7 @@ void native_typed_set(js::TypedArray<T> target, const std::variant<js::TypedArra
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
                       double offset = 0.0) {
-    const double* const src = source.data();
+    const double* const src = source.elements().data();
     detail::native_typed_set_pure(target, source.size(), offset,
                                   [src](std::size_t i) { return src[i]; });
 }
@@ -10123,6 +10175,16 @@ template <typename Visit> void each_element(const ListView& values, Visit&& visi
             visit(index, *element);
 }
 
+/** An array itself, or a copy without its holes where it has some; another value itself. */
+[[nodiscard]] inline Value without_holes(Value given) {
+    const auto values = ListView::of(given);
+    if (!values)
+        return given;
+    Array<Value> present;
+    each_element(*values, [&](std::size_t, const Value& element) { present.push_back(element); });
+    return present.size() == values->size() ? given : Value(std::move(present));
+}
+
 /** A callback held as a value, as a lambda taking an element and its index; the array is its third argument. */
 [[nodiscard]] inline auto called_in(const Value& array, const Value& callback) {
     return [&array, &callback](const Value& element, double index) {
@@ -10161,10 +10223,10 @@ template <typename F> auto native_map(const Value array, F&& callback) {
     const auto size = values.size();
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
     detail::each_element(values, [&](std::size_t index, const Value& element) {
-        detail::require_every_element_mapped(mapped.size(), index);
+        js::array_leave_empty(mapped, index);
         mapped.push_back(callback(element, static_cast<double>(index)));
     });
-    detail::require_every_element_mapped(mapped.size(), size);
+    js::array_leave_empty(mapped, size);
     return mapped;
 }
 
@@ -10320,7 +10382,9 @@ inline void with_optional_abort_signal(const Value& options, Add&& add, Remove&&
 
 /** `Math.max(...values)` (`Math.min` without `max`) of a native number array (`js::math_extreme`). */
 [[nodiscard]] inline double native_extremum(const js::Array<double>& values, bool max) {
-    return max ? js::math_extreme<true>(values) : js::math_extreme<false>(values);
+    // A slot of no number is NaN, as undefined is to it.
+    const auto& numbers = values.elements();
+    return max ? js::math_extreme<true>(numbers) : js::math_extreme<false>(numbers);
 }
 
 /** `Array(...values)` and `new Array(...)`: one number is a length of holes (a RangeError unless an index), else the values. */
@@ -10627,9 +10691,9 @@ inline void flatten_into(Array<Value>& target, const Value& given, double depth)
 /** `flat(depth)`: the elements present, arrays flattened `depth` levels. */
 [[nodiscard]] inline Value array_flat(const Value& array, double depth = 1.0) {
     Array<Value> result;
-    for (const auto& element : array_of(array))
-        if (!element.is<Hole>())
-            detail::flatten_into(result, element, std::isnan(depth) ? 0.0 : depth);
+    detail::each_element(detail::list_view(array), [&](std::size_t, const Value& element) {
+        detail::flatten_into(result, element, std::isnan(depth) ? 0.0 : depth);
+    });
     return Value(std::move(result));
 }
 
@@ -10642,8 +10706,12 @@ template <typename Fn>
     detail::each_element(values, [&](std::size_t index, const Value& element) {
         auto chunk = callback(element, static_cast<double>(index));
         if constexpr (detail::is_native_array<decltype(chunk)>)
-            for (const auto& item : chunk)
-                result.push_back(box_native<typename decltype(chunk)::value_type>(item));
+            js::array_append_projected(
+                result, chunk,
+                [](const auto& item) {
+                    return box_native<typename decltype(chunk)::value_type>(item);
+                },
+                js::Holes::skipped);
         else
             detail::flatten_into(result, chunk, 1.0);
     });
@@ -10877,8 +10945,12 @@ std::optional<std::vector<std::string>> native_own_keys([[maybe_unused]] const T
     if constexpr (kind == NativeKind::handle)
         return std::nullopt;
     else if constexpr (is_native_array<T> || kind == NativeKind::typed) {
-        for (std::size_t index = 0; index < object.size(); ++index)
+        for (std::size_t index = 0; index < object.size(); ++index) {
+            if constexpr (is_native_array<T>)
+                if (object.slot(index) == js::Slot::hole)
+                    continue;
             keys.push_back(std::to_string(index));
+        }
     } else if constexpr (kind == NativeKind::dictionary)
         js::for_each_property_entry(
             object, [&](const std::string& key, const auto&) { keys.push_back(key); });
@@ -10898,7 +10970,11 @@ std::optional<bool> native_has_own([[maybe_unused]] const T& object,
         return std::nullopt;
     else if constexpr (is_native_array<T> || kind == NativeKind::typed) {
         const auto index = js::json_property_index(key);
-        return index ? *index < object.size() : is_native_array<T> && key == "length";
+        if constexpr (is_native_array<T>)
+            return index ? *index < object.size() && object.slot(*index) != js::Slot::hole
+                         : key == "length";
+        else
+            return index && *index < object.size();
     } else if constexpr (kind == NativeKind::dictionary)
         return object.has(std::string(key));
     else if constexpr (kind == NativeKind::structure || kind == NativeKind::array) {
@@ -10950,8 +11026,10 @@ template <typename T> std::optional<Value> native_plain(const T& object) {
     if constexpr (is_native_array<T>) {
         Array<Value> elements;
         elements.reserve(object.size());
-        for (std::size_t index = 0; index < object.size(); ++index)
-            elements.push_back(box_native<typename T::value_type>(object[index]));
+        js::array_append_projected(
+            elements, object,
+            [](const auto& element) { return box_native<typename T::value_type>(element); },
+            js::Holes::kept);
         return Value(std::move(elements));
     } else if constexpr (is_native_typed<T>) {
         return typed_value(object);
@@ -11043,16 +11121,19 @@ std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& k
         if (edit != NativeEdit::replace && edit != NativeEdit::append)
             return std::nullopt;
         const auto& elements = *key.get_if<Array<Value>>();
-        std::vector<typename T::value_type> stored;
+        T stored;
         stored.reserve(elements.size());
-        for (const auto& element : elements)
-            stored.push_back(
-                unbox_native<typename T::value_type>(read_slot(element), "An array's element"));
+        for (const auto& element : elements) {
+            if (element.template is<Hole>())
+                js::array_leave_empty(stored, stored.size() + 1);
+            else
+                stored.push_back(
+                    unbox_native<typename T::value_type>(read_slot(element), "An array's element"));
+        }
         T target = object;
         if (edit == NativeEdit::replace)
             target.clear();
-        for (auto&& element : stored)
-            target.push_back(std::move(element));
+        target.append_range(stored, js::Holes::kept);
         return true;
     } else if constexpr (requires { native_remove(object, std::string_view()); }) {
         if (edit != NativeEdit::remove)
@@ -11851,10 +11932,12 @@ template <typename T, typename Member> struct ElementsMirror final : js::ArrayMi
     explicit ElementsMirror(js::Array<T> held) : values(std::move(held)) {}
     [[nodiscard]] std::size_t size() const override { return values.size(); }
     void read(std::size_t index, Member& element) const override {
-        element = document_now(static_cast<const T&>(values[index]), element, false);
+        element = js::slot_holds(values, index)
+                      ? document_now(static_cast<const T&>(values[index]), element, false)
+                      : js::ArrayStorage<Member>::empty(values.slot(index));
     }
     void write(std::size_t index, const Member& element) override {
-        values[index] = read_document<T>(element, "An element store");
+        js::array_index_write(values, index) = read_document<T>(element, "An element store");
     }
     void gc_trace(const js::TraceVisitor& visitor) const override { visitor(values); }
 };
@@ -13798,6 +13881,12 @@ inline Value make_proxy(Value target, Value handler) {
 }
 
 } // namespace bbl::ir
+
+namespace bbl::js {
+inline ir::Value ArrayStorage<ir::Value>::empty(Slot slot) {
+    return slot == Slot::hole ? ir::Value(ir::Hole{}) : ir::Value();
+}
+} // namespace bbl::js
 
 namespace bbl::js::gc {
 /** A binding owns an edge exactly when its value can. */

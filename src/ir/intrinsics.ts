@@ -867,13 +867,16 @@ export const nativeArrayCallbackIndex = (name: string): number | undefined =>
 /**
  * The statement appending every item `source` gives to the native array
  * named `out`, of `element`s: another native container's as they are or
- * converted, a value's read by the iteration protocol.
+ * converted, a value's read by the iteration protocol. `holes`: what a
+ * native array's become (`bbl::js::Holes`), `undefined` where a spread
+ * iterates it.
  */
 export function appendItems(
     out: string,
     element: Held,
     source: IntrinsicOperand,
     spelling: Pick<IntrinsicSpelling, "convert">,
+    holes?: "kept" | "skipped",
 ): string {
     const convert = (cpp: string, held: Held): string =>
         spelling.convert(
@@ -883,8 +886,12 @@ export function appendItems(
     const items = elementsOf(source.held) ?? membersOf(source.held);
     if (items === undefined)
         return `bbl::ir::native_append_iterable(${out}, ${spelling.convert(source, "value")}, [&](const bbl::ir::Value& item) { return ${convert("item", "value")}; });`;
-    return heldEquals(items, element)
-        ? `bbl::js::array_append(${out}, ${source.cpp});`
+    const mode =
+        holes && elementsOf(source.held) ? `, bbl::js::Holes::${holes}` : "";
+    if (heldEquals(items, element))
+        return `bbl::js::array_append(${out}, ${source.cpp}${mode});`;
+    return elementsOf(source.held)
+        ? `bbl::js::array_append_projected(${out}, ${source.cpp}, [&](const auto& item) { return ${convert("item", items)}; }${mode});`
         : `{ const auto& source = ${source.cpp}; for (const auto& item : source) ${out}.push_back(${convert("item", items)}); }`;
 }
 
@@ -1026,7 +1033,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                         )
                         .join(
                             " ",
-                        )} values.insert(values.begin(), prefix.begin(), prefix.end()); return static_cast<double>(values.size()); }()`,
+                        )} static_cast<void>(bbl::js::array_splice_insertions(values, 0.0, 0.0, prefix)); return static_cast<double>(values.size()); }()`,
                     held: "number",
                 };
             }
@@ -1060,7 +1067,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             // Elements the callback's lists hold otherwise than the result.
             const append = heldEquals(held, call.result)
                 ? ""
-                : `, [&](auto& out, const auto& chunk) { ${appendItems("out", element, { cpp: "chunk", held, spread: true, constant: undefined }, spelling)} }`;
+                : `, [&](auto& out, const auto& chunk) { ${appendItems("out", element, { cpp: "chunk", held, spread: true, constant: undefined }, spelling, "skipped")} }`;
             return {
                 cpp: `bbl::ir::native_flat_map${append && `<${spelling.cppType(call.result)}>`}(${call.receiver!.cpp}, ${cpp}${append})`,
                 held: call.result,
@@ -1079,7 +1086,13 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 cpp: `[&]() { ${initOut} ${items
                     .map((item) => {
                         return elementsOf(item.held)
-                            ? appendItems("out", outElem, item, spelling)
+                            ? appendItems(
+                                  "out",
+                                  outElem,
+                                  item,
+                                  spelling,
+                                  "kept",
+                              )
                             : `out.push_back(${spelling.convert(item, outElem)});`;
                     })
                     .join(" ")} return out; }()`,

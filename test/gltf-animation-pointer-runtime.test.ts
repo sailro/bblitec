@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
         .join("\n")}
     Engine engine; engine.materials.resize(2); engine.lights.resize(1);
     auto& material = engine.materials[0];
-    material.source_base_color_factor = std::make_shared<std::vector<double>>(std::initializer_list<double>{.1, .2, .3, .4});
+    material.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{.1, .2, .3, .4});
     material.roughness_factor = static_cast<float>(.123456789012345);
     material.emissive_factor = Color3{.11f, .22f, .33f};
     material.index_of_refraction = 1.5f; material.source_refraction_intensity = 0.0;

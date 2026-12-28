@@ -416,11 +416,15 @@ function mapEntryLoops(program: IrProgram): {
  * argument of a `Math` function, a condition, the left of `||`, the value of a compound numeric store, and
  * a store into a number local every read of which is one of these. A view
  * or a conditional in such a place passes it on to its value or its arms.
+ * `locals`: the number locals every read of which is one of them.
  */
 function lenientNumberReads(
     program: IrProgram,
     checker: ts.TypeChecker,
-): ReadonlySet<IrExpression> {
+): {
+    readonly operands: ReadonlySet<IrExpression>;
+    readonly locals: ReadonlySet<IrLocal>;
+} {
     const operands = new Set<IrExpression>();
     const reads = new Map<IrLocal, IrExpression[]>();
     const stores = new Map<IrLocal, IrExpression[]>();
@@ -534,6 +538,9 @@ function lenientNumberReads(
                     store(statement.local, statement.initializer);
             },
         );
+    const readAsNumber = (local: IrLocal): boolean =>
+        representationOf(checker, local.type).kind === "number" &&
+        (reads.get(local) ?? []).every((read) => operands.has(read));
     // A number local every read of which takes undefined as NaN takes its
     // stores so; a view or a conditional passes its place on.
     for (let changed = true; changed;) {
@@ -550,13 +557,12 @@ function lenientNumberReads(
                 add(value.otherwise);
             }
         for (const [local, values] of stores)
-            if (
-                representationOf(checker, local.type).kind === "number" &&
-                (reads.get(local) ?? []).every((read) => operands.has(read))
-            )
-                values.forEach(add);
+            if (readAsNumber(local)) values.forEach(add);
     }
-    return operands;
+    return {
+        operands,
+        locals: new Set([...reads.keys()].filter(readAsNumber)),
+    };
 }
 
 /** The name of a document's members at an index (`documentMember`), which no property has. */
@@ -620,6 +626,8 @@ export interface StorageFlowResult {
     /** What only a test reads (`testedValues`): it holds nothing together. */
     readonly tested: ReadonlySet<object>;
     readonly numericOperands: ReadonlySet<IrExpression>;
+    /** The number locals whose every read is one. */
+    readonly numericLocals: ReadonlySet<IrLocal>;
     readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
     readonly fields: ReadonlyMap<string, FlowNode>;
     /** The properties the program gives library objects, held in dynamic objects. */
@@ -4914,6 +4922,7 @@ export function solveStorageFlow(
                 )
             );
         };
+        const lenient = lenientNumberReads(program, checker);
         return {
             entered,
             records: new Set(records.keys()),
@@ -4922,7 +4931,8 @@ export function solveStorageFlow(
             ...asyncFacts,
             entryLoops,
             tested: testedValues(program),
-            numericOperands: lenientNumberReads(program, checker),
+            numericOperands: lenient.operands,
+            numericLocals: lenient.locals,
             nodes,
             fields,
             givenProperties: [...givenProperties.values()].flatMap(

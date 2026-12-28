@@ -1105,6 +1105,8 @@ interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
+    /** A read's spelling as a value, where `held` does not tell its undefined from its null: spelled only where taken, as a box is recorded. */
+    readonly asValue?: () => string;
     /** The runtime arguments of the read of a native array's element that may be absent `cpp` is, up to its site (`presentCpp`). */
     readonly element?: string;
     /** A native element read unboxed directly as `held` without constructing a `Value`, throwing `Unsupported` out of range. */
@@ -11406,12 +11408,37 @@ class ProgramEmitter {
             const values = this.temporary();
             const index = this.temporary();
             const local = statement.local;
-            const bound = (array: string): string =>
-                suspends(statement.body)
+            const bound = (read: string): string => {
+                const array = statement.skipsHoles
+                    ? `bbl::js::array_without_holes(${read})`
+                    : read;
+                return suspends(statement.body)
                     ? `const auto ${values} = ${array};`
                     : this.evaluatedOnce("auto", values, array, {
                           isConst: true,
                       });
+            };
+            // A local that holds undefined takes a hole's, NaN where it is
+            // read as a number.
+            const kind = this.localHeld(local);
+            const item =
+                kind !== "value" && heldEquals(kind, elements)
+                    ? {
+                          cpp: `bbl::ir::read_now(${
+                              elements === "number" &&
+                              this.storage.lenientLocal(local)
+                                  ? `${values}[${index}]`
+                                  : `bbl::js::array_item${this.absentIsNull(elements) ? "<true>" : ""}(${values}, ${index})`
+                          })`,
+                          held: elements,
+                      }
+                    : this.nativeElement(
+                          values,
+                          `static_cast<double>(${index})`,
+                          elements,
+                          kind,
+                          local.declaration,
+                      );
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
@@ -11420,12 +11447,7 @@ class ProgramEmitter {
                     ...indent([
                         this.declaration(
                             local,
-                            this.convert(
-                                `bbl::ir::read_now(${values}[${index}])`,
-                                elements,
-                                this.localHeld(local),
-                                local.declaration,
-                            ),
+                            this.convertSpelled(item, kind, local.declaration),
                         ),
                         ...this.loopBody(
                             this.block(statement.body, scope),
@@ -11629,8 +11651,11 @@ class ProgramEmitter {
                 ];
             }
         }
+        const list = this.converted(spelled, "value", statement.iterable.node);
         return this.elementLoop(
-            this.converted(spelled, "value", statement.iterable.node),
+            statement.skipsHoles
+                ? `bbl::ir::detail::without_holes(${list})`
+                : list,
             statement.local,
             statement.body,
             statement.label,
@@ -12027,6 +12052,12 @@ class ProgramEmitter {
             return spelled.directUnbox.cpp;
         if (spelled.nothing && !this.isDynamicBoxable(to))
             return this.absentNative(spelled.cpp, to, node);
+        if (to === "value" && spelled.asValue) {
+            const boxed = spelled.asValue();
+            // Unboxed again, it is the read itself.
+            this.conversions.set(boxed, spelled);
+            return boxed;
+        }
         // A read unboxed as a number without a value between.
         if (to === "number" && spelled.held === "value" && spelled.checked)
             return spelled.checked;
@@ -14176,6 +14207,18 @@ class ProgramEmitter {
                 cpp: `bbl::ir::native_element_or_none(${values}, ${key})`,
                 held: elements,
                 borrowed: `bbl::ir::native_element_in(${values}, ${key})`,
+                // None is a null its elements hold: a value tells them apart.
+                ...(this.absentIsNull(elements)
+                    ? {
+                          asValue: () =>
+                              this.convert(
+                                  `bbl::ir::native_element_optional(${values}, ${key})`,
+                                  orUndefined(elements),
+                                  "value",
+                                  node,
+                              ),
+                      }
+                    : {}),
             };
         // One of a document's: undefined past the array's end too.
         if (elements === "json")
@@ -14193,7 +14236,7 @@ class ProgramEmitter {
         const absent = (variantOf(kind) ?? optionalKind)?.absent;
         if (
             kind === "value"
-                ? nativeHeld(elements)
+                ? nativeHeld(elements) || this.absentIsNull(elements)
                 : (variantOf(elements) ?? optionalOf(elements)) &&
                   (absent === "undefined" || absent === "both")
         )
@@ -14675,7 +14718,10 @@ class ProgramEmitter {
                         read:
                             typed || alternatives
                                 ? `static_cast<double>(bbl::js::array_index_checked(${holder.cpp}, ${key}, ${siteLiteral(node)}))`
-                                : `bbl::js::array_index_checked(${holder.cpp}, ${key}, ${siteLiteral(node)})`,
+                                : elements === "number"
+                                  ? // An operator takes undefined as NaN.
+                                    `bbl::ir::native_number_or_nan(${holder.cpp}, ${key})`
+                                  : `bbl::js::array_index_checked(${holder.cpp}, ${key}, ${siteLiteral(node)})`,
                         // JavaScript grows an array to the index written, and
                         // drops a typed array's store out of its range.
                         write: (value) =>
@@ -15459,9 +15505,9 @@ class ProgramEmitter {
                     held: "number",
                 };
             case "typeof": {
-                if (operand.held === "value")
+                if (operand.held === "value" || operand.asValue)
                     return {
-                        cpp: `bbl::ir::type_of(${operand.cpp})`,
+                        cpp: `bbl::ir::type_of(${operand.asValue?.() ?? operand.cpp})`,
                         held: "string",
                     };
                 if (operand.held === "json")
@@ -15497,7 +15543,7 @@ class ProgramEmitter {
                     cpp: optional
                         ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value}.has_value() ? "${present(optional.value)}" : "${absentType(optional.absent)}"); }()`
                         : struct !== undefined &&
-                            this.nativeStruct(struct).absent === "undefined"
+                            this.nativeStruct(struct).absent !== "null"
                           ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value} ? "object" : "undefined"); }()`
                           : `(static_cast<void>(${operand.cpp}), std::string("${present(operand.held)}"))`,
                     held: "string",
@@ -18179,6 +18225,8 @@ class ProgramEmitter {
         second: Held = "number",
         // For reduce/reduceRight: `(acc, element, index)` signature.
         accumulator?: Held,
+        // Whether the elements are an array's, whose slots may be empty.
+        slots = false,
     ): string {
         const receiver =
             this.withSelf.has(fn) && !this.lexicalThis(fn)
@@ -18204,13 +18252,24 @@ class ProgramEmitter {
                     : `return ${this.convert(call, returned, target, node)};`;
             return `[&]([[maybe_unused]] const ${this.heldType(accumulator)}& acc, [[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] double index) { ${body} }`;
         }
+        // A callback that holds undefined, or reads its number so, is given
+        // the slot, which an empty one has no element for.
+        const first = fn.parameters[0]?.local;
+        const given =
+            slots &&
+            element &&
+            (structOf(element) === undefined || this.absentIsNull(element))
+                ? this.slotElement(first, element, node)
+                : undefined;
         const parameters = fn.parameters.map((parameter, index) => {
             const kind = this.localHeld(parameter.local);
             return index === 1
                 ? this.convert("index", second, kind, node)
-                : element
-                  ? this.convert("element", element, kind, node)
-                  : this.undefinedAs(kind, node);
+                : given !== undefined
+                  ? given
+                  : element
+                    ? this.convert("element", element, kind, node)
+                    : this.undefinedAs(kind, node);
         });
         const call = `${this.functionNames.get(fn)!}(${[...this.environment(fn, scope, node), ...receiver, ...parameters].join(", ")})`;
         const returned = held(this.resultRepresentation(fn));
@@ -18218,7 +18277,42 @@ class ProgramEmitter {
             result === "void"
                 ? `${call};`
                 : `return ${result === "truthy" ? this.truthy({ cpp: call, held: returned }).cpp : this.convert(call, returned, result, node)};`;
-        return `[&]([[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] ${second === "number" ? "double" : `const ${this.heldType(second)}&`} index) { ${body} }`;
+        const elementType =
+            given !== undefined
+                ? `bbl::js::ElementSlot<${this.heldType(element!)}>`
+                : element
+                  ? `const ${this.heldType(element)}&`
+                  : "const bbl::ir::Value&";
+        return `[&]([[maybe_unused]] ${elementType} element, [[maybe_unused]] ${second === "number" ? "double" : `const ${this.heldType(second)}&`} index) { ${body} }`;
+    }
+
+    /**
+     * An `ElementSlot` named `element` as the callback parameter `local`
+     * takes it, an empty one as undefined; undefined where the parameter
+     * holds no undefined, and takes the element.
+     */
+    private slotElement(
+        local: IrLocal | undefined,
+        element: Held,
+        node: ts.Node,
+    ): string | undefined {
+        if (!local) return "";
+        const kind = this.localHeld(local);
+        if (heldEquals(kind, element))
+            return element === "number" && this.storage.lenientLocal(local)
+                ? "element.number()"
+                : this.absentIsNull(element)
+                  ? "element.present()"
+                  : undefined;
+        const absent = (variantOf(kind) ?? optionalOf(kind))?.absent;
+        return kind === "value" || absent === "undefined" || absent === "both"
+            ? this.convert(
+                  "element.optional()",
+                  { kind: "optional", absent: "undefined", value: element },
+                  kind,
+                  node,
+              )
+            : undefined;
     }
 
     /** The cells (and the receiver of an arrow function) a function takes from its creator's or caller's scope. */
@@ -19084,6 +19178,20 @@ class ProgramEmitter {
                             : {}),
                     })),
                 ),
+        };
+    }
+
+    /** An array an operation flattens, its holes left out. */
+    private withoutHoles(list: Operand, node: ts.Node): Operand {
+        const native = elementsOf(this.unwrapNativeHeld(list.held));
+        return {
+            cpp: native
+                ? `bbl::js::array_without_holes(${this.presentNativeOperand(list, node).cpp})`
+                : `bbl::ir::detail::without_holes(${this.boxed(list, node)})`,
+            held: native ? this.unwrapNativeHeld(list.held) : "value",
+            node: list.node,
+            effects: list.effects,
+            constant: false,
         };
     }
 
@@ -21888,6 +21996,15 @@ class ProgramEmitter {
         };
     }
 
+    /** Whether an array's element held as `kind` is null where it is none, so that a hole is no such element. */
+    private absentIsNull(kind: Held): boolean {
+        const id = structOf(kind);
+        return (
+            (id !== undefined && this.nativeStruct(id).absent === "null") ||
+            optionalOf(kind)?.absent === "null"
+        );
+    }
+
     /** Whether `kind` is a native struct whose group admits neither `null` nor `undefined` (so a null `Ref` in an array is a hole). */
     private nonNullStruct(kind: Held): boolean {
         const id = structOf(kind);
@@ -22386,7 +22503,16 @@ class ProgramEmitter {
                     : entriesOf(received)!.value;
         const lambda =
             mapFn &&
-            this.directLambda(mapFn, item, outElem, scope, args[1]!.value.node);
+            this.directLambda(
+                mapFn,
+                item,
+                outElem,
+                scope,
+                args[1]!.value.node,
+                undefined,
+                undefined,
+                iter === undefined && elementsOf(source.held) !== undefined,
+            );
         const projected = (project: string): string =>
             `bbl::ir::${native ? "native_from_projected" : "native_from_value"}<${outElemType}>(${source.cpp}, ${project})`;
         const cpp = entryPart
@@ -23056,6 +23182,9 @@ class ProgramEmitter {
                               ? entriesOf(receiver!.held)!.key
                               : undefined,
                         reduceAcc,
+                        role.second === undefined &&
+                            receiver !== undefined &&
+                            elementsOf(receiver.held) !== undefined,
                     ),
                     held:
                         role.returns === "list" && !directDynamicArray
@@ -23068,7 +23197,10 @@ class ProgramEmitter {
             }
             if (callback && !receiver && index === 0 && read.kind === "object")
                 return this.operand(read.fields[0]!, scope);
-            const spelled = this.operand(argument.value, scope);
+            const whole = this.operand(argument.value, scope);
+            const spelled = argument.skipsHoles
+                ? this.withoutHoles(whole, node)
+                : whole;
             if (dynamicTyped && index === 0)
                 return this.presentNativeOperand(spelled, argument.value.node);
             // A native array spread into a native array's push or splice, or

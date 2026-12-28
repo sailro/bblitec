@@ -97,7 +97,7 @@ export function lowerBabylonMaterialProperties(
             factory.file,
         );
         return name === "diffuseColor"
-            ? `    material.${field} = std::make_shared<std::vector<double>>(std::initializer_list<double>{${lanes.map((value) => context.doubleLiteral(value)).join(", ")}});`
+            ? `    material.${field} = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{${lanes.map((value) => context.doubleLiteral(value)).join(", ")}});`
             : `    material.${field} = ${context.cppColor3(lanes)};`;
     });
     initializers.unshift(
@@ -249,7 +249,7 @@ export function lowerBabylonMaterialProperties(
                 );
                 return [
                     name === "diffuseColor"
-                        ? `${indent}material.${color} = std::make_shared<std::vector<double>>(std::initializer_list<double>{${lanes.join(", ")}});`
+                        ? `${indent}material.${color} = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{${lanes.join(", ")}});`
                         : `${indent}material.${color} = Color3{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}};`,
                 ];
             }

@@ -702,7 +702,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     const auto base_factor = props.get("baseColorFactor");
     if (!base_factor.nullish()) {
         if (!base_factor.is_array() || base_factor.size() != 4) throw std::runtime_error("Invalid glTF base color width.");
-        material.source_base_color_factor = std::make_shared<std::vector<double>>();
+        material.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>();
         for (const auto& lane : base_factor.elements()) material.source_base_color_factor->push_back(lane.number());
         material.base_color_factor = Color4{static_cast<float>(base_factor.at(0).number()), static_cast<float>(base_factor.at(1).number()),
             static_cast<float>(base_factor.at(2).number()), static_cast<float>(base_factor.at(3).number())};

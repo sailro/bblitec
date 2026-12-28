@@ -150,7 +150,7 @@ struct GltfAnimationPointerMaterial {
     std::array<std::optional<double>, ${slots.length}> observed_source{};
     std::array<bool, 2> observed_flags{};
     std::array<bool, 5> source_flags{};
-    std::shared_ptr<std::vector<double>> observed_base;
+    std::shared_ptr<bbl::js::NumberStorage> observed_base;
     std::optional<double> observed_refraction;
     bool observed_transmissive = false;
     std::uint64_t orm_generation = 0, occlusion_generation = 0;
