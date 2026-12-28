@@ -2,7 +2,6 @@
 
 #include <bblite/js_callback.hpp>
 #include <bblite/js_error.hpp>
-#include <bblite/js_module_namespace.hpp>
 #include <bblite/pal_event_loop.hpp>
 
 #include <array>
@@ -19,10 +18,6 @@ template <typename T, typename Convert> struct PromiseAdoption {
     Promise<T> source;
     Convert convert;
 };
-
-template <typename T, typename Convert> auto adopt_promise(Promise<T> source, Convert convert) {
-    return PromiseAdoption<T, Convert>{std::move(source), std::move(convert)};
-}
 
 /** How a return settles its promise: none yet, a value, a promise to adopt, or an adoption. */
 template <typename T>
@@ -448,22 +443,6 @@ private:
     std::shared_ptr<View> view_;
 };
 
-/** Import evaluation and settlement occur after the current synchronous job. */
-inline Promise<ModuleNamespace> import_module(std::shared_ptr<ModuleActivation> module) {
-    Promise<ModuleNamespace> result;
-    pal::EventLoop::current().queue_microtask([module = std::move(module), result] {
-        try {
-            module->evaluate();
-            result.resolve(module->module_namespace());
-        } catch (const pal::WorkerTerminated&) {
-            throw;
-        } catch (...) {
-            result.reject(std::current_exception());
-        }
-    });
-    return result;
-}
-
 inline std::string promise_error_message(std::exception_ptr error) {
     try {
         std::rethrow_exception(error);
@@ -472,35 +451,6 @@ inline std::string promise_error_message(std::exception_ptr error) {
     } catch (...) {
         return "";
     }
-}
-
-/**
- * The value of the promise `start` returns: the entry realm reads an `await`'s
- * settlement in place, so a lowered coroutine it calls runs on a private loop
- * that closes once the promise settles. A rejection is thrown.
- */
-template <typename T, typename Start> T settle_in_place(Start start) {
-    std::optional<T> value;
-    std::exception_ptr failure;
-    {
-        pal::EventLoop loop;
-        loop.run([&] {
-            start().observe(
-                [&](const T& settled) {
-                    value = settled;
-                    loop.close();
-                },
-                [&](std::exception_ptr error) {
-                    failure = error;
-                    loop.close();
-                });
-        });
-    }
-    if (failure)
-        std::rethrow_exception(failure);
-    if (!value)
-        throw std::logic_error("A promise awaited in place did not settle.");
-    return std::move(*value);
 }
 
 } // namespace bbl::js
