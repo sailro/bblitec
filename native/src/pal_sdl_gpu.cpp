@@ -5340,44 +5340,14 @@ public:
                     prepare_light_cookies(state, engine, graph_scene, command);
 #endif
                     const auto& frame_passes = graph_scene.frame_passes();
-                    const RenderTargetHandle linear_scene_color_target =
-                        graph_scene.state->linear_scene_tasks
-                            ? graph_scene.state->linear_scene_tasks->scene_texture
-                            : RenderTargetHandle{};
-                    const RenderTargetHandle dust_color_target = [&]() -> RenderTargetHandle {
-                        if (graph_scene.state->linear_scene_tasks)
-                            return graph_scene.state->linear_scene_tasks->scene_texture;
-                        if (graph_scene.state->default_render_task_handle.value <
-                            engine.frame_tasks.size())
-                            return handle_at(engine.frame_tasks,
-                                             graph_scene.state->default_render_task_handle)
-                                .render.target;
-                        return {};
-                    }();
+                    const pal::SceneStageTargets linear_stage =
+                        pal::linear_stage_targets(engine, graph_scene)
+                            .value_or(pal::SceneStageTargets{});
+                    const pal::SceneStageTargets dust_stage =
+                        pal::dust_stage_targets(engine, graph_scene)
+                            .value_or(pal::SceneStageTargets{});
                     const RenderTargetHandle linear_present_target =
                         pal::FrameOptions::linear_image_processing_source(engine, graph_scene);
-                    const RenderTargetHandle linear_scene_depth_target =
-                        [&]() -> RenderTargetHandle {
-                        if (graph_scene.state->linear_scene_tasks &&
-                            graph_scene.state->linear_scene_tasks->opaque_task.value <
-                                engine.frame_tasks.size()) {
-                            return render_task_depth_target(
-                                handle_at(engine.frame_tasks,
-                                          graph_scene.state->linear_scene_tasks->opaque_task)
-                                    .render);
-                        }
-                        return {};
-                    }();
-                    const RenderTargetHandle dust_depth_target = [&]() -> RenderTargetHandle {
-                        const TaskHandle owner =
-                            graph_scene.state->linear_scene_tasks
-                                ? graph_scene.state->linear_scene_tasks->opaque_task
-                                : graph_scene.state->default_render_task_handle;
-                        if (owner.value < engine.frame_tasks.size())
-                            return render_task_depth_target(
-                                handle_at(engine.frame_tasks, owner).render);
-                        return {};
-                    }();
                     const RenderTargetHandle default_render_color_target =
                         graph_scene.state->default_render_task_handle.value <
                                 engine.frame_tasks.size()
@@ -5391,8 +5361,8 @@ public:
                         if (overlay_targets.contains(msaa_target.value))
                             return true;
                         if (pal::msaa_color_needed_after(engine, frame_passes, current_pass_index,
-                                                         msaa_target, linear_scene_color_target,
-                                                         dust_color_target, linear_present_target))
+                                                         msaa_target, linear_stage.color,
+                                                         dust_stage.color, linear_present_target))
                             return true;
                         const bool linear_color_present =
                             graph_scene.linear_scene_color_enabled() &&
@@ -5737,10 +5707,10 @@ public:
                                 const bool depth_needed =
                                     target.depth_copy != nullptr ||
                                     overlay_targets.contains(task.render.target.value) ||
-                                    pal::depth_needed_after(
-                                        engine, frame_passes, pass_index, task.render.target,
-                                        task.render.depth_layer, linear_scene_depth_target,
-                                        dust_depth_target);
+                                    pal::depth_needed_after(engine, frame_passes, pass_index,
+                                                            task.render.target,
+                                                            task.render.depth_layer,
+                                                            linear_stage.depth, dust_stage.depth);
                                 task_depth.store_op = depth_needed ? SDL_GPU_STOREOP_STORE
                                                                    : SDL_GPU_STOREOP_DONT_CARE;
                                 task_depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -5917,10 +5887,10 @@ public:
                                 const bool depth_needed =
                                     pass_depth.depth_copy != nullptr ||
                                     overlay_targets.contains(pass_depth_handle.value) ||
-                                    pal::depth_needed_after(
-                                        engine, frame_passes, pass_index, pass_depth_handle,
-                                        task.render.depth_layer, linear_scene_depth_target,
-                                        dust_depth_target);
+                                    pal::depth_needed_after(engine, frame_passes, pass_index,
+                                                            pass_depth_handle,
+                                                            task.render.depth_layer,
+                                                            linear_stage.depth, dust_stage.depth);
                                 task_depth.texture = pass_depth.depth;
                                 // Its own layer, as the two passes above take
                                 // theirs; zero for every target but a layered
@@ -6713,19 +6683,24 @@ public:
                             }
                         };
 #endif
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        const auto present_linear = [&](RenderTargetHandle linear) {
+                            const RenderTargetRecord& record =
+                                pal::resolve_render_target(engine, linear, target_user);
+                            present_processed_color(
+                                pal::resolve_gpu_target(engine, state.render_targets, linear,
+                                                        target_user)
+                                    .color,
+                                target_sample_count(state, record) != SDL_GPU_SAMPLECOUNT_1);
+                        };
+#endif
                         if (task.kind == FrameTaskKind::linear_image_processing) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                             const RenderTargetHandle linear_handle =
                                 pal::FrameOptions::linear_image_processing_source(engine,
                                                                                   graph_scene);
                             if (linear_handle.value != invalid_handle) {
-                                const RenderTargetRecord& linear_rt_rec =
-                                    pal::resolve_render_target(engine, linear_handle, target_user);
-                                const GpuRenderTarget& linear_source = pal::resolve_gpu_target(
-                                    engine, state.render_targets, linear_handle, target_user);
-                                present_processed_color(linear_source.color,
-                                                        target_sample_count(state, linear_rt_rec) !=
-                                                            SDL_GPU_SAMPLECOUNT_1);
+                                present_linear(linear_handle);
                                 continue;
                             }
 #endif
@@ -6734,19 +6709,16 @@ public:
                         }
                         if (task.kind == FrameTaskKind::linear_after_opaque) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            if (graph_scene.state->linear_scene_tasks &&
-                                graph_scene.volumetric_fog) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
+                            const auto stage = pal::linear_stage_targets(engine, graph_scene);
+                            if (stage && graph_scene.volumetric_fog) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, stages.opaque_task);
-                                const RenderTargetRecord& scene_rt_rec = pal::resolve_render_target(
-                                    engine, stages.scene_texture, target_user);
-                                const GpuRenderTarget& scene_rt =
-                                    pal::resolve_gpu_target(engine, state.render_targets,
-                                                            stages.scene_texture, target_user);
+                                    handle_at(engine.frame_tasks, stage->owner);
+                                const RenderTargetRecord& scene_rt_rec =
+                                    pal::resolve_render_target(engine, stage->color, target_user);
+                                const GpuRenderTarget& scene_rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, stage->color, target_user);
                                 const GpuRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(opaque_rec.render));
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const fog_cam = task_pass_camera(engine, opaque_rec);
                                 if (fog_cam && scene_rt.color && depth_rt.depth) {
                                     record_volumetric_fog_phase(
@@ -6761,25 +6733,15 @@ public:
                         }
                         if (task.kind == FrameTaskKind::volumetric_fog_dust) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            const TaskHandle owner_handle =
-                                graph_scene.state->linear_scene_tasks
-                                    ? graph_scene.state->linear_scene_tasks->opaque_task
-                                    : graph_scene.state->default_render_task_handle;
-                            if (owner_handle.value < engine.frame_tasks.size()) {
+                            if (const auto stage = pal::dust_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& owner_rec =
-                                    handle_at(engine.frame_tasks, owner_handle);
-                                const RenderTargetHandle color_handle =
-                                    graph_scene.state->linear_scene_tasks
-                                        ? graph_scene.state->linear_scene_tasks->scene_texture
-                                        : owner_rec.render.target;
+                                    handle_at(engine.frame_tasks, stage->owner);
                                 const RenderTargetRecord& rt_rec =
-                                    pal::resolve_render_target(engine, color_handle, target_user);
+                                    pal::resolve_render_target(engine, stage->color, target_user);
                                 const GpuRenderTarget& color_rt = pal::resolve_gpu_target(
-                                    engine, state.render_targets, color_handle, target_user);
-                                const RenderTargetHandle depth_handle =
-                                    render_task_depth_target(owner_rec.render);
+                                    engine, state.render_targets, stage->color, target_user);
                                 const GpuRenderTarget& depth_rt =
-                                    handle_at(state.render_targets, depth_handle);
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const dust_cam = task_pass_camera(engine, owner_rec);
                                 if (dust_cam && color_rt.color && depth_rt.depth) {
                                     CameraPassMatrices dust_pass = camera_pass_matrices(
@@ -6787,20 +6749,20 @@ public:
                                         static_cast<double>(color_rt.width),
                                         static_cast<double>(color_rt.height), true);
                                     keep_view_projection(
-                                        dust_pass, dust_cam, pass_blocks.task(owner_handle),
+                                        dust_pass, dust_cam, pass_blocks.task(stage->owner),
                                         graph_scene, engine, static_cast<double>(color_rt.width),
                                         static_cast<double>(color_rt.height));
                                     const upstream::SceneUniforms& dust_scene_block =
-                                        write_pass_scene_block(pass_blocks.task(owner_handle),
+                                        write_pass_scene_block(pass_blocks.task(stage->owner),
                                                                graph_scene, engine, dust_cam,
                                                                dust_pass.view_projection);
                                     const bool store_depth =
                                         depth_rt.depth_copy != nullptr ||
-                                        overlay_targets.contains(depth_handle.value) ||
+                                        overlay_targets.contains(stage->depth.value) ||
                                         pal::depth_needed_after(
-                                            engine, frame_passes, pass_index, depth_handle,
-                                            owner_rec.render.depth_layer, linear_scene_depth_target,
-                                            dust_depth_target);
+                                            engine, frame_passes, pass_index, stage->depth,
+                                            owner_rec.render.depth_layer, linear_stage.depth,
+                                            dust_stage.depth);
                                     record_volumetric_fog_dust_task(
                                         state, engine, graph_scene, handle, *dust_cam,
                                         dust_scene_block, current_frame().delta_ms, command,
@@ -6814,23 +6776,17 @@ public:
                             continue;
                         }
                         if (task.kind == FrameTaskKind::linear_transparent) {
-                            if (graph_scene.state->linear_scene_tasks) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
-                                const TaskHandle opaque_handle = stages.opaque_task;
+                            if (const auto stage = pal::linear_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, opaque_handle);
-                                const auto& opaque_lists =
-                                    handle_at(task_draw_lists, opaque_handle);
+                                    handle_at(engine.frame_tasks, stage->owner);
+                                const auto& opaque_lists = handle_at(task_draw_lists, stage->owner);
                                 if (!opaque_lists.transparent.commands.empty()) {
                                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                                        engine, stages.scene_texture, target_user);
-                                    const GpuRenderTarget& target =
-                                        pal::resolve_gpu_target(engine, state.render_targets,
-                                                                stages.scene_texture, target_user);
-                                    const RenderTargetHandle depth_handle =
-                                        render_task_depth_target(opaque_rec.render);
+                                        engine, stage->color, target_user);
+                                    const GpuRenderTarget& target = pal::resolve_gpu_target(
+                                        engine, state.render_targets, stage->color, target_user);
                                     const GpuRenderTarget& depth_rt =
-                                        handle_at(state.render_targets, depth_handle);
+                                        handle_at(state.render_targets, stage->depth);
                                     CameraRecord* const trans_cam =
                                         task_pass_camera(engine, opaque_rec);
                                     if (target.color && depth_rt.depth && trans_cam) {
@@ -6840,11 +6796,11 @@ public:
                                         color_info.store_op = SDL_GPU_STOREOP_STORE;
                                         const bool store_depth =
                                             depth_rt.depth_copy != nullptr ||
-                                            overlay_targets.contains(depth_handle.value) ||
+                                            overlay_targets.contains(stage->depth.value) ||
                                             pal::depth_needed_after(
-                                                engine, frame_passes, pass_index, depth_handle,
-                                                opaque_rec.render.depth_layer,
-                                                linear_scene_depth_target, dust_depth_target);
+                                                engine, frame_passes, pass_index, stage->depth,
+                                                opaque_rec.render.depth_layer, linear_stage.depth,
+                                                dust_stage.depth);
                                         SDL_GPUDepthStencilTargetInfo depth_info{};
                                         depth_info.texture = depth_rt.depth;
                                         depth_info.load_op = SDL_GPU_LOADOP_LOAD;
@@ -6858,12 +6814,12 @@ public:
                                             static_cast<double>(target.width),
                                             static_cast<double>(target.height), true);
                                         keep_view_projection(trans_pass_cam, trans_cam,
-                                                             pass_blocks.task(opaque_handle),
+                                                             pass_blocks.task(stage->owner),
                                                              graph_scene, engine,
                                                              static_cast<double>(target.width),
                                                              static_cast<double>(target.height));
                                         ShaderPassMatrices trans_matrices = trans_pass_cam.pass();
-                                        trans_matrices.task = opaque_handle;
+                                        trans_matrices.task = stage->owner;
                                         SdlGpuWriteDevice{}.write_vertex_uniform(
                                             command, 0, trans_pass_cam.view_projection.data(),
                                             sizeof(trans_pass_cam.view_projection));
@@ -6881,7 +6837,7 @@ public:
                                             graph_scene, graph_meshes, trans_pass,
                                             state.shader_pipelines, state.shader_a2c_pipelines,
                                             trans_pass_cam.view_projection, trans_cam,
-                                            trans_matrices, opaque_handle, trans_only, nullptr,
+                                            trans_matrices, stage->owner, trans_only, nullptr,
                                             nullptr, nullptr, nullptr, nullptr, false
 #if BBLITE_HAS_TAA
                                             ,
@@ -6902,24 +6858,12 @@ public:
                             continue;
                         }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-resolve") {
-                            timing_sequence.passless();
-                            continue;
-                        }
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-present" &&
-                            graph_scene.state->default_render_task_handle.value != invalid_handle) {
-                            const FrameTaskRecord& default_task = handle_at(
-                                engine.frame_tasks, graph_scene.state->default_render_task_handle);
-                            const RenderTargetRecord& default_rt_rec = pal::resolve_render_target(
-                                engine, default_task.render.target, target_user);
-                            const GpuRenderTarget& linear_source =
-                                pal::resolve_gpu_target(engine, state.render_targets,
-                                                        default_task.render.target, target_user);
-                            present_processed_color(linear_source.color,
-                                                    target_sample_count(state, default_rt_rec) !=
-                                                        SDL_GPU_SAMPLECOUNT_1);
+                        if (const auto linear = pal::linear_copy(engine, graph_scene, copy);
+                            linear.replaced) {
+                            if (linear.present.value != invalid_handle)
+                                present_linear(linear.present);
+                            else
+                                timing_sequence.passless();
                             continue;
                         }
 #endif

@@ -4195,23 +4195,27 @@ public:
                             }
                             continue;
                         }
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        const auto present_linear = [&](RenderTargetHandle linear) {
+                            const RenderTargetRecord& record =
+                                pal::resolve_render_target(engine, linear, target_user);
+                            const DawnRenderTarget& source = pal::resolve_gpu_target(
+                                engine, state.render_targets, linear, target_user);
+                            const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
+                            encode_image_processing(state, encoder, surface_view, graph_scene,
+                                                    source.color_view, present_timestamps.get(),
+                                                    target_sample_count(state, record) > 1);
+                            capture_source = surface_texture.texture;
+                            frame_graph_presented = true;
+                        };
+#endif
                         if (task.kind == FrameTaskKind::linear_image_processing) {
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
                             const RenderTargetHandle linear_handle =
                                 pal::FrameOptions::linear_image_processing_source(engine,
                                                                                   graph_scene);
                             if (linear_handle.value != invalid_handle) {
-                                const RenderTargetRecord& linear_rt_rec =
-                                    pal::resolve_render_target(engine, linear_handle, target_user);
-                                const DawnRenderTarget& linear_source = pal::resolve_gpu_target(
-                                    engine, state.render_targets, linear_handle, target_user);
-                                const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
-                                encode_image_processing(
-                                    state, encoder, surface_view, graph_scene,
-                                    linear_source.color_view, present_timestamps.get(),
-                                    target_sample_count(state, linear_rt_rec) > 1);
-                                capture_source = surface_texture.texture;
-                                frame_graph_presented = true;
+                                present_linear(linear_handle);
                                 continue;
                             }
 #endif
@@ -4220,19 +4224,16 @@ public:
                         }
                         if (task.kind == FrameTaskKind::linear_after_opaque) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            if (graph_scene.state->linear_scene_tasks &&
-                                graph_scene.volumetric_fog) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
+                            const auto stage = pal::linear_stage_targets(engine, graph_scene);
+                            if (stage && graph_scene.volumetric_fog) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, stages.opaque_task);
-                                const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                                    engine, stages.scene_texture, target_user);
-                                const DawnRenderTarget& scene_rt =
-                                    pal::resolve_gpu_target(engine, state.render_targets,
-                                                            stages.scene_texture, target_user);
+                                    handle_at(engine.frame_tasks, stage->owner);
+                                const RenderTargetRecord& rt_rec =
+                                    pal::resolve_render_target(engine, stage->color, target_user);
+                                const DawnRenderTarget& scene_rt = pal::resolve_gpu_target(
+                                    engine, state.render_targets, stage->color, target_user);
                                 const DawnRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(opaque_rec.render));
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const fog_cam = task_pass_camera(engine, opaque_rec);
                                 if (fog_cam && scene_rt.color_view && depth_rt.depth_sampled_view) {
                                     record_volumetric_fog_phase(
@@ -4248,27 +4249,18 @@ public:
                         }
                         if (task.kind == FrameTaskKind::volumetric_fog_dust) {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
-                            const TaskHandle owner_handle =
-                                graph_scene.state->linear_scene_tasks
-                                    ? graph_scene.state->linear_scene_tasks->opaque_task
-                                    : graph_scene.state->default_render_task_handle;
-                            if (owner_handle.value < engine.frame_tasks.size()) {
+                            if (const auto stage = pal::dust_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& owner_rec =
-                                    handle_at(engine.frame_tasks, owner_handle);
-                                const RenderTargetHandle color_handle =
-                                    graph_scene.state->linear_scene_tasks
-                                        ? graph_scene.state->linear_scene_tasks->scene_texture
-                                        : owner_rec.render.target;
+                                    handle_at(engine.frame_tasks, stage->owner);
                                 const RenderTargetRecord& rt_rec =
-                                    pal::resolve_render_target(engine, color_handle, target_user);
+                                    pal::resolve_render_target(engine, stage->color, target_user);
                                 const DawnRenderTarget& color_rt = pal::resolve_gpu_target(
-                                    engine, state.render_targets, color_handle, target_user);
+                                    engine, state.render_targets, stage->color, target_user);
                                 const DawnRenderTarget& depth_rt =
-                                    handle_at(state.render_targets,
-                                              render_task_depth_target(owner_rec.render));
+                                    handle_at(state.render_targets, stage->depth);
                                 CameraRecord* const dust_cam = task_pass_camera(engine, owner_rec);
                                 const auto& owner_rt_state =
-                                    handle_at(state.render_tasks, owner_handle);
+                                    handle_at(state.render_tasks, stage->owner);
                                 if (dust_cam && color_rt.color_view &&
                                     !depth_rt.depth_layer_views.empty() &&
                                     owner_rt_state.pinned_scene_uniforms) {
@@ -4286,22 +4278,18 @@ public:
                             continue;
                         }
                         if (task.kind == FrameTaskKind::linear_transparent) {
-                            if (graph_scene.state->linear_scene_tasks) {
-                                const auto& stages = *graph_scene.state->linear_scene_tasks;
-                                const TaskHandle opaque_handle = stages.opaque_task;
+                            if (const auto stage = pal::linear_stage_targets(engine, graph_scene)) {
                                 const FrameTaskRecord& opaque_rec =
-                                    handle_at(engine.frame_tasks, opaque_handle);
+                                    handle_at(engine.frame_tasks, stage->owner);
                                 const auto& owner_rt_state =
-                                    handle_at(state.render_tasks, opaque_handle);
+                                    handle_at(state.render_tasks, stage->owner);
                                 if (!owner_rt_state.draw_lists.transparent.commands.empty()) {
                                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
-                                        engine, stages.scene_texture, target_user);
-                                    const DawnRenderTarget& color_rt =
-                                        pal::resolve_gpu_target(engine, state.render_targets,
-                                                                stages.scene_texture, target_user);
+                                        engine, stage->color, target_user);
+                                    const DawnRenderTarget& color_rt = pal::resolve_gpu_target(
+                                        engine, state.render_targets, stage->color, target_user);
                                     const DawnRenderTarget& depth_rt =
-                                        handle_at(state.render_targets,
-                                                  render_task_depth_target(opaque_rec.render));
+                                        handle_at(state.render_targets, stage->depth);
                                     CameraRecord* const trans_cam =
                                         task_pass_camera(engine, opaque_rec);
                                     if (color_rt.color_view &&
@@ -4355,28 +4343,12 @@ public:
                             continue;
                         }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-resolve") {
-                            timing_sequence.passless();
-                            continue;
-                        }
-                        if (graph_scene.linear_scene_color_enabled() &&
-                            copy.name == "default-present" &&
-                            graph_scene.state->default_render_task_handle.value != invalid_handle) {
-                            const FrameTaskRecord& default_task = handle_at(
-                                engine.frame_tasks, graph_scene.state->default_render_task_handle);
-                            const RenderTargetRecord& default_rt_rec = pal::resolve_render_target(
-                                engine, default_task.render.target, target_user);
-                            const DawnRenderTarget& linear_source =
-                                pal::resolve_gpu_target(engine, state.render_targets,
-                                                        default_task.render.target, target_user);
-                            const DawnPassTimestamps present_timestamps{timing_sequence.pass()};
-                            encode_image_processing(state, encoder, surface_view, graph_scene,
-                                                    linear_source.color_view,
-                                                    present_timestamps.get(),
-                                                    target_sample_count(state, default_rt_rec) > 1);
-                            capture_source = surface_texture.texture;
-                            frame_graph_presented = true;
+                        if (const auto linear = pal::linear_copy(engine, graph_scene, copy);
+                            linear.replaced) {
+                            if (linear.present.value != invalid_handle)
+                                present_linear(linear.present);
+                            else
+                                timing_sequence.passless();
                             continue;
                         }
 #endif

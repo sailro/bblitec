@@ -303,29 +303,13 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
     require_executable_frame_tasks(engine);
 #endif
-    if (state.render_targets_version == engine.render_targets_version &&
-        state.render_targets.size() == engine.render_targets.size() &&
-        state.frame_graph_width == width && state.frame_graph_height == height &&
-        !surface_targets_changed(engine, state.render_targets, width, height)) {
-        synchronize_render_target_lifecycles(engine);
+    if (frame_graph_textures_current(state, engine, width, height))
         return;
-    }
     const auto target_plans =
         plan_render_targets(engine, width, height, surface_format,
                             [](TextureFormatClass format) { return texture_format(format); });
     release_frame_graph_textures(state, &engine);
-#if BBLITE_SHADOW_RECEIVERS
-    // Every shadow map was just released with the other targets, so the
-    // render gate's "already rendered" sentinels no longer describe a
-    // texture that exists: each generator's next frame must render.
-    state.shadow_refresh.invalidate_rendered_maps();
-#endif
-#if BBLITE_CSM_STATIC_CACHE
-    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
-        if (generator.csm_cache)
-            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
-    }
-#endif
+    invalidate_released_shadow_maps(state, engine);
     state.render_targets.resize(engine.render_targets.size());
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
@@ -473,28 +457,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
         }
     }
 
-    if (state.geometry_tasks.size() < engine.frame_tasks.size()) {
-        state.geometry_tasks.resize(engine.frame_tasks.size());
-    }
-#if BBLITE_HAS_POST_PROCESS
-    if (state.post_process_tasks.size() < engine.frame_tasks.size()) {
-        state.post_process_tasks.resize(engine.frame_tasks.size());
-    }
-    // Each post-process task keeps one entry per pass it records, sized here
-    // rather than grown from the record path: a composite's chain is known
-    // before a frame starts and its entries own vectors worth not moving.
-    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
-        const FrameTaskRecord& task = engine.frame_tasks[index];
-        // A screen-space task's history copy and composite are ordinary
-        // passes in the same list, recorded by the same pass path.
-        if (task.kind != FrameTaskKind::post_process && task.kind != FrameTaskKind::screen_space) {
-            continue;
-        }
-        if (state.post_process_tasks[index].size() < task.post_process.passes.size()) {
-            state.post_process_tasks[index].resize(task.post_process.passes.size());
-        }
-    }
-#endif
+    size_frame_graph_tasks(state, engine);
     for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
         const FrameTaskRecord& record = engine.frame_tasks[index];
         if (record.kind != FrameTaskKind::geometry)

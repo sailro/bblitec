@@ -728,16 +728,11 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
             const VolumetricFogRecord& dust_fog = engine.volumetric_fogs[dust.fog.value];
             if (dust_fog.disposed || (!include_disabled && !dust_fog.enabled))
                 continue;
-            const TaskHandle owner_handle = scene->state->linear_scene_tasks
-                                                ? scene->state->linear_scene_tasks->opaque_task
-                                                : scene->state->default_render_task_handle;
-            if (owner_handle.value >= engine.frame_tasks.size())
+            const auto stage = pal::dust_stage_targets(engine, *scene);
+            if (!stage)
                 continue;
-            const FrameTaskRecord& owner_rec = handle_at(engine.frame_tasks, owner_handle);
-            const RenderTargetHandle color_handle =
-                scene->state->linear_scene_tasks ? scene->state->linear_scene_tasks->scene_texture
-                                                 : owner_rec.render.target;
-            const RenderTargetHandle depth_handle = render_task_depth_target(owner_rec.render);
+            const RenderTargetHandle color_handle = stage->color;
+            const RenderTargetHandle depth_handle = stage->depth;
             if (color_handle.value >= engine.render_targets.size() ||
                 engine.render_targets[color_handle.value].retired ||
                 depth_handle.value >= state.render_targets.size())
