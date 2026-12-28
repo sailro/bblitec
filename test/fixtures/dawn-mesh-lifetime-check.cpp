@@ -120,6 +120,10 @@ struct DawnSharedShaderGeometry {
     DawnBuffer vertex_buffer, index_buffer;
     std::size_t users = 0;
 };
+struct DawnGeometryTask {
+    DawnBuffer pinned_geometry_params, pinned_scene_uniforms;
+    DawnBindGroup pinned_frame_group;
+};
 #include "records.hpp"
 #include "release-helpers.hpp"
 void release_dawn_mip_generator(int) {}
@@ -152,10 +156,8 @@ struct DawnState {
                      blit_vertex_module = nullptr, image_processing_module = nullptr,
                      image_processing_single_module = nullptr, transmission_grab_module = nullptr,
                      pbr_module = nullptr, vertex_module = nullptr;
-    WGPUBindGroup image_processing_group = nullptr, pinned_geometry_frame_group = nullptr,
-                  pinned_frame_group = nullptr;
-    WGPUBuffer image_processing_params = nullptr, pinned_geometry_scene_uniforms = nullptr,
-               pinned_lights_uniforms = nullptr, pinned_scene_uniforms = nullptr,
+    WGPUBindGroup image_processing_group = nullptr, pinned_frame_group = nullptr;
+    WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr, pinned_scene_uniforms = nullptr,
                view_projection = nullptr;
     WGPUTextureView transmission_color_view = nullptr, brdf_view = nullptr,
                     environment_cube_view = nullptr, normal_flat_view = nullptr,
@@ -175,6 +177,7 @@ struct DawnState {
         WGPUBuffer lights_uniforms = nullptr, scene_uniforms = nullptr;
     };
     std::vector<OverlayFrame> overlay_frames;
+    std::vector<DawnGeometryTask> geometry_tasks;
     std::map<std::uint32_t, std::map<DawnVariantPipelineKey, WGPURenderPipeline>>
         pinned_variant_pipelines, standard_variant_pipelines, node_variant_pipelines;
     std::vector<WGPUShaderModule> pinned_fragment_modules, pinned_vertex_modules,
@@ -202,6 +205,13 @@ int main() {
             const auto pipeline_layout = state.layouts.pipeline(
                 state.device, {DawnLayoutFamily::diagnostic}, [&] { return std::vector{layout}; });
             state.pipelines[0].pipeline = make<WGPURenderPipeline>({pipeline_layout});
+            for (int i = 0; i < 2; ++i) {
+                DawnGeometryTask& task = state.geometry_tasks.emplace_back();
+                task.pinned_geometry_params = make<WGPUBuffer>();
+                task.pinned_scene_uniforms = make<WGPUBuffer>();
+                task.pinned_frame_group = make<WGPUBindGroup>(
+                    {task.pinned_scene_uniforms.get(), task.pinned_geometry_params.get(), layout});
+            }
             const auto texture = make<WGPUTexture>();
             const auto view = make<WGPUTextureView>({texture});
             try {
