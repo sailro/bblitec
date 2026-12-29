@@ -1612,6 +1612,19 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             this.context,
             "${a0} is not supported on a floating-origin physics world.",
         );
+        // Native events are per region world, so both drains read none of them.
+        for (const [module, drain] of [
+            ["src/physics/havok-collision.ts", "onPhysicsCollision"],
+            [havokTriggerModule, "drainTriggerEvents"],
+        ] as const)
+            this.context.expectShapeCount(
+                this.context.functionDeclaration(module, drain).declaration,
+                "world._fo",
+                "floating-origin event guard",
+            );
+        const regionGuard = floatingOrigin
+            ? "            if (world.fo) return;\n"
+            : "";
         const physicsFiniteF32 = lowerPinnedFunction(
             this.context,
             nativePoseModule,
@@ -2917,7 +2930,7 @@ ${floatingOrigin ? `    if (state.fo) throw std::runtime_error("#${floatingOrigi
         handle,
         [handle](float) {
             PhysicsWorld& world = physics_world_record(handle);
-            const auto callback_count = static_cast<double>(world.collision_callbacks.size());
+${regionGuard}            const auto callback_count = static_cast<double>(world.collision_callbacks.size());
             if (!world.events) throw std::logic_error("A collision observer requires its world's event context.");
             auto& events = *world.events;
             for (const pal::PhysicsCollisionEvent& event :
@@ -3103,7 +3116,7 @@ ${floatingOrigin ? `    if (physics_world_record(handle).fo) throw std::runtime_
         handle,
         [handle, callback = std::move(callback)](float) {
             const PhysicsWorld& world = physics_world_record(handle);
-            for (const pal::PhysicsTriggerEvent& event :
+${regionGuard}            for (const pal::PhysicsTriggerEvent& event :
                  pal::physics_world_trigger_events(world.handle)) {
                 callback(PhysicsTriggerInfo{
                     event.type == pal::PhysicsTriggerEventType::entered
