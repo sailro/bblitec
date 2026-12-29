@@ -406,16 +406,15 @@ canvas_bitmap(DecodedImage image) {
     return bitmap;
 }
 
-BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canvas,
-                                              const CanvasImageSource& image, double sx, double sy,
-                                              double sw, double sh, double dx, double dy, double dw,
-                                              double dh) {
+BBLITE_CANVAS_INLINE std::optional<UiElementRecord::CanvasDrawCommand>
+canvas_image_draw(const UiElementRecord::CanvasDrawingState& state, const CanvasImageSource& image,
+                  double sx, double sy, double sw, double sh, double dx, double dy, double dw,
+                  double dh) {
     for (const double value : {sx, sy, sw, sh, dx, dy, dw, dh})
         if (!std::isfinite(value))
-            return false;
-    if (sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 || image->width <= 0 ||
-        image->height <= 0)
-        return false;
+            return std::nullopt;
+    if (sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 || image->width <= 0 || image->height <= 0)
+        return std::nullopt;
     // Both rectangles normalize, as in Chromium.
     normalize_extent(sx, sw);
     normalize_extent(sy, sh);
@@ -427,7 +426,7 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     const double right = std::min(sx + sw, static_cast<double>(image->width));
     const double bottom = std::min(sy + sh, static_cast<double>(image->height));
     if (right <= left || bottom <= top)
-        return false;
+        return std::nullopt;
     const double x_scale = dw / sw;
     const double y_scale = dh / sh;
     dx += (left - sx) * x_scale;
@@ -442,16 +441,16 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
     draw.source_width = right - left;
     draw.source_height = bottom - top;
     // The destination rectangle under the current transform.
-    const auto& transform = canvas.drawing.transform;
+    const auto& transform = state.transform;
     draw.points = {canvas_transformed(transform, dx, dy),
                    canvas_transformed(transform, dx + dw, dy),
                    canvas_transformed(transform, dx + dw, dy + dh),
                    canvas_transformed(transform, dx, dy + dh)};
-    draw.nearest_sampling = !canvas.drawing.image_smoothing_enabled;
+    draw.nearest_sampling = !state.image_smoothing_enabled;
     // Filter a whole bitmap once at the backing-store resolution. Readback and the
     // compositor then sample the same pixels, independent of later state changes.
-    if (!draw.nearest_sampling && canvas.drawing.image_smoothing_quality != "low" &&
-        left == 0 && top == 0 && right == draw.bitmap->width && bottom == draw.bitmap->height) {
+    if (!draw.nearest_sampling && state.image_smoothing_quality != "low" && left == 0 && top == 0 &&
+        right == draw.bitmap->width && bottom == draw.bitmap->height) {
         const auto& origin = draw.points[0];
         const auto length = [&](const auto& end) {
             return std::round(std::hypot(end.x - origin.x, end.y - origin.y));
@@ -467,8 +466,7 @@ BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canv
             draw.source_height = height;
         }
     }
-    canvas.draws.push_back(std::move(draw));
-    return true;
+    return draw;
 }
 
 /** Composites one premultiplied colour over a raster's pixel, quantized as after every draw. */
@@ -748,24 +746,25 @@ compose_canvas_image_data(const UiElementRecord::CanvasState& canvas, double sx,
                                      "IndexSizeError");
     normalize_extent(x, width);
     normalize_extent(y, height);
-    // Outside the backing store the rectangle is transparent.
-    std::vector<std::uint8_t> pixels(
-        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 0);
     const long long left = std::max(x, 0LL);
     const long long top = std::max(y, 0LL);
     const long long right = std::min(x + width, static_cast<long long>(canvas.width));
     const long long bottom = std::min(y + height, static_cast<long long>(canvas.height));
-    if (left < right && top < bottom) {
-        auto raster = raster_canvas(canvas, left, top, right - left, bottom - top);
-        if (raster.pixels.size() == pixels.size())
-            pixels = std::move(raster.pixels);
-        else
+    std::vector<std::uint8_t> pixels;
+    if (left == x && top == y && right == x + width && bottom == y + height) {
+        pixels = raster_canvas(canvas, x, y, width, height).pixels;
+    } else {
+        // Outside the backing store the rectangle is transparent.
+        pixels.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
+        if (left < right && top < bottom) {
+            const auto raster = raster_canvas(canvas, left, top, right - left, bottom - top);
             for (long long row = top; row < bottom; ++row)
                 std::memcpy(pixels.data() +
                                 static_cast<std::size_t>(((row - y) * width + left - x) * 4),
                             raster.pixels.data() +
                                 static_cast<std::size_t>((row - top) * raster.columns * 4),
                             static_cast<std::size_t>(raster.columns * 4));
+        }
     }
     // ImageData holds unpremultiplied bytes; convert in-place.
     for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
