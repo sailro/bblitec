@@ -293,6 +293,7 @@ inline std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { ret
 }
 namespace bbl::pal {
 ${cppFunction(readFileSync("native/src/pal_gpu_targets.hpp", "utf8"), "inline std::uint32_t render_target_mip_level_count(")}
+${cppFunction(readFileSync("native/src/pal_gpu_shared.cpp", "utf8"), "bool environment_cube_present(")}
 inline std::vector<std::uint8_t> read_binary_file(const std::string&) { return {}; }
 }
 ${body(ssrUniformsHeader(context))}
@@ -304,6 +305,9 @@ int main() {
     Engine engine;
     Scene scene; scene.engine = &engine;
     scene.environment.lod_generation_scale = 0.375f;
+    scene.environment.specular_width = 1;
+    scene.environment.specular_mip_count = 1;
+    scene.environment.specular_faces.resize(6);
     engine.cameras.emplace_back();
     FrameTaskRecord task{};
     task.source_scene = scene.state;
@@ -322,7 +326,7 @@ int main() {
     options.environment_intensity = 0.6;
     options.environment_rotation_y = 0.25;
     const upstream::SsrFrame frame =
-        pal::ssr_frame(engine, task, ${width}u, ${height}u, 8u, pal::ssr_environment(options, true));
+        pal::ssr_frame(engine, task, ${width}u, ${height}u, 8u, pal::ssr_environment(task));
     print(pal::pack_ssr_uniforms(options, frame));
     SsrCompositeTaskOptions composite{};
     composite.strength = 0.8;

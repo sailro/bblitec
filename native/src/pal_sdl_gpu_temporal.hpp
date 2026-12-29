@@ -76,15 +76,6 @@ struct PreparedSdlDraw {
 using PreparedSdlEncode = std::function<void(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)>;
 using PreparedSdlPassDraw = std::variant<PreparedSdlDraw, PreparedSdlEncode>;
 
-/** The scene block a queued pass binds, from the uniforms its task retains. */
-inline upstream::SceneUniforms retained_scene_block(const PersistentSceneUniforms& uniforms) {
-    upstream::SceneUniforms block{};
-    if (uniforms.drawn.size() * sizeof(float) != sizeof(block))
-        throw std::runtime_error("Temporal scene uniforms do not match their pinned block layout.");
-    std::memcpy(&block, uniforms.drawn.data(), sizeof(block));
-    return block;
-}
-
 struct PreparedSdlScenePass {
     /** Absent for a depth-only pass. */
     std::optional<SDL_GPUColorTargetInfo> target{};
