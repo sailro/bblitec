@@ -25,30 +25,22 @@ import { jsBitwiseCall, jsToUint32Call } from "./pinned-operators.js";
 import {
     emissiveRenderTextureSource,
     standardFeatureRecordSources,
+    type StandardRecordSource,
 } from "./standard-material-record-sources.js";
+import { standardTextureMember } from "./standard-uv-transform-lowerer.js";
 
 const FLAGS_MODULE = "src/material/standard/standard-flags.ts";
 const PIPELINE_MODULE = "src/material/standard/standard-pipeline.ts";
 const RENDERABLE_MODULE = "src/material/standard/standard-renderable.ts";
 
-/** The record sources that are numbers; every other one is a truth test. */
-const numericSources: ReadonlySet<string> = new Set([
-    "diffuseCoordIndex",
-    "specularCoordIndex",
-    "ambientCoordIndex",
-    "lightmapCoordIndex",
-    "alpha",
-]);
-
 /**
  * How a property is read: a texture is an object the pin tests for presence
  * and names again (`const tex = mat._lightmapTexture`).
  */
-function propertyBinding(property: string, source: string): PinnedBinding {
-    if (numericSources.has(property)) return { cpp: source, type: "scalar" };
-    if (property.endsWith("Texture"))
-        return { cpp: "material", type: "opaque", absentCpp: `!(${source})` };
-    return { cpp: source, type: "bool" };
+function propertyBinding({ kind, cpp }: StandardRecordSource): PinnedBinding {
+    return kind === "texture"
+        ? { cpp: "material", type: "opaque", absentCpp: `!(${cpp})` }
+        : { cpp, type: kind };
 }
 
 /** The pinned material's properties, read through a parameter named `name`. */
@@ -59,13 +51,13 @@ function materialBindings(name: string): Map<string, PinnedBinding> {
         ...Object.entries(standardFeatureRecordSources).map(
             ([property, source]): [string, PinnedBinding] => [
                 `${name}.${property}`,
-                propertyBinding(property, source),
+                propertyBinding(source),
             ],
         ),
         [
             `${name}._lightmapTexture.uAng`,
             {
-                cpp: "material.lightmap_texture.uv_transform.u_ang",
+                cpp: standardTextureMember("_lightmapTexture", "uAng"),
                 type: "scalar",
             },
         ],
@@ -252,11 +244,6 @@ export function lowerStandardMaterialFeatures(
  * models it as `uv_invert_y`; `invert_y` is the upload flip.
  */
 export function lowerStandardUvInverted(context: LoweringContext): string {
-    const slots = {
-        diffuseTexture: "base_color_texture",
-        _opacityTexture: "opacity_texture",
-        _bumpTexture: "bump_texture",
-    };
     return lowerPinnedFunction(
         context,
         PIPELINE_MODULE,
@@ -274,10 +261,13 @@ export function lowerStandardUvInverted(context: LoweringContext): string {
             inline: true,
             memberBindings: new Map([
                 ...materialBindings("material"),
-                ...Object.entries(slots).map(
-                    ([property, slot]): [string, PinnedBinding] => [
+                ...["diffuseTexture", "_opacityTexture", "_bumpTexture"].map(
+                    (property): [string, PinnedBinding] => [
                         `material.${property}.invertY`,
-                        { cpp: `material.${slot}.uv_invert_y`, type: "bool" },
+                        {
+                            cpp: standardTextureMember(property, "invertY"),
+                            type: "bool",
+                        },
                     ],
                 ),
             ]),

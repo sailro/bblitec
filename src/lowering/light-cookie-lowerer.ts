@@ -10,6 +10,7 @@ import { stringLiteral } from "../cpp-literals.js";
 import { jsNamedError } from "../compiler/js-cpp-spelling.js";
 import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
+import { lightKinds, nativeLightKind } from "../compiler/types.js";
 import {
     soleDeclaration,
     type LoweredSource,
@@ -341,6 +342,34 @@ function pinnedRefusal(
     return `throw std::runtime_error(${stringLiteral(message)});`;
 }
 
+/** The one `throw new <named error>(message)` a pinned node makes. */
+function pinnedNamedThrow(context: LoweringContext, owner: ts.Node): string {
+    const [statement, ...others] = context.findNodes(
+        owner,
+        ts.isThrowStatement,
+    );
+    const error =
+        statement && others.length === 0
+            ? context.unwrapExpression(statement.expression)
+            : undefined;
+    if (
+        !error ||
+        !ts.isNewExpression(error) ||
+        !ts.isIdentifier(error.expression) ||
+        !["RangeError", "TypeError"].includes(error.expression.text) ||
+        error.arguments?.length !== 1
+    )
+        return context.contractError(
+            owner,
+            "Expected one pinned RangeError or TypeError with a message.",
+        );
+    const message = context.stringValue(
+        error.arguments[0]!,
+        owner.getSourceFile(),
+    );
+    return `throw ${jsNamedError(stringLiteral(error.expression.text), stringLiteral(message))};`;
+}
+
 /**
  * `enableLightCookie` around the lowered checks: the refusals the pin makes
  * before it creates the scene's state, in its order, with its messages.
@@ -362,15 +391,21 @@ function enableCookie(
         '{ if (!light || !LIGHT_TYPES.includes(light.lightType)) { throw new TypeError("Light cookies support directional, point and spot lights."); } }',
         "Light cookie owner check",
     );
-    context.assertExpressionShape(
-        context.variableInitializer(
-            context.sourceFile(modulePath),
-            "LIGHT_TYPES",
-        ),
-        '["directional", "point", "spot"]',
-        "Light cookie owner kinds",
-    );
-    pinnedGuard(
+    const file = context.sourceFile(modulePath);
+    const lightTypes = context.variableInitializer(file, "LIGHT_TYPES");
+    const otherKind = context
+        .stringArrayValue(lightTypes, file)
+        .map((name) => {
+            const kind =
+                lightKinds.find((candidate) => candidate === name) ??
+                context.contractError(
+                    lightTypes,
+                    `Pinned LIGHT_TYPES names '${name}', which is no light kind of this port.`,
+                );
+            return `kind != LightKind::${nativeLightKind(kind)}`;
+        })
+        .join(" && ");
+    const capacity = pinnedGuard(
         context,
         declaration,
         "(state?.cookies.length ?? 0) >= LIGHT_COOKIE_MAX",
@@ -381,8 +416,8 @@ function enableCookie(
 LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
                                       LightCookieOptions options) {
     const LightKind kind = ${recordAt("engine.lights", "light")}.kind;
-    if (kind != LightKind::directional && kind != LightKind::point && kind != LightKind::spot)
-        throw ${jsNamedError(stringLiteral("TypeError"), stringLiteral("Light cookies support directional, point and spot lights."))};
+    if (${otherKind})
+        ${pinnedNamedThrow(context, lightError)}
     if (!scene.state->light_cookies_enabled) {
         if (scene.state->source_built)
             ${refusal("scene._built")}
@@ -390,12 +425,7 @@ ${floatingOrigin ? `        ${refusal("(scene.surface.engine as EngineContext).u
     if (std::find(scene.lights.begin(), scene.lights.end(), light) == scene.lights.end())
         ${refusal("!scene.lights.includes(light)")}
     if (scene.state->light_cookies.size() >= upstream::light_cookie_max)
-        throw ${jsNamedError(
-            stringLiteral("RangeError"),
-            stringLiteral(
-                `A scene supports at most ${context.pinnedNumber(wgslModule, "LIGHT_COOKIE_MAX")} light cookies.`,
-            ),
-        )};
+        ${pinnedNamedThrow(context, capacity)}
     const LightCookieRecord cookie{std::move(options), light};
     upstream::validate_light_cookie(cookie);
     std::array<float, upstream::light_cookie_floats> packed{};

@@ -51,19 +51,18 @@ interface PinnedChannel {
 }
 
 /**
- * Where this port keeps each channel's texture, by the pin's own slot name.
- * A slot filled by a render target carries the identity, which is what the
- * pin's own `texture?.x ?? default` reads produce for it.
+ * The record member keeping the texture of a pinned slot. One filled by a
+ * render target carries the identity transform, which is what the pin's own
+ * `texture?.x ?? default` reads produce for it.
  */
-const channelSlots: Readonly<Record<string, string>> = {
-    diffuseTexture: "material.base_color_texture",
-    _emissiveTexture: "material.emissive_texture",
-    _bumpTexture: "material.bump_texture",
-    _specularTexture: "material.specular_texture",
-    _ambientTexture: "material.ambient_texture",
-    [LIGHTMAP_SLOT]: "material.lightmap_texture",
-    _opacityTexture: "material.opacity_texture",
-};
+function standardTextureSlot(property: string): string {
+    const source = standardFeatureRecordSources[property];
+    if (source?.kind !== "texture" || !source.slot)
+        throw new Error(
+            `The pinned Standard slot '${property}' has no record member in this port.`,
+        );
+    return source.slot;
+}
 
 /**
  * The pinned `Texture2D` transform properties, as this port's record spells
@@ -83,6 +82,14 @@ export const TEXTURE_UV_PROPERTIES: Readonly<
     uAng: { record: "uv_transform.u_ang", value: "number" },
     invertY: { record: "uv_invert_y", value: "boolean" },
 };
+
+/** Where the record keeps `member` of the texture in a pinned slot. */
+export function standardTextureMember(
+    property: string,
+    member: "uAng" | "invertY",
+): string {
+    return `${standardTextureSlot(property)}.${TEXTURE_UV_PROPERTIES[member]!.record}`;
+}
 
 /** Why a store of a `TEXTURE_UV_PROPERTIES` property refuses. */
 export const TEXTURE_UV_REFUSALS = {
@@ -146,19 +153,13 @@ function channelArguments(
     lightmapFlip: ts.Expression,
 ): { texture: string; usesUv2: string; legacyFlipV: string } {
     const recordSource = (property: string): string =>
-        standardFeatureRecordSources[property] ??
+        standardFeatureRecordSources[property]?.cpp ??
         context.contractError(
             context.sourceFile(MODULE),
             `Pinned CHANNELS names '${property}', which has no record source in this port.`,
         );
     const present = recordSource(channel.textureKey);
-    const slot = channelSlots[channel.textureKey];
-    if (!slot) {
-        throw new Error(
-            `Pinned CHANNELS names slot '${channel.textureKey}', which has ` +
-                "no record member in this port.",
-        );
-    }
+    const slot = standardTextureSlot(channel.textureKey);
     return {
         texture: `(${present}) ? &${slot} : nullptr`,
         // `coordIndexKey !== null && material[coordIndexKey] === 1`: the
@@ -189,7 +190,10 @@ function channelArguments(
                                           [
                                               "uAng",
                                               {
-                                                  cpp: `${slot}.${TEXTURE_UV_PROPERTIES.uAng!.record}`,
+                                                  cpp: standardTextureMember(
+                                                      LIGHTMAP_SLOT,
+                                                      "uAng",
+                                                  ),
                                                   absent: "0.0",
                                               },
                                           ],
