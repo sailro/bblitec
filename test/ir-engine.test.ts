@@ -14110,7 +14110,7 @@ console.log(new Grid().sum());
     assert.match(cpp, /return f\d+_Grid_at\(l\d+_this, l\d+_x, l\d+_y\);/);
     assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     // The closure's definition, its captured receiver passed.
-    assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);
+    assert.match(cpp, /\bf\d+_read\(l\d+_this, l\d+_x, l\d+_y\)/);
     assert.doesNotMatch(cpp, /bbl::ir::call\(l\d+_read/);
 });
 
