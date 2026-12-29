@@ -307,6 +307,28 @@ int main() try {
         };
         check_mask(true);
         assert(!runtime.background_styles.sync_subtrees({raw(masked)}));
+        // A mask over every alpha: Chromium rounds the colour it lets through.
+        ui_add_class_style(
+            engine, sheet, "ramp",
+            "background-color:#67c9ff;bbl-mask-image:url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAABCAYAAAAxWXB3AAAAtUlEQVR4AQ3BAQEAAAjDINY/9BXa5oUQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCCGEEEIIIYQQQgghhBBCCB30ywP+jQLBqgAAAABJRU5ErkJggg==\");");
+        const auto ramp = ui_create_element(engine, "div");
+        ui_set_attribute(engine, ramp, "class", "ramp");
+        ui_set_attribute(engine, ramp, "style",
+                         "position:absolute;left:300px;top:240px;width:256px;height:1px;");
+        ui_append_to_root(engine, ramp);
+        update();
+        const auto& ramp_paint = pal::record_ui_rml_frame(runtime, 640, 480);
+        const auto ramp_texture = std::ranges::find_if(ramp_paint.textures, [](const auto& entry) {
+            return entry.rgba && entry.width == 256 && entry.height == 1;
+        });
+        assert(ramp_texture != ramp_paint.textures.end());
+        for (int alpha = 0; alpha < 256; ++alpha) {
+            const auto* pixel = ramp_texture->rgba->data() + alpha * 4;
+            const std::array<int, 4> expected{0x67, 0xc9, 0xff, 0xff};
+            for (int channel = 0; channel < 4; ++channel)
+                assert(pixel[channel] == std::lround(expected[channel] * alpha / 255.0));
+        }
+        ui_remove(engine, ramp);
         ui_add_class_style(engine, sheet, "priority", "background-color:#883456 !important;");
         ui_set_class(engine, masked, "priority", true);
         check_mask(true, 0x88);
