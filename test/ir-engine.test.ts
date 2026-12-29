@@ -424,9 +424,9 @@ test("spells scene 2's engine statements", () => {
         "bbl::handle_at(v_engine.cameras, v_scene.camera).near_plane = 1.0;",
         "bbl::handle_at(v_engine.cameras, v_scene.camera).far_plane = 10000.0;",
         "bbl::ir::callback_value(bbl::attach_control(v_engine, v_scene.camera, v_scene, bbl::CameraControlOptions{{}, {}, {}}));",
-        "auto v_light = bbl::create_directional_light(v_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
-        "bbl::handle_at(v_engine.lights, v_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
-        "bbl::handle_at(v_engine.lights, v_light).specular_color = bbl::Color3{0.0f, 1.0f, 0.0f};",
+        "auto v_light = bbl::create_directional_light(v_engine, bbl::Vec3d{0.0, -1.0, 0.0}, 1.0);",
+        "bbl::handle_at(v_engine.lights, v_light).diffuse_color = bbl::Color3d{1.0, 0.0, 0.0};",
+        "bbl::handle_at(v_engine.lights, v_light).specular_color = bbl::Color3d{0.0, 1.0, 0.0};",
         "bbl::add_to_scene(v_scene, v_light);",
         "auto v_sphere = bbl::create_sphere(v_engine, bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
         "bbl::set_mesh_material(v_engine, v_sphere, bbl::create_standard_material(v_engine));",
@@ -485,9 +485,9 @@ test("compiles scene 2 into its frame through the emitter's engine hook", () => 
             "return bbl::report_uncaught_error(std::current_exception());",
             // Handles are held as their native types, never boxed.
             "[[maybe_unused]] bbl::Scene l3_scene = bbl::create_scene_context(l2_engine);",
-            "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
+            "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3d{0.0, -1.0, 0.0}, 1.0);",
             "bbl::handle_at(l2_engine.cameras, l3_scene.camera).near_plane = 1.0;",
-            "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+            "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3d{1.0, 0.0, 0.0};",
             "bblscene::bbl_register_scene(l3_scene);",
             "bbl::start_engine(l2_engine);",
         ],
@@ -533,7 +533,7 @@ main().catch(console.error);
             "thread_local bbl::StoredEngine stored_engine;",
             // The function creating the engine owns it; the others reach it stored.
             'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine, &stored_engine);',
-            "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+            "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3d{1.0, 0.0, 0.0};",
             "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
             "bbl::start_engine(l2_engine);",
         ],
@@ -702,7 +702,7 @@ test("spells a frame callback over on_before_render, keeping the locals only it 
             // The local only the callback writes is declared: a cell the callback shares.
             "l4_elapsed->init(0.0);",
             // The callback reaches the engine through the program's stored engine.
-            'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};',
+            'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3d{1.0, 0.0, 0.0};',
         ],
         { trim: true },
     );
@@ -8611,7 +8611,7 @@ test("spells a light's vector component and a mesh's bound overrides", () => {
     const { cpp, manifest } = compile();
     assert.match(
         cpp,
-        /bbl::set_light_position_component\([^;]*, 0u, static_cast<float>\([^;]*\)\);/,
+        /bbl::set_light_position_component\([^;]*, 0u, static_cast<double>\([^;]*\)\);/,
     );
     assert.match(
         cpp,
