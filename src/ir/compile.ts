@@ -93,7 +93,7 @@ import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
-export interface IrCompilation {
+interface IrCompilation {
     readonly ir: IrProgram;
     readonly facts: EngineFacts;
     readonly storage: IrStorage;
@@ -115,19 +115,6 @@ export interface IrCompilation {
     readonly materialFunctions: string;
 }
 
-/**
- * Lowers an entry through the IR pipeline up to spelling: the checked
- * program to IR, what generation knows of the browser host and the
- * engine folded in, the engine reach recorded, storage decided for the
- * whole program.
- */
-export function lowerIrSource(
-    source: string,
-    options: CompileOptions = {},
-): IrCompilation {
-    return lowerIrProgram(irCompilerProgram(source, options), options);
-}
-
 /** The entry's program lowered to IR by the frontend. */
 function frontendProgram(
     compiler: CompilerProgram,
@@ -143,7 +130,12 @@ function frontendProgram(
     );
 }
 
-/** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
+/**
+ * Lowers a checked entry through the IR pipeline up to spelling: the
+ * program to IR, what generation knows of the browser host and the engine
+ * folded in, the engine reach recorded, storage decided for the whole
+ * program. In a worker application, with its `workers`.
+ */
 function lowerIrProgram(
     compiler: CompilerProgram,
     options: CompileOptions,

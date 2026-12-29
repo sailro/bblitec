@@ -5,7 +5,11 @@ import {
     ENGINE_PROPERTY_DISPATCH_PATH,
     renderEnginePropertyDispatch,
 } from "../src/compiler/engine-property-dispatch.js";
-import { UI_REFLECTED_ATTRIBUTES } from "../src/compiler/ui-operations.js";
+import {
+    UI_LAYOUT_EXTENTS,
+    UI_REFLECTED_ATTRIBUTES,
+    uiLayoutExtentCpp,
+} from "../src/compiler/ui-operations.js";
 
 test("committed ir_engine_property_dispatch.inl matches rendered output byte-for-byte", () => {
     const onDisk = readFileSync(ENGINE_PROPERTY_DISPATCH_PATH, "utf8");
@@ -37,4 +41,15 @@ test("generated DOM property dispatch follows canonical UI_REFLECTED_ATTRIBUTES"
             `expected reflected attribute "${attr}" for "${property}"`,
         );
     }
+});
+
+test("an element held as a value reads its layout extents as its typed reads do", () => {
+    const rendered = renderEnginePropertyDispatch();
+    for (const [name, field] of UI_LAYOUT_EXTENTS)
+        assert.ok(
+            rendered.includes(
+                `if (key == "${name}")\n        return Value(${uiLayoutExtentCpp("ui_engine", "ui", field)});`,
+            ),
+            name,
+        );
 });

@@ -392,8 +392,6 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         return key == "surface";
     if (object.get_if<StoredEngine>())
         return stored_engine_has(key);
-    if (object.get_if<CameraHandle>())
-        return camera_has(key);
     if (object.get_if<RenderTargetHandle>())
         return render_target_has(key);
     if (object.get_if<TaskHandle>())
@@ -412,8 +410,10 @@ scene_node_get(const EngineObject& object, std::string_view key) {
     if (engine) {
         if (const auto* mat = object.get_if<MaterialHandle>())
             return material_has(*engine, *mat, key);
-        if (object.get_if<LightHandle>()) {
-            if (loaded_light_has_own(key))
+        if (const auto* camera = object.get_if<CameraHandle>())
+            return camera_has(*engine, *camera, key);
+        if (const auto* lh = object.get_if<LightHandle>()) {
+            if (loaded_light_has_own(*engine, *lh, key))
                 return true;
             if (key == "thinInstances" || key == "metadata")
                 return false;

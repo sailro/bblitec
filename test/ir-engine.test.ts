@@ -17,8 +17,6 @@ import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { SHOWN_BODY_DISCARDED_REFUSAL } from "../src/compiler/physics-viewer-material.js";
-import { projectCompileResult } from "../src/compiler/compile-result.js";
-import { lowerIrSource } from "../src/ir/compile.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { NodeParticleLowerer } from "../src/lowering/node-particle-lowerer.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
@@ -450,15 +448,7 @@ function assertIrManifest(
     source: string,
     fileName: string,
 ): void {
-    const lowered = lowerIrSource(source, { fileName });
-    const result = projectCompileResult({
-        ...lowered.parts,
-        render: () => ({
-            cpp: "",
-            files: new Map(),
-            sourceUnits: [{ source: fileName, path: "main.cpp" }],
-        }),
-    });
+    const result = compileIrSource(source, { fileName });
     const { inputs: _inputs, ...manifest } = result.manifest;
     const projected = JSON.parse(
         JSON.stringify({ manifest, cmake: result.cmake }),
@@ -3557,38 +3547,8 @@ main().catch(console.error);
         assert.match(write, /set_scene_shader_uniform_value\(/);
 });
 
-test("keeps a realm program's canvas for its engine and reaches its window application", () => {
-    const lowered = lowerIrSource(
-        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    await new Promise<void>((resolve) => setTimeout(resolve, 1));
-    await registerScene(createSceneContext(engine));
-    await startEngine(engine);
-    canvas.dataset.ready = "true";
-}
-main().catch(console.error);
-`,
-        { fileName: "realm-canvas.ts" },
-    );
-    assert.equal(lowered.facts.realm, true);
-    // The canvas lookup and its dataset write stay: the realm engine
-    // renders into the window's primary canvas, whose readiness gates the
-    // capture.
-    assert.deepEqual(lowered.facts.erasedBrowser, []);
-    assert.deepEqual(lowered.facts.primaryCanvasIds, ["renderCanvas"]);
-    assert.equal(lowered.facts.canvasReadyGate, true);
-    for (const feature of [
-        "platform:workers",
-        "platform:window",
-        "ui:rml",
-    ] as const)
-        assert.ok(lowered.parts.features.has(feature), feature);
-});
-
 test("spells a realm program's frame: its window application, its engine with the surface resize, its readiness", () => {
-    const { cpp } = compileIrSource(
+    const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3602,6 +3562,8 @@ main().catch(console.error);
 `,
         { fileName: "realm-frame.ts" },
     );
+    for (const feature of ["platform:workers", "platform:window", "ui:rml"])
+        assert.ok(manifest.features.includes(feature), feature);
     const lines = cpp.split("\n").map((line) => line.trim());
     // The window's primary canvas exists before the program runs, and its
     // readiness gates the capture.
@@ -4297,16 +4259,19 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
     // A bare canvas query selects the host's own canvas.
-    const bare = lowerIrSource(
+    const { cpp } = compileIrSource(
         realm(
             `const canvas = document.querySelector("canvas") as HTMLCanvasElement; const engine = await createEngine(canvas);`,
         ),
         { fileName: "realm-bare-canvas.ts" },
     );
-    assert.deepEqual(bare.facts.primaryCanvasIds, ["renderCanvas"]);
+    assert.match(
+        cpp,
+        /ui_primary_canvas\(bbl::pal::window_document_engine\(\), "renderCanvas"\)/,
+    );
     assert.throws(
         () =>
-            lowerIrSource(
+            compileIrSource(
                 realm(
                     `const canvas = document.getElementById("a") as HTMLCanvasElement; const engine = await createEngine(canvas); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
                 ),
@@ -5122,15 +5087,15 @@ test("adds a glTF container's entities out of run order where they are its root 
         new TextEncoder().encode(
             JSON.stringify({ asset: { version: "2.0" }, extensions }),
         );
-    const lowered = lowerIrSource(source, {
+    const { manifest } = compileIrSource(source, {
         fileName: "entities.ts",
         readAssetBytes: document({}),
     });
-    assert.ok(lowered.parts.features.has("loader:gltf"));
+    assert.ok(manifest.features.includes("loader:gltf"));
     // A punctual light is an entity too, no scene node to add as the root.
     assert.throws(
         () =>
-            lowerIrSource(source, {
+            compileIrSource(source, {
                 fileName: "entities.ts",
                 readAssetBytes: document({
                     KHR_lights_punctual: { lights: [{ type: "point" }] },
@@ -7944,15 +7909,15 @@ test("reaches loadBabylon and refuses an option it does not take", () => {
             `    addToScene(scene, await loadBabylon(engine, "https://example.com/a.babylon"${options}));`,
             { imports: ["addToScene", "loadBabylon"] },
         );
-    const lowered = lowerIrSource(program(", { loadCamera: false }"), {
+    const { manifest } = compileIrSource(program(", { loadCamera: false }"), {
         fileName: "load-babylon.ts",
     });
-    assert.ok(lowered.parts.features.has("loader:babylon"));
+    assert.ok(manifest.features.includes("loader:babylon"));
     // A literal `false` reaches no camera parser.
-    assert.ok(!lowered.parts.features.has("camera:free"));
+    assert.ok(!manifest.features.includes("camera:free"));
     assert.throws(
         () =>
-            lowerIrSource(program(", { maxMeshes: 2 }"), {
+            compileIrSource(program(", { maxMeshes: 2 }"), {
                 fileName: "load-babylon-max.ts",
             }),
         /maxMeshes truncates/,
@@ -10355,7 +10320,7 @@ main().catch(console.error);
 test("records a mesh's receiveShadows store for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
-            lowerIrSource(
+            compileIrSource(
                 engineProgram(
                     `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
@@ -10370,7 +10335,7 @@ test("records a mesh's receiveShadows store for composition", () => {
                     },
                 ),
                 { fileName: "receive-shadows.ts" },
-            ).parts.records([]),
+            ).manifest,
         );
     assert.match(
         records("sphere.receiveShadows = false;"),
@@ -10389,7 +10354,7 @@ test("records a mesh's receiveShadows store for composition", () => {
 test("records a PBR alpha store's blending for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
-            lowerIrSource(
+            compileIrSource(
                 engineProgram(
                     `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
@@ -10407,7 +10372,7 @@ test("records a PBR alpha store's blending for composition", () => {
                     },
                 ),
                 { fileName: "pbr-alpha.ts" },
-            ).parts.records([]),
+            ).manifest,
         );
     assert.doesNotMatch(records(""), /"alphaBelowOne"/);
     assert.match(records("material.alpha = 0.5;"), /"alphaBelowOne":\[true\]/);
@@ -10576,9 +10541,9 @@ main().catch(console.error);
     assert.ok(cpp.includes("bbl::register_scene_with_shadow_support("), cpp);
     const records = (casters: string) =>
         JSON.stringify(
-            lowerIrSource(source(casters), {
+            compileIrSource(source(casters), {
                 fileName: "spot-shadow.ts",
-            }).parts.records([]),
+            }).manifest,
         );
     assert.match(
         records("setShadowTaskCasterMeshes(light.shadowGenerator, [box]);"),
@@ -10604,12 +10569,12 @@ main().catch(console.error);
             "registerSceneWithShadowSupport,",
             "onBeforeRender, registerSceneWithShadowSupport,",
         );
-    const dynamic = lowerIrSource(
+    const dynamic = compileIrSource(
         perFrame(
             "const next: (typeof box)[] = []; if (Math.random() > 0.5) next.push(box);",
         ),
         { fileName: "per-frame-casters.ts" },
-    ).parts.records([]);
+    ).manifest;
     assert.match(JSON.stringify(dynamic), /"dynamicCasters":true/);
     assert.throws(
         () =>
@@ -10701,10 +10666,10 @@ main().catch(console.error);
 `;
     assert.match(
         JSON.stringify(
-            lowerIrSource(
+            compileIrSource(
                 source("for (const light of lights) addToScene(scene, light);"),
                 { fileName: "lights.ts" },
-            ).parts.records([]),
+            ).manifest,
         ),
         /"shadowGenerators":\[\{"kind":"pcf-spot","lightIndex":1,/,
     );
@@ -10990,9 +10955,9 @@ test("records a scene's tone-mapping enable write for composition", () => {
         );
     const mutable = (store: string) =>
         JSON.stringify(
-            lowerIrSource(program(store), {
+            compileIrSource(program(store), {
                 fileName: "tone-mapping.ts",
-            }).parts.records([]),
+            }).manifest,
         ).includes('"mutableToneMappingEnabled":true');
     assert.equal(
         mutable("scene.imageProcessing.toneMappingEnabled = false;"),
@@ -11001,7 +10966,7 @@ test("records a scene's tone-mapping enable write for composition", () => {
     assert.equal(mutable(""), false);
     // The curve a scene selects is the pinned record composition splices.
     const curve = JSON.stringify(
-        lowerIrSource(
+        compileIrSource(
             program(
                 "scene.imageProcessing.toneMapping = StandardToneMapping;",
             ).replace(
@@ -11009,7 +10974,7 @@ test("records a scene's tone-mapping enable write for composition", () => {
                 "registerScene, StandardToneMapping, startEngine",
             ),
             { fileName: "tone-mapping-curve.ts" },
-        ).parts.records([]),
+        ).manifest,
     );
     assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
 });
@@ -16013,9 +15978,9 @@ test("creates a geometry renderer task whose textures a render task's depth and 
     );
     assert.match(
         JSON.stringify(
-            lowerIrSource(geometryTaskProgram(), {
+            compileIrSource(geometryTaskProgram(), {
                 fileName: "geometry.ts",
-            }).parts.records([]),
+            }).manifest,
         ),
         /"geometryOutputTasks":\[\{"shaderIndex":0,"attachments":\["NORMALIZED_VIEW_DEPTH"\],"emitColor":false\}\]/,
     );

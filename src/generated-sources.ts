@@ -22,7 +22,7 @@ interface GeneratedSourceRule {
     features: readonly Feature[];
 }
 
-export const generatedSourceRules: readonly GeneratedSourceRule[] = [
+const generatedSourceRules: readonly GeneratedSourceRule[] = [
     {
         source: "upstream/src/compute_one_shot.cpp",
         features: ["compute:one-shot"],
@@ -243,6 +243,7 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
             "light:spot",
             "light:point",
             "light:rect-area",
+            "renderer:volumetric-fog",
         ],
     },
     {

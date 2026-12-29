@@ -5,8 +5,9 @@ import test from "node:test";
 import {
     type MeshoptDecoderValue,
     pinnedMeshoptDecoder,
-    pinnedMeshoptVersion,
 } from "../src/compressed-geometry.js";
+import { downloadCached } from "../src/asset-download-cache.js";
+import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
 import { MESH_LOD_LIBRARY } from "../src/lowering/mesh-lod-library.js";
 import { MESH_LOD_CORE_MODULES } from "../src/lowering/mesh-lod-records.js";
 import {
@@ -688,10 +689,17 @@ test("the native meshopt decoder is the release the pinned decoder script is bui
     const manifest = JSON.parse(readFileSync("native/vcpkg.json", "utf8")) as {
         overrides?: { name: string; version: string }[];
     };
+    const glue = await downloadCached(
+        `${pinnedLabPublicUrl()}meshopt_decoder.js`,
+    );
+    const release = /Built from meshoptimizer (\d+(?:\.\d+)+)/.exec(
+        Buffer.from(glue).toString("utf8"),
+    )?.[1];
+    assert.ok(release, "The pinned decoder names no meshoptimizer release.");
     assert.equal(
         manifest.overrides?.find(({ name }) => name === "meshoptimizer")
             ?.version,
-        await pinnedMeshoptVersion(),
+        release,
     );
 });
 

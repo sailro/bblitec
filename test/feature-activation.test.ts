@@ -12,7 +12,7 @@ import type { PinnedStandardVariantManifestEntry } from "../src/pinned-standard-
 import type { UpstreamEmitOptions } from "../src/upstream-lower.js";
 import type { Feature } from "../src/compiler/types.js";
 import { featureSources } from "../src/compiler/output-projection.js";
-import { generatedSourceRules } from "../src/generated-sources.js";
+import { reachedGeneratedSources } from "../src/generated-sources.js";
 import { featureMacrosOf } from "../src/feature-macros.js";
 import {
     renderCapabilities,
@@ -1197,11 +1197,10 @@ test("every claimed reader of a runtime feature reads it", () => {
         )
         .map((file) => readFileSync(file, "utf8"))
         .join("\n");
+    const always = reachedGeneratedSources([]).length;
     const buildReads = (name: string): boolean =>
         (featureSources[name as Feature] ?? []).length > 0 ||
-        generatedSourceRules.some((rule) =>
-            rule.features.some((feature) => feature === name),
-        ) ||
+        reachedGeneratedSources([name]).length > always ||
         cmake.includes(`"${name}"`) ||
         featureMacrosOf(name).length > 0;
     const rows = featureActivationRows(everythingOnInputs()).filter(
