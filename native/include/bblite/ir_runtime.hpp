@@ -1041,7 +1041,8 @@ struct Class {
     std::initializer_list<Accessor> accessors;
     ConstructThunk construct;
     std::initializer_list<Method> statics;
-    std::initializer_list<std::string_view> unrepresented{};
+    std::initializer_list<std::string_view> unrepresented =
+        std::initializer_list<std::string_view>();
     /** Cached root shape for `Shape::root(this)`, populated lock-free after first use. */
     mutable std::atomic<const Shape*> root_shape{nullptr};
 };
