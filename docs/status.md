@@ -38,7 +38,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 27 | <img src="images/scenes/scene27.png" alt="Scene 27 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material Variants |
 | 28 | <img src="images/scenes/scene28.png" alt="Scene 28 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Clearcoat glTF |
 | 29 | <img src="images/scenes/scene29.png" alt="Scene 29 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Sheen Cloth glTF |
-| 30 | <img src="images/scenes/scene30.png" alt="Scene 30 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Volume Testing |
+| 30 | <img src="images/scenes/scene30.png" alt="Scene 30 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Volume Testing |
 | 31 | <img src="images/scenes/scene31.png" alt="Scene 31 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Emissive Strength |
 | 32 | <img src="images/scenes/scene32.png" alt="Scene 32 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Unlit glTF |
 | 33 | <img src="images/scenes/scene33.png" alt="Scene 33 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Punctual Lights |
@@ -74,7 +74,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 63 | <img src="images/scenes/scene63.png" alt="Scene 63 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Directional Light |
 | 64 | <img src="images/scenes/scene64.png" alt="Scene 64 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Morph Targets |
 | 65 | <img src="images/scenes/scene65.png" alt="Scene 65 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Material Shadow Receiver |
-| 66 | <img src="images/scenes/scene66.png" alt="Scene 66 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | NME Full Playground |
+| 66 | <img src="images/scenes/scene66.png" alt="Scene 66 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Full Playground |
 | 67 | <img src="images/scenes/scene67.png" alt="Scene 67 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Core |
 | 68 | <img src="images/scenes/scene68.png" alt="Scene 68 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Clearcoat |
 | 69 | <img src="images/scenes/scene69.png" alt="Scene 69 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Sheen |
@@ -385,7 +385,7 @@ Repository fixtures against pinned Babylon Lite.
 | geometry-velocity | <img src="images/scenes/regression-geometry-velocity.png" alt="Geometry velocity rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Geometry Velocity |
 | geometry-velocity-standard | <img src="images/scenes/regression-geometry-velocity-standard.png" alt="Standard geometry velocity rendering" width="160"> | pixel‑perfect | pixel‑perfect | Standard Geometry Velocity |
 | geometry-velocity-preload | <img src="images/scenes/regression-geometry-velocity-preload.png" alt="Geometry velocity preload rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geometry Velocity Preload |
-| mesh-opacity-transmission | <img src="images/scenes/regression-mesh-opacity-transmission.png" alt="Mesh opacity with transmission rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity with Transmission |
+| mesh-opacity-transmission | <img src="images/scenes/regression-mesh-opacity-transmission.png" alt="Mesh opacity with transmission rendering" width="160"> | pixel‑perfect | pixel‑perfect | Mesh Opacity with Transmission |
 | glTF-track-clamp | <img src="images/scenes/regression-track-clamp.png" alt="glTF track clamp rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Track Clamp |
 | shader-frame-graph | <img src="images/scenes/audit-shader-frame-graph.png" alt="Shader frame graph rendering" width="160"> | pixel‑perfect | pixel‑perfect | Shader Frame Graph |
 | runtime-sweep | <img src="images/scenes/regression-runtime-sweep.png" alt="Runtime sweep rendering" width="160"> | pixel‑perfect | pixel‑perfect | Runtime Sweep |
