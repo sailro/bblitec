@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace bbl;
 
@@ -37,6 +38,46 @@ int failures = 0;
         return;
     std::printf("name: %s, the pin has %s\n", actual.c_str(), expected);
     ++failures;
+}
+
+[[maybe_unused]] void fail(const char* what) {
+    std::printf("failed: %s\n", what);
+    ++failures;
+}
+
+/** One node of the pin's tree. */
+struct ExpectedNode {
+    const char* name;
+    std::size_t children;
+    bool mesh;
+    std::array<double, 16> world;
+};
+
+/** The tree under `root`, depth first, is the pin's: names, kinds, child counts, links and worlds. */
+[[maybe_unused]] void check_tree(Engine& engine, const SceneNodeHandle& root,
+                                 const std::vector<ExpectedNode>& expected) {
+    std::size_t next = 0;
+    const auto visit = [&](const auto& self, const SceneNodeHandle& node) -> void {
+        if (next >= expected.size())
+            return fail("the tree has the pin's node count");
+        const ExpectedNode& pin = expected[next++];
+        const auto* mesh = std::get_if<MeshHandle>(&node);
+        same_name(mesh
+                      ? handle_at(engine.meshes, *mesh).name
+                      : handle_at(engine.transform_nodes, std::get<TransformNodeHandle>(node)).name,
+                  pin.name);
+        if ((mesh != nullptr) != pin.mesh)
+            fail("the node is of the pin's kind");
+        same_world(world_of(engine, node), pin.world, pin.name);
+        const SceneNodeChildrenView children(engine, node);
+        if (children.size() != pin.children)
+            return fail("the node has the pin's child count");
+        for (std::size_t index = 0; index < children.size(); ++index)
+            self(self, children[index]);
+    };
+    visit(visit, root);
+    if (next != expected.size())
+        fail("the tree has the pin's node count");
 }
 
 [[maybe_unused]] SceneNodeHandle make_mesh(Engine& engine) {
@@ -78,7 +119,11 @@ template <typename Read> [[maybe_unused]] void refused(const Read& read, const c
 #include "scene-node-lanes.hpp"
 
 int main() {
-    run_script();
+    try {
+        run_script();
+    } catch (const std::exception& error) {
+        fail(error.what());
+    }
     if (failures)
         return 1;
     std::puts("scene-node-lanes-check: ok");

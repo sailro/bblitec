@@ -302,6 +302,11 @@ export function lowerHierarchyInstancePoolFactory(
             ["copyMat4", (args) => args[0]!],
             ["invertMat4", (args) => `mat4_invert(${args[0]})`],
             [
+                "collectMeshes",
+                (args) =>
+                    `collect_hierarchy_meshes(engine, ${args.join(", ")})`,
+            ],
+            [
                 "setThinInstances",
                 (args) => `set_thin_instances(engine, ${args.join(", ")})`,
             ],
@@ -311,14 +316,6 @@ export function lowerHierarchyInstancePoolFactory(
             ],
         ]),
         statement: (statement, lowerer, indent) => {
-            if (
-                ts.isExpressionStatement(statement) &&
-                context.expressionMatchesShape(
-                    statement.expression,
-                    "collectMeshes(root, meshes)",
-                )
-            )
-                return [];
             if (ts.isReturnStatement(statement)) {
                 const pool = statement.expression;
                 if (!pool || !ts.isObjectLiteralExpression(pool))
@@ -369,9 +366,7 @@ export function lowerHierarchyInstancePoolFactory(
                     ],
                     declaration.body!,
                 );
-                return [
-                    `${indent}const std::vector<MeshHandle> meshes = ${recordAt("engine.assets", "root")}.meshes;`,
-                ];
+                return [`${indent}std::vector<MeshHandle> meshes;`];
             }
             const storage = declared.initializer;
             if (

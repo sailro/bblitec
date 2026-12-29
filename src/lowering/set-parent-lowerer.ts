@@ -139,6 +139,7 @@ void store_scene_node_parent(Engine& engine, MeshHandle child, const Parent& par
     link_mesh_parent(engine, child, parent);
     MeshRecord& record = scene_node_record(engine, child);
     record.parent_world.reset();
+    record.left_import_root = true;
     record.outer_position = Vec3d{};
     record.outer_rotation = Vec3d{};
     record.outer_scaling = {1, 1, 1};

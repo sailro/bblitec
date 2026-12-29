@@ -1,5 +1,4 @@
 import { lowerSceneBeforeRenderDispatch } from "./camera-control-attachment.js";
-import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     lowerHierarchyInstanceOperations,
     lowerHierarchyInstancePoolFactory,
@@ -17,10 +16,7 @@ import {
     sceneNodeTransformsSource,
     sceneNodeTraversalSource,
 } from "./scene-node-transforms.js";
-import {
-    type PinnedBinding,
-    PinnedNumericLowerer,
-} from "./pinned-numeric-lowerer.js";
+import { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
 import { lowerAssetSceneAttachment } from "./asset-scene-attachment.js";
 import { lowerMeshMaterialSetter } from "./mesh-material-setter.js";
 import { lowerMeshGpuDisposal } from "./mesh-gpu-disposal.js";
@@ -28,6 +24,13 @@ import { lowerPbrMaterialGroups } from "./pbr-material-groups.js";
 import { recordAt } from "../compiler/record-access.js";
 import { lowerMeshGeometryAccess } from "./mesh-geometry-access.js";
 import { lowerSceneNodeRemoval } from "./scene-node-removal.js";
+import {
+    lowerAddMeshToScene,
+    lowerAddTransformNodeToScene,
+    lowerCollectMeshes,
+    lowerRemoveMeshFromScene,
+    lowerSceneNodeClones,
+} from "./scene-graph-walks.js";
 import { lowerSceneDisposalCallbacks } from "./scene-disposal.js";
 import { shaderUniformPublication } from "./shader-uniforms.js";
 import {
@@ -43,71 +46,6 @@ const fogModulePath = "src/scene/scene-ubo-extras.ts";
 const fogName = "setFog";
 const clipPlaneModulePath = fogModulePath;
 const clipPlaneName = "setClipPlane";
-
-/**
- * cloneTransformNode's recursive copy over an import that carries its node
- * hierarchy: every node, the synthetic root included, is copied under the
- * pin's clone name with its TRS and raw matrix, linked and listed in the
- * source's order, and each wrapper copy hangs under its node's copy.
- */
-function assetHierarchyCloneCpp(cloneSuffix: string): string {
-    return `
-    const TransformNodeHandle source_root_node = source.root_node;
-    const std::vector<TransformNodeHandle> source_nodes = source.nodes;
-    if (source_root_node.value != invalid_handle) {
-        std::unordered_map<std::uint32_t, TransformNodeHandle> copies;
-        const auto copy_node = [&](const TransformNodeHandle& from) {
-            // A copy, not a reference: the factory may grow the node table.
-            const TransformNodeRecord original = ${recordAt("engine.transform_nodes", "from")};
-            TransformNodeHandle made = create_transform_node(
-                engine, original.name + "${cloneSuffix}", original.position, original.rotation_quaternion,
-                original.scaling);
-            TransformNodeRecord& copy = ${recordAt("engine.transform_nodes", "made")};
-            copy.rotation = original.rotation;
-            copy.has_rotation_quaternion = original.has_rotation_quaternion;
-            if (original.local_matrix)
-                copy.local_matrix.emplace(original.local_matrix->begin(), original.local_matrix->end());
-            copy.local_matrix_locked = original.local_matrix_locked;
-            copies.emplace(from.value, made);
-            return made;
-        };
-        const auto copied = [&](const TransformNodeHandle& from) {
-            const auto found = copies.find(from.value);
-            if (found == copies.end())
-                throw std::runtime_error("Imported node hierarchy left its asset.");
-            return found->second;
-        };
-        clone.root_node = copy_node(source_root_node);
-        clone.nodes.resize(source_nodes.size());
-        for (std::size_t index = 0; index < source_nodes.size(); ++index) {
-            if (source_nodes[index].value != invalid_handle)
-                clone.nodes[index] = copy_node(source_nodes[index]);
-        }
-        std::vector<TransformNodeHandle> originals{source_root_node};
-        for (const TransformNodeHandle& node : source_nodes) {
-            if (node.value != invalid_handle) originals.push_back(node);
-        }
-        for (const TransformNodeHandle& from : originals) {
-            const TransformNodeRecord original = ${recordAt("engine.transform_nodes", "from")};
-            const TransformNodeHandle made = copied(from);
-            if (original.parent.value != invalid_handle)
-                set_transform_node_parent(engine, made, copied(original.parent));
-            for (const TransformNodeChild& child : original.children) {
-                if (const auto* mesh = std::get_if<MeshHandle>(&child))
-                    push_transform_node_child(engine, made, cloned_handle(*mesh));
-                else
-                    push_transform_node_child(
-                        engine, made, copied(std::get<TransformNodeHandle>(child)));
-            }
-        }
-        for (const MeshHandle cloned_mesh : clone.meshes) {
-            const TransformNodeHandle node =
-                ${recordAt("engine.meshes", "cloned_mesh")}.transform_parent;
-            if (node.value != invalid_handle)
-                set_mesh_transform_parent(engine, cloned_mesh, copied(node));
-        }
-    }`;
-}
 
 /** The arms of the scene core a scene reaches, each gating an emitted unit. */
 interface SceneCoreOptions {
@@ -243,60 +181,6 @@ export class SceneLowerer {
                 this.context.propertyInitializer(clearExpression, name),
                 file,
             );
-        const { declaration: addToScene } = this.context.functionDeclaration(
-            modulePath,
-            addName,
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(addToScene, "kids"),
-            "(entity as unknown as SceneNode).children",
-            "Pinned addToScene child traversal",
-        );
-        const addChildrenLoops = this.context.findNodes(
-            addToScene,
-            (node): node is ts.ForOfStatement =>
-                ts.isForOfStatement(node) &&
-                this.context.propertyPath(node.expression)?.join(".") ===
-                    "kids",
-        );
-        if (addChildrenLoops.length !== 1) {
-            this.context.contractError(
-                addToScene,
-                "Expected addToScene to walk its ordered children exactly once.",
-            );
-        }
-        const addChildrenLoop = addChildrenLoops[0]!;
-        const childParentWrites = this.context.findNodes(
-            addChildrenLoop.statement,
-            (node): node is ts.BinaryExpression =>
-                ts.isBinaryExpression(node) &&
-                node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-                this.context.propertyPath(node.left)?.join(".") ===
-                    "child.parent" &&
-                this.context.propertyPath(node.right)?.join(".") === "entity",
-        );
-        const childRecursiveAdds = this.context.findNodes(
-            addChildrenLoop.statement,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                ts.isIdentifier(node.expression) &&
-                node.expression.text === addName &&
-                node.arguments.length === 2 &&
-                this.context.propertyPath(node.arguments[0]!)?.join(".") ===
-                    "scene" &&
-                this.context.propertyPath(node.arguments[1]!)?.join(".") ===
-                    "child",
-        );
-        if (
-            childParentWrites.length !== 1 ||
-            childRecursiveAdds.length !== 1 ||
-            childParentWrites[0]!.end >= childRecursiveAdds[0]!.pos
-        ) {
-            this.context.contractError(
-                addChildrenLoop,
-                "Expected addToScene to set each child parent before recursing.",
-            );
-        }
         const { declaration: createSceneNodeCore } =
             this.context.functionDeclaration(
                 "src/scene/scene-node.ts",
@@ -338,132 +222,12 @@ export class SceneLowerer {
                 "A direct SceneNode.parent write must not mutate children.",
             );
         }
-        const transformNodeModulePath = "src/scene/transform-node.ts";
-        const { declaration: cloneTransformNode } =
-            this.context.functionDeclaration(
-                transformNodeModulePath,
-                "cloneTransformNode",
-            );
-        if (
-            !this.context.hasNode(
-                cloneTransformNode,
-                (node) =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.InKeyword &&
-                    ts.isStringLiteral(node.left) &&
-                    node.left.text === "_gpu" &&
-                    ts.isIdentifier(node.right) &&
-                    node.right.text === "src",
-            ) ||
-            !this.context.hasNode(
-                cloneTransformNode,
-                (node) =>
-                    ts.isForOfStatement(node) &&
-                    this.context.propertyPath(node.expression)?.join(".") ===
-                        "src.children",
-            ) ||
-            !this.context.hasCall(cloneTransformNode, "cloneTransformNode")
-        ) {
-            this.context.contractError(
-                cloneTransformNode,
-                "Expected cloneTransformNode to route meshes and recursively clone children.",
-            );
-        }
-        const cloneChildPushes = this.context.findNodes(
-            cloneTransformNode,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                this.context.propertyPath(node.expression)?.join(".") ===
-                    "clone.children.push",
-        );
-        if (cloneChildPushes.length !== 1) {
-            this.context.contractError(
-                cloneTransformNode,
-                "Expected cloneTransformNode to append each cloned child to the traversal list.",
-            );
-        }
-        const { declaration: cloneMeshNode } = this.context.functionDeclaration(
-            transformNodeModulePath,
-            "cloneMeshNode",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(cloneMeshNode, "meshClone"),
-            `initMeshTransform({...mesh, name: mesh.name + "_clone", children: [], _gpu: mesh._gpu, _localMatrix: undefined, _localMatrixLocked: undefined, _trsMatrix: undefined},
-        mesh.position.x, mesh.position.y, mesh.position.z, 0, 0, 0,
-        mesh.scaling.x, mesh.scaling.y, mesh.scaling.z)`,
-            "Mesh cloning starts a fresh transform state over shared geometry",
-        );
-        if (
-            !this.context.hasNode(
-                cloneMeshNode,
-                (node) =>
-                    ts.isPropertyAssignment(node) &&
-                    this.context.propertyName(node.name) === "_gpu" &&
-                    this.context.propertyPath(node.initializer)?.join(".") ===
-                        "mesh._gpu",
-            ) ||
-            !this.context.hasCall(cloneMeshNode, "retain")
-        ) {
-            this.context.contractError(
-                cloneMeshNode,
-                "Expected mesh clones to retain and share their GPU-backed resources.",
-            );
-        }
-        // The pinned clone naming: `mesh.name + "_clone"`. The suffix
-        // flows into the emitted record copy so a scene searching by name
-        // never matches a clone under the source's own name.
-        const cloneSuffixes = this.context
-            .findNodes(
-                cloneMeshNode,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-                    this.context.propertyPath(node.left)?.join(".") ===
-                        "mesh.name" &&
-                    ts.isStringLiteral(
-                        this.context.unwrapExpression(node.right),
-                    ),
-            )
-            .map(
-                (concat) =>
-                    (
-                        this.context.unwrapExpression(
-                            concat.right,
-                        ) as ts.StringLiteral
-                    ).text,
-            );
-        if (cloneSuffixes.length !== 1) {
-            this.context.contractError(
-                cloneMeshNode,
-                "Expected one pinned clone-name suffix.",
-            );
-        }
-        const cloneSuffix = cloneSuffixes[0]!;
         // A scene that writes SceneNode transforms loads glTF assets with
         // their node hierarchy, which the root edit, setParent and cloning
         // then address.
         const nodeHierarchy =
             options.sceneNodeTransforms === true &&
             options.transformNodes === true;
-        for (const property of ["entities", "_gpu", "material", "lightType"]) {
-            if (
-                !this.context.hasNode(
-                    addToScene,
-                    (node) =>
-                        ts.isBinaryExpression(node) &&
-                        node.operatorToken.kind === ts.SyntaxKind.InKeyword &&
-                        ts.isStringLiteral(node.left) &&
-                        node.left.text === property &&
-                        ts.isIdentifier(node.right) &&
-                        node.right.text === "entity",
-                )
-            ) {
-                this.context.contractError(
-                    addToScene,
-                    `Expected '${property}' entity routing.`,
-                );
-            }
-        }
         const { declaration: onBeforeRender } =
             this.context.functionDeclaration(modulePath, beforeName);
         if (
@@ -755,71 +519,6 @@ export class SceneLowerer {
         const geometryAccessSource = this.geometryAccessSource(options);
         const fogSource = this.fogSource(options);
         const clipPlaneSource = this.clipPlaneSource(options);
-        // The emitted removal is the pinned mesh arm — removeFromScene
-        // dispatches a mesh to removeMeshFromScene, whose scene-list
-        // splice plus mutation mark is what the native erase and
-        // membership bump mirror. Anchored on the splice pair itself
-        // rather than only on the dispatcher's existence, so a
-        // restructured mesh arm refuses generation instead of leaving the
-        // native erase mirroring a branch the pin no longer has.
-        this.context.functionDeclaration(
-            "src/scene/scene-remove.ts",
-            "removeFromScene",
-        );
-        const { declaration: meshRemoval } = this.context.functionDeclaration(
-            "src/scene/scene-remove.ts",
-            "removeMeshFromScene",
-        );
-        this.context.expectShapeCount(
-            meshRemoval,
-            "o.splice(oi, 1)",
-            "Retired material group output removal",
-        );
-        const meshSplices = this.context.findNodes(
-            meshRemoval,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                this.context.propertyPath(node.expression)?.join(".") ===
-                    "scene.meshes.splice",
-        );
-        if (meshSplices.length !== 1) {
-            this.context.contractError(
-                meshRemoval,
-                "Pinned removeMeshFromScene no longer splices " +
-                    "scene.meshes exactly once.",
-            );
-        }
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(meshRemoval, "mi2"),
-            "scene.meshes.indexOf(mesh)",
-            "Pinned mesh-removal index",
-        );
-        // The task share: every task's \`_removeMesh\`, then every render
-        // task's built-entry removal. Neither drops a queued request.
-        this.context.expectShapeCount(
-            meshRemoval,
-            "task._removeMesh?.(mesh)",
-            "scene task mesh-removal hooks",
-        );
-        this.context.expectShapeCount(
-            meshRemoval,
-            "_removeMeshFromRenderTask(task, mesh)",
-            "scene render-task built-entry removal",
-        );
-        // The shared renderTaskRemovalHeader checks the delegated removal
-        // and its removed-generation publication for both callers.
-        if (
-            this.context.hasNode(
-                meshRemoval,
-                (node) =>
-                    ts.isPropertyAccessExpression(node) &&
-                    node.name.text === "_pendingMeshes",
-            )
-        )
-            this.context.contractError(
-                meshRemoval,
-                "Scene mesh removal now drops queued task requests.",
-            );
         // A manager created with this engine owns animation time for the
         // groups attached to it, and a scene it drives has no other way to
         // reach them: the measured seek walks the scene's seekers, so a
@@ -838,9 +537,9 @@ export class SceneLowerer {
             modulePath,
             symbolName: `${createName},${addName},cloneTransformNode,removeFromScene,${beforeName},${disposeName},${registerName}${options.fog ? `,${fogName}` : ""}${options.clipPlane ? `,${clipPlaneName}` : ""}`,
             header: "",
-            source: `// ${this.context.provenance(modulePath, `${createName}, ${addName}, ${beforeName}, ${registerName}`, `${disposeModule}#${disposeName}, ${transformNodeModulePath}#cloneTransformNode, cloneMeshNode`)}
+            source: `// ${this.context.provenance(modulePath, `${createName}, ${addName}, ${beforeName}, ${registerName}`, `${disposeModule}#${disposeName}, src/scene/transform-node.ts#cloneTransformNode, cloneMeshNode`)}
 #include <bblite/runtime.hpp>
-${options.geometryAccess ? "#include <bblite/mesh_cpu_streams.hpp>" : ""}
+${options.geometryAccess ? "#include <bblite/mesh_cpu_streams.hpp>\n" : ""}${options.sceneNodeTransforms ? "#include <bblite/scene_node_clone.hpp>\n" : ""}\
 #include <bblite/features/has_ui.hpp>
 #if BBLITE_HAS_UI
 #include <bblite/pal_ui.hpp>
@@ -910,12 +609,12 @@ std::uint32_t scene_material_families(const Scene& scene) {
 } // namespace
 
 ${lowerMeshMaterialSetter(this.context, options.meshOpacity === true)}
-${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetCloneSource(cloneSuffix, nodeHierarchy)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
+${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetRecordSource()}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
     require_scene_engine(scene);
 ${options.sceneTransmission ? this.rejectSharedTransmissionRetarget() : ""}    scene.transmission_enabled = true;
 }
 ${fogSource}${clipPlaneSource}${meshDirtySource}${visibilitySource}${transformNodeSource}${mirroredSource}${parentingSource}${geometryAccessSource}
-${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) : ""}
+${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) + lowerSceneNodeClones(this.context) : ""}
 } // namespace bbl
 `,
         };
@@ -1275,31 +974,13 @@ void validate_transform_node_traversal(
     active[node.value] = false;
 }
 
-void add_transform_node_children(
-    Scene& scene,
-    TransformNodeHandle node) {
-    Engine& engine = *scene.engine;
-    const TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    for (const TransformNodeChild& entry : record.children) {
-        if (const auto* mesh = std::get_if<MeshHandle>(&entry)) {
-            set_mesh_transform_parent(engine, *mesh, node);
-            add_to_scene(scene, *mesh);
-            continue;
-        }
-        const TransformNodeHandle child =
-            std::get<TransformNodeHandle>(entry);
-        set_transform_node_parent(engine, child, node);
-        add_transform_node_children(scene, child);
-    }
-}
 } // namespace
-
-// ${this.context.provenance("src/scene/scene-core.ts", "addToScene")}
+${lowerAddTransformNodeToScene(this.context)}
 void add_to_scene(Scene& scene, TransformNodeHandle node) {
     require_scene_engine(scene);
     std::vector<bool> active(scene.engine->transform_nodes.size(), false);
     validate_transform_node_traversal(*scene.engine, node, active);
-    add_transform_node_children(scene, node);
+    add_scene_node(scene, node);
 }
 `
             : "";
@@ -1484,8 +1165,11 @@ ${
     // The loader flattened the imported hierarchy nodes. Reparent every
     // rendered leaf as one operation; each leaf snapshots its own current
     // world, so their relative arrangement is preserved exactly.
+    // It is the root that moves: each keeps its place under it.
     for (const MeshHandle mesh : ${recordAt("engine.assets", "child")}.meshes) {
+        const bool left = ${recordAt("engine.meshes", "mesh")}.left_import_root;
         set_mesh_parent(engine, mesh, parent);
+        ${recordAt("engine.meshes", "mesh")}.left_import_root = left;
     }
 }
 
@@ -1512,6 +1196,7 @@ std::array<float, 16> hierarchy_instance_matrix(
 }
 
 ${lowerHierarchyInstanceOperations(this.context)}
+${lowerCollectMeshes(this.context, { parenting: options.parenting === true, nodeHierarchy: options.sceneNodeTransforms === true && options.transformNodes === true })}
 ${lowerHierarchyInstancePoolFactory(this.context)}
 } // namespace
 
@@ -1824,31 +1509,20 @@ Scene create_scene_context(Surface& surface) {
     }
 
     private meshMembershipSource(options: SceneCoreOptions): string {
-        return `void add_to_scene(Scene& scene, MeshHandle mesh) {
-    require_scene_engine(scene);
-    register_mesh_material_scene(scene, mesh);
-    scene.meshes.push_back(mesh);
-    // A mesh without a material publishes no output: its membership is what moves the plan.
-    if (!scene.state->source_material_publication || ${recordAt("scene.engine->meshes", "mesh")}.material.value == invalid_handle)
-        ++scene.render_topology_version;
-    if (!scene.state->source_material_publication) scene.material_family_mask |= material_family_bit(*scene.engine, mesh);
-${options.nodeMaterials ? "    queue_node_material_group(scene, mesh);\n" : ""}\
-${options.pbrSceneHooks ? "    queue_pbr_material_group(scene, mesh);\n" : ""}\
-${
-    options.parenting
-        ? `    // addToScene descends into the node's children, each after the
-    // pin's bare \`child.parent = entity\` write (a no-op for the parent
-    // setParent already installed).
-    for (std::size_t index = 0; index < ${recordAt("scene.engine->meshes", "mesh")}.children.size(); ++index) {
-        const MeshHandle child = ${recordAt("scene.engine->meshes", "mesh")}.children[index];
-        set_mesh_transform_parent(*scene.engine, child, mesh);
-        add_to_scene(scene, child);
-    }
-`
-        : ""
-}\
-}
-
+        // `joinMaterialGroup` over the native groups. A mesh without a
+        // material publishes no output: its membership is what moves the plan.
+        const join = [
+            `if (!scene.state->source_material_publication || ${recordAt("scene.engine->meshes", "node")}.material.value == invalid_handle)`,
+            "    ++scene.render_topology_version;",
+            "if (!scene.state->source_material_publication) scene.material_family_mask |= material_family_bit(*scene.engine, node);",
+            ...(options.nodeMaterials
+                ? ["queue_node_material_group(scene, node);"]
+                : []),
+            ...(options.pbrSceneHooks
+                ? ["queue_pbr_material_group(scene, node);"]
+                : []),
+        ];
+        return `${lowerAddMeshToScene(this.context, { parenting: options.parenting === true, join })}
 // The Euler proxy's setter and the observable quaternion's: the lane written
 // becomes the record's rotation, which \`rotation_quaternion_of\` and
 // \`rotation_of\` read as either form.
@@ -1896,9 +1570,6 @@ void clear_mesh_parent(Engine& engine, MeshHandle mesh) {
 }
 } // namespace
 
-// ${this.context.provenance("src/scene/scene-remove.ts", "removeFromScene")}
-//
-// removeMeshFromScene in the pin's order, then the mesh's own children.
 // Every scene render task runs \`_removeMeshFromRenderTask\`: a refreshed
 // task drops the mesh from its tracked list and goes dirty
 // (\`task._removeMesh\`), and a recorded task drops its built entries.
@@ -1906,17 +1577,12 @@ void clear_mesh_parent(Engine& engine, MeshHandle mesh) {
 // them. A recorded explicit task already took the pin's \`autoMirror\`
 // write, so emptying it draws nothing rather than the scene. A shadow
 // generator's caster passes and the non-render tasks drop every entry of
-// the mesh. The scene list and its renderables drop it, every material
-// group and the material swap queue drop it, and its parent link clears.
-// Leaving its last scene -- or none, for a mesh never added -- disposes it
-// (\`disposeMeshGpu\`), which \`retire_mesh_record\` stands for: the
-// geometry goes with the last claim and the record's slot is offered to
-// the next mesh. Tables the pin leaves naming the mesh (a
-// physics body, an animation target, a light's include list, a shadow
-// caster array, a parent's traversal list) keep its handle, whose
-// generation tells it apart from the slot's next occupant. The
-// material-family mask stays monotonic: it gates which pipelines the
-// backend created, and a removal never invalidates one.
+// the mesh. Tables the pin leaves naming the mesh (a physics body, an
+// animation target, a light's include list, a shadow caster array, a
+// parent's traversal list) keep its handle, whose generation tells it
+// apart from the slot's next occupant. The material-family mask stays
+// monotonic: it gates which pipelines the backend created, and a removal
+// never invalidates one.
 namespace {
 /** Every scene task's share of removeMeshFromScene; whether a non-render entry went. */
 bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandle mesh) {
@@ -1935,36 +1601,7 @@ bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandle mesh)
 }
 } // namespace
 
-void remove_from_scene(Scene& scene, MeshHandle mesh) {
-    require_scene_engine(scene);
-    Engine& engine = *scene.engine;
-    // A disposed mesh whose slot another mesh took: removing it again
-    // changes nothing upstream.
-    if (!mesh_handle_current(engine, mesh)) return;
-    // Native rows also own explicit task meshes that were never scene members.
-    if (remove_mesh_from_scene_tasks(engine, scene, mesh)) ++engine.draw_list_epoch;
-    const auto listed = std::find(scene.meshes.begin(), scene.meshes.end(), mesh);
-    if (listed != scene.meshes.end()) {
-        scene.meshes.erase(listed);
-        ++scene.render_topology_version;
-    }
-    std::erase_if(scene.state->material_outputs, [mesh](const auto& output) { return output->mesh == mesh; });
-${options.nodeMaterials ? "    for (const auto& group : scene.state->node_material_groups) erase_first_mesh(group->meshes, mesh);\n" : ""}\
-    if (scene.state->source_material_groups) {
-        for (const auto& [builder, group] : *scene.state->source_material_groups) {
-            if (group) {
-                erase_first_mesh(group->meshes, mesh);
-                std::erase_if(group->outputs, [mesh](const auto& output) { return output->mesh == mesh; });
-            }
-        }
-    }
-    erase_first_mesh(scene.state->pbr_material_swap_queue, mesh);
-    clear_mesh_parent(engine, mesh);
-    if (unregister_mesh_material_scene(scene, mesh)) retire_mesh_record(engine, mesh${options.thinBindings ? ", dispose_thin_instance_gpu" : ""});
-    // removeChildren: a copy, since each removal may edit the list.
-    const std::vector<MeshHandle> children = ${recordAt("engine.meshes", "mesh")}.children;
-    for (const MeshHandle child : children) remove_from_scene(scene, child);
-}
+${lowerRemoveMeshFromScene(this.context, { nodeMaterials: options.nodeMaterials === true, thinBindings: options.thinBindings === true })}
 ${options.meshGpuDisposal ? lowerMeshGpuDisposal(this.context, options.thinBindings ?? false) : ""}
 
 // Light removal is a topology mutation rather than a light-record disposal:
@@ -2015,151 +1652,14 @@ namespace {
 `;
     }
 
-    /**
-     * What cloneMeshNode does to every mesh it copies: its refusal of a
-     * disposed one, the `{ ...mesh }` spread under the clone's name, and the
-     * `retain` of each shared resource, whose native owner counts are the
-     * geometry's and the thin-instance pool's.
-     */
-    private meshRecordCloneSource(cloneSuffix: string): string {
-        const { file, declaration } = this.context.functionDeclaration(
-            "src/scene/transform-node.ts",
-            "cloneMeshNode",
-        );
-        const refusals = declaration.body!.statements.filter(
-            (statement) =>
-                ts.isIfStatement(statement) &&
-                this.context.expressionMatchesShape(
-                    statement.expression,
-                    "mesh._disposed",
-                ),
-        );
-        if (refusals.length !== 1)
-            this.context.contractError(
-                declaration,
-                "Expected cloneMeshNode to refuse a disposed mesh once.",
-            );
-        return `MeshRecord mesh_record_clone(Engine& engine, MeshHandle mesh) {
-    MeshRecord record = ${recordAt("engine.meshes", "mesh")};
-${lowerPinnedBody(file, refusals, {
-    bindings: new Map<string, PinnedBinding>([
-        ["mesh._disposed", { cpp: "record.retired", type: "bool" }],
-        ["mesh.name", { cpp: "record.name", type: "string" }],
-    ]),
-    calls: new Map(),
-})}
-    if (record.geometry < engine.geometries.size()) {
-        ++engine.geometries[record.geometry].owners;
-    }
-    if (record.thin_instances) retain_thin_instance_pool(record.thin_instances);
-    record.name += "${cloneSuffix}";
-    return record;
-}
-`;
-    }
-
-    private assetCloneSource(
-        cloneSuffix: string,
-        nodeHierarchy: boolean,
-    ): string {
+    private assetRecordSource(): string {
         return `AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {
     if (asset >= engine.assets.size()) {
         throw std::runtime_error("Invalid asset handle.");
     }
     return engine.assets[asset];
 }
-
-${this.meshRecordCloneSource(cloneSuffix)}
 }  // namespace
-
-/**
- * src/scene/transform-node.ts cloneTransformNode/cloneMeshNode over the
- * imported synthetic root. The clone is an AssetRecord of distinct mesh
- * wrappers sharing the source geometry/material state -- and, for an import
- * that carries its node hierarchy, copies of every node with each wrapper
- * under its node's copy -- without the container's animation groups, tick,
- * camera, lights or scene setup. The source runtime callback mirrors the
- * retained skeleton resource by registering each skinned wrapper against
- * the same pose evaluator.
- */
-AssetHandle clone_asset_root(Engine& engine, AssetHandle asset) {
-    const AssetRecord& source = asset_record(engine, asset.value);
-    if (!source.lights.empty() || source.has_camera) {
-        throw std::runtime_error(
-            "Cloning an imported root with light or camera descendants is not supported.");
-    }
-    const std::vector<MeshHandle> source_meshes = source.meshes;
-    const auto clone_animation = source.clone_mesh_animation;
-    AssetRecord clone;
-    clone.has_synthetic_root = source.has_synthetic_root;
-    clone.source_mesh_walks = source.source_mesh_walks;
-    clone.root_position = source.root_position;
-    clone.root_rotation = source.root_rotation;
-    clone.root_scaling = source.root_scaling;
-    clone.root_rotation_quaternion = source.root_rotation_quaternion;
-    clone.root_quaternion_version = source.root_quaternion_version;
-    clone.root_synced_quaternion_version = source.root_synced_quaternion_version;
-    clone.clone_mesh_animation = clone_animation;
-    clone.meshes.reserve(source_meshes.size());
-    for (const MeshHandle source_mesh : source_meshes) {
-        const MeshHandle cloned_mesh = store_mesh_record(
-            engine, mesh_record_clone(engine, source_mesh));
-        clone.meshes.push_back(cloned_mesh);
-        if (clone_animation) {
-            clone_animation(source_mesh, cloned_mesh);
-        }
-    }
-    // Mesh links among the source's records map to the clone's copies.
-    const auto cloned_handle = [&](MeshHandle source_mesh) {
-        const auto found = std::find(source_meshes.begin(), source_meshes.end(), source_mesh);
-        return found == source_meshes.end()
-            ? source_mesh
-            : clone.meshes[static_cast<std::size_t>(found - source_meshes.begin())];
-    };
-    for (const MeshHandle cloned_mesh : clone.meshes) {
-        MeshRecord& record = ${recordAt("engine.meshes", "cloned_mesh")};
-        record.parent = cloned_handle(record.parent);
-        for (MeshHandle& child : record.children) child = cloned_handle(child);
-        for (MeshHandle& child : record.parented_meshes) child = cloned_handle(child);
-    }${nodeHierarchy ? assetHierarchyCloneCpp(cloneSuffix) : ""}
-    const AssetHandle cloned_asset{
-        static_cast<std::uint32_t>(engine.assets.size())};
-    engine.assets.push_back(std::move(clone));
-    return cloned_asset;
-}
-
-/**
- * src/scene/transform-node.ts cloneMeshNode, reached through
- * cloneTransformNode's own \`"_gpu" in src\` arm when the cloned node is a
- * mesh rather than an imported root. The record copy is the pin's
- * \`{ ...mesh }\` spread: position, rotation quaternion, scaling, material
- * and every GPU-backed reference travel with it. The clone starts with
- * no children of its own, exactly as the pin's \`children: []\` does.
- */
-MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
-    if (!${recordAt("engine.meshes", "mesh")}.children.empty()) {
-        throw std::runtime_error(
-            "Mesh '" + ${recordAt("engine.meshes", "mesh")}.name +
-            "' has children; the pin clones a node's children recursively "
-            "and no reached scene clones a parented mesh.");
-    }
-    MeshRecord record = mesh_record_clone(engine, mesh);
-    // The pin's clone starts a fresh world state with no parent: it keeps
-    // the imported mesh's local lanes, its own TRS and its spread fields
-    // (the winding mark, the authored sign) but leaves the node hierarchy,
-    // root mirror included.
-    record.parent_world.reset();
-    record.parent = {};
-    record.transform_parent = {};
-    record.light_parent = {};
-    clear_mesh_world_matrix_provider(record);
-    record.outer_position = {};
-    record.outer_rotation = {};
-    record.outer_scaling = {1, 1, 1};
-    record.outer_has_rotation_quaternion = false;
-    record.parented_meshes.clear();
-    return store_mesh_record(engine, std::move(record));
-}
 
 `;
     }
@@ -2169,14 +1669,16 @@ MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
         lightChildren: boolean,
     ): string {
         return `${assetRootTransformSource(this.context, nodeHierarchy, lightChildren)}
-void add_asset_meshes(Scene& scene, const AssetRecord& record) {
-    if (record.source_mesh_walks && record.source_mesh_walks->scene) {
-        for (const auto index : *record.source_mesh_walks->scene) {
-            add_to_scene(scene, record.meshes.at(index));
+void add_asset_meshes(Scene& scene, const AssetRecord& record) {${
+            nodeHierarchy
+                ? `
+    if (record.root_node.value != invalid_handle) {
+        add_to_scene(scene, record.root_node);
+        return;
+    }`
+                : ""
         }
-    } else {
-        for (const MeshHandle mesh : record.meshes) add_to_scene(scene, mesh);
-    }
+    for (const MeshHandle mesh : flattened_root_meshes(*scene.engine, record)) add_to_scene(scene, mesh);
 }
 
 void add_to_scene(Scene& scene, AssetHandle asset) {

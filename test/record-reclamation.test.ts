@@ -132,12 +132,14 @@ test(
         const functions = [
             "void require_scene_engine(",
             "std::uint32_t material_family_bit(",
+            "void add_scene_node(Scene& scene, MeshHandle",
             "void add_to_scene(Scene& scene, MeshHandle",
             "void mark_mesh_dirty(",
             "void erase_first_mesh(",
             "void clear_mesh_parent(",
             "bool remove_mesh_from_scene_tasks(",
-            "MeshRecord mesh_record_clone(",
+            "void remove_mesh_from_scene(",
+            "void remove_mesh_children(",
             "void remove_from_scene(Scene& scene, MeshHandle",
         ];
         runCheck(
@@ -193,8 +195,8 @@ int main() {
     assert(bbl::handle_at(engine.meshes, parent).retired);
     assert(bbl::handle_at(engine.meshes, follower).parent == parent);
     assert(engine.free_mesh_slots.size() == 1 && engine.free_mesh_slots[0] == child.value);
-    // A disposed mesh enters no scene and gives no clone: the pin's own
-    // refusals, before either touches the scene or an owner count.
+    // A disposed mesh enters no scene: the pin's own refusal, before it
+    // touches the scene.
     const auto refusal = [](auto&& action) -> std::string {
         try { action(); } catch (const std::runtime_error& error) { return error.what(); }
         return {};
@@ -202,8 +204,6 @@ int main() {
     bbl::handle_at(engine.meshes, parent).name = "gone";
     assert(refusal([&] { bbl::add_to_scene(scene, parent); }) == "#916");
     assert(scene.meshes.size() == 1);
-    assert(refusal([&] { (void)bbl::mesh_record_clone(engine, parent); }) ==
-           "Mesh \\"gone\\" cannot be cloned: it was disposed when it left its last scene.");
     bbl::remove_from_scene(scene, follower);
     assert(engine.free_mesh_slots.size() == 3);
     std::puts("mesh-removal-pruning: ok");

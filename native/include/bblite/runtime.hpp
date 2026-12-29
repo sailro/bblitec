@@ -3865,6 +3865,11 @@ struct MeshRecord {
     /** Whether the program set this imported mesh's parent link (`set_scene_node_parent`). */
     bool import_linked = false;
     /**
+     * Whether setParent moved this mesh out of the tree of the flattened
+     * import that loaded it (`flattened_root_meshes`).
+     */
+    bool left_import_root = false;
+    /**
      * A `parent` naming no record of this port: the pin's
      * IWorldMatrixProvider, any object with `worldMatrix` and
      * `worldMatrixVersion`. Both read through the program's own property
@@ -5153,9 +5158,9 @@ struct AssetRecord {
     std::function<void(std::size_t, double, bool)> animation_tick_group;
     js::Callback<void(double)> before_render_hook;
     /**
-     * Registers a cloned mesh with the source asset's animation runtime.
-     * Babylon Lite clones retain the same skeleton/morph resources, so a
-     * hierarchy clone continues to receive the original controller's pose.
+     * Registers a cloned mesh with this asset's animation runtime, where
+     * its source has a binding there: the pin's clones retain the same
+     * skeleton and morph resources, which the controller keeps posing.
      */
     std::function<void(MeshHandle, MeshHandle)> clone_mesh_animation;
     js::Callback<void(Scene&)> scene_setup;
@@ -8262,6 +8267,29 @@ inline std::vector<MeshHandle> asset_mesh_walk(const Engine& engine, AssetHandle
     result.reserve(indices.size());
     for (const auto index : indices)
         result.push_back(record.meshes.at(index));
+    return result;
+}
+
+/**
+ * The meshes a flattened import's root lists, in its tree's order: every
+ * loaded one but those setParent moved out of its tree.
+ */
+inline std::vector<MeshHandle> flattened_root_meshes(const Engine& engine,
+                                                     const AssetRecord& record) {
+    std::vector<MeshHandle> result;
+    result.reserve(record.meshes.size());
+    const auto list = [&](MeshHandle mesh) {
+        const MeshRecord* current = handle_find(engine.meshes, mesh);
+        if (!current || !current->left_import_root)
+            result.push_back(mesh);
+    };
+    if (record.source_mesh_walks && record.source_mesh_walks->scene) {
+        for (const std::size_t index : *record.source_mesh_walks->scene)
+            list(record.meshes.at(index));
+    } else {
+        for (const MeshHandle mesh : record.meshes)
+            list(mesh);
+    }
     return result;
 }
 
@@ -11856,8 +11884,6 @@ void add_to_scene(Scene& scene, LightHandle light);
 void add_to_scene(Scene& scene, AssetHandle asset);
 void add_to_scene(Scene& scene, const SceneNodeHandle& node);
 void add_asset_entities(Scene& scene, AssetHandle asset);
-AssetHandle clone_asset_root(Engine& engine, AssetHandle asset);
-MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh);
 SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node);
 
 inline AssetHandle cloned_asset_container(const SceneNodeHandle& node) {

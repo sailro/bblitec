@@ -483,15 +483,13 @@ ${
         : ""
 }
         }
-        asset.clone_mesh_animation=[animation_runtime,&engine](MeshHandle source,MeshHandle clone) {
+${
+    options.nodeTransforms
+        ? `        // A clone of a posed mesh names its skeleton and morph targets.
+        asset.clone_mesh_animation=[animation_runtime](MeshHandle source,MeshHandle clone) {
             const auto found=std::find_if(animation_runtime->meshes.begin(),animation_runtime->meshes.end(),
                 [&](const auto& binding){return binding.mesh==source;});
             if(found==animation_runtime->meshes.end())return;
-            if(found->skin==std::numeric_limits<std::size_t>::max()) {
-                if(!engine.geometries.at(${recordAt("engine.meshes", "source")}.geometry).morph_positions.empty())
-                    throw std::runtime_error("Cloning an animated morph hierarchy requires shared morph weights with an independent node world.");
-                return;
-            }
             const auto source_index=static_cast<std::size_t>(found-animation_runtime->meshes.begin());
             auto binding=*found;binding.mesh=clone;
             const auto index=animation_runtime->meshes.size();
@@ -501,6 +499,8 @@ ${
             for(const auto& morph:animation_runtime->source_morphs.entries)
                 if(std::find(morph->meshes.begin(),morph->meshes.end(),source_index)!=morph->meshes.end())
                     morph->meshes.push_back(index);
-        };
+        };`
+        : ""
+}
 `;
 }

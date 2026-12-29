@@ -221,56 +221,229 @@ test(
     },
 );
 
-test(
-    "a cloned import names each of its nodes as the pin's cloneTransformNode does",
-    { skip: !tools },
-    async () => {
-        const { createSceneNode, createSceneNodeFromMatrix } =
-            await importPinnedModule<{
-                createSceneNode(this: void, name: string): Node;
-                createSceneNodeFromMatrix(
-                    this: void,
-                    name: string,
-                    matrix: readonly number[],
-                ): Node;
-            }>("scene/scene-node.js");
-        const { cloneTransformNode } = await importPinnedModule<{
-            cloneTransformNode(this: void, source: Node): Node;
-        }>("scene/transform-node.js");
-        const matrix = [2, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1];
-        const root = createSceneNode("__root__");
-        const arm = createSceneNode("arm");
-        const hand = createSceneNodeFromMatrix("hand", matrix);
-        root.children.push(arm);
-        arm.children.push(hand);
-        const clone = cloneTransformNode(root);
-        const clonedArm = clone.children[0]!;
-        const clonedHand = clonedArm.children[0]!;
-        runScripts(
-            "clone-names",
-            `    Engine engine;
-    const TransformNodeHandle root = std::get<TransformNodeHandle>(make_node(engine));
-    const TransformNodeHandle arm = std::get<TransformNodeHandle>(make_node(engine));
-    const TransformNodeHandle hand = std::get<TransformNodeHandle>(make_node(engine));
-    handle_at(engine.transform_nodes, root).name = "__root__";
-    handle_at(engine.transform_nodes, arm).name = "arm";
-    handle_at(engine.transform_nodes, hand).name = "hand";
-    handle_at(engine.transform_nodes, hand).local_matrix = js::F32Array{${matrix.map(floatLiteral).join(", ")}};
+/** The pin's nodes the clone and scene walks run over. */
+async function pinnedGraph() {
+    const { createSceneNode, createSceneNodeFromMatrix } =
+        await importPinnedModule<{
+            createSceneNode(this: void, name: string, ...lanes: number[]): Node;
+            createSceneNodeFromMatrix(
+                this: void,
+                name: string,
+                matrix: readonly number[],
+            ): Node;
+        }>("scene/scene-node.js");
+    const { initMeshTransform } = await importPinnedModule<{
+        initMeshTransform(this: void, fields: object, ...lanes: number[]): Node;
+    }>("mesh/mesh.js");
+    const { cloneTransformNode } = await importPinnedModule<{
+        cloneTransformNode(this: void, source: Node): Node;
+    }>("scene/transform-node.js");
+    return {
+        createSceneNode,
+        createSceneNodeFromMatrix,
+        cloneTransformNode,
+        mesh: (name: string, ...lanes: number[]): Node =>
+            initMeshTransform({ name, children: [], _gpu: {} }, ...lanes),
+    };
+}
+
+const cppNumbers = (values: ArrayLike<number>): string =>
+    Array.from(values, doubleLiteral).join(", ");
+
+/** `check_tree` over what the pin's tree holds, depth first. */
+function sameTree(cppRoot: string, node: Node): string {
+    const expected: string[] = [];
+    const visit = (current: Node): void => {
+        expected.push(
+            `{${JSON.stringify(current.name)}, ${current.children.length}u, ${"_gpu" in current}, {${cppNumbers(current.worldMatrix)}}}`,
+        );
+        current.children.forEach(visit);
+    };
+    visit(node);
+    return `check_tree(engine, ${cppRoot}, {${expected.join(",\n        ")}});`;
+}
+
+const SHEAR = [2, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1];
+
+/** An import's root over a node, a raw-matrix node and a mesh with a child mesh of its own. */
+async function pinnedImport() {
+    const pin = await pinnedGraph();
+    const root = pin.createSceneNode("__root__", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    const arm = pin.createSceneNode("arm", 1, 2, 3, 0, 0.6, 0, 0.8, 2, 2, 2);
+    const hand = pin.createSceneNodeFromMatrix("hand", SHEAR);
+    const body = pin.mesh("body", 4, 5, 6, 0, 0, 0, 1, 1, 1);
+    const badge = pin.mesh("badge", 0, 1, 0, 0, 0, 0, 3, 1, 1);
+    for (const [parent, child] of [
+        [root, arm],
+        [arm, hand],
+        [hand, body],
+        [body, badge],
+    ] as const) {
+        parent.children.push(child);
+        child.parent = parent;
+    }
+    return { ...pin, root, arm, hand, body, badge };
+}
+const nativeImport = `    Engine engine;
+    const TransformNodeHandle root = create_transform_node(engine, "__root__", {}, {0, 0, 0, 1}, {-1, 1, 1});
+    const TransformNodeHandle arm = create_transform_node(engine, "arm", {1, 2, 3}, {0, 0.6f, 0, 0.8f}, {2, 2, 2});
+    const TransformNodeHandle hand = create_transform_node(engine, "hand", {}, {0, 0, 0, 1}, {1, 1, 1});
+    handle_at(engine.transform_nodes, hand).local_matrix = js::F32Array{${SHEAR.map(floatLiteral).join(", ")}};
     handle_at(engine.transform_nodes, hand).local_matrix_locked = true;
+    const auto mesh = [&](const char* name, Vec3d position, Vec3 scaling) {
+        MeshRecord record;
+        record.name = name;
+        record.position = position;
+        record.scaling = scaling;
+        record.geometry = store_geometry_record(engine, ModelGeometry{});
+        return store_mesh_record(engine, std::move(record));
+    };
+    const MeshHandle body = mesh("body", {4, 5, 6}, {1, 1, 1});
+    const MeshHandle badge = mesh("badge", {0, 1, 0}, {3, 1, 1});
     set_transform_node_parent(engine, arm, root);
     push_transform_node_child(engine, root, arm);
     set_transform_node_parent(engine, hand, arm);
     push_transform_node_child(engine, arm, hand);
-    AssetRecord imported;
-    imported.root_node = root;
-    imported.nodes = {arm, hand};
-    engine.assets.push_back(std::move(imported));
-    const AssetHandle clone = clone_asset_root(engine, AssetHandle{0});
-    const AssetRecord& copy = handle_at(engine.assets, clone);
-    same_name(handle_at(engine.transform_nodes, copy.root_node).name, ${JSON.stringify(clone.name)});
-    same_name(handle_at(engine.transform_nodes, copy.nodes[0]).name, ${JSON.stringify(clonedArm.name)});
-    same_name(handle_at(engine.transform_nodes, copy.nodes[1]).name, ${JSON.stringify(clonedHand.name)});
-    same_world(world_of(engine, copy.nodes[1]), {${Array.from(clonedHand.worldMatrix, doubleLiteral).join(", ")}}, "cloned matrix node");`,
+    set_mesh_transform_parent(engine, body, hand);
+    push_transform_node_child(engine, hand, body);
+    set_mesh_transform_parent(engine, badge, body);
+    push_mesh_child(engine, body, badge);
+    {
+        AssetRecord imported;
+        imported.has_synthetic_root = true;
+        imported.root_node = root;
+        imported.nodes = {arm, hand};
+        imported.meshes = {body, badge};
+        engine.assets.push_back(std::move(imported));
+    }
+    const AssetHandle asset{0};
+`;
+
+test(
+    "a node, a mesh and an import clone with every node below them as the pin's cloneTransformNode does",
+    { skip: !tools },
+    async () => {
+        const pin = await pinnedImport();
+        const clones = {
+            node: pin.cloneTransformNode(pin.arm),
+            mesh: pin.cloneTransformNode(pin.body),
+            root: pin.cloneTransformNode(pin.root),
+        };
+        clones.root.position.set(10, 0, 0);
+        runScripts(
+            "clone",
+            `${nativeImport}
+    ${sameTree("clone_scene_node(engine, arm)", clones.node)}
+    const SceneNodeHandle body_clone = clone_scene_node(engine, body);
+    ${sameTree("body_clone", clones.mesh)}
+    const MeshHandle copied = std::get<MeshHandle>(body_clone);
+    if (handle_at(engine.meshes, copied).geometry != handle_at(engine.meshes, body).geometry ||
+        engine.geometries[handle_at(engine.meshes, body).geometry].owners != 3)
+        fail("the clones share the source's geometry");
+    const AssetHandle root_clone = std::get<AssetHandle>(clone_scene_node(engine, asset));
+    set_transform_node_position(engine, handle_at(engine.assets, root_clone).root_node, {10, 0, 0});
+    ${sameTree("handle_at(engine.assets, root_clone).root_node", clones.root)}
+    if (handle_at(engine.assets, root_clone).meshes.size() != 2 || handle_at(engine.assets, root_clone).nodes.size() != 2)
+        fail("the clone lists its own nodes");
+    handle_at(engine.meshes, body).name = "gone";
+    handle_at(engine.meshes, body).retired = true;
+    std::string refusal;
+    try { static_cast<void>(clone_scene_node(engine, body)); } catch (const std::runtime_error& error) { refusal = error.what(); }
+    same_name(refusal, "Mesh \\"gone\\" cannot be cloned: it was disposed when it left its last scene.");`,
+        );
+    },
+);
+
+test(
+    "adding an import whose child was reparented adds every mesh once, as the pin's walk of its nodes does",
+    { skip: !tools },
+    async () => {
+        const pin = await pinnedImport();
+        const { setParent } = await importPinnedModule<{
+            setParent(this: void, child: Node, parent: Node | null): void;
+        }>("scene/set-parent.js");
+        // The badge leaves the import, the body moves under its root node.
+        const outside = pin.createSceneNode("outside");
+        setParent(pin.badge, outside);
+        setParent(pin.body, pin.root);
+        const order: string[] = [];
+        const walk = (node: Node): void => {
+            if ("_gpu" in node) order.push(node.name);
+            node.children.forEach(walk);
+        };
+        walk(pin.root);
+        const names = (scene: string): string =>
+            `[&] { std::string names; for (const MeshHandle mesh : ${scene}) names += handle_at(engine.meshes, mesh).name + ","; return names; }()`;
+        const flat = `
+    Engine flat;
+    const auto loaded = [&](const char* name) {
+        MeshRecord record;
+        record.name = name;
+        record.parent_world = std::array<float, 16>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        return store_mesh_record(flat, std::move(record));
+    };
+    const MeshHandle first = loaded("first"), second = loaded("second"), third = loaded("third");
+    AssetRecord flattened;
+    flattened.meshes = {first, second, third};
+    flat.assets.push_back(std::move(flattened));
+    set_mesh_parent(flat, second, first);
+    set_mesh_parent(flat, third, create_transform_node(flat, "outside", {}, {0, 0, 0, 1}, {1, 1, 1}));
+    Scene flat_scene;
+    flat_scene.engine = &flat;
+    add_to_scene(flat_scene, AssetHandle{0});
+    if (flat_scene.meshes != std::vector<MeshHandle>{first, second})
+        fail("a flattened import adds the tree setParent left it");`;
+        runScripts(
+            "add-to-scene",
+            `${nativeImport}
+    set_mesh_parent(engine, badge, create_transform_node(engine, "outside", {}, {0, 0, 0, 1}, {1, 1, 1}));
+    set_mesh_parent(engine, body, root);
+    Scene scene;
+    scene.engine = &engine;
+    add_to_scene(scene, asset);
+    same_name(${names("scene.meshes")}, ${JSON.stringify(order.map((name) => `${name},`).join(""))});
+${flat}`,
+        );
+    },
+);
+
+test(
+    "a hierarchy pool instances the meshes of its import's tree, as the pin's collectMeshes lists them",
+    { skip: !tools },
+    async () => {
+        const pin = await pinnedImport();
+        const { setParent } = await importPinnedModule<{
+            setParent(this: void, child: Node, parent: Node | null): void;
+        }>("scene/set-parent.js");
+        const { createHierarchyInstancePool } = await importPinnedModule<{
+            createHierarchyInstancePool(
+                this: void,
+                root: Node,
+                capacity: number,
+            ): { meshes: Node[] };
+        }>("mesh/hierarchy-instance-pool.js");
+        for (const mesh of [pin.body, pin.badge])
+            Object.assign(mesh, { material: {} });
+        const added = Object.assign(
+            pin.mesh("added", 0, 0, 0, 0, 0, 0, 1, 1, 1),
+            {
+                material: {},
+            },
+        );
+        setParent(added, pin.arm);
+        setParent(pin.badge, pin.createSceneNode("outside"));
+        const pool = createHierarchyInstancePool(pin.root, 2);
+        runScripts(
+            "pool",
+            `${nativeImport}
+    const MeshHandle added = mesh("added", {}, {1, 1, 1});
+    set_mesh_parent(engine, added, arm);
+    set_mesh_parent(engine, badge, create_transform_node(engine, "outside", {}, {0, 0, 0, 1}, {1, 1, 1}));
+    const HierarchyInstancePoolHandle pool = create_hierarchy_instance_pool(engine, asset, 2);
+    std::string names;
+    for (const MeshHandle pooled : engine.hierarchy_instance_pools[pool.value].meshes)
+        names += handle_at(engine.meshes, pooled).name + ",";
+    same_name(names, ${JSON.stringify(pool.meshes.map(({ name }) => `${name},`).join(""))});`,
         );
     },
 );

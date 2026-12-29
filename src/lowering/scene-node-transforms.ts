@@ -203,19 +203,6 @@ bool scene_node_has_thin_instance_property(Engine& engine, const SceneNodeHandle
     return scene_node_thin_instance_pool(engine, node).has_value();
 }
 
-SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node) {
-    return std::visit([&engine](const auto& concrete) -> SceneNodeHandle {
-        using Handle = std::decay_t<decltype(concrete)>;
-        if constexpr (std::is_same_v<Handle, MeshHandle>) {
-            return clone_mesh_node(engine, concrete);
-        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
-            return clone_asset_root(engine, concrete);
-        } else {
-            throw std::runtime_error("Cloning a standalone TransformNode hierarchy is not supported.");
-        }
-    }, node);
-}
-
 void set_scene_node_parent(Engine& engine, const SceneNodeHandle& child, const SceneNodeHandle& parent) {
     // load-gltf.ts buildNodeHierarchy fills each node's children; the parent
     // link of each is addToScene's (scene-core.ts), or the program's own.
