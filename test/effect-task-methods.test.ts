@@ -6,6 +6,7 @@ import { compileIrSource } from "../src/ir/compile.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { EffectLowerer } from "../src/lowering/effect-lowerer.js";
 import { lowerFrameGraphTaskBuild } from "../src/lowering/frame-graph-task-build.js";
+import { lowerRenderTaskDisposal } from "../src/lowering/frame-graph-task-disposal.js";
 import { GeometryOutputLowerer } from "../src/lowering/geometry-output-lowerer.js";
 import { RenderTargetLowerer } from "../src/lowering/render-target-lowerer.js";
 import { lowerSceneDisposalCallbacks } from "../src/lowering/scene-disposal.js";
@@ -92,7 +93,7 @@ test("the record and dispose of a task without native ones refuse", () => {
         );
 });
 
-test("an effect task's replaced record runs at each build and its replaced dispose with the scene's", (t) => {
+test("an effect task's replaced record runs at each build and every task releases its targets with the scene", (t) => {
     const tools = optionalNativeFixtureTools(false);
     if (!tools) {
         t.skip("Native compiler unavailable");
@@ -154,6 +155,7 @@ ${[
     .join("\n")}
 ${[
     "void require_scene_engine(",
+    "void dispose_frame_task(",
     "Scene create_scene_context(Engine&",
     "void add_live_task(",
     "void unregister_scene(",
@@ -163,6 +165,7 @@ ${[
 ]
     .map((signature) => cppFunction(scene, signature))
     .join("\n")}
+${lowerRenderTaskDisposal(context)}
 ${lowerSceneDisposalCallbacks(context)}
 ${cppFunction(scene, "void dispose_scene(")}
 ${lowerFrameGraphTaskBuild(context, "(void)scene; (void)task;", { effect: true }, true)}
@@ -198,7 +201,36 @@ int main() {
     const auto dispose = bbl::effect_task_method(engine, task, true);
     int stopped = 0;
     bbl::set_effect_task_method(engine, task, true, bbl::js::Callback<void()>([&] { dispose(); ++stopped; }));
+    // Tasks of other kinds, whose own targets are sized from the effect's.
+    const auto sized = [&] {
+        bbl::RenderTargetOptions options;
+        options.scale_source = target;
+        options.width_ratio = options.height_ratio = 0.5;
+        return bbl::create_render_target(engine, options);
+    };
+    bbl::add_task(scene, bbl::create_msaa_resolve_task(engine, scene, {"resolve", target, false, {}, {}}));
+    const auto history = sized();
+    const auto kept = bbl::create_render_target(engine, {});
+    bbl::add_task(scene, bbl::create_copy_to_texture_task(
+        engine, scene, {"history", bbl::render_target_texture(target), history, {}, false, {}, true}));
+    bbl::add_task(scene, bbl::create_copy_to_texture_task(
+        engine, scene, {"shared", bbl::render_target_texture(target), kept, {}, false, {}, false}));
+    bbl::FrameTaskRecord composite;
+    composite.kind = bbl::FrameTaskKind::post_process;
+    composite.post_process.intermediates = {sized(), sized()};
+    bbl::PostProcessPassOptions pass;
+    pass.output_target = sized();
+    composite.post_process.passes = {pass};
+    bbl::add_task(scene, bbl::append_frame_task(engine, std::move(composite)));
+    bbl::RenderTaskOptions drawn;
+    drawn.name = "drawn";
+    drawn.target = sized();
+    bbl::add_task(scene, bbl::create_render_task(engine, scene, drawn));
     bbl::dispose_scene(scene);
+    for (const auto& left : engine.render_targets)
+        assert(left.retired || left.scale_source.value == bbl::invalid_handle ||
+               !bbl::handle_at(engine.render_targets, left.scale_source).retired);
+    assert(!engine.render_targets[kept.value].retired);
     assert(stopped == 1 && engine.frame_tasks[task.value].disposed && engine.render_targets[target.value].retired);
     bbl::dispose_scene(scene);
     assert(stopped == 1);

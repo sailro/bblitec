@@ -196,3 +196,113 @@ void dispose_effect_render_task(Engine& engine, TaskHandle handle) {
         : ""
 }`;
 }
+
+/** Where each task kind's pinned `dispose` releases a target its factory made or was handed over. */
+const OWNED_TARGETS: readonly {
+    readonly module: string;
+    readonly factory: string;
+    readonly releases: readonly string[];
+    /** The factory's `dispose` releases through a function of its own. */
+    readonly shared?: true;
+}[] = [
+    {
+        module: "src/frame-graph/post-process-task.ts",
+        factory: "createPostProcessTask",
+        releases: ["disposeRenderTarget(task._internalTarget)"],
+    },
+    {
+        module: "src/frame-graph/copy-to-texture-task.ts",
+        factory: "createCopyToTextureTask",
+        releases: ["disposeRenderTarget(task.targetTexture)"],
+    },
+    {
+        module: "src/frame-graph/msaa-resolve-task.ts",
+        factory: "createMsaaResolveTask",
+        releases: [
+            "disposeRenderTarget(outputTexture)",
+            "disposeRenderTarget(depthTexture)",
+        ],
+    },
+    {
+        module: "src/post-process/screen-space-reflections.ts",
+        factory: "createScreenSpaceReflectionTask",
+        releases: ["disposeRenderTarget(output)"],
+        shared: true,
+    },
+    {
+        module: "src/post-process/screen-space-reflection-composite.ts",
+        factory: "createScreenSpaceReflectionCompositeTask",
+        releases: ["disposeRenderTarget(output)"],
+        shared: true,
+    },
+    {
+        module: "src/post-process/screen-space-contact-shadows.ts",
+        factory: "createScreenSpaceContactShadowsPostProcessTask",
+        releases: ["composite?.dispose()", "disposeRenderTarget(raw)"],
+    },
+    {
+        module: "src/post-process/screen-space-global-illumination.ts",
+        factory: "createScreenSpaceGlobalIlluminationPostProcessTask",
+        releases: ["composite?.dispose()", "disposeRenderTarget(raw)"],
+    },
+    {
+        module: "src/post-process/screen-space-ambient-occlusion.ts",
+        factory: "createScreenSpaceAmbientOcclusionPostProcessTask",
+        releases: ["composite?.dispose()", "disposeRenderTarget(target)"],
+    },
+    {
+        module: "src/post-process/screen-space-temporal.ts",
+        factory: "createScreenSpaceTemporalOwner",
+        releases: [
+            "disposeRenderTarget(stable)",
+            "disposeRenderTarget(history)",
+        ],
+    },
+];
+
+/**
+ * `Task.dispose()` as the frame graph calls it, for a task of any kind: the
+ * targets its factory made are released, so none outlives the target it is
+ * sized from. The other kinds make no target of their own: what a backend
+ * built for one is the backend's to release.
+ */
+export function lowerFrameTaskDisposal(context: LoweringContext): string {
+    for (const { module, factory, releases, shared } of OWNED_TARGETS) {
+        const dispose = context.propertyFunction(module, factory, "dispose", {
+            unique: true,
+        }).declaration;
+        for (const release of releases)
+            context.expectShapeCount(
+                // A release function its `dispose` calls sits beside it.
+                shared
+                    ? context.functionDeclaration(module, factory).declaration
+                    : dispose,
+                release,
+                "Frame task target disposal",
+            );
+    }
+    return `// ${context.provenance("src/frame-graph/frame-graph.ts", "createFrameGraph dispose", OWNED_TARGETS.map(({ module, factory }) => `${module}#${factory}`).join(", "))}
+void dispose_frame_task(Engine& engine, TaskHandle handle) {
+    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
+    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);
+    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);
+    if (task.disposed) return;
+    task.disposed = true;
+    if (task.copy.owns_target) dispose_render_target(engine, task.copy.target);
+    // A pass its caller gave no target draws into its own.
+    for (const PostProcessPassOptions& pass : task.post_process.passes)
+        if (pass.target.value == invalid_handle) dispose_render_target(engine, pass.output_target);
+    for (const RenderTargetHandle target : task.post_process.intermediates)
+        dispose_render_target(engine, target);
+    for (const RenderTargetHandle target : task.screen_space.intermediates)
+        dispose_render_target(engine, target);
+    dispose_render_target(engine, task.screen_space.stable);
+    dispose_render_target(engine, task.screen_space.history);
+    dispose_render_target(engine, task.msaa_resolve.output_target);
+    dispose_render_target(engine, task.msaa_resolve.depth_target);
+    dispose_render_target(engine, task.ssr.output_target);
+    dispose_render_target(engine, task.ssr_composite.output_target);
+}
+
+`;
+}

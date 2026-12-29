@@ -378,6 +378,7 @@ Repository fixtures against pinned Babylon Lite.
 | member-selected-material | <img src="images/scenes/regression-member-selected-material.png" alt="Member selected material rendering" width="160"> | pixel‑perfect | pixel‑perfect | Member Selected Material |
 | uniform-discard | <img src="images/scenes/regression-uniform-discard.png" alt="Uniform discard rendering" width="160"> | pixel‑perfect | pixel‑perfect | Uniform Discard |
 | material-view | <img src="images/scenes/regression-material-view.png" alt="Material view rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material View |
+| scene-replacement | <img src="images/scenes/regression-scene-replacement.png" alt="Scene replacement rendering" width="160"> | pixel‑perfect | pixel‑perfect | Scene Replacement |
 | csm-static-cache | <img src="images/scenes/regression-csm-static-cache.png" alt="CSM static cache rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Static Cache |
 | csm-coverage | <img src="images/scenes/regression-csm-coverage.png" alt="CSM coverage refit rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Coverage Refit |
 | render-task-transmission | <img src="images/scenes/regression-render-task-transmission.png" alt="Render task transmission rendering" width="160"> | pixel‑perfect | pixel‑perfect | Render Task Transmission |

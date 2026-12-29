@@ -1640,6 +1640,8 @@ struct CopyTaskOptions {
     RenderTargetHandle resolve_target{};
     bool has_viewport = false;
     NormalizedViewport viewport{};
+    /** `ownsTargetTexture`: the task's `dispose` releases `target`. */
+    bool owns_target = false;
 };
 
 /**
@@ -1748,6 +1750,8 @@ struct PostProcessTaskOptions {
     RenderTargetHandle output_target{};
     std::vector<TaskHandle> source_tasks{};
     std::shared_ptr<TaaPostProcessState> taa{};
+    /** The targets a composite's factory created between its passes. */
+    std::vector<RenderTargetHandle> intermediates{};
 };
 
 /**
@@ -11833,6 +11837,8 @@ void set_vat_instance_storage(Engine& engine, MeshHandle mesh,
 void dispose_render_task(Engine& engine, TaskHandle task);
 /** `EffectRenderTask.dispose()`. */
 void dispose_effect_render_task(Engine& engine, TaskHandle task);
+/** `Task.dispose()` of a task of any kind. */
+void dispose_frame_task(Engine& engine, TaskHandle task);
 /** `task.record` / `task.dispose` of an effect task: its replacement, else the pin's own. */
 js::Callback<void()> effect_task_method(Engine& engine, TaskHandle task, bool dispose);
 /** `task.record = method` / `task.dispose = method`. */

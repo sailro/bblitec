@@ -15998,7 +15998,8 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
     const { cpp, manifest } = compileIrSource(
         geometryTaskProgram(
             `addTask(scene, createCopyToTextureTask({ name: "depth-copy", sourceTexture: geometry.geometryNormalizedViewDepthTexture!, targetTexture: color, viewport: { x: 0, y: 0, width: 0.25, height: 0.25 } }, engine, scene));
-    addTask(scene, createCopyToTextureTask({ sourceTexture: color, targetTexture: engine.scRT }, engine, scene));`,
+    addTask(scene, createCopyToTextureTask({ sourceTexture: color, targetTexture: engine.scRT }, engine, scene));
+    addTask(scene, createCopyToTextureTask({ name: "history", sourceTexture: color, targetTexture: resolved, ownsTargetTexture: true }, engine, scene));`,
         )
             .replace("createBox,", "createBox, createCopyToTextureTask,")
             .replace(
@@ -16018,6 +16019,10 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
     assert.match(
         cpp,
         /bbl::CopyTaskOptions\{"copy-task", bbl::render_target_texture\(\w+_color\), bbl::swapchain_render_target\(\w+\), bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}\}/,
+    );
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"history", [^;]*, \w+_resolved, bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}, true\}/,
     );
     assert.ok(manifest.features.includes("renderer:geometry-output"));
 });

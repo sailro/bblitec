@@ -94,6 +94,7 @@ test("registers unique generated scene targets", () => {
             "regression-runtime-options",
             "regression-engine-calls",
             "regression-material-view",
+            "regression-scene-replacement",
             "regression-no-camera-floating-origin",
             "regression-texture-region-writes",
             "regression-archive-textures",

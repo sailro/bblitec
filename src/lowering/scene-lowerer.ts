@@ -34,6 +34,7 @@ import {
     lowerFrameGraphTaskBuild,
     lowerTaskExecutionCheck,
 } from "./frame-graph-task-build.js";
+import { lowerFrameTaskDisposal } from "./frame-graph-task-disposal.js";
 import { lowerTaskRemoval } from "./frame-graph-task-removal.js";
 import { lowerDeformedVertex } from "./deformed-vertex.js";
 import { sameSource } from "../compiler/syntax.js";
@@ -1752,7 +1753,7 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
                 "Scene frame-graph disposal",
             );
         }
-        return `double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
+        return `${options.taskMethodSlots ? lowerFrameTaskDisposal(this.context) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
     return ${callbackDelta};
 }
 
@@ -1767,8 +1768,7 @@ ${
         if (!state) return;
         for (std::size_t index = 0; index < state->tasks.size(); ++index) {
             const auto handle = state->tasks[index];
-            if (handle_at(owner->frame_tasks, handle).kind == FrameTaskKind::effect)
-                dispose_effect_render_task(*owner, handle);
+            dispose_frame_task(*owner, handle);
         }
         state->tasks.clear();
     });

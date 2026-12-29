@@ -329,7 +329,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
             if (record.shadow_map)
                 return SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             for (const FrameTaskRecord& task : engine.frame_tasks) {
-                if (!frame_task_executes(task))
+                if (task.disposed || !frame_task_executes(task))
                     continue;
 #if BBLITE_HAS_EFFECT_TASK
                 if (task.kind == FrameTaskKind::effect && task.effect.clear &&
@@ -430,7 +430,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
     size_frame_graph_tasks(state, engine);
     for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
         const FrameTaskRecord& record = engine.frame_tasks[index];
-        if (record.kind != FrameTaskKind::geometry)
+        if (record.disposed || record.kind != FrameTaskKind::geometry)
             continue;
         GpuGeometryTask& task = state.geometry_tasks[index];
         record_pinned_velocity(task.velocity);

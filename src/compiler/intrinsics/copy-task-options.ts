@@ -34,8 +34,8 @@ export interface DecidedCopyTask {
 /**
  * `createCopyToTextureTask`'s descriptor: a source texture of any aspect
  * copied into a target, a resolve target or both, over a viewport; a task
- * owning its target rebuilds it at every graph build
- * (`ownsTargetTexture`).
+ * owning its target rebuilds it at every graph build and releases it when
+ * its scene is disposed (`ownsTargetTexture`).
  */
 export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
     for (const name of descriptor.names)
@@ -79,7 +79,8 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
                 `${spellings.texture("sourceTexture", "copied")}, ` +
                 `${spellings.target("targetTexture")}, ` +
                 `${spellings.target("resolveTexture")}, ` +
-                `${viewportCpp(hasViewport, spellings)}}`
+                `${viewportCpp(hasViewport, spellings)}` +
+                `${owning ? `, ${spellings.condition("ownsTargetTexture")}` : ""}}`
             );
         },
     };

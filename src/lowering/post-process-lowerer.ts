@@ -911,8 +911,12 @@ ${passes.join(",\n")},
     options.output_pass = ${composite.outputPass}u;
     options.source_tasks = std::move(inputs.source_tasks);
 ${
-    composite.taa
-        ? `    options.taa = std::make_shared<TaaPostProcessState>(
+    lines.length > 0
+        ? `    options.intermediates = {${composite.intermediates.map((_, slot) => intermediate(slot)).join(", ")}};\n`
+        : ""
+}${
+            composite.taa
+                ? `    options.taa = std::make_shared<TaaPostProcessState>(
         upstream::create_taa_post_process_state(${dvalue(composite.taa.factor)}, ${composite.taa.disableOnCameraMove}));
     upstream::initialize_taa_jitter(*options.taa, ${dvalue(composite.taa.samples)});
     FrameTaskRecord& source = ${recordAt("engine.frame_tasks", "options.source_tasks.at(0)")};
@@ -920,8 +924,8 @@ ${
         throw std::runtime_error("TAA source must retain its original render-task scene.");
     }
     if (!source.scene_uniforms) source.scene_uniforms = upstream::create_persistent_scene_uniforms();\n`
-        : ""
-}    return create_post_process_task(engine, std::move(options));
+                : ""
+        }    return create_post_process_task(engine, std::move(options));
 }`;
     }
 

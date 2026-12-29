@@ -216,7 +216,7 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
 #endif
     for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
         const FrameTaskRecord& record = engine.frame_tasks[index];
-        if (record.kind != FrameTaskKind::geometry)
+        if (record.disposed || record.kind != FrameTaskKind::geometry)
             continue;
         DawnGeometryTask& task = state.geometry_tasks[index];
         record_pinned_velocity(task.velocity);

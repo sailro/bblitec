@@ -10,14 +10,15 @@ inline std::vector<bool> canvas_resolve_targets(const Engine& engine) {
     std::vector<bool> scene_targets(engine.render_targets.size());
     std::vector<bool> resolves(engine.render_targets.size());
     for (const auto& task : engine.frame_tasks) {
-        if (task.kind != FrameTaskKind::render || !task.render.scene_stages)
+        if (task.disposed || task.kind != FrameTaskKind::render || !task.render.scene_stages)
             continue;
         scene_targets.at(task.render.target.value) = true;
         if (task.render.resolve_target.value != invalid_handle)
             resolves.at(task.render.resolve_target.value) = true;
     }
     for (const auto& task : engine.frame_tasks) {
-        if (task.kind == FrameTaskKind::copy && task.copy.resolve_target.value != invalid_handle &&
+        if (!task.disposed && task.kind == FrameTaskKind::copy &&
+            task.copy.resolve_target.value != invalid_handle &&
             task.copy.source.source == RenderTextureSource::render_target &&
             scene_targets.at(task.copy.source.target.value)) {
             resolves.at(task.copy.resolve_target.value) = true;
