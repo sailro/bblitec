@@ -109,10 +109,12 @@ import {
 } from "./fold.js";
 import { isSampleCount } from "../compiler/option-helpers.js";
 import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
+import { isSceneNodeHandle } from "./engine-dispatch.js";
 import {
     admitsUndefined,
     holdsOnly,
     presentMembers,
+    unionMembers,
 } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
@@ -7069,6 +7071,28 @@ export function containerLiteralEntity(
         engineCallName(unview(entity.value)) === "cloneTransformNode"
         ? entity.value
         : undefined;
+}
+
+/**
+ * Whether an expression is a container the program makes as an object of its
+ * own: an object literal whose `entities` are the engine's scene nodes and
+ * lights.
+ */
+export function isContainerLiteral(expression: IrExpression): boolean {
+    const literal = unview(expression);
+    if (literal.kind !== "object" && literal.kind !== "object-members")
+        return false;
+    const entities = literal.layout.fields.find(
+        ({ name }) => name === "entities",
+    );
+    const elements = entities?.type.getNumberIndexType();
+    return (
+        elements !== undefined &&
+        unionMembers(elements).every((member) => {
+            const kind = engineHandleKind(member);
+            return kind === "light" || isSceneNodeHandle(kind);
+        })
+    );
 }
 
 /**

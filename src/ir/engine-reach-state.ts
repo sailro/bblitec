@@ -608,6 +608,8 @@ export type Reached =
           readonly asset?: CompileAsset;
           /** The container among its document's (`recordGltfContainerLoad`). */
           readonly container?: number;
+          /** Whether the program made it, as an object of its own (`isContainerLiteral`). */
+          readonly made?: true;
       }
     | {
           readonly kind: "texture";

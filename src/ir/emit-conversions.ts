@@ -697,6 +697,19 @@ export function conversion(
             `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
         );
     }
+    // An AssetContainer the program built as an object of its own: unboxed,
+    // the engine's asset over it, made once (`unbox_engine<AssetHandle>`).
+    if (
+        handleOf(optionalOf(to)?.value ?? to) === "asset" &&
+        structOf(optionalOf(from)?.value ?? from) !== undefined
+    )
+        return this.convert(
+            this.convert(cpp, from, "value", node, absent, element),
+            "value",
+            to,
+            node,
+            absent,
+        );
     // A primitive or native value that may be absent: a primitive boxed
     // as its value or its absent one, unboxed from undefined or null (the
     // one it stands for); its value where narrowing proved it present;

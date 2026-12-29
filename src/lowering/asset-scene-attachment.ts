@@ -126,10 +126,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                         "addToScene(scene, e)",
                         "Container entity attachment",
                     );
-                    return [
-                        `${indent}add_asset_meshes(scene, record);`,
-                        `${indent}for (const LightHandle light : record.lights) add_to_scene(scene, light);`,
-                    ];
+                    return [`${indent}add_container_entities(scene, asset, record);`];
                 }
                 if (
                     ts.isVariableStatement(statement) &&
@@ -248,5 +245,5 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
         },
         "        ",
     );
-    return `    // ${context.provenance(module, "addToScene")}\n    [&] {\n${body}\n    }();`;
+    return `    if (record.program) record.program->read(*scene.engine, asset);\n    // ${context.provenance(module, "addToScene")}\n    [&] {\n${body}\n    }();`;
 }

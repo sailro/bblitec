@@ -171,6 +171,7 @@ import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
     constructorField,
     containerLiteralEntity,
+    isContainerLiteral,
     engineCallName,
     engineConstantName,
     generationValue,
@@ -3565,8 +3566,10 @@ export function recordMapSet(
 export function entitiesList(
     state: ReachState,
     owner: Reached & { kind: "asset" },
-    read: IrExpression,
+    read: IrExpression & { kind: "property" },
 ): void {
+    // Read off the program's own object, not off a container's handle.
+    if (owner.made && engineHandleKind(read.object.type) !== "asset") return;
     const owners = state.entitiesOwners.get(read.node) ?? [];
     if (!owners.includes(owner)) owners.push(owner);
     state.entitiesOwners.set(read.node, owners);
@@ -3586,17 +3589,21 @@ export function entitiesList(
         });
         return;
     }
-    if (owner.asset?.kind !== "gltf" && owner.asset?.kind !== "babylon")
+    if (
+        !owner.made &&
+        owner.asset?.kind !== "gltf" &&
+        owner.asset?.kind !== "babylon"
+    )
         refuse(read.node, ENTITIES_LIST_REFUSALS.container);
     const lights =
-        owner.asset?.kind === "babylon" ||
+        owner.asset?.kind !== "gltf" ||
         gltfEntitiesSoleRoot(state.gltf, read.node, owner.asset) !== true;
-    if (!followedEntitiesRead(state, read, lights))
+    if (!owner.made && !followedEntitiesRead(state, read, lights))
         refuse(
             read.node,
             "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
         );
-    reachFeature(state, "scene:node-hierarchy", read.node);
+    if (!owner.made) reachFeature(state, "scene:node-hierarchy", read.node);
     state.storeSpellings.set(read, { kind: STORE_SPELLING_KIND.assetEntities });
 }
 
@@ -3733,9 +3740,10 @@ function runtimeChoices(
     know: (value: IrExpression) => Reached | undefined,
     seen = new Set<IrLocal>(),
 ): readonly Reached[] | undefined {
+    const read = unview(value);
+    if (isContainerLiteral(read)) return [{ kind: "asset", made: true }];
     const known = know(value);
     if (known) return [known];
-    const read = unview(value);
     const each = (
         values: readonly IrExpression[],
         within = seen,

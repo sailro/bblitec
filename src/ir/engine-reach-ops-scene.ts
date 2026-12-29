@@ -256,6 +256,8 @@ import {
     UNKNOWN_AT_GENERATION,
     unview,
     vectorLanes,
+    heldValue,
+    isContainerLiteral,
 } from "./engine.js";
 import type { IrExpression, IrLocal } from "./model.js";
 import {
@@ -263,6 +265,7 @@ import {
     recordAnimationTargetCpp,
 } from "./record-animation.js";
 import { refuse } from "./refusal.js";
+import { engineHandleKind } from "./storage-types.js";
 import { walkFunction } from "./walk.js";
 
 /**
@@ -3965,6 +3968,17 @@ export function operation(
         case "removeFromScene": {
             const [scene, resource] = args;
             const removed = argument(call, 1);
+            // A container the program makes is a record to the reach, its
+            // type an asset's or its own.
+            if (
+                resource?.kind === "record" &&
+                removed &&
+                (engineHandleKind(removed.type) === "asset" ||
+                    isContainerLiteral(heldValue(removed)))
+            ) {
+                reachFeature(state, SCENE_REMOVAL.nodeFeature, call.node);
+                return undefined;
+            }
             const kinds =
                 resource === undefined && removed
                     ? unionMembers(

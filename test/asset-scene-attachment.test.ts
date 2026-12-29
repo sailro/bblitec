@@ -209,7 +209,7 @@ namespace bbl {
 bool fail_mesh = false;
 void add_to_scene(Scene& scene, MeshHandle mesh) { if (fail_mesh) throw std::runtime_error("mesh"); scene.meshes.push_back(mesh); }
 void add_to_scene(Scene& scene, LightHandle light) { scene.lights.push_back(light); }
-${["void require_scene_engine(", "AssetRecord& asset_record(", "void add_asset_meshes("].map((signature) => cppFunction(sceneSource, signature)).join("\n")}
+${["void require_scene_engine(", "AssetRecord& asset_record(", "void add_container_entities("].map((signature) => cppFunction(sceneSource, signature)).join("\n")}
 ${contexts
     .map((context, variant) => {
         const emitted = cppFunction(

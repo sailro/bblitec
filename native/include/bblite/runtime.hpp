@@ -5099,8 +5099,22 @@ struct AssetMeshWalks {
 
 struct GltfAnimationRuntimeState;
 
+/**
+ * What the engine does with a container the program made as an object of its
+ * own (`ir::unbox_engine<AssetHandle>`): `read` gives its record the clear colour,
+ * the camera and the animation groups the object holds then, and the others
+ * go over its entities.
+ */
+struct ProgramContainer {
+    void (*read)(Engine&, AssetHandle);
+    void (*add)(Scene&, AssetHandle);
+    void (*remove)(Scene&, AssetHandle);
+};
+
 struct AssetRecord {
     std::vector<MeshHandle> meshes;
+    /** Set for a container of the program's, whose entities the record does not hold. */
+    const ProgramContainer* program = nullptr;
     bool has_synthetic_root = false;
     // Source traversals, separate from loader-order storage.
     // A cloned root shares the indices and maps them to its own mesh handles.

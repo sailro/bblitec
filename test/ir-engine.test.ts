@@ -21859,6 +21859,88 @@ ${body}`,
         );
 });
 
+test("a container the program makes is taken where an AssetContainer is", () => {
+    const compiled = (helpers: string, body: string): string =>
+        compileIrSource(
+            `${helpers}
+${engineProgram(
+    `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 2);
+    ${body}`,
+    {
+        imports: [
+            "addToScene",
+            "createArcRotateCamera",
+            "createBox",
+            "getContainerMeshes",
+            "loadGltf",
+            "removeFromScene",
+            "type AssetContainer",
+            "type Mesh",
+            "type SceneContext",
+        ],
+    },
+)}`,
+            { fileName: "program-container.ts" },
+        ).cpp;
+    const hide =
+        "function hide(container: AssetContainer): void { for (const mesh of getContainerMeshes(container)) mesh.visible = false; }";
+    const own =
+        "const own: AssetContainer = { entities: [first] }; own.entities.push(second);";
+    // An engine operation is given the object as the engine's asset of it.
+    const taken = /unbox_engine<bbl::AssetHandle>\(bbl::ir::box_native\(/;
+    for (const [helpers, body, spelled] of [
+        [hide, "hide({ entities: [first, second] });", taken],
+        [hide, `${own} hide(own);`, taken],
+        [
+            "function count(container: AssetContainer): number { return container.entities.length; }",
+            "console.log(count({ entities: [first, second] }));",
+            /->f0_entities/,
+        ],
+        [
+            "function add(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); }",
+            "add(scene, { entities: [first, second] });",
+            taken,
+        ],
+        [
+            "function remove(scene: SceneContext, container: AssetContainer): void { removeFromScene(scene, container); }",
+            `${own} addToScene(scene, own); remove(scene, own); removeFromScene(scene, own);`,
+            /remove_from_scene\([^;]*unbox_engine<bbl::AssetHandle>/,
+        ],
+        ["", "addToScene(scene, { entities: [first, second] });", taken],
+        ["", `${own} addToScene(scene, own);`, taken],
+        [
+            "",
+            "const own = { entities: [first] }; own.entities.push(second); addToScene(scene, own);",
+            taken,
+        ],
+        [
+            hide,
+            "hide({ entities: [first, second] }); hide(await loadGltf(engine, 'https://playground.babylonjs.com/scenes/BoomBox.glb'));",
+            /asset_container_meshes/,
+        ],
+        [
+            `interface Held { container: AssetContainer }
+function hide(held: Held): void { for (const mesh of getContainerMeshes(held.container)) mesh.visible = false; }`,
+            "hide({ container: { entities: [first, second] } });",
+            taken,
+        ],
+        [
+            "function make(a: Mesh): AssetContainer { return { entities: [a], animationGroups: [] }; }",
+            "for (const mesh of getContainerMeshes(make(first))) mesh.visible = false;",
+            /container_meshes/,
+        ],
+        // Its properties are the object's, whatever type names it.
+        [
+            "",
+            `${own} for (const entity of own.entities) console.log(entity.name); console.log(own.animationGroups?.length ?? 0);`,
+            /l\d+_own[^;]*->f0_entities/,
+        ],
+    ] as const)
+        assert.match(compiled(helpers, body), spelled, body);
+});
+
 test("a program's own thin-instance upload is ordinary code: the pool's fields and the device queue's writeBuffer", () => {
     const program = (body: string) =>
         `import { addToScene, createBox, createEngine, createSceneContext, registerScene, setThinInstances, startEngine, type Mesh } from "babylon-lite";

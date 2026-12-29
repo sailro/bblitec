@@ -56,6 +56,7 @@ import {
     unview,
     engineCanvasRead,
     type OptionLiteral,
+    isContainerLiteral,
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { childPush } from "./scene-node-reads.js";
@@ -478,6 +479,19 @@ export function engineOperand(
         });
         return arm(conditional, true);
     }
+    // A literal a scene takes as a container: the program's object, made here.
+    const container: Pick<EngineOperand, "asHandle"> = isContainerLiteral(
+        object,
+    )
+        ? {
+              asHandle: () =>
+                  this.convertSpelled(
+                      this.unboxedSource(this.spell(expression, scope)),
+                      heldHandle("asset"),
+                      expression.node,
+                  ),
+          }
+        : {};
     const fields = objectFields(object);
     if (fields) {
         return {
@@ -486,6 +500,7 @@ export function engineOperand(
             },
             expression,
             boxed,
+            ...container,
             field: (name: string) => {
                 const value = fields.get(name);
                 return (
@@ -510,6 +525,7 @@ export function engineOperand(
             },
             expression,
             boxed,
+            ...container,
             field: (name: string) => {
                 const operand = (value: IrExpression): EngineOperand =>
                     this.engineOperand(value, scope, bindings, bindEffects);
@@ -1058,9 +1074,16 @@ export function engineOperand(
             },
             asHandle: (kind) => {
                 const spelled = spelledValue();
+                // A container the program made stands for its entities
+                // where a scene takes a node.
+                const held =
+                    kind === "scene-node" &&
+                    expression.type.getProperty("entities")
+                        ? "asset"
+                        : kind;
                 return this.convertSpelled(
                     spelled,
-                    heldHandle(kind),
+                    heldHandle(held),
                     expression.node,
                 );
             },
@@ -1376,6 +1399,13 @@ export function engineTypeOf(
         typed !== "sprite-atlas"
     )
         return undefined;
+    // A container the program makes, held as its own object: its
+    // properties are that object's.
+    if (propertyObject && typed === "asset") {
+        const held = this.heldOf(read);
+        if (structOf(optionalOf(held)?.value ?? held) !== undefined)
+            return undefined;
+    }
     // An engine object's property a helper reads as another engine
     // object (`engine._device`, the GPU device).
     const owner =
