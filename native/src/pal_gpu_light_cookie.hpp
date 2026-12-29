@@ -99,7 +99,6 @@ struct LightCookieLayer {
     std::uint64_t allocation = 0;
     std::array<double, 4> uv_rect{};
     bool gamma = false;
-    bool invert_y = false;
     bool used = false;
     bool copied = false;
     /** Its entry of `LightCookieSources`, kept for the copies a larger array asks for. */
@@ -170,9 +169,7 @@ struct LightCookieCpuState {
             for (std::uint32_t index = 0; index < layers.size(); ++index) {
                 const auto& layer = layers[index];
                 if (layer && layer->allocation == entry.backing.allocation &&
-                    layer->gamma == entry.gamma() &&
-                    layer->invert_y == stored_texture_invert_y(entry.cookie->texture) &&
-                    layer->uv_rect == entry.cookie->uv_rect &&
+                    layer->gamma == entry.gamma() && layer->uv_rect == entry.cookie->uv_rect &&
                     stored_texture_same_source(layer->texture, entry.cookie->texture))
                     return index;
             }
@@ -199,7 +196,6 @@ struct LightCookieCpuState {
                                                 entry.backing.allocation,
                                                 entry.cookie->uv_rect,
                                                 entry.gamma(),
-                                                stored_texture_invert_y(entry.cookie->texture),
                                                 true,
                                                 false,
                                                 {}};
@@ -333,7 +329,7 @@ light_cookie_render_target(const StoredTexture& source) {
             static_cast<float>(layer.uv_rect[1]),
             static_cast<float>(layer.uv_rect[2]),
             static_cast<float>(layer.uv_rect[3]),
-            layer.invert_y ? 1.0f : 0.0f,
+            stored_texture_invert_y(layer.texture) ? 1.0f : 0.0f,
             layer.gamma ? 1.0f : 0.0f,
             0.0f,
             0.0f};
