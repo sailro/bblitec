@@ -739,22 +739,29 @@ template <typename Owner, typename Read, typename Write>
     return object;
 }
 
-/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all. */
-template <std::size_t count, typename Owner, typename Read, typename Write>
-[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all through `Set`. */
+template <std::size_t count, typename Owner, typename Read, typename Write, typename Set>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write, Set) {
     static constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     Value vector = live_object(owner, std::span(axes).first(count), read, write);
     detail::add_property(
         **vector.get_if<ObjectRef>(), "set",
         Value(Function(js::make_closure(std::tuple<Owner>{owner},
                                         [](auto& environment, Value self, Args arguments) -> Value {
-                                            for (std::size_t axis = 0; axis < count; ++axis)
-                                                Write{}(std::get<0>(environment), axis,
-                                                        argument(arguments, axis));
+                                            Set{}(std::get<0>(environment), arguments);
                                             return self;
                                         }))),
         false, nullptr);
     return vector;
+}
+
+/** A `live_vector` whose `set` writes one lane after the other. */
+template <std::size_t count, typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+    return live_vector<count>(owner, read, write, [](const Owner& at, Args arguments) {
+        for (std::size_t axis = 0; axis < count; ++axis)
+            Write{}(at, axis, argument(arguments, axis));
+    });
 }
 } // namespace detail
 
@@ -780,7 +787,58 @@ template <std::size_t count, typename Owner, typename Read, typename Write>
             const auto& [stored, handle, field] = owner;
             write_camera_vector_component(handle_at(stored->cameras, handle), field, axes[axis],
                                           to_number(value));
+        },
+        [](const auto& owner, Args arguments) {
+            const auto& [stored, handle, field] = owner;
+            const double x = to_number(argument(arguments, 0));
+            const double y = to_number(argument(arguments, 1));
+            const double z = to_number(argument(arguments, 2));
+            set_camera_vector(handle_at(stored->cameras, handle), field, {x, y, z});
         });
+}
+
+namespace detail {
+/** The object a program stored over a camera's `target`, its lanes read and written by name. */
+class ProgramCameraTarget final : public CameraTargetObject {
+public:
+    explicit ProgramCameraTarget(Value stored) : object(std::move(stored)) {}
+    [[nodiscard]] Vec3d read() const override {
+        return {to_number(get(object, "x", caches_[0])), to_number(get(object, "y", caches_[1])),
+                to_number(get(object, "z", caches_[2]))};
+    }
+    void write(double Vec3d::* component, double value) override {
+        const std::size_t axis = component == &Vec3d::x ? 0 : component == &Vec3d::y ? 1 : 2;
+        static constexpr std::array<std::string_view, 3> names{"x", "y", "z"};
+        ir::set(object, names[axis], Value(value), caches_[axis]);
+    }
+    void set(Vec3d value) override {
+        const std::array arguments{Value(value.x), Value(value.y), Value(value.z)};
+        static_cast<void>(call_method(object, "set", set_cache_, arguments));
+    }
+    const Value object;
+
+private:
+    mutable std::array<PropertyCache, 3> caches_;
+    MethodCache set_cache_;
+};
+} // namespace detail
+
+/** `camera.target = object`: the camera holds the program's object, and its matrix stays until a write marks it dirty. */
+inline void store_camera_target(Engine& engine, CameraHandle camera, Value object) {
+    handle_at(engine.cameras, camera).target_object =
+        std::make_shared<detail::ProgramCameraTarget>(std::move(object));
+}
+
+/** The object a program stored over `camera`'s target, which has one. */
+[[nodiscard]] inline const Value& stored_camera_target(const CameraRecord& camera) {
+    return static_cast<const detail::ProgramCameraTarget&>(*camera.target_object).object;
+}
+
+/** A camera's `target` read whole: the object stored over it, else the camera's own vector. */
+[[nodiscard]] inline Value camera_target_value(Engine& engine, CameraHandle camera) {
+    const CameraRecord& record = handle_at(engine.cameras, camera);
+    return record.target_object ? stored_camera_target(record)
+                                : camera_vector_value(engine, camera, &CameraRecord::target);
 }
 
 /**

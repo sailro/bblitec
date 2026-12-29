@@ -1838,7 +1838,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     json.begin_object();
     json.field("kind", camera_kind_name(camera.kind));
     json.field("position", camera.position);
-    json.field("target", camera.target);
+    json.field("target", camera_target(camera));
     json.field("alpha", camera.alpha);
     json.field("beta", camera.beta);
     json.field("radius", camera.radius);

@@ -4143,10 +4143,7 @@ test("an engine record read whole is the record's own object, or a frozen copy o
         ),
         { fileName: "record-views.ts" },
     );
-    assert.match(
-        cpp,
-        /bbl::ir::camera_vector_value\(\w+, [^;]*, &bbl::CameraRecord::target\)/,
-    );
+    assert.match(cpp, /bbl::ir::camera_target_value\(\w+, [^;]*\)/);
     assert.match(cpp, /bbl::ir::image_processing_value\(/);
     assert.match(
         cpp,
@@ -7737,7 +7734,7 @@ test("reads a camera's world matrix and its target's lanes", () => {
         cpp,
         /bbl::ir::typed_copy\(bbl::upstream::camera_world_matrix\(/,
     );
-    assert.match(cpp, /\.target\.x/);
+    assert.match(cpp, /bbl::camera_target\([^;]*\)\.x/);
 });
 
 test("sizes a box by a dimension only the run knows", () => {
@@ -7877,7 +7874,9 @@ test("stores a scene's fixed delta and a camera's target through their shared ow
     );
     assert.ok(
         lines.some((line) =>
-            /\.cameras.*\.target = bbl::Vec3d\{1\.0, 2\.0, 3\.0\};$/.test(line),
+            /^bbl::ir::store_camera_target\(\w+, \w+, .*1\.0.*2\.0.*3\.0.*\);$/.test(
+                line,
+            ),
         ),
         cpp,
     );
@@ -15730,7 +15729,7 @@ test("unboxes an engine operand under a type assertion by the asserted type, che
     );
 });
 
-test("sets a free camera's position and target a component at a time, the arguments first", () => {
+test("sets a free camera's position and target whole, the arguments first", () => {
     const { cpp } = compileIrSource(
         engineProgram(
             `    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
@@ -15744,11 +15743,11 @@ test("sets a free camera's position and target a component at a time, the argume
     );
     assert.match(
         cpp,
-        /\{ const double set_x = 1\.0; const double set_y = 2\.0; const double set_z = [^;]*sqrt[^;]*; bbl::write_camera_vector_component\([^;]*&bbl::CameraRecord::position, &bbl::Vec3d::x, set_x\); [^}]*&bbl::Vec3d::z, set_z\); \}/,
+        /\{ const bbl::Vec3d set_value\{1\.0, 2\.0, [^;]*sqrt[^;]*\}; bbl::set_camera_vector\([^;]*, &bbl::CameraRecord::position, set_value\); \}/,
     );
     assert.match(
         cpp,
-        /bbl::write_camera_vector_component\([^;]*&bbl::CameraRecord::target, &bbl::Vec3d::y, set_y\)/,
+        /const bbl::Vec3d set_value\{0\.0, 1\.0, 0\.0\}; bbl::set_camera_target\([^;]*, set_value\)/,
     );
 });
 

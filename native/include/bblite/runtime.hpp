@@ -4890,8 +4890,25 @@ struct CameraControlOptions {
     std::function<bool()> external_pick_pending;
     bool keyboard = true;
 };
+/**
+ * An object a program stored whole over a camera's `target`. The camera then
+ * holds it as any object: its writes do not mark the camera's transform dirty.
+ */
+struct CameraTargetObject {
+    CameraTargetObject() = default;
+    CameraTargetObject(const CameraTargetObject&) = delete;
+    CameraTargetObject& operator=(const CameraTargetObject&) = delete;
+    virtual ~CameraTargetObject() = default;
+    [[nodiscard]] virtual Vec3d read() const = 0;
+    virtual void write(double Vec3d::* component, double value) = 0;
+    /** Calls the object's own `set`. */
+    virtual void set(Vec3d value) = 0;
+};
 struct CameraRecord {
     double world_matrix_version = 0.0;
+    /** The world matrix as last composed, and the version it was composed at (`_cachedWorld`). */
+    mutable std::array<double, 16> world_cache{};
+    mutable std::optional<double> world_cache_version;
     mutable double projection_revision = 0.0;
     mutable double projection_fov = std::numeric_limits<double>::quiet_NaN();
     mutable double projection_near = std::numeric_limits<double>::quiet_NaN();
@@ -4915,7 +4932,9 @@ struct CameraRecord {
     double alpha = 0.0;
     double beta = 0.0;
     double radius = 0.0;
+    /** The factory's own observable target; `camera_target` reads the one in force. */
     Vec3d target{};
+    std::shared_ptr<CameraTargetObject> target_object;
     Vec3d up_vector{0.0, 1.0, 0.0};
     double fov = 0.0;
     double near_plane = 0.0;
@@ -4984,6 +5003,11 @@ struct CameraRecord {
     /** `_cancelFly`: ends the fly-to in flight, empty while none is. */
     js::Callback<void()> cancel_fly;
 };
+
+/** A camera's `target` as its pinned readers see it. */
+[[nodiscard]] inline Vec3d camera_target(const CameraRecord& camera) {
+    return camera.target_object ? camera.target_object->read() : camera.target;
+}
 
 struct Scene;
 struct FrameGraphContext;
@@ -12049,7 +12073,12 @@ void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);
+/** `camera.target.<component> = value`, over the target in force. */
+void write_camera_target_component(CameraRecord& camera, double Vec3d::* component, double value);
+/** A camera's own vector's `set`: one dirty mark, whatever the values. */
 void set_camera_vector(CameraRecord& camera, Vec3d CameraRecord::* vector, Vec3d value);
+/** `camera.target.set(...)`, over the target in force. */
+void set_camera_target(CameraRecord& camera, Vec3d value);
 /** `setCameraLimits`: each limit `present_mask` names is written, an absent one removing its wall. */
 void write_camera_limits(Engine& engine, CameraHandle camera, std::uint32_t present_mask,
                          const std::array<std::optional<double>, 6>& limits);

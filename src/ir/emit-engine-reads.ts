@@ -5,7 +5,10 @@
  */
 import { lightVectorAxis } from "../compiler/assignments.js";
 import { offscreenCanvasSizeCpp } from "../compiler/canvas.js";
-import { cameraVectorField } from "../compiler/camera-setters.js";
+import {
+    cameraVectorComponentRead,
+    cameraVectorField,
+} from "../compiler/camera-setters.js";
 import { isEngineObjectKind } from "../compiler/data-types/handles.js";
 import { assetMeshWalkCpp } from "../compiler/handle-collections.js";
 import { particleSprite2DAliveCpp } from "../compiler/intrinsics/particle.js";
@@ -161,7 +164,10 @@ export function emitEngineRead(
         const cameraVector = cameraVectorField(name);
         if (cameraVector)
             return {
-                cpp: `bbl::ir::camera_vector_value(${engine()}, ${object.cpp}, &bbl::CameraRecord::${cameraVector})`,
+                cpp:
+                    cameraVector === "target"
+                        ? `bbl::ir::camera_target_value(${engine()}, ${object.cpp})`
+                        : `bbl::ir::camera_vector_value(${engine()}, ${object.cpp}, &bbl::CameraRecord::${cameraVector})`,
                 value: true,
             };
     }
@@ -674,7 +680,12 @@ export function emitEngineVectorComponentRead(
         object.handle === "camera" ? cameraVectorField(vector) : undefined;
     if (cameraVector && ["x", "y", "z"].includes(component))
         return {
-            cpp: `${recordAt(`${engine()}.cameras`, object.cpp)}.${cameraVector}.${component}`,
+            cpp: cameraVectorComponentRead(
+                recordAt(`${engine()}.cameras`, object.cpp),
+                cameraVector,
+                component,
+                true,
+            ),
             primitive: "number",
         };
     // A light's position or direction lane, its record's.

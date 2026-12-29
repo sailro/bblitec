@@ -34,7 +34,9 @@ import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
 import {
     cameraScalarWrite,
     cameraTargetWrite,
+    cameraVectorComponentRead,
     cameraVectorComponentWrite,
+    cameraVectorSet,
     cameraVectorField,
 } from "../compiler/camera-setters.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
@@ -469,8 +471,10 @@ export function emitEngineWrite(
         return `${recordAt(`${engine()}.lights`, object.cpp)}.included_mesh_ids = bbl::ir::light_mesh_ids(${value.boxed?.() ?? value.cpp});`;
     if (object.handle === "camera" && name === ENGINE_MEMBER_DISPATCH.target)
         return cameraTargetWrite(
-            recordAt(`${engine()}.cameras`, object.cpp),
-            spellArgument({ kind: "vec3", precision: "double" }, value, name),
+            engine(),
+            object.cpp,
+            value.boxed?.() ??
+                refuse(node, "A camera's target is not held as a value here."),
         );
     if (spelling?.kind === STORE_SPELLING_KIND.ssrSetting)
         return `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.${spelling.field} = ${
@@ -1419,7 +1423,7 @@ export function emitEngineVectorComponentWrite(
                 component,
                 operator === undefined
                     ? number
-                    : `${record}.${cameraVector}.${component} ${arithmetic(operator, node)} (${number})`,
+                    : `${cameraVectorComponentRead(record, cameraVector, component, true)} ${arithmetic(operator, node)} (${number})`,
                 true,
             )};`,
         ];
@@ -1703,23 +1707,19 @@ export function emitEngineVectorSet(
                 `bbl::Vec3{${components(3, "float").join(", ")}}`,
             ),
         ];
-    // A camera's vector, a component at a time through its
-    // generated setter; the arguments run before any write.
+    // A camera's vector whole, through its generated setter, which marks
+    // the camera dirty once; the arguments run before the write.
     const cameraVector =
         object.handle === "camera" ? cameraVectorField(vector) : undefined;
-    if (cameraVector) {
-        const record = recordAt(`${engine()}.cameras`, object.cpp);
-        const lanes = components(3, "double");
-        const axes = ["x", "y", "z"] as const;
+    if (cameraVector)
         return [
-            `{ ${axes.map((axis, index) => `const double set_${axis} = ${lanes[index]!};`).join(" ")} ${axes
-                .map(
-                    (axis) =>
-                        `${cameraVectorComponentWrite(record, cameraVector, axis, `set_${axis}`, true)};`,
-                )
-                .join(" ")} }`,
+            `{ const bbl::Vec3d set_value{${components(3, "double").join(", ")}}; ${cameraVectorSet(
+                recordAt(`${engine()}.cameras`, object.cpp),
+                cameraVector,
+                "set_value",
+                true,
+            )}; }`,
         ];
-    }
     const nodeSet =
         (object.handle === "scene-node" ||
             object.handle === "transform-node" ||

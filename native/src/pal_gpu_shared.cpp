@@ -2692,7 +2692,7 @@ bool block_is_shared_scene_matrix(const upstream::ShaderVariantStageBlock& block
 
 std::array<float, 4> shader_camera_position(const Scene& scene, const Engine& engine,
                                             const CameraRecord& camera) {
-    const Vec3d eye = upstream::arc_rotate_eye_position(camera);
+    const Vec3d eye = upstream::camera_position(camera);
 #if BBLITE_FLOATING_ORIGIN
     const Vec3d origin = floating_origin_offset(scene, engine);
     return {static_cast<float>(eye.x - origin.x), static_cast<float>(eye.y - origin.y),

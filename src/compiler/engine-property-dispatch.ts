@@ -519,8 +519,11 @@ const CAMERA_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["target", "position"],
         getBody: [
             "LiveVec3 live{WeakEngine{engine}, {}, {}, LiveVec3::Kind::camera_position, handle};",
-            'if (key == "target")',
+            'if (key == "target") {',
+            "    if (rec.target_object)",
+            "        return stored_camera_target(rec);",
             "    live.kind = LiveVec3::Kind::camera_target;",
+            "}",
             "return box_engine(live);",
         ],
         has: "always",
