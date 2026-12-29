@@ -65,9 +65,7 @@ void wear_shared_shape(PhysicsBodyState& entry) {
     entry.mass_frame_shape.reset();
 }
 
-bool update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& transform) {
-    if (!native_accepts(transform))
-        return false;
+void update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& transform) {
     entry.requested = transform;
     entry.contact_quiet_seconds = 0.0;
     write_world_transform(entry, transform);
@@ -75,7 +73,6 @@ bool update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& tran
     // active would keep every pair it touches in collision detection.
     if (!entry.body->isStaticObject())
         entry.body->activate(true);
-    return true;
 }
 
 /**
@@ -286,8 +283,9 @@ PhysicsTransform physics_body_get_transform(PhysicsBodyHandle body) {
 
 bool physics_body_set_transform(PhysicsBodyHandle body, const PhysicsTransform& transform) {
     auto& entry = body_at(body);
-    if (!update_body_transform(entry, transform))
+    if (!native_accepts(transform))
         return false;
+    update_body_transform(entry, transform);
     // HP_Body_SetQTransform teleports: the next kinematic step must not
     // derive a velocity from the position preceding this write.
     entry.body->setInterpolationWorldTransform(entry.body->getWorldTransform());
@@ -298,7 +296,11 @@ bool physics_body_set_target_transform(PhysicsBodyHandle body, const PhysicsTran
     // ACTION preserves Bullet's swept-pose path. Its immediate pose write
     // and substep velocity differ from Havok's deferred target integration;
     // the measured boundary is recorded in docs/fidelity.md.
-    return update_body_transform(body_at(body), transform);
+    auto& entry = body_at(body);
+    if (!native_accepts_target(transform))
+        return false;
+    update_body_transform(entry, transform);
+    return true;
 }
 
 void physics_body_set_mass_properties(PhysicsBodyHandle body,

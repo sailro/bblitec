@@ -204,6 +204,13 @@ void check_refused_writes() {
         std::cout << physics_body_set_transform(body, {{7, 8, 9}, {0, 0, 0, w}}) << ',';
         lanes(physics_body_get_transform(body).position);
     }
+    for (const std::array<double, 4>& rotation :
+         {std::array{0., 0., 0., 2.}, std::array{.7071, 0., 0., .7071},
+          std::array{.70710678, 0., 0., .70710678}, std::array{0., 1.000002, 0., 0.},
+          std::array{0., 1.000003, 0., 0.}, std::array{1.000001, 0., 0., 0.},
+          std::array{1.000002, 0., 0., 0.}, std::array{0., 0., 1.000002, 0.},
+          std::array{.6, 0., .8, 0.}, std::array{.01, 0., 0., 1.}, std::array{.03, 0., 0., 1.}})
+        std::cout << physics_body_set_target_transform(body, {{0, 0, 0}, rotation}) << ',';
     std::cout << "0]";
 }
 

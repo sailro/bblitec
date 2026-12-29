@@ -76,6 +76,25 @@ function havokRefusedWrites(
                 ),
                 ...hp.HP_Body_GetQTransform(body)[1][0],
             );
+        // The target refuses by the matrix the rotation makes, not its length.
+        for (const rotation of [
+            [0, 0, 0, 2],
+            [0.7071, 0, 0, 0.7071],
+            [0.70710678, 0, 0, 0.70710678],
+            [0, 1.000002, 0, 0],
+            [0, 1.000003, 0, 0],
+            [1.000001, 0, 0, 0],
+            [1.000002, 0, 0, 0],
+            [0, 0, 1.000002, 0],
+            [0.6, 0, 0.8, 0],
+            [0.01, 0, 0, 1],
+            [0.03, 0, 0, 1],
+        ] satisfies QTransform[1][])
+            values.push(
+                accepted(
+                    hp.HP_Body_SetTargetQTransform(body, [[0, 0, 0], rotation]),
+                ),
+            );
         return [...values, 0];
     } finally {
         hp.HP_Body_Release(body);
@@ -109,7 +128,7 @@ test(
         assert.deepEqual(
             jsonNumbers(captured.refused),
             havokRefusedWrites(hp),
-            "writes with a lane that is not finite as float32",
+            "writes Havok refuses: a lane not finite as float32, a rotation not unit",
         );
         const boxes = [
             [0.02, 0.04, 0.06],
