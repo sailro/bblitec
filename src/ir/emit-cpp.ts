@@ -818,7 +818,8 @@ export class ProgramEmitter {
         // A global no code can read before its declaration runs needs no
         // binding to check: a plain global, or, where generation knows its
         // value and storage holds it as that number or boolean, no global.
-        const constants = initializedConstants(program);
+        this.accessorNames = accessorNames(program);
+        const constants = initializedConstants(program, this.accessorNames);
         for (const local of constants.initialized) {
             if (!this.globals.has(local)) continue;
             this.statics.add(local);
@@ -843,7 +844,6 @@ export class ProgramEmitter {
         }
         this.findReceivers();
         this.findPrivateNames();
-        this.accessorNames = accessorNames(program);
         const spelled = (fn: IrFunction): boolean =>
             !engineProgram?.absorbed.has(fn);
         this.stackStructs = findStackStructs(program, storage, {

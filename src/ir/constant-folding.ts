@@ -22,22 +22,15 @@ import type {
 } from "./model.js";
 import { classMethod, isCopy } from "./model.js";
 import { unview } from "./engine.js";
-import {
-    accessorNames,
-    keyMayRunAccessor,
-    primitiveType,
-    primitiveValue,
-} from "./effects.js";
+import { keyMayRunAccessor, primitiveType, primitiveValue } from "./effects.js";
 import { walker, walkFunction } from "./walk.js";
 
 /** The constant an expression is, seen through views. */
 export function constantOf(
     expression: IrExpression,
 ): { readonly value: IntrinsicConstant } | undefined {
-    if (expression.kind === "constant") return { value: expression.value };
-    return expression.kind === "view"
-        ? constantOf(expression.value)
-        : undefined;
+    const read = unview(expression);
+    return read.kind === "constant" ? { value: read.value } : undefined;
 }
 
 /**
@@ -96,10 +89,7 @@ function foldedConstant(
             : undefined;
     switch (expression.kind) {
         case "constant":
-            return typeof expression.value === "number" ||
-                typeof expression.value === "boolean"
-                ? settled(expression.value)
-                : undefined;
+            return settled(expression.value);
         case "view":
             return foldedConstant(expression.value, known);
         case "local":
@@ -375,12 +365,14 @@ export function listedMembers(cls: IrClass): IrFunction[] {
  * the code that ran by the end of its declaration nor any of those
  * function values, through what they run and make, reads (`later`).
  */
-export function initializedConstants(program: IrProgram): {
+export function initializedConstants(
+    program: IrProgram,
+    accessors: ReadonlySet<string>,
+): {
     readonly initialized: readonly IrLocal[];
     readonly settled: readonly IrLocal[];
     readonly values: ReadonlyMap<IrLocal, number | boolean>;
 } {
-    const accessors = accessorNames(program);
     const members = new Map<IrClass, Set<IrFunction>>();
     const member = (cls: IrClass, fn: IrFunction | undefined): void => {
         if (!fn) return;

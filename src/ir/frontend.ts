@@ -75,6 +75,12 @@ type MadeObject =
     | ts.AsExpression
     | ts.TypeAssertion;
 
+/** What a file's code writes: the bindings, by declaration, and the members, by name. */
+interface FileWrites {
+    readonly bindings: ReadonlySet<ts.Declaration>;
+    readonly members: ReadonlySet<string>;
+}
+
 /**
  * A file the frontend lowers: a program source, or a pinned or vendored
  * module compiling as program code (`pinned-program-sources.ts`).
@@ -1023,11 +1029,11 @@ class Frontend {
                 heritage &&
                 resolvedSymbol(this.checker, heritage.expression)
                     ?.valueDeclaration;
-            if (base && ts.isClassLike(node))
-                this.extensions.set(base, [
-                    ...(this.extensions.get(base) ?? []),
-                    node,
-                ]);
+            if (base && ts.isClassLike(node)) {
+                const extending = this.extensions.get(base);
+                if (extending) extending.push(node);
+                else this.extensions.set(base, [node]);
+            }
             const read = this.memberRead(node);
             if (read !== undefined) this.readMembers.add(read);
             // A namespace's member read as a value (`export const clone =
@@ -1770,7 +1776,7 @@ class Frontend {
                             "babylon",
                             "dom",
                         ) &&
-                            !this.writtenMembers().has(name))) &&
+                            !this.writesMember(name))) &&
                     stays(read.expression)
                 );
             };
@@ -1781,35 +1787,40 @@ class Frontend {
         });
     }
 
-    /** The members the program stores to by name. */
-    private writtenMembers(): ReadonlySet<string> {
-        return (this.writtenMemberNames ??= new Set(
-            this.program
-                .getSourceFiles()
-                .filter(loweredSourceFile)
-                .flatMap((file) =>
-                    [...sourceFileNodes(file)].flatMap((node) =>
-                        writeSites(node).flatMap(({ target }) =>
-                            ts.isPropertyAccessExpression(target)
-                                ? [target.name.text]
-                                : [],
-                        ),
-                    ),
-                ),
-        ));
+    private writesOf(file: ts.SourceFile): FileWrites {
+        let writes = this.fileWrites.get(file);
+        if (!writes) {
+            const bindings = new Set<ts.Declaration>();
+            const members = new Set<string>();
+            for (const node of sourceFileNodes(file))
+                for (const { target } of writeSites(node)) {
+                    if (ts.isPropertyAccessExpression(target))
+                        members.add(target.name.text);
+                    if (!ts.isIdentifier(target)) continue;
+                    const binding = valueSymbolOf(this.checker, target);
+                    if (binding?.valueDeclaration)
+                        bindings.add(binding.valueDeclaration);
+                }
+            this.fileWrites.set(file, (writes = { bindings, members }));
+        }
+        return writes;
     }
-    private writtenMemberNames: ReadonlySet<string> | undefined;
+    private readonly fileWrites = new Map<ts.SourceFile, FileWrites>();
+
+    /** Whether the program stores to a member by the name `name`. */
+    private writesMember(name: string): boolean {
+        return this.program
+            .getSourceFiles()
+            .some(
+                (file) =>
+                    loweredSourceFile(file) &&
+                    this.writesOf(file).members.has(name),
+            );
+    }
 
     /** Whether code of its file writes `binding` after its declaration. */
     private writesBinding(binding: ts.Declaration): boolean {
-        return [...sourceFileNodes(binding.getSourceFile())].some((node) =>
-            writeSites(node).some(
-                ({ target }) =>
-                    ts.isIdentifier(target) &&
-                    valueSymbolOf(this.checker, target)?.valueDeclaration ===
-                        binding,
-            ),
-        );
+        return this.writesOf(binding.getSourceFile()).bindings.has(binding);
     }
 
     private variables(
