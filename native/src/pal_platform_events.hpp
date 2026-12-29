@@ -447,6 +447,12 @@ public:
         return engine.input_replay_next_frame < entries_.size();
     }
 
+    /** Whether the tape's entries before `frame` have all played. */
+    [[nodiscard]] bool played(const Engine& engine, long frame) const {
+        return engine.input_replay_next_frame >=
+               std::min(static_cast<std::size_t>(std::max(0L, frame)), entries_.size());
+    }
+
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
 #if BBLITE_WORKERS
         if (OffscreenRun::current())

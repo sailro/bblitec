@@ -3814,7 +3814,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         return false;
                     if (capture_frame_count && !frames.empty())
                         return frozen || engine_frames > static_cast<std::uint64_t>(frame);
-                    return presented >= frame;
+                    // A canvas that waits for its scene holds the tape, not the presentations:
+                    // a capture shows what the entries before its frame did.
+                    return presented >= frame && input_replay.played(display, frame);
                 };
                 const bool capture_ready = !final_screenshot_saved && frame_reached(final_frame);
                 const bool checkpoint_ready = next_checkpoint != screenshot_checkpoints.end() &&
@@ -3871,8 +3873,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                        (hold_ui || !ui_mutated_since_present || defer_ui_only_present)) ||
                       (frames.empty() && have_ui && has_presented &&
                        frame_options.screenshot_path.empty() &&
-                       !input_replay.has_pending(display) && !focus_changed &&
-                       (hold_ui || !ui_mutated_since_present))));
+                       (services->inbox->closed() || !input_replay.has_pending(display)) &&
+                       !focus_changed && (hold_ui || !ui_mutated_since_present))));
                 bool did_present = false;
                 double record_ms = 0, present_ms = 0;
                 if (presenter_ready && !skip_redundant_present) {
@@ -4018,7 +4020,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      monotonic_milliseconds() - started);
                     // A skipped canvas sequence does not consume an input. Advance once
                     // per new sequence presented, or per presentation without a live canvas.
-                    if (!waiting_for_engine)
+                    // What follows the input that closed a document belongs to the next one.
+                    if (!waiting_for_engine && !services->inbox->closed())
                         input_replay.dispatch(
                             frames.empty() || frozen ? presented : static_cast<long>(engine_frames),
                             window.get(), display);
@@ -4044,9 +4047,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         std::cerr << trace.str();
                     }
                     ++presented;
-                    if (capture_frame_count ? final_screenshot_saved
-                                            : source_ready && frame_options.frame_budget() > 0 &&
-                                                  presented >= frame_options.frame_budget())
+                    if (capture_frame_count
+                            ? final_screenshot_saved
+                            : source_ready && frame_options.frame_budget() > 0 &&
+                                  presented >= frame_options.frame_budget() &&
+                                  (final_screenshot_saved || frame_options.screenshot_path.empty()))
                         running = false;
                 }
                 if (skip_redundant_present && next_repaint && repaint_batch &&
