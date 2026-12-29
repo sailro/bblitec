@@ -38,7 +38,7 @@ export function selectorScope(
         !this.openBlocks.includes(fn.body)
     )
         return undefined;
-    if (!this.pureSelectorTests(branches, fn)) return undefined;
+    if (!pureSelectorTests(branches, fn)) return undefined;
     scope.selectorReads ??= new Map();
     return { ...scope, selecting: true };
 }
@@ -218,8 +218,7 @@ export function isPureSelectorProperty(
 
 /** Whether every selector branch test contains only side-effect-free test operations.
  * When `parameterFn` is given, only its parameters are accepted as locals. */
-export function pureSelectorTests(
-    this: ProgramEmitter,
+function pureSelectorTests(
     branches: readonly { test: IrExpression }[],
     parameterFn?: IrFunction,
 ): boolean {

@@ -79,7 +79,7 @@ import {
     literalValuesCpp,
     held,
     addKeyCpp,
-    isElidedNeverSetField,
+    orderedFieldNames,
     ownKeyOrder,
     containerOf,
     identifier,
@@ -497,11 +497,7 @@ export function nativeValues(
     const value = this.temporary();
     const structMeta = this.nativeStruct(struct);
     const type = this.heldType(result);
-    const fields = ownKeyOrder(
-        structMeta.fields
-            .filter((field) => !isElidedNeverSetField(structMeta, field))
-            .map((field) => field.name),
-    ).map((name) => {
+    const fields = orderedFieldNames(structMeta).map((name) => {
         const field = this.nativeField(struct, name, node);
         return {
             name,
@@ -950,14 +946,7 @@ export function spelledIntrinsic(
         }
         const struct = structOf(unwrapped);
         if (struct !== undefined) {
-            const structMeta = this.nativeStruct(struct);
-            const ordered = ownKeyOrder(
-                structMeta.fields
-                    .filter(
-                        (field) => !isElidedNeverSetField(structMeta, field),
-                    )
-                    .map((field) => field.name),
-            );
+            const ordered = orderedFieldNames(this.nativeStruct(struct));
             const object = this.presentNativeOperand(
                 this.operand(keyed.value, scope),
                 node,
@@ -1018,14 +1007,7 @@ export function spelledIntrinsic(
                 this.operand(keyed.value, scope),
                 node,
             );
-            const structMeta = this.nativeStruct(struct);
-            const ordered = ownKeyOrder(
-                structMeta.fields
-                    .filter(
-                        (field) => !isElidedNeverSetField(structMeta, field),
-                    )
-                    .map((field) => field.name),
-            );
+            const ordered = orderedFieldNames(this.nativeStruct(struct));
             const obj = this.temporary();
             const entries = ordered.map((key) => {
                 const field = this.nativeField(struct, key, node);

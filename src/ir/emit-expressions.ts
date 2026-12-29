@@ -250,11 +250,7 @@ export function unstoredPrimitive(
  * Whether a value held as `natural` may be absent where `kind`, what its
  * checked type gives, holds none.
  */
-export function losesAbsence(
-    this: ProgramEmitter,
-    natural: Held,
-    kind: Held,
-): boolean {
+function losesAbsence(natural: Held, kind: Held): boolean {
     return (
         (natural === "value" || optionalOf(natural) !== undefined) &&
         (structOf(kind) !== undefined ||
@@ -332,7 +328,7 @@ export function spellStored(
             ...(natural.throws ? { throws: true as const } : {}),
             ...awaited,
         };
-    if (tested && this.losesAbsence(natural.held, kind))
+    if (tested && losesAbsence(natural.held, kind))
         return awaitNode ? { ...natural, awaitNode } : natural;
     // A struct's field is held as all its stores say, though its type
     // may say more.

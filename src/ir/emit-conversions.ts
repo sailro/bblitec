@@ -146,12 +146,7 @@ export function unwrapNativeHeld(this: ProgramEmitter, kind: Held): Held {
 }
 
 /** An optional's value, present as its program says: an array's element (`Spelled.element`) is read as itself. */
-export function presentCpp(
-    this: ProgramEmitter,
-    cpp: string,
-    node: ts.Node,
-    element?: string,
-): string {
+function presentCpp(cpp: string, node: ts.Node, element?: string): string {
     const site = siteLiteral(node);
     return element
         ? `bbl::ir::native_element_present${element}, ${site})`
@@ -637,7 +632,7 @@ export function conversion(
             ) {
                 if (!hasAbsent(toVariant, fromOpt.absent))
                     return this.convert(
-                        this.presentCpp(cpp, node, element),
+                        presentCpp(cpp, node, element),
                         fromOpt.value,
                         to,
                         node,
@@ -760,7 +755,7 @@ export function conversion(
             if (!this.takesPresent(from, to))
                 return `${cpp}.value_or(${this.heldType(to)}{})`;
             // The value inside the storage it reads, which it keeps.
-            const present = this.presentCpp(cpp, node, element);
+            const present = presentCpp(cpp, node, element);
             if (this.unchanging.has(cpp)) this.unchanging.add(present);
             return present;
         }
@@ -794,7 +789,7 @@ export function conversion(
         // An optional of an optional: its value, present, as the other.
         if (fromOptional && optionalOf(fromOptional.value) && to !== "value")
             return this.convert(
-                this.presentCpp(cpp, node, element),
+                presentCpp(cpp, node, element),
                 fromOptional.value,
                 to,
                 node,
@@ -822,7 +817,7 @@ export function conversion(
             fromOptional.absent !== toOptional.absent &&
             heldEquals(fromOptional.value, toOptional.value)
         )
-            return `${this.heldType(to)}(${this.presentCpp(cpp, node, element)})`;
+            return `${this.heldType(to)}(${presentCpp(cpp, node, element)})`;
         // A value of several kinds that may be absent, as one of them.
         if (
             fromOptional &&
@@ -851,7 +846,7 @@ export function conversion(
             isSceneNodeBridge(optFromHandle, handleOf(to))
         )
             return this.convert(
-                this.presentCpp(cpp, node, element),
+                presentCpp(cpp, node, element),
                 fromOptional.value,
                 to,
                 node,

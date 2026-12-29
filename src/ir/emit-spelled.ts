@@ -254,6 +254,15 @@ export function ownKeyOrder(names: readonly string[]): string[] {
     ];
 }
 
+/** The fields of a native struct that have a member slot, as JavaScript orders its keys. */
+export function orderedFieldNames(struct: IrNativeStruct): string[] {
+    return ownKeyOrder(
+        struct.fields
+            .filter((field) => !isElidedNeverSetField(struct, field))
+            .map((field) => field.name),
+    );
+}
+
 /** Whether a value is a native container: an array, a map, a set, a dictionary, a typed array, whose copies share its storage. */
 export function containerOf(kind: Held): boolean {
     return (

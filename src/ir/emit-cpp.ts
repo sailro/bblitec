@@ -381,7 +381,6 @@ export class ProgramEmitter {
     public readonly constructorHead = emitUnits.constructorHead;
     public readonly constructorDefinition = emitUnits.constructorDefinition;
     public readonly structPieceField = emitUnits.structPieceField;
-    public readonly structPiece = emitUnits.structPiece;
     public readonly nativeStructPieces = emitUnits.nativeStructPieces;
     public readonly closureEnvPieces = emitUnits.closureEnvPieces;
     public readonly nativeStructDefinitions = emitUnits.nativeStructDefinitions;
@@ -446,7 +445,6 @@ export class ProgramEmitter {
     public readonly heldOf = emitConversions.heldOf;
     public readonly madeOf = emitConversions.madeOf;
     public readonly unwrapNativeHeld = emitConversions.unwrapNativeHeld;
-    public readonly presentCpp = emitConversions.presentCpp;
     public readonly takesPresent = emitConversions.takesPresent;
     public readonly borrowedElement = emitConversions.borrowedElement;
     public readonly presentNative = emitConversions.presentNative;
@@ -479,7 +477,6 @@ export class ProgramEmitter {
     public readonly sameLoweredExpr = emitSelectors.sameLoweredExpr;
     public readonly isPureSelectorProperty =
         emitSelectors.isPureSelectorProperty;
-    public readonly pureSelectorTests = emitSelectors.pureSelectorTests;
     public readonly isHostOrEngineReceiver =
         emitSelectors.isHostOrEngineReceiver;
     public readonly canHoistSelectorValues =
@@ -551,20 +548,15 @@ export class ProgramEmitter {
     public readonly ifStatement = emitStatements.ifStatement;
     public readonly declaredCells = emitStatements.declaredCells;
     public readonly blockStatements = emitStatements.blockStatements;
-    public readonly startingTry = emitStatements.startingTry;
-    public readonly braced = emitStatements.braced;
     public readonly statement = emitStatements.statement;
     public readonly returnStatement = emitStatements.returnStatement;
-    public readonly returnedHeld = emitStatements.returnedHeld;
     public readonly yieldStatement = emitStatements.yieldStatement;
     public readonly asyncReturn = emitStatements.asyncReturn;
     public readonly withTarget = emitStatements.withTarget;
     public readonly jump = emitStatements.jump;
-    public readonly jumpThrough = emitStatements.jumpThrough;
-    public readonly loopBody = emitStatements.loopBody;
-    public readonly breakLabel = emitStatements.breakLabel;
     public readonly loop = emitStatements.loop;
     public readonly elementLoop = emitStatements.elementLoop;
+    public readonly nativeRangeLoop = emitStatements.nativeRangeLoop;
     public readonly leavingIteration = emitStatements.leavingIteration;
     public readonly forOfStatement = emitStatements.forOfStatement;
     public readonly forInStatement = emitStatements.forInStatement;
@@ -580,7 +572,6 @@ export class ProgramEmitter {
     public readonly absentNative = emitExpressions.absentNative;
     public readonly spell = emitExpressions.spell;
     public readonly unstoredPrimitive = emitExpressions.unstoredPrimitive;
-    public readonly losesAbsence = emitExpressions.losesAbsence;
     public readonly spellStored = emitExpressions.spellStored;
     public readonly unconverted = emitExpressions.unconverted;
     public readonly readsDocument = emitExpressions.readsDocument;
@@ -612,7 +603,6 @@ export class ProgramEmitter {
     public readonly place = emitPlaces.place;
     public readonly spellPlace = emitPlaces.spellPlace;
     public readonly heldOperand = emitPlaces.heldOperand;
-    public readonly dictionaryRead = emitPlaces.dictionaryRead;
     public readonly dictionaryPlace = emitPlaces.dictionaryPlace;
     public readonly nativeHolder = emitPlaces.nativeHolder;
     public readonly placeLambda = emitPlaces.placeLambda;
@@ -632,13 +622,11 @@ export class ProgramEmitter {
     public readonly stringAppend = emitPlaces.stringAppend;
     public readonly assignmentStatement = emitPlaces.assignmentStatement;
     public readonly assignedInPlace = emitPlaces.assignedInPlace;
-    public readonly numberLvalue = emitPlaces.numberLvalue;
     public readonly updateStatement = emitPlaces.updateStatement;
     public readonly update = emitPlaces.update;
     public readonly deletion = emitPlaces.deletion;
 
     public readonly negateTest = emitOperators.negateTest;
-    public readonly combineLogicalTest = emitOperators.combineLogicalTest;
     public readonly test = emitOperators.test;
     public readonly truthy = emitOperators.truthy;
     public readonly orAbsent = emitOperators.orAbsent;

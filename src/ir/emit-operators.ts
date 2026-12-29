@@ -104,8 +104,7 @@ export function negateTest(this: ProgramEmitter, operand: Spelled): Spelled {
  * operands where C++ grammar or `-Wlogical-op-parentheses` (`&&` inside
  * `||`) requires it, without redundant outer parentheses.
  */
-export function combineLogicalTest(
-    this: ProgramEmitter,
+function combineLogicalTest(
     operator: "&&" | "||",
     left: Spelled,
     right: Spelled,
@@ -143,7 +142,7 @@ export function test(
         read.kind === "logical" &&
         (read.operator === "&&" || read.operator === "||")
     )
-        return this.combineLogicalTest(
+        return combineLogicalTest(
             read.operator,
             this.test(read.left, scope),
             this.test(read.right, scope),
@@ -1270,7 +1269,7 @@ export function logical(
     if (kind === "boolean") {
         const awaitNode = left.awaitNode ?? right.awaitNode;
         if (operator !== "??") {
-            const combined = this.combineLogicalTest(
+            const combined = combineLogicalTest(
                 operator,
                 this.truthy(left),
                 this.truthy(right),

@@ -543,9 +543,10 @@ export function emitUnits(
             ...allUnits.flatMap((u) => u.lines),
             ...entryLines,
         ];
-        const named = scanCode(
-            [...bodyHead, ...bodyTail].join("\n"),
-        ).identifiers;
+        const named =
+            uncalledEntries.length > 0
+                ? scanCode([...bodyHead, ...bodyTail].join("\n")).identifiers
+                : new Set<string>();
         const bodySections = [
             ...bodyHead,
             ...uncalledEntries
@@ -2162,8 +2163,7 @@ export function structPieceField(
 }
 
 /** The struct `name`: `before`, its fields, `after`; one whose fields hold traced edges traces them, and `edges`. */
-export function structPiece(
-    this: ProgramEmitter,
+function structPiece(
     name: string,
     fields: readonly StructPieceField[],
     before: readonly string[],
@@ -2204,7 +2204,7 @@ export function nativeStructPieces(this: ProgramEmitter): StructPiece[] {
     return [...this.nativeStructs.values()].map((struct) => {
         const boxed = this.boxedStructs.has(struct.id);
         const holder = holders.has(struct.id);
-        return this.structPiece(
+        return structPiece(
             `native_${struct.id}`,
             struct.fields.flatMap((field, index) =>
                 isElidedNeverSetField(struct, field)
@@ -2309,7 +2309,7 @@ export function closureEnvPieces(this: ProgramEmitter): StructPiece[] {
                 forward: `struct ${name};`,
                 body: `struct ${name} : bbl::js::EmptyEnvironment {};`,
             };
-        return this.structPiece(
+        return structPiece(
             name,
             fields,
             ["    using js_function = void;"],

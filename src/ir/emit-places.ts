@@ -347,7 +347,7 @@ export function propertyRead(
         };
     const values = dictionaryOf(object.held);
     if (values)
-        return this.dictionaryRead(
+        return dictionaryRead(
             object.cpp,
             `std::string(${stringLiteral(name)})`,
             values,
@@ -692,16 +692,16 @@ export function receiver(
     return object.borrowed ?? this.boxed(object, node);
 }
 
-/** `object.name = value` (the one owner of property writes), as `propertyRead`. */
+/** `object.name = value` (the one owner of property writes) at `site`, as `propertyRead`. */
 export function propertyWrite(
     this: ProgramEmitter,
     object: string,
-    name: string,
+    site: { readonly object: IrExpression; readonly name: string },
     value: string,
     scope: Scope,
-    site?: { readonly object: IrExpression; readonly name: string },
 ): string {
-    const canvas = site && offscreenMember(site);
+    const { name } = site;
+    const canvas = offscreenMember(site);
     if (canvas === "OffscreenCanvas" && (name === "width" || name === "height"))
         return this.engineCpp(
             offscreenCanvasSizeStoreCpp(
@@ -718,7 +718,7 @@ export function propertyWrite(
         this.bodyHeaders.push(IR_CANVAS_HEADER);
         return `${stored};`;
     }
-    const field = site && this.fieldSlot(site);
+    const field = this.fieldSlot(site);
     return field
         ? `bbl::ir::set_field(${object}, ${field}, ${stringLiteral(name)}, ${value}${scope.strictness});`
         : `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
@@ -753,7 +753,7 @@ export function elementRead(
     }
     const values = dictionaryOf(this.unwrapNativeHeld(object.held));
     if (values)
-        return this.dictionaryRead(
+        return dictionaryRead(
             this.presentNative(object, node).cpp,
             this.convertSpelled(index, "string", node),
             values,
@@ -1076,7 +1076,6 @@ export function spellPlace(
                     [],
                     values,
                     scope,
-                    node,
                 );
             // A native array's length, set: truncate or grow (`values.length = n`).
             if (target.name === "length" && elementsOf(container)) {
@@ -1136,13 +1135,7 @@ export function spellPlace(
                 prelude: [this.heldOperand(holder, target.object, scope)],
                 read: this.boxed(read, node),
                 write: (value) =>
-                    this.propertyWrite(
-                        holder,
-                        target.name,
-                        value,
-                        scope,
-                        target,
-                    ),
+                    this.propertyWrite(holder, target, value, scope),
                 held: "value",
                 lvalue: false,
             };
@@ -1233,7 +1226,6 @@ export function spellPlace(
                     ],
                     values,
                     scope,
-                    node,
                 );
             }
             // A native struct at a key its type names a field of, the
@@ -1431,12 +1423,7 @@ export function heldOperand(
  * container, closure, etc.; one that may be null stays null) or a dynamic
  * value otherwise. A missing key naming an inherited member refuses.
  */
-export function dictionaryRead(
-    this: ProgramEmitter,
-    object: string,
-    key: string,
-    values: Held,
-): Spelled {
+function dictionaryRead(object: string, key: string, values: Held): Spelled {
     const found = `bbl::ir::record_find(${object}, ${key})`;
     const absent = optionalOf(values)?.absent;
     if (absent === "undefined")
@@ -1457,10 +1444,9 @@ export function dictionaryPlace(
     prelude: readonly string[],
     values: Held,
     scope: Scope,
-    _node: ts.Node,
 ): SpelledPlace {
     const holder = this.nativeHolder(object, scope);
-    const read = this.dictionaryRead(holder.cpp, key, values);
+    const read = dictionaryRead(holder.cpp, key, values);
     return {
         prelude: [...holder.prelude, ...prelude],
         read: read.cpp,
@@ -2006,7 +1992,7 @@ export function assignedInPlace(
     const selfAssigns =
         target.kind === "local" && right.assigns?.has(target.local);
     return arithmetic &&
-        this.numberLvalue(place) &&
+        numberLvalue(place) &&
         right.held === "number" &&
         !right.effects &&
         !selfAssigns
@@ -2015,10 +2001,7 @@ export function assignedInPlace(
 }
 
 /** Whether a place is a C++ `double` lvalue, nothing to evaluate before it. */
-export function numberLvalue(
-    this: ProgramEmitter,
-    place: SpelledPlace,
-): boolean {
+function numberLvalue(place: SpelledPlace): boolean {
     return (
         place.lvalue && place.prelude.length === 0 && place.held === "number"
     );
@@ -2045,7 +2028,7 @@ export function updateStatement(
         node,
         target.kind !== "element" || !this.expressionHasEffects(target.index),
     );
-    if (this.numberLvalue(place)) return [`${place.read} ${step}= 1.0;`];
+    if (numberLvalue(place)) return [`${place.read} ${step}= 1.0;`];
     const old = this.temporary();
     const body = [
         ...place.prelude,
@@ -2109,7 +2092,7 @@ export function update(
         target.kind !== "element" || !this.expressionHasEffects(target.index),
     );
     const step = expression.operator === "++" ? "+" : "-";
-    if (this.numberLvalue(place))
+    if (numberLvalue(place))
         return {
             cpp: this.convert(
                 expression.prefix

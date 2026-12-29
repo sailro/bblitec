@@ -781,7 +781,7 @@ export function ifStatement(
     if (tail) lines.push("} else {", ...indent(this.block(tail, scope)));
     lines.push("}");
     if (selectorValues && selectorValues.entries.size > 0)
-        return this.braced([
+        return braced([
             ...this.selectorValuePrologue(selectorValues.entries),
             ...lines,
         ]);
@@ -829,7 +829,7 @@ export function blockStatements(
     // A realm application awaits its engine's start instead.
     if (!engineLocal || this.engineProgram?.facts.realm) return whole();
     if (start < 0) {
-        const tried = this.startingTry(block, scope);
+        const tried = startingTry(block, scope);
         if (!tried) return whole();
         // The entry's last statement, a `try` whose block runs
         // `startEngine` at its top level: its finalizer a guard, run
@@ -923,8 +923,7 @@ export function blockStatements(
  * no `break` or `continue` leaves): the statement and where its block
  * starts the engine; undefined for another block.
  */
-export function startingTry(
-    this: ProgramEmitter,
+function startingTry(
     block: IrBlock,
     scope: Scope,
 ):
@@ -967,10 +966,7 @@ export function startingTry(
     return { statement, at };
 }
 
-export function braced(
-    this: ProgramEmitter,
-    lines: readonly string[],
-): string[] {
+function braced(lines: readonly string[]): string[] {
     return ["{", ...indent(lines), "}"];
 }
 
@@ -1089,7 +1085,7 @@ export function statement(
             ];
         }
         case "block":
-            return this.braced(this.block(statement.body, scope));
+            return braced(this.block(statement.body, scope));
         case "if":
             return this.ifStatement(statement, scope);
         case "loop":
@@ -1106,8 +1102,8 @@ export function statement(
                 "labeled",
                 statement.label,
                 (target) => [
-                    ...this.braced(this.block(statement.body, scope)),
-                    ...this.breakLabel(target),
+                    ...braced(this.block(statement.body, scope)),
+                    ...breakLabel(target),
                 ],
             );
         case "break":
@@ -1174,7 +1170,7 @@ export function returnStatement(
     }
     const frame = scope.finallies.at(-1);
     if (frame) {
-        const kind = this.returnedHeld(scope);
+        const kind = returnedHeld(scope);
         const result =
             kind === "void"
                 ? value
@@ -1218,7 +1214,7 @@ export function returnStatement(
  * What a pending return holds: an async function's settles its promise
  * after the finally blocks; a generator's holds nothing.
  */
-export function returnedHeld(this: ProgramEmitter, scope: Scope): Held {
+function returnedHeld(scope: Scope): Held {
     return scope.generator ? "void" : scope.result;
 }
 
@@ -1238,7 +1234,7 @@ export function yieldStatement(
         ];
     const iteration = this.temporary();
     const next = this.temporary();
-    return this.braced([
+    return braced([
         `bbl::ir::Iteration ${iteration}(${this.expression(expression.value!, "value", scope)});`,
         ...this.leavingIteration(iteration, scope, [
             `while (auto ${next} = ${iteration}.next()) co_yield std::move(*${next});`,
@@ -1318,12 +1314,11 @@ export function jump(
         );
     if (kind === "continue" && target.kind !== "loop")
         return refuse(node, `A continue whose label names no loop.`);
-    return this.jumpThrough(scope.finallies.length, target, kind, scope);
+    return jumpThrough(scope.finallies.length, target, kind, scope);
 }
 
 /** A jump to `target` from inside the innermost `depth` finally frames of the scope. */
-export function jumpThrough(
-    this: ProgramEmitter,
+function jumpThrough(
     depth: number,
     target: JumpTarget,
     kind: "break" | "continue",
@@ -1346,17 +1341,13 @@ export function jumpThrough(
 }
 
 /** A loop body with its `continue` label after it, where a continue jumps there. */
-export function loopBody(
-    this: ProgramEmitter,
-    lines: readonly string[],
-    target: JumpTarget,
-): string[] {
+function loopBody(lines: readonly string[], target: JumpTarget): string[] {
     return target.continueUsed
-        ? [...this.braced(lines), `${target.continueName}:;`]
+        ? [...braced(lines), `${target.continueName}:;`]
         : [...lines];
 }
 
-export function breakLabel(this: ProgramEmitter, target: JumpTarget): string[] {
+function breakLabel(target: JumpTarget): string[] {
     return target.breakUsed ? [`${target.breakName}:;`] : [];
 }
 
@@ -1373,13 +1364,13 @@ export function loop(
             ? `static_cast<void>(${this.expression(statement.update, undefined, scope)})`
             : "";
         const body = indent(
-            this.loopBody(this.block(statement.body, scope), target),
+            loopBody(this.block(statement.body, scope), target),
         );
         return [
             ...(statement.testAfter
                 ? ["do {", ...body, `} while (${test});`]
                 : [`for (; ${test}; ${update}) {`, ...body, "}"]),
-            ...this.breakLabel(target),
+            ...breakLabel(target),
         ];
     });
 }
@@ -1423,13 +1414,60 @@ export function elementLoop(
                                   local.declaration,
                               ),
                     ),
-                    ...this.loopBody(this.block(body, scope), target),
+                    ...loopBody(this.block(body, scope), target),
                 ]),
                 "}",
             ]),
         ]),
         "}",
-        ...this.breakLabel(target),
+        ...breakLabel(target),
+    ]);
+}
+
+/**
+ * A loop over the C++ `range` of `source` held once (itself, where none is
+ * given), whose `member` of each, held as `held`, its local takes; `skip`
+ * tests one the loop passes over.
+ */
+export function nativeRangeLoop(
+    this: ProgramEmitter,
+    statement: IrStatement & { kind: "for-of" | "for-in" },
+    scope: Scope,
+    loop: {
+        readonly source: () => string;
+        readonly range?: (source: string) => string;
+        readonly member?: (each: string) => string;
+        readonly held: Held;
+        readonly skip?: (source: string, each: string) => string;
+    },
+): string[] {
+    const { local } = statement;
+    const source = this.temporary();
+    const each = this.temporary();
+    return this.withTarget(scope, "loop", statement.label, (target) => [
+        "{",
+        ...indent([
+            `const auto ${source} = ${loop.source()};`,
+            `for (const auto& ${each} : ${loop.range?.(source) ?? source}) {`,
+            ...indent([
+                ...(loop.skip
+                    ? [`if (${loop.skip(source, each)}) continue;`]
+                    : []),
+                this.declaration(
+                    local,
+                    this.convert(
+                        loop.member?.(each) ?? each,
+                        loop.held,
+                        this.localHeld(local),
+                        local.declaration,
+                    ),
+                ),
+                ...loopBody(this.block(statement.body, scope), target),
+            ]),
+            "}",
+        ]),
+        "}",
+        ...breakLabel(target),
     ]);
 }
 
@@ -1482,10 +1520,10 @@ export function forOfStatement(
                         local.declaration,
                     ),
                 ),
-                ...this.loopBody(this.block(statement.body, scope), target),
+                ...loopBody(this.block(statement.body, scope), target),
             ]),
             "}",
-            ...this.breakLabel(target),
+            ...breakLabel(target),
         ];
         // Closing awaits, which no destructor can: it is the loop's
         // finalizer. Its error wins over all but a throw.
@@ -1576,12 +1614,12 @@ export function forOfStatement(
                         local,
                         this.convertSpelled(item, kind, local.declaration),
                     ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
+                    ...loopBody(this.block(statement.body, scope), target),
                 ]),
                 "}",
             ]),
             "}",
-            ...this.breakLabel(target),
+            ...breakLabel(target),
         ]);
     }
     // A native dictionary's `Object.entries(dict)` destructured in `for...of`.
@@ -1592,87 +1630,24 @@ export function forOfStatement(
     const dictHeld =
         entriesDict && this.unwrapNativeHeld(this.heldOf(entriesDict));
     const dictValue = dictHeld ? dictionaryOf(dictHeld) : undefined;
-    if (entriesDict && dictHeld && dictValue) {
-        const values = this.temporary();
-        const member = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${values} = bbl::ir::record_native_entries(${this.expression(entriesDict, dictHeld, scope)});`,
-                `for (const auto& ${member} : ${values}) {`,
-                ...indent([
-                    this.declaration(
-                        local,
-                        this.convert(
-                            member,
-                            heldEntry("string", dictValue),
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
-    if (entriesDict && dictHeld === "json") {
-        const values = this.temporary();
-        const member = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${values} = bbl::ir::json_native_entries(${this.expression(entriesDict, "json", scope)});`,
-                `for (const auto& ${member} : ${values}) {`,
-                ...indent([
-                    this.declaration(
-                        local,
-                        this.convert(
-                            member,
-                            heldEntry("string", "json"),
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
-    if (iterable === "json") {
-        const values = this.temporary();
-        const member = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${values} = ${this.expression(statement.iterable, "json", scope)};`,
-                `for (const auto& ${member} : ${values}.elements()) {`,
-                ...indent([
-                    this.declaration(
-                        local,
-                        this.convert(
-                            member,
-                            "json",
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
+    if (entriesDict && dictHeld && dictValue)
+        return this.nativeRangeLoop(statement, scope, {
+            source: () =>
+                `bbl::ir::record_native_entries(${this.expression(entriesDict, dictHeld, scope)})`,
+            held: heldEntry("string", dictValue),
+        });
+    if (entriesDict && dictHeld === "json")
+        return this.nativeRangeLoop(statement, scope, {
+            source: () =>
+                `bbl::ir::json_native_entries(${this.expression(entriesDict, "json", scope)})`,
+            held: heldEntry("string", "json"),
+        });
+    if (iterable === "json")
+        return this.nativeRangeLoop(statement, scope, {
+            source: () => this.expression(statement.iterable, "json", scope),
+            range: (values) => `${values}.elements()`,
+            held: "json",
+        });
     // A native map's `keys()`/`values()` or a native set's `values()`/`keys()` (`mapIteration`).
     const iteration = mapIteration(statement.iterable);
     const iterReceiverHeld =
@@ -1704,37 +1679,21 @@ export function forOfStatement(
             : (iterSetMembers ??
               membersOf(iterable) ??
               (entries && heldEntry(entries.key, entries.value)));
-    if (members) {
+    if (members)
         // A native set's members or a native map's entries (each a copy
         // of its key and value), keys or values, in insertion order,
         // live: one added during the loop is visited, one deleted before
         // its turn is not.
-        const values = this.temporary();
-        const member = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${values} = ${this.expression(container, map || iterSetMembers ? iterReceiverHeld! : iterable, scope)};`,
-                `for (const auto& ${member} : ${values}) {`,
-                ...indent([
-                    this.declaration(
-                        local,
-                        this.convert(
-                            part ? `${member}.${part}` : member,
-                            members,
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
+        return this.nativeRangeLoop(statement, scope, {
+            source: () =>
+                this.expression(
+                    container,
+                    map || iterSetMembers ? iterReceiverHeld! : iterable,
+                    scope,
+                ),
+            member: (member) => (part ? `${member}.${part}` : member),
+            held: members,
+        });
     const spelled = this.spell(statement.iterable, scope);
     // A proven recursive fill the reach folded into a packaged walk:
     // the loop over a container's `entities` whose body is the one
@@ -1778,64 +1737,21 @@ export function forInStatement(
     statement: IrStatement & { kind: "for-in" },
     scope: Scope,
 ): string[] {
-    const object = this.temporary();
     const kind = this.unwrapNativeHeld(this.heldOf(statement.object));
-    if (kind === "json") {
-        const key = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${object} = ${this.expression(statement.object, "json", scope)};`,
-                `for (const auto& ${key} : ${object}.for_in_keys()) {`,
-                ...indent([
-                    `if (!${object}.has_own(${key})) continue;`,
-                    this.declaration(
-                        local,
-                        this.convert(
-                            key,
-                            "string",
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
-    if (dictionaryOf(kind)) {
-        // A native dictionary's keys as JavaScript orders them, one
-        // deleted before its turn skipped.
-        const key = this.temporary();
-        const local = statement.local;
-        return this.withTarget(scope, "loop", statement.label, (target) => [
-            "{",
-            ...indent([
-                `const auto ${object} = ${this.expression(statement.object, kind, scope)};`,
-                `for (const auto& ${key} : bbl::ir::record_keys(${object})) {`,
-                ...indent([
-                    `if (!${object}.has(${key})) continue;`,
-                    this.declaration(
-                        local,
-                        this.convert(
-                            key,
-                            "string",
-                            this.localHeld(local),
-                            local.declaration,
-                        ),
-                    ),
-                    ...this.loopBody(this.block(statement.body, scope), target),
-                ]),
-                "}",
-            ]),
-            "}",
-            ...this.breakLabel(target),
-        ]);
-    }
+    // A native dictionary's keys as JavaScript orders them, one deleted
+    // before its turn skipped.
+    if (kind === "json" || dictionaryOf(kind))
+        return this.nativeRangeLoop(statement, scope, {
+            source: () => this.expression(statement.object, kind, scope),
+            range: (object) =>
+                kind === "json"
+                    ? `${object}.for_in_keys()`
+                    : `bbl::ir::record_keys(${object})`,
+            skip: (object, key) =>
+                `!${object}.${kind === "json" ? "has_own" : "has"}(${key})`,
+            held: "string",
+        });
+    const object = this.temporary();
     return this.elementLoop(
         `bbl::ir::Value(bbl::ir::for_in_keys(${object}))`,
         statement.local,
@@ -1892,7 +1808,7 @@ export function switchStatement(
             "A function one clause of a switch declares and another reads as a value is not spelled yet.",
         );
     return this.withTarget(scope, "switch", statement.label, (target) => [
-        ...this.braced([
+        ...braced([
             this.evaluatedOnce("auto", value, discriminant.cpp, {
                 isConst: true,
             }),
@@ -1909,7 +1825,7 @@ export function switchStatement(
                 "}",
             ]),
         ]),
-        ...this.breakLabel(target),
+        ...breakLabel(target),
     ]);
 }
 
@@ -2000,7 +1916,7 @@ export function finalized(
     } finally {
         scope.finallies.pop();
     }
-    const kind = this.returnedHeld(scope);
+    const kind = returnedHeld(scope);
     const completes = frame.returns || frame.jumps.length > 0;
     const last = finalizer(pending);
     const goesOn = (code: number, lines: readonly string[]): string[] => [
@@ -2008,7 +1924,7 @@ export function finalized(
         ...indent(lines),
         "}",
     ];
-    return this.braced([
+    return braced([
         `std::exception_ptr ${pending};`,
         ...(completes ? [`int ${frame.completion} = 0;`] : []),
         ...(frame.returns && kind !== "void"
@@ -2022,7 +1938,7 @@ export function finalized(
         ...frame.jumps.flatMap((jump, code) =>
             goesOn(
                 2 + code,
-                this.jumpThrough(
+                jumpThrough(
                     scope.finallies.length,
                     jump.target,
                     jump.kind,
@@ -2039,7 +1955,7 @@ export function returnThrough(
     frame: FinallyFrame,
     scope: Scope,
 ): string[] {
-    const kind = this.returnedHeld(scope);
+    const kind = returnedHeld(scope);
     const outer = scope.finallies.at(-1);
     if (outer) {
         outer.returns = true;
