@@ -1968,31 +1968,18 @@ function runtimeEntry(name: string): RuntimeFeatureEntry | undefined {
 }
 
 /**
- * Derive `active`/`activatedBy` from the parts a row reads. Where the
- * parts are a second reading of what the emitter consumed, a disagreement
- * is a table that no longer mirrors its emitter -- which `checkedRow`
- * turns into a generation failure instead of a silently wrong inventory.
+ * The row of a loader flag, whose `active` is a second reading of what the
+ * emitter consumed: a disagreement is a table that no longer mirrors its
+ * emitter, and fails generation.
  */
-function activation(
-    parts: ReadonlyArray<readonly [boolean, string]>,
-    inactive: string,
-): { active: boolean; activatedBy: string } {
-    const reasons = parts.filter(([on]) => on).map(([, reason]) => reason);
-    return reasons.length > 0
-        ? { active: true, activatedBy: reasons.join("; ") }
-        : { active: false, activatedBy: inactive };
-}
-
-function checkedRow(
+function checkedEmitOption(
     name: string,
-    mechanism: FeatureActivationMechanism,
     emitted: boolean,
-    parts: ReadonlyArray<readonly [boolean, string]>,
+    active: boolean,
+    reason: string,
     inactive: string,
     upstreamProvenance: string,
-    consumers: readonly FeatureActivationConsumer[],
 ): FeatureActivationRow {
-    const { active, activatedBy } = activation(parts, inactive);
     if (active !== emitted) {
         refuseGeneration(
             name,
@@ -2002,14 +1989,14 @@ function checkedRow(
                 `src/feature-activation.ts beside the emitter's value.`,
         );
     }
-    return {
+    return row(
         name,
-        mechanism,
+        "emit-option",
         active,
-        activatedBy,
+        active ? reason : inactive,
         upstreamProvenance,
-        consumers: [...consumers],
-    };
+        ["loader flag"],
+    );
 }
 
 function row(
@@ -2205,23 +2192,17 @@ function emitOptionRows(
         .map((shader) => shader.family)
         .join(", ");
     return [
-        checkedRow(
+        checkedEmitOption(
             "nonTrianglePrimitives",
-            "emit-option",
             emit.nonTrianglePrimitives,
-            [
-                [
-                    inputs.specialization.nonTrianglePrimitives,
-                    "a glTF primitive has mode !== 4",
-                ],
-            ],
+            inputs.specialization.nonTrianglePrimitives,
+            "a glTF primitive has mode !== 4",
             "every glTF primitive is a triangle list (or there are " +
                 "no glTF assets)",
             "src/loader-gltf/gltf-feature-registry.ts primitive row, the " +
                 "anyPrimitive(mode !== 4) half -> gltf-feature-primitive.js; " +
                 "the hasNegDetNode half is unconditional inline code in the " +
                 "generated loader (clockwise_front_face)",
-            ["loader flag"],
         ),
         plannedRow(
             "nodeVisibility",
@@ -2234,75 +2215,51 @@ function emitOptionRows(
                 "KHR_node_visibility -> gltf-ext-node-visibility.js",
             ["loader flag", "renderer plan"],
         ),
-        checkedRow(
+        checkedEmitOption(
             "animationPointer",
-            "emit-option",
             emit.animationPointer,
-            [
-                [
-                    inputs.specialization.animationPointer,
-                    "an asset uses KHR_animation_pointer",
-                ],
-            ],
+            inputs.specialization.animationPointer,
+            "an asset uses KHR_animation_pointer",
             "no asset uses KHR_animation_pointer",
             "src/loader-gltf/gltf-feature-registry.ts: " +
                 "KHR_animation_pointer -> gltf-feature-animation-pointer.js",
-            ["loader flag"],
         ),
-        checkedRow(
+        checkedEmitOption(
             "gltfInteractivity",
-            "emit-option",
             emit.gltfInteractivity ?? false,
-            [
-                [
-                    inputs.specialization.interactivity,
-                    "an asset carries the KHR_interactivity extension",
-                ],
-            ],
+            inputs.specialization.interactivity,
+            "an asset carries the KHR_interactivity extension",
             "no asset carries the KHR_interactivity extension",
             "src/loader-gltf/gltf-feature-registry.ts: the " +
                 "j.extensions?.KHR_interactivity predicate -> " +
                 "gltf-feature-interactivity.js",
-            ["loader flag"],
         ),
-        checkedRow(
+        checkedEmitOption(
             "animationPointerMaterials",
-            "emit-option",
             emit.animationPointerMaterials,
-            [
-                [
-                    inputs.specialization.animationPointerMaterials,
-                    "a KHR_animation_pointer channel targets /materials/...",
-                ],
-            ],
+            inputs.specialization.animationPointerMaterials,
+            "a KHR_animation_pointer channel targets /materials/...",
             "no animation-pointer channel targets materials",
             "the pinned animation-pointer split: material targets pull " +
                 "their own writers (src/loader-gltf/animation-pointer-ext.ts) " +
                 "while the base module resolves node targets, so a " +
                 "node-only scene never carries the material half",
-            ["loader flag"],
         ),
-        checkedRow(
+        checkedEmitOption(
             "gaussianSplats",
-            "emit-option",
             emit.gaussianSplats,
-            [
-                [
-                    inputs.specialization.gaussianSplats,
-                    "an asset uses KHR_gaussian_splatting (its GS primitives " +
-                        "were converted to the pin's own splat rows at " +
-                        "packaging, and the loader builds one cloud per row " +
-                        "buffer and registers it through the container's scene " +
-                        "hook)",
-                ],
-            ],
+            inputs.specialization.gaussianSplats,
+            "an asset uses KHR_gaussian_splatting (its GS primitives " +
+                "were converted to the pin's own splat rows at " +
+                "packaging, and the loader builds one cloud per row " +
+                "buffer and registers it through the container's scene " +
+                "hook)",
             "no asset uses KHR_gaussian_splatting",
             "src/loader-gltf/gltf-feature-registry.ts: " +
                 "KHR_gaussian_splatting -> " +
                 "gltf-feature-gaussian-splatting.js; its preParse strips " +
                 "the GS primitives and its applyAsset packs the rows " +
                 "src/loader-splat/load-splat.ts#attachParsedSplat consumes",
-            ["loader flag"],
         ),
         row(
             "imageBasedLighting",
@@ -2316,20 +2273,14 @@ function emitOptionRows(
             "src/loader-gltf/gltf-ext-lights-image-based.ts",
             ["renderer plan"],
         ),
-        checkedRow(
+        checkedEmitOption(
             "punctualLights",
-            "emit-option",
             emit.punctualLights,
-            [
-                [
-                    emit.assetLightNodes !== undefined,
-                    "an asset's executed light plan registers punctual light nodes",
-                ],
-            ],
+            emit.assetLightNodes !== undefined,
+            "an asset's executed light plan registers punctual light nodes",
             "no asset registers a punctual light node",
             "src/loader-gltf/gltf-feature-lights-punctual.ts " +
                 "(KHR_lights_punctual)",
-            ["loader flag"],
         ),
         row(
             "standardLightLists",
@@ -2694,7 +2645,7 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
             : "no glTF assets to check";
     const gate: readonly FeatureActivationConsumer[] = ["generation gate"];
     // The frozen constant's own value, when the caller read it from the
-    // pin. A checked count above it is the same drift `checkedRow`
+    // pin. A checked count above it is the same drift `checkedEmitOption`
     // refuses on: the gate would have thrown before rows were built.
     if (
         inputs.pinnedMaxLights !== undefined &&
