@@ -6400,11 +6400,14 @@ template <typename... Arguments>
         const auto answered = detail::call_trap(*proxied, "has", name);
         return answered ? truthy(*answered) : has_property(proxied->first, key);
     }
-    if (const auto* reference = object.get_if<ObjectRef>()) {
+    const auto* reference = object.get_if<ObjectRef>();
+    const auto* function = object.get_if<Function>();
+    const auto* engine_object = object.get_if<EngineObject>();
+    const bool array = object.is<Array<Value>>() || (engine_object && engine_object->is_array());
+    if ((reference || function || array) && has_own(object, name))
+        return true;
+    if (reference) {
         const Object& target = **reference;
-        if (const auto* numbers = detail::typed_numbers_of(target.internal))
-            if (const auto index = detail::index_key(name))
-                return *index < detail::typed_length(*numbers);
         if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
         if ((name == "name" || name == "message") &&
@@ -6415,27 +6418,19 @@ template <typename... Arguments>
             if ((collection && !collection->weak()) || detail::typed_numbers_of(target.internal))
                 return true;
         }
-        return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
+        return find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
                find_unrepresented(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
-    const auto* engine_object = object.get_if<EngineObject>();
-    if (object.is<Array<Value>>() || (engine_object && engine_object->is_array())) {
-        if (has_own(object, name))
-            return true;
+    if (array) {
         const auto& members = detail::array_prototype_members;
         return std::find(members.begin(), members.end(), name) != members.end() ||
                name == "@@iterator" || js::object_prototype_has_property(name);
     }
-    if (const auto* function = object.get_if<Function>()) {
-        const Value own = detail::function_properties(*function);
-        if (const auto* properties = own.get_if<ObjectRef>())
-            if ((*properties)->shape->find(name))
-                return true;
+    if (function) {
         const auto& members = detail::function_members;
-        return detail::function_owns(*function, name) ||
-               find_static(detail::class_of(*function), name) ||
+        return find_static(detail::class_of(*function), name) ||
                std::find(members.begin(), members.end(), name) != members.end() ||
                js::object_prototype_has_property(name);
     }
