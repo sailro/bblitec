@@ -83,3 +83,8 @@ export function defineHostAccessor(
 export function isInstrumentationHostGlobal(name: string): boolean {
     return HOST_GLOBALS.get(name)?.kind === "instrumentation";
 }
+
+/** Whether a library global's read is `screen`'s, which the window's realm measures. */
+export function readsScreen(name: string): boolean {
+    return name === "screen" || name.startsWith("screen.");
+}

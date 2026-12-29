@@ -21,6 +21,7 @@ import { lightKindFacts, lightKinds, type LightKind } from "./types.js";
 import {
     UI_CHILD_COLLECTIONS,
     UI_LAYOUT_EXTENTS,
+    UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     UI_TREE_READS,
     uiInputModeCpp,
@@ -80,10 +81,33 @@ const UI_STRING_REFLECTED_KEYS: readonly string[] = [
     "className",
     "title",
     "placeholder",
-    "src",
-    "href",
     "alt",
     "name",
+];
+
+/**
+ * The URL attributes, each with the elements whose member resolves it against the document's URL
+ * (`element_url`): another element has no such member.
+ */
+const UI_URL_KEYS: readonly (readonly [
+    property: string,
+    tags: readonly string[],
+])[] = [
+    ["href", UI_LINK_TAGS],
+    [
+        "src",
+        [
+            "img",
+            "video",
+            "audio",
+            "source",
+            "track",
+            "script",
+            "iframe",
+            "embed",
+            "input",
+        ],
+    ],
 ];
 
 /** The C++ test of a record being of `family`, whose members alone it has. */
@@ -825,6 +849,18 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
             has: "always",
         };
     }),
+    ...UI_URL_KEYS.map(([name, tags]): DynamicPropertyEntry => {
+        const declared = `element_has_tag(ui_engine, ui, {${tags.map((tag) => stringLiteral(tag)).join(", ")}})`;
+        return {
+            keys: [name],
+            get: `${declared} ? Value(element_url(ui_engine, ui, ${stringLiteral(name)})) : Value()`,
+            set: [
+                `ui_set_attribute(ui_engine, ui, ${stringLiteral(name)},`,
+                "                 is_nullish(value) ? std::string{} : to_string(value));",
+            ],
+            has: { when: declared },
+        };
+    }),
     {
         keys: ["ariaLabel"],
         get: 'Value(ui_get_attribute(ui_engine, ui, "aria-label"))',
@@ -1184,25 +1220,29 @@ function alwaysHasKeys(entries: readonly DynamicPropertyEntry[]): string[] {
     return out;
 }
 
-/** Whether the record `record` of `handle` has `key`: a table's names, and those a predicate gates. */
+/**
+ * Whether the object `handle` names has `key`: a table's names, and those a predicate over what
+ * `record` declares gates.
+ */
 function renderRecordHasFn(
     name: string,
-    handle: string,
+    parameters: string,
     record: string,
     entries: readonly DynamicPropertyEntry[],
     names: readonly string[] = [],
 ): string {
     return [
-        renderKeyLookupFn(`${name}_always`, [
-            ...names,
-            ...alwaysHasKeys(entries),
-        ]),
+        renderKeyLookupFn(
+            `${name}_always`,
+            [...names, ...alwaysHasKeys(entries.filter(({ guard }) => !guard))],
+            entries.filter(({ guard, has }) => guard && has === "always"),
+        ),
         "",
-        `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(const Engine& engine, ${handle} handle,`,
+        `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(${parameters},`,
         "    std::string_view key) {",
         `    if (${name}_always(key))`,
         "        return true;",
-        `    const auto& rec = handle_at(engine.${record}, handle);`,
+        `    ${record}`,
         ...entries.flatMap((entry) =>
             typeof entry.has === "object"
                 ? [
@@ -1257,8 +1297,8 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderRecordHasFn(
             "loaded_light_has_own",
-            "LightHandle",
-            "lights",
+            "const Engine& engine, LightHandle handle",
+            "const auto& rec = handle_at(engine.lights, handle);",
             LIGHT_PROPERTIES,
             ["lightType"],
         ),
@@ -1329,8 +1369,8 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderRecordHasFn(
             "camera_has",
-            "CameraHandle",
-            "cameras",
+            "const Engine& engine, CameraHandle handle",
+            "const auto& rec = handle_at(engine.cameras, handle);",
             CAMERA_PROPERTIES,
         ),
         "",
@@ -1427,8 +1467,8 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderRecordHasFn(
             "material_has",
-            "MaterialHandle",
-            "materials",
+            "const Engine& engine, MaterialHandle handle",
+            "const auto& rec = handle_at(engine.materials, handle);",
             MATERIAL_PROPERTIES,
         ),
         "",
@@ -1448,12 +1488,11 @@ export function renderEnginePropertyDispatch(): string {
         "    return std::nullopt;",
         "}",
         "",
-        renderKeyLookupFn(
+        renderRecordHasFn(
             "ui_element_has",
-            alwaysHasKeys(UI_ELEMENT_PROPERTIES.filter(({ guard }) => !guard)),
-            UI_ELEMENT_PROPERTIES.filter(
-                ({ guard, has }) => guard && has === "always",
-            ),
+            "Engine& engine, UiElementHandle ui",
+            "Engine& ui_engine = ui_document_engine(engine);",
+            UI_ELEMENT_PROPERTIES,
         ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,",

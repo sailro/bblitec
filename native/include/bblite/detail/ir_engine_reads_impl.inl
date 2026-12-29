@@ -163,6 +163,23 @@ template <typename Body>
         return Body{}(*std::get<0>(held), std::get<1>(held), args);
     });
 }
+
+/** Whether an element is one of `tags`, which alone have a member. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool
+element_has_tag(Engine& engine, UiElementHandle element,
+                std::initializer_list<std::string_view> tags) {
+    const auto& record = handle_at(engine.ui_elements, element);
+    return !record.svg_namespace && std::find(tags.begin(), tags.end(), record.tag) != tags.end();
+}
+
+/** An element's URL attribute, resolved against the document's URL as its property reads. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::string
+element_url(Engine& engine, UiElementHandle element, std::string_view name) {
+    const auto document_url = engine_object_reads().document_url;
+    if (!document_url)
+        throw std::logic_error("An element's URL is read without its document's.");
+    return ui_get_url_attribute(engine, element, name, document_url());
+}
 #endif
 
 /** A PBR material's `baseColorFactor`: the array the program gave it, else its record's lanes. */
@@ -413,12 +430,12 @@ scene_node_get(const EngineObject& object, std::string_view key) {
     if (object.get_if<pal::AudioContextHandle>())
         return key == "setSinkId";
 #endif
-#if BBLITE_HAS_UI
-    if (ui_handle_of(object))
-        return ui_element_has(key);
-#endif
     Engine* engine = reads_engine().try_get();
     if (engine) {
+#if BBLITE_HAS_UI
+        if (const auto ui = ui_handle_of(object))
+            return ui_element_has(*engine, *ui, key);
+#endif
         if (const auto* mat = object.get_if<MaterialHandle>())
             return material_has(*engine, *mat, key);
         if (const auto* camera = object.get_if<CameraHandle>())

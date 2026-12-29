@@ -14,7 +14,6 @@ import {
     uiCheckedCpp,
     uiFormValueCpp,
     uiSetFormValueCpp,
-    uiLinkHrefCpp,
     uiSelectedCpp,
     uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
@@ -30,6 +29,7 @@ import {
     uiSetInnerRmlCpp,
     uiSetTextCpp,
     uiSetTabIndexCpp,
+    uiUrlAttributeCpp,
     uiTabIndexCpp,
     uiTabIndexStoreRefusal,
     uiSetDownloadNameCpp,
@@ -345,7 +345,12 @@ function videoRead(
     switch (attribute?.kind) {
         case "url":
             return {
-                cpp: `bbl::ui_get_url_attribute(${engine}, ${element}, ${stringLiteral(attribute.attribute)}, ${documentUrl})`,
+                cpp: uiUrlAttributeCpp(
+                    engine,
+                    element,
+                    attribute.attribute,
+                    documentUrl,
+                ),
                 primitive: "string",
             };
         case "enumerated":
@@ -546,7 +551,7 @@ export function uiElementRead(
     // A link's href: its attribute resolved against the document's URL.
     if (name === "href" && declaresTags(object, UI_LINK_TAGS))
         return {
-            cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
+            cpp: uiUrlAttributeCpp(engine, object.cpp, "href", documentUrl),
             primitive: "string",
         };
     // A layout extent: a canvas's client

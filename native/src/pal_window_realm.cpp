@@ -994,7 +994,6 @@ struct WindowDocument : std::enable_shared_from_this<WindowDocument> {
     PlatformEventListeners<void()> fullscreen_listeners;
     std::weak_ptr<Engine> pointer_lock_owner;
     ApplicationErrors* errors = nullptr;
-    const bool screen_identity = true;
 };
 thread_local WindowDocument* document = nullptr;
 WindowDocument& current_document() {
@@ -2292,7 +2291,6 @@ ScreenMetrics window_screen_metrics() {
         throw std::logic_error("Window screen has no layout snapshot.");
     return layout->screen;
 }
-const void* window_screen_identity() { return std::addressof(current_document().screen_identity); }
 namespace {
 void adopt_window_pointer_states() {
     auto& doc = current_document();

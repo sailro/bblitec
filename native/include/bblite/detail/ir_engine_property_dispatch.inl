@@ -768,14 +768,14 @@ ui_element_get(Engine& engine, const UiElementRef& ui, std::string_view key) {
         return Value(ui_get_attribute(ui_engine, ui, "title"));
     if (key == "placeholder")
         return Value(ui_get_attribute(ui_engine, ui, "placeholder"));
-    if (key == "src")
-        return Value(ui_get_attribute(ui_engine, ui, "src"));
-    if (key == "href")
-        return Value(ui_get_attribute(ui_engine, ui, "href"));
     if (key == "alt")
         return Value(ui_get_attribute(ui_engine, ui, "alt"));
     if (key == "name")
         return Value(ui_get_attribute(ui_engine, ui, "name"));
+    if (key == "href")
+        return element_has_tag(ui_engine, ui, {"a", "area"}) ? Value(element_url(ui_engine, ui, "href")) : Value();
+    if (key == "src")
+        return element_has_tag(ui_engine, ui, {"img", "video", "audio", "source", "track", "script", "iframe", "embed", "input"}) ? Value(element_url(ui_engine, ui, "src")) : Value();
     if (key == "ariaLabel")
         return Value(ui_get_attribute(ui_engine, ui, "aria-label"));
     if (key == "inputMode")
@@ -1002,8 +1002,8 @@ ui_element_get(Engine& engine, const UiElementRef& ui, std::string_view key) {
     return std::nullopt;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 56> kKeys{{"id", "className", "title", "placeholder", "src", "href", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "children", "childNodes", "parentElement", "parentNode", "firstElementChild", "lastElementChild", "previousElementSibling", "nextElementSibling", "firstChild", "lastChild", "previousSibling", "nextSibling", "nodeType", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "offsetWidth", "offsetHeight", "clientWidth", "clientHeight", "scrollWidth", "scrollHeight", "getBoundingClientRect"}};
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has_always(std::string_view key) {
+    static constexpr std::array<std::string_view, 54> kKeys{{"id", "className", "title", "placeholder", "alt", "name", "ariaLabel", "inputMode", "type", "disabled", "hidden", "readOnly", "tagName", "nodeName", "textContent", "innerText", "innerHTML", "value", "checked", "tabIndex", "isConnected", "isContentEditable", "scrollLeft", "scrollTop", "style", "children", "childNodes", "parentElement", "parentNode", "firstElementChild", "lastElementChild", "previousElementSibling", "nextElementSibling", "firstChild", "lastChild", "previousSibling", "nextSibling", "nodeType", "focus", "blur", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "contains", "width", "height", "offsetWidth", "offsetHeight", "clientWidth", "clientHeight", "scrollWidth", "scrollHeight", "getBoundingClientRect"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
@@ -1023,6 +1023,18 @@ ui_element_get(Engine& engine, const UiElementRef& ui, std::string_view key) {
     if (key == "hasPointerCapture")
         return true;
 #endif
+    return false;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ui_element_has(Engine& engine, UiElementHandle ui,
+    std::string_view key) {
+    if (ui_element_has_always(key))
+        return true;
+    Engine& ui_engine = ui_document_engine(engine);
+    if (key == "href")
+        return element_has_tag(ui_engine, ui, {"a", "area"});
+    if (key == "src")
+        return element_has_tag(ui_engine, ui, {"img", "video", "audio", "source", "track", "script", "iframe", "embed", "input"});
     return false;
 }
 
@@ -1049,8 +1061,13 @@ BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
                          is_nullish(value) ? std::string{} : to_string(value));
         return true;
     }
-    if (key == "src") {
-        ui_set_attribute(ui_engine, ui, "src",
+    if (key == "alt") {
+        ui_set_attribute(ui_engine, ui, "alt",
+                         is_nullish(value) ? std::string{} : to_string(value));
+        return true;
+    }
+    if (key == "name") {
+        ui_set_attribute(ui_engine, ui, "name",
                          is_nullish(value) ? std::string{} : to_string(value));
         return true;
     }
@@ -1059,13 +1076,8 @@ BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,
                          is_nullish(value) ? std::string{} : to_string(value));
         return true;
     }
-    if (key == "alt") {
-        ui_set_attribute(ui_engine, ui, "alt",
-                         is_nullish(value) ? std::string{} : to_string(value));
-        return true;
-    }
-    if (key == "name") {
-        ui_set_attribute(ui_engine, ui, "name",
+    if (key == "src") {
+        ui_set_attribute(ui_engine, ui, "src",
                          is_nullish(value) ? std::string{} : to_string(value));
         return true;
     }

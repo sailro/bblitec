@@ -435,6 +435,8 @@ struct EngineObjectReads {
     std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
     bool (*worker_set)(const EngineObject& object, std::string_view key,
                        const Value& value) = nullptr;
+    /** The document's URL, which an element's URL attributes resolve against. */
+    std::string (*document_url)() = nullptr;
 };
 
 /** Registers a realm-scoped cleanup callback invoked before GC on `RealmScope` teardown. */
@@ -13797,6 +13799,25 @@ template <typename Write> [[nodiscard]] Value clipboard_value(Write) {
         shape, {Value(std::move(platform)), Value(std::string("Mozilla/5.0 (Native) BabylonLite")),
                 Value(language), Value(Array<Value>{Value(language)}), Value(processors),
                 Value(touch_points), Value(true), Value(), std::move(gpu), std::move(clipboard)});
+}
+
+/** `screen` as a value: one object, each of whose `members` is measured as it is read. */
+[[nodiscard]] inline const Value&
+screen_value(std::initializer_list<std::pair<std::string_view, double (*)()>> members) {
+    struct Slot {
+        Value screen;
+    };
+    auto& screen = js::realm_scratch<Slot>().screen;
+    if (is_nullish(screen)) {
+        screen = make_literal();
+        for (const auto& [name, measure] : members)
+            define_accessor(screen, name,
+                            detail::native_function(
+                                std::tuple{measure},
+                                [](auto& held, Args) { return Value(std::get<0>(held)()); }),
+                            {});
+    }
+    return screen;
 }
 
 inline std::string& document_title() {
