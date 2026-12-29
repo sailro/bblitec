@@ -5,8 +5,7 @@ line leading, fractional text widths, inline kerning and layout-unit line boxes,
 containment, static flex positions, flex defaults/order/first-baseline/fractional centering/overflow alignment/intrinsic sizing/automatic
 minimums, and native CSS grid formatting (explicit and auto-flow placement,
 named template areas, subgrid gutter contributions, spanning growth limits, fractional track remainders, intrinsic/relative/auto-repeat tracks and percentage
-row heights). See also closed upstream issue
-https://github.com/mikke89/RmlUi/issues/1005.
+row heights).
 
 diff --git a/Include/RmlUi/Core/Math.h b/Include/RmlUi/Core/Math.h
 index f161eff..74c2cd8 100644
@@ -1681,7 +1680,7 @@ index 68ec692..e1c7713 100644
 +			{
 +				Box format_box = item.box;
 +				if (initial_box_size.x < 0.f && flex_available_content_size.x >= 0.f)
-+					format_box.SetContent(Vector2f(flex_available_content_size.x - item.cross.sum_edges, initial_box_size.y));
++					format_box.SetContent(Vector2f(Math::Clamp(flex_available_content_size.x - item.cross.sum_edges, item.cross.min_size, item.cross.max_size), initial_box_size.y));
 +
 +				const float format_w = format_box.GetSize().x;
 +				float measured_height = 0.f;
