@@ -1475,6 +1475,28 @@ export function runLabSoundFixture(options: {
     });
 }
 
+/** Generated sources by file name, or all the features reach but some. */
+type UpstreamSourceSelection =
+    readonly string[] | { readonly except: readonly string[] };
+
+/** The emitted units of the selected sources: the numbered parts of a split one go with it. */
+function selectUpstreamUnits(
+    emitted: readonly string[],
+    selection: UpstreamSourceSelection,
+): string[] {
+    const sourceOf = (unit: string): string =>
+        basename(unit).replace(/\.part\d+\.cpp$/, ".cpp");
+    if ("except" in selection)
+        return emitted.filter(
+            (unit) => !selection.except.includes(sourceOf(unit)),
+        );
+    return selection.flatMap((source) => {
+        const units = emitted.filter((unit) => sourceOf(unit) === source);
+        assert.ok(units.length > 0, `the features emit no ${source}`);
+        return units;
+    });
+}
+
 export interface NativeFixtureOptions extends ExecutableRunOptions {
     /** One of several builds of a fixture, in `artifacts/<folder>/<variant>`. */
     variant?: string;
@@ -1483,11 +1505,11 @@ export interface NativeFixtureOptions extends ExecutableRunOptions {
     prelude?: string;
     /** Generated files by path in the build's folder, its first include folder; a `.cpp` one is compiled. */
     files?: Readonly<Record<string, string>>;
-    /** Features (and emit options beside the defaults) whose upstream tree the build's folder gets, and the units of `upstream/src` it compiles. */
+    /** Features (and emit options beside the defaults) whose upstream tree the build's folder gets, and the sources of it to compile. */
     upstream?: {
         readonly features: readonly Feature[];
         readonly options?: Partial<UpstreamEmitOptions>;
-        readonly sources?: readonly string[];
+        readonly sources?: UpstreamSourceSelection;
     };
     /** Include folders and units beside the fixture's own, from the repository's root. */
     includes?: readonly string[];
@@ -1510,11 +1532,15 @@ export function runNativeFixture(
         options.variant ? join(fixture, options.variant) : fixture,
         options.files ?? {},
     );
-    if (options.upstream)
-        emitUpstreamGenerated(output, [...options.upstream.features], {
-            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
-            ...options.upstream.options,
-        });
+    const upstreamUnits = options.upstream
+        ? selectUpstreamUnits(
+              emitUpstreamGenerated(output, [...options.upstream.features], {
+                  ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                  ...options.upstream.options,
+              }),
+              options.upstream.sources ?? [],
+          )
+        : [];
     const executable = join(output, "check.exe");
     let source = `test/fixtures/${fixture}.cpp`;
     if (options.prelude !== undefined) {
@@ -1540,9 +1566,7 @@ export function runNativeFixture(
         ...Object.keys(options.files ?? {})
             .filter((file) => file.endsWith(".cpp"))
             .map((file) => join(output, file)),
-        ...(options.upstream?.sources ?? []).map((file) =>
-            join(output, "upstream/src", file),
-        ),
+        ...upstreamUnits.map((unit) => join(output, unit)),
         ...(options.sources ?? []),
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
@@ -1557,6 +1581,53 @@ export function runNativeFixture(
             PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${options.env?.PATH ?? tools.environment.PATH ?? ""}`,
         },
     });
+}
+
+/** `runNativeFixture` with the scene core `features` generate and the PAL units it calls. */
+export function runSceneCoreFixture(
+    tools: WindowsBuildTools,
+    fixture: string,
+    features: readonly Feature[],
+    options: Omit<NativeFixtureOptions, "upstream" | "sources"> = {},
+): string {
+    return runNativeFixture(tools, fixture, {
+        ...options,
+        flags: ["/DSDL_STATIC_LIB", ...(options.flags ?? [])],
+        // The engine factory's unit needs the platform layer.
+        upstream: { features, sources: { except: ["engine.cpp"] } },
+        sources: [
+            "native/src/pal_gpu_shared.cpp",
+            "native/src/pal_gpu_images.cpp",
+        ],
+    });
+}
+
+/**
+ * Compiles `test/fixtures/<fixture>.cpp`, which needs no library and no unit
+ * beside its own, in `artifacts/<fixture>`, and expects it to print `ok`.
+ */
+export function runHeaderFixture(
+    tools: WindowsBuildTools,
+    fixture: string,
+    flags: readonly string[],
+): void {
+    const directory = resolve("artifacts", fixture);
+    mkdirSync(directory, { recursive: true });
+    const executable = resolve(directory, "check.exe");
+    runNativeFixtureCompiler(tools, [
+        ...flags,
+        resolve(`test/fixtures/${fixture}.cpp`),
+        `/Fo${directory}/`,
+        `/Fe${executable}`,
+    ]);
+    const result = spawnSync(executable, {
+        encoding: "utf8",
+        timeout: 20000,
+        env: tools.environment,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "ok");
 }
 
 /** `runNativeFixture` of `<name>-check.cpp`, which includes the Bullet PAL. */

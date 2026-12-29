@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import type { Feature } from "../src/compiler/types.js";
 import type { JsonObject } from "../src/json-fields.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
-import { writeGlbFixture } from "./glb-fixture.js";
+import { buildGlb } from "./glb-fixture.js";
 import {
     optionalNativeFixtureTools,
     runNativeFixture,
@@ -145,8 +145,7 @@ function load(
     const paths = documents.map((change, index) => {
         const { document, binary } = triangle();
         const path = join(directory, `${index}.glb`);
-        writeGlbFixture(path, change(document), binary);
-        const glb = readFileSync(path);
+        const glb = buildGlb(change(document), binary);
         damage(glb, index);
         writeFileSync(path, glb);
         return path;
@@ -158,7 +157,6 @@ function load(
                 "camera_math.cpp",
                 "gltf_glb_parser.cpp",
                 "gltf_runtime_loader.cpp",
-                "gltf_runtime_loader.part1.cpp",
                 "renderer_plan.cpp",
                 "scene_core.cpp",
                 "thin_instance_api.cpp",

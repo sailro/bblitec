@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
@@ -8,7 +7,7 @@ import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
-    runNativeFixtureCompiler,
+    runHeaderFixture,
 } from "./native-fixture.js";
 
 test("IR memory safety fixture covers realm isolation, weak collections, weak engine, bounded shapes, slot recycling, coroutines and Value teardown", (t) => {
@@ -17,25 +16,11 @@ test("IR memory safety fixture covers realm isolation, weak collections, weak en
         t.skip("Requires the Windows native fixture compiler.");
         return;
     }
-    const directory = resolve("artifacts/ir-memory-safety-check");
-    mkdirSync(directory, { recursive: true });
-    const executable = resolve(directory, "check.exe");
-    runNativeFixtureCompiler(tools, [
+    runHeaderFixture(tools, "ir-memory-safety-check", [
         "/DBBLITE_WORKERS=1",
         "/DBBLITE_OFFSCREEN_SURFACES=1",
         "/DBBLITE_SCENE_NODE_TRANSFORMS=0",
-        resolve("test/fixtures/ir-memory-safety-check.cpp"),
-        `/Fo${directory}/`,
-        `/Fe${executable}`,
     ]);
-    const result = spawnSync(executable, {
-        encoding: "utf8",
-        timeout: 20000,
-        env: tools.environment,
-    });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "ok");
 });
 
 test("emitted globals, inline caches and lazy globals are realm-isolated and reset on realm exit", () => {
