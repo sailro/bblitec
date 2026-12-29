@@ -6030,6 +6030,59 @@ console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps
     return expectNodeOutput(t, "closure-capture-alias", cpp, source);
 });
 
+test("passes a closure's captures by reference, a closure its body replaces copied once, as Node does", (t) => {
+    const source = `interface Item { x: number; name: string }
+let version = 0;
+function makeLookup(count: number) {
+    const items: Item[] = [];
+    const cache = new Map<string, Item>();
+    for (let i = 0; i < count; i++) items.push({ x: i, name: "n" + i });
+    const keyOf = (index: number): string => items[index]?.name ?? "none";
+    const entryAt = (index: number): Item | undefined => {
+        const key = keyOf(index);
+        const known = cache.get(key);
+        if (known) return known;
+        const item = items[index];
+        if (item) cache.set(key, item);
+        version++;
+        return item;
+    };
+    const xAt = (index: number): number | undefined => entryAt(index)?.x;
+    const grow = (index: number): void => {
+        items.push({ x: index * 10, name: "g" + index });
+        cache.clear();
+    };
+    return { xAt, grow, size: () => cache.size };
+}
+const lookup = makeLookup(3);
+console.log(lookup.xAt(1), lookup.xAt(9), lookup.size());
+lookup.grow(3);
+console.log(lookup.xAt(3), lookup.xAt(1), lookup.size(), version);
+
+function makeNext(names: string[], label: string): (index: number) => Item | undefined {
+    return (index) => {
+        next = makeNext(["other"], "replaced");
+        const name = names[index];
+        return name === undefined ? undefined : { x: names.length, name: name + label };
+    };
+}
+let next = makeNext(["a", "b"], "-first");
+const replacedAt = (index: number): string | undefined => next(index)?.name;
+console.log(replacedAt(1), replacedAt(0), replacedAt(1));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closure-kept-captures.ts",
+    });
+    assert.match(
+        cpp,
+        /f\d+_xAt\([^\n]*\{\n[^\n]*auto& (t\d+) = l\d+_entryAt; [^\n]*= f\d+_entryAt\(\1\.c0, \1\.c1, \1\.c2, l\d+_index\);/,
+    );
+    assert.match(
+        cpp,
+        /auto (t\d+) = g\d+_next\.ref\("next"\); [^\n]*= f\d+_anonymous\(\1\.c0, \1\.c1, l\d+_index\);/,
+    );
+    return expectNodeOutput(t, "closure-kept-captures", cpp, source);
+});
+
 test("returns a new object literal by value to the callers that only read its fields, as Node does", (t) => {
     const source = `interface Hit { d2: number; t: number; x: number; z: number }
 function segmentDistance2(px: number, pz: number, ax: number, az: number, bx: number, bz: number): Hit {

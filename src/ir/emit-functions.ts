@@ -684,10 +684,11 @@ export function typedElementStore(
 /**
  * An argument for a reference parameter, `cpp` of C++ type `type` read
  * off `operand` (the argument, or the closure whose capture it is): a
- * read of a global, a cell, or any non-local expression (such as a
- * struct field or array element that the call could overwrite or
- * reallocate) is copied; for an rvalue temporary, C++17 copy elision
- * makes this free. A literal is one already.
+ * read of a place the call could overwrite or reallocate (a global, a
+ * cell, a struct field, an array element) is copied; for an rvalue
+ * temporary, C++17 copy elision makes this free. A literal is one already,
+ * and nothing replaces what a name that keeps its value holds
+ * (`unchanging`).
  */
 export function referenceArgument(
     this: ProgramEmitter,
@@ -697,6 +698,8 @@ export function referenceArgument(
 ): string {
     const local = operand.local;
     if (operand.simple && operand.cpp === cpp) return cpp;
+    if (this.unchanging.has(operand.cpp) || this.unchanging.has(cpp))
+        return cpp;
     return !local || this.globals.has(local) || this.celled(local)
         ? `${type}(${cpp})`
         : cpp;
@@ -705,17 +708,14 @@ export function referenceArgument(
 /**
  * The receiver a method's or an accessor's body takes by reference
  * (`selfParameter`), `cpp` read off `receiver`: the body may replace
- * the place holding it (`referenceArgument`), which nothing does to a
- * name that keeps its value.
+ * the place holding it (`referenceArgument`).
  */
 export function receiverArgument(
     this: ProgramEmitter,
     receiver: Spelled & Pick<Operand, "local">,
     cpp: string = receiver.cpp,
 ): string {
-    return this.unchanging.has(cpp)
-        ? cpp
-        : this.referenceArgument(receiver, cpp, this.heldType(receiver.held));
+    return this.referenceArgument(receiver, cpp, this.heldType(receiver.held));
 }
 
 export function parameterName(

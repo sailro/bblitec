@@ -448,23 +448,31 @@ inline void on_realm_exit(void (*cleanup)()) {
 }
 
 namespace detail {
-/** The object's own box, whichever kind of box names it. */
-[[nodiscard]] inline EngineObject own_box(const EngineObject& object) {
-    const auto named = engine_object_reads().named;
-    auto own = named ? named(object) : std::nullopt;
-    return own ? *std::move(own) : object;
+/** What `read` answers for the object's own box, whichever kind of box names it. */
+template <typename Read>
+[[nodiscard]] decltype(auto) with_own_box(const EngineObject& object, Read&& read) {
+    if (const auto named = engine_object_reads().named)
+        if (const auto own = named(object))
+            return read(*own);
+    return read(object);
 }
 } // namespace detail
 
 [[nodiscard]] inline bool operator==(const EngineObject& left, const EngineObject& right) {
     return left.held_->equals(*right.held_) ||
-           detail::own_box(left).held_->equals(*detail::own_box(right).held_);
+           detail::with_own_box(left, [&](const EngineObject& own) {
+               return detail::with_own_box(right, [&](const EngineObject& other) {
+                   return own.held_->equals(*other.held_);
+               });
+           });
 }
-inline std::size_t EngineObject::hash() const { return detail::own_box(*this).held_->hash(); }
+inline std::size_t EngineObject::hash() const {
+    return detail::with_own_box(*this, [](const EngineObject& own) { return own.held_->hash(); });
+}
 inline js::WeakKey EngineObject::weak_key() const {
     if (auto key = lifetime_key())
         return *std::move(key);
-    const auto own = detail::own_box(*this).held_;
+    const auto own = detail::with_own_box(*this, [](const EngineObject& box) { return box.held_; });
     return js::WeakKey::from_value(
         &typeid(EngineObject), own->hash(), own, [](const void* left, const void* right) {
             return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
