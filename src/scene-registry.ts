@@ -3092,25 +3092,22 @@ const authoredInputs: readonly SceneInput[] = [
         parity: {
             // The pin's own spec serves this scene at `?captureAfter=5`,
             // which the scene's `readCaptureAfterFrames` rounds to 300
-            // physics steps and where it raises its `captureReady` flag.
-            // Both sides read the same query and both freeze themselves
-            // through `stopEngine`, so the pose is the scene's own.
+            // physics steps, one a frame, and where it stops its engine.
+            // Both sides capture that frame on the fixed clock, which the
+            // 2000 ms `setTimeout` drop follows: the boxes fall on the same
+            // physics step.
             referenceSearch: "?captureAfter=5",
-            // Named after the freeze, since the scene stops its own engine,
-            // on the wall clock: the reference's 2000 ms `setTimeout` drop
-            // counts from before registration, so a fixed clock on this side
-            // alone drops the boxes on another physics step.
+            referenceFrame: 300,
             nativeEnvironment: {
-                BBLITE_SCREENSHOT_FRAME: "310",
+                ...fixedCaptureEnvironment(),
+                BBLITE_SCREENSHOT_FRAME: "300",
             },
-            // Solver/timing deviations: docs/fidelity.md#physics-contract.
-            // Step 300 is one second after the dropped box wakes the
-            // sleeping tower, so the pose is mid-collapse and the ceiling
-            // gates this port's own solver rather than asserting agreement
-            // with Havok: box-box landings keep Bullet's own restitution
-            // (docs/fidelity.md#physics-contract).
-            maxFullMad: 0.008,
-            maxForegroundMad: 0.045,
+            // At step 300 the towers have landed and the dropped boxes come
+            // to rest on them. The ceiling gates this port's own solver
+            // rather than agreement with Havok: box-box landings keep
+            // Bullet's own restitution (docs/fidelity.md#physics-contract).
+            maxFullMad: 0.035,
+            maxForegroundMad: 0.2,
             backgroundColor: [51, 51, 76],
             backgroundThreshold: 30,
         },

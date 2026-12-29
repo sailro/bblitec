@@ -1215,6 +1215,15 @@
             "moduleSha256": "06085308b3a9837cbe70c8a6fa350c21defcb93559858be64ef33e68a574ef05"
         },
         {
+            "id": "scene44",
+            "sourceSha256": "8174a4e598b423b59edd7c679c48a5abbcae8e3d5a73d770a5adb20d69e9e98d",
+            "reference": "reference/scene44/babylon-lite-golden.png",
+            "referenceSha256": "e584e72a2b27e810c23f2a699d84e0bcd51c0f2afadb4ef47cff20869cc24c04",
+            "moduleSha256": "ce71f8c7aed47b755083411c094882bc916689d1b5b38b1b8dedc5afa7a571e8",
+            "referenceSearch": "?captureAfter=5",
+            "capturedAt": "2026-12-29T17:01:04.692Z"
+        },
+        {
             "id": "scene286",
             "sourceSha256": "37399b93f5d1df2236cbecdffb3fc94786a93ba992ebc5f3a60019e4b54134af",
             "reference": "reference/scene286/babylon-lite-golden.png",
@@ -1507,14 +1516,6 @@
             "reference": "reference/scene226/babylon-lite-golden.png",
             "referenceSha256": "baa1a38ea22bcff076ef302d06a0b01bd52760f6fd1544349da3aa3b0830f4d4",
             "moduleSha256": "c44aef867eeae38b318ad36a6285d29295a396458c9505826f85adf91802ac91"
-        },
-        {
-            "id": "scene44",
-            "sourceSha256": "8174a4e598b423b59edd7c679c48a5abbcae8e3d5a73d770a5adb20d69e9e98d",
-            "reference": "reference/scene44/babylon-lite-golden.png",
-            "referenceSha256": "11fc175f093eb2541bc26ba6f84a1c02ffb9afb27a4816b695a3c75bf8095e01",
-            "moduleSha256": "3c8fdde3e7366ecbd19ca206da48f767849d1a56e14ce13ec9539a3cc04d3bc9",
-            "referenceSearch": "?captureAfter=5"
         },
         {
             "id": "scene86",

@@ -661,6 +661,79 @@ test("the fixed clock starts and freezes for legacy canvases, HTML canvases and 
     }
 });
 
+test("the fixed clock takes over the timers still pending when the engine starts", () => {
+    const frames: Array<() => void> = [];
+    const microtasks: Array<() => void> = [];
+    // The wall clock's timers: a program awaits `setup` before its engine
+    // starts, and the late ones come due at any time after.
+    const native = new Map<number, () => void>();
+    const setNative = (callback: () => void): number => {
+        native.set(native.size + 1, callback);
+        return native.size;
+    };
+    const fireNative = (): void => {
+        for (const [id, callback] of [...native]) {
+            native.delete(id);
+            callback();
+        }
+    };
+    const marks: { dataset: Record<string, string> } = { dataset: {} };
+    const performance = { now: () => 999 };
+    const window = {
+        performance,
+        requestAnimationFrame: (callback: (time: number) => void): number => {
+            frames.push(() => callback(999));
+            return frames.length;
+        },
+        cancelAnimationFrame: (_id: number) => {},
+        setTimeout: (callback: () => void, _delay?: number): number =>
+            setNative(callback),
+        clearTimeout: (id: number) => {
+            native.delete(id);
+        },
+        setInterval: (callback: () => void, _delay?: number): number =>
+            setNative(callback),
+        clearInterval: (id: number) => {
+            native.delete(id);
+        },
+    };
+    runInNewContext(fixedAnimationFrameScript(6), {
+        window,
+        performance,
+        document: {
+            documentElement: marks,
+            getAnimations: () => [],
+            getElementById: () => null,
+            querySelector: () => marks,
+        },
+        queueMicrotask: (callback: () => void) => microtasks.push(callback),
+    });
+    const fired: string[] = [];
+    const record = (name: string) => () =>
+        fired.push(`${name} ${Math.round(performance.now())}`);
+    window.setTimeout(record("setup"), 1);
+    fireNative();
+    assert.deepEqual(fired, ["setup 0"]);
+
+    window.setTimeout(record("late"), 50);
+    window.setInterval(record("beat"), 40);
+    const cleared = window.setTimeout(record("cleared"), 10);
+    marks.dataset.fixedEngineStarting = "true";
+    // Wall time passes the delays before the engine's first frame.
+    fireNative();
+    window.clearTimeout(cleared);
+    const animate = (): void => {
+        window.requestAnimationFrame(animate);
+    };
+    window.requestAnimationFrame(animate);
+    for (let turn = 0; frames.length > 0 && turn < 12; turn++) {
+        frames.shift()!();
+        while (microtasks.length > 0) microtasks.shift()!();
+    }
+    assert.deepEqual(fired, ["setup 0", "late 50", "beat 50", "beat 83"]);
+    assert.equal(native.size, 0);
+});
+
 test("serves entry modules from their source-relative URL", async () => {
     const root = mkdtempSync(resolve(".capture-suite-reference-"));
     const entry = resolve(root, "nested", "entry.ts");
