@@ -9007,7 +9007,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [message, name] = plainArguments(call, spelling, 0, 2);
             return {
-                cpp: `bbl::ir::make_named_error(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
+                cpp: `bbl::ir::make_dom_exception(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
                 held: "value",
             };
         },
@@ -9287,7 +9287,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ...IR_ERROR_CLASSES,
             // Not a base: `super()` spells a message-first error.
             ["AggregateError", "bbl::ir::aggregate_error_class"] as const,
-            ["DOMException", "bbl::ir::error_class"] as const,
+            ["DOMException", "bbl::ir::dom_exception_class"] as const,
         ].map(([name, table]): [string, (value: string) => string] => [
             name,
             (value) => `bbl::ir::instance_of(${value}, ${table})`,

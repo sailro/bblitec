@@ -719,8 +719,8 @@ inline Value subtle_digest(const Value& algorithm, const Value& data) {
             c = static_cast<char>(c - 'a' + 'A');
     }
     if (upper != "SHA-256") {
-        throw js::NamedError("NotSupportedError",
-                             "subtle.digest only supports SHA-256 natively, got " + name);
+        throw js::make_dom_exception("subtle.digest only supports SHA-256 natively, got " + name,
+                                     "NotSupportedError");
     }
     const std::uint8_t* ptr = nullptr;
     std::size_t len = 0;

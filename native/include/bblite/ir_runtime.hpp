@@ -2551,25 +2551,29 @@ inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};
 inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, {}};
 inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
 inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
+inline const Class dom_exception_class{"DOMException", &error_class, {}, {}, nullptr, {}};
 
-/**
- * An Error holding its `name` as its own property, as a DOMException
- * (`new DOMException(message, name)`) does: own `message` and `name`,
- * neither enumerable.
- */
-[[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
-    static const Shape& shape =
-        Shape::root(&error_class).with("message", false).with("name", false);
+namespace detail {
+/** An error of `shape`, whose own `message` and `name`, neither enumerable, are its slots. */
+[[nodiscard]] inline Value make_named_error(const Shape& shape, std::string message,
+                                            std::string name) {
     ObjectSlots slots;
     slots.emplace_back(std::move(message));
     slots.emplace_back(std::move(name));
     return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
+} // namespace detail
+
+/** `new DOMException(message, name)`. */
+[[nodiscard]] inline Value make_dom_exception(std::string message, std::string name) {
+    static const Shape& shape =
+        Shape::root(&dom_exception_class).with("message", false).with("name", false);
+    return detail::make_named_error(shape, std::move(message), std::move(name));
+}
 
 /**
  * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
- * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
- * its own property (`make_named_error`).
+ * native error of a name no class here is (a `SyntaxError`) holds its name as its own property.
  */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
     const auto make_with_message = [&](const Shape& shape) {
@@ -2589,8 +2593,11 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
         return make_with_message(shape);
     }
-    if (name != "Error")
-        return make_named_error(std::move(message), std::string(name));
+    if (name != "Error") {
+        static const Shape& shape =
+            Shape::root(&error_class).with("message", false).with("name", false);
+        return detail::make_named_error(shape, std::move(message), std::string(name));
+    }
     static const Shape& shape = Shape::root(&error_class).with("message", false);
     return make_with_message(shape);
 }
@@ -12864,7 +12871,8 @@ private:
     } catch (const js::ThrownString& thrown) {
         return Value(thrown.value);
     } catch (const js::NamedError& native) {
-        return make_error(native.name, native.what());
+        return native.dom_exception ? make_dom_exception(native.what(), native.name)
+                                    : make_error(native.name, native.what());
     } catch (const std::exception& native) {
         return make_error("Error", native.what());
     }

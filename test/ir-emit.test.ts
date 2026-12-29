@@ -2878,6 +2878,64 @@ try {
     );
 });
 
+test("tells a DOMException from an Error, as Node does", (t) => {
+    const source = `
+function kind(run: () => unknown): void {
+    try {
+        run();
+    } catch (error) {
+        console.log(
+            (error as Error).name,
+            error instanceof Error,
+            error instanceof DOMException,
+            error instanceof TypeError,
+        );
+    }
+}
+kind(() => {
+    throw new DOMException("gone", "TypeError");
+});
+kind(() => {
+    throw new TypeError("wrong");
+});
+kind(() => {
+    throw new Error("plain");
+});
+kind(() => JSON.parse("{"));
+kind(() => atob("*"));
+kind(() => structuredClone(() => 1));
+const abort = new AbortController();
+abort.abort();
+kind(() => abort.signal.throwIfAborted());
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "dom-exception.ts",
+    });
+    // Node's own output: a vm context (`expectNodeOutput`) has no DOMException.
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/dom-exception", cpp, {
+                expectedOutput: [
+                    "TypeError true true false",
+                    "TypeError true false true",
+                    "Error true false false",
+                    "SyntaxError true false false",
+                    "InvalidCharacterError true true false",
+                    "DataCloneError true true false",
+                    "AbortError true true false",
+                    "",
+                ].join("\n"),
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
 test("reads and writes a URL's components and query, and a FormData's entries by name", (t) => {
     const source = `
 const url = new URL("https://example.com/a/b?x=1#h");

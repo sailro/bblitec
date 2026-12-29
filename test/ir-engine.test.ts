@@ -13284,7 +13284,7 @@ void main();
         },
     );
     for (const pattern of [
-        /bbl::ir::make_named_error\(/,
+        /bbl::ir::make_dom_exception\(/,
         /bbl::ir::instance_of\([^;]*bbl::ir::url_class\)/,
         /bbl::ir::stream_get_reader\(/,
         /bbl::ir::make_readable_stream\(/,
