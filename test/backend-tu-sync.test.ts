@@ -13,8 +13,6 @@ import { tmpdir } from "node:os";
 import { join, resolve, basename } from "node:path";
 import test from "node:test";
 import {
-    featureSources,
-    optionalSceneSources,
     reachedRuntimeSources,
     featureOrder,
 } from "../src/compiler/output-projection.js";
@@ -33,19 +31,25 @@ import type { Feature } from "../src/compiler/types.js";
 import { cmakePath, runCmakeScript } from "./cmake-script.js";
 
 const tools = discoverDevelopmentTools();
-const featureTus = [
-    ...new Set(
-        [
-            ...Object.values(featureSources).flat(),
-            ...optionalSceneSources.map(({ source }) => source),
-        ].filter(
-            (source) =>
-                source.startsWith("src/pal_sdl_gpu") && source.endsWith(".cpp"),
-        ),
-    ),
-];
+/** Every GPU unit a feature reaches, as features.cmake names it. */
+const featureTus = reachedRuntimeSources(featureOrder).filter((source) =>
+    /^src\/pal_sdl_gpu[a-z0-9_]*\.cpp$/.test(source),
+);
+const featureTuNames = featureTus.map((source) => basename(source)).sort();
 const dawnTwin = (source: string): string =>
-    source.replace("src/pal_sdl_gpu", "src/pal_dawn");
+    source.replace("pal_sdl_gpu", "pal_dawn");
+
+/** Empty files for the units of `backends` in `srcDir`. */
+function populateBackendStubs(
+    srcDir: string,
+    backends: readonly ("sdl" | "dawn")[],
+): void {
+    for (const file of featureTuNames) {
+        if (backends.includes("sdl")) writeFileSync(join(srcDir, file), "");
+        if (backends.includes("dawn"))
+            writeFileSync(join(srcDir, dawnTwin(file)), "");
+    }
+}
 
 test("every reached GPU translation unit has both backend implementations", () => {
     assert.ok(featureTus.length > 0);
@@ -84,10 +88,10 @@ test(
             mkdirSync(join(native, "src"), { recursive: true });
             const useSdl = backend !== "dawn";
             const useDawn = backend !== "sdl";
-            for (const source of featureTus) {
-                if (useSdl) writeFileSync(join(native, source), "");
-                if (useDawn) writeFileSync(join(native, dawnTwin(source)), "");
-            }
+            populateBackendStubs(
+                join(native, "src"),
+                backend === "both" ? ["sdl", "dawn"] : [backend],
+            );
             const absolute = (source: string): string => native + "/" + source;
             const shared = [
                 "src/pal_gpu_frame.cpp",
@@ -400,30 +404,6 @@ test("Dawn completes canvas readback before post-copy UI", () => {
     );
 });
 
-/** Every GPU unit's basename, as features.cmake names it. */
-function canonicalSdlGpuUnits(): string[] {
-    return reachedRuntimeSources(featureOrder)
-        .flatMap(
-            (source) =>
-                /^src\/(pal_sdl_gpu[a-z0-9_]*\.cpp)$/.exec(source)?.[1] ?? [],
-        )
-        .sort();
-}
-
-function populateBackendStubs(
-    srcDir: string,
-    backends: readonly ("sdl" | "dawn")[],
-): void {
-    for (const file of canonicalSdlGpuUnits()) {
-        if (backends.includes("sdl")) writeFileSync(join(srcDir, file), "");
-        if (backends.includes("dawn"))
-            writeFileSync(
-                join(srcDir, file.replace("pal_sdl_gpu", "pal_dawn")),
-                "",
-            );
-    }
-}
-
 test(
     "backend-sources.cmake selects the reached units of exactly the requested backends",
     { skip: !tools.cmake },
@@ -525,14 +505,14 @@ test(
         }
 
         // DAWN-only with SDL files completely absent across all GPU renderer families.
-        const allFamilies = canonicalSdlGpuUnits().filter(
+        const allFamilies = featureTuNames.filter(
             (file) => !file.startsWith("pal_sdl_gpu_scene_"),
         );
         const dawnOnly = probe("DAWN", allFamilies, ["dawn"]);
         assert.deepEqual(dawnOnly.sdl, []);
         for (const file of allFamilies) {
             assert.ok(
-                dawnOnly.dawn.includes(file.replace("pal_sdl_gpu", "pal_dawn")),
+                dawnOnly.dawn.includes(dawnTwin(file)),
                 `missing Dawn twin for ${file}`,
             );
         }
@@ -557,7 +537,6 @@ test(
             features: readonly Feature[];
             imageCodecs?: readonly string[];
             visualCapture?: boolean;
-            presentBackend: "sdl" | "dawn";
             verifyPatchIdentity?: boolean;
         }): {
             runtime: string[];
@@ -573,7 +552,9 @@ test(
                 resolve("native/vcpkg.json"),
                 join(nativeRoot, "vcpkg.json"),
             );
-            populateBackendStubs(srcDir, [options.presentBackend]);
+            populateBackendStubs(srcDir, [
+                options.backend === "SDL_GPU" ? "sdl" : "dawn",
+            ]);
             const quotes = (items: readonly string[]): string =>
                 items.map((item) => `"${cmakePath(item)}"`).join(" ");
             const runtimeSources = reachedRuntimeSources(options.features).map(
@@ -636,120 +617,88 @@ test(
             };
         };
 
-        const matrix: Array<{
+        // Each family's units, by what follows the backend's prefix.
+        const matrix: {
             name: string;
             features: readonly Feature[];
-            expectedSdl: string[];
-            expectedDawn: string[];
-            expectGpuShared: boolean;
-        }> = [
+            units: readonly string[];
+        }[] = [
             {
                 name: "window",
                 features: ["core", "backend:sdl", "platform:window"],
-                expectedSdl: ["pal_sdl_gpu_window_presenter.cpp"],
-                expectedDawn: ["pal_dawn_window_presenter.cpp"],
-                expectGpuShared: true,
+                units: ["window_presenter"],
             },
             {
                 name: "sprite",
                 features: ["core", "backend:sdl", "renderer:sprite"],
-                expectedSdl: ["pal_sdl_gpu_sprite.cpp"],
-                expectedDawn: ["pal_dawn_sprite.cpp"],
-                expectGpuShared: true,
+                units: ["sprite"],
             },
             {
                 name: "effect",
                 features: ["core", "backend:sdl", "renderer:effect"],
-                expectedSdl: ["pal_sdl_gpu_effect.cpp"],
-                expectedDawn: ["pal_dawn_effect.cpp"],
-                expectGpuShared: true,
+                units: ["effect"],
             },
             {
                 name: "frame_graph",
                 features: ["core", "backend:sdl", "renderer:frame-graph"],
-                expectedSdl: ["pal_sdl_gpu_frame_graph.cpp"],
-                expectedDawn: ["pal_dawn_frame_graph.cpp"],
-                expectGpuShared: true,
+                units: ["frame_graph"],
             },
             {
                 name: "text",
                 features: ["core", "backend:sdl", "renderer:text"],
-                expectedSdl: ["pal_sdl_gpu_sprite.cpp"],
-                expectedDawn: ["pal_dawn_sprite.cpp"],
-                expectGpuShared: true,
+                units: ["sprite"],
             },
             {
                 name: "webgpu_device",
                 features: ["core", "backend:sdl", "engine:webgpu-device"],
-                expectedSdl: ["pal_sdl_gpu_webgpu_device.cpp"],
-                expectedDawn: ["pal_dawn_webgpu_device.cpp"],
-                expectGpuShared: true,
+                units: ["webgpu_device"],
             },
             {
                 name: "mesh_lod",
                 features: ["core", "backend:sdl", "loader:mesh-lod"],
-                expectedSdl: ["pal_sdl_gpu_library_textures.cpp"],
-                expectedDawn: ["pal_dawn_library_textures.cpp"],
-                expectGpuShared: true,
+                units: ["library_textures"],
             },
             {
                 name: "non-GPU",
                 features: ["core", "backend:sdl"],
-                expectedSdl: [],
-                expectedDawn: [],
-                expectGpuShared: false,
+                units: [],
             },
         ];
 
-        for (const entry of matrix) {
-            // SDL_GPU with Dawn source files completely absent.
-            const sdl = runMatrixCase({
-                backend: "SDL_GPU",
-                features: entry.features,
-                presentBackend: "sdl",
-                verifyPatchIdentity: true,
-            });
-            assert.deepEqual(
-                sdl.sdl,
-                entry.expectedSdl,
-                `SDL_GPU ${entry.name}`,
-            );
-            assert.deepEqual(sdl.dawn, [], `SDL_GPU ${entry.name} dawn empty`);
-            assert.equal(
-                sdl.runtime.includes("pal_gpu_shared.cpp"),
-                entry.expectGpuShared,
-                `SDL_GPU ${entry.name} pal_gpu_shared`,
-            );
-            assert.equal(
-                sdl.runtime.some((f) => f.startsWith("pal_dawn")),
-                false,
-                `SDL_GPU ${entry.name} no pal_dawn in runtime`,
-            );
-
-            // DAWN with SDL_GPU source files completely absent.
-            const dawn = runMatrixCase({
-                backend: "DAWN",
-                features: entry.features,
-                presentBackend: "dawn",
-                verifyPatchIdentity: !entry.expectGpuShared,
-            });
-            assert.deepEqual(dawn.sdl, [], `DAWN ${entry.name} sdl empty`);
-            assert.deepEqual(
-                dawn.dawn,
-                entry.expectedDawn,
-                `DAWN ${entry.name}`,
-            );
-            assert.equal(
-                dawn.runtime.includes("pal_gpu_shared.cpp"),
-                entry.expectGpuShared,
-                `DAWN ${entry.name} pal_gpu_shared`,
-            );
-            assert.equal(
-                dawn.runtime.some((f) => f.startsWith("pal_sdl_gpu")),
-                false,
-                `DAWN ${entry.name} no pal_sdl_gpu in runtime`,
-            );
-        }
+        // Each backend with the other's source files completely absent.
+        for (const { name, features, units } of matrix)
+            for (const backend of ["SDL_GPU", "DAWN"] as const) {
+                const label = `${backend} ${name}`;
+                const selected = runMatrixCase({
+                    backend,
+                    features,
+                    verifyPatchIdentity:
+                        backend === "SDL_GPU" || units.length === 0,
+                });
+                const files = (prefix: string): string[] =>
+                    units.map((unit) => `${prefix}_${unit}.cpp`);
+                assert.deepEqual(
+                    selected.sdl,
+                    backend === "SDL_GPU" ? files("pal_sdl_gpu") : [],
+                    `${label} sdl`,
+                );
+                assert.deepEqual(
+                    selected.dawn,
+                    backend === "DAWN" ? files("pal_dawn") : [],
+                    `${label} dawn`,
+                );
+                assert.equal(
+                    selected.runtime.includes("pal_gpu_shared.cpp"),
+                    units.length > 0,
+                    `${label} pal_gpu_shared`,
+                );
+                const other =
+                    backend === "SDL_GPU" ? "pal_dawn" : "pal_sdl_gpu";
+                assert.ok(
+                    !selected.runtime.some((file) => file.startsWith(other)),
+                    `${label} no ${other} in runtime`,
+                );
+            }
 
         // BBLITE_IMAGE_CODECS="" + visual capture OFF drops pal_image.cpp on non-GPU scenes.
         const noImage = runMatrixCase({
@@ -757,7 +706,6 @@ test(
             features: ["core", "backend:sdl"],
             imageCodecs: [],
             visualCapture: false,
-            presentBackend: "sdl",
         });
         assert.equal(noImage.runtime.includes("pal_image.cpp"), false);
 
@@ -778,7 +726,6 @@ test(
                     features: ["core", "backend:sdl", feature],
                     imageCodecs: [],
                     visualCapture: false,
-                    presentBackend: "sdl",
                 }).runtime.includes("pal_image.cpp"),
                 feature,
             );
@@ -789,7 +736,6 @@ test(
             features: ["core", "backend:sdl"],
             imageCodecs: ["png"],
             visualCapture: false,
-            presentBackend: "sdl",
         });
         assert.equal(withPng.runtime.includes("pal_image.cpp"), true);
         assert.ok(withPng.vcpkgFeatures.includes("png"));
@@ -798,7 +744,6 @@ test(
         const noJson = runMatrixCase({
             backend: "SDL_GPU",
             features: ["core", "backend:sdl", "renderer:scene"],
-            presentBackend: "sdl",
         });
         assert.equal(noJson.vcpkgFeatures.includes("json"), false);
         for (const jsonFeature of [
@@ -812,7 +757,6 @@ test(
             const withJson = runMatrixCase({
                 backend: "SDL_GPU",
                 features: ["core", "backend:sdl", jsonFeature],
-                presentBackend: "sdl",
             });
             assert.ok(
                 withJson.vcpkgFeatures.includes("json"),
