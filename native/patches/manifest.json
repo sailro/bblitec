@@ -512,6 +512,13 @@
       "purpose": "Allocation-failure handling that keeps partial Recast/Detour objects destructible",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg"]
+    },
+    {
+      "library": "recastnavigation",
+      "file": "native/vcpkg-overlay-ports/recastnavigation/wasm-sort-order.patch",
+      "purpose": "Equal sort keys keep the order the pinned WASM's qsort gives them",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg"]
     }
   ]
 }

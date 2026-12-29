@@ -1,0 +1,318 @@
+Sort with the qsort of the pinned WASM (musl smoothsort), whose order of
+equal keys the C library of each platform decides otherwise: it is the order
+a query meets touching polygons in, and so the corridor of a path that starts
+on a shared edge.
+
+diff --git a/Detour/CMakeLists.txt b/Detour/CMakeLists.txt
+index c8eb858..89e017c 100644
+--- a/Detour/CMakeLists.txt
++++ b/Detour/CMakeLists.txt
+@@ -16,6 +16,8 @@ endif()
+ target_include_directories(Detour PUBLIC
+     "$<BUILD_INTERFACE:${Detour_INCLUDE_DIR}>"
+ )
++# RecastSort.h alone.
++target_include_directories(Detour PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../Recast/Include")
+ 
+ set_target_properties(Detour PROPERTIES
+         SOVERSION ${SOVERSION}
+diff --git a/Detour/Source/DetourNavMeshBuilder.cpp b/Detour/Source/DetourNavMeshBuilder.cpp
+index fed3170..4c1fd1e 100644
+--- a/Detour/Source/DetourNavMeshBuilder.cpp
++++ b/Detour/Source/DetourNavMeshBuilder.cpp
+@@ -26,6 +26,7 @@
+ #include "DetourNavMeshBuilder.h"
+ #include "DetourAlloc.h"
+ #include "DetourAssert.h"
++#include "RecastSort.h"
+ 
+ static unsigned short MESH_NULL_IDX = 0xffff;
+ 
+@@ -142,17 +143,17 @@ static void subdivide(BVItem* items, int nitems, int imin, int imax, int& curNod
+ 		if (axis == 0)
+ 		{
+ 			// Sort along x-axis
+-			qsort(items+imin, inum, sizeof(BVItem), compareItemX);
++			musl::qsort(items+imin, inum, sizeof(BVItem), compareItemX);
+ 		}
+ 		else if (axis == 1)
+ 		{
+ 			// Sort along y-axis
+-			qsort(items+imin, inum, sizeof(BVItem), compareItemY);
++			musl::qsort(items+imin, inum, sizeof(BVItem), compareItemY);
+ 		}
+ 		else
+ 		{
+ 			// Sort along z-axis
+-			qsort(items+imin, inum, sizeof(BVItem), compareItemZ);
++			musl::qsort(items+imin, inum, sizeof(BVItem), compareItemZ);
+ 		}
+ 		
+ 		int isplit = imin+inum/2;
+diff --git a/Recast/Include/RecastSort.h b/Recast/Include/RecastSort.h
+new file mode 100644
+index 0000000..cfebca9
+--- /dev/null
++++ b/Recast/Include/RecastSort.h
+@@ -0,0 +1,204 @@
++/* Copyright (C) 2011 by Valentin Ochs
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to
++ * deal in the Software without restriction, including without limitation the
++ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
++ * sell copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++// musl's qsort (src/stdlib/qsort.c), the C library of the pinned wasm.
++// Smoothsort is not stable and qsort leaves the order of equal keys open:
++// the bounding-volume trees, contour holes and triangle chunks sorted here
++// have many, and their order decides which of two touching polygons a query
++// meets first. The two words of its tree set are one here.
++
++#ifndef RECASTSORT_H
++#define RECASTSORT_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++namespace musl
++{
++typedef int (*cmpfun)(const void *, const void *);
++
++// The original's 14 * sizeof(size_t) + 1 and 12 * sizeof(size_t), for the
++// widest size_t.
++enum { ARENA = 14 * 8 + 1, LEONARDO = 12 * 8 };
++
++// Index of the first set bit past the low one, or 0 where there is none.
++static inline int pntz(uint64_t p)
++{
++	int index = 0;
++	for(p >>= 1; p; p >>= 1) {
++		index++;
++		if(p & 1) {
++			return index;
++		}
++	}
++	return 0;
++}
++
++static inline void cycle(size_t width, unsigned char* ar[], int n)
++{
++	unsigned char tmp[256];
++	size_t l;
++	int i;
++
++	if(n < 2) {
++		return;
++	}
++
++	ar[n] = tmp;
++	while(width) {
++		l = sizeof(tmp) < width ? sizeof(tmp) : width;
++		memcpy(ar[n], ar[0], l);
++		for(i = 0; i < n; i++) {
++			memcpy(ar[i], ar[i + 1], l);
++			ar[i] += l;
++		}
++		width -= l;
++	}
++}
++
++static inline void sift(unsigned char *head, size_t width, cmpfun cmp, int pshift, size_t lp[])
++{
++	unsigned char *rt, *lf;
++	unsigned char *ar[ARENA];
++	int i = 1;
++
++	ar[0] = head;
++	while(pshift > 1) {
++		rt = head - width;
++		lf = head - width - lp[pshift - 2];
++
++		if(cmp(ar[0], lf) >= 0 && cmp(ar[0], rt) >= 0) {
++			break;
++		}
++		if(cmp(lf, rt) >= 0) {
++			ar[i++] = lf;
++			head = lf;
++			pshift -= 1;
++		} else {
++			ar[i++] = rt;
++			head = rt;
++			pshift -= 2;
++		}
++	}
++	cycle(width, ar, i);
++}
++
++static inline void trinkle(unsigned char *head, size_t width, cmpfun cmp, uint64_t p, int pshift, int trusty, size_t lp[])
++{
++	unsigned char *stepson,
++	              *rt, *lf;
++	unsigned char *ar[ARENA];
++	int i = 1;
++	int trail;
++
++	ar[0] = head;
++	while(p != 1) {
++		stepson = head - lp[pshift];
++		if(cmp(stepson, ar[0]) <= 0) {
++			break;
++		}
++		if(!trusty && pshift > 1) {
++			rt = head - width;
++			lf = head - width - lp[pshift - 2];
++			if(cmp(rt, stepson) >= 0 || cmp(lf, stepson) >= 0) {
++				break;
++			}
++		}
++
++		ar[i++] = stepson;
++		head = stepson;
++		trail = pntz(p);
++		p >>= trail;
++		pshift += trail;
++		trusty = 0;
++	}
++	if(!trusty) {
++		cycle(width, ar, i);
++		sift(head, width, cmp, pshift, lp);
++	}
++}
++
++static inline void qsort(void *base, size_t nel, size_t width, cmpfun cmp)
++{
++	size_t lp[LEONARDO];
++	size_t i, size = width * nel;
++	unsigned char *head, *high;
++	uint64_t p = 1;
++	int pshift = 1;
++	int trail;
++
++	if (!size) return;
++
++	head = static_cast<unsigned char*>(base);
++	high = head + size - width;
++
++	/* Precompute Leonardo numbers, scaled by element width */
++	for(lp[0]=lp[1]=width, i=2; (lp[i]=lp[i-2]+lp[i-1]+width) < size; i++);
++
++	while(head < high) {
++		if((p & 3) == 3) {
++			sift(head, width, cmp, pshift, lp);
++			p >>= 2;
++			pshift += 2;
++		} else {
++			if(lp[pshift - 1] >= static_cast<size_t>(high - head)) {
++				trinkle(head, width, cmp, p, pshift, 0, lp);
++			} else {
++				sift(head, width, cmp, pshift, lp);
++			}
++
++			if(pshift == 1) {
++				p <<= 1;
++				pshift = 0;
++			} else {
++				p <<= pshift - 1;
++				pshift = 1;
++			}
++		}
++
++		p |= 1;
++		head += width;
++	}
++
++	trinkle(head, width, cmp, p, pshift, 0, lp);
++
++	while(pshift != 1 || p != 1) {
++		if(pshift <= 1) {
++			trail = pntz(p);
++			p >>= trail;
++			pshift += trail;
++		} else {
++			p <<= 2;
++			pshift -= 2;
++			p ^= 7;
++			p >>= 1;
++			trinkle(head - lp[pshift] - width, width, cmp, p, pshift + 1, 1, lp);
++			p <<= 1;
++			p |= 1;
++			trinkle(head - width, width, cmp, p, pshift, 1, lp);
++		}
++		head -= width;
++	}
++}
++}
++
++#endif // RECASTSORT_H
+diff --git a/Recast/Source/RecastContour.cpp b/Recast/Source/RecastContour.cpp
+index 204e4f7..ae2f6e2 100644
+--- a/Recast/Source/RecastContour.cpp
++++ b/Recast/Source/RecastContour.cpp
+@@ -23,6 +23,7 @@
+ #include "Recast.h"
+ #include "RecastAlloc.h"
+ #include "RecastAssert.h"
++#include "RecastSort.h"
+ 
+ 
+ static int getCornerHeight(int x, int y, int i, int dir,
+@@ -724,7 +725,7 @@ static void mergeRegionHoles(rcContext* ctx, rcContourRegion& region)
+ 	for (int i = 0; i < region.nholes; i++)
+ 		findLeftMostVertex(region.holes[i].contour, &region.holes[i].minx, &region.holes[i].minz, &region.holes[i].leftmost);
+ 	
+-	qsort(region.holes, region.nholes, sizeof(rcContourHole), compareHoles);
++	musl::qsort(region.holes, region.nholes, sizeof(rcContourHole), compareHoles);
+ 	
+ 	int maxVerts = region.outline->nverts;
+ 	for (int i = 0; i < region.nholes; i++)
+@@ -770,7 +771,7 @@ static void mergeRegionHoles(rcContext* ctx, rcContourRegion& region)
+ 				}
+ 			}
+ 			// Sort potential diagonals by distance, we want to make the connection as short as possible.
+-			qsort(diags, ndiags, sizeof(rcPotentialDiagonal), compareDiagDist);
++			musl::qsort(diags, ndiags, sizeof(rcPotentialDiagonal), compareDiagDist);
+ 			
+ 			// Find a diagonal that is not intersecting the outline not the remaining holes.
+ 			index = -1;
+diff --git a/RecastDemo/Source/ChunkyTriMesh.cpp b/RecastDemo/Source/ChunkyTriMesh.cpp
+index 242bf28..72c16f8 100644
+--- a/RecastDemo/Source/ChunkyTriMesh.cpp
++++ b/RecastDemo/Source/ChunkyTriMesh.cpp
+@@ -17,6 +17,7 @@
+ //
+ 
+ #include "ChunkyTriMesh.h"
++#include "RecastSort.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <math.h>
+@@ -118,12 +119,12 @@ static void subdivide(BoundsItem* items, int nitems, int imin, int imax, int tri
+ 		if (axis == 0)
+ 		{
+ 			// Sort along x-axis
+-			qsort(items+imin, static_cast<size_t>(inum), sizeof(BoundsItem), compareItemX);
++			musl::qsort(items+imin, static_cast<size_t>(inum), sizeof(BoundsItem), compareItemX);
+ 		}
+ 		else if (axis == 1)
+ 		{
+ 			// Sort along y-axis
+-			qsort(items+imin, static_cast<size_t>(inum), sizeof(BoundsItem), compareItemY);
++			musl::qsort(items+imin, static_cast<size_t>(inum), sizeof(BoundsItem), compareItemY);
+ 		}
+ 		
+ 		int isplit = imin+inum/2;
