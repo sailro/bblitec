@@ -1134,8 +1134,10 @@ function rebound(spelled: Spelled, cpp: string): Spelled {
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
 interface Operand extends Spelled {
     readonly node: ts.Node;
-    /** Whether evaluating it may write what another operand reads. */
+    /** Whether evaluating it may write what another operand reads, or throw. */
     readonly effects: boolean;
+    /** Whether its effect is a throw alone: it writes nothing. */
+    readonly onlyThrows?: boolean;
     /** Whether it reads nothing a write could change. */
     readonly constant: boolean;
     /** The local it reads, where it is a local's read. */
@@ -8244,12 +8246,11 @@ class ProgramEmitter {
         const optional = optionalOf(operand.held);
         if (optional)
             return {
-                cpp: unboxedTypes.has(optional.value)
-                    ? `bbl::ir::truthy_optional(${operand.cpp})`
-                    : structOf(optional.value) !== undefined
-                      ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && static_cast<bool>(*t); }()`
-                      : optionalOf(optional.value)
-                        ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && t->has_value(); }()`
+                cpp:
+                    unboxedTypes.has(optional.value) ||
+                    structOf(optional.value) !== undefined ||
+                    optionalOf(optional.value)
+                        ? `bbl::ir::truthy_optional(${operand.cpp})`
                         : handleOf(optional.value) !== undefined
                           ? `bbl::ir::truthy_optional_engine(${operand.cpp})`
                           : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
@@ -12321,14 +12322,14 @@ class ProgramEmitter {
                     readsCheckedBinding = true;
             }
         }).expression(expression);
+        const writes = this.expressionHasEffects(expression);
         const effects =
-            spelled.throws === true ||
-            readsCheckedBinding ||
-            this.expressionHasEffects(expression);
+            spelled.throws === true || readsCheckedBinding || writes;
         return {
             ...spelled,
             node: expression.node,
             effects,
+            onlyThrows: effects && !writes,
             constant:
                 !effects &&
                 (isConstant(expression) || readsNoState(expression)),
@@ -12342,8 +12343,8 @@ class ProgramEmitter {
     /**
      * Operands JavaScript evaluates left to right, combined. C++ leaves the
      * order of a call's arguments and of an operator's operands unspecified,
-     * so where one operand may write what another reads, they are evaluated
-     * into temporaries first.
+     * so where one operand may write what another reads, or two may throw,
+     * they are evaluated into temporaries first.
      */
     private sequenced(
         operands: readonly Operand[],
@@ -12359,9 +12360,12 @@ class ProgramEmitter {
         };
         const hasBindOnce = (bindOnce?.size ?? 0) > 0;
         const reading = operands.filter((operand) => !operand.constant).length;
+        const effects = operands.filter((operand) => operand.effects);
         if (
             !hasBindOnce &&
-            (reading < 2 || !operands.some((operand) => operand.effects))
+            (reading < 2 ||
+                effects.length === 0 ||
+                (effects.length === 1 && effects[0]!.onlyThrows))
         )
             return withAwait(combine(operands.map((operand) => operand.cpp)));
         // One operand that is not stable, which assigns no local another
@@ -14970,8 +14974,12 @@ class ProgramEmitter {
                 held: kind,
             };
         }
-        const { current, read } = this.assignedCurrent(place, operator, node);
         if (operator === "&&" || operator === "||" || operator === "??") {
+            const { current, read } = this.assignedCurrent(
+                place,
+                operator,
+                node,
+            );
             const keep = this.keepsCurrent(operator, current);
             let keptCpp = current.cpp;
             let keptHeld = current.held;
@@ -14996,6 +15004,13 @@ class ProgramEmitter {
             };
         }
         const right = this.operand(expression.value, scope);
+        const inPlace = this.assignedInPlace(expression, place, right);
+        if (inPlace)
+            return {
+                cpp: this.convert(`(${inPlace})`, "number", kind, node),
+                held: kind,
+            };
+        const { current, read } = this.assignedCurrent(place, operator, node);
         const result = this.binary(operator, current, right, node, undefined);
         const combined = this.temporary();
         return {
@@ -15144,7 +15159,7 @@ class ProgramEmitter {
                 held,
                 node,
                 effects: false,
-                constant: false,
+                constant: true,
             },
             read: this.evaluatedOnce("auto", old, cpp),
         };
@@ -15331,24 +15346,12 @@ class ProgramEmitter {
                 ? [stmt]
                 : [`{ ${place.prelude.join(" ")} ${stmt} }`];
         }
-        if (
-            place.lvalue &&
-            place.prelude.length === 0 &&
-            place.held === "number" &&
-            (operator === "+" ||
-                operator === "-" ||
-                operator === "*" ||
-                operator === "/")
-        ) {
-            const right = this.operand(expression.value, scope);
-            const selfAssigns =
-                target.kind === "local" && right.assigns?.has(target.local);
-            if (right.held === "number" && !right.effects && !selfAssigns) {
-                return [`${place.read} ${operator}= ${right.cpp};`];
-            }
-        }
-        const { current, read } = this.assignedCurrent(place, operator, node);
         if (operator === "&&" || operator === "||" || operator === "??") {
+            const { current, read } = this.assignedCurrent(
+                place,
+                operator,
+                node,
+            );
             const keep = this.keepsCurrent(operator, current);
             const value = this.spell(expression.value, scope);
             return [
@@ -15356,10 +15359,47 @@ class ProgramEmitter {
             ];
         }
         const right = this.operand(expression.value, scope);
+        const inPlace = this.assignedInPlace(expression, place, right);
+        if (inPlace) return [`${inPlace};`];
+        const { current, read } = this.assignedCurrent(place, operator, node);
         const result = this.binary(operator, current, right, node, undefined);
         return [
             `{ ${[...place.prelude, read, writeValue(result)].join(" ")} }`,
         ];
+    }
+
+    /**
+     * A compound assignment C++ spells itself: arithmetic on a number held
+     * as an lvalue, its right side a number whose evaluation has no effect.
+     */
+    private assignedInPlace(
+        { target, operator }: IrExpression & { kind: "assign" },
+        place: SpelledPlace,
+        right: Operand,
+    ): string | undefined {
+        const arithmetic =
+            operator === "+" ||
+            operator === "-" ||
+            operator === "*" ||
+            operator === "/";
+        const selfAssigns =
+            target.kind === "local" && right.assigns?.has(target.local);
+        return arithmetic &&
+            this.numberLvalue(place) &&
+            right.held === "number" &&
+            !right.effects &&
+            !selfAssigns
+            ? `${place.read} ${operator}= ${right.cpp}`
+            : undefined;
+    }
+
+    /** Whether a place is a C++ `double` lvalue, nothing to evaluate before it. */
+    private numberLvalue(place: SpelledPlace): boolean {
+        return (
+            place.lvalue &&
+            place.prelude.length === 0 &&
+            place.held === "number"
+        );
     }
 
     /**
@@ -15386,12 +15426,7 @@ class ProgramEmitter {
             target.kind !== "element" ||
                 !this.expressionHasEffects(target.index),
         );
-        if (
-            place.lvalue &&
-            place.prelude.length === 0 &&
-            place.held === "number"
-        )
-            return [`${place.read} ${step}= 1.0;`];
+        if (this.numberLvalue(place)) return [`${place.read} ${step}= 1.0;`];
         const old = this.temporary();
         const body = [
             ...place.prelude,
@@ -15457,9 +15492,21 @@ class ProgramEmitter {
             target.kind !== "element" ||
                 !this.expressionHasEffects(target.index),
         );
+        const step = expression.operator === "++" ? "+" : "-";
+        if (this.numberLvalue(place))
+            return {
+                cpp: this.convert(
+                    expression.prefix
+                        ? `(${place.read} ${step}= 1.0)`
+                        : `(${place.read}${step}${step})`,
+                    "number",
+                    kind,
+                    node,
+                ),
+                held: kind,
+            };
         const old = this.temporary();
         const next = this.temporary();
-        const step = expression.operator === "++" ? "+" : "-";
         return {
             cpp: this.placeLambda(
                 place,
@@ -21360,7 +21407,7 @@ class ProgramEmitter {
                 held: value.held,
                 node,
                 effects: false,
-                constant: false,
+                constant: true,
             };
         };
         const stopsAt = (value: Spelled): void => {
