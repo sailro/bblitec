@@ -229,6 +229,15 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 - `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold. Interaction checks are separate
   (`scene check <id>`).
+- A change of `src/ir` or `src/lowering` also needs a whole generation of CottageCore, the largest application compiled
+  here, from its own checkout: exit code 0, no `undecided` row in the storage report, and any new `assumed` row explained.
+
+  ```powershell
+  $env:NODE_OPTIONS = "--max-old-space-size=32768"; $env:BBLITE_STORAGE_REPORT = "artifacts/cottagecore-storage.txt"
+  node dist/src/cli.js <CottageCore>/index.html --site-root <CottageCore> --public-dir <built site> --mirror-public-dir `
+      --out generated/cottagecore --width 1280 --height 720
+  ```
+
 - Simplify covers the full diff. Write the record (`npm run simplify:record`, content-hashed in `artifacts/reviews/`)
   after applying findings; source changes invalidate it.
 - `npm run status:verify` checks published values, registry names and canvas-only pairs against saved reports.
