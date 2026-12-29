@@ -14,13 +14,6 @@
 // state below carries the background arms and none of the optional
 // deformation, instancing, shadow-receiver or local-cubemap members.
 #define BBLITE_PINNED_BACKGROUNDS 1
-#define BBLITE_GPU_MORPH_STORAGE 0
-#define BBLITE_VAT 0
-#define BBLITE_GPU_DEFORMATION 0
-#define BBLITE_GPU_INSTANCING 0
-#define BBLITE_GPU_INSTANCE_COLORS 0
-#define BBLITE_SHADOW_RECEIVERS 0
-#define BBLITE_LOCAL_CUBEMAP 0
 #define BBLITE_RECT_AREA_LIGHTS 0
 #define BBLITE_RECT_AREA_EMISSION 0
 #include "pal_dawn_resources.hpp"
@@ -143,16 +136,13 @@ struct DawnState {
     struct Pipeline {
         WGPURenderPipeline pipeline = nullptr;
     };
-    std::map<std::tuple<bool, std::uint32_t, WGPUTextureFormat>, WGPURenderPipeline>
-        depth_only_pipelines;
     std::map<int, WGPURenderPipeline> blit_pipelines;
     std::map<int, Pipeline> pipelines;
     WGPURenderPipeline depth_copy_pipeline = nullptr, image_processing_pipeline = nullptr,
                        image_processing_single_pipeline = nullptr,
                        transmission_grab_pipeline = nullptr;
-    WGPUShaderModule depth_only_module = nullptr, blit_fragment_module = nullptr,
-                     blit_vertex_module = nullptr, image_processing_module = nullptr,
-                     image_processing_single_module = nullptr, transmission_grab_module = nullptr,
+    WGPUShaderModule blit_fragment_module = nullptr, blit_vertex_module = nullptr,
+                     image_processing_module = nullptr, image_processing_single_module = nullptr,
                      pbr_module = nullptr, vertex_module = nullptr;
     WGPUBindGroup image_processing_group = nullptr, pinned_frame_group = nullptr;
     WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr,
