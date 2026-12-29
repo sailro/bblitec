@@ -5,10 +5,10 @@ while in legal RENDER_TARGET or DEPTH_WRITE states, skipping discrete
 immediate-mode GPUs, swapchain backbuffers, 3D textures, and partial
 depth-stencil plane discards.
 diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
-index 1589bc8..225a74e 100644
+index 2b08d4f..3ed088c 100644
 --- a/src/gpu/d3d12/SDL_gpu_d3d12.c
 +++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
-@@ -940,6 +940,7 @@ struct D3D12Renderer
+@@ -944,6 +944,7 @@ struct D3D12Renderer
      // FIXME: these might not be necessary since we're not using custom heaps
      bool UMA;
      bool UMACacheCoherent;
@@ -16,7 +16,7 @@ index 1589bc8..225a74e 100644
      SDL_PropertiesID props;
      Uint32 allowedFramesInFlight;
  
-@@ -1060,6 +1061,9 @@ struct D3D12CommandBuffer
+@@ -1080,6 +1081,9 @@ struct D3D12CommandBuffer
      D3D12TextureSubresource *colorTargetSubresources[MAX_COLOR_TARGET_BINDINGS];
      D3D12TextureSubresource *colorResolveSubresources[MAX_COLOR_TARGET_BINDINGS];
      D3D12TextureSubresource *depthStencilTextureSubresource;
@@ -26,8 +26,8 @@ index 1589bc8..225a74e 100644
      D3D12GraphicsPipeline *currentGraphicsPipeline;
      D3D12ComputePipeline *currentComputePipeline;
  
-@@ -4824,6 +4828,69 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
-     return container->activeBuffer;
+@@ -5452,6 +5456,69 @@ static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
+     return buffer;
  }
  
 +static bool D3D12_INTERNAL_CanDiscardTextureContainer(
@@ -96,7 +96,7 @@ index 1589bc8..225a74e 100644
  static void D3D12_BeginRenderPass(
      SDL_GPUCommandBuffer *commandBuffer,
      const SDL_GPUColorTargetInfo *colorTargetInfos,
-@@ -4872,6 +4939,10 @@ static void D3D12_BeginRenderPass(
+@@ -5500,6 +5567,10 @@ static void D3D12_BeginRenderPass(
      D3D12BarrierBatch barrierBatch;
      barrierBatch.count = 0;
  
@@ -107,7 +107,7 @@ index 1589bc8..225a74e 100644
      for (Uint32 i = 0; i < numColorTargets; i += 1) {
          D3D12TextureContainer *container = (D3D12TextureContainer *)colorTargetInfos[i].texture;
          D3D12TextureSubresource *subresource = D3D12_INTERNAL_AcquireWritableTextureSubresource(
-@@ -4891,6 +4962,16 @@ static void D3D12_BeginRenderPass(
+@@ -5519,6 +5590,16 @@ static void D3D12_BeginRenderPass(
          rtvs[i] = subresource->rtvHandles[rtvIndex].cpuHandle;
          d3d12CommandBuffer->colorTargetSubresources[i] = subresource;
  
@@ -124,7 +124,7 @@ index 1589bc8..225a74e 100644
          D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
  
          if (colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE || colorTargetInfos[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE) {
-@@ -4931,6 +5012,16 @@ static void D3D12_BeginRenderPass(
+@@ -5559,6 +5640,16 @@ static void D3D12_BeginRenderPass(
  
          dsv = subresource->dsvHandle.cpuHandle;
          d3d12CommandBuffer->depthStencilTextureSubresource = subresource;
@@ -141,7 +141,7 @@ index 1589bc8..225a74e 100644
          D3D12_INTERNAL_TrackTexture(d3d12CommandBuffer, subresource->parent);
      }
  
-@@ -4950,28 +5041,51 @@ static void D3D12_BeginRenderPass(
+@@ -5578,28 +5669,51 @@ static void D3D12_BeginRenderPass(
                  clearColor,
                  0,
                  NULL);
@@ -211,7 +211,7 @@ index 1589bc8..225a74e 100644
      }
  
      ID3D12GraphicsCommandList_OMSetRenderTargets(
-@@ -6190,6 +6304,22 @@ static void D3D12_EndRenderPass(
+@@ -6916,6 +7030,22 @@ static void D3D12_EndRenderPass(
  
      barrierBatch.count = 0;
  
@@ -234,7 +234,24 @@ index 1589bc8..225a74e 100644
      // Pre-resolve transitions (batched)
      for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
          if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL &&
-@@ -6255,6 +6385,16 @@ static void D3D12_EndRenderPass(
+@@ -6944,13 +7074,14 @@ static void D3D12_EndRenderPass(
+     }
+ 
+     // Post-resolve: keep non-swapchain textures lazily in RESOLVE_SOURCE / RESOLVE_DEST / RENDER_TARGET / DEPTH_WRITE.
+-    // Eagerly restore swapchain textures (!canBeCycled).
++    // Eagerly restore swapchain textures (!canBeCycled) and TBDR targets that will be discarded in RENDER_TARGET state.
+     for (i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
+         if (d3d12CommandBuffer->colorTargetSubresources[i] != NULL) {
+             D3D12TextureSubresource *colorSubresource = d3d12CommandBuffer->colorTargetSubresources[i];
+             if (d3d12CommandBuffer->colorResolveSubresources[i] != NULL) {
+                 D3D12TextureSubresource *resolveSubresource = d3d12CommandBuffer->colorResolveSubresources[i];
+-                if (!colorSubresource->parent->container->canBeCycled) {
++                if (d3d12CommandBuffer->colorTargetDiscardAfterResolve[i] ||
++                    !colorSubresource->parent->container->canBeCycled) {
+                     D3D12_INTERNAL_QueueTextureSubresourceRestoreToDefault(
+                         d3d12CommandBuffer,
+                         &barrierBatch,
+@@ -6973,6 +7104,16 @@ static void D3D12_EndRenderPass(
  
      D3D12_INTERNAL_FlushBarrierBatch(d3d12CommandBuffer, &barrierBatch);
  
@@ -251,7 +268,7 @@ index 1589bc8..225a74e 100644
      d3d12CommandBuffer->currentGraphicsPipeline = NULL;
  
      ID3D12GraphicsCommandList_OMSetRenderTargets(
-@@ -6268,6 +6408,9 @@ static void D3D12_EndRenderPass(
+@@ -6986,6 +7127,9 @@ static void D3D12_EndRenderPass(
      SDL_zeroa(d3d12CommandBuffer->colorTargetSubresources);
      SDL_zeroa(d3d12CommandBuffer->colorResolveSubresources);
      d3d12CommandBuffer->depthStencilTextureSubresource = NULL;
@@ -261,7 +278,7 @@ index 1589bc8..225a74e 100644
  
      SDL_zeroa(d3d12CommandBuffer->vertexBuffers);
      SDL_zeroa(d3d12CommandBuffer->vertexBufferOffsets);
-@@ -8423,6 +8566,9 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
+@@ -9169,6 +9313,9 @@ static SDL_GPUCommandBuffer *D3D12_AcquireCommandBuffer(
      SDL_zeroa(commandBuffer->colorTargetSubresources);
      SDL_zeroa(commandBuffer->colorResolveSubresources);
      commandBuffer->depthStencilTextureSubresource = NULL;
@@ -271,7 +288,7 @@ index 1589bc8..225a74e 100644
  
      SDL_zeroa(commandBuffer->vertexBuffers);
      SDL_zeroa(commandBuffer->vertexBufferOffsets);
-@@ -10170,6 +10316,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
+@@ -10921,6 +11068,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
  
      renderer->UMA = (bool)architecture.UMA;
      renderer->UMACacheCoherent = (bool)architecture.CacheCoherentUMA;

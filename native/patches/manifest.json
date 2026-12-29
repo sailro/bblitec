@@ -284,13 +284,6 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-batched-render-pass-barriers.patch",
-      "purpose": "Batched D3D12 ResourceBarrier calls in D3D12_BeginRenderPass and D3D12_EndRenderPass with duplicate-subresource safety",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["vcpkg", "trimmed"]
-    },
-    {
-      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-storage-array.patch",
       "purpose": "Opt-in whole-array D3D12 compute storage views with matching barriers",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/pull/15170" },
@@ -361,15 +354,15 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
-      "purpose": "D3D12 DiscardResource hints on tile-based (TBDR) renderers for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
+      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion, UAV barriers only on same-state UNORDERED_ACCESS syncs, and barriers batched per render, compute and copy pass with duplicate-subresource safety",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
-      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion, UAV barriers only on same-state UNORDERED_ACCESS syncs, and batched compute and copy pass barriers",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
+      "purpose": "D3D12 DiscardResource hints on tile-based (TBDR) renderers for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },
