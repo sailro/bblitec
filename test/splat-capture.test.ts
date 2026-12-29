@@ -74,6 +74,7 @@ namespace bbl::pal {
 std::array<float, 4> shader_camera_position(const Scene&, const Engine&, const CameraRecord&) {
     return {7, 8, 9, 1};
 }
+${cppFunction(splats, "inline upstream::SplatUniforms pack_splat_uniforms(")}
 ${cppFunction(splats, "inline upstream::SplatUniforms splat_uniforms(")}
 ${capture.slice(writerStart, writerEnd)}
 template <typename Uniforms>

@@ -3037,9 +3037,8 @@ public:
                                                             "a temporal anti-aliasing source pass");
 #endif
 #if BBLITE_HAS_SPLATS
-                                if (task.render.auto_mirror)
-                                    refuse_splats(graph_scene,
-                                                  "a temporal anti-aliasing source pass");
+                                refuse_splats(task.render, graph_scene,
+                                              "a temporal anti-aliasing source pass");
 #endif
                                 // `validate_temporal_source` refuses a task
                                 // without a camera.
@@ -3227,8 +3226,7 @@ public:
                                                                 "a depth-only render task");
 #endif
 #if BBLITE_HAS_SPLATS
-                                if (task.render.auto_mirror)
-                                    refuse_splats(graph_scene, "a depth-only render task");
+                                refuse_splats(task.render, graph_scene, "a depth-only render task");
 #endif
                                 WGPURenderPassDepthStencilAttachment depth_attachment{};
                                 depth_attachment.view =
@@ -3495,8 +3493,8 @@ public:
 #endif
                             if (task.render.split_linear_opaque) {
 #if BBLITE_HAS_SPLATS
-                                if (task.render.auto_mirror)
-                                    refuse_splats(graph_scene, "a split linear scene pass");
+                                refuse_splats(task.render, graph_scene,
+                                              "a split linear scene pass");
 #endif
                                 wgpuRenderPassEncoderEnd(task_pass);
                                 task_pass.reset();
