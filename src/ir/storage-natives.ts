@@ -6466,7 +6466,7 @@ export function analyzeNativeAllocations(
             );
     // A field closure on a native struct whose field degraded to `Value`
     // (e.g. united multi-arity field closures) is invoked dynamically via
-    // `bbl::ir::call` in `emit-cpp.ts`, so its dynamic Args thunk is live.
+    // `bbl::ir::call` in `emit-calls.ts`, so its dynamic Args thunk is live.
     for (const [fn, owners] of fieldClosureOwners) {
         if (
             owners.some(({ layout, name }) => {
