@@ -20,6 +20,7 @@
 #include <bblite/features/shadows_csm.hpp>
 #include <bblite/features/thin_instances.hpp>
 
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_images.hpp"

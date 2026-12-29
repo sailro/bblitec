@@ -2849,6 +2849,23 @@ void prune_shared_composed_material_textures(GpuState& state);
 
 void release(GpuState& state);
 
+/**
+ * Give `readable`, the surface's image a readback serves, what the frame
+ * composed so far (`composed`) when the pass about to draw there loads it.
+ */
+inline void compose_readable_surface(SDL_GPUCommandBuffer* command, SDL_GPULoadOp load_op,
+                                     const SDL_GPUBlitRegion& readable, SDL_GPUTexture* composed) {
+    if (load_op != SDL_GPU_LOADOP_LOAD || !composed || composed == readable.texture)
+        return;
+    SDL_GPUBlitInfo blit{};
+    blit.source = readable;
+    blit.source.texture = composed;
+    blit.destination = readable;
+    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    blit.filter = SDL_GPU_FILTER_NEAREST;
+    SDL_BlitGPUTexture(command, &blit);
+}
+
 #if BBLITE_HAS_POST_PROCESS
 
 /**
@@ -2885,7 +2902,8 @@ struct PreparedSdlPostProcessPass {
     SDL_GPUGraphicsPipeline* pipeline = nullptr;
     SDL_GPUColorTargetInfo target{}, present_target{};
     std::optional<PixelViewport> viewport{};
-    bool presents = false;
+    /** The surface's readable image, when the pass presents through it. */
+    std::optional<SDL_GPUBlitRegion> readable{};
     bool vertex_uniforms = false, fragment_uniforms = false;
     std::array<SDL_GPUTextureSamplerBinding, max_post_process_textures> textures{};
     Uint32 texture_count = 0;
@@ -2995,8 +3013,9 @@ prepare_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle,
                                       : pass.extra_textures[static_cast<std::size_t>(source)]),
             pass_sampler};
     }
-    prepared.presents = presents;
     if (presents) {
+        prepared.readable =
+            SDL_GPUBlitRegion{state.post_process_present, 0, 0, 0, 0, width, height};
         prepared.present_target.texture = swapchain;
         prepared.present_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
         prepared.present_target.store_op = SDL_GPU_STOREOP_STORE;
@@ -3054,6 +3073,9 @@ inline void encode_sdl_copy_pass(SDL_GPUCommandBuffer* command, const PreparedSd
         pass.end();
         return;
     }
+    if (copy.present)
+        compose_readable_surface(command, copy.target.load_op, copy.present->source,
+                                 capture_texture);
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &copy.target, 1, nullptr)};
     if (copy.pipeline) {
         SDL_BindGPUGraphicsPipeline(pass, copy.pipeline);

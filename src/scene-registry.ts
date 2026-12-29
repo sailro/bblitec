@@ -5386,6 +5386,19 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-offscreen-scene",
+        name: "Regression - Scene Rendering Only Offscreen",
+        source: "examples/regression-offscreen-scene.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Rendering Only Offscreen",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         // A layered scene over another, a shadow light in each: receivers of
         // one material variant sample their own scene's map.
         id: "regression-two-shadows",

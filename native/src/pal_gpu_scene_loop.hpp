@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "pal_camera_controls.hpp"
+#include "pal_composited_scenes.hpp"
 #include "pal_frame_conductor.hpp"
 #include "pal_gpu_materials.hpp"
 #include "pal_platform_events.hpp"

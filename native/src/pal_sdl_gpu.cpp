@@ -15,6 +15,7 @@
 // their own files (pal_sdl_gpu_scene_<family>.cpp), compiled as separate
 // translation units selected by backend-sources.cmake.
 #include <bblite/upstream/pinned_surface.hpp>
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_samples.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
@@ -4249,18 +4250,19 @@ public:
         if (!engine.render_targets.empty())
             create_frame_graph_textures(state, engine, swapchain_format, width, height);
 
-        // Every registered scene's frame graph (`whole_frame`), or, after a
-        // direct scene pass, what each later scene records.
-        const auto encode_frame_graphs = [&](bool whole_frame) {
-            if (whole_frame) {
-                capture_texture = nullptr;
-            }
+        // The frame graphs of the scenes recorded at `[first, last)`: every
+        // scene's (`whole_frame`), or those ahead of or after the root's
+        // direct pass, whose image is already readable.
+        const bool whole_frame = current_frame().graph;
+        const pal::CompositedOrder order{engine, data_.active_registered_scenes};
+        const auto encode_frame_graphs = [&](std::size_t first, std::size_t last) {
+            capture_texture = nullptr;
             [[maybe_unused]] const bool need_readable_present =
-                capture_frame
+                whole_frame && (capture_frame
 #if BBLITE_SCREENSHOT_CAPTURE
-                || has_pending_screenshot_requests(engine)
+                                || has_pending_screenshot_requests(engine)
 #endif
-                ;
+                               );
 #if BBLITE_HAS_TAA
             // Only a frame running a TAA task submits temporally; any other
             // encodes as a build without TAA does.
@@ -4275,10 +4277,9 @@ public:
                 const auto overlay_targets = overlay_color_targets(data_.active_registered_scenes);
                 // Each registered context owns its tasks, camera and draw indices.
                 // Finish its graph before composing the next context's surface.
-                for (std::size_t graph_layer = 0;
-                     graph_layer < data_.active_registered_scenes.size(); ++graph_layer) {
+                for (std::size_t position = first; position < last; ++position) {
+                    const std::size_t graph_layer = order.layer(position);
                     const Scene& graph_scene = *data_.active_registered_scenes[graph_layer];
-                    // After a direct pass, each later scene records its own graph.
                     if (!whole_frame && !graph_scene.has_frame_passes())
                         continue;
                     auto& graph_meshes =
@@ -4343,7 +4344,7 @@ public:
                     // writes before the first pass in this command buffer; later
                     // layers submit before `command` so writes staged during an
                     // earlier layer's draw pass never land after that draw pass.
-                    if (whole_frame && graph_layer == 0)
+                    if (whole_frame && position == first)
                         frame_buffer_uploads.record(command);
                     else
                         frame_buffer_uploads.submit();
@@ -5043,7 +5044,7 @@ public:
                     };
 
 #if BBLITE_HAS_TAA
-                    if (graph_layer == 0) {
+                    if (position == first) {
                         for (const auto& registered : data_.active_registered_scenes) {
                             for (const TaskHandle recorded_handle : registered->frame_passes()) {
                                 auto& recorded = handle_at(engine.frame_tasks, recorded_handle);
@@ -6809,10 +6810,12 @@ public:
                 capture_render_state();
 #endif
         };
-        if (current_frame().graph) {
-            encode_frame_graphs(true);
+        if (whole_frame) {
+            encode_frame_graphs(0, order.size());
         } else {
             frame_buffer_uploads.record(command);
+            if (order.runs_frame_graphs(0, order.root()))
+                encode_frame_graphs(0, order.root());
             // The scene's own pass configures no clear colour.
             const Color4 clear_color = scene_pass_clear_color(scene);
             // The pin's inverse runs in f64 and WebGPU's clear value stays
@@ -7381,10 +7384,10 @@ public:
                 visible_color = state.processed_color;
             }
 #endif
-            if (scenes_record_after_root(data_.active_registered_scenes)) {
+            if (order.runs_frame_graphs(order.root() + 1, order.size())) {
                 // Their presents compose into this pass's image.
                 const auto presented = std::exchange(swapchain, visible_color);
-                encode_frame_graphs(false);
+                encode_frame_graphs(order.root() + 1, order.size());
                 swapchain = presented;
             }
 #if BBLITE_HAS_SPRITE_RENDERER

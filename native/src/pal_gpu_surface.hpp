@@ -70,14 +70,6 @@ inline bool scenes_run_frame_graphs(std::span<const std::shared_ptr<Scene>> scen
 }
 
 /**
- * Whether a scene after the root (`scenes.front()`) records anything once
- * the root's direct pass ends.
- */
-inline bool scenes_record_after_root(std::span<const std::shared_ptr<Scene>> scenes) {
-    return scenes_run_frame_graphs(scenes.subspan(1));
-}
-
-/**
  * The equal pane of `scene` among the primary scene and the unplaced
  * auxiliary surface scenes, or nullopt when there is no such split (one
  * pane only) or `scene` is not one of them (a utility-layer overlay).

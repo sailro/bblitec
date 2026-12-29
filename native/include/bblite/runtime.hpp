@@ -9192,19 +9192,31 @@ struct SceneState {
 /**
  * Every pass a scene's frame graph executes, in order: the internal passes
  * ahead of every task, then each task followed by the passes it anchors.
+ * Stops at the first that `predicate` holds for, and answers whether one did.
  */
+template <class Predicate>
+[[nodiscard]] bool any_frame_pass(const SceneState& state, Predicate&& predicate) {
+    for (const SceneInternalPass& pass : state.internal_passes)
+        if (pass.after.value == invalid_handle && predicate(pass.task))
+            return true;
+    for (const TaskHandle task : state.tasks) {
+        if (predicate(task))
+            return true;
+        for (const SceneInternalPass& pass : state.internal_passes)
+            if (pass.after.value != invalid_handle && pass.after == task && predicate(pass.task))
+                return true;
+    }
+    return false;
+}
+
+/** The passes `any_frame_pass` visits, as a list a pass may change the scene under. */
 [[nodiscard]] inline std::vector<TaskHandle> scene_frame_passes(const SceneState& state) {
     std::vector<TaskHandle> passes;
     passes.reserve(state.tasks.size() + state.internal_passes.size());
-    for (const SceneInternalPass& pass : state.internal_passes)
-        if (pass.after.value == invalid_handle)
-            passes.push_back(pass.task);
-    for (const TaskHandle task : state.tasks) {
-        passes.push_back(task);
-        for (const SceneInternalPass& pass : state.internal_passes)
-            if (pass.after.value != invalid_handle && pass.after == task)
-                passes.push_back(pass.task);
-    }
+    (void)any_frame_pass(state, [&](TaskHandle pass) {
+        passes.push_back(pass);
+        return false;
+    });
     return passes;
 }
 
@@ -9638,71 +9650,6 @@ inline void read_depth_pyramid_sources(Engine& engine) {
 [[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
     const RenderTargetRecord* record = handle_find(engine.render_targets, target);
     return record && record->swapchain;
-}
-
-/**
- * Whether `scene` draws over what its surface holds: the first pass of its frame
- * graph that writes the swapchain loads it (`clear: false`).
- */
-[[nodiscard]] inline bool scene_loads_surface(const Engine& engine, const Scene& scene) {
-    for (const TaskHandle handle : scene.frame_passes()) {
-        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-        if (task.kind == FrameTaskKind::render && is_swapchain_target(engine, task.render.target))
-            return !task.render.clear;
-        if (task.kind == FrameTaskKind::copy && is_swapchain_target(engine, task.copy.target))
-            return false;
-        if (task.kind == FrameTaskKind::effect && is_swapchain_target(engine, task.effect.target))
-            return !task.effect.clear;
-        if (task.kind == FrameTaskKind::post_process)
-            for (const PostProcessPassOptions& pass : task.post_process.passes)
-                if (is_swapchain_target(engine, pass.output_target))
-                    return !pass.clear;
-    }
-    return false;
-}
-
-/**
- * Visit the registered scenes whose pixels a frame keeps, in
- * rendering-context order, until `visit` answers false. A registered scene
- * clears its surface unless `createOverlayScene` made it or its frame graph
- * loads the surface, so each surface keeps its last clearing scene and those
- * after it, without the suspended overlays. Renderers draw the first as their root.
- */
-template <class Visit> void visit_composited_scenes(const Engine& engine, Visit visit) {
-    const auto scenes = engine.scenes();
-    for (auto at = scenes.begin(); at != scenes.end(); ++at) {
-        const std::shared_ptr<Scene>& scene = *at;
-        if (!scene || (scene->state->overlay_base && overlay_scene_suspended(engine, *scene)))
-            continue;
-        const bool cleared =
-            std::any_of(std::next(at), scenes.end(), [&](const std::shared_ptr<Scene>& later) {
-                return later && !later->state->overlay_base &&
-                       scene_on_surface(*later, scene->surface_canvas) &&
-                       !scene_loads_surface(engine, *later);
-            });
-        if (!cleared && !visit(scene))
-            return;
-    }
-}
-
-/** The first scene `visit_composited_scenes` visits, the frame's root; null when none. */
-[[nodiscard]] inline std::shared_ptr<Scene> composited_root(const Engine& engine) {
-    std::shared_ptr<Scene> root;
-    visit_composited_scenes(engine, [&root](const std::shared_ptr<Scene>& scene) {
-        root = scene;
-        return false;
-    });
-    return root;
-}
-
-/** Every scene `visit_composited_scenes` visits, as a run's plan holds them. */
-[[nodiscard]] inline std::vector<std::shared_ptr<Scene>> composited_scenes(const Engine& engine) {
-    std::vector<std::shared_ptr<Scene>> shown;
-    visit_composited_scenes(engine, [&shown](const std::shared_ptr<Scene>& scene) {
-        shown.push_back(scene);
-        return true;
-    });
-    return shown;
 }
 
 /**
