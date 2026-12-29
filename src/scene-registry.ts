@@ -3049,9 +3049,9 @@ const authoredInputs: readonly SceneInput[] = [
             // through `stopEngine`, so the pose is the scene's own.
             referenceSearch: "?captureAfter=5",
             // Named after the freeze, since the scene stops its own engine,
-            // on the fixed frame clock the browser harness pins: the scene's
-            // 2000 ms drop is a `setTimeout`, and the native timer reads wall
-            // time without `BBLITE_FRAME_DELTA_MS`.
+            // on the wall clock: the reference's 2000 ms `setTimeout` drop
+            // counts from before registration, so a fixed clock on this side
+            // alone drops the boxes on another physics step.
             nativeEnvironment: {
                 BBLITE_SCREENSHOT_FRAME: "310",
             },

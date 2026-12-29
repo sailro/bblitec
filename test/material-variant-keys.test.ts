@@ -141,7 +141,6 @@ unsigned pinned_pbr_light_mode(unsigned, bool) { return 0; }
 ${runtimeGltfProfiles.definitions}
 namespace bbl::pal {
 constexpr auto npos = std::size_t(-1);
-${cppFunction(readFileSync("native/src/pal_gpu_materials.hpp", "utf8"), "inline void require_composed_plugins(")}
 ${["PinnedVariantKey", "PinnedSceneVariantContext", "StandardVariantKey", "PinnedPbrMaterialRow"].map((name) => cppRecord(source, `struct ${name} {`)).join("\n")}
 ${[
     "inline void require_composed_plugins(",
