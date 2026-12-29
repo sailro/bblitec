@@ -28,6 +28,7 @@ import {
     presentMembers,
     unionMembers,
 } from "../compiler/type-facts.js";
+import { constantIndex } from "./storage-types.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { libraryName } from "../compiler/symbols.js";
 import { definesAccessors, hasEffects } from "./effects.js";
@@ -87,6 +88,81 @@ function iteratedEntries(
         : undefined;
 }
 
+/** The part of a pair one of `pairs` holds that `value` reads, 0 or 1; undefined where it reads none. */
+function pairPart(
+    value: IrExpression,
+    pairs: ReadonlySet<IrLocal>,
+): 0 | 1 | undefined {
+    if (value.kind !== "element" || value.optional) return undefined;
+    const object = unview(value.object);
+    const at = constantIndex(value.index);
+    return object.kind === "local" &&
+        pairs.has(object.local) &&
+        (at === 0 || at === 1)
+        ? at
+        : undefined;
+}
+
+/**
+ * The `for...of` locals the program reads only the two parts of, each with
+ * the locals that hold its pair: itself, and one its body declares with it
+ * (a destructuring's).
+ */
+function pairLoops(
+    program: IrProgram,
+): ReadonlyMap<IrLocal, ReadonlySet<IrLocal>> {
+    const loops = new Map<IrLocal, IrBlock>();
+    const reads = new Map<IrLocal, number>();
+    const parts = new Map<IrLocal, number>();
+    const count = (counts: Map<IrLocal, number>, local: IrLocal): void => {
+        counts.set(local, (counts.get(local) ?? 0) + 1);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "local") count(reads, value.local);
+                else if (value.kind === "element") {
+                    const object = unview(value.object);
+                    if (
+                        object.kind === "local" &&
+                        pairPart(value, new Set([object.local])) !== undefined
+                    )
+                        count(parts, object.local);
+                }
+            },
+            (statement) => {
+                if (statement.kind === "for-of")
+                    loops.set(statement.local, statement.body);
+            },
+        );
+    const plain = (local: IrLocal): boolean =>
+        !local.captured && !local.reassigned;
+    const partsOnly = (local: IrLocal, aliases: number): boolean =>
+        plain(local) &&
+        (reads.get(local) ?? 0) === (parts.get(local) ?? 0) + aliases;
+    const found = new Map<IrLocal, ReadonlySet<IrLocal>>();
+    for (const [local, body] of loops) {
+        const aliases = body.statements.flatMap((each) => {
+            const read =
+                each.kind === "declare" && each.initializer
+                    ? unview(each.initializer)
+                    : undefined;
+            return each.kind === "declare" &&
+                read?.kind === "local" &&
+                read.local === local
+                ? [each.local]
+                : [];
+        });
+        if (
+            partsOnly(local, aliases.length) &&
+            aliases.every((alias) => partsOnly(alias, 0))
+        )
+            found.set(local, new Set([local, ...aliases]));
+    }
+    return found;
+}
+
 /** Runs the operations that iterate entries as loops over them. */
 export function loopOverEntries(
     program: IrProgram,
@@ -94,6 +170,7 @@ export function loopOverEntries(
 ): void {
     const created = new CreatedFunctions(program);
     let accessors: boolean | undefined;
+    let partLoops: ReturnType<typeof pairLoops> | undefined;
     /**
      * A call of a function that fills `result` with what `store` makes of
      * each value of `source` and its index, given what `given` evaluates
@@ -676,7 +753,8 @@ export function loopOverEntries(
     };
     /**
      * `for (const pair of list.entries())`, as the loop over the list that
-     * counts its values, each run's pair made of the two.
+     * counts its values, each run's pair made of the two, or none where the
+     * loop only reads its parts.
      */
     const countEntries = (fn: IrFunction, block: IrBlock): void => {
         const statements = block.statements.flatMap(
@@ -702,26 +780,64 @@ export function loopOverEntries(
                 const number = checker.getNumberType();
                 const index = created.local(fn, "index", number, true);
                 const each = created.local(fn, "each", element);
-                const pair: IrExpression = {
+                const next: IrExpression = {
                     node,
-                    type: statement.local.type,
-                    kind: "array",
-                    elements: [
-                        {
-                            value: {
-                                node,
-                                type: number,
-                                kind: "update",
-                                target: { kind: "local", local: index },
-                                operator: "++",
-                                prefix: false,
-                            },
-                            spread: false,
-                        },
-                        { value: readLocal(node, each), spread: false },
-                    ],
-                    made: statement.local.type,
+                    type: number,
+                    kind: "update",
+                    target: { kind: "local", local: index },
+                    operator: "++",
+                    prefix: false,
                 };
+                const pairs = (partLoops ??= pairLoops(program)).get(
+                    statement.local,
+                );
+                let body: readonly IrStatement[];
+                if (pairs) {
+                    const position = created.local(fn, "position", number);
+                    const kept: IrBlock = {
+                        statements: statement.body.statements.filter(
+                            (each) =>
+                                each.kind !== "declare" ||
+                                !pairs.has(each.local),
+                        ),
+                    };
+                    rewriter((value) => {
+                        const part = pairPart(value, pairs);
+                        return part === undefined
+                            ? undefined
+                            : {
+                                  ...readLocal(
+                                      value.node,
+                                      part === 0 ? position : each,
+                                  ),
+                                  type: value.type,
+                              };
+                    }).block(kept);
+                    body = [
+                        { kind: "declare", local: position, initializer: next },
+                        ...kept.statements,
+                    ];
+                } else
+                    body = [
+                        {
+                            kind: "declare",
+                            local: statement.local,
+                            initializer: {
+                                node,
+                                type: statement.local.type,
+                                kind: "array",
+                                elements: [
+                                    { value: next, spread: false },
+                                    {
+                                        value: readLocal(node, each),
+                                        spread: false,
+                                    },
+                                ],
+                                made: statement.local.type,
+                            },
+                        },
+                        ...statement.body.statements,
+                    ];
                 return [
                     {
                         kind: "declare",
@@ -737,16 +853,7 @@ export function loopOverEntries(
                         ...statement,
                         local: each,
                         iterable: list,
-                        body: {
-                            statements: [
-                                {
-                                    kind: "declare",
-                                    local: statement.local,
-                                    initializer: pair,
-                                },
-                                ...statement.body.statements,
-                            ],
-                        },
+                        body: { statements: [...body] },
                     },
                 ];
             },

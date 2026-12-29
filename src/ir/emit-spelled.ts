@@ -367,8 +367,10 @@ export interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
-    /** A read's spelling as a value, where `held` does not tell its undefined from its null: spelled only where taken, as a box is recorded. */
-    readonly asValue?: () => string;
+    /** A native array's read, where `held` does not tell its undefined (a hole's, one past its end) from its null, or holds none: held so that it does. */
+    readonly exact?: () => Spelled;
+    /** Such a read's test for an absent value, which copies no element. */
+    readonly isAbsent?: (which: "null" | "undefined" | "nullish") => string;
     /** The runtime arguments of the read of a native array's element that may be absent `cpp` is, up to its site (`presentCpp`). */
     readonly element?: string;
     /** A native element read unboxed directly as `held` without constructing a `Value`, throwing `Unsupported` out of range. */
@@ -515,6 +517,8 @@ export interface SpelledPlace {
     readonly held: Held;
     /** `read` of a place the program may never have written: absent there, where `read` refuses. */
     readonly absentRead?: Spelled;
+    /** The store of `next` of its number, its place found once: `next` has no effect. */
+    readonly update?: (next: (old: string) => string) => string;
     /** Target held kind for writes when different from `held` (e.g. dictionary reads return optional, writes take value). */
     readonly writeHeld?: Held;
     /** Whether `read` is the C++ lvalue `write` assigns. */

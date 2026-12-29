@@ -165,8 +165,8 @@ export function converted(
         return spelled.directUnbox.cpp;
     if (spelled.nothing && !this.isDynamicBoxable(to))
         return this.absentNative(spelled.cpp, to, node);
-    if (to === "value" && spelled.asValue) {
-        const boxed = spelled.asValue();
+    if (to === "value" && spelled.exact) {
+        const boxed = this.converted(spelled.exact(), to, node);
         // Unboxed again, it is the read itself.
         this.conversions.set(boxed, spelled);
         return boxed;
@@ -254,6 +254,8 @@ function losesAbsence(natural: Held, kind: Held): boolean {
     return (
         (natural === "value" || optionalOf(natural) !== undefined) &&
         (structOf(kind) !== undefined ||
+            (natural === "value" &&
+                (variantOf(kind) ?? optionalOf(kind))?.absent === "null") ||
             variantOf(kind)?.absent === "none" ||
             holdsNull(kind) ||
             neverNullish(kind))
@@ -304,6 +306,7 @@ export function spellStored(
             ...(natural.throws ? { throws: true as const } : {}),
             ...awaited,
         };
+    if (tested && natural.exact) return { ...natural.exact(), ...awaited };
     // A read held as it is naturally keeps its borrowed spelling and metadata.
     if (heldEquals(natural.held, kind))
         return {
@@ -311,6 +314,7 @@ export function spellStored(
             held: kind,
             ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
             ...(natural.element ? { element: natural.element } : {}),
+            ...(natural.exact ? { exact: natural.exact } : {}),
             ...(natural.checked ? { checked: natural.checked } : {}),
             ...(natural.directUnbox
                 ? { directUnbox: natural.directUnbox }
@@ -373,6 +377,7 @@ export function spellStored(
                   ? this.converted(natural, kind, expression.node)
                   : this.convertSpelled(natural, kind, expression.node),
         held: kind,
+        ...(natural.exact ? { exact: natural.exact } : {}),
         ...this.borrowedElement(natural, kind, expression.node),
         ...(source?.element && heldEquals(source.held, kind)
             ? { element: source.element }

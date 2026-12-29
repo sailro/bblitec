@@ -728,6 +728,8 @@ export interface IntrinsicSpelling {
     documentUrl(): string | undefined;
     /** Whether `held` is a native struct whose group never holds null/undefined (`absent === "none"`). */
     nonNullStruct?(held: Held): boolean;
+    /** Whether an array's element held so is null where it is none. */
+    absentIsNull?(held: Held): boolean;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -1202,22 +1204,36 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    ...(["indexOf", "includes"] as const).map((method): [string, Speller] => [
-        `Array.prototype.${method}`,
-        (call, spelling) => {
-            const [value] = plainArguments(call, spelling, 1, 1);
-            const operands = `${call.receiver!.cpp}, ${spelling.convert(value!, nativeElements(call, spelling))}`;
-            return method === "indexOf"
-                ? {
-                      cpp: `bbl::js::array_index_of(${operands})`,
-                      held: "number",
-                  }
-                : {
-                      cpp: `bbl::js::array_includes(${operands})`,
-                      held: "boolean",
-                  };
-        },
-    ]),
+    ...(["indexOf", "lastIndexOf", "includes"] as const).map(
+        (method): [string, Speller] => [
+            `Array.prototype.${method}`,
+            (call, spelling) => {
+                const [value, from] = plainArguments(call, spelling, 1, 2);
+                const element = nativeElements(call, spelling);
+                const held = method === "includes" ? "boolean" : "number";
+                // Null, where no element is null, is none of them.
+                if (
+                    value!.constant?.value === null &&
+                    (unboxedPrimitive(element) ||
+                        spelling.nonNullStruct?.(element))
+                )
+                    return {
+                        cpp: `(static_cast<void>(${call.receiver!.cpp}), ${from ? `static_cast<void>(${from.cpp}), ` : ""}${held === "boolean" ? "false" : "-1.0"})`,
+                        held,
+                    };
+                // An undefined one is an empty slot's, unless elements hold it.
+                const operands = [
+                    call.receiver!.cpp,
+                    soughtElement(value!, element, spelling),
+                    ...(from ? [spelling.number(from)] : []),
+                ].join(", ");
+                return {
+                    cpp: `bbl::js::array_${snakeCase(method)}(${operands})`,
+                    held,
+                };
+            },
+        ],
+    ),
     [
         "Array.prototype.sort",
         (call, spelling) => {
@@ -1272,8 +1288,8 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const element =
                 method === "find" ? nativeElements(call, spelling) : undefined;
             const optional = element && optionalOf(element);
-            if (optional)
-                return optional.absent === "undefined"
+            if (element && (optional || spelling.absentIsNull?.(element)))
+                return optional?.absent === "undefined"
                     ? {
                           cpp: `bbl::ir::native_find(${call.receiver!.cpp}, ${callback!.cpp})`,
                           held: element,
@@ -1323,6 +1339,48 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ]),
 ]);
+
+const unboxedPrimitive = (held: Held): boolean =>
+    held === "number" ||
+    held === "string" ||
+    held === "boolean" ||
+    held === "bigint";
+
+/** Whether what is held so may be undefined. */
+const mayHoldUndefined = (held: Held): boolean => {
+    const absent = (variantOf(held) ?? optionalOf(held))?.absent;
+    return held === "value" || absent === "undefined" || absent === "both";
+};
+
+/** What a search of an array of elements held as `element` looks for: one, or where it may be undefined, an optional of one. */
+function soughtElement(
+    value: IntrinsicOperand,
+    element: Held,
+    spelling: IntrinsicSpelling,
+): string {
+    const constant = value.constant;
+    if (
+        !mayHoldUndefined(value.held) ||
+        (constant && constant.value !== undefined) ||
+        element === "json" ||
+        mayHoldUndefined(element)
+    )
+        return spelling.convert(value, element);
+    const type = spelling.cppType(element);
+    if (constant)
+        return `(static_cast<void>(${value.cpp}), std::optional<${type}>())`;
+    if (
+        !spelling.absentIsNull?.(element) &&
+        variantOf(element)?.absent !== "null"
+    )
+        return spelling.convert(value, heldOptional("undefined", element));
+    // Its null is an element's, its undefined none's.
+    const present = spelling.convert(
+        { cpp: "value", held: "value", spread: false, constant: undefined },
+        element,
+    );
+    return `[&](const bbl::ir::Value& value) { return value.is<bbl::js::Undefined>() ? std::optional<${type}>() : std::optional<${type}>(${present}); }(${spelling.convert(value, "value")})`;
+}
 
 /** A native map receiver's keys and values. */
 function nativeEntries(
@@ -1745,13 +1803,15 @@ export function dynamicTypedConstruction(name: string): Speller | undefined {
 
 /**
  * A construction storage holds as the native array `result`, of C++
- * `type` (`new Array(n)`: its holes none); undefined for another.
+ * `type` (`new Array(n)`: of holes, unless `filled` whole as it is made);
+ * undefined for another.
  */
 export function nativeArrayConstruction(
     name: string,
     result: Held,
     type: string,
     sourceIsNumber = false,
+    filled = false,
 ): Speller | undefined {
     if (name === "Array.from")
         // `Array.from({ length }, f)`: f's results (`directCallback`).
@@ -1808,10 +1868,13 @@ export function nativeArrayConstruction(
     if (name !== "Array" || elementsOf(result) === undefined) return undefined;
     return (call, spelling) => {
         const [length] = plainArguments(call, spelling, 0, 1);
+        const size = length && spelling.convert(length, "number");
         return {
-            cpp: length
-                ? `${type}(bbl::js::array_length_value(${spelling.convert(length, "number")}))`
-                : `${type}()`,
+            cpp: !size
+                ? `${type}()`
+                : filled
+                  ? `${type}(bbl::js::array_length_value(${size}))`
+                  : `bbl::js::array_of_holes<${type}>(${size})`,
             held: result,
         };
     };

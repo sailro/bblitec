@@ -4,6 +4,7 @@
 #include <bblite/js_binding.hpp>
 #include <bblite/js_module_namespace.hpp>
 #include <bblite/js_node_pool.hpp>
+#include <bblite/js_slotted_vector.hpp>
 #include <bblite/js_callback.hpp>
 #include <bblite/js_error.hpp>
 #include <bblite/js_accessor.hpp>
@@ -39,7 +40,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <list>
@@ -59,6 +59,9 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include <vector>
 
 namespace bbl::js {
@@ -145,19 +148,26 @@ template <typename T> class TypedArray;
 template <typename Values, typename Owner = Values> class TypedArraySlot;
 template <typename T> [[nodiscard]] T numeric_store_value(double value);
 
-/** Converts an in-bounds integer double index to `std::size_t`, or `std::nullopt`. */
+/** A double truncated to an integer; one out of its range, or NaN, is some integer of at least 2^63 as unsigned. */
+[[nodiscard]] inline std::int64_t truncated_integer(double value) {
+#if defined(_M_X64) || defined(__x86_64__)
+    return _mm_cvttsd_si64(_mm_set_sd(value));
+#else
+    constexpr double limit = 9223372036854775808.0; // 2^63
+    return value > -limit && value < limit ? static_cast<std::int64_t>(value)
+                                           : std::numeric_limits<std::int64_t>::min();
+#endif
+}
+
+/** Converts an integer double index below `length`, itself below 2^63, to `std::size_t`, or `std::nullopt`. */
 [[nodiscard]] inline std::optional<std::size_t> try_array_index(std::size_t length, double index) {
-    // Range-check against 2^63 before conversion so NaN, infinities,
-    // negatives and huge values never reach the cast; comparing the cast
-    // back to the source tests integrality without std::trunc/std::floor.
-    constexpr double signed_limit = 9223372036854775808.0; // 2^63
-    if (!(index >= 0.0 && index < signed_limit))
-        return std::nullopt;
-    const auto native = static_cast<std::int64_t>(index);
-    if (static_cast<double>(native) != index)
-        return std::nullopt;
+    // Comparing the integer back to the source tests integrality and NaN;
+    // a negative or unrepresentable one is past every length as unsigned.
+    const auto native = truncated_integer(index);
     const auto position = static_cast<std::size_t>(native);
-    return position < length ? std::optional<std::size_t>(position) : std::nullopt;
+    return position < length && static_cast<double>(native) == index
+               ? std::optional<std::size_t>(position)
+               : std::nullopt;
 }
 
 /** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
@@ -1461,14 +1471,10 @@ template <typename Vector, typename Fill>
     Vector* vector = take_recycled<RecycledVectors<Vector>>();
     if (vector == nullptr)
         vector = new Vector();
-    try {
-        std::forward<Fill>(fill)(*vector);
-    } catch (...) {
-        RecycleVector<Vector>{}(vector);
-        throw;
-    }
-    return std::shared_ptr<Vector>(vector, RecycleVector<Vector>{},
-                                   RecycledBlockAllocator<Vector, RecycledVectors<Vector>>{});
+    std::shared_ptr<Vector> made(vector, RecycleVector<Vector>{},
+                                 RecycledBlockAllocator<Vector, RecycledVectors<Vector>>{});
+    std::forward<Fill>(fill)(*vector);
+    return made;
 }
 
 } // namespace detail
@@ -1487,9 +1493,6 @@ template <typename First, typename... Others>
 inline constexpr bool default_is_value_v<std::variant<First, Others...>> =
     default_is_value_v<First>;
 
-/** What fills an Array's slot: an element, or no value: a hole, or the `undefined` a copy makes of one. */
-enum class Slot : std::uint8_t { element, hole, undefined };
-
 /** What the holes of an Array become where its elements are appended to another one. */
 enum class Holes : std::uint8_t {
     /** Holes again (`concat`, `slice`). */
@@ -1505,145 +1508,12 @@ enum class Holes : std::uint8_t {
                              "end left) is read as a value of the array's element type.");
 }
 
-namespace detail {
-/**
- * The slots of an Array that hold no element. An Array keeps one only while
- * it has such a slot, so one without pays a null test.
- */
-class EmptySlots {
-public:
-    [[nodiscard]] Slot at(std::size_t index) const {
-        return index < slots_.size() ? slots_[index] : Slot::element;
-    }
-    [[nodiscard]] bool none() const { return count_ == 0; }
-    void set(std::size_t first, std::size_t last, Slot slot) {
-        if (slot != Slot::element && last > slots_.size())
-            slots_.resize(last, Slot::element);
-        for (std::size_t index = first; index < std::min(last, slots_.size()); ++index) {
-            count_ -= slots_[index] != Slot::element ? 1u : 0u;
-            count_ += slot != Slot::element ? 1u : 0u;
-            slots_[index] = slot;
-        }
-    }
-    void insert(std::size_t position, std::size_t count) {
-        if (position < slots_.size())
-            slots_.insert(slots_.begin() + static_cast<std::ptrdiff_t>(position), count,
-                          Slot::element);
-    }
-    void erase(std::size_t first, std::size_t last) {
-        last = std::min(last, slots_.size());
-        if (first >= last)
-            return;
-        set(first, last, Slot::element);
-        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(first),
-                     slots_.begin() + static_cast<std::ptrdiff_t>(last));
-    }
-    /** The slots of an Array of `size` elements, reversed. */
-    void reverse(std::size_t size) {
-        slots_.resize(size, Slot::element);
-        std::reverse(slots_.begin(), slots_.end());
-    }
-
-private:
-    // Every slot past its end holds an element.
-    std::vector<Slot> slots_;
-    std::size_t count_ = 0;
-};
-
-/** The elements of an Array, `Base`, and which of its slots hold none. */
-template <typename Base> struct SlottedStorage : Base {
-    using Element = typename Base::value_type;
-    using Position = typename Base::const_iterator;
-    std::unique_ptr<EmptySlots> empty_slots;
-
-    using Base::Base;
-    SlottedStorage() = default;
-    SlottedStorage(const SlottedStorage& other)
-        : Base(other),
-          empty_slots(other.empty_slots ? std::make_unique<EmptySlots>(*other.empty_slots)
-                                        : nullptr) {}
-    SlottedStorage(SlottedStorage&&) noexcept = default;
-    SlottedStorage& operator=(const SlottedStorage& other) { return *this = SlottedStorage(other); }
-    SlottedStorage& operator=(SlottedStorage&&) noexcept = default;
-    ~SlottedStorage() = default;
-
-    [[nodiscard]] Slot slot(std::size_t index) const {
-        return empty_slots ? empty_slots->at(index) : Slot::element;
-    }
-    void set_slots(std::size_t first, std::size_t last, Slot slot) {
-        if (!empty_slots) {
-            if (slot == Slot::element || first >= last)
-                return;
-            empty_slots = std::make_unique<EmptySlots>();
-        }
-        empty_slots->set(first, last, slot);
-        settle();
-    }
-    // The changes of `Base` that move or drop elements move or drop their slots.
-    void clear() noexcept {
-        Base::clear();
-        empty_slots.reset();
-    }
-    void pop_back() {
-        Base::pop_back();
-        if (empty_slots) [[unlikely]]
-            drop(this->size(), this->size() + 1);
-    }
-    /** To `count` elements, each new one a copy of `value` where one is given. */
-    template <typename... Value> void resize(std::size_t count, const Value&... value) {
-        if (empty_slots && count < this->size()) [[unlikely]]
-            drop(count, this->size());
-        Base::resize(count, value...);
-    }
-    template <typename... Items> void assign(Items&&... items) {
-        Base::assign(std::forward<Items>(items)...);
-        empty_slots.reset();
-    }
-    void assign(std::initializer_list<Element> values) { assign(values.begin(), values.end()); }
-    typename Base::iterator erase(Position position) { return erase(position, position + 1); }
-    typename Base::iterator erase(Position first, Position last) {
-        if (empty_slots) [[unlikely]]
-            drop(position_of(first), position_of(last));
-        return Base::erase(first, last);
-    }
-    template <typename Iterator>
-    typename Base::iterator insert(Position position, Iterator first, Iterator last) {
-        const std::size_t index = position_of(position), size = this->size();
-        const auto inserted = Base::insert(position, first, last);
-        if (empty_slots) [[unlikely]]
-            empty_slots->insert(index, this->size() - size);
-        return inserted;
-    }
-    typename Base::iterator insert(Position position, std::initializer_list<Element> values) {
-        return insert(position, values.begin(), values.end());
-    }
-    void gc_trace(const TraceVisitor& visitor) const { visitor(static_cast<const Base&>(*this)); }
-
-private:
-    [[nodiscard]] std::size_t position_of(Position position) const {
-        return static_cast<std::size_t>(position - this->cbegin());
-    }
-    void drop(std::size_t first, std::size_t last) {
-        empty_slots->erase(first, last);
-        settle();
-    }
-    void settle() {
-        if (empty_slots->none())
-            empty_slots.reset();
-    }
-};
-} // namespace detail
-namespace gc {
-template <typename Base> struct Traceable<detail::SlottedStorage<Base>> : Traceable<Base> {};
-} // namespace gc
-
 /**
  * What an `Array<T>` keeps its elements in, and what an empty slot keeps in
  * the place of one; an element type with a value for a hole specializes it.
  */
 template <typename T> struct ArrayStorage {
-    using type = detail::SlottedStorage<
-        std::conditional_t<std::is_same_v<T, bool>, std::deque<T>, std::vector<T>>>;
+    using type = SlottedVector<T>;
     /** A number's is NaN, what an operation on numbers takes `undefined` as. */
     [[nodiscard]] static T empty(Slot) {
         if constexpr (std::is_floating_point_v<T>)
@@ -1686,30 +1556,36 @@ public:
 
     [[nodiscard]] std::size_t size() const { return counted().size(); }
     [[nodiscard]] bool empty() const { return counted().empty(); }
-    [[nodiscard]] T* data()
-        requires(!std::is_same_v<T, bool>)
-    {
-        return filled().data();
-    }
-    [[nodiscard]] const T* data() const
-        requires(!std::is_same_v<T, bool>)
-    {
-        return filled().data();
-    }
+    [[nodiscard]] T* data() { return filled().data(); }
+    [[nodiscard]] const T* data() const { return filled().data(); }
     /** The slots as they are kept, an empty one's `ArrayStorage::empty`. */
     [[nodiscard]] Storage& elements() const { return current(); }
     /** Whether a slot holds no element. */
     [[nodiscard]] bool has_empty_slots() const {
         if constexpr (slotted)
-            return values_->empty_slots != nullptr;
+            return !values_->all_filled();
         else
             return false;
+    }
+    /** How many leading slots hold an element: an index below it needs no other test. */
+    [[nodiscard]] std::size_t filled_size() const {
+        if constexpr (slotted)
+            return values_->filled();
+        else
+            return size();
     }
     [[nodiscard]] Slot slot(std::size_t index) const {
         if constexpr (slotted)
             return values_->slot(index);
         else
             return Slot::element;
+    }
+    /** `SlottedVector::fill_next`. */
+    [[nodiscard]] bool fill_next() const {
+        if constexpr (slotted)
+            return values_->fill_next();
+        else
+            return false;
     }
     /** Says what the slots of `[first, last)` hold, their elements already stored. */
     void set_slots(std::size_t first, std::size_t last, Slot slot) const {
@@ -1720,19 +1596,17 @@ public:
     void grow_empty(std::size_t count, Slot slot = Slot::hole)
         requires std::default_initializable<T>
     {
-        const std::size_t size = this->size();
-        if (count <= size)
-            return;
-        changed().resize(count, ArrayStorage<T>::empty(slot));
-        set_slots(size, count, slot);
+        if constexpr (slotted)
+            values_->grow_empty(count, ArrayStorage<T>::empty(slot), slot);
+        else if (count > size())
+            changed().resize(count, ArrayStorage<T>::empty(slot));
     }
     /** Reverses the elements in place. */
     void reverse() {
-        auto& storage = changed();
-        std::reverse(storage.begin(), storage.end());
         if constexpr (slotted)
-            if (storage.empty_slots) [[unlikely]]
-                storage.empty_slots->reverse(storage.size());
+            values_->reverse();
+        else
+            std::ranges::reverse(changed());
     }
     [[nodiscard]] iterator begin() { return filled().begin(); }
     [[nodiscard]] iterator end() { return counted().end(); }
@@ -1755,13 +1629,7 @@ public:
         values_->push_back(std::move(value));
     }
     void pop_back() { changed().pop_back(); }
-    void reserve(std::size_t count) {
-        if constexpr (!std::is_same_v<T, bool>) {
-            values_->reserve(count);
-        } else {
-            static_cast<void>(count);
-        }
-    }
+    void reserve(std::size_t count) { values_->reserve(count); }
     void append_range(const Array& items, Holes holes = Holes::undefined) {
         if (items.empty())
             return;
@@ -1806,7 +1674,7 @@ public:
     void require_owned() const { static_cast<void>(changed()); }
 
 private:
-    static constexpr bool slotted = requires(Storage& storage) { storage.empty_slots; };
+    static constexpr bool slotted = requires(Storage& storage) { storage.filled(); };
     /** The slots of `items`, some of which are empty, one by one. */
     void append_slots(const Array& items, Holes holes) {
         const std::size_t count = items.size();
@@ -1855,7 +1723,7 @@ private:
         return *values_;
     }
     template <typename... Args> static std::shared_ptr<Storage> make_storage(Args&&... args) {
-        if constexpr (gc_traceable<T> || std::is_same_v<T, bool>) {
+        if constexpr (gc_traceable<T>) {
             return make_gc_shared_if<gc_traceable<T>, Storage>(std::forward<Args>(args)...);
         } else {
             return detail::make_recycled_vector<Storage>(
@@ -1880,29 +1748,24 @@ private:
     // otherwise pay std::vector's 1, 2, 3, 4 growth ladder: one heap
     // allocation per push for the first four pushes. Start at a small
     // fixed capacity instead, so a short-lived list is one allocation.
-    static constexpr std::size_t initial_push_capacity = 8;
+    static constexpr std::size_t initial_push_capacity = SlottedVector<T>::initial_capacity;
     void reserve_additional(std::size_t extra) const {
-        if constexpr (!std::is_same_v<T, bool>) {
-            const std::size_t size = values_->size();
-            const std::size_t max_size = values_->max_size();
-            const std::size_t needed = extra > max_size - size ? max_size : size + extra;
-            const std::size_t cap = values_->capacity();
-            if (needed > cap) {
-                const std::size_t grown =
-                    cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
-                values_->reserve(needed > grown ? needed : grown);
-            }
-        } else {
-            static_cast<void>(extra);
+        const std::size_t size = values_->size();
+        const std::size_t max_size = values_->max_size();
+        const std::size_t needed = extra > max_size - size ? max_size : size + extra;
+        const std::size_t cap = values_->capacity();
+        if (needed > cap) {
+            const std::size_t grown =
+                cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
+            values_->reserve(needed > grown ? needed : grown);
         }
     }
     void reserve_for_push() {
         static_cast<void>(changed());
-        if constexpr (!std::is_same_v<T, bool>) {
-            if (values_->capacity() == 0) {
+        // A SlottedVector grows so by itself.
+        if constexpr (!slotted)
+            if (values_->capacity() == 0)
                 values_->reserve(initial_push_capacity);
-            }
-        }
     }
 
     std::shared_ptr<Storage> values_;
@@ -1949,15 +1812,33 @@ inline void array_append(Array<T>& target, const Iterable& values, Holes holes =
     }
 }
 
-/** Whether the slot `index` of an array holds an element. A number of a slot without one is NaN. */
+namespace detail {
+/** The leading slots of an array known to hold an element: every one but an Array's with an empty slot. */
+template <typename Values> [[nodiscard]] inline std::size_t filled_size(const Values& values) {
+    if constexpr (requires { values.filled_size(); })
+        return values.filled_size();
+    else
+        return values.size();
+}
+} // namespace detail
+
+/** Whether an array has an element at `index`: neither past its end nor in an empty slot. */
+template <typename Values>
+[[nodiscard]] inline bool slot_reads(const Values& values, std::size_t index) {
+    if (index < detail::filled_size(values)) [[likely]]
+        return true;
+    if constexpr (requires { values.elements().late_element(index); })
+        return values.has_empty_slots() && values.elements().late_element(index);
+    else
+        return false;
+}
+
+/** Whether the slot `index` within an array holds an element. */
 template <typename Values>
 [[nodiscard]] inline bool slot_holds(const Values& values, std::size_t index) {
-    if constexpr (requires { values.has_empty_slots(); }) {
-        if constexpr (std::is_floating_point_v<typename Values::value_type>)
-            if (const auto& number = values[index]; number == number) [[likely]]
-                return true;
-        return !values.has_empty_slots() || values.slot(index) == Slot::element;
-    } else
+    if constexpr (requires { values.elements().late_element(index); })
+        return !values.has_empty_slots() || values.elements().late_element(index);
+    else
         return true;
 }
 
@@ -2022,9 +1903,12 @@ private:
 };
 
 namespace detail {
-/** The slot of an indexed write at the end of an Array or past it, those between left empty: off the path of an overwrite. */
-template <typename T>
-BBLITE_NOINLINE decltype(auto) grown_slot(Array<T>& target, std::size_t index) {
+/** The slot of an indexed write that is empty, at the end of an Array or past it, those between left empty: off the path of an overwrite. */
+template <typename T> BBLITE_NOINLINE T& grown_slot(Array<T>& target, std::size_t index) {
+    if (index < target.size()) {
+        target.set_slots(index, index + 1, Slot::element);
+        return target[index];
+    }
     // The sentinel `array_index` maps every unrepresentable double to.
     // Without this refusal `index + 1` wraps to 0 and silently truncates
     // the array.
@@ -2035,10 +1919,6 @@ BBLITE_NOINLINE decltype(auto) grown_slot(Array<T>& target, std::size_t index) {
     target.push_back(T());
     return target[index];
 }
-/** An indexed write to an Array with empty slots: its slot holds an element. */
-template <typename T> BBLITE_NOINLINE void fill_slot(const Array<T>& target, std::size_t index) {
-    target.set_slots(index, index + 1, Slot::element);
-}
 } // namespace detail
 
 /** JavaScript indexed writes grow an Array: one past the end leaves holes. */
@@ -2048,11 +1928,9 @@ template <typename T>
         return ArrayAppendSlot<T>(target, index);
     } else {
         target.require_owned();
-        if (index >= target.size()) [[unlikely]]
-            return detail::grown_slot(target, index);
-        if (target.has_empty_slots()) [[unlikely]]
-            detail::fill_slot(target, index);
-        return target[index];
+        if (index < target.filled_size()) [[likely]]
+            return target[index];
+        return detail::grown_slot(target, index);
     }
 }
 
@@ -6165,8 +6043,9 @@ string_pad_end(const std::string& value, double target_length_value, const std::
     return unit.has_value() ? *unit : std::string{};
 }
 
+/** `values.length`: a size is below 2^63, and a signed one is a double in one instruction. */
 template <typename Values> [[nodiscard]] inline double array_length(const Values& values) {
-    return static_cast<double>(values.size());
+    return static_cast<double>(static_cast<std::int64_t>(values.size()));
 }
 
 template <typename T>
@@ -6343,6 +6222,32 @@ array_includes(const Values& values, const typename Values::value_type& value, d
     return false;
 }
 
+/** `array_index_of` a value that may be undefined, which an undefined slot is and a hole is not. */
+template <typename T>
+[[nodiscard]] inline double array_index_of(const Array<T>& values, const std::optional<T>& value,
+                                           double from = 0.0) {
+    if (value)
+        return array_index_of(values, *value, from);
+    for (std::size_t index = relative_index(values.size(), from);
+         values.has_empty_slots() && index < values.size(); ++index)
+        if (values.slot(index) == Slot::undefined)
+            return static_cast<double>(index);
+    return -1.0;
+}
+
+/** `array_includes` of a value that may be undefined, as every empty slot is to it. */
+template <typename T>
+[[nodiscard]] inline bool array_includes(const Array<T>& values, const std::optional<T>& value,
+                                         double from = 0.0) {
+    if (value)
+        return array_includes(values, *value, from);
+    for (std::size_t index = relative_index(values.size(), from);
+         values.has_empty_slots() && index < values.size(); ++index)
+        if (values.slot(index) != Slot::element)
+            return true;
+    return false;
+}
+
 template <typename Values, typename T>
     requires std::is_enum_v<T>
 [[nodiscard]] inline double array_index_of(const Values& values, const Nullable<T>& value,
@@ -6492,56 +6397,77 @@ using GivenElement =
     std::conditional_t<std::is_invocable_v<F&, const T&, double>, const T&, ElementSlot<T>>;
 template <typename F, typename T>
 using ElementResult = std::remove_cvref_t<std::invoke_result_t<F&, GivenElement<F, T>, double>>;
-/** The callback's call for an element, or for an empty slot (`held` false), which one taking an element refuses. */
+/**
+ * The callback's call for an element, or for none (`undefined`: an empty
+ * slot, one the array has no more), which one taking an element is given as
+ * its type's own absence, and refuses where the type has none.
+ */
 template <typename F, typename T>
-decltype(auto) call_for_element(F& callback, const T& element, double index, bool held) {
+decltype(auto) call_for_element(F& callback, const T* element, double index) {
     if constexpr (std::is_invocable_v<F&, const T&, double>) {
-        if constexpr (default_is_value_v<T>)
-            if (!held) [[unlikely]]
+        if (!element) [[unlikely]] {
+            if constexpr (std::default_initializable<T> && !default_is_value_v<T>) {
+                const T none = ArrayStorage<T>::empty(Slot::undefined);
+                return callback(none, index);
+            } else
                 throw_empty_slot();
-        return callback(element, index);
+        }
+        return callback(*element, index);
     } else
-        return callback(ElementSlot<T>{held ? std::addressof(element) : nullptr}, index);
+        return callback(ElementSlot<T>{element}, index);
 }
 
 /**
- * Calls `visit(element, index, held)` from `first` on until one answers
- * true; whether one did. `held` is false at an empty slot: a hole is one only
- * where `visits_holes` (`find`, `findIndex`), and is passed over elsewhere.
+ * Calls `visit(element, index)` from `first` on until one answers true;
+ * whether one did. The element is null where the slot holds none: a hole, or
+ * one the array has no more, is visited only where `VisitsHoles` (`find`,
+ * `findIndex`), and passed over elsewhere. `Searches` where `visit` mostly
+ * only reads: its loop then keeps one bound.
  */
-template <typename Values, typename Visit>
-bool array_visit(const Values& values, Visit&& visit, std::size_t first = 0,
-                 bool visits_holes = false) {
+template <bool VisitsHoles = false, bool Searches = VisitsHoles, typename Values, typename Visit>
+bool array_visit(const Values& values, Visit&& visit, std::size_t first = 0) {
+    using T = typename Values::value_type;
     const std::size_t length = values.size();
-    for (std::size_t index = first; index < length && index < values.size(); ++index) {
-        const bool held = slot_holds(values, index);
-        if constexpr (requires { values.slot(index); })
-            if (!held && !visits_holes && values.slot(index) == Slot::hole) [[unlikely]]
+    for (std::size_t index = first;; ++index) {
+        if (!Searches || index >= std::min(length, detail::filled_size(values))) {
+            if (index >= length)
+                return false;
+            if (!slot_reads(values, index)) [[unlikely]] {
+                if constexpr (!VisitsHoles) {
+                    if (index >= values.size())
+                        return false;
+                    if constexpr (requires { values.slot(index); })
+                        if (values.slot(index) == Slot::hole)
+                            continue;
+                }
+                if (visit(static_cast<T*>(nullptr), static_cast<double>(index)))
+                    return true;
                 continue;
+            }
+        }
         // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): what `visit` calls may change the array.
-        auto element = values[index];
-        if (visit(element, static_cast<double>(index), held))
+        T element = values[index];
+        if (visit(std::addressof(element), static_cast<double>(index)))
             return true;
     }
-    return false;
 }
 
 template <typename Values, typename F> void array_for_each(Values values, F&& callback) {
-    array_visit(values, [&](const auto& element, double index, bool held) {
-        call_for_element(callback, element, index, held);
+    array_visit(values, [&](const auto* element, double index) {
+        call_for_element(callback, element, index);
         return false;
     });
 }
 
 template <typename Values, typename F> [[nodiscard]] bool array_some(Values values, F&& callback) {
-    return array_visit(values, [&](const auto& element, double index, bool held) {
-        return static_cast<bool>(call_for_element(callback, element, index, held));
+    return array_visit<false, true>(values, [&](const auto* element, double index) {
+        return static_cast<bool>(call_for_element(callback, element, index));
     });
 }
 
 template <typename Values, typename F> [[nodiscard]] bool array_every(Values values, F&& callback) {
-    return !array_visit(values, [&](const auto& element, double index, bool held) {
-        return !static_cast<bool>(call_for_element(callback, element, index, held));
+    return !array_visit<false, true>(values, [&](const auto* element, double index) {
+        return !static_cast<bool>(call_for_element(callback, element, index));
     });
 }
 
@@ -6549,31 +6475,25 @@ template <typename Values, typename F> [[nodiscard]] bool array_every(Values val
 template <typename R, typename T, typename F>
 [[nodiscard]] R array_find(Array<T> values, F&& callback) {
     R found{};
-    array_visit(
-        values,
-        [&](T& element, double index, bool held) {
-            if (!call_for_element(callback, std::as_const(element), index, held))
-                return false;
-            if (held)
-                found = R(std::move(element));
-            return true;
-        },
-        0, true);
+    array_visit<true>(values, [&](T* element, double index) {
+        if (!call_for_element(callback, static_cast<const T*>(element), index))
+            return false;
+        if (element)
+            found = R(std::move(*element));
+        return true;
+    });
     return found;
 }
 
 template <typename T, typename F>
 [[nodiscard]] double array_find_index(Array<T> values, F&& callback) {
     double found = -1.0;
-    array_visit(
-        values,
-        [&](const T& element, double index, bool held) {
-            if (!call_for_element(callback, element, index, held))
-                return false;
-            found = index;
-            return true;
-        },
-        0, true);
+    array_visit<true>(values, [&](const T* element, double index) {
+        if (!call_for_element(callback, element, index))
+            return false;
+        found = index;
+        return true;
+    });
     return found;
 }
 
@@ -6581,11 +6501,11 @@ template <typename T, typename F>
 template <typename Out, typename T, typename Project, typename F>
 [[nodiscard]] Out array_filter(Array<T> values, Project&& project, F&& callback) {
     Out kept;
-    array_visit(values, [&](T& element, double index, bool held) {
-        if (!call_for_element(callback, std::as_const(element), index, held))
+    array_visit(values, [&](T* element, double index) {
+        if (!call_for_element(callback, static_cast<const T*>(element), index))
             return false;
-        if (held)
-            kept.push_back(project(std::move(element)));
+        if (element)
+            kept.push_back(project(std::move(*element)));
         else
             array_leave_empty(kept, kept.size() + 1, Slot::undefined);
         return false;
@@ -6602,25 +6522,33 @@ template <typename R = void, typename T, typename F>
     const std::size_t length = values.size();
     Array<Item> mapped;
     mapped.reserve(length);
-    array_visit(values, [&](const T& element, double index, bool held) {
+    array_visit(values, [&](const T* element, double index) {
         array_leave_empty(mapped, static_cast<std::size_t>(index));
-        mapped.push_back(call_for_element(callback, element, index, held));
+        mapped.push_back(call_for_element(callback, element, index));
         return false;
     });
     array_leave_empty(mapped, length);
     return mapped;
 }
 
+namespace detail {
+/** What a `reduce`'s callback makes of `accumulator` and an element (`call_for_element`). */
+template <typename A, typename T, typename F>
+A accumulated(F& callback, A& accumulator, const T* element, double index) {
+    auto given = [&]<typename Element>(const Element& present, double at)
+        requires std::is_invocable_v<F&, A&&, const Element&, double>
+    { return callback(std::move(accumulator), present, at); };
+    return call_for_element(given, element, index);
+}
+} // namespace detail
+
 /** `reduce(callback, initial)`, from the element at `first`. */
 template <typename A, typename T, typename F>
 [[nodiscard]] A array_reduce(Array<T> values, F&& callback, A accumulator, std::size_t first = 0) {
     array_visit(
         values,
-        [&](const T& element, double index, bool held) {
-            if constexpr (default_is_value_v<T>)
-                if (!held) [[unlikely]]
-                    throw_empty_slot();
-            accumulator = callback(std::move(accumulator), element, index);
+        [&](const T* element, double index) {
+            accumulator = detail::accumulated(callback, accumulator, element, index);
             return false;
         },
         first);
@@ -6644,8 +6572,11 @@ template <typename A, typename T, typename F>
     for (std::size_t index = values.size(); index-- > 0;) {
         if (index >= values.size() || values.slot(index) == Slot::hole)
             continue;
-        const T element = array_item(values, index);
-        accumulator = callback(std::move(accumulator), element, static_cast<double>(index));
+        const bool held = slot_holds(values, index);
+        const T element = values[index];
+        accumulator =
+            detail::accumulated(callback, accumulator, held ? std::addressof(element) : nullptr,
+                                static_cast<double>(index));
     }
     return accumulator;
 }
@@ -6739,22 +6670,46 @@ template <typename Result, typename Values>
     return values[static_cast<std::size_t>(index)];
 }
 
-template <typename Values, typename T>
-[[nodiscard]] inline double array_last_index_of(const Values& values, const T& value, double from) {
-    if (values.empty())
+namespace detail {
+/** The index of the last slot of the first `from + 1` `holds` accepts, or -1. */
+template <typename Holds>
+[[nodiscard]] inline double last_index(std::size_t size, double from, Holds&& holds) {
+    if (size == 0)
         return -1.0;
     from = std::isnan(from) ? 0.0 : std::trunc(from);
     if (from < 0.0)
-        from += static_cast<double>(values.size());
+        from += static_cast<double>(size);
     if (from < 0.0)
         return -1.0;
-    const auto start =
-        static_cast<std::size_t>(std::min(from, static_cast<double>(values.size() - 1)));
-    for (auto remaining = start + 1; remaining > 0; --remaining) {
-        if (values[remaining - 1] == value && slot_holds(values, remaining - 1))
+    const auto start = static_cast<std::size_t>(std::min(from, static_cast<double>(size - 1)));
+    for (auto remaining = start + 1; remaining > 0; --remaining)
+        if (holds(remaining - 1))
             return static_cast<double>(remaining - 1);
-    }
     return -1.0;
+}
+} // namespace detail
+
+template <typename Values>
+[[nodiscard]] inline double
+array_last_index_of(const Values& values, const typename Values::value_type& value,
+                    double from = std::numeric_limits<double>::infinity()) {
+    return detail::last_index(values.size(), from, [&](std::size_t index) {
+        return values[index] == value && slot_holds(values, index);
+    });
+}
+
+/** `array_last_index_of` a value that may be undefined, which an undefined slot is and a hole is not. */
+template <typename T>
+[[nodiscard]] inline double
+array_last_index_of(const Array<T>& values, const std::optional<T>& value,
+                    double from = std::numeric_limits<double>::infinity()) {
+    if (value)
+        return array_last_index_of(values, *value, from);
+    if (!values.has_empty_slots())
+        return -1.0;
+    return detail::last_index(values.size(), from, [&](std::size_t index) {
+        return values.slot(index) == Slot::undefined;
+    });
 }
 
 template <typename Values, typename T>
@@ -6825,14 +6780,39 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
                                                           : std::numeric_limits<std::size_t>::max();
 }
 
-/**
- * The position `array[index] = value` writes, of an index nothing proved. A key that is no
- * array index names a property, which an array of native elements has no place for: it throws.
- */
-[[nodiscard]] inline std::size_t array_write_index(double index) {
-    if (const auto position = try_array_index(4294967295u, index)) [[likely]]
-        return *position;
+namespace detail {
+/** `array_element_write` past the filled slots: off the path of an overwrite. */
+template <typename T>
+BBLITE_NOINLINE decltype(auto) late_element_write(Array<T>& target, double index) {
+    if (const auto position = try_array_index(4294967295u, index)) {
+        if constexpr (std::default_initializable<T>)
+            if (*position == target.size() && !target.has_empty_slots()) [[likely]] {
+                target.push_back(T());
+                return target.back();
+            }
+        return array_index_write(target, *position);
+    }
     throw std::runtime_error("Array index write out of range: " + number_to_string(index) + ".");
+}
+} // namespace detail
+
+/**
+ * The slot `array[index] = value` writes (`array_index_write`), of an index nothing proved. A
+ * key that is no array index names a property, which an array of native elements has no place
+ * for: it throws.
+ */
+template <typename T>
+[[nodiscard]] inline decltype(auto) array_element_write(Array<T>& target, double index) {
+    if constexpr (std::default_initializable<T>) {
+        target.require_owned();
+        if (const auto position = try_array_index(target.filled_size(), index)) [[likely]]
+            return target[*position];
+        // The next one, of an array filled in order.
+        if (const std::size_t next = target.filled_size();
+            index == static_cast<double>(next) && target.fill_next())
+            return target[next];
+    }
+    return detail::late_element_write(target, index);
 }
 
 // `array.splice(index, 1)` — remove one element and shift the tail down,
@@ -6855,6 +6835,13 @@ template <typename Values> inline void array_splice_one(Values& values, double i
     if (!std::isfinite(count) || count < 0.0 || count > 4294967295.0 || std::trunc(count) != count)
         throw NamedError("RangeError", "Invalid array length");
     return array_index(count);
+}
+
+/** `new Array(count)` as `Values`, whose every slot is a hole. */
+template <typename Values> [[nodiscard]] inline Values array_of_holes(double count) {
+    Values made;
+    made.grow_empty(array_length_value(count));
+    return made;
 }
 
 // A length write in place of removals: one that grows the array is refused.
@@ -6900,7 +6887,15 @@ template <typename T> [[nodiscard]] inline bool array_has_index(const T& values,
 
 /** Whether `values[index]` is an element: `array_has_index`, of a slot that holds one. */
 template <typename T> [[nodiscard]] inline bool array_holds(const T& values, double index) {
-    return array_has_index(values, index) && slot_holds(values, accepted_index(index));
+    if (try_array_index(detail::filled_size(values), index)) [[likely]]
+        return true;
+    if constexpr (requires { values.elements().late_element(0); }) {
+        if (values.has_empty_slots()) [[unlikely]] {
+            const auto position = try_array_index(values.size(), index);
+            return position && values.elements().late_element(*position);
+        }
+    }
+    return false;
 }
 
 /** A numeric array read: an absent element is `undefined`, NaN as a number. */
@@ -6983,11 +6978,11 @@ template <typename T, std::size_t N>
  */
 template <typename Values>
 [[nodiscard]] inline auto& array_index_checked(Values& values, double index, const char* site) {
-    if (!array_has_index(values, index)) [[unlikely]] {
+    if (!array_holds(values, index)) [[unlikely]] {
+        if (array_has_index(values, index))
+            throw_slot_error(site, index);
         throw_index_error(site, "read", index, values.size());
     }
-    if (!slot_holds(values, accepted_index(index))) [[unlikely]]
-        throw_slot_error(site, index);
     return values[accepted_index(index)];
 }
 
@@ -7009,6 +7004,20 @@ template <typename T>
 template <typename T>
 [[nodiscard]] inline T array_index_checked(TypedArray<T>& values, double index, const char* site) {
     return array_index_checked(std::as_const(values), index, site);
+}
+
+/** `values[index] = next(values[index])` of an array of numbers, `next` changing no array: its slot found once. */
+template <typename Next>
+inline void array_element_update(Array<double>& values, double index, Next&& next) {
+    if (const auto position = try_array_index(values.filled_size(), index)) [[likely]] {
+        double& number = values[*position];
+        number = next(number);
+    } else {
+        // An empty slot holds NaN, what the undefined of one past the end is to an operator too.
+        const auto late = try_array_index(values.size(), index);
+        const double number = late ? values[*late] : std::numeric_limits<double>::quiet_NaN();
+        detail::late_element_write(values, index) = next(number);
+    }
 }
 
 /** `array_index_checked` of the array or typed array of numbers a variant holds. */
@@ -7039,7 +7048,7 @@ inline void number_index_write(std::variant<Containers...>& values, double index
             if constexpr (requires { held.store(std::size_t{}, {}); })
                 typed_array_write(held, index, value);
             else
-                array_index_write(held, array_write_index(index)) = value;
+                array_element_write(held, index) = value;
         },
         values);
 }

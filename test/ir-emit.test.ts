@@ -6644,27 +6644,58 @@ Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join
     });
 });
 
-test("a typed read of a hole refuses where its type holds no undefined, and the store that left it does not", async (t) => {
-    const refused = {
-        element: `let kept = ""; const texts = ["x"]; texts[2] = "z"; console.log(texts.length); kept = texts[1]!; console.log(kept);`,
-        iteration: `const flags = [true]; flags[2] = true; console.log(flags.length); for (const flag of flags) if (!flag) console.log("read");`,
-        nullable: `interface Point { x: number }
-const points: (Point | null)[] = [null]; points[2] = { x: 1 }; console.log(points.length); for (const point of points) if (point === undefined) console.log("read");`,
-    };
-    for (const [name, source] of Object.entries(refused)) {
-        const { cpp } = compileIrSource(source, {
-            fileName: `hole-${name}.ts`,
-        });
-        await t.test(name, { skip: !native }, () => {
-            assert.throws(
-                () =>
-                    runGeneratedProgram(native!, `ir-emit/hole-${name}`, cpp, {
-                        flags: OBSERVE_CONSOLE_FLAGS,
-                    }),
-                /Uncaught application error: (?:.*an absent value is used as present|An array element that is undefined)[^]*stdout:\n3\n$/,
-            );
-        });
-    }
+test(
+    "an asserted read of a hole a store left refuses, and the store does not",
+    { skip: !native },
+    () => {
+        const { cpp } = compileIrSource(
+            `let kept = ""; const texts = ["x"]; texts[2] = "z"; console.log(texts.length); kept = texts[1]!; console.log(kept);`,
+            { fileName: "hole-element.ts" },
+        );
+        assert.throws(
+            () =>
+                runGeneratedProgram(native!, "ir-emit/hole-element", cpp, {
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                }),
+            /Uncaught application error: .*an absent value is used as present[^]*stdout:\n3\n$/,
+        );
+    },
+);
+
+test("an array proved to have no hole is read, looped over and given to callbacks with no test of one", () => {
+    const uses = `let sum = 0; let text = "";
+for (const x of xs) sum = Math.max(sum, x);
+for (const name of names) text += name;
+xs.forEach((x, i) => { sum += x * i; });
+console.log(sum, text, xs.map((x) => x + 1), names.filter((name) => name > "a"), xs.reduce((a, b) => a + b, 0), names.find((name) => name === "b"), names.some((name) => name === "c"));`;
+    const emitted = (made: string): string =>
+        compileIrSource(`${made}\n${uses}`, { fileName: "proved.ts" }).cpp;
+    const tests = /ElementSlot|array_item|array_write_index/;
+    const proved = emitted(`const xs = [1, 2]; const names: string[] = [];
+xs.push(3); names.push("a", "b"); names[0] = "z"; names[names.length] = "c";
+for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! + 1;
+const n = 3; const more = new Array<number>(n).fill(0); for (let i = 0; i < n; i++) more[i] = i; xs.push(...more);`);
+    assert.doesNotMatch(proved, tests);
+    assert.match(proved, /const double& element/);
+    assert.match(proved, /const std::string& element/);
+    assert.match(proved, /bbl::ir::read_now\(t\d+\[t\d+\]\)/);
+    // One store past the end, and the same uses ask whether a slot is empty.
+    assert.match(
+        emitted(
+            `const xs = [1, 2]; xs[5] = 3; const names = ["a"]; names[4] = "b";`,
+        ),
+        tests,
+    );
+});
+
+test("a loop over an array gives the holes a store left as undefined, as Node does", (t) => {
+    const source = `interface Point { x: number }
+const flags = [true]; flags[2] = true;
+for (const flag of flags) if (!flag) console.log("read", flag);
+const points: (Point | null)[] = [null]; points[2] = { x: 1 };
+for (const point of points) if (point === undefined) console.log("read"); else console.log(point === null);`;
+    const { cpp } = compileIrSource(source, { fileName: "looped-hole.ts" });
+    return expectNodeOutput(t, "looped-hole", cpp, source);
 });
 
 test("defines no function no call reaches but a dynamic class's, as Node does", (t) => {

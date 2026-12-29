@@ -88,15 +88,32 @@ export function directLambda(
         this.withSelf.has(fn) && !this.lexicalThis(fn)
             ? [UNDEFINED_VALUE_CPP]
             : [];
+    // A callback that holds undefined, or reads its number so, is given
+    // the slot, which an empty one has no element for.
+    const taker = fn.parameters[accumulator === undefined ? 0 : 1]?.local;
+    const given =
+        slots &&
+        element &&
+        (structOf(element) === undefined || this.absentIsNull(element))
+            ? this.slotElement(taker, element, node)
+            : undefined;
+    const elementType =
+        given !== undefined
+            ? `bbl::js::ElementSlot<${this.heldType(element!)}>`
+            : element
+              ? `const ${this.heldType(element)}&`
+              : "const bbl::ir::Value&";
     if (accumulator !== undefined) {
         const parameters = fn.parameters.map((parameter, index) => {
             const kind = this.localHeld(parameter.local);
             if (index === 0)
                 return this.convert("acc", accumulator, kind, node);
             if (index === 1)
-                return element
-                    ? this.convert("element", element, kind, node)
-                    : this.undefinedAs(kind, node);
+                return given !== undefined
+                    ? given
+                    : element
+                      ? this.convert("element", element, kind, node)
+                      : this.undefinedAs(kind, node);
             return this.convert("index", "number", kind, node);
         });
         const call = `${this.functionNames.get(fn)!}(${[...this.environment(fn, scope, node), ...receiver, ...parameters].join(", ")})`;
@@ -106,17 +123,8 @@ export function directLambda(
             target === "void"
                 ? `${call};`
                 : `return ${this.convert(call, returned, target, node)};`;
-        return `[&]([[maybe_unused]] const ${this.heldType(accumulator)}& acc, [[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] double index) { ${body} }`;
+        return `[&]([[maybe_unused]] const ${this.heldType(accumulator)}& acc, [[maybe_unused]] ${elementType} element, [[maybe_unused]] double index) { ${body} }`;
     }
-    // A callback that holds undefined, or reads its number so, is given
-    // the slot, which an empty one has no element for.
-    const first = fn.parameters[0]?.local;
-    const given =
-        slots &&
-        element &&
-        (structOf(element) === undefined || this.absentIsNull(element))
-            ? this.slotElement(first, element, node)
-            : undefined;
     const parameters = fn.parameters.map((parameter, index) => {
         const kind = this.localHeld(parameter.local);
         return index === 1
@@ -133,12 +141,6 @@ export function directLambda(
         result === "void"
             ? `${call};`
             : `return ${result === "truthy" ? this.truthy({ cpp: call, held: returned }).cpp : this.convert(call, returned, result, node)};`;
-    const elementType =
-        given !== undefined
-            ? `bbl::js::ElementSlot<${this.heldType(element!)}>`
-            : element
-              ? `const ${this.heldType(element)}&`
-              : "const bbl::ir::Value&";
     return `[&]([[maybe_unused]] ${elementType} element, [[maybe_unused]] ${second === "number" ? "double" : `const ${this.heldType(second)}&`} index) { ${body} }`;
 }
 
@@ -155,6 +157,7 @@ export function slotElement(
 ): string | undefined {
     if (!local) return "";
     const kind = this.localHeld(local);
+    if (this.storage.unread(local)) return this.unreadArgument(kind, node);
     if (heldEquals(kind, element))
         return element === "number" && this.storage.lenientLocal(local)
             ? "element.number()"

@@ -9,6 +9,13 @@
 #else
 #define BBLITE_NOINLINE [[gnu::noinline]]
 #endif
+// A function kept out of line that only reads memory: a loop calling it on a
+// cold path keeps what it has read. MSVC has no such promise.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE_PURE BBLITE_NOINLINE
+#else
+#define BBLITE_NOINLINE_PURE [[gnu::noinline, gnu::pure]]
+#endif
 
 #include <algorithm>
 #include <array>

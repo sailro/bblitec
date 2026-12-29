@@ -4479,6 +4479,17 @@ class Frontend {
     // ---- calls ------------------------------------------------------------
 
     private call(node: ts.CallExpression): IrExpression {
+        // `Array(n)` makes what `new Array(n)` does.
+        if (
+            !node.questionDotToken &&
+            libraryGlobal(this.checker, unwrapExpression(node.expression)) ===
+                "Array"
+        )
+            return this.at(node, {
+                kind: "new-intrinsic",
+                name: "Array",
+                arguments: this.arguments(node.arguments),
+            });
         const callee = unwrapExpression(node.expression);
         // `fetch.bind(globalThis)`: a library function reading no receiver,
         // bound to the Window, is the function itself.

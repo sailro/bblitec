@@ -72,7 +72,11 @@ import {
     mapEntryPairs,
     mapIteration,
 } from "./storage.js";
-import { isStaticNumberType, resolveDirectCallee } from "./storage-types.js";
+import {
+    filledWhole,
+    isStaticNumberType,
+    resolveDirectCallee,
+} from "./storage-types.js";
 import { constantOf } from "./constant-folding.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
@@ -362,6 +366,7 @@ export function intrinsicSpelling(
         runtimeLocation: () => this.engineProgram?.runtimeLocation,
         documentUrl: () => this.engineProgram?.documentUrl,
         nonNullStruct: (kind) => this.nonNullStruct(kind),
+        absentIsNull: (kind) => this.absentIsNull(kind),
     };
 }
 
@@ -737,7 +742,9 @@ export function nativeArrayFromIterable(
             args[1]!.value.node,
             undefined,
             undefined,
-            iter === undefined && elementsOf(source.held) !== undefined,
+            iter === undefined &&
+                elementsOf(source.held) !== undefined &&
+                !this.storage.dense(sourceExpr),
         );
     const projected = (project: string): string =>
         `bbl::ir::${native ? "native_from_projected" : "native_from_value"}<${outElemType}>(${source.cpp}, ${project})`;
@@ -1201,6 +1208,7 @@ export function spelledIntrinsic(
             result,
             this.heldType(result),
             sourceIsNumber,
+            filledWhole(site.node),
         );
         if (!speller)
             return refuse(
@@ -1302,6 +1310,10 @@ export function spelledIntrinsic(
         (native || directDynamicArray) && site.kind === "call"
             ? directCallback(site)
             : undefined;
+    const array =
+        site.kind === "call" && "receiver" in site.callee
+            ? site.callee.receiver
+            : undefined;
     const operands = args.map((argument, index): Operand => {
         const read = unview(argument.value);
         if (callback && read.kind === "closure" && read.function === callback) {
@@ -1354,7 +1366,12 @@ export function spelledIntrinsic(
                     reduceAcc,
                     role.second === undefined &&
                         receiver !== undefined &&
-                        elementsOf(receiver.held) !== undefined,
+                        elementsOf(receiver.held) !== undefined &&
+                        !(
+                            array !== undefined &&
+                            this.storage.dense(array) &&
+                            !this.storage.shortens(callback)
+                        ),
                 ),
                 held:
                     role.returns === "list" && !directDynamicArray

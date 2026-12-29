@@ -321,8 +321,13 @@ export interface IteratorSite {
 }
 
 /** Whether an array is `new Array(length)`, made of holes. */
-export const madeOfHoles = (site: ArraySite): boolean =>
-    ts.isNewExpression(site.node) && site.node.arguments?.length === 1;
+export const madeOfHoles = ({ node }: ArraySite): boolean =>
+    (ts.isNewExpression(node) ||
+        // `Array(length)`, as `new Array(length)`.
+        (ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "Array")) &&
+    node.arguments?.length === 1;
 
 /** The `made.fill(value)` an array made at `node` is filled whole by as it is made, which gives it back. */
 const filledBy = (node: ts.Node): ts.CallExpression | undefined => {
@@ -337,9 +342,13 @@ const filledBy = (node: ts.Node): ts.CallExpression | undefined => {
         : undefined;
 };
 
+/** Whether an array of a length made at `node` is filled whole as it is made. */
+export const filledWhole = (node: ts.Node): boolean =>
+    filledBy(node) !== undefined;
+
 /** Whether an array made of holes keeps them: none one is filled by as it is made. */
 export const keepsHoles = (site: ArraySite): boolean =>
-    madeOfHoles(site) && !filledBy(site.node);
+    madeOfHoles(site) && !filledWhole(site.node);
 
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;

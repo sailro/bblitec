@@ -393,6 +393,19 @@ export function analyzeStorage(
         libraryClass,
         lenient,
         lenientLocal: (local) => flow.numericLocals.has(local),
+        unread: (local) => !local.reassigned && !flow.readLocals.has(local),
+        dense: (value) => {
+            const place = flow.nodes.get(value);
+            const arrays = place?.values.filter(isArraySite) ?? [];
+            return (
+                arrays.length > 0 &&
+                place!.unknown === undefined &&
+                !place!.foreign &&
+                !place!.keyed &&
+                arrays.every((site) => flow.emptySlots.dense.has(site))
+            );
+        },
+        shortens: (callback) => flow.emptySlots.shortening.has(callback),
         settled,
         calledOnly: (local) => natives.calledLocals.has(local),
         instances: (cls) => {

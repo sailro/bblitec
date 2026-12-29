@@ -1078,6 +1078,15 @@ export interface IrStorage {
     lenient(value: IrExpression): boolean;
     /** Whether every read of a number local is one: it may hold undefined as NaN. */
     lenientLocal(local: IrLocal): boolean;
+    /** Whether the program never reads a local. */
+    unread(local: IrLocal): boolean;
+    /**
+     * Whether every array `value` may be is proved to have no empty slot:
+     * its elements are read and given to callbacks with no test of one.
+     */
+    dense(value: IrExpression): boolean;
+    /** Whether a search's callback may take slots from the array it runs over. */
+    shortens(callback: IrFunction): boolean;
     /**
      * How an async function's promise holds its value where each `await`
      * of its call reads it natively: its coroutine settles a native

@@ -5702,8 +5702,8 @@ template <typename T, typename S, typename Project>
     out.reserve(range.size());
     for (std::size_t index = 0; index < range.size(); ++index) {
         const S item = read_now(range[index]);
-        out.push_back(js::call_for_element(project, item, static_cast<double>(index),
-                                           js::slot_holds(range, index)));
+        out.push_back(js::call_for_element(project, js::slot_holds(range, index) ? &item : nullptr,
+                                           static_cast<double>(index)));
     }
     return out;
 }
@@ -5731,8 +5731,8 @@ template <typename T, typename Range, typename Project>
 template <typename Out, typename T, typename F, typename Append>
 Out native_flat_map(js::Array<T> values, F&& callback, Append&& append) {
     Out out;
-    js::array_visit(values, [&](const T& element, double index, bool held) {
-        append(out, js::call_for_element(callback, element, index, held));
+    js::array_visit(values, [&](const T* element, double index) {
+        append(out, js::call_for_element(callback, element, index));
         return false;
     });
     return out;
@@ -5822,6 +5822,25 @@ template <bool NullIsHole = false, typename T>
             return std::nullopt;
     }
     return entry;
+}
+
+/** Which of its absent values a native array's `values[index]` is asked to be. */
+enum class ElementAbsence : std::uint8_t { null, undefined, either };
+
+/** Whether `values[index]` is absent so, its elements holding null alone where they are none, read in place. */
+template <ElementAbsence Asked, typename T>
+[[nodiscard]] bool native_element_absent(const js::Array<T>& values, double index) {
+    if (!js::array_holds(values, index))
+        return Asked != ElementAbsence::null;
+    if constexpr (Asked == ElementAbsence::undefined) {
+        return false;
+    } else {
+        const T& element = values[js::array_index(index)];
+        if constexpr (requires { std::holds_alternative<Null>(element); })
+            return std::holds_alternative<Null>(element);
+        else
+            return !element;
+    }
 }
 
 namespace detail {
@@ -6188,10 +6207,10 @@ void native_map_for_each(const js::Map<K, V>& map, Fn&& fn) {
         fn(entry.second, entry.first);
 }
 
-/** A native number array's `values[index]` as `number_or_nan` reads it. */
+/** A native number array's `values[index]` as `number_or_nan` reads it: NaN for an empty slot too. */
 [[nodiscard]] inline double native_number_or_nan(const js::Array<double>& values, double index) {
-    return js::array_has_index(values, index) ? values[js::accepted_index(index)]
-                                              : std::numeric_limits<double>::quiet_NaN();
+    return js::array_holds(values, index) ? values[js::accepted_index(index)]
+                                          : std::numeric_limits<double>::quiet_NaN();
 }
 
 /**
