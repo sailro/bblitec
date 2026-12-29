@@ -182,11 +182,9 @@ import {
     requiredLimitsCpp,
     RUNTIME_REBUILD_MATERIAL,
     runtimeColor3Lanes,
-    runtimeUniformValueCpp,
     sceneContextCreationCpp,
     shaderMaterialCreationCpp,
-    shaderUniformByNameCpp,
-    shaderUniformNameCpp,
+    shaderUniformDefaultCpp,
     SHADOW_ONLY,
     type SpelledField,
     spelledNumber,
@@ -3522,7 +3520,6 @@ export function reachRenderOperation(
                     u.spreadIndex ?? -1,
                     u.name,
                     u.lifted,
-                    u.components,
                 ]);
                 const postCreate = (
                     engine: string,
@@ -3537,6 +3534,11 @@ export function reachRenderOperation(
                     const entries = uniforms?.elements?.();
                     const spreadBindings = new Map<number, string>();
                     const spreadDecls: string[] = [];
+                reachFeature(
+                    state,
+                    "material:shader-uniform-creation-lanes",
+                    call.node,
+                );
                     const writes = runtimeDefaults.map((uniform) => {
                         if (uniform.spreadIndex !== undefined) {
                             let spreadVar = spreadBindings.get(uniform.index);
@@ -3555,35 +3557,27 @@ export function reachRenderOperation(
                                     `const auto ${spreadVar} = ${spread.boxed()};`,
                                 );
                             }
-                            const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
-                            const valueCpp =
-                                uniform.components === 1
-                                    ? `bbl::ir::to_number(${defExpr})`
-                                    : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
-                            return `${shaderUniformByNameCpp(
+                            return `${shaderUniformDefaultCpp(
                                 engine,
                                 target,
-                                shaderUniformNameCpp(uniform.name),
-                                valueCpp,
+                                uniform.name,
+                                `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`,
                             )};`;
                         }
                         const entry =
                             uniforms?.elementAt?.(uniform.index) ??
                             entries?.[uniform.index];
-                        const value =
-                            (uniform.lifted
+                        const value = (
+                            uniform.lifted
                                 ? entry
-                                : entry?.field?.("defaultValue")) ??
-                            refuse(
-                                options.node,
-                                `Shader uniform default '${uniform.name}' is not spelled here.`,
-                            );
-                        return `${shaderUniformByNameCpp(
-                            engine,
-                            target,
-                            shaderUniformNameCpp(uniform.name),
-                            runtimeUniformValueCpp(value, uniform.components),
-                        )};`;
+                                : entry?.field?.("defaultValue")
+                        )?.boxed?.();
+                        return value
+                            ? `${shaderUniformDefaultCpp(engine, target, uniform.name, value)};`
+                            : refuse(
+                                  options.node,
+                                  `Shader uniform default '${uniform.name}' is not spelled here.`,
+                              );
                     });
                     return [...spreadDecls, ...writes].join(" ");
                 };

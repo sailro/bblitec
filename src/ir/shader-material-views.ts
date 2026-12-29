@@ -1551,6 +1551,16 @@ function findWeakMapLookupLocals(
     return lookups;
 }
 
+/** A declared uniform's `defaultValue`, as its option gave it. */
+function uniformDefaultValue({
+    values,
+    form,
+}: CompiledShaderProgram["uniformDefaults"][number]):
+    number | number[] | Float32Array {
+    if (form === "float32") return new Float32Array(values);
+    return form === undefined && values.length === 1 ? values[0]! : [...values];
+}
+
 /** Builds a runtime-faithful plain `ShaderMaterial` stand-in object for a recorded shader variant. */
 function buildSourceMaterialStandIn(
     variantId: number,
@@ -1558,10 +1568,15 @@ function buildSourceMaterialStandIn(
 ): Record<string, unknown> {
     const declaredUniformCount =
         program.uniforms.length - (program.liftedUniforms ?? 0);
-    const uniformDecls: Array<{ name: string; type: string }> = [];
+    interface UniformDecl {
+        name: string;
+        type: string;
+        defaultValue?: number | number[] | Float32Array;
+    }
+    const uniformDecls: UniformDecl[] = [];
     const uniformValues = new Map<
         string,
-        { decl: { name: string; type: string }; value: Float32Array }
+        { decl: UniformDecl; value: Float32Array }
     >();
     for (let i = 0; i < declaredUniformCount; i++) {
         const sig = program.uniforms[i]!;
@@ -1577,9 +1592,13 @@ function buildSourceMaterialStandIn(
         }
         const name = sig.slice(0, colon);
         const type = sig.slice(colon + 1);
-        const decl = { name, type };
-        uniformDecls.push(decl);
         const def = program.uniformDefaults.find((d) => d.name === name);
+        const decl: UniformDecl = {
+            name,
+            type,
+            ...(def ? { defaultValue: uniformDefaultValue(def) } : {}),
+        };
+        uniformDecls.push(decl);
         uniformValues.set(name, {
             decl,
             value: new Float32Array(def ? def.values : [0]),
@@ -1771,7 +1790,15 @@ function buildDerivedProgramOptions(
                             ? Array.from(rawDef as Float32Array)
                             : [];
                 if (values.length === components) {
-                    nextDefaults.push({ name: uName, values });
+                    nextDefaults.push({
+                        name: uName,
+                        values,
+                        ...(ArrayBuffer.isView(rawDef)
+                            ? { form: "float32" as const }
+                            : components === 1 && Array.isArray(rawDef)
+                              ? { form: "list" as const }
+                              : {}),
+                    });
                 }
             } else {
                 const inherited = baseDefaultByName.get(uName);

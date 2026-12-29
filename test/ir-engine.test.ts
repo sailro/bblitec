@@ -15471,17 +15471,16 @@ main().catch(console.error);
 `,
         { fileName: "runtime-uniform-default.ts" },
     );
-    // The row's tint, read as numbers, zero where it has none.
-    assert.match(
-        cpp,
-        /i < t\d+\.size\(\) \? t\d+\[i\] : 0\.0\); return out; \}\(bbl::ir::read_document<bbl::js::Array<double>>\(/,
-    );
-    assert.ok(
-        cpp.includes(
-            'bbl::set_shader_uniform(l0_engine, material, std::string("uGain")',
-        ) || cpp.includes('"uGain"'),
-        cpp,
-    );
+    for (const [uniform, field] of [
+        ["uTint", "tint"],
+        ["uGain", "gain"],
+    ] as const)
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::ir::initialize_shader_uniform\\(l\\d+_engine, material, "${uniform}", [^;]*read_property\\("${field}"\\)`,
+            ),
+        );
 });
 
 test("splits a shader material's creation over the outcomes its sources depend on", () => {
@@ -16304,6 +16303,7 @@ test("refuses a geometry task's texture it was not asked for and its depth sampl
         /bbl::ir::box_engine\(bbl::geometry_task_depth_texture\(/,
     );
 });
+
 test("a slot naming the textures it takes compares a render target with them as it does a task's texture", () => {
     const program = (depth: string) =>
         geometryTaskProgram()
@@ -16337,7 +16337,6 @@ test("a slot naming the textures it takes compares a render target with them as 
         /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*\w+_shared/,
     );
 });
-
 
 test("makes a host page's markup on the engine once it is created and presents into the page's canvas", () => {
     const page = (source: string) =>
@@ -20045,8 +20044,10 @@ void main();
 `,
         { fileName: "spread-uniform-defaults-and-effect-name.ts" },
     );
-    assert.match(cpp, /bbl::ir::tuple_numbers\(/);
-    assert.match(cpp, /uOrigin/);
+    assert.match(
+        cpp,
+        /bbl::ir::initialize_shader_uniform\([^;]*, material, "uOrigin", /,
+    );
 });
 
 test("supports createShaderMaterial custom blend, composition bundles with callbacks, and call-site-paired multi-option helpers", () => {

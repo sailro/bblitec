@@ -4342,10 +4342,19 @@ struct ShaderViewSlots {
 
 enum class ShaderDeclarationList : std::uint8_t;
 
+/** A uniform declaration's `defaultValue`: its numbers, and the JavaScript value that holds them. */
+struct ShaderUniformDefault {
+    enum class Form : std::uint8_t { number, list, float32 };
+    Form form = Form::number;
+    std::vector<double> lanes;
+};
+
 struct ShaderMaterialMeta {
     struct UniformDecl {
         std::string name;
         std::string type;
+        /** The default generation knows; one the run gives is the material's own (`creation_defaults`). */
+        std::optional<ShaderUniformDefault> default_value;
     };
     struct StorageDecl {
         std::string name;

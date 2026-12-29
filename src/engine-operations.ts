@@ -4218,6 +4218,16 @@ export function shaderUniformByNameCpp(
     return `bbl::set_shader_uniform(${engine}, ${material}, ${name}, ${value})`;
 }
 
+/** A declared uniform's `defaultValue` the run gives, stored as the material's creation does. */
+export function shaderUniformDefaultCpp(
+    engine: string,
+    material: string,
+    name: string,
+    value: string,
+): string {
+    return `bbl::ir::initialize_shader_uniform(${engine}, ${material}, ${stringLiteral(name)}, ${value})`;
+}
+
 /** A uniform's name known at generation, which C++ hashes at compile time. */
 export function shaderUniformNameCpp(name: string): string {
     return `bbl::ShaderUniformName(${stringLiteral(name)})`;
@@ -4293,31 +4303,6 @@ export function uniformComponentsFromBag(
             `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
         );
     return lanes.map(lane);
-}
-
-/**
- * A uniform value of `components` lanes the run gives, as the native
- * writer by name reads it (`shaderUniformByNameCpp`): a number, an array
- * literal of its lanes, or a value read once as its number lanes.
- */
-export function runtimeUniformValueCpp(
-    value: SpelledField,
-    components: number,
-): string {
-    if (components === 1)
-        return (
-            value.number?.() ??
-            value.fail("A one-lane shader uniform value is a number.")
-        );
-    const lanes = value.elements?.();
-    if (lanes)
-        return uniformLanesCpp(uniformComponentsFromBag(value, components));
-    return (
-        value.numberList?.(components) ??
-        value.fail(
-            `A ${components}-lane shader uniform value is a list of its lanes.`,
-        )
-    );
 }
 
 /** A spelled operand as a double, however the operand holds it; refuses another. */

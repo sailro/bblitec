@@ -74,7 +74,9 @@ const shaderDeclarationNamesCpp = `static const std::shared_ptr<ShaderMaterialMe
                 ? vi.uniform_slots.size() - vi.lifted_uniforms : 0u;
             meta->uniform_decls.reserve(declared_uniforms);
             for (std::size_t i = 0; i < declared_uniforms; ++i)
-                meta->uniform_decls.push_back({vi.uniform_slots[i].name, vi.uniform_slots[i].type});
+                meta->uniform_decls.push_back({vi.uniform_slots[i].name, vi.uniform_slots[i].type, std::nullopt});
+            for (const auto& [slot, value] : vi.uniform_defaults)
+                if (slot < declared_uniforms) meta->uniform_decls[slot].default_value = value;
             meta->storage_buffer_decls.reserve(vi.storage_buffers.size());
             for (const auto& s : vi.storage_buffers)
                 meta->storage_buffer_decls.push_back({s.name, s.type});
@@ -588,7 +590,7 @@ void queue_node_material_group(Scene& scene, MeshHandle mesh) {
         rangeUpdates?: boolean;
         /** The scene reads a ShaderMaterial's declaration lists. */
         declarationLists?: boolean;
-        /** A creation keeps its run-time uniform defaults' own numbers. */
+        /** A creation takes a uniform default only the run knows. */
         creationLanes?: boolean;
         /** The scene may create material views (`material_views.cpp`). */
         views?: boolean;
@@ -767,49 +769,25 @@ MaterialRecord& shader_material(Engine& engine, MaterialHandle handle) {
     return material;
 }
 
-${views ? shaderViewSlotsCpp : ""}${slotMaps ? shaderSlotMapReadsCpp : ""}// Construction installs defaults without the setter's equal-value suppression.
-void initialize_shader_uniform_values(
-    Engine& engine, MaterialHandle material, std::uint32_t offset,
-    std::uint32_t count, const float* values) {
-    auto& record = shader_material(engine, material);
-    if (auto* slot = record.shader_uniforms->find_by_offset(offset)) {
-        slot->value = normalize_shader_uniform_value(slot->name, slot->type, slot->value.size(), std::vector<float>(values, values + count));
-        return;
-    }
-    throw std::runtime_error("Shader uniform initialization offset is absent.");
-}
-
-${
-    creationLanes
-        ? `// A default the run time decides: the material keeps the option's own numbers,
-// which the pin's \`uniformDecls\` copies, beside the floats it initializes.
-void initialize_shader_uniform_creation_values(
-    Engine& engine, MaterialHandle material, std::uint32_t offset,
-    std::uint32_t count, const double* values) {
+${views ? shaderViewSlotsCpp : ""}${slotMaps ? shaderSlotMapReadsCpp : ""}${
+                creationLanes
+                    ? `// createShaderMaterial's normalizeUniformValue over a defaultValue the run
+// gives, which moves no version; uniformDecls holds the value itself.
+void initialize_shader_uniform(
+    Engine& engine, MaterialHandle material, std::string_view name, ShaderUniformDefault value) {
+    auto& state = *shader_material(engine, material).shader_uniforms;
+    auto* slot = find_shader_uniform(state, name);
+    if (!slot) throw std::runtime_error("A shader uniform's default names no declared uniform.");
     std::vector<float> lanes;
-    lanes.reserve(count);
-    for (std::uint32_t lane = 0; lane < count; ++lane) lanes.push_back(static_cast<float>(values[lane]));
-    initialize_shader_uniform_values(engine, material, offset, count, lanes.data());
-    shader_material(engine, material).shader_uniforms->creation_lanes.emplace_back(
-        offset, std::vector<double>(values, values + count));
-}
-
-// One number of a uniform's run-time creation default; a view reads its
-// source's.
-double shader_uniform_creation_lane(
-    Engine& engine, MaterialHandle material, std::uint32_t offset,
-    std::uint32_t lane) {
-    const MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    const MaterialHandle owner =
-        record.source_material.value == invalid_handle ? material : record.source_material;
-    for (const auto& [at, lanes] : shader_material(engine, owner).shader_uniforms->creation_lanes)
-        if (at == offset && lane < lanes.size()) return lanes[lane];
-    throw std::runtime_error("A shader uniform's creation default is absent.");
+    lanes.reserve(value.lanes.size());
+    for (const double lane : value.lanes) lanes.push_back(js::fround_f32(lane));
+    slot->value = normalize_shader_uniform_value(slot->name, slot->type, slot->value.size(), lanes);
+    state.creation_defaults.emplace_back(name, std::move(value));
 }
 
 `
-        : ""
-}// Offset setter shared by setShaderUniform/setShaderFloat/
+                    : ""
+            }// Offset setter shared by setShaderUniform/setShaderFloat/
 // setShaderVector3: the compiler resolves (variant, uniform name) to the
 // flat value offset through the reflected layout at compile time.
 void set_shader_uniform_values(

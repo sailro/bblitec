@@ -275,7 +275,6 @@ export interface RuntimeShaderDefault {
     /** When set, `index` names a spread element whose runtime list holds the uniform at `spreadIndex`. */
     readonly spreadIndex?: number;
     readonly name: string;
-    readonly components: number;
     readonly lifted: boolean;
 }
 
@@ -471,7 +470,6 @@ export function sceneShaderMaterial(
                     ? { spreadIndex: runtimeLocation.spreadIndex }
                     : {}),
                 name,
-                components,
                 lifted: liftedEntries.has(index),
             });
         else if (defaultValue !== undefined) {
@@ -485,7 +483,13 @@ export function sceneShaderMaterial(
                 fail(
                     `Shader uniform default '${name}' is ${components} number(s) generation knows here.`,
                 );
-            uniformDefaults.push({ name, values });
+            uniformDefaults.push({
+                name,
+                values,
+                ...(components === 1 && Array.isArray(defaultValue)
+                    ? { form: "list" as const }
+                    : {}),
+            });
         }
         return signature;
     });
