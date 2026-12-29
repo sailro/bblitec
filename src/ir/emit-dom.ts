@@ -73,6 +73,7 @@ import {
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
+import { MARKUP_EMPTY } from "./synthetic-intrinsics.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
@@ -578,6 +579,11 @@ export function uiElementRead(
         return {
             cpp: `bbl::ui_text_content(${engine}, ${object.cpp})`,
             primitive: "string",
+        };
+    if (name === MARKUP_EMPTY)
+        return {
+            cpp: `bbl::ui_markup_empty(${engine}, ${object.cpp})`,
+            primitive: "boolean",
         };
     if (name === "type")
         return {

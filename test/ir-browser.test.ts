@@ -3552,6 +3552,45 @@ globalThis.close();`,
     );
 });
 
+test("tells whether an element's innerHTML is the empty string", (t) => {
+    const { cpp } = compileIrSource(
+        `const report = (label: string, value: boolean, expected: boolean): void => {
+    if (value !== expected) throw new Error(label);
+};
+const icon = document.createElement("span");
+document.body.appendChild(icon);
+let stores = 0;
+const set = (on: boolean): void => {
+    if (icon.classList.contains("on") === on && icon.innerHTML !== "") return;
+    icon.className = on ? "i on" : "i";
+    icon.innerHTML = on ? "<svg><path d='M0 0h4v4z'/></svg>" : "<span></span>";
+    stores++;
+};
+set(false);
+set(false);
+set(true);
+set(true);
+report("stores", stores === 2, true);
+const host = document.createElement("div");
+document.body.appendChild(host);
+report("new", host.innerHTML === "", true);
+host.textContent = "text";
+report("text", host.innerHTML === "", false);
+host.textContent = "";
+report("no text", "" == host.innerHTML, true);
+host.appendChild(document.createTextNode(""));
+report("empty text node", host.innerHTML === "", true);
+host.appendChild(document.createElement("b"));
+report("empty element", host.innerHTML != "", true);
+host.innerHTML = "";
+report("cleared", host.innerHTML !== "", false);
+globalThis.close();`,
+        { fileName: "empty-markup.ts" },
+    );
+    assert.match(cpp, /bbl::ui_markup_empty\(/);
+    runWindowUi(t, "ui-empty-markup", cpp);
+});
+
 test("refuses a write to a host property of the Window, an innerHTML read and a stream source's start", () => {
     const refusal = (source: string, message: RegExp) =>
         assert.throws(

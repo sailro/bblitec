@@ -386,6 +386,18 @@ std::string ui_text_content(Engine& engine, UiElementHandle node) {
     return text;
 }
 
+bool ui_markup_empty(Engine& engine, UiElementHandle node) {
+    const UiElementRecord& record = ui_element(engine, node);
+    if (record.tag == "style")
+        throw std::runtime_error("A retained <style> element's text is not represented.");
+    if (!record.inner_rml.empty() || record.omits_comments)
+        return false;
+    return ui_text_content(engine, node).empty() &&
+           std::all_of(record.children.begin(), record.children.end(), [&](UiElementHandle child) {
+               return ui_element(engine, child).tag == "#text";
+           });
+}
+
 UiElementRef ui_create_text_node(Engine& engine, std::string text) {
     const auto handle = ui_create_element(engine, "#text");
     ui_set_text(engine, handle, std::move(text));

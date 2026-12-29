@@ -115,6 +115,8 @@ js::Array<UiElementRef> ui_element_children(Engine& engine, UiElementHandle node
                                             bool elements_only = true);
 js::Nullable<UiElementRef> ui_tree_element(Engine& engine, UiElementHandle node, UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);
+/** Whether `innerHTML` serializes to nothing: no child node but empty text. */
+bool ui_markup_empty(Engine& engine, UiElementHandle node);
 std::string ui_get_form_value(Engine& engine, UiElementHandle element);
 double ui_get_selected_index(Engine& engine, UiElementHandle element);
 std::vector<UiElementRef> ui_select_options(Engine& engine, UiElementHandle element);

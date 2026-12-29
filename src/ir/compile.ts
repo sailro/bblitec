@@ -66,6 +66,7 @@ import { spellPromises } from "./settled-promises.js";
 import { callLiteralMembers } from "./literal-accessors.js";
 import { spellLiteralProxies } from "./literal-proxies.js";
 import { mergeDefinedProperties } from "./defined-properties.js";
+import { spellEmptyMarkupTests } from "./empty-markup.js";
 import { refuseHostPropertyWrites } from "./host-properties.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
@@ -258,6 +259,7 @@ function lowerIr(
         ),
     );
     refusalOrigin("browser", () => refuseHostPropertyWrites(ir, checker));
+    spellEmptyMarkupTests(ir, checker);
     spellPromises(ir, checker);
     const flow = buildStorageFlow(ir, checker);
     refusalOrigin("engine", () =>
