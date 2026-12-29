@@ -55,7 +55,7 @@ import {
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
-import { engineHandleKind } from "./storage-types.js";
+import { engineHandleKind, resolveDirectCallee } from "./storage-types.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import {
     bindCallArguments,
@@ -78,7 +78,6 @@ import {
     weakMapSetSites,
     type WeakMapSetSite,
 } from "./shader-material-views.js";
-import { calledFunction } from "./storage-types.js";
 import type { ShaderStage } from "../shader-ir.js";
 import {
     freshLocalId,
@@ -539,13 +538,11 @@ function takenMaterial(expression: IrExpression): IrExpression | undefined {
 
 /** The calls of program functions whose result an engine call takes as its material (a setter's first argument), directly or through a local never reassigned. */
 function takenAsMaterial(program: IrProgram): Set<IrExpression> {
-    const declaredWith = declaredValues(program.functions);
     const materials: IrExpression[] = [];
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            const material = takenMaterial(expression);
-            if (material) materials.push(material);
-        });
+    const declaredWith = declaredValues(program.functions, (expression) => {
+        const material = takenMaterial(expression);
+        if (material) materials.push(material);
+    });
     return new Set(
         materials.flatMap((material) => {
             const call =
@@ -562,17 +559,18 @@ function materialSetters(
     fn: IrFunction,
     creations: readonly IrExpression[],
 ): IrExpression[] {
-    const declaredWith = declaredValues([fn]);
-    const setters: IrExpression[] = [];
-    walkFunction(fn, (expression) => {
-        const material = takenMaterial(expression);
+    const taken: { call: IrExpression; material: IrExpression }[] = [];
+    const declaredWith = declaredValues([fn], (call) => {
+        const material = takenMaterial(call);
+        if (material) taken.push({ call, material });
+    });
+    return taken.flatMap(({ call, material }) => {
         const created =
-            material?.kind === "local"
+            material.kind === "local"
                 ? declaredWith.get(material.local)
                 : material;
-        if (created && creations.includes(created)) setters.push(expression);
+        return created && creations.includes(created) ? [call] : [];
     });
-    return setters;
 }
 
 /**
@@ -1242,31 +1240,19 @@ function functionLocalDeps(
     return deps;
 }
 
-/**
- * The selectors from `selectors` that can influence `seeds` directly, through
- * locals declared or assigned in `fn`, or through control-flow tests guarding
- * those writes. Preserves `selectors` order (ancestor paths before descendants).
- */
+/** The parameter, or the member of one, a local is another name of, read at `base`. */
+interface ParamAlias {
+    readonly param: IrLocal;
+    readonly path: readonly string[];
+    readonly base: IrExpression;
+}
+
 /** Non-reassigned aliases `const a = param` or `const a = param.prop` inside `fn.body`. */
 function localParamAliases(
     fn: IrFunction,
     paramSet: ReadonlySet<IrLocal>,
-): Map<
-    IrLocal,
-    {
-        readonly param: IrLocal;
-        readonly path: readonly string[];
-        readonly base: IrExpression;
-    }
-> {
-    const aliasOf = new Map<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >();
+): Map<IrLocal, ParamAlias> {
+    const aliasOf = new Map<IrLocal, ParamAlias>();
     walker(
         () => {},
         (statement) => {
@@ -1309,14 +1295,7 @@ function localParamAliases(
 function localObjectForwardedFields(
     fn: IrFunction,
     paramSet: ReadonlySet<IrLocal>,
-    aliasOf: ReadonlyMap<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >,
+    aliasOf: ReadonlyMap<IrLocal, ParamAlias>,
 ): Map<
     IrLocal,
     Map<
@@ -2549,14 +2528,7 @@ function optionalBooleanModeOf(
     fn: IrFunction,
     parameter: IrLocal,
     path: readonly string[],
-    aliasOf?: ReadonlyMap<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >,
+    aliasOf: ReadonlyMap<IrLocal, ParamAlias>,
 ): "truthy" | "not-false" | undefined {
     const unwrapRead = (expr: IrExpression): IrExpression => {
         let at = unview(expr);
@@ -2577,7 +2549,7 @@ function optionalBooleanModeOf(
             parts.every((name, i) => path[i] === name)
         )
             return true;
-        const alias = aliasOf?.get(at.local);
+        const alias = aliasOf.get(at.local);
         if (alias && alias.param === parameter) {
             const full = [...alias.path, ...parts];
             return (
@@ -3354,15 +3326,6 @@ function boundExpressions(arm: Arm): Map<IrExpression, GenerationValue> {
     return values;
 }
 
-/** Resolves a direct call to its target `IrFunction` (declared function or non-reassigned closure local). */
-function resolveDirectCallee(
-    call: IrExpression & { kind: "call" },
-): IrFunction | undefined {
-    if (call.callee.kind === "function") return call.callee.function;
-    if (call.callee.kind === "value") return calledFunction(call.callee.value);
-    return undefined;
-}
-
 /** Peels up to two property accesses off `expression` (including optional chains). */
 function localPropertyPath(expression: IrExpression): {
     readonly local: IrLocal | undefined;
@@ -4104,7 +4067,7 @@ function residualHelperArgument(
 /** The closed property names an object literal (or closed interface type / nullish) may introduce, or undefined if open. */
 function closedObjectKeys(
     expr: IrExpression,
-    checker?: ts.TypeChecker,
+    checker: ts.TypeChecker,
     depth = 0,
 ): readonly string[] | undefined {
     if (depth > 4) return undefined;
@@ -4144,22 +4107,19 @@ function closedObjectKeys(
         }
         return [...new Set(keys)];
     }
-    if (checker) {
-        const nonNull = checker.getNonNullableType(at.type);
-        if (
-            (nonNull.flags & ts.TypeFlags.Object) !== 0 &&
-            !checker.isArrayType(nonNull) &&
-            !checker.isTupleType(nonNull) &&
-            checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) ===
-                undefined &&
-            checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number) ===
-                undefined &&
-            checker.getSignaturesOfType(nonNull, ts.SignatureKind.Call)
-                .length === 0
-        ) {
-            const props = checker.getPropertiesOfType(nonNull);
-            if (props.length > 0) return props.map((p) => p.name);
-        }
+    const nonNull = checker.getNonNullableType(at.type);
+    if (
+        (nonNull.flags & ts.TypeFlags.Object) !== 0 &&
+        !checker.isArrayType(nonNull) &&
+        !checker.isTupleType(nonNull) &&
+        checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) ===
+            undefined &&
+        checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number) ===
+            undefined &&
+        checker.getSignaturesOfType(nonNull, ts.SignatureKind.Call).length === 0
+    ) {
+        const props = checker.getPropertiesOfType(nonNull);
+        if (props.length > 0) return props.map((p) => p.name);
     }
     return undefined;
 }

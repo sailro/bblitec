@@ -778,23 +778,20 @@ export function bindsByPosition(
     );
 }
 
-/** What each local `functions` declare and never reassign is declared with. */
+/** What each local `functions` declare and never reassign is declared with; `visit` is given each of their expressions. */
 export function declaredValues(
     functions: readonly IrFunction[],
+    visit: (expression: IrExpression) => void = () => undefined,
 ): ReadonlyMap<IrLocal, IrExpression> {
     const values = new Map<IrLocal, IrExpression>();
     for (const fn of functions)
-        walkFunction(
-            fn,
-            () => undefined,
-            (statement) => {
-                if (
-                    statement.kind === "declare" &&
-                    statement.initializer &&
-                    !statement.local.reassigned
-                )
-                    values.set(statement.local, unview(statement.initializer));
-            },
-        );
+        walkFunction(fn, visit, (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                !statement.local.reassigned
+            )
+                values.set(statement.local, unview(statement.initializer));
+        });
     return values;
 }

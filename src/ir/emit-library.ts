@@ -66,14 +66,13 @@ import { walkFunction } from "./walk.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import {
-    calledFunction,
     directCallback,
     dynamicArrayCallback,
     isLengthOnlyObject,
     mapEntryPairs,
     mapIteration,
 } from "./storage.js";
-import { isStaticNumberType } from "./storage-types.js";
+import { isStaticNumberType, resolveDirectCallee } from "./storage-types.js";
 import { constantOf } from "./constant-folding.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
@@ -410,14 +409,9 @@ export function possibleArgumentValues(
         if (!allKnown) break;
         walkFunction(caller, (expr) => {
             if (!allKnown || expr.kind !== "call") return;
-            const callee = expr.callee;
-            const target =
-                callee.kind === "function" && !callee.receiver
-                    ? callee.function
-                    : callee.kind === "value"
-                      ? calledFunction(callee.value)
-                      : undefined;
-            if (target !== fn) return;
+            const { callee } = expr;
+            if (callee.kind === "function" && callee.receiver) return;
+            if (resolveDirectCallee(expr) !== fn) return;
             calls++;
             const arg = expr.arguments[paramIndex];
             if (!arg || arg.spread) {
