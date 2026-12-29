@@ -9,8 +9,6 @@ export interface DirectPropertyAssignment {
     collection: "lights";
     nativeProperty: string;
     valueKind: AssignmentValueKind;
-    /** The precision a number takes in its native field: a float unless declared. */
-    scalarPrecision?: "float" | "double";
 }
 
 /**
@@ -399,6 +397,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "metallic_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         kind: "material",
@@ -407,6 +406,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "roughness_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         // The pin's `uvScale: [number, number]`, which
@@ -596,7 +596,6 @@ const commonLightProperties: Readonly<
         collection: "lights",
         nativeProperty: "intensity",
         valueKind: "number",
-        scalarPrecision: "double",
     },
 };
 
@@ -722,13 +721,6 @@ export function lightSetterCpp(
     return `bbl::${setter}(${engine}, ${light}, ${value});`;
 }
 
-/** The precision a direct light store's number takes (`lightProperties`). */
-export function directPropertyPrecision(
-    direct: DirectPropertyAssignment,
-): "float" | "double" {
-    return direct.scalarPrecision ?? "float";
-}
-
 /** Why a scene light list length store other than `= 0` refuses. */
 export const SCENE_LIGHT_LIST_CLEAR_ONLY =
     "Reached scene light list assignment supports clearing to zero.";
@@ -743,6 +735,31 @@ function trsAxisIndex(name: string): number | undefined {
     return { x: 0, y: 1, z: 2, w: 3 }[name as "x" | "y" | "z" | "w"];
 }
 
+/** A clustered light's fields, named as its native record's: its numbers, and the arrays it keeps. */
+export const CLUSTERED_LIGHT_FIELDS: Readonly<
+    Record<string, { readonly kind: "number" | "vector"; readonly spot?: true }>
+> = {
+    range: { kind: "number" },
+    intensity: { kind: "number" },
+    angle: { kind: "number", spot: true },
+    position: { kind: "vector" },
+    diffuse: { kind: "vector" },
+    direction: { kind: "vector", spot: true },
+};
+
+/** A clustered container's numbers, each with its native record's field. */
+export const CLUSTERED_CONTAINER_FIELDS: Readonly<Record<string, string>> = {
+    horizontalTiles: "horizontal_tiles",
+    verticalTiles: "vertical_tiles",
+    zSlices: "z_slices",
+};
+
+/** A clustered container's light list, whether it is the spots'. */
+export const CLUSTERED_LIGHT_LISTS: Readonly<Record<string, boolean>> = {
+    pointLights: false,
+    spotLights: true,
+};
+
 /** The feature a light vector component store reaches (`lightVectorComponentCpp`). */
 export const LIGHT_VECTOR_COMPONENT_FEATURE: Feature = "light:parameters";
 
@@ -755,7 +772,7 @@ export function lightVectorAxis(component: string): number | undefined {
 /**
  * A light's `<vector>.<component> = value` (a vector `lightSetter` names,
  * an axis `lightVectorAxis` gives), through the pin's ObservableVec3
- * component setter, over the value as a float.
+ * component setter.
  */
 export function lightVectorComponentCpp(
     engine: string,

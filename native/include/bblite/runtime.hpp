@@ -175,7 +175,6 @@ struct Color3d {
     double b = 1.0;
     Color3d() = default;
     Color3d(double red, double green, double blue) : r(red), g(green), b(blue) {}
-    Color3d(Color3 value) : r(value.r), g(value.g), b(value.b) {}
 };
 
 // A plain value, zero until written: every producer states all four lanes,
@@ -1115,18 +1114,59 @@ struct GpuPickerRecord {
     bool detailed = false;
 };
 
+/** An array a program holds, whose numbers an engine record reads where they are. */
+struct ProgramNumbers {
+    ProgramNumbers() = default;
+    ProgramNumbers(const ProgramNumbers&) = delete;
+    ProgramNumbers& operator=(const ProgramNumbers&) = delete;
+    virtual ~ProgramNumbers() = default;
+    [[nodiscard]] virtual double read(std::size_t lane) const = 0;
+    virtual void write(std::size_t lane, double value) = 0;
+};
+
+/**
+ * A `[number, number, number]` a clustered light keeps: its own lanes until
+ * the program gives it an array or reads it whole, then that array.
+ */
+class ClusteredVector {
+public:
+    ClusteredVector() = default;
+    ClusteredVector(double x, double y, double z) : lanes_{x, y, z} {}
+    explicit ClusteredVector(std::shared_ptr<ProgramNumbers> program)
+        : program_(std::move(program)) {}
+    [[nodiscard]] double operator[](std::size_t lane) const {
+        return program_ ? program_->read(lane) : lanes_[lane];
+    }
+    [[nodiscard]] std::array<double, 3> lanes() const {
+        return {(*this)[0], (*this)[1], (*this)[2]};
+    }
+    void set(std::size_t lane, double value) {
+        if (program_)
+            program_->write(lane, value);
+        else
+            lanes_[lane] = value;
+    }
+    [[nodiscard]] const std::shared_ptr<ProgramNumbers>& program() const noexcept {
+        return program_;
+    }
+
+private:
+    std::array<double, 3> lanes_{};
+    std::shared_ptr<ProgramNumbers> program_;
+};
+
 /**
  * One light in a clustered container: the pin's `ClusteredPointLight`, and
  * the direction and cone its `ClusteredSpotLight` adds. The factories
  * resolve every option, so the members carry no defaults of their own.
  */
 struct ClusteredLight {
-    js::Tuple<3> position{};
-    js::Tuple<3> diffuse{};
+    ClusteredVector position{};
+    ClusteredVector diffuse{};
     double range = 0.0;
     double intensity = 0.0;
     /** Spot only; a point light leaves the cone unset. */
-    js::Tuple<3> direction{};
+    ClusteredVector direction{};
     double angle = 0.0;
 };
 
@@ -2404,15 +2444,17 @@ struct RenderTargetRecord {
      */
     std::optional<TextureSamplerState> sampler{}, depth_sampler{};
     /**
-     * The pin's `_colorView` is set: from creation for an eager target, and
-     * once a task's record built it otherwise (`record_task_color_views`).
+     * `buildRenderTarget` allocated the attachments: from creation for an
+     * eager target, and once a task's record built it otherwise
+     * (`record_task_targets`).
      */
-    bool color_view = false;
+    bool built = false;
     /**
-     * The pin's `_colorTexture` object, published with each colour
-     * allocation `buildRenderTarget` makes; read while `_colorView` is set.
+     * The pin's `_colorTexture` and `_depthTexture` objects of a target the
+     * records allocate, published with each build; read while `built` is set.
      */
     GpuTextureIdentity color_texture{};
+    GpuTextureIdentity depth_texture{};
     /**
      * The ordinal of the backend's allocation of this target's attachments,
      * written as it allocates them (`create_frame_graph_textures`); 0 until
@@ -2574,6 +2616,9 @@ struct TextureUvTransform {
     bool operator==(const TextureUvTransform&) const = default;
 };
 
+/** The texel a draw samples where a material's slot holds no texture. */
+inline constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
+
 /**
  * A 1x1 texture `createSolidTexture2D` built.
  *
@@ -2601,13 +2646,11 @@ struct SolidTexture {
 // constant nothing checks.
 // A field the emitter forgets is then a compile warning, not a silent value.
 struct PbrMaterialOptions {
-    SolidTexture base_color;
     Color4 base_color_factor;
     bool has_base_color_texture;
     std::shared_ptr<js::NumberStorage> source_base_color_factor;
-    SolidTexture orm;
-    float metallic_factor;
-    float roughness_factor;
+    double metallic_factor;
+    double roughness_factor;
     float direct_intensity;
     float environment_intensity;
     float alpha;
@@ -4419,8 +4462,8 @@ struct MaterialRecord {
     // The PBR lanes below carry no initializers: every PBR record is seeded
     // from the pin's own writer defaults (`pbrMaterialRecordSeedCpp`), then
     // takes its creation options or its loader's props.
-    float metallic_factor{};
-    float roughness_factor{};
+    double metallic_factor{};
+    double roughness_factor{};
     float direct_intensity{};
     float environment_intensity{};
     float reflectance{};
@@ -4693,8 +4736,9 @@ struct MaterialRecord {
     std::uint64_t occlusion_texture_generation = 0;
     // Texture-less base color baked to the pinned 8-bit sRGB texel
     // (uploadBaseColorFactorTexture); the hardware decode of these
-    // bytes is the browser's effective base color.
-    std::array<std::uint8_t, 4> base_color_fallback{255, 255, 255, 255};
+    // bytes is the browser's effective base color. None where the slot
+    // holds no texture: a draw then samples `white_texel`.
+    std::optional<std::array<std::uint8_t, 4>> base_color_fallback;
     // The format of the texture `base_color_fallback` stands for when the
     // slot holds no image (an image carries its own, TextureData::srgb): the
     // glTF texture-less factor bake writes an sRGB texel
@@ -4706,7 +4750,8 @@ struct MaterialRecord {
     // uniform factors left at one. Keeping the factor in the texel rather than
     // the uniform is what makes an animated factor behave: the pointer writer
     // multiplies the uniform against this texel, so a baked zero stays zero.
-    std::array<std::uint8_t, 4> orm_fallback{255, 255, 255, 255};
+    // None where the slot holds no texture, as for the base color.
+    std::optional<std::array<std::uint8_t, 4>> orm_fallback;
     RenderTextureRef emissive_render_texture{};
     RenderTextureRef diffuse_render_texture{};
     // The material's own texture slots, in the order the family's variant
@@ -4759,7 +4804,20 @@ inline std::string_view material_family_name(const MaterialRecord& record) {
     return record.standard_material ? "standard" : "pbr";
 }
 
+struct LightRecord;
+
+/** The accessors a kind's factory defines on its light: a store through one checks or derives from the value. */
+struct LightAccessors {
+    using Setter = void (*)(LightRecord&, double);
+    Setter angle = nullptr;
+    Setter width = nullptr;
+    Setter height = nullptr;
+    Setter intensity = nullptr;
+};
+
 struct LightRecord {
+    /** The accessors of the light's kind; null for a kind of plain fields. */
+    const LightAccessors* accessors = nullptr;
     /** `Light.name`: empty until the program names the light. */
     std::string name;
     LightKind kind = LightKind::directional;
@@ -4779,20 +4837,21 @@ struct LightRecord {
     std::vector<MeshHandle> parented_meshes;
     /** A rectangular light's `emissionTexture`: a processed image, or null. */
     std::shared_ptr<const AreaLightImage> emission_texture;
-    Vec3 position{};
+    Vec3d position{};
     Vec3 rotation{};
     Vec3 scaling{1.0f, 1.0f, 1.0f};
     Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
     bool has_rotation_quaternion = false;
-    Vec3 direction{0.0f, 1.0f, 0.0f};
+    Vec3d direction{0.0, 1.0, 0.0};
     double intensity = 1.0;
-    float range = std::numeric_limits<float>::max();
+    /** `Number.MAX_VALUE`, unbounded, until stored. */
+    double range = std::numeric_limits<double>::max();
     // cos(angle/2) for a spot cone, which is what the pinned spot light packs
     // into its direction slot. glTF gives the half-angle directly as
     // spot.outerConeAngle, and the pinned loader doubles it into the full
     // cone angle the light stores, so the cosine of the half-angle is the
     // cosine of outerConeAngle.
-    float cos_half_angle = 1.0f;
+    double cos_half_angle = 1.0;
     /**
      * The full cone angle the cosine above was taken of, at the width the
      * pinned factory holds it (a JavaScript number). Shading reads only the
@@ -4805,10 +4864,10 @@ struct LightRecord {
     // cone cosine to it, so a higher value sharpens the edge. A glTF spot
     // carries no exponent and the PBR path shades cones by inverse-square
     // falloff instead, which never reads this.
-    float exponent = 1.0f;
+    double exponent = 1.0;
     Color3d diffuse_color{};
-    Color3 specular_color{};
-    Color3 ground_color{0.0f, 0.0f, 0.0f};
+    Color3d specular_color{};
+    Color3d ground_color{0.0, 0.0, 0.0};
     // A parent matrix is resolved at each read so ancestor motion stays live.
     std::function<std::array<float, 16>()> parent_world_matrix;
     /** `includedOnlyMeshIds` and `excludedMeshIds`, joined with `MeshRecord::id` at each read. */
@@ -4901,8 +4960,25 @@ struct CameraControlOptions {
     std::function<bool()> external_pick_pending;
     bool keyboard = true;
 };
+/**
+ * An object a program stored whole over a camera's `target`. The camera then
+ * holds it as any object: its writes do not mark the camera's transform dirty.
+ */
+struct CameraTargetObject {
+    CameraTargetObject() = default;
+    CameraTargetObject(const CameraTargetObject&) = delete;
+    CameraTargetObject& operator=(const CameraTargetObject&) = delete;
+    virtual ~CameraTargetObject() = default;
+    [[nodiscard]] virtual Vec3d read() const = 0;
+    virtual void write(double Vec3d::* component, double value) = 0;
+    /** Calls the object's own `set`. */
+    virtual void set(Vec3d value) = 0;
+};
 struct CameraRecord {
     double world_matrix_version = 0.0;
+    /** The world matrix as last composed, and the version it was composed at (`_cachedWorld`). */
+    mutable std::array<double, 16> world_cache{};
+    mutable std::optional<double> world_cache_version;
     mutable double projection_revision = 0.0;
     mutable double projection_fov = std::numeric_limits<double>::quiet_NaN();
     mutable double projection_near = std::numeric_limits<double>::quiet_NaN();
@@ -4926,7 +5002,9 @@ struct CameraRecord {
     double alpha = 0.0;
     double beta = 0.0;
     double radius = 0.0;
+    /** The factory's own observable target; `camera_target` reads the one in force. */
     Vec3d target{};
+    std::shared_ptr<CameraTargetObject> target_object;
     Vec3d up_vector{0.0, 1.0, 0.0};
     double fov = 0.0;
     double near_plane = 0.0;
@@ -4995,6 +5073,11 @@ struct CameraRecord {
     /** `_cancelFly`: ends the fly-to in flight, empty while none is. */
     js::Callback<void()> cancel_fly;
 };
+
+/** A camera's `target` as its pinned readers see it. */
+[[nodiscard]] inline Vec3d camera_target(const CameraRecord& camera) {
+    return camera.target_object ? camera.target_object->read() : camera.target;
+}
 
 struct Scene;
 struct FrameGraphContext;
@@ -7549,22 +7632,25 @@ inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture
             reference->record_sampler_object};
 }
 /**
- * The colour attachments a task's record builds (`buildRenderTarget`): a
+ * The targets a task's record builds (`buildRenderTarget`): a
  * render task its own target and, under MSAA, its resolve target unless the
  * target is shared; an effect task its target; a copy task its target and
  * resolve target; a geometry task its target; a post-process task its
  * output; a depth-resolve task its target while that has no depth texture.
- * Each build of a target the records allocate is a new colour texture.
+ * Each build of a target the records allocate makes new textures.
  */
-inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task) {
+inline void record_task_targets(Engine& engine, const FrameTaskRecord& task) {
     const auto build = [&engine](RenderTargetHandle target) {
         auto* record = handle_find(engine.render_targets, target);
         if (!record)
             return;
-        record->color_view = record->has_color;
-        if (record->has_color && !record->swapchain &&
-            record->allocation == TargetAllocation::record)
+        record->built = true;
+        if (record->swapchain || record->allocation != TargetAllocation::record)
+            return;
+        if (record->has_color)
             record->color_texture = publish_gpu_texture_identity(engine);
+        if (record->has_depth)
+            record->depth_texture = publish_gpu_texture_identity(engine);
     };
     switch (task.kind) {
     case FrameTaskKind::render:
@@ -7591,36 +7677,12 @@ inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task)
     case FrameTaskKind::depth_resolve:
         // `!target._depthTexture`: none declared, or not yet allocated.
         if (const auto* target = handle_find(engine.render_targets, task.depth_resolve.target);
-            target && (!target->has_depth || !target->color_view))
+            target && (!target->has_depth || !target->built))
             build(task.depth_resolve.target);
         return;
     default:
         return;
     }
-}
-/** `rt._colorView`'s presence: the swapchain's always, another's once built, none once disposed. */
-[[nodiscard]] inline bool render_target_color_view_set(const Engine& engine,
-                                                       RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    return !record.retired && record.has_color && (record.swapchain || record.color_view);
-}
-/**
- * `rt._colorTexture`: null until a build allocated it and after disposal,
- * set with `_colorView`. The swapchain's is the texture each frame acquires
- * and a surface target's follows its resize replacements; neither is
- * represented.
- */
-[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
-render_target_color_texture(const Engine& engine, RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    if (!record.retired && record.swapchain)
-        throw std::runtime_error("The swapchain target's _colorTexture is not represented.");
-    if (!record.retired && record.allocation == TargetAllocation::surface)
-        throw std::runtime_error(
-            "A surface render-target texture's _colorTexture is not represented.");
-    if (!render_target_color_view_set(engine, target))
-        return std::nullopt;
-    return record.color_texture;
 }
 /**
  * `published`'s identity for the backend's allocation `allocation`: the one
@@ -7635,6 +7697,31 @@ published_attachment(Engine& engine, PublishedAttachment& published, std::uint64
         published.texture = publish_gpu_texture_identity(engine);
     published.allocation = allocation;
     return published.texture;
+}
+/**
+ * `rt._colorTexture`, or its `_depthTexture`: null for an attachment the
+ * target does not have, until a build allocated it and after disposal. The
+ * swapchain's is the texture each frame acquires, a surface target's follows
+ * its resize replacements, and an eager target's is its facade's
+ * `.texture`.
+ */
+[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
+render_target_attachment(Engine& engine, RenderTargetHandle target, bool depth) {
+    auto& record = handle_at(engine.render_targets, target);
+    if (record.retired || !(depth ? record.has_depth : record.has_color))
+        return std::nullopt;
+    if (record.swapchain)
+        return published_attachment(
+            engine, record.eager_color,
+            std::bit_cast<std::uint64_t>(engine.animation_frame_timestamp_ms));
+    if (record.allocation == TargetAllocation::record) {
+        if (!record.built)
+            return std::nullopt;
+        return depth ? record.depth_texture : record.color_texture;
+    }
+    return published_attachment(
+        engine, depth ? record.eager_depth : record.eager_color,
+        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
 }
 /**
  * `texture.texture` of a render-target or transmission-depth Texture2D: the
@@ -7658,17 +7745,12 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine,
     if (texture.depth_only || !record.has_color)
         throw std::runtime_error("A render target's depth facade does not represent the "
                                  "GPUTexture behind it.");
-    if (record.allocation == TargetAllocation::record) {
-        const js::Nullable<GpuTextureIdentity> built =
-            render_target_color_texture(engine, texture.target);
-        if (!built)
-            throw std::runtime_error(
-                "A frame-graph render target has no colour texture before its build.");
-        return *built;
-    }
-    return published_attachment(
-        engine, record.eager_color,
-        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+    const js::Nullable<GpuTextureIdentity> built =
+        render_target_attachment(engine, texture.target, false);
+    if (!built)
+        throw std::runtime_error(
+            "A frame-graph render target has no colour texture before its build.");
+    return *built;
 }
 /** `texture.texture` of a stored Texture2D: its render source's (`render_texture_gpu_texture`). */
 inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
@@ -7684,21 +7766,10 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
         if (reference->source == RenderTextureSource::transmission_depth)
             return render_texture_gpu_texture(engine, *reference);
         if (reference->source == RenderTextureSource::render_target) {
-            auto& record = handle_at(engine.render_targets, reference->target);
-            if (!reference->depth_only && record.has_color) {
-                if (record.allocation == TargetAllocation::record) {
-                    const js::Nullable<GpuTextureIdentity> built =
-                        render_target_color_texture(engine, reference->target);
-                    return built ? *built : GpuTextureIdentity{};
-                }
-                return published_attachment(engine, record.eager_color,
-                                            record.allocation == TargetAllocation::surface
-                                                ? record.attachment_allocation
-                                                : 0);
-            }
-            return published_attachment(
-                engine, record.eager_depth,
-                record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+            const auto& record = handle_at(engine.render_targets, reference->target);
+            return render_target_attachment(engine, reference->target,
+                                            reference->depth_only || !record.has_color)
+                .value_or(GpuTextureIdentity{});
         }
     }
     GpuTextureIdentity id{};
@@ -7707,13 +7778,14 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
     return id;
 }
 /**
- * `rt._colorView`: the one view `buildRenderTarget` creates with each
- * `_colorTexture`, so that allocation's ordinal names the view object too
- * (the shared counter gives no other object that ordinal).
+ * `rt._colorView`, or its `_depthView`: the one view `buildRenderTarget`
+ * creates with each texture, so that allocation's ordinal names the view
+ * object too (the shared counter gives no other object that ordinal).
  */
 [[nodiscard]] inline js::Nullable<GpuTextureView>
-render_target_color_view_object(const Engine& engine, RenderTargetHandle target) {
-    const js::Nullable<GpuTextureIdentity> texture = render_target_color_texture(engine, target);
+render_target_attachment_view(Engine& engine, RenderTargetHandle target, bool depth) {
+    const js::Nullable<GpuTextureIdentity> texture =
+        render_target_attachment(engine, target, depth);
     if (!texture)
         return std::nullopt;
     return GpuTextureView{*texture, texture->object};
@@ -8778,8 +8850,8 @@ material_source_texture(const Engine& engine, MaterialHandle material, MaterialT
         texture.data = record.base_color_texture;
         if (slot == MaterialTextureSlot::base_color && record.has_public_base_color_texture &&
             !texture.data.has_image()) {
-            texture.data.bytes.assign(record.base_color_fallback.begin(),
-                                      record.base_color_fallback.end());
+            const auto texel = record.base_color_fallback.value_or(white_texel);
+            texture.data.bytes.assign(texel.begin(), texel.end());
             texture.data.rgba_width = 1;
             texture.data.rgba_height = 1;
             texture.data.srgb = record.base_color_srgb;
@@ -9536,7 +9608,7 @@ inline void rebuild_canvas_task_targets(Engine& engine) {
                 FrameTaskRecordState::pending_build)
                 continue;
             run_frame_task_record_override(engine, handle);
-            record_task_color_views(engine, handle_at(engine.frame_tasks, handle));
+            record_task_targets(engine, handle_at(engine.frame_tasks, handle));
         }
     }
 }
@@ -9652,18 +9724,27 @@ inline void read_depth_pyramid_sources(Engine& engine) {
     return record && record->swapchain;
 }
 
+namespace pal {
+/** The pixels a target's attachments take at the canvas's present size. */
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
+render_target_extent(const Engine& engine, RenderTargetHandle target);
+} // namespace pal
+
 /**
- * `RenderTarget._width` (`_height` when `height`) of the swapchain target: the canvas backing
- * store, which `setSurfaceSize` and each frame's `_refreshScRT` keep it at. Another target's is
- * its frame-graph-built attachment's, which no native record holds.
+ * `RenderTarget._width` (`_height` when `height`): zero until a build and after disposal. The
+ * swapchain target's is the canvas backing store, which `setSurfaceSize` and each frame's
+ * `_refreshScRT` keep it at; a canvas-sized one is rebuilt with each canvas resize.
  */
-[[nodiscard]] inline double swapchain_render_target_extent(Engine& engine,
-                                                           RenderTargetHandle target, bool height) {
-    if (!is_swapchain_target(engine, target))
-        throw std::runtime_error(
-            "RenderTarget._width and _height are read only on the swapchain target.");
+[[nodiscard]] inline double render_target_extent(Engine& engine, RenderTargetHandle target,
+                                                 bool height) {
     ensure_canvas_box(engine);
-    return static_cast<double>(height ? engine.options.height : engine.options.width);
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.swapchain)
+        return static_cast<double>(height ? engine.options.height : engine.options.width);
+    if (record.retired || (record.allocation == TargetAllocation::record && !record.built))
+        return 0.0;
+    const auto [columns, rows] = pal::render_target_extent(engine, target);
+    return static_cast<double>(height ? rows : columns);
 }
 
 /** The live public config's color outputs, independent of execution gates. */
@@ -10808,16 +10889,16 @@ inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
         },
         texture);
 }
-LightHandle create_hemispheric_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_directional_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_point_light(Engine& engine, Vec3 position, double intensity = 1.0);
-LightHandle create_spot_light(Engine& engine, Vec3 position, Vec3 direction, double angle,
-                              float exponent, double intensity = 1.0);
+LightHandle create_hemispheric_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_directional_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_point_light(Engine& engine, Vec3d position, double intensity = 1.0);
+LightHandle create_spot_light(Engine& engine, Vec3d position, Vec3d direction, double angle,
+                              double exponent, double intensity = 1.0);
 // src/light/rect-area-light.ts createRectAreaLight, with its validateSize
 // checks; width, height and intensity are validating accessors upstream.
-LightHandle create_rect_area_light(Engine& engine, Vec3 position, double width, double height,
+LightHandle create_rect_area_light(Engine& engine, Vec3d position, double width, double height,
                                    double intensity);
-void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3 position);
+void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3d position);
 void set_rect_area_light_width(Engine& engine, LightHandle light, double width);
 void set_rect_area_light_height(Engine& engine, LightHandle light, double height);
 void set_rect_area_light_intensity(Engine& engine, LightHandle light, double intensity);
@@ -10854,11 +10935,11 @@ void set_mesh_light_parent(Engine& engine, MeshHandle mesh, LightHandle light);
 void set_light_rotation_quaternion(Engine& engine, LightHandle light, Vec4 rotation);
 // Per-kind ObservableVec3 setters. Lighting and shadow fits read these fields;
 // light_world_matrix recomposes the current transform when consumed.
-void set_point_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3 direction);
-void set_directional_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_directional_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_point_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3d direction);
+void set_directional_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_directional_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // src/scene/transform-node.ts createTransformNode: a SceneNode with the
 // pinned factory's own TRS defaults. Its setters take the same shape the
 // light vector setters take -- the field write plus the version bump a
@@ -10970,8 +11051,8 @@ BoundingBoxGizmoHandle create_bounding_box_gizmo(Engine& engine, UtilityLayerHan
                                                  std::optional<double> rotation_anchor_size);
 void attach_bounding_box_gizmo_to_node(Engine& engine, BoundingBoxGizmoHandle gizmo,
                                        TransformNodeHandle node);
-void set_spot_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_spot_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_spot_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_spot_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // The spot cone angle is an accessor upstream rather than a field: its setter
 // recomputes the cone cosine `_writeLightUbo` packs. The record holds both, so
 // this entry point writes the pair from the pin's own half-angle expression.
@@ -11693,7 +11774,8 @@ struct PcfSpotShadowOptions {
     double bias;
     double darkness;
     double near_plane;
-    double far_plane;
+    /** Absent, the light's range where the generator is made (`light.range === MAX_VALUE ? 10000 : light.range`). */
+    std::optional<double> far_plane;
 };
 
 /**
@@ -12056,7 +12138,12 @@ void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);
+/** `camera.target.<component> = value`, over the target in force. */
+void write_camera_target_component(CameraRecord& camera, double Vec3d::* component, double value);
+/** A camera's own vector's `set`: one dirty mark, whatever the values. */
 void set_camera_vector(CameraRecord& camera, Vec3d CameraRecord::* vector, Vec3d value);
+/** `camera.target.set(...)`, over the target in force. */
+void set_camera_target(CameraRecord& camera, Vec3d value);
 /** `setCameraLimits`: each limit `present_mask` names is written, an absent one removing its wall. */
 void write_camera_limits(Engine& engine, CameraHandle camera, std::uint32_t present_mask,
                          const std::array<std::optional<double>, 6>& limits);

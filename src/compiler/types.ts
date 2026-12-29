@@ -1792,6 +1792,11 @@ export interface ObjectFacts {
     readonly standardMaterial?: true;
     /** The 1-based Standard plugin signature baked into this material. */
     readonly standardMaterialPluginIndex?: number;
+    /** The plugin list the material's last store holds, in the list's order, and which plugins write uniforms. */
+    readonly pluginList?: {
+        readonly manifests: readonly MaterialPluginManifest[];
+        readonly writesUniforms: readonly boolean[];
+    };
     /** Feature-bearing Standard properties accumulated on this material. */
     readonly standardMaterialInput?: PinnedStandardMaterialInput;
     /** Which composed node graph a material value names. */
@@ -1885,6 +1890,7 @@ export type Feature =
     | "camera:configurable-free"
     | "camera:geospatial"
     | "camera:geospatial-controls"
+    | "camera:geospatial-fly"
     | "camera:orthographic"
     | "camera:world-matrix-version"
     | "camera:view-projection"
@@ -2162,7 +2168,6 @@ export type Feature =
     | "frame-graph:resources"
     | "frame-graph:surface-target"
     | "frame-graph:target-disposal"
-    | "frame-graph:color-view-state"
     | "frame-graph:task-mesh-removal"
     | "frame-graph:task-mesh-refresh"
     | "frame-graph:render-task-transmission"

@@ -476,9 +476,9 @@ function materialTexture(field: string): string {
 export function gltfMaterialProjection(
     animationPointerMaterials: boolean,
 ): string {
-    return `void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field) {
+    return `template <std::floating_point Field> void gltf_pbr_number(const GltfPbrValue& object, const char* key, Field& field) {
     const auto value = object.get(key, true);
-    if (!value.nullish()) field = static_cast<float>(value.number());
+    if (!value.nullish()) field = static_cast<Field>(value.number());
 }
 void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field) {
     const auto value = object.get(key, true);
@@ -489,7 +489,7 @@ void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field) 
 // A key the material's layer omits reads the pin's own absent arm. A layer
 // the material does not have is never read upstream, so its fields keep
 // the pinned defaults the record was seeded with.
-void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field, float absent) {
+template <std::floating_point Field> void gltf_pbr_number(const GltfPbrValue& object, const char* key, Field& field, std::type_identity_t<Field> absent) {
     if (object.nullish()) return;
     field = absent;
     gltf_pbr_number(object, key, field);
@@ -710,10 +710,8 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
         material.base_color_factor = Color4{static_cast<float>(base_factor.at(0).number()), static_cast<float>(base_factor.at(1).number()),
             static_cast<float>(base_factor.at(2).number()), static_cast<float>(base_factor.at(3).number())};
     }
-    const auto base_fallback = props.get("baseColorTexture").texture().fallback;
-    if (base_fallback) material.base_color_fallback = *base_fallback;
-    const auto orm_fallback = props.get("ormTexture").texture().fallback;
-    if (orm_fallback) material.orm_fallback = *orm_fallback;
+    material.base_color_fallback = props.get("baseColorTexture").texture().fallback;
+    material.orm_fallback = props.get("ormTexture").texture().fallback;
     ${materialProperty("metallic_factor")}
     ${materialProperty("roughness_factor")}
     ${materialProperty("reflectance")}

@@ -60,13 +60,14 @@ inline void trace_camera_state(const CameraRecord* pass_camera, CameraTraceState
     if (!pass_camera || !runtime_trace_enabled())
         return;
     const CameraRecord& camera = *pass_camera;
+    const Vec3d target = camera_target(camera);
     constexpr double epsilon = 1e-7;
     const bool changed = !state.initialized || std::abs(camera.alpha - state.alpha) > epsilon ||
                          std::abs(camera.beta - state.beta) > epsilon ||
                          std::abs(camera.radius - state.radius) > epsilon ||
-                         std::abs(camera.target.x - state.target.x) > epsilon ||
-                         std::abs(camera.target.y - state.target.y) > epsilon ||
-                         std::abs(camera.target.z - state.target.z) > epsilon;
+                         std::abs(target.x - state.target.x) > epsilon ||
+                         std::abs(target.y - state.target.y) > epsilon ||
+                         std::abs(target.z - state.target.z) > epsilon;
     if (!changed)
         return;
     std::cerr << "[bblite trace] camera frame=" << frame << " kind="
@@ -74,13 +75,12 @@ inline void trace_camera_state(const CameraRecord* pass_camera, CameraTraceState
                   : camera.kind == CameraKind::geospatial ? "geospatial"
                                                           : "arc-rotate")
               << " alpha=" << camera.alpha << " beta=" << camera.beta << " radius=" << camera.radius
-              << " target=(" << camera.target.x << ',' << camera.target.y << ',' << camera.target.z
-              << ")\n";
+              << " target=(" << target.x << ',' << target.y << ',' << target.z << ")\n";
     state.initialized = true;
     state.alpha = camera.alpha;
     state.beta = camera.beta;
     state.radius = camera.radius;
-    state.target = camera.target;
+    state.target = target;
 }
 
 inline void trace_scene_topology(const Scene& scene, const Engine& engine,

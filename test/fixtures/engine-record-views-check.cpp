@@ -1,5 +1,6 @@
 #include "no-image-decoder.hpp"
 #include <bblite/ir_engine.hpp>
+#include <bblite/upstream/camera_math.hpp>
 #include <cstdio>
 #include <cstdlib>
 
@@ -34,6 +35,47 @@ void camera_vectors() {
     expect(number(target, "z") == 9.0, "a store to the camera shows through the object");
 }
 
+/** The eye of a camera whose target is stored whole, after each of the steps the test also runs on the pin. */
+void stored_camera_target() {
+    Engine engine;
+    const CameraHandle camera = create_arc_rotate_camera(engine, 0.0, 1.0, 5.0, Vec3d{1, 2, 3});
+    const auto record = [&]() -> CameraRecord& { return handle_at(engine.cameras, camera); };
+    const auto print = [&] {
+        const Vec3d eye = upstream::camera_position(record());
+        std::printf("eye %.9g %.9g %.9g target %.9g\n", eye.x, eye.y, eye.z,
+                    number(ir::camera_target_value(engine, camera), "x"));
+    };
+    ir::PropertyCache cache;
+    const auto store = [&](const ir::Value& object, double x) {
+        ir::set(object, "x", ir::Value(x), cache);
+    };
+    const ir::Value own = ir::camera_target_value(engine, camera);
+    print();
+    const ir::Value object = ir::vec3_value(Vec3d{10.0, 20.0, 30.0});
+    ir::store_camera_target(engine, camera, object);
+    print();
+    write_camera_target_component(record(), &Vec3d::x, 11.0);
+    print();
+    write_camera_scalar(record(), &CameraRecord::alpha, 0.5);
+    print();
+    store(object, 12.0);
+    print();
+    write_camera_scalar(record(), &CameraRecord::beta, 0.75);
+    print();
+    store(own, 2.0);
+    print();
+    ir::store_camera_target(engine, camera, own);
+    print();
+    const double version = record().world_matrix_version;
+    set_camera_target(record(), Vec3d{2, 2, 3});
+    ir::MethodCache set;
+    const std::array lanes{ir::Value(2.0), ir::Value(2.0), ir::Value(3.0)};
+    static_cast<void>(ir::call_method(own, "set", set, lanes));
+    std::printf("eye %.9g\n", record().world_matrix_version - version);
+    write_camera_target_component(record(), &Vec3d::x, 3.0);
+    print();
+}
+
 void image_processing() {
     Engine engine;
     Scene scene = create_scene_context(engine);
@@ -65,6 +107,7 @@ void frozen_numbers() {
 
 int main() {
     camera_vectors();
+    stored_camera_target();
     image_processing();
     frozen_numbers();
     if (failures)

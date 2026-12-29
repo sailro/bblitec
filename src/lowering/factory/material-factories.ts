@@ -1739,20 +1739,11 @@ MaterialHandle create_pbr_material(
 ${pbrMaterialRecordSeedCpp("material", "    ")}
     material.source_pbr_group_builder = true;
     material.pbr_composition_profile = options.composition_profile;
-    // The pin's createPbrMaterial is {...props}: a solid texture IS the
-    // texture -- createSolidTexture2D writes the rounded texel into a 1x1
-    // rgba8unorm sampled without decode -- and the factors stay the options'
-    // values. The texels ride the slots' fallback bytes; folding them into
-    // the factors would double-apply against the composed fragment, which
-    // samples the slot and declares no factor field for them.
-    material.base_color_fallback = options.base_color.texel;
+    // The pin's createPbrMaterial is {...props}: its textures attach to the
+    // slots after the creation, and the factors stay the options' values.
     material.base_color_srgb = false;
-    material.orm_fallback = options.orm.texel;
     material.base_color_factor = options.base_color_factor;
     material.has_public_base_color_texture = options.has_base_color_texture;
-    if (options.has_base_color_texture) {
-        material.source_albedo_texture = options.base_color;
-    }
     material.source_base_color_factor = std::move(options.source_base_color_factor);
     project_material_source_colors(material);
     material.roughness_factor = options.roughness_factor;

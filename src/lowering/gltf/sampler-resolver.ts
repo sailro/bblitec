@@ -20,7 +20,7 @@ function lowerSamplerKey(context: LoweringContext): string {
             name: "samplerKey",
             sourceSymbol: "getOrCreateSampler",
             cpp: "gltf_source_sampler_key",
-            ...gltfMaterialBody(context, pinnedSamplerKey(context).keyFunction),
+            ...pinnedSamplerKey(context).keyBody,
         },
         () => undefined,
     );

@@ -26,7 +26,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 15 | <img src="images/scenes/scene15.png" alt="Scene 15 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Spot Lights |
 | 16 | <img src="images/scenes/scene16.png" alt="Scene 16 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Thin Instances |
 | 17 | <img src="images/scenes/scene17.png" alt="Scene 17 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR and Standard Thin Instances |
-| 18 | <img src="images/scenes/scene18.png" alt="Scene 18 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | PCF Spotlight Shadows |
+| 18 | <img src="images/scenes/scene18.png" alt="Scene 18 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PCF Spotlight Shadows |
 | 19 | <img src="images/scenes/scene19.png" alt="Scene 19 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Clearcoat |
 | 20 | <img src="images/scenes/scene20.png" alt="Scene 20 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Emissive Sphere Grid |
 | 21 | <img src="images/scenes/scene21.png" alt="Scene 21 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Sheen Cloth |
@@ -180,7 +180,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 200 | <img src="images/scenes/scene200.png" alt="Scene 200 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix Off |
 | 201 | <img src="images/scenes/scene201.png" alt="Scene 201 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix On |
 | 202 | <img src="images/scenes/scene202.png" alt="Scene 202 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Point Light |
-| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Floating Origin Spot Light |
+| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Spot Light |
 | 204 | <img src="images/scenes/scene204.png" alt="Scene 204 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Thin Instances |
 | 205 | <img src="images/scenes/scene205.png" alt="Scene 205 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Facing Billboards |
 | 206 | <img src="images/scenes/scene206.png" alt="Scene 206 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Cutout Billboards |
@@ -297,10 +297,10 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 348 | <img src="images/scenes/scene348.png" alt="Scene 348 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Screen-Space Ambient Occlusion; half-resolution XeGTAO, temporal reset, PBR diffuse IBL |
 | 349 | <img src="images/scenes/scene349.png" alt="Scene 349 rendering" width="160"> | 0.053/0.257 | 0.053/0.257 | Parallax Occlusion Mapping; Standard and PBR, live texture, POM and depth rebuilds. UI residual; canvas-only: pixel-perfect on both backends. |
 | 350 | <img src="images/scenes/scene350.png" alt="Scene 350 rendering" width="160"> | 0.002/0.002 | 0.002/0.002 | Sponza Volumetric Lights; clustered lights, fog volumes, log depth mapping, temporal reprojection, PCF receiver-plane bias. UI footer residual; canvas-only MAD: 0.001/0.001 on both backends. |
-| 351 | <img src="images/scenes/scene351.png" alt="Scene 351 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Volumetric Fog Atmosphere; height falloff, self-shadowing, far field, temporal reprojection, PCF shadows |
-| 352 | <img src="images/scenes/scene352.png" alt="Scene 352 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Fog Volumes; additive/replace/override/subtract volumes, custom density source, 3D density mask, self-shadowing |
+| 351 | <img src="images/scenes/scene351.png" alt="Scene 351 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Volumetric Fog Atmosphere; height falloff, self-shadowing, far field, temporal reprojection, PCF shadows |
+| 352 | <img src="images/scenes/scene352.png" alt="Scene 352 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Fog Volumes; additive/replace/override/subtract volumes, custom density source, 3D density mask, self-shadowing |
 | 353 | <img src="images/scenes/scene353.png" alt="Scene 353 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bent Normals (Right-Handed) |
-| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
+| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
 | 359 | <img src="images/scenes/scene359.png" alt="Scene 359 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Values and Math |
 | 360 | <img src="images/scenes/scene360.png" alt="Scene 360 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Shared Buffers |
 | 361 | <img src="images/scenes/scene361.png" alt="Scene 361 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Morph Targets |
@@ -339,7 +339,7 @@ Unchanged pinned applications.
 | Offscreen (Worker) | <img src="images/scenes/offscreen.png" alt="Offscreen main and worker views" width="160"> | 0.174/0.238 | 0.174/0.238 | Dedicated Worker realms; transferred canvases; retained blocking control. UI and localized lens residuals; canvas-only: pixel-perfect on both backends. |
 | Platformer | <img src="images/scenes/platformer.png" alt="Platformer rendering" width="160"> | $\color{#9a6700}{\textsf{0.631}} / \color{#9a6700}{\textsf{0.631}}$ | $\color{#9a6700}{\textsf{0.631}} / \color{#9a6700}{\textsf{0.631}}$ | Sprite game; CRT pass; audio; retained UI. Gradient-clipped title residual; canvas-only: pixel-perfect on both backends. |
 | Racer | <img src="images/scenes/racer.png" alt="Racer rendering" width="160"> | 0.069/0.069 | 0.069/0.069 | Driving game; CSM; physics; audio; retained HUD. UI residual; canvas-only MAD: 0.004/0.004 on both backends. |
-| Sandblox | <img src="images/scenes/sandblox.png" alt="Sandblox rendering" width="160"> | 0.005/0.005 | 0.005/0.005 | 3D building sandbox; dynamic coloured thin instances; material plugins; property animation; audio; JSON save/load; retained editing UI. UI residual; canvas-only MAD: 0.000/0.000 on both backends. |
+| Sandblox | <img src="images/scenes/sandblox.png" alt="Sandblox rendering" width="160"> | 0.005/0.005 | 0.005/0.005 | 3D building sandbox; dynamic coloured thin instances; material plugins; property animation; audio; JSON save/load; retained editing UI. UI residual; canvas-only: pixel-perfect on both backends. |
 | Screen-Space Effects | <img src="images/scenes/screen-space-effects.png" alt="Screen-Space Effects rendering" width="160"> | 0.031/0.037 | 0.031/0.037 | Ambient occlusion; contact shadows; one-bounce GI; temporal history; retained controls. UI residual; canvas-only: pixel-perfect on both backends. |
 | Screen-Space Reflections (`screen-space-reflections`) | <img src="images/scenes/screen-space-reflections.png" alt="Screen-Space Reflections rendering" width="160"> | 0.099/0.107 | 0.086/0.094 | Hi-Z screen-space reflections with roughness-cone mipmap blur, reduced-resolution tracing, PBR environment-specular composite, FXAA, GPU task timings, and runtime scene switching (Showcase, Hill Valley, Chess); retained controls. UI residual and live GPU timings; canvas-only MAD: 0.000/0.000 on both backends. |
 | Tetris | <img src="images/scenes/tetris.png" alt="Tetris rendering" width="160"> | 0.013/0.010 | 0.013/0.010 | Thin-instance game; audio; retained UI. UI residual; canvas-only: pixel-perfect on both backends. |

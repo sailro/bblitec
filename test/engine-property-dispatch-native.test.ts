@@ -12,5 +12,6 @@ test("an engine object held as a value stores each property as its typed store d
     }
     runHeaderFixture(tools, "engine-property-dispatch-check", [
         "/DBBLITE_SCENE_NODE_TRANSFORMS=0",
+        "/DBBLITE_HAS_FRAME_GRAPH_RENDERER=1",
     ]);
 });

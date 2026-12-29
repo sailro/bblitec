@@ -975,7 +975,7 @@ int main() {
         ({ name, maxDensity, intensity, phaseFree, radial }) =>
             `radiance("${name}", ${maxDensity.toExponential()}, ${intensity.toExponential()}, ${phaseFree ?? false}, ${radial ?? false});`,
     ).join("\n    ")}
-    const auto direction = [&](Vec3 value) {
+    const auto direction = [&](Vec3d value) {
         engine.lights[0].intensity = 1.0;
         engine.lights[0].direction = value;
         VolumetricFogRecord fog = options();

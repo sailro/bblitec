@@ -686,6 +686,22 @@ inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
     return vec3_lists<Vec3>(lines);
 }
 
+/** Their `{ r, g, b, a }` rows, each lane ToNumber; none where the program leaves them out. */
+[[nodiscard]] inline std::optional<std::vector<std::vector<Vec4>>> line_colors(const Value& rows) {
+    if (is_nullish(rows))
+        return std::nullopt;
+    return record_lists(rows, [](const Value& color) {
+        static thread_local struct {
+            PropertyCache r, g, b, a;
+        } caches;
+        const auto lane = [&](std::string_view name, PropertyCache& cache) {
+            return static_cast<float>(to_number(get(color, name, cache)));
+        };
+        return Vec4{lane("r", caches.r), lane("g", caches.g), lane("b", caches.b),
+                    lane("a", caches.a)};
+    });
+}
+
 /**
  * A mesh's `_gpu` as the program sees it: present and truthy for every mesh
  * the loader made; its fields are the engine's, a dynamic read of which is
@@ -739,22 +755,29 @@ template <typename Owner, typename Read, typename Write>
     return object;
 }
 
-/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all. */
-template <std::size_t count, typename Owner, typename Read, typename Write>
-[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all through `Set`. */
+template <std::size_t count, typename Owner, typename Read, typename Write, typename Set>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write, Set) {
     static constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     Value vector = live_object(owner, std::span(axes).first(count), read, write);
     detail::add_property(
         **vector.get_if<ObjectRef>(), "set",
         Value(Function(js::make_closure(std::tuple<Owner>{owner},
                                         [](auto& environment, Value self, Args arguments) -> Value {
-                                            for (std::size_t axis = 0; axis < count; ++axis)
-                                                Write{}(std::get<0>(environment), axis,
-                                                        argument(arguments, axis));
+                                            Set{}(std::get<0>(environment), arguments);
                                             return self;
                                         }))),
         false, nullptr);
     return vector;
+}
+
+/** A `live_vector` whose `set` writes one lane after the other. */
+template <std::size_t count, typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+    return live_vector<count>(owner, read, write, [](const Owner& at, Args arguments) {
+        for (std::size_t axis = 0; axis < count; ++axis)
+            Write{}(at, axis, argument(arguments, axis));
+    });
 }
 } // namespace detail
 
@@ -780,7 +803,95 @@ template <std::size_t count, typename Owner, typename Read, typename Write>
             const auto& [stored, handle, field] = owner;
             write_camera_vector_component(handle_at(stored->cameras, handle), field, axes[axis],
                                           to_number(value));
+        },
+        [](const auto& owner, Args arguments) {
+            const auto& [stored, handle, field] = owner;
+            const double x = to_number(argument(arguments, 0));
+            const double y = to_number(argument(arguments, 1));
+            const double z = to_number(argument(arguments, 2));
+            set_camera_vector(handle_at(stored->cameras, handle), field, {x, y, z});
         });
+}
+
+namespace detail {
+/** The object a program stored over a camera's `target`, its lanes read and written by name. */
+class ProgramCameraTarget final : public CameraTargetObject {
+public:
+    explicit ProgramCameraTarget(Value stored) : object(std::move(stored)) {}
+    [[nodiscard]] Vec3d read() const override {
+        return {to_number(get(object, "x", caches_[0])), to_number(get(object, "y", caches_[1])),
+                to_number(get(object, "z", caches_[2]))};
+    }
+    void write(double Vec3d::* component, double value) override {
+        const std::size_t axis = component == &Vec3d::x ? 0 : component == &Vec3d::y ? 1 : 2;
+        static constexpr std::array<std::string_view, 3> names{"x", "y", "z"};
+        ir::set(object, names[axis], Value(value), caches_[axis]);
+    }
+    void set(Vec3d value) override {
+        const std::array arguments{Value(value.x), Value(value.y), Value(value.z)};
+        static_cast<void>(call_method(object, "set", set_cache_, arguments));
+    }
+    const Value object;
+
+private:
+    mutable std::array<PropertyCache, 3> caches_;
+    MethodCache set_cache_;
+};
+
+/** The array a program shares with an engine record. */
+class ProgramArray final : public ProgramNumbers {
+public:
+    explicit ProgramArray(Value stored) : array(std::move(stored)) {}
+    [[nodiscard]] double read(std::size_t lane) const override { return tuple_number(array, lane); }
+    void write(std::size_t lane, double value) override {
+        set_element(array, static_cast<double>(lane), Value(value));
+    }
+    const Value array;
+};
+} // namespace detail
+
+/** The vector a clustered light keeps of `array`: the array itself. */
+[[nodiscard]] inline ClusteredVector clustered_vector(Value array) {
+    return ClusteredVector(std::make_shared<detail::ProgramArray>(std::move(array)));
+}
+
+/** A clustered light's vector read whole: the array the light keeps, the same one at each read. */
+[[nodiscard]] inline Value clustered_vector_value(ClusteredVector& vector) {
+    if (!vector.program())
+        vector =
+            clustered_vector(make_array({Value(vector[0]), Value(vector[1]), Value(vector[2])}));
+    return static_cast<const detail::ProgramArray&>(*vector.program()).array;
+}
+
+/** A clustered container's `pointLights`, or its `spotLights`: a list of its lights as they are now. */
+[[nodiscard]] inline Value
+clustered_lights_value(Engine& engine, ClusteredLightContainerHandle container, bool spot) {
+    const auto& record = handle_at(engine.clustered_light_containers, container);
+    const std::size_t count = (spot ? record.spot_lights : record.point_lights).size();
+    Array<Value> lights;
+    lights.reserve(count);
+    for (std::size_t index = 0; index < count; ++index)
+        lights.push_back(
+            box_engine(ClusteredLightHandle{static_cast<std::uint32_t>(index), container, spot}));
+    return Value(std::move(lights));
+}
+
+/** `camera.target = object`: the camera holds the program's object, and its matrix stays until a write marks it dirty. */
+inline void store_camera_target(Engine& engine, CameraHandle camera, Value object) {
+    handle_at(engine.cameras, camera).target_object =
+        std::make_shared<detail::ProgramCameraTarget>(std::move(object));
+}
+
+/** The object a program stored over `camera`'s target, which has one. */
+[[nodiscard]] inline const Value& stored_camera_target(const CameraRecord& camera) {
+    return static_cast<const detail::ProgramCameraTarget&>(*camera.target_object).object;
+}
+
+/** A camera's `target` read whole: the object stored over it, else the camera's own vector. */
+[[nodiscard]] inline Value camera_target_value(Engine& engine, CameraHandle camera) {
+    const CameraRecord& record = handle_at(engine.cameras, camera);
+    return record.target_object ? stored_camera_target(record)
+                                : camera_vector_value(engine, camera, &CameraRecord::target);
 }
 
 /**
@@ -1377,15 +1488,24 @@ template <std::size_t Fold> void check_folded_reads() {
             "fov the program was generated with; this run reads others.");
 }
 
+/** The last `count` elements of `list` moved after its first `before`. */
+template <typename Element>
+void place_last(std::vector<Element>& list, std::size_t count, std::size_t before) {
+    std::rotate(list.begin() + static_cast<std::ptrdiff_t>(before),
+                list.end() - static_cast<std::ptrdiff_t>(count), list.end());
+}
+
 /**
  * The textures a material plugin binds, added to `material` after its list's
  * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called
  * once, as the pin calls it to build the bind group, each binding's texture
- * filling the sampler pair declared at its position.
+ * filling the sampler pair declared at its position. They follow the
+ * material's, or the first `before` of them.
  */
 inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle material,
                                                const Value& plugin,
-                                               std::initializer_list<PluginSamplerNames> samplers) {
+                                               std::initializer_list<PluginSamplerNames> samplers,
+                                               std::optional<std::size_t> before = {}) {
     const Value out = make_array({});
     MethodCache method;
     static_cast<void>(call_method(plugin, "bindTextures", method, Args{out}));
@@ -1401,6 +1521,8 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
             unbox_engine<StoredTexture>(get(element(out, index++), "texture", cache), "a texture"),
             names.texture, names.sampler);
     }
+    if (before)
+        place_last(handle_at(engine.materials, material).plugin_textures, samplers.size(), *before);
 }
 
 /**
@@ -1432,10 +1554,13 @@ struct PluginUniformWriter {
 };
 
 /** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */
-inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin) {
+inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin,
+                                       std::optional<std::size_t> before = {}) {
     add_material_plugin_uniform_writer(
         engine, material,
         MaterialRecord::PluginUniformWriter(PluginUniformWriter{std::move(plugin)}));
+    if (before)
+        place_last(*handle_at(engine.materials, material).plugin_uniform_writers, 1, *before);
 }
 
 /** The canvas proxy objects' pointer drag dispatchers, owned per engine and keyed weakly by proxy. */

@@ -177,13 +177,13 @@ inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor:
             const double atten_bound =
                 (entry.falloff_physical && light.kind != LightKind::directional) ? 1.0e7 : 1.0;
             for (std::size_t ch = 0; ch < 3; ++ch) {
-                const double c = ch == 0   ? static_cast<double>(light.diffuse_color.r)
-                                 : ch == 1 ? static_cast<double>(light.diffuse_color.g)
-                                           : static_cast<double>(light.diffuse_color.b);
+                const double c = ch == 0   ? light.diffuse_color.r
+                                 : ch == 1 ? light.diffuse_color.g
+                                           : light.diffuse_color.b;
                 if (light.kind == LightKind::hemispheric) {
-                    const double g = ch == 0   ? static_cast<double>(light.ground_color.r)
-                                     : ch == 1 ? static_cast<double>(light.ground_color.g)
-                                               : static_cast<double>(light.ground_color.b);
+                    const double g = ch == 0   ? light.ground_color.r
+                                     : ch == 1 ? light.ground_color.g
+                                               : light.ground_color.b;
                     const double m = (std::max)(c * intensity, g * intensity);
                     ambient_bound[ch] += m;
                     integrated_ambient[ch] += m;
@@ -518,13 +518,13 @@ inline void pack_fog_light_sources(std::vector<double>& raw,
             lanes[2] = world[14];
             lanes[7] = (!entry.falloff_physical && light->range > 0.0) ? 1.0 / light->range : 0.0;
         }
-        lanes[4] = static_cast<double>(light->diffuse_color.r) * intensity;
-        lanes[5] = static_cast<double>(light->diffuse_color.g) * intensity;
-        lanes[6] = static_cast<double>(light->diffuse_color.b) * intensity;
+        lanes[4] = light->diffuse_color.r * intensity;
+        lanes[5] = light->diffuse_color.g * intensity;
+        lanes[6] = light->diffuse_color.b * intensity;
         if (light->kind == LightKind::hemispheric) {
-            lanes[12] = static_cast<double>(light->ground_color.r) * intensity;
-            lanes[13] = static_cast<double>(light->ground_color.g) * intensity;
-            lanes[14] = static_cast<double>(light->ground_color.b) * intensity;
+            lanes[12] = light->ground_color.r * intensity;
+            lanes[13] = light->ground_color.g * intensity;
+            lanes[14] = light->ground_color.b * intensity;
         }
         if (light->kind != LightKind::point) {
             std::ranges::copy(fog_light_direction(*light), lanes + 8);

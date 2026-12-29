@@ -86,7 +86,7 @@ export const MATERIAL_PLUGIN_FAMILY_REFUSAL =
 /** A folded `material.plugins = [...]` right-hand side. */
 export interface FoldedMaterialPlugins {
     /** The plugin list, in the order the scene wrote it. */
-    manifests: MaterialPluginManifest[];
+    manifests: readonly MaterialPluginManifest[];
     /** Whether each plugin, in the scene's order, has a uniform writer. */
     writesUniforms: readonly boolean[];
 }
@@ -96,7 +96,8 @@ export interface FoldedMaterialPlugins {
  * composes (a PBR material's signature, on its scene row or as a state
  * write; a Standard material's plugin index, which the material then
  * carries to its meshes), and the signature or index its native attach
- * (`materialPluginsAttachCpp`) names.
+ * (`materialPluginsAttachCpp`) names. The target keeps the list, which a
+ * later append grows.
  */
 export function recordMaterialPluginList(
     sceneManifest: Pick<
@@ -107,8 +108,9 @@ export function recordMaterialPluginList(
         | "recordStandardMaterialPlugins"
     >,
     target: ObjectFacts,
-    plugins: Pick<FoldedMaterialPlugins, "manifests">,
+    plugins: FoldedMaterialPlugins,
 ): number {
+    writable(target).pluginList = plugins;
     if (isPbrMaterialValue(target)) {
         const signature = sceneManifest.pbrPluginSignature(plugins.manifests);
         // A scene material's list composes into its own row; another
@@ -132,13 +134,17 @@ export function recordMaterialPluginList(
     return index;
 }
 
-/** The native attach of a material's plugin list: its signature or index. */
+/**
+ * The native attach of a material's plugin list: its signature or index. A
+ * list appended to the material's own keeps what its earlier plugins bound.
+ */
 export function materialPluginsAttachCpp(
     engine: string,
     material: string,
     signature: number,
+    appended = false,
 ): string {
-    return `bbl::set_material_plugins(${engine}, ${material}, static_cast<std::uint8_t>(${signature}));`;
+    return `bbl::${appended ? "set_material_plugin_signature" : "set_material_plugins"}(${engine}, ${material}, static_cast<std::uint8_t>(${signature}));`;
 }
 
 /**
@@ -221,6 +227,11 @@ export interface RunTimePluginMember {
         readonly sampler: string;
     }[];
     readonly writes: boolean;
+    /**
+     * Of a plugin appended ahead of the material's own in the pin's plugin
+     * order: the textures and the uniform writers before its own.
+     */
+    readonly before?: { readonly textures: number; readonly writers: number };
 }
 
 /** The plugins of a folded list whose members the run calls, in the pin's plugin order. */
@@ -237,6 +248,50 @@ export function runTimePluginMembers(
 }
 
 /**
+ * The members the run calls of the plugins `added` appends to `existing`, by
+ * their index in `added`, each placed where the pin's order of the whole list
+ * puts it.
+ */
+export function appendedPluginMembers(
+    existing: FoldedMaterialPlugins,
+    added: FoldedMaterialPlugins,
+): readonly RunTimePluginMember[] {
+    const own = existing.manifests.length;
+    const members = runTimePluginMembers(appendedPlugins(existing, added));
+    const last = members.reduce(
+        (found, { index }, position) => (index < own ? position : found),
+        -1,
+    );
+    let textures = 0;
+    let writers = 0;
+    return members.flatMap((member, position) => {
+        const before = { textures, writers };
+        textures += member.samplers.length;
+        writers += member.writes ? 1 : 0;
+        return member.index < own
+            ? []
+            : [
+                  {
+                      ...member,
+                      index: member.index - own,
+                      ...(position < last ? { before } : {}),
+                  },
+              ];
+    });
+}
+
+/** The list `added` appended to `existing` makes. */
+export function appendedPlugins(
+    existing: FoldedMaterialPlugins,
+    added: FoldedMaterialPlugins,
+): FoldedMaterialPlugins {
+    return {
+        manifests: [...existing.manifests, ...added.manifests],
+        writesUniforms: [...existing.writesUniforms, ...added.writesUniforms],
+    };
+}
+
+/**
  * A folded list's native attach on `material` (`materialPluginsAttachCpp`),
  * then each member the run calls on the plugin objects the list `list`
  * (a `bbl::ir::Value`) holds: the textures its `bindTextures` binds,
@@ -249,10 +304,11 @@ export function pluginListAttachCpp(
     signature: number,
     members: readonly RunTimePluginMember[],
     list: string,
+    appended = false,
 ): string {
     return [
-        materialPluginsAttachCpp(engine, material, signature),
-        ...members.flatMap(({ index, samplers, writes }) => {
+        materialPluginsAttachCpp(engine, material, signature, appended),
+        ...members.flatMap(({ index, samplers, writes, before }) => {
             const plugin = `bbl::ir::element(${list}, ${index}.0)`;
             return [
                 ...(samplers.length > 0
@@ -262,12 +318,14 @@ export function pluginListAttachCpp(
                                   (each) =>
                                       `{${stringLiteral(each.texture)}, ${stringLiteral(each.sampler)}}`,
                               )
-                              .join(", ")}});`,
+                              .join(
+                                  ", ",
+                              )}}${before ? `, ${before.textures}` : ""});`,
                       ]
                     : []),
                 ...(writes
                     ? [
-                          `bbl::ir::add_material_plugin_writer(${engine}, ${material}, ${plugin});`,
+                          `bbl::ir::add_material_plugin_writer(${engine}, ${material}, ${plugin}${before ? `, ${before.writers}` : ""});`,
                       ]
                     : []),
             ];

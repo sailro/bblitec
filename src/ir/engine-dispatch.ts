@@ -217,6 +217,8 @@ export type StoreSpelling =
           readonly kind: "material-plugins";
           readonly signature: number;
           readonly members: readonly RunTimePluginMember[];
+          /** The list grows the material's own, whose members stay on the material. */
+          readonly appended: boolean;
           /** The `folded-read`s the list was folded with, which the store checks. */
           readonly checked?: number;
       }

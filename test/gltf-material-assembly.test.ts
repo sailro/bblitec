@@ -580,9 +580,9 @@ test(
                 ${lowerGltfMaterialTextures(context)}
                 ${lowerGltfMaterialProperties(context).source}
                 ${[
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field)",
+                    "template <std::floating_point Field> void gltf_pbr_number(const GltfPbrValue& object, const char* key, Field& field)",
                     "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field)",
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field, float absent)",
+                    "template <std::floating_point Field> void gltf_pbr_number(const GltfPbrValue& object, const char* key, Field& field, std::type_identity_t<Field> absent)",
                     "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field, Color3 absent)",
                     "void gltf_pbr_transform(",
                 ]
@@ -648,10 +648,10 @@ test(
                     check_image(material.metallic_roughness_texture, tex.ormTexture);
                     check_image(material.normal_texture, tex.normalTexture);
                     check_image(material.emissive_texture, tex.emissiveTexture);
-                    if (tex.baseColorTexture.fallback) assert(material.base_color_fallback == *tex.baseColorTexture.fallback);
-                    if (tex.ormTexture.fallback) assert(material.orm_fallback == *tex.ormTexture.fallback);
-                    assert(material.metallic_factor == (core._metallicRoughnessImage ? static_cast<float>(core._metallicFactor) : 1.0f));
-                    assert(material.roughness_factor == (core._metallicRoughnessImage ? static_cast<float>(core._roughnessFactor) : 1.0f));
+                    assert(material.base_color_fallback == tex.baseColorTexture.fallback);
+                    assert(material.orm_fallback == tex.ormTexture.fallback);
+                    assert(material.metallic_factor == (core._metallicRoughnessImage ? core._metallicFactor : 1.0));
+                    assert(material.roughness_factor == (core._metallicRoughnessImage ? core._roughnessFactor : 1.0));
                     assert(material.base_color_factor.r == (tex.baseColorTexture.fallback ? 1.0f : static_cast<float>(core._baseColorFactor[0])));
                     assert(material.normal_texture_scale == static_cast<float>(core._normalScale));
                     assert(material.occlusion_strength == (core._occlusionImage ? 1.0f : 0.0f));

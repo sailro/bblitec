@@ -35,7 +35,7 @@ nlohmann::json describe(const bbl::Engine& engine, const bbl::AssetRecord& asset
             {"orm", material.metallic_roughness_texture.has_image()},
             {"metallic", material.metallic_factor},
             {"roughness", material.roughness_factor},
-            {"ormTexel", material.orm_fallback},
+            {"ormTexel", material.orm_fallback.value_or(bbl::white_texel)},
             {"occlusionStrength", material.occlusion_strength},
             {"emissive",
              {material.emissive_factor.r, material.emissive_factor.g, material.emissive_factor.b}},

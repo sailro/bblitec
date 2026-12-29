@@ -52,7 +52,6 @@ anything not listed here must match it.
 
 - Numbers stay double until source Float32 stores. An integer `for` counter written nowhere else counts in 64 bits.
 - Matrix order, layout and rounding are part of the contract; signed-zero byte differences can remain.
-- glTF light scalars/colors are float (oversized ranges clamp); spot-angle math stays double until the uniform store.
 - Imported cameras keep double fields and Float32 matrices; glTF node rotation, scaling and `matrix` store as float.
 
 ## Rendering

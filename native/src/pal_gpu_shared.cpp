@@ -872,7 +872,6 @@ bool material_slot_srgb(const TextureData* texture, upstream::MaterialTextureFal
 std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFallback rule,
                                                    const MaterialRecord* material,
                                                    bool standard_material) {
-    constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
     constexpr std::array<std::uint8_t, 4> black_texel{0, 0, 0, 255};
     // A flat tangent-space normal, so a material with no map reads
     // (0, 0, 1) out of the sample and keeps its interpolated normal.
@@ -887,12 +886,14 @@ std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFall
     case upstream::MaterialTextureFallback::white_or_flat_normal:
         return standard_material ? white_texel : flat_normal_texel;
     case upstream::MaterialTextureFallback::base_color_record:
-        return !standard_material && material ? material->base_color_fallback : white_texel;
+        return !standard_material && material ? material->base_color_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::orm_record:
         // The pinned ORM factor texel, so an animated metallic or
         // roughness factor multiplies the authored value rather than
         // white. Standard materials never carry one.
-        return !standard_material && material ? material->orm_fallback : white_texel;
+        return !standard_material && material ? material->orm_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::white_or_emissive_factor: {
         if (standard_material)
             return white_texel;
@@ -2415,6 +2416,18 @@ void require_effect_uniform_size(const EffectWrapperRecord& wrapper, std::uint32
                              std::to_string(uniform_bytes) + ".");
 }
 
+std::pair<std::uint32_t, std::uint32_t> render_target_extent(const Engine& engine,
+                                                             RenderTargetHandle target) {
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.scale_source.value == invalid_handle)
+        return surface_target_extent(engine, record,
+                                     static_cast<std::uint32_t>(engine.options.width),
+                                     static_cast<std::uint32_t>(engine.options.height));
+    const auto [width, height] = render_target_extent(engine, record.scale_source);
+    const ScaledExtents scaled = scaled_target_extents(record, width, height);
+    return {scaled.width, scaled.height};
+}
+
 ScaledExtents scaled_target_extents(const RenderTargetRecord& record, std::uint32_t source_width,
                                     std::uint32_t source_height) {
     if (record.resolve_surface_size) {
@@ -2696,7 +2709,7 @@ bool block_is_shared_scene_matrix(const upstream::ShaderVariantStageBlock& block
 
 std::array<float, 4> shader_camera_position(const Scene& scene, const Engine& engine,
                                             const CameraRecord& camera) {
-    const Vec3d eye = upstream::arc_rotate_eye_position(camera);
+    const Vec3d eye = upstream::camera_position(camera);
 #if BBLITE_FLOATING_ORIGIN
     const Vec3d origin = floating_origin_offset(scene, engine);
     return {static_cast<float>(eye.x - origin.x), static_cast<float>(eye.y - origin.y),

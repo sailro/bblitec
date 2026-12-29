@@ -179,7 +179,7 @@ export function clusteredOptionFields(
 
 /**
  * The native options struct a clustered factory takes, in the interface's
- * own order: a retained tuple, a number as a double, an
+ * own order: an array it keeps, a number as a double, an
  * optional one absent until the scene names it.
  */
 export function clusteredOptionsStruct(
@@ -190,7 +190,7 @@ export function clusteredOptionsStruct(
         (field) =>
             `    ${
                 field.kind === "vec3"
-                    ? "js::Tuple<3>"
+                    ? "ClusteredVector"
                     : field.optional
                       ? "std::optional<double>"
                       : "double"
@@ -447,7 +447,7 @@ const SCALAR_HELPERS: readonly ClusteredHelper[] = [
                 kind: "record",
                 cpp: "position",
                 annotation: "readonly [number, number, number]",
-                cppType: "js::Tuple<3>",
+                cppType: "ClusteredVector",
                 binding: { cpp: "position", type: "f64-buffer" },
             },
             { pinned: "view", kind: "numberArray", cpp: "view" },

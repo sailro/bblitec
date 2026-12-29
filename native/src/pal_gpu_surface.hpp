@@ -162,16 +162,14 @@ inline const CameraRecord no_camera_record{};
  * (large-world/floating-origin.ts `getFloatingOriginOffset`), so this port
  * reads it the same way -- one accessor, so the mesh world, the view
  * transpose and the lights block cannot disagree about which camera the
- * frame is relative to. With no camera the pin returns the zero vector, so
- * that arm is explicit here rather than the eye of a record no factory
- * built.
+ * frame is relative to. With no camera the pin returns the zero vector.
  *
- * In the camera's own width, not the float world matrix's: under the pin's
- * high-precision matrix the camera's storage is F64, so the offset is the
- * unrounded eye and every `large - large = small` runs at full width.
+ * In the width the camera's matrix is stored at: under the pin's
+ * high-precision matrix that is F64, so the offset is the unrounded eye and
+ * every `large - large = small` runs at full width.
  */
 inline Vec3d floating_origin_offset(const CameraRecord* camera) {
-    return camera ? upstream::arc_rotate_eye_position(*camera) : Vec3d{};
+    return camera ? upstream::camera_position(*camera) : Vec3d{};
 }
 inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
     return floating_origin_offset(handle_find(engine.cameras, scene.camera));

@@ -757,73 +757,48 @@ function lineOptionValues(
     };
 }
 
+/** Rows of per-point lanes: the ones generation knows, or the run's own. */
+type LineRows = number[][][] | typeof UNKNOWN_AT_GENERATION;
+
 /**
  * A line call's geometry: its rows of `{ x, y, z }` points (`missing`
- * where it names none) and of `{ r, g, b, a }` colours, one per point, as
- * the pin checks.
+ * where it names none) and of `{ r, g, b, a }` colours. Where generation
+ * knows both, they are one per point, as the pin checks; the generated
+ * flatten checks the run's.
  */
 function lineGeometry(
     options: IrExpression,
     value: ReturnType<typeof lineOptionValues>,
     missing: string,
     points = false,
-): {
-    /** Its rows generation knows; undefined for rows only the run knows. */
-    readonly lines: number[][][] | undefined;
-    readonly colors?: number[][][];
-} {
-    const key = points ? "points" : "lines";
-    // Rows only the run knows, without colours (whose counts generation
-    // would need), read at run time (`linesCpp`).
-    if (value(key) === UNKNOWN_AT_GENERATION) {
-        if (value("colors") !== undefined)
-            refuse(
-                options.node,
-                "Line colours need their lines' point counts known at generation.",
-            );
-        return { lines: undefined };
-    }
-    // One polyline's points, its one row.
-    if (points) {
-        const known = value(key);
-        const row =
-            known === undefined || known === UNKNOWN_AT_GENERATION
-                ? undefined
-                : knownList(known);
-        const lanes = row?.map((point) => recordLanes(point, ["x", "y", "z"]));
-        if (!lanes || lanes.some((point) => point === undefined))
-            return refuse(options.node, missing);
-        return { lines: [lanes as number[][]] };
-    }
+): { readonly lines: LineRows; readonly colors?: LineRows } {
     const rows = (
         name: string,
         lanes: readonly string[],
-    ): number[][][] | undefined => {
+        single: boolean,
+    ): LineRows | undefined => {
         const known = value(name);
-        if (known === undefined) return undefined;
-        const read = (
-            known === UNKNOWN_AT_GENERATION ? undefined : knownList(known)
-        )?.map((row) =>
+        if (known === undefined || known === UNKNOWN_AT_GENERATION)
+            return known;
+        const list = knownList(known);
+        const read = (single ? list && [known] : list)?.map((row) =>
             knownList(row)?.map((point) => recordLanes(point, lanes)),
         );
-        if (
-            !read ||
-            !read.every(
-                (row): row is number[][] =>
-                    row !== undefined &&
-                    row.every((point) => point !== undefined),
-            )
+        return read?.every(
+            (row): row is number[][] =>
+                row !== undefined && row.every((point) => point !== undefined),
         )
-            return refuse(
-                options.node,
-                `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
-            );
-        return read;
+            ? read
+            : refuse(
+                  options.node,
+                  `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+              );
     };
     const lines =
-        rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
-    const colors = rows("colors", ["r", "g", "b", "a"]);
-    if (colors) {
+        rows(points ? "points" : "lines", ["x", "y", "z"], points) ??
+        refuse(options.node, missing);
+    const colors = rows("colors", ["r", "g", "b", "a"], false);
+    if (typeof colors === "object" && typeof lines === "object") {
         if (colors.length !== lines.length)
             refuse(
                 options.node,
@@ -838,22 +813,43 @@ function lineGeometry(
     return { lines, ...(colors ? { colors } : {}) };
 }
 
+/** What a prepared call of `geometry` is compared by: the rows generation knows. */
+function lineGeometryKey({
+    lines,
+    colors,
+}: ReturnType<typeof lineGeometry>): readonly PreparedKeyValue[] {
+    const key = (rows: LineRows | undefined): PreparedKeyValue =>
+        rows === UNKNOWN_AT_GENERATION ? "run" : rows;
+    return [key(lines), key(colors)];
+}
+
 /**
- * A line call's rows of points as the generated flatten reads them: the
- * ones generation knows, else the run's (`bbl::ir::line_rows`, a list of
- * `{ x, y, z }` points, or a list of such lists).
+ * A line call's rows as the generated flatten reads them, its points then
+ * its colours: the ones generation knows, else the run's
+ * (`bbl::ir::line_rows`, a list of `{ x, y, z }` points, or a list of such
+ * lists; `bbl::ir::line_colors`).
  */
-function linesCpp(
-    geometry: { readonly lines: number[][][] | undefined },
+function lineGeometryCpp(
+    geometry: ReturnType<typeof lineGeometry>,
     options: SpelledField | undefined,
     points: boolean,
     site: ts.Node,
-): string {
-    if (geometry.lines) return lineRowsCpp("bbl::Vec3", geometry.lines);
-    const rows =
-        options?.field?.(points ? "points" : "lines") ??
-        refuse(site, "A line call's rows are not spelled here.");
-    return `bbl::ir::line_rows(${rows.boxed?.() ?? rows.cpp}, ${points})`;
+): readonly [lines: string, colors: string | undefined] {
+    const run = (name: string): string => {
+        const rows =
+            options?.field?.(name) ??
+            refuse(site, `A line call's ${name} are not spelled here.`);
+        return rows.boxed?.() ?? rows.cpp;
+    };
+    const { lines, colors } = geometry;
+    return [
+        lines === UNKNOWN_AT_GENERATION
+            ? `bbl::ir::line_rows(${run(points ? "points" : "lines")}, ${points})`
+            : lineRowsCpp("bbl::Vec3", lines),
+        colors === UNKNOWN_AT_GENERATION
+            ? `bbl::ir::line_colors(${run("colors")})`
+            : colors && lineRowsCpp("bbl::Vec4", colors),
+    ];
 }
 
 /**
@@ -1315,11 +1311,16 @@ export function reachRenderOperation(
             return camera;
         }
         case "setGeospatialOrientation":
-        case "attachGeospatialControls": {
+        case "attachGeospatialControls":
+        case "flyGeospatialCameraToAsync": {
+            // The camera the reach follows, else one its type names.
             const [camera] = args;
+            const typed = argument(call, 0)?.type;
             if (
-                camera?.kind !== "camera" ||
-                camera.factory !== "createGeospatialCamera"
+                camera
+                    ? camera.kind !== "camera" ||
+                      camera.factory !== "createGeospatialCamera"
+                    : !typed || !isPinnedType(typed, ["GeospatialCamera"])
             )
                 return refuse(
                     call.node,
@@ -2272,37 +2273,47 @@ export function reachRenderOperation(
                 target = alphaToCoverageTarget(material.value, (message) =>
                     refuse(call.node, message),
                 );
-                if (material.value.shaderVariant)
+                const programs = shaderVariantsOf(material.value);
+                for (const program of programs ??
+                    [material.value.shaderVariant].filter(
+                        (each) => each !== undefined,
+                    ))
                     state.sceneManifest.reachedShaderProgram(
-                        material.value.shaderVariant,
+                        program,
                         call.node,
                     );
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "ShaderMaterial",
-                ])
-            ) {
-                target = "shader";
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "PbrMaterialProps",
-                    "StandardMaterialProps",
-                ])
-            ) {
-                target = "record";
-            } else
-                return refuse(
-                    call.node,
-                    "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                if (target === "shader")
+                    state.sceneManifest.coverShaderPrograms(programs);
+            } else {
+                // One of several materials: the membership is the record's
+                // flag whatever its family.
+                const members = object
+                    ? unionMembers(
+                          state.checker.getNonNullableType(object.type),
+                      )
+                    : [];
+                const shader = members.filter((member) =>
+                    isPinnedType(member, ["ShaderMaterial"]),
                 );
-            if (target === "shader")
-                state.sceneManifest.coverShaderPrograms(
-                    material?.kind === "material"
-                        ? shaderVariantsOf(material.value)
-                        : undefined,
-                );
+                if (
+                    members.length === 0 ||
+                    !members.every(
+                        (member) =>
+                            shader.includes(member) ||
+                            isPinnedType(member, [
+                                "PbrMaterialProps",
+                                "StandardMaterialProps",
+                            ]),
+                    )
+                )
+                    return refuse(
+                        call.node,
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                    );
+                target = shader.length === members.length ? "shader" : "record";
+                if (shader.length > 0)
+                    state.sceneManifest.coverShaderPrograms(undefined);
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -4326,8 +4337,7 @@ export function reachRenderOperation(
                     preparedKey(
                         name,
                         system.name,
-                        system.lines ?? null,
-                        system.colors ?? null,
+                        ...lineGeometryKey(system),
                         variant?.id ?? null,
                     ),
                     (_engine, [engine, bag]) => {
@@ -4337,9 +4347,12 @@ export function reachRenderOperation(
                         return lineSystemCreationCpp(
                             owner,
                             stringLiteral(system.name),
-                            linesCpp(system, bag, shape.points, call.node),
-                            system.colors &&
-                                lineRowsCpp("bbl::Vec4", system.colors),
+                            ...lineGeometryCpp(
+                                system,
+                                bag,
+                                shape.points,
+                                call.node,
+                            ),
                             variant
                                 ? lineMaterialCreationCpp(owner, variant.id)
                                 : (bag?.field?.("material")?.cpp ??
@@ -4441,23 +4454,17 @@ export function reachRenderOperation(
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(
-                        name,
-                        geometry.lines ?? null,
-                        geometry.colors ?? null,
-                    ),
+                    preparedKey(name, ...lineGeometryKey(geometry)),
                     (engine, operands) =>
                         lineSystemUpdateCpp(
                             engine,
                             spelledOperand(call, name, operands)(1).cpp,
-                            linesCpp(
+                            ...lineGeometryCpp(
                                 geometry,
                                 spelledOperand(call, name, operands)(2),
                                 false,
                                 call.node,
                             ),
-                            geometry.colors &&
-                                lineRowsCpp("bbl::Vec4", geometry.colors),
                         ),
                 ),
             );

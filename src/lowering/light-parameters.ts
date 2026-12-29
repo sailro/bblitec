@@ -107,7 +107,7 @@ export function lightParameterHeader(
                     return `case ${index}: {\n${new PinnedNumericLowerer(observableFile, scope).statements(setter.body.statements, "    ").join("\n")}\nreturn;\n}`;
                 })
                 .join("\n");
-            return `// ${context.provenance(observableModule, "ObservableVec3")}\ninline void set_light_${vector}_component(Engine& engine, LightHandle light, std::size_t component, float value) {\n auto& record = handle_at(engine.lights, light);\n switch(component) {\n${cases}\ndefault: throw std::out_of_range("Light vector component");\n}\n}`;
+            return `// ${context.provenance(observableModule, "ObservableVec3")}\ninline void set_light_${vector}_component(Engine& engine, LightHandle light, std::size_t component, double value) {\n auto& record = handle_at(engine.lights, light);\n switch(component) {\n${cases}\ndefault: throw std::out_of_range("Light vector component");\n}\n}`;
         })
         .join("\n");
     const functions = [

@@ -79,7 +79,7 @@ export function gltfAnimationPointerRuntimeCpp(): string {
                 slot,
                 index,
             ) => `        if (gltf_pointer_number_changed(source[${index}], observed_source[${index}]) && source[${index}])
-            material.${slot.field} = static_cast<float>(*source[${index}]);`,
+            material.${slot.field} = static_cast<decltype(material.${slot.field})>(*source[${index}]);`,
         )
         .join("\n");
     const refractionIndex = slots.findIndex(
@@ -294,17 +294,11 @@ struct GltfAnimationPointerLight {
     void publish(Engine& engine, const std::function<void(Engine&, LightHandle, double)>& set_angle) {
         auto& light = ${recordAt("engine.lights", "handle")};
         const auto values = source();
-        const std::array<std::pair<std::size_t, float*>, 4> float_fields = {{{1, &light.range},
+        const std::array<std::pair<std::size_t, double*>, 8> fields = {{{0, &light.intensity}, {1, &light.range},
+            {3, &light.diffuse_color.r}, {4, &light.diffuse_color.g}, {5, &light.diffuse_color.b},
             {6, &light.specular_color.r}, {7, &light.specular_color.g}, {8, &light.specular_color.b}}};
-        for (const auto& [index, field] : float_fields) {
-            if (gltf_pointer_number_changed(values[index], observed_source[index]) && values[index]) *field = static_cast<float>(*values[index]);
-        }
-        // Preserve this imported-light adapter's established Float32 boundary;
-        // source setters write the wider fields directly.
-        const std::array<std::pair<std::size_t, double*>, 4> double_fields = {{{0, &light.intensity},
-            {3, &light.diffuse_color.r}, {4, &light.diffuse_color.g}, {5, &light.diffuse_color.b}}};
-        for (const auto& [index, field] : double_fields) {
-            if (gltf_pointer_number_changed(values[index], observed_source[index]) && values[index]) *field = static_cast<float>(*values[index]);
+        for (const auto& [index, field] : fields) {
+            if (gltf_pointer_number_changed(values[index], observed_source[index]) && values[index]) *field = *values[index];
         }
         if (const auto angle = props.get("angle"); !angle.nullish() &&
             std::bit_cast<std::uint64_t>(angle.number()) != std::bit_cast<std::uint64_t>(light.angle)) {

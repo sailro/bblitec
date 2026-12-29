@@ -120,7 +120,7 @@ async function pinnedArtifact(name: string): Promise<Buffer> {
 const dracoModules = new Map<string, Promise<unknown>>();
 
 /** The `MeshoptDecoder` object `meshopt_decoder.js` defines, ready. */
-export interface MeshoptDecoderValue {
+interface MeshoptDecoderValue {
     readonly ready: unknown;
     decodeGltfBuffer(
         target: Uint8Array,
@@ -170,13 +170,6 @@ async function instantiateMeshoptDecoder(
             Reflect.apply(decode, value, args);
         },
     };
-}
-
-/** The pin's own `meshopt_decoder.js`, ready, as the browser runs it. */
-export async function pinnedMeshoptDecoder(): Promise<MeshoptDecoderValue> {
-    return instantiateMeshoptDecoder(
-        await pinnedArtifact("meshopt_decoder.js"),
-    );
 }
 
 const meshoptFeatures = new Map<string, Promise<PinnedPreParseFeature>>();
