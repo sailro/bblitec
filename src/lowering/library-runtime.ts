@@ -223,13 +223,15 @@ export interface LoweredLibrary {
 export function loweredLibraryHeader(
     context: LoweringContext,
     library: LoweredLibrary,
-    roots: readonly PinnedCallable[] = [...library.roots].map(
-        ([name, module]) =>
-            library.model(context).functionDeclaration(module, name),
-    ),
+    roots?: readonly PinnedCallable[],
 ): string {
     const model = library.model(context);
-    const { declarations, definitions } = model.lower(roots);
+    const { declarations, definitions } = model.lower(
+        roots ??
+            [...library.roots].map(([name, module]) =>
+                model.functionDeclaration(module, name),
+            ),
+    );
     const emitted = [...library.emitted, ...model.literalRecords()].filter(
         (name, index, names) =>
             names.indexOf(name) === index && !model.record(name).spec.native,

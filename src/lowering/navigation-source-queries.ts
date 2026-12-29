@@ -4,6 +4,7 @@ import type { LoweringContext } from "./context.js";
 import { recordAt } from "../compiler/record-access.js";
 import { PINNED_EXTENTS } from "./navigation-mesh-queries.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { vec3MemberBindings } from "./pinned-function-lowerer.js";
 import {
     collectionBinding,
     type PinnedBinding,
@@ -295,6 +296,7 @@ ${mergeBody}
             ["s.polyRef", { cpp: "scratch.poly_ref", type: "opaque" }],
             ["s.polyRef.value", { cpp: "scratch.poly_ref", type: "scalar" }],
             ["s.point", { cpp: "scratch.point", type: "opaque" }],
+            ...vec3MemberBindings("s.point", "scratch.point"),
             ["s.boolRef", { cpp: "scratch.over_poly", type: "opaque" }],
             ["s.hit", { cpp: "scratch.t", type: "opaque" }],
             ["s.hit.t", { cpp: "scratch.t", type: "scalar" }],
@@ -316,12 +318,6 @@ ${mergeBody}
                     `${owner}[static_cast<std::size_t>(${index})] = ${value}`,
             });
         bindings.set("_tmpHalfExtents", { cpp: PINNED_EXTENTS, type: "vec3" });
-        for (const axis of ["x", "y", "z"]) {
-            bindings.set(`s.point.${axis}`, {
-                cpp: `scratch.point.${axis}`,
-                type: "scalar",
-            });
-        }
         const body = lowerPinnedBody(file, declaration.body!.statements, {
             bindings,
             calls: new Map<string, PinnedCallSpelling>([

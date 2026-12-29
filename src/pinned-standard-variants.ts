@@ -113,6 +113,7 @@ import {
     pinnedModuleFunction,
 } from "./lowering/pinned-shader-builders.js";
 import { refuseGeneration } from "./generation-refusal.js";
+import { arrayOf, objectMember } from "./json-fields.js";
 import { pinnedBabylonMaterials } from "./pinned-babylon-materials.js";
 import {
     pinnedAreaStandardContext,
@@ -1884,11 +1885,8 @@ function declaredBindings(
     composed: unknown,
     field: string,
 ): readonly PinnedBindingDecl[] {
-    const bindings: unknown =
-        typeof composed === "object" && composed !== null
-            ? Reflect.get(composed, field)
-            : undefined;
-    return Array.isArray(bindings) && bindings.every(isPinnedBindingDecl)
+    const bindings = objectMember(composed, field);
+    return arrayOf(bindings, isPinnedBindingDecl)
         ? bindings
         : refuseGeneration(
               module,
@@ -1948,13 +1946,11 @@ function standardBuiltinBindings(): readonly StandardBuiltinBinding[] {
 /** An extension's fragment, composed for the feature it registers. */
 function composedExtensionFragment(module: string, name: string): unknown {
     const extension = pinnedModuleBinding(module, name);
-    if (typeof extension === "object" && extension !== null) {
-        const compose: unknown = Reflect.get(extension, "_frag");
-        if (typeof compose === "function")
-            return Reflect.apply(compose, extension, [
-                Reflect.get(extension, "_feature"),
-            ]);
-    }
+    const compose = objectMember(extension, "_frag");
+    if (typeof compose === "function")
+        return Reflect.apply(compose, extension, [
+            objectMember(extension, "_feature"),
+        ]);
     return refuseGeneration(
         module,
         `Pinned ${name} no longer composes a fragment.`,
