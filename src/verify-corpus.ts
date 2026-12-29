@@ -386,6 +386,7 @@ interface RowVerdict {
 export async function verifyChecks(
     checks: readonly CorpusCheck[],
     offline: boolean,
+    root?: string,
 ): Promise<RowVerdict[]> {
     const verdicts: RowVerdict[] = new Array<RowVerdict>(checks.length);
 
@@ -447,9 +448,8 @@ export async function verifyChecks(
 
     for (const [index, check] of checks.entries()) {
         if (check.source === undefined) continue;
-        const digest = sha256Hex(
-            readFileSync(resolve(findRepositoryRoot(), check.source)),
-        );
+        root ??= findRepositoryRoot();
+        const digest = sha256Hex(readFileSync(resolve(root, check.source)));
         verdicts[index] =
             digest === check.sha256.toLowerCase()
                 ? {
@@ -587,7 +587,7 @@ async function main(parsed: ParsedFlags): Promise<void> {
         manifest,
         readExactCorpusManifest(root),
     );
-    const verdicts = await verifyChecks(checks, offline);
+    const verdicts = await verifyChecks(checks, offline, root);
 
     for (const verdict of verdicts) {
         console.log(

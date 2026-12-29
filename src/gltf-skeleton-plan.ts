@@ -23,6 +23,9 @@ export function packageGltfSkeletons(
             )
                 throw new Error("Unrepresented source glTF skeleton.");
             const bones: unknown[] = skeleton.bones;
+            const indices = new Map<unknown, number>();
+            for (const [index, bone] of bones.entries())
+                if (!indices.has(bone)) indices.set(bone, index);
             return {
                 bones: bones.map((bone) => {
                     const source = asObject(bone);
@@ -31,7 +34,7 @@ export function packageGltfSkeletons(
                 names: [...skeleton._byName].map(
                     ([name, bone]: [unknown, unknown]) => ({
                         name,
-                        bone: bones.indexOf(bone),
+                        bone: indices.get(bone) ?? -1,
                     }),
                 ),
             };

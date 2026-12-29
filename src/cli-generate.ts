@@ -272,6 +272,26 @@ async function materializeAsset(
         return;
     }
 
+    const loadPlan = (
+        bytes: Uint8Array,
+    ): ReturnType<typeof packageGltfLoadPlan> =>
+        packageGltfLoadPlan(
+            bytes,
+            source,
+            {
+                cameras: asset.gltfCameras === true,
+                ...(asset.selectedVariant !== undefined
+                    ? { selectedVariant: asset.selectedVariant }
+                    : {}),
+                nodeTransforms: nodes.nodeTransforms,
+                nodeHierarchy: nodes.nodeHierarchy,
+                boneControl,
+                cpuGeometry,
+                cpuTangents,
+            },
+            decoders,
+        );
+
     if (
         asset.kind === "gltf" &&
         (/\.(?:gltf|glb)(?:[?#]|$)/i.test(source) ||
@@ -280,7 +300,7 @@ async function materializeAsset(
     ) {
         tree.write(
             destination,
-            await packageGltfLoadPlan(
+            await loadPlan(
                 await packageGltf(
                     source,
                     dirname(inputPath),
@@ -291,19 +311,6 @@ async function materializeAsset(
                     decoders,
                     modelInputs,
                 ),
-                source,
-                {
-                    cameras: asset.gltfCameras === true,
-                    ...(asset.selectedVariant !== undefined
-                        ? { selectedVariant: asset.selectedVariant }
-                        : {}),
-                    nodeTransforms: nodes.nodeTransforms,
-                    nodeHierarchy: nodes.nodeHierarchy,
-                    boneControl,
-                    cpuGeometry,
-                    cpuTangents,
-                },
-                decoders,
             ),
         );
         return;
@@ -416,22 +423,7 @@ async function materializeAsset(
             ? bytes
             : asset.kind === "texture" && isKtx1(bytes)
               ? await packageKtx1(bytes)
-              : await packageGltfLoadPlan(
-                    bytes,
-                    source,
-                    {
-                        cameras: asset.gltfCameras === true,
-                        ...(asset.selectedVariant !== undefined
-                            ? { selectedVariant: asset.selectedVariant }
-                            : {}),
-                        nodeTransforms: nodes.nodeTransforms,
-                        nodeHierarchy: nodes.nodeHierarchy,
-                        boneControl,
-                        cpuGeometry,
-                        cpuTangents,
-                    },
-                    decoders,
-                ),
+              : await loadPlan(bytes),
     );
 }
 
