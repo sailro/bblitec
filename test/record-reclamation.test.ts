@@ -8,6 +8,7 @@ import { lowerThinInstanceOwnership } from "../src/lowering/thin-instance-lowere
 import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
 import { renderTaskRemovalHeader } from "../src/lowering/render-task-removal.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import { lowerLightHierarchy } from "../src/lowering/light-lowerer.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
@@ -206,6 +207,61 @@ int main() {
     bbl::remove_from_scene(scene, follower);
     assert(engine.free_mesh_slots.size() == 3);
     std::puts("mesh-removal-pruning: ok");
+}
+`,
+        );
+    },
+);
+
+test(
+    "a removed light lets its parent go, in the scene or not",
+    { skip: !tools },
+    () => {
+        const context = new LoweringContext();
+        const core = new SceneLowerer(context).lowerCore({
+            lightChildren: true,
+        }).source;
+        const hierarchy = lowerLightHierarchy(context).source;
+        const functions = [
+            "void require_scene_engine(",
+            "void mark_mesh_dirty(",
+            "void remove_from_scene(Scene& scene, LightHandle",
+        ];
+        runCheck(
+            "light-removal-parent",
+            `#include <bblite/runtime.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+namespace bbl {
+namespace upstream {
+std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { return {}; }
+std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { return {}; }
+}
+std::array<float, 16> asset_root_world_matrix(Engine&, AssetHandle) { return {}; }
+${["std::vector<LightHandle>* light_parent_registry(", "std::function<std::array<float, 16>()> light_parent_world(", "void set_light_parent("].map((signature) => cppFunction(hierarchy, signature)).join("\n")}
+${functions.map((signature) => cppFunction(core, signature)).join("\n")}
+}
+int main() {
+    bbl::Engine engine;
+    bbl::Scene scene;
+    scene.engine = &engine;
+    engine.meshes.emplace_back();
+    engine.lights.resize(2);
+    const bbl::MeshHandle panel{0};
+    const bbl::LightHandle held{0}, loose{1};
+    for (const auto light : {held, loose}) bbl::set_light_parent(engine, light, panel);
+    assert(engine.meshes[0].parented_lights.size() == 2);
+    scene.lights.push_back(held);
+    for (const auto light : {held, loose}) {
+        bbl::remove_from_scene(scene, light);
+        const auto& record = bbl::handle_at(engine.lights, light);
+        assert(!record.parent_world_matrix);
+        const auto* parent = std::get_if<bbl::AssetHandle>(&record.parent_node);
+        assert(parent && parent->value == bbl::invalid_handle);
+    }
+    assert(scene.lights.empty() && engine.meshes[0].parented_lights.empty());
+    std::puts("light-removal-parent: ok");
 }
 `,
         );
