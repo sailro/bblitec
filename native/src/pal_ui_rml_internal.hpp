@@ -1061,6 +1061,11 @@ struct UiSvgDrawing {
     std::vector<Face> faces;
 };
 
+/** Where a canvas's text paints: within its surface, outside what clears erased. */
+struct UiCanvasTextClip {
+    Rml::Geometry cleared, surface;
+};
+
 struct UiCachedCanvasDraw {
     Rml::CompiledGeometryHandle geometry{};
     Rml::Geometry text_geometry;
@@ -1068,6 +1073,11 @@ struct UiCachedCanvasDraw {
     /** A text's face, which owns its texture, and the face's version that made it. */
     Rml::FontFaceHandle text_face;
     int text_face_version = 0;
+    /** The texture of a text's shadow, which its geometry reads. */
+    Rml::CallbackTexture shadow;
+    /** Null for a text that paints whole. */
+    std::shared_ptr<UiCanvasTextClip> clip;
+    void render_text(Rml::RenderManager& manager, Rml::Vector2f offset) const;
     /** The pixels a blit draws. */
     std::shared_ptr<const UiElementRecord::CanvasBitmap> bitmap;
     bool nearest_sampling = false;
@@ -2382,7 +2392,8 @@ struct UiRmlRuntime {
     void render_canvas(UiElementHandle handle, Rml::Element& element);
 
     /** Adds a text's geometry to the canvas's cached draws, in its faces' textures. */
-    void cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
+    void cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
+                           const UiElementRecord::CanvasState& canvas, double scale_x,
                            double scale_y, std::vector<UiCachedCanvasDraw>& cache);
 
     void invalidate_gradient_text() {

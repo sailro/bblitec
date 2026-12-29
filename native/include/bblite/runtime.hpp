@@ -5632,6 +5632,12 @@ struct UiElementRecord {
         bool italic = false;
         std::string families = "sans-serif";
     };
+    /** Where a text's glyphs and shadow paint, in backing coordinates: the display that shapes it
+     * writes it once, for the clears that follow in the program. */
+    struct CanvasTextInk {
+        double left = 0.0, top = 0.0, right = 0.0, bottom = 0.0;
+        std::atomic<bool> known = false;
+    };
     struct CanvasDrawCommand {
         enum class Kind { Fill, FillRect, Blit, Text } kind = Kind::Fill;
         /** A fill's contours one after the other, or a blit's destination quad. */
@@ -5658,6 +5664,9 @@ struct UiElementRecord {
         std::string text_baseline = "alphabetic";
         std::string shadow_color = "rgba(0,0,0,0)";
         double shadow_blur = 0.0;
+        /** What clears erased of a text, and where it paints. */
+        std::vector<std::array<CanvasPoint, 4>> cleared;
+        std::shared_ptr<CanvasTextInk> ink;
     };
     /** Canvas2D's current transformation matrix: x' = a x + c y + e, y' = b x + d y + f. */
     struct CanvasTransform {
