@@ -39,7 +39,6 @@ import {
     domInstanceOfCpp,
     windowInterfaceTypeof,
 } from "../compiler/dom-targets.js";
-import { namedFields } from "./literals.js";
 import {
     canvasSizeCpp,
     IR_CANVAS_HEADER,
@@ -238,7 +237,6 @@ import {
     nativeWeakMapMethod,
     objectEntriesOf,
     localClosure,
-    engineHandleKind,
     functionIndex,
     presentEngineHandleKind,
 } from "./storage.js";
@@ -277,8 +275,6 @@ import {
     type StructField,
     type JumpTarget,
     type FinallyFrame,
-    type EngineBinding,
-    type SelectorCachedRead,
     type SelectorValueCache,
     type Scope,
     type SpelledPlace,
@@ -290,9 +286,9 @@ import {
     type CacheSite,
     siteCachesName,
 } from "./emit-spelled.js";
-import { sameClosedTargets, sameIrExpr } from "./ir-equality.js";
 import * as emitConversions from "./emit-conversions.js";
 import * as emitEngineOperands from "./emit-engine-operands.js";
+import * as emitSelectors from "./emit-selectors.js";
 import * as emitUnits from "./emit-units.js";
 
 /**
@@ -952,6 +948,20 @@ export class ProgramEmitter {
     public readonly concatPart = emitConversions.concatPart;
     public readonly stringOf = emitConversions.stringOf;
 
+    public readonly selectorScope = emitSelectors.selectorScope;
+    public readonly sameLoweringMetadata = emitSelectors.sameLoweringMetadata;
+    public readonly sameLoweredExpr = emitSelectors.sameLoweredExpr;
+    public readonly isPureSelectorProperty =
+        emitSelectors.isPureSelectorProperty;
+    public readonly pureSelectorTests = emitSelectors.pureSelectorTests;
+    public readonly isHostOrEngineReceiver =
+        emitSelectors.isHostOrEngineReceiver;
+    public readonly canHoistSelectorValues =
+        emitSelectors.canHoistSelectorValues;
+    public readonly selectorValuePrologue = emitSelectors.selectorValuePrologue;
+    public readonly selectedBranch = emitSelectors.selectedBranch;
+    public readonly factorConditionalArms = emitSelectors.factorConditionalArms;
+
     public constructor(
         public readonly program: IrProgram,
         public readonly storage: IrStorage,
@@ -1146,474 +1156,12 @@ export class ProgramEmitter {
         };
     }
 
-    /** Large case splits can repeat the entire selector for each consumer.
-     * Only parameter tests are in scope at the start of the function body. */
-    private selectorScope(
-        scope: Scope,
-        branches: readonly { test: IrExpression }[],
-    ): Scope | undefined {
-        const fn = scope.function;
-        // Keep short chains inline. A function creating its own engine
-        // cannot refer to that local from the parameter prologue.
-        if (
-            branches.length < 16 ||
-            fn === this.program.entry ||
-            fn === this.engineProgram?.facts.engineLocal?.function ||
-            fn.async ||
-            fn.generator ||
-            !this.openBlocks.includes(fn.body)
-        )
-            return undefined;
-        if (!this.pureSelectorTests(branches, fn)) return undefined;
-        scope.selectorReads ??= new Map();
-        return { ...scope, selecting: true };
-    }
+    public selectorGetterNames?: ReadonlySet<string> | "any";
 
-    /**
-     * Checks whether two distinct IR expressions have identical storage and
-     * engine lowering metadata, so spelling one arm once is sound.
-     */
-    private sameLoweringMetadata(
-        a: IrExpression,
-        b: IrExpression,
-        scope: Scope,
-    ): boolean {
-        if (!heldEquals(this.heldOf(a), this.heldOf(b))) return false;
-        if (
-            this.storage.representation(a).kind !==
-            this.storage.representation(b).kind
-        )
-            return false;
-        if (this.storage.lenient(a) !== this.storage.lenient(b)) return false;
-        if (this.storage.libraryClass(a) !== this.storage.libraryClass(b))
-            return false;
-        if (scope.factoredCalls?.get(a) !== scope.factoredCalls?.get(b))
-            return false;
-        if (this.engineProgram) {
-            if (
-                this.engineProgram.heldResults?.get(a) !==
-                this.engineProgram.heldResults?.get(b)
-            )
-                return false;
-            if (
-                this.engineProgram.hasSiteSpecificLowering?.(a) ||
-                this.engineProgram.hasSiteSpecificLowering?.(b)
-            )
-                return false;
-        }
-        if (a.kind === "property" && b.kind === "property") {
-            const fa = this.storage.field(a);
-            const fb = this.storage.field(b);
-            if (
-                (fa?.layout.id ?? -1) !== (fb?.layout.id ?? -1) ||
-                (fa?.slot ?? -1) !== (fb?.slot ?? -1)
-            )
-                return false;
-        } else if (
-            (a.kind === "object" && b.kind === "object") ||
-            (a.kind === "object-members" && b.kind === "object-members")
-        ) {
-            if (a.layout !== b.layout && structOf(this.heldOf(a)) === undefined)
-                return false;
-        } else if (a.kind === "call" && b.kind === "call") {
-            const engineNameA = engineCallName(a);
-            if (engineNameA !== engineCallName(b)) return false;
-            if (this.engineProgram && engineNameA !== undefined) return false;
-            if (this.storage.sealedMethod(a) !== this.storage.sealedMethod(b))
-                return false;
-            if (
-                !sameClosedTargets(
-                    this.storage.closedMethodTargets(a),
-                    this.storage.closedMethodTargets(b),
-                )
-            )
-                return false;
-            if (
-                !sameClosedTargets(
-                    this.storage.speculativeMethodTargets(a),
-                    this.storage.speculativeMethodTargets(b),
-                ) ||
-                !sameClosedTargets(
-                    this.storage.speculativeValueTargets(a),
-                    this.storage.speculativeValueTargets(b),
-                )
-            )
-                return false;
-        }
-        return true;
-    }
-
-    /** Structural and lowering equivalence of two IR arm expressions before spelling. */
-    private sameLoweredExpr(
-        a: IrExpression,
-        b: IrExpression,
-        scope: Scope,
-    ): boolean {
-        return sameIrExpr(a, b, 0, (ea, eb) =>
-            this.sameLoweringMetadata(ea, eb, scope),
-        );
-    }
-
-    private selectorGetterNames?: ReadonlySet<string> | "any";
-
-    /**
-     * Whether property `name` has no user-defined getter anywhere in the
-     * program, so repeated reads of `(local, name)` within one side-effect-free
-     * selector evaluation can be lazily cached.
-     */
-    private isPureSelectorProperty(name: string): boolean {
-        if (this.selectorGetterNames === undefined) {
-            const getters = new Set<string>();
-            let dynamic = false;
-            for (const cls of this.program.classes) {
-                for (const [prop, acc] of cls.accessors)
-                    if (acc.get) getters.add(prop);
-            }
-            for (const fn of this.program.functions) {
-                walkFunction(fn, (expr) => {
-                    if (expr.kind === "object-members") {
-                        for (const member of expr.members) {
-                            if (member.kind === "accessor" && member.get) {
-                                const field = expr.layout.fields[member.field];
-                                if (field) getters.add(field.name);
-                                else dynamic = true;
-                            }
-                        }
-                    } else if (
-                        expr.kind === "new-intrinsic" &&
-                        expr.name === "Proxy"
-                    ) {
-                        dynamic = true;
-                    } else if (
-                        expr.kind === "call" &&
-                        expr.callee.kind === "intrinsic" &&
-                        expr.callee.name === "Object.create" &&
-                        (expr.arguments.length >= 2 ||
-                            expr.arguments.some((a) => a.spread))
-                    ) {
-                        dynamic = true;
-                    } else if (
-                        expr.kind === "call" &&
-                        ((expr.callee.kind === "intrinsic" &&
-                            (expr.callee.name ===
-                                "Object.prototype.__defineGetter__" ||
-                                expr.callee.name ===
-                                    "Object.prototype.__defineSetter__")) ||
-                            (expr.callee.kind === "method" &&
-                                (expr.callee.name === "__defineGetter__" ||
-                                    expr.callee.name === "__defineSetter__")))
-                    ) {
-                        dynamic = true;
-                    } else if (
-                        expr.kind === "call" &&
-                        expr.callee.kind === "intrinsic" &&
-                        (expr.callee.name === "Object.defineProperty" ||
-                            expr.callee.name === "Object.defineProperties" ||
-                            expr.callee.name === "Reflect.defineProperty")
-                    ) {
-                        const descriptor =
-                            expr.callee.name !== "Object.defineProperties" &&
-                            expr.arguments.every((a) => !a.spread)
-                                ? expr.arguments[2]?.value
-                                : undefined;
-                        // A property a literal gives its value has no getter.
-                        if (descriptor && namedFields(descriptor)?.has("value"))
-                            return;
-                        const keyArg =
-                            expr.callee.name === "Object.defineProperties" ||
-                            expr.arguments.some((a) => a.spread)
-                                ? undefined
-                                : expr.arguments[1]?.value;
-                        const keyConst = keyArg
-                            ? constantOf(keyArg)
-                            : undefined;
-                        if (typeof keyConst?.value === "string")
-                            getters.add(keyConst.value);
-                        else dynamic = true;
-                    }
-                });
-            }
-            this.selectorGetterNames = dynamic ? "any" : getters;
-        }
-        return (
-            this.selectorGetterNames !== "any" &&
-            !this.selectorGetterNames.has(name)
-        );
-    }
-
-    /** Whether every selector branch test contains only side-effect-free test operations.
-     * When `parameterFn` is given, only its parameters are accepted as locals. */
-    private pureSelectorTests(
-        branches: readonly { test: IrExpression }[],
-        parameterFn?: IrFunction,
-    ): boolean {
-        const eligible = (test: IrExpression): boolean => {
-            const e = unview(test);
-            switch (e.kind) {
-                case "constant":
-                    return true;
-                case "local":
-                    return (
-                        parameterFn === undefined ||
-                        parameterFn.parameters.some((p) => p.local === e.local)
-                    );
-                case "property":
-                    return eligible(e.object);
-                case "optional-chain":
-                    return eligible(e.value);
-                case "logical":
-                case "binary":
-                    return eligible(e.left) && eligible(e.right);
-                case "unary":
-                    return eligible(e.operand);
-                default:
-                    return false;
-            }
-        };
-        return branches.every((b) => eligible(b.test));
-    }
-
-    private readonly hostOrEngineReceiverCache = new WeakMap<
+    public readonly hostOrEngineReceiverCache = new WeakMap<
         IrExpression,
         boolean
     >();
-
-    /** Whether `expr` could be a DOM/host `EngineObject` whose property reads may invoke host getters. */
-    private isHostOrEngineReceiver(expr: IrExpression): boolean {
-        const read = unview(expr);
-        if (read.kind === "local" && this.probeHandleLocals.has(read.local))
-            return true;
-        const cached = this.hostOrEngineReceiverCache.get(expr);
-        if (cached !== undefined) return cached;
-        let result: boolean;
-        if (
-            this.engineTypeOf(expr, true) !== undefined ||
-            handleOf(this.heldOf(expr)) !== undefined ||
-            handleOf(this.heldOf(read)) !== undefined
-        ) {
-            result = true;
-        } else {
-            const hasEngineType = (type: ts.Type): boolean => {
-                if (
-                    presentEngineHandleKind(type) !== undefined ||
-                    engineHandleKind(type) !== undefined
-                )
-                    return true;
-                if (type.isUnion() || type.isIntersection())
-                    return type.types.some(hasEngineType);
-                return false;
-            };
-            result = hasEngineType(expr.type) || hasEngineType(read.type);
-        }
-        this.hostOrEngineReceiverCache.set(expr, result);
-        return result;
-    }
-
-    /**
-     * Strict soundness gate for hoisting lazily cached property read values
-     * (`selectorValues`) across branches of a selector chain:
-     * (a) every property read anywhere in the tests (including intermediate
-     *     segments and sibling reads) must be a pure property with no getter
-     *     and on a non-host/non-engine receiver,
-     * (b) unary operators are restricted to `!`, `typeof`, and `void` (never
-     *     `delete` or coercing `+`/`-`/`~`),
-     * (c) binary operators are restricted to `===` and `!==` (plus logical
-     *     `&&`, `||`, `??`).
-     */
-    private canHoistSelectorValues(
-        branches: readonly { test: IrExpression }[],
-    ): boolean {
-        const safe = (test: IrExpression): boolean => {
-            const e = unview(test);
-            switch (e.kind) {
-                case "constant":
-                case "local":
-                    return true;
-                case "property":
-                    return (
-                        this.isPureSelectorProperty(e.name) &&
-                        !this.isHostOrEngineReceiver(e.object) &&
-                        safe(e.object)
-                    );
-                case "optional-chain":
-                    return safe(e.value);
-                case "logical":
-                    return (
-                        (e.operator === "&&" ||
-                            e.operator === "||" ||
-                            e.operator === "??") &&
-                        safe(e.left) &&
-                        safe(e.right)
-                    );
-                case "binary":
-                    return (
-                        (e.operator === "===" || e.operator === "!==") &&
-                        safe(e.left) &&
-                        safe(e.right)
-                    );
-                case "unary":
-                    return (
-                        (e.operator === "!" ||
-                            e.operator === "typeof" ||
-                            e.operator === "void") &&
-                        safe(e.operand)
-                    );
-                default:
-                    return false;
-            }
-        };
-        return branches.every((b) => safe(b.test));
-    }
-
-    /** Lazy `std::optional<Value>` cache declarations for pure selector property reads. */
-    private selectorValuePrologue(
-        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
-    ): string[] {
-        return [...(selectorValues?.values() ?? [])].flatMap(
-            ({ valueName, getterName, receiver, key, cache }) => [
-                `std::optional<bbl::ir::Value> ${valueName};`,
-                `[[maybe_unused]] const auto ${getterName} = [&]() -> const bbl::ir::Value& { if (!${valueName}) ${valueName} = bbl::ir::get(${receiver}, ${key}, ${cache}); return *${valueName}; };`,
-            ],
-        );
-    }
-
-    /** Re-evaluate the ordered, short-circuiting tests on every use. Even when
-     * all arms have one spelling, getters may run, mutate a parameter or throw. */
-    private selectedBranch(
-        scope: Scope,
-        branches: readonly { test: Spelled; then: string }[],
-        otherwise: string,
-        selectorValues?: ReadonlyMap<string, SelectorCachedRead>,
-    ): string {
-        const cached = this.selectorValuePrologue(selectorValues);
-        const tests = branches.map(
-            ({ test }, index) => `if (${test.cpp}) return ${index};`,
-        );
-        const select = this.dispatcher(
-            scope,
-            "select",
-            `[&]() -> int {\n${[...cached, ...tests].join("\n")}\nreturn ${branches.length};\n}`,
-        );
-        if (branches.every(({ then }) => then === otherwise))
-            return `static_cast<void>(${select}());\nreturn ${otherwise};`;
-        const grouped = new Map<string, number[]>();
-        for (let index = 0; index < branches.length; index++) {
-            const then = branches[index]!.then;
-            if (then === otherwise) continue;
-            let indices = grouped.get(then);
-            if (!indices) grouped.set(then, (indices = []));
-            indices.push(index);
-        }
-        const cases = [...grouped].map(
-            ([then, indices]) =>
-                `${indices.map((index) => `case ${index}:`).join(" ")} return ${then};`,
-        );
-        return `switch (${select}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
-    }
-
-    /**
-     * Factors repeated post-creation uniform-default writes across arms of a
-     * multi-variant conditional chain (`createShaderMaterial` case splits):
-     * arms sharing the same post-creation spec and uniforms expression call a
-     * single local `bbl_init_K` lambda instead of duplicating uniform writes
-     * and PropertyCaches per variant.
-     */
-    private factorConditionalArms(
-        branchExprs: readonly IrExpression[],
-        tailExpr: IrExpression,
-        scope: Scope,
-    ): {
-        readonly map: Map<IrExpression, string>;
-        readonly helpers: string[];
-    } {
-        const map = new Map<IrExpression, string>();
-        const helpers: string[] = [];
-        const engineProgram = this.engineProgram;
-        if (!engineProgram) return { map, helpers };
-        interface Group {
-            readonly key: string;
-            readonly engineName: string;
-            readonly hasUniformsField: boolean;
-            readonly uniformsExpr: IrExpression;
-            readonly calls: (IrExpression & { kind: "call" })[];
-        }
-        const groupsByKey = new Map<string, Group[]>();
-        for (const arm of [...branchExprs, tailExpr]) {
-            const call = unview(arm);
-            if (call.kind !== "call") continue;
-            const engineName = engineCallName(call);
-            if (engineName === undefined) continue;
-            const key = engineProgram.factoredCallKey?.(call);
-            if (key === undefined) continue;
-            const firstArg = call.arguments[0];
-            if (!firstArg || firstArg.spread) continue;
-            const extractedUniforms = objectFields(firstArg.value)?.get(
-                "uniforms",
-            );
-            const hasUniformsField = extractedUniforms !== undefined;
-            const uniformsExpr = extractedUniforms ?? firstArg.value;
-            let list = groupsByKey.get(key);
-            if (!list) {
-                list = [];
-                groupsByKey.set(key, list);
-            }
-            const existing = list.find(
-                (g) =>
-                    g.hasUniformsField === hasUniformsField &&
-                    sameIrExpr(g.uniformsExpr, uniformsExpr),
-            );
-            if (existing) existing.calls.push(call);
-            else
-                list.push({
-                    key,
-                    engineName,
-                    hasUniformsField,
-                    uniformsExpr,
-                    calls: [call],
-                });
-        }
-        for (const list of groupsByKey.values()) {
-            for (const group of list) {
-                if (group.calls.length < 2) continue;
-                const rep = group.calls[0]!;
-                const cachesBefore = this.caches.length;
-                const tempsBefore = this.temporaries;
-                const matParam = this.temporary();
-                const bindings: EngineBinding[] = [];
-                const { value: postCreate, awaitNode } = this.trackAwait(() => {
-                    const args = this.expandEngineArguments(
-                        rep.arguments,
-                        scope,
-                        bindings,
-                        false,
-                        "A spread argument of an engine operation is not spelled.",
-                    );
-                    return this.engine(rep.node, scope).factoredPostCreate(
-                        group.engineName,
-                        args,
-                        rep.node,
-                        rep,
-                        matParam,
-                    );
-                });
-                if (
-                    awaitNode !== undefined ||
-                    bindings.length > 0 ||
-                    !postCreate
-                ) {
-                    this.caches.length = cachesBefore;
-                    this.temporaries = tempsBefore;
-                    continue;
-                }
-                const initName = `bbl_init_${this.temporaries++}`;
-                helpers.push(
-                    `const auto ${initName} = [&](const auto ${matParam}) { ${postCreate} return ${matParam}; };`,
-                );
-                for (const call of group.calls) map.set(call, initName);
-            }
-        }
-        return { map, helpers };
-    }
 
     /**
      * An expression's truthiness as a test: `&&`, `||` and `!` of
@@ -3347,7 +2895,7 @@ export class ProgramEmitter {
     }
 
     /** Run `fn` and capture the first IR `await` source node emitted during its execution, if any. */
-    private trackAwait<T>(fn: () => T): {
+    public trackAwait<T>(fn: () => T): {
         readonly value: T;
         readonly awaitNode: ts.Node | undefined;
     } {
@@ -7374,7 +6922,7 @@ export class ProgramEmitter {
         }
     }
 
-    private readonly probeHandleLocals = new Set<IrLocal>();
+    public readonly probeHandleLocals = new Set<IrLocal>();
 
     /**
      * Whether an unspelled property read's receiver originates from a boxed
