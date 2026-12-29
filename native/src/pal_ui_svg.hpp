@@ -103,8 +103,9 @@ struct UiSvgImageHref {
 [[nodiscard]] inline std::optional<UiSvgImageHref> ui_parse_svg_image_href(std::string_view value) {
     if (const auto body = js::data_url_body(value)) {
         auto data = js::parse_base64_data_url(*body);
-        const char* type = !data                        ? nullptr
-                           : data->type == "image/png"  ? "image/png"
+        if (!data)
+            return std::nullopt;
+        const char* type = data->type == "image/png"    ? "image/png"
                            : data->type == "image/jpeg" ? "image/jpeg"
                                                         : nullptr;
         if (!type)

@@ -364,9 +364,13 @@ SdlDepthPyramidEntry& ensure_depth_pyramid(GpuSsrState& ssr, DepthPyramidHandle 
 #endif
 
 #if BBLITE_HAS_SSR
-/** The targets an SSR task traces through: the reduced one, and the roughness resolve's. */
-void ensure_ssr_targets(GpuSsrState& ssr, SdlSsrTaskEntry& entry, const SsrTaskOptions& opts,
-                        std::uint32_t traced_w, std::uint32_t traced_h) {
+/**
+ * The targets an SSR task traces through: the reduced one, and the roughness
+ * resolve's, which it answers; null for a task that does not blur.
+ */
+const SdlSsrResolveBuffers* ensure_ssr_targets(GpuSsrState& ssr, SdlSsrTaskEntry& entry,
+                                               const SsrTaskOptions& opts, std::uint32_t traced_w,
+                                               std::uint32_t traced_h) {
     if (!opts.reduced_enabled) {
         entry.reduced.reset();
         entry.reduced_width = entry.reduced_height = 0;
@@ -379,10 +383,10 @@ void ensure_ssr_targets(GpuSsrState& ssr, SdlSsrTaskEntry& entry, const SsrTaskO
     }
     if (!ssr_blurs(opts)) {
         entry.resolve.reset();
-        return;
+        return nullptr;
     }
     if (entry.resolve && entry.resolve->width == traced_w && entry.resolve->height == traced_h)
-        return;
+        return &*entry.resolve;
     const std::uint32_t mips = ssr_mip_level_count(traced_w, traced_h);
     const auto target = [&](std::uint32_t levels, const char* label) {
         return make_2d_texture(ssr.device, ssr_target_format, sampled_target_usage, traced_w,
@@ -399,7 +403,7 @@ void ensure_ssr_targets(GpuSsrState& ssr, SdlSsrTaskEntry& entry, const SsrTaskO
                                        "SDL_CreateGPUTexture SSR raw scratch");
     res.spread_scratch = make_mip_scratch(ssr.device, ssr_target_format, traced_w, traced_h, mips,
                                           "SDL_CreateGPUTexture SSR spread scratch");
-    entry.resolve = std::move(res);
+    return &entry.resolve.emplace(std::move(res));
 }
 
 /** Tent downsampling into one `format` target. */
@@ -929,7 +933,8 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         ssr_frame(engine, task, width, height, source_mips, environment);
     const std::uint32_t traced_w = frame.traced_width;
     const std::uint32_t traced_h = frame.traced_height;
-    ensure_ssr_targets(ssr, entry, opts, traced_w, traced_h);
+    const SdlSsrResolveBuffers* const blurred =
+        ensure_ssr_targets(ssr, entry, opts, traced_w, traced_h);
 
     SDL_GPUTexture* env_tex = nullptr;
     if (environment == SsrEnvironment::cube)
@@ -961,7 +966,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         throw std::runtime_error("Unexpected SSR trace texture slot: " + std::string(name));
     };
 
-    if (!ssr_blurs(opts)) {
+    if (!blurred) {
         const SdlSsrProgram& trace = ensure_ssr_program(ssr, ssr_trace_program);
         SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                        static_cast<Uint32>(uniforms.size() * sizeof(float)));
@@ -987,17 +992,17 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                            static_cast<Uint32>(uniforms.size() * sizeof(float)));
             std::array<SDL_GPUColorTargetInfo, 3> colors{};
-            colors[0].texture = entry.resolve->raw.get();
+            colors[0].texture = blurred->raw.get();
             colors[0].mip_level = 0;
             colors[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[0].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[0].store_op = SDL_GPU_STOREOP_STORE;
-            colors[1].texture = entry.resolve->lobe.get();
+            colors[1].texture = blurred->lobe.get();
             colors[1].mip_level = 0;
             colors[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[1].clear_color = SDL_FColor{-1.0f, 0.0f, 0.0f, 0.0f};
             colors[1].store_op = SDL_GPU_STOREOP_STORE;
-            colors[2].texture = entry.resolve->spread.get();
+            colors[2].texture = blurred->spread.get();
             colors[2].mip_level = 0;
             colors[2].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[2].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
@@ -1015,18 +1020,17 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         // reading directly from target mip 0 (clamped to max_lod = 0) and mip
         // k >= 2 reading from scratch[k - 2] into scratch[k - 1], then upload
         // all generated mips in one batched copy pass.
-        for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
+        for (std::uint32_t mip = 1; mip < blurred->mip_count; ++mip) {
             const bool via_2x2 = avoid_1x1_mip(traced_w, traced_h, mip);
             SDL_GPUTexture* scratch_raw = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 0) : nullptr;
             SDL_GPUTexture* scratch_spread = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 1) : nullptr;
             std::array<SDL_GPUColorTargetInfo, 2> colors{};
-            colors[0].texture = via_2x2 ? scratch_raw : entry.resolve->raw_scratch[mip - 1u].get();
+            colors[0].texture = via_2x2 ? scratch_raw : blurred->raw_scratch[mip - 1u].get();
             colors[0].mip_level = 0;
             colors[0].load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
             colors[0].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[0].store_op = SDL_GPU_STOREOP_STORE;
-            colors[1].texture =
-                via_2x2 ? scratch_spread : entry.resolve->spread_scratch[mip - 1u].get();
+            colors[1].texture = via_2x2 ? scratch_spread : blurred->spread_scratch[mip - 1u].get();
             colors[1].mip_level = 0;
             colors[1].load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
             colors[1].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
@@ -1040,10 +1044,9 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             }
             SDL_BindGPUGraphicsPipeline(pass, tent_pair.pipeline.get());
             SDL_GPUTexture* const src_raw =
-                mip == 1u ? entry.resolve->raw.get() : entry.resolve->raw_scratch[mip - 2u].get();
-            SDL_GPUTexture* const src_spread = mip == 1u
-                                                   ? entry.resolve->spread.get()
-                                                   : entry.resolve->spread_scratch[mip - 2u].get();
+                mip == 1u ? blurred->raw.get() : blurred->raw_scratch[mip - 2u].get();
+            SDL_GPUTexture* const src_spread =
+                mip == 1u ? blurred->spread.get() : blurred->spread_scratch[mip - 2u].get();
             SDL_GPUSampler* const src_sampler =
                 mip == 1u ? ssr.bilinear_mip0_sampler.get() : ssr.bilinear_sampler.get();
             bind_named_fragment_samplers(
@@ -1058,26 +1061,24 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
             pass.end();
         }
-        if (entry.resolve->mip_count > 1u) {
+        if (blurred->mip_count > 1u) {
             SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
             if (!copy)
                 gpu_error("SDL_BeginGPUCopyPass SSR tent pair upload");
-            for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
+            for (std::uint32_t mip = 1; mip < blurred->mip_count; ++mip) {
                 const std::uint32_t mw = (std::max)(1u, traced_w >> mip);
                 const std::uint32_t mh = (std::max)(1u, traced_h >> mip);
                 const bool via_2x2 = avoid_1x1_mip(traced_w, traced_h, mip);
-                SDL_GPUTexture* const src_raw = via_2x2
-                                                    ? ssr.ensure_2x2_scratch(rgba16f, 0)
-                                                    : entry.resolve->raw_scratch[mip - 1u].get();
-                SDL_GPUTexture* const src_spread =
-                    via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 1)
-                            : entry.resolve->spread_scratch[mip - 1u].get();
+                SDL_GPUTexture* const src_raw = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 0)
+                                                        : blurred->raw_scratch[mip - 1u].get();
+                SDL_GPUTexture* const src_spread = via_2x2
+                                                       ? ssr.ensure_2x2_scratch(rgba16f, 1)
+                                                       : blurred->spread_scratch[mip - 1u].get();
                 const SDL_GPUTextureLocation raw_src{src_raw, 0, 0, 0, 0, 0};
-                const SDL_GPUTextureLocation raw_dst{entry.resolve->raw.get(), mip, 0, 0, 0, 0};
+                const SDL_GPUTextureLocation raw_dst{blurred->raw.get(), mip, 0, 0, 0, 0};
                 SDL_CopyGPUTextureToTexture(copy, &raw_src, &raw_dst, mw, mh, 1, false);
                 const SDL_GPUTextureLocation spread_src{src_spread, 0, 0, 0, 0, 0};
-                const SDL_GPUTextureLocation spread_dst{
-                    entry.resolve->spread.get(), mip, 0, 0, 0, 0};
+                const SDL_GPUTextureLocation spread_dst{blurred->spread.get(), mip, 0, 0, 0, 0};
                 SDL_CopyGPUTextureToTexture(copy, &spread_src, &spread_dst, mw, mh, 1, false);
             }
             copy.end();
@@ -1104,15 +1105,15 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
                     if (name == "ssrNormals")
                         return {normal_tex, ssr.nearest_sampler.get()};
                     if (name == "ssrRaw")
-                        return {entry.resolve->raw.get(), ssr.trilinear_sampler.get()};
+                        return {blurred->raw.get(), ssr.trilinear_sampler.get()};
                     if (name == "ssrLobe")
-                        return {entry.resolve->lobe.get(), ssr.nearest_sampler.get()};
+                        return {blurred->lobe.get(), ssr.nearest_sampler.get()};
                     if (name == "ssrReflectivity")
                         return {reflectivity_tex, ssr.nearest_sampler.get()};
                     if (name == "ssrEnvironment")
                         return {env_tex, ssr.trilinear_sampler.get()};
                     if (name == "ssrSpread")
-                        return {entry.resolve->spread.get(), ssr.trilinear_sampler.get()};
+                        return {blurred->spread.get(), ssr.trilinear_sampler.get()};
                     throw std::runtime_error("Unexpected SSR filter slot: " + std::string(name));
                 });
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);

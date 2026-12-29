@@ -13060,9 +13060,9 @@ public:
     AsyncIteration& operator=(const AsyncIteration&) = delete;
     explicit AsyncIteration(const Value& iterable) {
         if (const auto* gen = detail::internal_of<AsyncGeneratorState>(iterable)) {
-            async_gen_ = gen->iterator;
+            source_.template emplace<Generator>(gen->iterator);
         } else {
-            sync_iter_.emplace(iterable);
+            source_.template emplace<Iteration>(iterable);
         }
     }
     /** Whether `step` gives a value; until the next one the iterator is open. */
@@ -13072,19 +13072,20 @@ public:
     /** AsyncIteratorClose, but for the completion it leaves by. */
     [[nodiscard]] js::Promise<Result> close() {
         open_ = false;
-        if (async_gen_)
-            return async_gen_->return_();
+        if (auto* generator = std::get_if<Generator>(&source_))
+            return generator->return_();
+        auto& iterator = std::get<Iteration>(source_);
         // Without an iterator to close there is nothing to wait for.
-        if (!sync_iter_->open())
+        if (!iterator.open())
             return js::Promise<Result>::resolved(Result{true, {}});
-        sync_iter_->close();
+        iterator.close();
         return continued({});
     }
     [[nodiscard]] js::Promise<Result> next() {
         open_ = false;
-        if (async_gen_)
-            return async_gen_->next();
-        return continued(sync_iter_->next());
+        if (auto* generator = std::get_if<Generator>(&source_))
+            return generator->next();
+        return continued(std::get<Iteration>(source_).next());
     }
 
 private:
@@ -13105,8 +13106,8 @@ private:
                                       }));
         return result;
     }
-    std::optional<js::AsyncIterator<Value>> async_gen_;
-    std::optional<Iteration> sync_iter_;
+    using Generator = js::AsyncIterator<Value>;
+    std::variant<std::monostate, Generator, Iteration> source_;
     bool open_ = false;
 };
 

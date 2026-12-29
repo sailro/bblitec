@@ -180,15 +180,18 @@ struct LightCookieCpuState {
                 layer->used = false;
         for (Entry& entry : active) {
             entry.layer = find_layer(entry);
-            if (entry.layer)
-                layers[*entry.layer]->used = true;
+            if (!entry.layer)
+                continue;
+            if (auto& layer = layers[*entry.layer])
+                layer->used = true;
         }
+        const auto used = [](const auto& layer) { return layer && layer->used; };
         std::uint32_t free = 0;
         for (Entry& entry : active) {
             if (!entry.layer)
                 entry.layer = find_layer(entry);
             if (!entry.layer) {
-                while (free < layers.size() && layers[free] && layers[free]->used)
+                while (free < layers.size() && used(layers[free]))
                     ++free;
                 if (free == layers.size())
                     layers.emplace_back();
@@ -219,7 +222,7 @@ struct LightCookieCpuState {
             result.needs_realloc = true;
         }
         for (std::uint32_t index = 0; index < layers.size(); ++index)
-            if (layers[index] && !layers[index]->copied)
+            if (const auto& layer = layers[index]; layer && !layer->copied)
                 result.layers_to_copy.push_back(index);
         if (layout_changed || !result.layers_to_copy.empty())
             ++structure_version;

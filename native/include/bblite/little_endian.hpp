@@ -22,7 +22,7 @@ namespace bbl {
 /** The four-byte words of `bytes`; one past the end throws `truncated`. */
 struct LittleEndianWords {
     std::span<const std::uint8_t> bytes;
-    const char* truncated;
+    const char* truncated = nullptr;
 
     [[nodiscard]] std::uint32_t u32(std::size_t offset) const {
         if (offset + 4 > bytes.size())

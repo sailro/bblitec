@@ -9555,8 +9555,8 @@ inline void read_depth_pyramid_sources(Engine& engine) {
             if (!task || task->kind != FrameTaskKind::depth_pyramid || !frame_task_executes(*task))
                 continue;
             const auto read = task->depth_pyramid.read_source;
-            auto source = read();
-            handle_at(engine.frame_tasks, handle).depth_pyramid.source = std::move(source);
+            const auto source = read();
+            handle_at(engine.frame_tasks, handle).depth_pyramid.source = source;
         }
     }
 }

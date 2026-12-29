@@ -561,15 +561,15 @@ struct Sprite2DSystem {
 /** One pure-2D registration's options, and the systems it walks. */
 struct Sprite2DBinding {
     std::span<const Sprite2DSystem> systems;
-    bool exact;
-    bool retained;
-    bool auto_start;
-    double pixels_per_unit;
-    std::array<double, 2> origin;
-    bool invert_y;
-    js::Nullable<double> opacity;
-    js::Nullable<bool> visible;
-    js::Nullable<double> order;
+    bool exact = false;
+    bool retained = false;
+    bool auto_start = false;
+    double pixels_per_unit = 0.0;
+    std::array<double, 2> origin{};
+    bool invert_y = false;
+    std::optional<double> opacity;
+    std::optional<bool> visible;
+    std::optional<double> order;
 };
 
 ${bindings
@@ -584,7 +584,7 @@ ${bindings
     )
     .join("\n")}
 
-const Sprite2DBinding sprite_2d_bindings[] = {
+constexpr Sprite2DBinding sprite_2d_bindings[] = {
 ${bindings
     .map(
         (binding, request) =>
@@ -652,9 +652,9 @@ ${
     options.origin_px = js::Tuple<2>{mapped[0], mapped[1]};
     options.invert_y = binding.invert_y;
     BridgeLayerPresentation presentation;
-    presentation.opacity = binding.opacity;
-    presentation.visible = binding.visible;
-    presentation.order = binding.order;
+    if (binding.opacity) presentation.opacity = *binding.opacity;
+    if (binding.visible) presentation.visible = *binding.visible;
+    if (binding.order) presentation.order = *binding.order;
     options.layer = presentation;
     const SpriteRendererView target{&engine, renderer};
 ${

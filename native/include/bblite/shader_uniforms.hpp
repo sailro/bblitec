@@ -255,7 +255,7 @@ const std::vector<float>& shader_uniform_render_values(const MaterialRecord& mat
 void enable_shader_uniform_range_updates(Engine& engine, Scene& scene, MaterialHandle material);
 
 template <class Value>
-[[nodiscard]] inline ShaderUniformInput make_shader_uniform_input(const Value& value) noexcept {
+[[nodiscard]] inline ShaderUniformInput make_shader_uniform_input(const Value& value) {
     if constexpr (requires {
                       value.is_scalar();
                       value.scalar();

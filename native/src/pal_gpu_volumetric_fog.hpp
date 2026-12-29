@@ -1369,12 +1369,14 @@ prepare_volumetric_fog_self_shadow(VolumetricFogCpuState& cpu, const VolumetricF
 template <class Instances>
 [[nodiscard]] const VolumetricFogRecord*
 composited_scene_fog(const Engine& engine, const Scene& scene, Instances& instances) {
-    const VolumetricFogRecord* const fog =
-        scene.volumetric_fog ? handle_find(engine.volumetric_fogs, *scene.volumetric_fog) : nullptr;
+    const auto handle = scene.volumetric_fog;
+    if (!handle)
+        return nullptr;
+    const VolumetricFogRecord* const fog = handle_find(engine.volumetric_fogs, *handle);
     if (!fog || (fog->enabled && !fog->disposed))
         return fog;
-    if (scene.volumetric_fog->value < instances.size())
-        interrupt_volumetric_fog(instances[scene.volumetric_fog->value].cpu);
+    if (handle->value < instances.size())
+        interrupt_volumetric_fog(instances[handle->value].cpu);
     return nullptr;
 }
 

@@ -512,6 +512,8 @@ BBLITE_CANVAS_INLINE void paint_canvas_draw(CanvasRaster& raster,
         };
         if (draw.kind == Kind::Fill) {
             const auto bounds = canvas_draw_bounds(draw);
+            if (!bounds)
+                return;
             const auto [first_row, end_row] =
                 axis_pixels(std::floor(bounds->top), std::ceil(bounds->bottom), top, bottom);
             const auto [first_column, end_column] =

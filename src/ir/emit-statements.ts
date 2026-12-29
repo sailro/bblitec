@@ -691,6 +691,15 @@ export function spellStraightLine(
     return out;
 }
 
+/** Whether evaluating an expression runs an assignment, or an update spelled as one. */
+function assigns(expression: IrExpression): boolean {
+    let found = false;
+    walker((value) => {
+        if (value.kind === "assign" || value.kind === "update") found = true;
+    }).expression(expression);
+    return found;
+}
+
 /**
  * Emits an `if / else if / else` statement chain, hoisting repeated pure
  * `PropertyCache` reads across branch tests into a scoped lazy cache block.
@@ -772,10 +781,14 @@ export function ifStatement(
     const tests = branches.map((b) => this.test(b.test, testScope));
     const lines: string[] = [];
     for (let i = 0; i < branches.length; i++) {
-        const head =
-            i === 0
-                ? `if (${tests[i]!.cpp}) {`
-                : `} else if (${tests[i]!.cpp}) {`;
+        const { cpp } = tests[i]!;
+        // An assignment is no condition's own: its value is named first.
+        let condition = cpp;
+        if (assigns(branches[i]!.test)) {
+            const taken = this.temporary();
+            condition = `const bool ${taken} = static_cast<bool>(${cpp}); ${taken}`;
+        }
+        const head = `${i === 0 ? "" : "} else "}if (${condition}) {`;
         lines.push(head, ...indent(this.block(branches[i]!.then, scope)));
     }
     if (tail) lines.push("} else {", ...indent(this.block(tail, scope)));

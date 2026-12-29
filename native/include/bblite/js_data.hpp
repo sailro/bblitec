@@ -6399,6 +6399,7 @@ bool array_visit(const Values& values, Visit&& visit, std::size_t first = 0,
         if constexpr (requires { values.slot(index); })
             if (!held && !visits_holes && values.slot(index) == Slot::hole) [[unlikely]]
                 continue;
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): what `visit` calls may change the array.
         auto element = values[index];
         if (visit(element, static_cast<double>(index), held))
             return true;
