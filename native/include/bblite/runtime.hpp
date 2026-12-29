@@ -11779,10 +11779,11 @@ struct CsmDirectionalShadowOptions {
 
 /** WebGPU sizes, shared by source records, generated options and platform destinations. */
 inline std::size_t gpu_size(double value) {
-    if (!std::isfinite(value) || value < 0 || std::trunc(value) != value ||
-        value > static_cast<double>(std::numeric_limits<std::uint32_t>::max()))
-        throw std::runtime_error("GPU extent is not a supported WebGPU size.");
-    return static_cast<std::size_t>(value);
+    constexpr std::size_t limit = std::size_t{std::numeric_limits<std::uint32_t>::max()} + 1u;
+    // The 32-bit step tells the compiler its range, which makes the way back to a double one instruction.
+    if (const auto size = js::try_array_index(limit, value)) [[likely]]
+        return static_cast<std::uint32_t>(*size);
+    throw std::runtime_error("GPU extent is not a supported WebGPU size.");
 }
 inline std::uint32_t gpu_u32(std::size_t value) {
     if (value > std::numeric_limits<std::uint32_t>::max())

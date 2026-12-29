@@ -70,6 +70,9 @@ const held = (name: string, member: string): MemberSpec => ({
     assign: (owner, value) => `${owner}.record->${member}.reset(${value})`,
 });
 
+/** An instance's index as the integer the writers place its lanes by. */
+const slotOf = (index: string): string => `gpu_u32(gpu_size(${index}))`;
+
 const isAdd = (call: ts.CallExpression | ts.NewExpression): boolean =>
     call.arguments?.[3]?.kind === ts.SyntaxKind.NullKeyword;
 
@@ -136,14 +139,14 @@ const sprite2D = (ySort: boolean): SpriteFamily => {
                 `${module}#writeInstance`,
                 {
                     cpp: (argument, call) =>
-                        `write_sprite_instance(*${argument(0)}.record, *${argument(0)}.atlas, gpu_u32(gpu_size(${argument(1)})), ${argument(2)}, ${isAdd(call)})`,
+                        `write_sprite_instance(*${argument(0)}.record, *${argument(0)}.atlas, ${slotOf(argument(1))}, ${argument(2)}, ${isAdd(call)})`,
                 },
             ],
             [
                 `${module}#setSprite2DFrameIndex`,
                 {
                     cpp: (argument) =>
-                        `set_sprite_frame(*${argument(0)}.record, *${argument(0)}.atlas, ${argument(1)}, ${argument(2)})`,
+                        `set_sprite_frame(*${argument(0)}.record, *${argument(0)}.atlas, ${slotOf(argument(1))}, ${argument(2)})`,
                 },
             ],
             // The widened layout zeroes its rows when it allocates them.
@@ -213,14 +216,14 @@ const billboard = (): SpriteFamily => {
                 `${module}#writeInstance`,
                 {
                     cpp: (argument, call) =>
-                        `write_billboard_instance(*${argument(0)}.record, *${argument(0)}.atlas, ${argument(1)}, ${argument(2)}, ${isAdd(call)})`,
+                        `write_billboard_instance(*${argument(0)}.record, *${argument(0)}.atlas, ${slotOf(argument(1))}, ${argument(2)}, ${isAdd(call)})`,
                 },
             ],
             [
                 `${module}#setBillboardSpriteFrameIndex`,
                 {
                     cpp: (argument) =>
-                        `set_billboard_instance_frame(*${argument(0)}.record, *${argument(0)}.atlas, ${argument(1)}, ${argument(2)})`,
+                        `set_billboard_instance_frame(*${argument(0)}.record, *${argument(0)}.atlas, ${slotOf(argument(1))}, ${argument(2)})`,
                 },
             ],
         ],
