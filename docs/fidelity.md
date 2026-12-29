@@ -62,6 +62,8 @@ anything not listed here must match it.
 - SDL single-sample image processing samples texel centers; single-sample transmission uses mip-zero loads.
 - Linux Vulkan surfaces and canvas-emulation resolves request storage-capable allocations to match Chromium's MSAA rounding.
 - SDL may use depth-only formats instead of depth24plus-stencil8.
+- SDL_GPU draws a shader material with a fragment without `discard` while the uniforms and read-only storage its
+  discards test rule them all out. Coverage is unchanged.
 - Background arms run their pinned factories at generation. RGBD faces and PNG BRDF LUTs decode on the CPU; the
   `rgba16float` store rounds toward zero.
 - Draco/meshopt decoding and KTX2 transcoding run at packaging; KTX2 transcodes only to BC/ASTC (an ETC2 browser can

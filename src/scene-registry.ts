@@ -1449,6 +1449,22 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        // A discard a uniform decides: the opaque materials draw SDL_GPU's
+        // fragment without it, the faded ones the whole fragment.
+        id: "regression-uniform-discard",
+        name: "Regression - Uniform Discard",
+        source: "examples/regression-uniform-discard.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Uniform Discard",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 26, 38],
+            backgroundThreshold: 30,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
         // Scene 214 with enableCsmStaticCache: quiet casters demote into
         // the static cache, and a caster moved every frame stays dynamic
         // and draws over the copied cache layers.

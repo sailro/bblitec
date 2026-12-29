@@ -101,6 +101,7 @@ test("registers unique generated scene targets", () => {
             "regression-vat-bone-texture",
             "regression-case-split-options",
             "regression-member-selected-material",
+            "regression-uniform-discard",
             "regression-csm-static-cache",
             "regression-csm-coverage",
             "regression-render-task-transmission",
