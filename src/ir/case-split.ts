@@ -31,6 +31,7 @@ import {
 import {
     directCalls,
     engineCallName,
+    evalPureCallee,
     generationValue,
     isGenerationList,
     isGenerationRecord,
@@ -57,8 +58,8 @@ import { engineHandleKind } from "./storage-types.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import {
     bindCallArguments,
+    closedEvalTest,
     closedGenerationValue,
-    evalPureCallee,
     formattedLiftedHoleValue,
     liftedBuilderVariants,
     liftedTemplateStageVariants,
@@ -4432,102 +4433,41 @@ function partialGenerationValue(
                     hasUnknownField = true;
                 }
             } else if (member.kind === "spread") {
+                // The branch a settled test takes; both branches' keys may be set otherwise.
                 const spread = unview(member.value);
-                if (spread.kind === "conditional") {
-                    const testVal = closedGenerationValue(spread.test, checker);
-                    const taken =
-                        testVal !== UNKNOWN_AT_GENERATION
-                            ? Boolean(testVal)
-                            : settledTest(spread.test, false);
-                    if (taken !== undefined) {
-                        const branch = taken ? spread.then : spread.otherwise;
-                        const bv = partialGenerationValue(
-                            branch,
-                            undefined,
-                            checker,
-                            depth + 1,
-                            seen,
-                        );
-                        if (isGenerationRecord(bv)) {
-                            Object.assign(out, bv);
-                            for (const k of Object.keys(bv))
-                                maybeSetKeys.delete(k);
-                            if (isPartialRecord(bv)) {
-                                const keys = closedObjectKeys(branch, checker);
-                                if (keys) {
-                                    for (const k of keys) {
-                                        if (!Object.hasOwn(bv, k)) {
-                                            delete out[k];
-                                            maybeSetKeys.add(k);
-                                        }
-                                    }
-                                    hasUnknownField = true;
-                                } else {
-                                    hasUnknownSpread = true;
-                                }
-                            }
-                        } else if (bv !== null && bv !== undefined) {
-                            const keys = closedObjectKeys(branch, checker);
-                            if (keys) {
-                                for (const k of keys) {
-                                    delete out[k];
-                                    maybeSetKeys.add(k);
-                                }
-                                hasUnknownField = true;
-                            } else {
-                                hasUnknownSpread = true;
-                            }
-                        }
-                        continue;
-                    }
-                    const branchKeys = closedObjectKeys(spread, checker);
-                    if (branchKeys) {
-                        for (const k of branchKeys) {
-                            delete out[k];
-                            maybeSetKeys.add(k);
-                        }
-                        hasUnknownField = true;
-                    } else {
-                        hasUnknownSpread = true;
-                    }
-                    continue;
-                }
-                const sv = partialGenerationValue(
-                    member.value,
+                const taken =
+                    spread.kind === "conditional"
+                        ? closedEvalTest(spread.test, checker)
+                        : undefined;
+                const source =
+                    spread.kind === "conditional" && taken !== undefined
+                        ? taken
+                            ? spread.then
+                            : spread.otherwise
+                        : member.value;
+                const value = partialGenerationValue(
+                    source,
                     undefined,
                     checker,
                     depth + 1,
                     seen,
                 );
-                if (isGenerationRecord(sv)) {
-                    Object.assign(out, sv);
-                    for (const k of Object.keys(sv)) maybeSetKeys.delete(k);
-                    if (isPartialRecord(sv)) {
-                        const keys = closedObjectKeys(member.value, checker);
-                        if (keys) {
-                            for (const k of keys) {
-                                if (!Object.hasOwn(sv, k)) {
-                                    delete out[k];
-                                    maybeSetKeys.add(k);
-                                }
-                            }
-                            hasUnknownField = true;
-                        } else {
-                            hasUnknownSpread = true;
-                        }
-                    }
-                } else if (sv !== null && sv !== undefined) {
-                    const keys = closedObjectKeys(member.value, checker);
-                    if (keys) {
-                        for (const k of keys) {
-                            delete out[k];
-                            maybeSetKeys.add(k);
-                        }
-                        hasUnknownField = true;
-                    } else {
-                        hasUnknownSpread = true;
-                    }
+                if (value === null || value === undefined) continue;
+                const known = isGenerationRecord(value) ? value : {};
+                Object.assign(out, known);
+                for (const key of Object.keys(known)) maybeSetKeys.delete(key);
+                if (known === value && !isPartialRecord(value)) continue;
+                const keys = closedObjectKeys(source, checker);
+                if (!keys) {
+                    hasUnknownSpread = true;
+                    continue;
                 }
+                for (const key of keys)
+                    if (!Object.hasOwn(known, key)) {
+                        delete out[key];
+                        maybeSetKeys.add(key);
+                    }
+                hasUnknownField = true;
             } else {
                 hasUnknownSpread = true;
             }
