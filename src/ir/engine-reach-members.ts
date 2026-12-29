@@ -1918,16 +1918,16 @@ export function recordedStore(
             stored.node,
             `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
         );
-    // A mesh's id and a light's include set join when the set is
-    // stored (`includedMeshesDefinition`); the pin joins them at each
-    // frame, so an id written after a set, or either out of run order
-    // while the other is written, is not reached.
+    // A mesh's id and a light's include set: the pin joins them when it
+    // writes the mesh's block, at registration and after a move, and the
+    // native renderer at each draw, so an id written after a set, or either
+    // out of run order while the other is written, is not reached.
     const joined = joinedStoreKind(owner?.kind, name);
     if (joined === "mesh-id") {
         if (state.includeStores.length > 0)
             refuse(
                 stored.node,
-                "A mesh id written after a light's includedOnlyMeshIds resolved, which the pin joins at each frame, is not reached yet.",
+                "A mesh id written after a light's includedOnlyMeshIds, which the pin joins only when it writes the mesh's block, is not reached yet.",
             );
         state.idStores.push(ordered);
     }
@@ -1949,7 +1949,7 @@ export function recordedStore(
         )
             refuse(
                 stored.node,
-                "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins at each frame, is not reached yet.",
+                "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins only when it writes the mesh's block, is not reached yet.",
             );
         state.includeStores.push(ordered);
         reachFeature(state, "light:included-meshes", stored.node);

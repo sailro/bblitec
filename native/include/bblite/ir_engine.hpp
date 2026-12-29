@@ -246,6 +246,18 @@ inline void focus_element(Engine& engine, UiElementHandle element, const Value& 
                                : gpu_pick(engine, picker, x, y, pick_options(options));
 }
 
+/** A light's `includedOnlyMeshIds`, a `Set<string>`, as its record holds it. */
+[[nodiscard]] inline std::unordered_set<std::string> light_mesh_ids(const Value& set) {
+    std::unordered_set<std::string> ids;
+    for (const Value& id : collect(set)) {
+        const auto* text = id.get_if<std::string>();
+        if (!text)
+            throw std::runtime_error("A light's includedOnlyMeshIds holds strings.");
+        ids.insert(*text);
+    }
+    return ids;
+}
+
 /** `ExtrasAsMetadata` (`{ gltf: { extras } }`) when a glTF node/mesh carries extras, else undefined. */
 [[nodiscard]] inline Value gltf_metadata_value(const std::optional<std::string>& extras_json) {
     if (!extras_json)

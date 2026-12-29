@@ -1869,7 +1869,7 @@ bool render_item_draws_now(const RenderItem& item, const Engine& engine);
 // per-draw mesh block need the same per-mesh light set.
 bool light_affects_mesh(
     const LightRecord& light,
-    MeshHandle mesh);
+    const MeshRecord& mesh);
 // src/render/mesh-light-selection.ts writeMeshLightSelection's walk: how many
 // of the scene's lights affect a mesh, and the pin's type of the last one --
 // the single light when only one does. The PBR variant key and the group
@@ -2762,17 +2762,10 @@ bool render_item_draws_now(const RenderItem& item, const Engine& engine) {
 // src/render/mesh-light-selection.ts lightAffectsMesh.
 bool light_affects_mesh(
     const LightRecord& light,
-    MeshHandle mesh) {
-    if (light.included_meshes.empty()) {
-        return std::find(
-                   light.excluded_meshes.begin(),
-                   light.excluded_meshes.end(),
-                   mesh) == light.excluded_meshes.end();
-    }
-    return std::find(
-               light.included_meshes.begin(),
-               light.included_meshes.end(),
-               mesh) != light.included_meshes.end();
+    const MeshRecord& mesh) {
+    if (!light.included_mesh_ids.empty())
+        return !mesh.id.empty() && light.included_mesh_ids.contains(mesh.id);
+    return mesh.id.empty() || !light.excluded_mesh_ids.contains(mesh.id);
 }
 
 // src/render/mesh-light-selection.ts writeMeshLightSelection's walk.
@@ -2781,9 +2774,10 @@ MeshLightSelection mesh_light_selection(
     const Scene& scene,
     MeshHandle mesh) {
     MeshLightSelection selection;
+    const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     for (const LightHandle handle : scene.lights) {
         const LightRecord* light = handle_find(engine.lights, handle);
-        if (!light || !light_affects_mesh(*light, mesh)) continue;
+        if (!light || !light_affects_mesh(*light, record)) continue;
         ++selection.count;
         selection.single_type = pinned_light_type(light->kind);
     }
@@ -3259,17 +3253,10 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
 
     /**
      * The pinned per-mesh light predicate, whole. The emitted
-     * `light_affects_mesh` is a representation translation — the pin keys
-     * Sets of string mesh ids where the records key index vectors — so it
-     * cannot be lowered by the numeric translator, and each arm's fold is
-     * justified against the body asserted here: the object-identity sets
+     * `light_affects_mesh` is its id half: the object-identity sets
      * (`excludedMeshes`, `includedOnlyMeshes`) are written by no lowered
      * API -- a light write outside the supported members refuses -- so
-     * `isExcluded` folds to false and their arm away; a native mesh index
-     * is always a present id, so the pin's `!!meshId` conjunct folds to
-     * true and its `!meshId` disjunct folds to false, leaving exactly the
-     * two membership tests the emission carries, in the pinned precedence
-     * (included wins when it is non-empty). The id is the mesh's own.
+     * `isExcluded` folds to false and their arm away.
      */
     private assertPinnedAffectsMesh(): void {
         this.context.assertFunctionContract(

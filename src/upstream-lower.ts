@@ -1633,7 +1633,6 @@ ${lowerThinInstanceSync(context)}
         this.emitLoaderGltf(features, context, generated, options);
         emitReached("upstream/src/babylon_loader.cpp", () =>
             new BabylonLowerer(context).lowerLoaderAdapter(
-                options.standardLightLists,
                 features.includes("camera:free"),
             ),
         );

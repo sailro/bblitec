@@ -1356,12 +1356,12 @@ std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
     // generation recorded for this variant.
     if (const std::string_view refusal = upstream::pbr_variant_area_selected_refusal(variant);
         !refusal.empty()) {
-        for_each_packed_light(scene, engine, upstream::pinned_max_lights,
-                              [&](const LightRecord& light, std::size_t) {
-                                  if (light.kind == LightKind::rect_area &&
-                                      upstream::light_affects_mesh(light, draw.item.mesh))
-                                      throw std::runtime_error(std::string(refusal));
-                              });
+        for_each_packed_light(
+            scene, engine, upstream::pinned_max_lights, [&](const LightRecord& light, std::size_t) {
+                if (light.kind == LightKind::rect_area &&
+                    upstream::light_affects_mesh(light, handle_at(engine.meshes, draw.item.mesh)))
+                    throw std::runtime_error(std::string(refusal));
+            });
     }
 #else
     (void)scene;

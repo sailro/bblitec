@@ -2343,7 +2343,7 @@ function emitOptionRows(
                 "keeps a per-mesh light set (src/render/lights-ubo.ts) the " +
                 "Standard uniform block expresses only when an asset " +
                 "declares one",
-            ["loader flag", "renderer plan"],
+            ["variant table"],
         ),
         row(
             "idDiagnostics",

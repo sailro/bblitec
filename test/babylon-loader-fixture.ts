@@ -21,7 +21,6 @@ export function runBabylonLoaderCheck(
     directory: string,
     definitions: string,
     main: string,
-    lightMeshLists = false,
 ): void {
     const context = new LoweringContext();
     const include = join(directory, "include");
@@ -44,7 +43,7 @@ export function runBabylonLoaderCheck(
 #include <cassert>
 ${lights.lowerMatrix().source}
 ${lights.lowerPointFactory().source}
-${new BabylonLowerer(context).lowerLoaderAdapter(lightMeshLists).source}
+${new BabylonLowerer(context).lowerLoaderAdapter().source}
 namespace bbl {
 ${definitions}
 namespace pal {

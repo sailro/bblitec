@@ -24,10 +24,7 @@ export class BabylonLowerer {
      * that loads every file with `loadCamera: false` compiles no parser and
      * no camera selection.
      */
-    public lowerLoaderAdapter(
-        lightMeshLists = false,
-        cameras = true,
-    ): LoweredSource {
+    public lowerLoaderAdapter(cameras = true): LoweredSource {
         const modulePath = "src/loader-babylon/load-babylon.ts";
         const symbolName = "loadBabylon";
         const { declaration } = this.context.functionDeclaration(
@@ -106,15 +103,10 @@ export class BabylonLowerer {
                     meshConstruction: lowerBabylonMeshConstruction(
                         this.context,
                     ),
-                    sceneData: lowerBabylonSceneData(
-                        this.context,
-                        lightMeshLists,
-                        cameras,
-                    ),
+                    sceneData: lowerBabylonSceneData(this.context, cameras),
                     materialMaps: lowerBabylonMaterialMaps(this.context),
                     fileTextureLoad: `load_file_texture(engine, path, ${upload.sampler}, ${upload.invertY}, ${upload.srgb}, ${upload.premultiplyAlpha})`,
                 },
-                lightMeshLists,
             ),
         };
     }

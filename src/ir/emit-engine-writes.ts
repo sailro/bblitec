@@ -107,12 +107,9 @@ import {
     FRAME_TASK_METHODS,
     animationGroupMaskCpp,
     CHILD_PUSH,
-    includedMeshesDefinition,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     MESH_DEFORMATIONS,
-    meshIdsDefinition,
-    meshIdWriteDefinition,
     meshMaterialAssignmentCpp,
     optionalRenderTextureValueCpp,
     PARENT_STORE,
@@ -463,26 +460,13 @@ export function emitEngineWrite(
                   )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`)
         );
     }
-    // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
-    // store (`meshIdsDefinition`; the engine reach refuses an id
-    // written after a set resolved).
-    if (object.handle === "mesh" && name === ENGINE_MEMBER_DISPATCH.id) {
-        const table = options.native.define("bbl_mesh_ids", meshIdsDefinition);
-        const write = options.native.define("bbl_write_mesh_id", (each) =>
-            meshIdWriteDefinition(each, table),
-        );
-        return `${write}(${object.cpp}, ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")});`;
-    }
+    if (object.handle === "mesh" && name === ENGINE_MEMBER_DISPATCH.id)
+        return `${recordAt(`${engine()}.meshes`, object.cpp)}.id = ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")};`;
     if (
         object.handle === "light" &&
         name === ENGINE_MEMBER_DISPATCH.includedOnlyMeshIds
-    ) {
-        const table = options.native.define("bbl_mesh_ids", meshIdsDefinition);
-        const resolve = options.native.define("bbl_included_meshes", (each) =>
-            includedMeshesDefinition(each, table),
-        );
-        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.boxed?.() ?? value.cpp});`;
-    }
+    )
+        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_mesh_ids = bbl::ir::light_mesh_ids(${value.boxed?.() ?? value.cpp});`;
     if (object.handle === "camera" && name === ENGINE_MEMBER_DISPATCH.target)
         return cameraTargetWrite(
             recordAt(`${engine()}.cameras`, object.cpp),

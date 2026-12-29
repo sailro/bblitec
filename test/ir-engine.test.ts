@@ -10630,7 +10630,7 @@ main().catch(console.error);
     );
 });
 
-test("restricts lights to the meshes their ids name, joined where each set is stored, and refuses an id written after", () => {
+test("restricts lights to the meshes their ids name, and refuses an id written after a light's set", () => {
     const source = (
         after: string,
     ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -10666,10 +10666,13 @@ main().catch(console.error);
     const { cpp, manifest } = compileIrSource(source(""), {
         fileName: "restricted.ts",
     });
-    assert.match(cpp, /bbl_write_mesh_id\(\w+_box, std::string\("box"\)\);/);
     assert.match(
         cpp,
-        /\.included_meshes = bbl_included_meshes\(bbl::ir::box_native\(bbl::js::Set<std::string>\(/,
+        /\(\w+_engine\.meshes, \w+_box\)\.id = std::string\("box"\);/,
+    );
+    assert.match(
+        cpp,
+        /\.included_mesh_ids = bbl::ir::light_mesh_ids\(bbl::ir::box_native\(bbl::js::Set<std::string>\(/,
     );
     assert.match(cpp, /bbl::create_ground\(/);
     assert.ok(manifest.features.includes("light:included-meshes"));
@@ -10678,7 +10681,7 @@ main().catch(console.error);
             compileIrSource(source('box.id = "late";'), {
                 fileName: "late.ts",
             }),
-        /A mesh id written after a light's includedOnlyMeshIds resolved/,
+        /A mesh id written after a light's includedOnlyMeshIds, which/,
     );
 });
 test("adds the lights of an array literal through a for...of in run order, a shadow generator's light among them", () => {

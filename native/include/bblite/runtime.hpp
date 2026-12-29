@@ -3775,6 +3775,8 @@ struct MeshRecord {
      * scene assigned. Scene code finds meshes by it.
      */
     std::string name;
+    /** `Mesh.id`, the key of a light's id sets; empty for none. */
+    std::string id;
     /**
      * The glTF node wrapper's SceneNode name. A flattened mesh record stands
      * in for both that wrapper and its renderable child, so recursive scene
@@ -4785,13 +4787,9 @@ struct LightRecord {
     Color3 ground_color{0.0f, 0.0f, 0.0f};
     // A parent matrix is resolved at each read so ancestor motion stays live.
     std::function<std::array<float, 16>()> parent_world_matrix;
-    // The meshes this light applies to, as the pinned engine keeps them: an
-    // inclusion list wins outright when it is non-empty, otherwise the
-    // exclusion list filters. Empty on both means every mesh, which is what
-    // a light created in scene code gets. The pin's removal leaves an entry
-    // in place; its generation matches no later mesh taking the slot.
-    std::vector<MeshHandle> included_meshes;
-    std::vector<MeshHandle> excluded_meshes;
+    /** `includedOnlyMeshIds` and `excludedMeshIds`, joined with `MeshRecord::id` at each read. */
+    std::unordered_set<std::string> included_mesh_ids;
+    std::unordered_set<std::string> excluded_mesh_ids;
     /**
      * `light.shadowGenerator`. The pin's `ShadowTask` walks `scene.lights`
      * and renders each light's generator, and `standard-renderable.ts`

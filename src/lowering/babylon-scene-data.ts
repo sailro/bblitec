@@ -10,7 +10,6 @@ import { bindingElementKey } from "../compiler/syntax.js";
 
 export function lowerBabylonSceneData(
     context: LoweringContext,
-    lightMeshLists: boolean,
     cameras: boolean,
 ): string {
     const module = "src/loader-babylon/load-babylon.ts";
@@ -395,11 +394,9 @@ export function lowerBabylonSceneData(
                             value,
                             "Expected a light mesh-ID set.",
                         );
-                    return lightMeshLists
-                        ? [
-                              `${indent}${recordAt("engine.lights", "pl")}.${field === "excludedMeshIds" ? "excluded_meshes" : "included_meshes"} = resolve_babylon_light_meshes(${lowerer.expression(value.arguments[0]!)}, meshes_by_id, nodes);`,
-                          ]
-                        : [];
+                    return [
+                        `${indent}${recordAt("engine.lights", "pl")}.${field === "excludedMeshIds" ? "excluded_mesh_ids" : "included_mesh_ids"} = ${lowerer.expression(value.arguments[0]!)}.get<std::unordered_set<std::string>>();`,
+                    ];
                 }
                 return undefined;
             },
@@ -472,7 +469,7 @@ ${clearBody}
 std::array<double, 3> babylon_scene_ambient(const Json& document) {
 ${ambient}
 }
-void load_babylon_lights(Engine& engine, AssetRecord& asset, const Json& document${lightMeshLists ? ",\n    const std::unordered_map<std::string, std::vector<std::size_t>>& meshes_by_id, const std::vector<BabylonHierarchyNode>& nodes" : ""}) {
+void load_babylon_lights(Engine& engine, AssetRecord& asset, const Json& document) {
 ${lights}
 }${camera}`;
 }

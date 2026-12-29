@@ -835,8 +835,8 @@ inline void write_light(JsonWriter& json, std::size_t index, const LightRecord& 
     json.field("diffuseColor", light.diffuse_color);
     json.field("specularColor", light.specular_color);
     json.field("groundColor", light.ground_color);
-    json.field("includedMeshes", light.included_meshes.size());
-    json.field("excludedMeshes", light.excluded_meshes.size());
+    json.field("includedMeshIds", light.included_mesh_ids.size());
+    json.field("excludedMeshIds", light.excluded_mesh_ids.size());
     json.end_object();
 }
 
