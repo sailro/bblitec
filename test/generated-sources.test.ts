@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import {
-    generatedSourceRules,
-    reachedGeneratedSources,
-} from "../src/generated-sources.js";
+import { inventoriedRuntimeFeatures } from "../src/feature-activation.js";
+import { reachedGeneratedSources } from "../src/generated-sources.js";
 
 test("reaches only the sources a feature set implies", () => {
     // Core records and variant tables are present in every generated program.
@@ -105,7 +103,7 @@ test("is the only place a generated source is declared", () => {
     );
 
     // Every rule names a real source path exactly once.
-    const paths = generatedSourceRules.map((rule) => rule.source);
+    const paths = reachedGeneratedSources(inventoriedRuntimeFeatures);
     assert.equal(new Set(paths).size, paths.length);
     for (const path of paths) {
         assert.match(path, /^upstream\/src\/[a-z_0-9]+\.cpp$/);

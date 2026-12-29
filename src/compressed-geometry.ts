@@ -172,17 +172,6 @@ async function instantiateMeshoptDecoder(
     };
 }
 
-/** The meshoptimizer release the pin's `meshopt_decoder.js` is built from. */
-export async function pinnedMeshoptVersion(): Promise<string> {
-    const glue = (await pinnedArtifact("meshopt_decoder.js")).toString("utf8");
-    const version = /Built from meshoptimizer (\d+(?:\.\d+)+)/.exec(glue)?.[1];
-    if (!version)
-        throw new Error(
-            "The pinned meshopt_decoder.js names no meshoptimizer release.",
-        );
-    return version;
-}
-
 /** The pin's own `meshopt_decoder.js`, ready, as the browser runs it. */
 export async function pinnedMeshoptDecoder(): Promise<MeshoptDecoderValue> {
     return instantiateMeshoptDecoder(
