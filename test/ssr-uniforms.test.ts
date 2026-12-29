@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { pinnedMat4InvertHeader } from "../src/lowering/pinned-mat4-invert.js";
+import { pinnedTextureHeader } from "../src/lowering/pinned-texture.js";
 import {
     prefilterCubeParamsHeader,
     ssrUniformsHeader,
@@ -22,6 +23,7 @@ import {
     writtenFloats,
 } from "../src/recording-device.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
@@ -281,8 +283,8 @@ test(
 #undef BBLITE_HAS_SSR
 #define BBLITE_HAS_SSR 1
 ${body(pinnedMat4InvertHeader(context))}
+${body(pinnedTextureHeader(context))}
 namespace bbl::upstream {
-inline double mip_level_count(double width, double height) { return std::floor(std::log2((std::max)(width, height))) + 1.0; }
 inline double effective_aspect_ratio(const CameraRecord&, double width, double height) { return width / height; }
 inline std::array<float, 16> build_scene_projection(const CameraRecord&, double) {
     return ${lanes(getProjectionMatrix(camera, width / height))};
@@ -290,9 +292,7 @@ inline std::array<float, 16> build_scene_projection(const CameraRecord&, double)
 inline std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { return ${lanes(getViewMatrix(camera))}; }
 }
 namespace bbl::pal {
-inline std::uint32_t render_target_mip_level_count(std::uint32_t width, std::uint32_t height) {
-    return static_cast<std::uint32_t>(upstream::mip_level_count(width, height));
-}
+${cppFunction(readFileSync("native/src/pal_gpu_targets.hpp", "utf8"), "inline std::uint32_t render_target_mip_level_count(")}
 inline std::vector<std::uint8_t> read_binary_file(const std::string&) { return {}; }
 }
 ${body(ssrUniformsHeader(context))}
