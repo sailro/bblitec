@@ -28,6 +28,7 @@ import {
     nullability,
     recordObjectType,
 } from "../compiler/type-facts.js";
+import { isGenerationScalar } from "./fold.js";
 import {
     directCalls,
     engineCallName,
@@ -846,7 +847,7 @@ function elementSelector(
                   : undefined,
         );
         if (
-            outcomes.every(isPrimitive) &&
+            outcomes.every(isGenerationScalar) &&
             new Set(outcomes).size === outcomes.length
         )
             selector = {
@@ -871,7 +872,7 @@ function possibleConstantOutcomes(
     depth = 0,
 ): readonly (string | number | boolean | null | undefined)[] | undefined {
     const known = closedGenerationValue(expr, checker);
-    if (isPrimitive(known) || known === undefined || known === null)
+    if (isGenerationScalar(known) || known === undefined || known === null)
         return [known];
     if (depth >= 4) return undefined;
     const at = unview(expr);
@@ -934,14 +935,6 @@ function callSelectors(fn: IrFunction, checker: ts.TypeChecker): Selector[] {
               ]
             : [];
     });
-}
-
-function isPrimitive(value: unknown): value is string | number | boolean {
-    return (
-        typeof value === "string" ||
-        typeof value === "number" ||
-        typeof value === "boolean"
-    );
 }
 
 /**
@@ -1903,7 +1896,7 @@ function residualValue(
         return generationValueToIr(known, resolved.node, checker) ?? resolved;
     }
     const known = generationValue(value);
-    if (isPrimitive(known) || known === null || known === undefined)
+    if (isGenerationScalar(known) || known === null || known === undefined)
         return value.kind === "constant"
             ? value
             : {
@@ -1927,7 +1920,7 @@ function residualValue(
     if (
         known !== UNKNOWN_AT_GENERATION &&
         isGenerationList(known) &&
-        known.every(isPrimitive)
+        known.every(isGenerationScalar)
     )
         return {
             node: value.node,
@@ -2523,9 +2516,7 @@ function callSitePathOutcomes(
         if (
             known === undefined ||
             known === null ||
-            typeof known === "boolean" ||
-            typeof known === "number" ||
-            typeof known === "string"
+            isGenerationScalar(known)
         ) {
             results.push(known);
             continue;
@@ -4335,7 +4326,7 @@ function partialGenerationValue(
                     ),
             );
             if (callBound) {
-                const res = evalPureCallee(callee.body, callBound, {
+                const res = evalPureCallee(callee.body, {
                     onReturn: (value) =>
                         value
                             ? withPathValues(callBound, () =>

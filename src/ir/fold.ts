@@ -34,8 +34,10 @@ export function generationTruthy(value: GenerationValue): boolean {
     return (typeof value === "object" && value !== null) || Boolean(value);
 }
 
-/** Whether `String` of a value joins a text: a string, a number or a boolean. */
-function joins(value: Folded): value is string | number | boolean {
+/** Whether a value is a string, a number or a boolean, which `String` joins to a text as it is. */
+export function isGenerationScalar(
+    value: unknown,
+): value is string | number | boolean {
     return (
         typeof value === "string" ||
         typeof value === "number" ||
@@ -81,7 +83,7 @@ export function foldBinary(
         operator === "+" &&
         (typeof left === "string" || typeof right === "string")
     )
-        return joins(left) && joins(right)
+        return isGenerationScalar(left) && isGenerationScalar(right)
             ? String(left) + String(right)
             : UNKNOWN_AT_GENERATION;
     const nullish = (value: GenerationValue): boolean =>
@@ -158,57 +160,68 @@ export function foldTemplate(
     let joined = strings[0] ?? "";
     for (const [index, part] of values.entries()) {
         const value = evaluate(part);
-        if (!joins(value)) return UNKNOWN_AT_GENERATION;
+        if (!isGenerationScalar(value)) return UNKNOWN_AT_GENERATION;
         joined += String(value) + (strings[index + 1] ?? "");
     }
     return joined;
 }
 
+/** `convert` of a primitive, but for a bigint. */
+const ofPrimitive =
+    (convert: (value: GenerationValue) => Folded) =>
+    (value: GenerationValue): Folded =>
+        isGenerationScalar(value) || value === null || value === undefined
+            ? convert(value)
+            : UNKNOWN_AT_GENERATION;
+
+/** The library functions of one value `foldLibraryCall` answers. */
+const FOLDED_FUNCTIONS: ReadonlyMap<
+    string,
+    (value: GenerationValue) => Folded
+> = new Map<string, (value: GenerationValue) => Folded>([
+    ["String", ofPrimitive(String)],
+    ["Number", ofPrimitive(Number)],
+    [
+        "parseFloat",
+        (value) =>
+            typeof value === "string"
+                ? parseFloat(value)
+                : UNKNOWN_AT_GENERATION,
+    ],
+    ["Number.isFinite", Number.isFinite],
+    ["Number.isInteger", Number.isInteger],
+    ["Number.isNaN", Number.isNaN],
+]);
+
 /**
  * A library function of values generation knows: a `Math` member
- * (`foldMathCall`; `formatted` where the result goes into a text), `String`,
- * `Number`, `parseFloat` and the predicates of `Number`.
+ * (`foldMathCall`; `formatted` where the result goes into a text) or one of
+ * `FOLDED_FUNCTIONS`. The arguments of another are not evaluated.
  */
 export function foldLibraryCall(
     name: string,
-    values: readonly Folded[],
+    values: readonly IrExpression[],
+    evaluate: (value: IrExpression) => Folded,
     formatted: boolean,
 ): Folded {
     if (name.startsWith("Math.")) {
-        const numbers = values.filter((value) => typeof value === "number");
-        return numbers.length === values.length
-            ? (foldMathCall(name.slice("Math.".length), numbers, formatted) ??
-                  UNKNOWN_AT_GENERATION)
-            : UNKNOWN_AT_GENERATION;
+        const numbers: number[] = [];
+        for (const each of values) {
+            const value = evaluate(each);
+            if (typeof value !== "number") return UNKNOWN_AT_GENERATION;
+            numbers.push(value);
+        }
+        return (
+            foldMathCall(name.slice("Math.".length), numbers, formatted) ??
+            UNKNOWN_AT_GENERATION
+        );
     }
-    if (values.length === 0)
-        return name === "Number" ? 0 : UNKNOWN_AT_GENERATION;
-    const [value] = values;
-    if (values.length !== 1 || value === UNKNOWN_AT_GENERATION)
-        return UNKNOWN_AT_GENERATION;
-    switch (name) {
-        case "String":
-            return joins(value) || value === null || value === undefined
-                ? String(value)
-                : UNKNOWN_AT_GENERATION;
-        // ToNumber of a primitive.
-        case "Number":
-            return joins(value) || value === null || value === undefined
-                ? Number(value)
-                : UNKNOWN_AT_GENERATION;
-        case "parseFloat":
-            return typeof value === "string"
-                ? parseFloat(value)
-                : UNKNOWN_AT_GENERATION;
-        case "Number.isFinite":
-            return Number.isFinite(value);
-        case "Number.isInteger":
-            return Number.isInteger(value);
-        case "Number.isNaN":
-            return Number.isNaN(value);
-        default:
-            return UNKNOWN_AT_GENERATION;
-    }
+    const fold = FOLDED_FUNCTIONS.get(name);
+    if (!fold || values.length > 1) return UNKNOWN_AT_GENERATION;
+    const [given] = values;
+    if (!given) return name === "Number" ? 0 : UNKNOWN_AT_GENERATION;
+    const value = evaluate(given);
+    return value === UNKNOWN_AT_GENERATION ? value : fold(value);
 }
 
 /**
@@ -250,12 +263,7 @@ export function knownMethodCall(
         }
         const pure = PURE_STRING_METHODS.get(name);
         if (typeof receiver === "string" && pure) {
-            const primitives = values.filter(
-                (value) =>
-                    typeof value === "string" ||
-                    typeof value === "number" ||
-                    typeof value === "boolean",
-            );
+            const primitives = values.filter(isGenerationScalar);
             return primitives.length === values.length
                 ? pure(receiver, primitives)
                 : UNKNOWN_AT_GENERATION;

@@ -4,7 +4,11 @@
  * (`initializedConstants`).
  */
 import { foldBinary, foldUnary } from "./fold.js";
-import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
+import {
+    isArrayOrTupleType,
+    unionMembers,
+    valueKindOf,
+} from "../compiler/type-facts.js";
 import { type IntrinsicConstant } from "./intrinsics.js";
 import type {
     IrArgument,
@@ -25,7 +29,6 @@ import {
     primitiveValue,
 } from "./effects.js";
 import { walker, walkFunction } from "./walk.js";
-import { isArrayOrTupleType } from "./emit-spelled.js";
 
 /** The constant an expression is, seen through views. */
 export function constantOf(

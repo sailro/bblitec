@@ -100,6 +100,7 @@ import {
     foldTemplate,
     foldUnary,
     generationTruthy,
+    isGenerationScalar,
     knownMethodCall,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
@@ -804,11 +805,7 @@ function foldBrowserGeneratedStrings(
                 (argument) => {
                     const operand = operands.get(argument);
                     const known = operand && generationValue(operand);
-                    return typeof known === "string" ||
-                        typeof known === "number" ||
-                        typeof known === "boolean"
-                        ? known
-                        : undefined;
+                    return isGenerationScalar(known) ? known : undefined;
                 },
                 (template) => symbols.pinnedWgslTemplate(template),
             );
@@ -3555,15 +3552,15 @@ export function foldLiteral(
         return elements;
     }
     const fields: Record<string, GenerationValue> = {};
-    const members =
-        literal.kind === "object"
-            ? literal.layout.fields.map((_, field) => ({
-                  kind: "field" as const,
-                  field,
-                  value: literal.fields[field]!,
-              }))
-            : literal.members;
-    for (const member of members) {
+    if (literal.kind === "object") {
+        for (const [field, { name }] of literal.layout.fields.entries()) {
+            const value = evaluate(literal.fields[field]!);
+            if (value === UNKNOWN_AT_GENERATION) return value;
+            fields[name] = value;
+        }
+        return fields;
+    }
+    for (const member of literal.members) {
         if (member.kind !== "field" && member.kind !== "spread")
             return UNKNOWN_AT_GENERATION;
         const value = evaluate(member.value);
@@ -3836,11 +3833,10 @@ export type PureCalleeResult<T> =
 
 /**
  * Evaluates a pure, branch-settled function block (`return` / `if` / `block` /
- * non-reassigned `declare`) under `bound`.
+ * non-reassigned `declare`) through `ops`.
  */
 export function evalPureCallee<T>(
     block: IrBlock,
-    bound: Map<IrLocal, GenerationValue>,
     ops: {
         readonly onReturn: (value: IrExpression | undefined) => T;
         readonly evalTest: (test: IrExpression) => boolean | undefined;
@@ -3859,13 +3855,13 @@ export function evalPureCallee<T>(
             if (taken === undefined) return undefined;
             const branch = taken ? stmt.then : stmt.otherwise;
             if (branch) {
-                const res = evalPureCallee(branch, bound, ops);
+                const res = evalPureCallee(branch, ops);
                 if (!res || res.returned) return res;
             }
             continue;
         }
         if (stmt.kind === "block") {
-            const res = evalPureCallee(stmt.body, bound, ops);
+            const res = evalPureCallee(stmt.body, ops);
             if (!res || res.returned) return res;
             continue;
         }
@@ -3891,7 +3887,7 @@ function bodyValue(
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const known = (expression: IrExpression) =>
         withPathValues(bound, () => generationValue(expression), callbacks);
-    const result = evalPureCallee(body, bound, {
+    const result = evalPureCallee(body, {
         onReturn: (value) => (value ? known(value) : undefined),
         evalTest: (test) => {
             const value = known(test);
@@ -3994,12 +3990,6 @@ function generationCall(
     );
     if (method && call.callee.receiver)
         return knownReceiverCall(call.callee.receiver, method[1]!);
-    const folded = foldLibraryCall(
-        call.callee.name,
-        call.arguments.map((argument) => generationValue(argument.value)),
-        formattedMath,
-    );
-    if (folded !== UNKNOWN_AT_GENERATION) return folded;
     switch (call.callee.name) {
         case "Object.freeze": {
             if (call.arguments.length !== 1) return UNKNOWN_AT_GENERATION;
@@ -4049,7 +4039,12 @@ function generationCall(
             return UNKNOWN_AT_GENERATION;
         }
         default:
-            return UNKNOWN_AT_GENERATION;
+            return foldLibraryCall(
+                call.callee.name,
+                call.arguments.map((argument) => argument.value),
+                generationValue,
+                formattedMath,
+            );
     }
 }
 
@@ -6687,13 +6682,7 @@ export function returnedLast(
 
 /** A `JSON.parse` result, as the generation value it is. */
 function jsonDocument(json: unknown, site: ts.Node): GenerationValue {
-    if (
-        json === null ||
-        typeof json === "string" ||
-        typeof json === "number" ||
-        typeof json === "boolean"
-    )
-        return json;
+    if (json === null || isGenerationScalar(json)) return json;
     if (Array.isArray(json))
         return json.map((each: unknown) => jsonDocument(each, site));
     if (typeof json === "object")

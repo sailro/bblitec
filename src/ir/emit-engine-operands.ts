@@ -8,7 +8,9 @@ import {
     admitsUndefined,
     presentMembers,
     absentOf,
+    isArrayOrTupleType,
 } from "../compiler/type-facts.js";
+import { isGenerationScalar } from "./fold.js";
 import {
     GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
@@ -93,7 +95,6 @@ import {
 } from "../compiler/properties.js";
 import type { EngineProgram, ProgramEmitter } from "./emit-cpp.js";
 import {
-    isArrayOrTupleType,
     isSceneNodeBridge,
     held,
     siteLiteral,
@@ -2140,11 +2141,7 @@ export function engineHandleStore(
     // A value generation knows (`msg.style.opacity = "0"` an arrow
     // returns): stored, then yielded, in either order alike.
     const known = generationValue(expression.value);
-    if (
-        typeof known === "string" ||
-        typeof known === "number" ||
-        typeof known === "boolean"
-    ) {
+    if (isGenerationScalar(known)) {
         const write = this.engineStore(expression, scope);
         const result = this.spell(expression.value, scope);
         if (write)
