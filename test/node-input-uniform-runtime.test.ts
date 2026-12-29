@@ -195,6 +195,7 @@ ${[
         "std::uint32_t material_family_bit(",
         "std::uint32_t scene_material_families(",
         "Scene create_scene_context(Engine&",
+        "void add_scene_node(Scene& scene, MeshHandle",
         "void add_to_scene(Scene& scene, MeshHandle",
         "void drain_scene_deferred_builders(",
         "void register_scene(",
