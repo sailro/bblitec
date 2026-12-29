@@ -786,12 +786,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "(_uniformValues, _textureSlots, _storageBufferSlots)",
         consumers: GENERATOR,
     },
-    // The composed fragments keep the alpha a blend state ignores: the
-    // coverage mask reads it.
-    "material:shader-alpha-to-coverage": {
-        provenance: "src/render/alpha-to-coverage.ts#setAlphaToCoverage",
-        consumers: GENERATOR,
-    },
     "material:shader-external-texture": {
         provenance:
             "src/material/shader/shader-external-texture.ts + " +

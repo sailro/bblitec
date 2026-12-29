@@ -140,6 +140,7 @@ import type {
 import {
     knownMaterialFamily,
     shaderVariantFacts,
+    shaderVariantsOf,
     type MaterialFamily,
 } from "../compiler/values/model.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
@@ -2297,10 +2298,10 @@ export function reachRenderOperation(
                     "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
                 );
             if (target === "shader")
-                reachFeature(
-                    state,
-                    "material:shader-alpha-to-coverage",
-                    call.node,
+                state.sceneManifest.coverShaderPrograms(
+                    material?.kind === "material"
+                        ? shaderVariantsOf(material.value)
+                        : undefined,
                 );
             state.preparedCalls.set(
                 call,

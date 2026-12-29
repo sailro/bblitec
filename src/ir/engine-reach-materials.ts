@@ -398,7 +398,11 @@ export function sceneShaderMaterial(
         if (knownPart === UNKNOWN_AT_GENERATION)
             return refuse(
                 part.node,
-                `createShaderMaterial's ${fieldName} is not a value generation knows here.`,
+                `createShaderMaterial's ${fieldName} is not a value generation knows here.${
+                    checker.isArrayType(part.type)
+                        ? " A list grown under a condition only the run knows is one: create a material for each case, its condition a constant."
+                        : ""
+                }`,
             );
         known[fieldName] = knownPart;
     }

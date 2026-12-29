@@ -293,6 +293,13 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
     record.shader_view_slots = std::move(table);
 }
 
+[[noreturn]] void refuse_shader_material_view(const Engine& engine, MaterialHandle view, const char* maker) {
+    throw std::runtime_error(
+        std::string(maker) + " redefines a view of the shader material '" +
+        upstream::shader_variant_info(${recordAt("engine.materials", "view")}.shader_variant).name +
+        "' with a program generation did not derive.");
+}
+
 `;
 
 /**

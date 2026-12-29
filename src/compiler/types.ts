@@ -1037,6 +1037,8 @@ export interface CompiledShaderProgram {
     readonly needAlphaTesting: boolean;
     readonly backFaceCulling: boolean;
     readonly depthWrite: boolean;
+    /** `setAlphaToCoverage` takes a material of it: the coverage mask reads the alpha a blend ignores. */
+    readonly alphaToCoverage?: boolean;
     /** Explicit material compare; absent uses the pinned pass convention. */
     readonly depthCompare?: string;
     /** Keep the fragment stage on a target without color attachments. */
@@ -1069,13 +1071,17 @@ export interface CompiledShaderProgram {
     readonly thinInstanceColorOption?: boolean;
 }
 
-/** A `GPUBlendState`'s add-equation factors, as the pin spells them. */
-export type CompiledBlendState = readonly [
-    srcColor: string,
-    dstColor: string,
-    srcAlpha: string,
-    dstAlpha: string,
-];
+/** A `GPUBlendState`, each component whole and spelled as the pin does. */
+export type CompiledBlendState = Readonly<
+    Record<
+        "color" | "alpha",
+        {
+            readonly operation: string;
+            readonly srcFactor: string;
+            readonly dstFactor: string;
+        }
+    >
+>;
 
 export interface CompiledShaderSampler {
     name: string;
@@ -1943,7 +1949,6 @@ export type Feature =
     | "material:shader-declaration-lists"
     | "material:shader-uniform-creation-lanes"
     | "material:shader-slot-maps"
-    | "material:shader-alpha-to-coverage"
     | "material:shader-external-texture"
     | "material:standard"
     | "material:standard-vertex-colors"

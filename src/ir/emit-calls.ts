@@ -38,6 +38,7 @@ import { classMethod, getterProperty } from "./model.js";
 import { refuse, refuseEngine } from "./refusal.js";
 import { engineCallName, unview } from "./engine.js";
 import { type EngineOperand } from "./emit-engine.js";
+import { HELD_VIEW_DEFINITION } from "./synthetic-intrinsics.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import {
     constantIndex,
@@ -493,7 +494,9 @@ export function call(
             // The engine's erased surface canvas is no operand: its
             // methods' rows spell it over the engine.
             return this.intrinsicCall(
-                callee.name,
+                this.engineProgram?.heldViewDefinitions?.has(expression)
+                    ? HELD_VIEW_DEFINITION
+                    : callee.name,
                 callee.receiver && !this.erasedSurfaceCanvas(callee.receiver)
                     ? this.receiverOperand(callee.receiver, scope)
                     : undefined,
@@ -2224,15 +2227,16 @@ export function chainLink(
             }
             const elements = indexedElements(target.held);
             if (elements) {
-                const index = this.spell(link.index, scope);
+                const index = this.numeric(this.spell(link.index, scope), node);
                 return as(
-                    this.nativeElement(
-                        target.cpp,
-                        this.numeric(index, node),
-                        elements,
-                        this.heldOf(link),
-                        node,
-                    ),
+                    this.absentFunction(link, elements, target.cpp, index) ??
+                        this.nativeElement(
+                            target.cpp,
+                            index,
+                            elements,
+                            this.heldOf(link),
+                            node,
+                        ),
                 );
             }
             return as(

@@ -22,6 +22,8 @@ struct GpuTextureWriteLayout {
 struct GpuObject {
     /** `GPUBuffer.size`, in bytes; zero for every other object. */
     double size = 0;
+    /** `GPUBuffer.usage` / `GPUTexture.usage`; zero for every other object. */
+    std::uint32_t usage = 0;
     /** `GPUObjectBase.label`: what its descriptor named it, where read back. */
     std::string label;
     /** `GPUTexture.width` / `.height`; zero for every other object. */

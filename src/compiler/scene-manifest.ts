@@ -116,6 +116,8 @@ export class SceneManifestRecorder {
     public readonly reachedTextData: CompiledTextData[] = [];
     public readonly reachedComputePrograms: CompiledComputeProgram[] = [];
     public readonly reachedShaderPrograms: CompiledShaderProgram[] = [];
+    /** The programs of the materials `setAlphaToCoverage` takes; undefined, one no variant is known of. */
+    private readonly coveredShaderPrograms = new Set<string | undefined>();
     public readonly reachedNodeMaterials: CompiledNodeMaterial[] = [];
     public readonly meshWalks: CompiledMeshWalk[] = [];
     public readonly reachedNodeParticles: CompiledNodeParticles = {
@@ -263,7 +265,11 @@ export class SceneManifestRecorder {
                 ? { computePrograms: this.reachedComputePrograms }
                 : {}),
             shaderVariants: this.reachedShaderPrograms.map(({ name }) => name),
-            customShaderPrograms: this.reachedShaderPrograms,
+            customShaderPrograms: this.reachedShaderPrograms.map((program) =>
+                this.coversShaderProgram(program.name)
+                    ? { ...program, alphaToCoverage: true }
+                    : program,
+            ),
             nodeMaterials: this.reachedNodeMaterials,
             ...(this.meshWalks.length ? { meshWalks: this.meshWalks } : {}),
             ...(this.reachedTextData.length > 0
@@ -707,6 +713,20 @@ export class SceneManifestRecorder {
             );
         }
         return program;
+    }
+
+    /** Records the programs of a material `setAlphaToCoverage` takes. */
+    public coverShaderPrograms(names: readonly string[] | undefined): void {
+        for (const name of names ?? [undefined])
+            this.coveredShaderPrograms.add(name);
+    }
+
+    /** Whether a material drawing the program `name` may be set to cover by its alpha. */
+    public coversShaderProgram(name: string): boolean {
+        return (
+            this.coveredShaderPrograms.has(name) ||
+            this.coveredShaderPrograms.has(undefined)
+        );
     }
 
     /** Records one effect descriptor and returns its index in reach order. */

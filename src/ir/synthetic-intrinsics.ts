@@ -32,6 +32,9 @@ export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
 /** The intrinsic a definition on the global object is (`foldGlobalDefinitions`). */
 export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
 
+/** The intrinsic a definition its view's derived program holds is (`heldViewDefinitions`). */
+export const HELD_VIEW_DEFINITION = "Object.defineProperty(derived view)";
+
 /** The intrinsic a realm's harness hook is (`windowHook`). */
 export const WINDOW_HOOK = "globalThis.<hook>";
 

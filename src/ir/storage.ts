@@ -517,6 +517,14 @@ export function analyzeStorage(
                 : undefined;
         },
         uncalled: (call) => natives.uncalled.has(call),
+        findsNothing: (read) => {
+            const place = storedNode(read);
+            return (
+                place !== undefined &&
+                !place.unknown &&
+                place.values.length === 0
+            );
+        },
         sealedMethod: (call) => natives.sealedMethodCalls.has(call),
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
         neverCalledDynamically: (fn) => natives.neverCalledDynamically.has(fn),

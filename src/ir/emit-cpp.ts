@@ -107,6 +107,8 @@ export interface EngineProgram {
         IrFunction,
         ShaderViewDerivation
     >;
+    /** The definitions those derived programs hold (`EngineReach.heldViewDefinitions`). */
+    readonly heldViewDefinitions?: ReadonlySet<IrExpression>;
     /** An `innerHTML` or `cssText` store of a flat string the reach lowered (its `lowered-flat` spelling). */
     readonly flatMarkup: (
         store: IrExpression,
@@ -600,6 +602,7 @@ export class ProgramEmitter {
     public readonly elementRead = emitPlaces.elementRead;
     public readonly nativeElementRead = emitPlaces.nativeElementRead;
     public readonly nativeElement = emitPlaces.nativeElement;
+    public readonly absentFunction = emitPlaces.absentFunction;
     public readonly place = emitPlaces.place;
     public readonly spellPlace = emitPlaces.spellPlace;
     public readonly heldOperand = emitPlaces.heldOperand;

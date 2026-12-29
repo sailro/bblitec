@@ -8,6 +8,7 @@ import {
 } from "../compiler/library-call-facts.js";
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
+import { writable } from "../compiler/writable.js";
 import { namedFields } from "./literals.js";
 import { memo } from "./memo.js";
 import { site } from "./site.js";
@@ -494,6 +495,11 @@ function lenientNumberReads(
                         if (value.operator === "||") operands.add(value.left);
                         break;
                     case "call":
+                        if (
+                            value.callee.kind === "keyed-method" &&
+                            numberKeyed(value.callee.receiver)
+                        )
+                            operands.add(value.callee.key);
                         if (
                             value.callee.kind === "intrinsic" &&
                             value.callee.name.startsWith("Math.")
@@ -2531,6 +2537,12 @@ export function solveStorageFlow(
     const takesReceiver = (fn: IrFunction): boolean =>
         memo(receiving, fn, () => readsThis(fn));
     const receiving = new Map<IrFunction, boolean>();
+    /** The calls through a run-time key, each with the read of what it calls. */
+    const keyedCalls: {
+        readonly call: IrExpression;
+        readonly read: IrExpression;
+        readonly held: FlowNode;
+    }[] = [];
 
     /** What `fn` returns, where it may be of a type parameter of its own, another type for each call. */
     const relaying = new Map<IrFunction, readonly IrExpression[] | false>();
@@ -3696,6 +3708,24 @@ export function solveStorageFlow(
         else callHeld(field(layout, name), args, result, self, at);
     }
 
+    /** The read of the function `receiver[key](...)` calls. */
+    function keyedRead(
+        { receiver, key, optional }: IrCallee & { kind: "keyed-method" },
+        call: IrExpression,
+    ): IrExpression {
+        const node = ts.isCallExpression(call.node)
+            ? call.node.expression
+            : call.node;
+        return {
+            kind: "element",
+            object: receiver,
+            index: key,
+            optional,
+            node,
+            type: checker.getTypeAtLocation(node),
+        };
+    }
+
     function callee(
         target: IrCallee,
         args: readonly FlowNode[],
@@ -3718,10 +3748,19 @@ export function solveStorageFlow(
                     at,
                 );
                 return;
-            case "keyed-method":
-                expression(target.key, fn);
-                unfollowed(result, [expression(target.receiver, fn), ...args]);
+            case "keyed-method": {
+                const read = keyedRead(target, at);
+                const held = expression(read, fn);
+                const passed = [expression(target.receiver, fn), ...args];
+                keyedCalls.push({ call: at, read, held });
+                whenUnknown(held, () => unfollowed(result, passed));
+                rule(held, (called) => {
+                    if (!isFunction(called)) return;
+                    if (takesReceiver(called)) unfollowed(result, passed);
+                    else call(called, args, result, undefined, undefined, at);
+                });
                 return;
+            }
             case "private": {
                 const self = expression(target.receiver, fn);
                 const member = target.name.member;
@@ -4760,6 +4799,16 @@ export function solveStorageFlow(
 
     /** What only the storage analysis asks of the solved graph. */
     function finish(): StorageFlowResult {
+        // A keyed call of functions that read no `this` is one of their value.
+        for (const { call, read, held } of keyedCalls)
+            if (
+                call.kind === "call" &&
+                !held.unknown &&
+                held.values.every(
+                    (each) => isFunction(each) && !takesReceiver(each),
+                )
+            )
+                writable(call).callee = { kind: "value", value: read };
         // `Object.assign(target, ...sources)` reshapes `target` unless every source
         // is a non-spread, non-reshaped literal layout whose own keys (and concrete
         // checked type's keys, with no index signature or top/generic type) are

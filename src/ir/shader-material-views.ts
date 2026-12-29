@@ -155,16 +155,25 @@ function stagesAreVaryingCompatible(
     return true;
 }
 
-/** Whether `fn` calls `Object.defineProperty` / `Object.defineProperties` on `local` (directly or via 1-hop helper). */
-function definesOnView(fn: IrFunction, viewLocal: IrLocal): boolean {
-    let found = false;
-    const checkBlock = (
+/** The calls redefining one view: `Object.defineProperty` and `Object.defineProperties` of it. */
+interface ViewDefinitions {
+    /** Each call, with the function holding it: the view's own, or a helper it is passed to. */
+    readonly calls: ReadonlyMap<IrExpression, IrFunction>;
+    /** The calls passing the view to each helper. */
+    readonly passes: ReadonlyMap<IrFunction, ReadonlySet<IrExpression>>;
+}
+
+/** What redefines `viewLocal` in `fn` and in the helpers it is passed to, up to two calls deep. */
+function viewDefinitions(fn: IrFunction, viewLocal: IrLocal): ViewDefinitions {
+    const calls = new Map<IrExpression, IrFunction>();
+    const passes = new Map<IrFunction, Set<IrExpression>>();
+    const collect = (
         targetFn: IrFunction,
         targetLocal: IrLocal,
         depth: number,
     ): void => {
         walker((expr) => {
-            if (found || expr.kind !== "call") return;
+            if (expr.kind !== "call") return;
             if (
                 expr.callee.kind === "intrinsic" &&
                 (expr.callee.name === "Object.defineProperties" ||
@@ -173,9 +182,8 @@ function definesOnView(fn: IrFunction, viewLocal: IrLocal): boolean {
                 !expr.arguments[0]!.spread
             ) {
                 const target = unview(expr.arguments[0]!.value);
-                if (target.kind === "local" && target.local === targetLocal) {
-                    found = true;
-                }
+                if (target.kind === "local" && target.local === targetLocal)
+                    calls.set(expr, targetFn);
                 return;
             }
             if (depth > 0 && expr.callee.kind === "function") {
@@ -189,24 +197,59 @@ function definesOnView(fn: IrFunction, viewLocal: IrLocal): boolean {
                     if (arg.spread) break;
                     const v = unview(arg.value);
                     if (v.kind === "local" && v.local === targetLocal) {
-                        checkBlock(
-                            callee,
-                            callee.parameters[i]!.local,
-                            depth - 1,
-                        );
+                        let passing = passes.get(callee);
+                        if (!passing) passes.set(callee, (passing = new Set()));
+                        passing.add(expr);
+                        collect(callee, callee.parameters[i]!.local, depth - 1);
                     }
                 }
             }
         }).block(targetFn.body);
     };
-    checkBlock(fn, viewLocal, 2);
-    return found;
+    collect(fn, viewLocal, 2);
+    return { calls, passes };
+}
+
+/**
+ * The definitions on the views of `derived`, which their derived programs hold
+ * (`ShaderViewDerivation`). A helper another object reaches keeps its own.
+ */
+function heldDefinitions(
+    state: ReachState,
+    derived: readonly ViewDerivingCandidate[],
+): IrExpression[] {
+    const passes = new Map<IrFunction, Set<IrExpression>>();
+    for (const { definitions } of derived)
+        for (const [helper, sites] of definitions.passes) {
+            const all = passes.get(helper) ?? new Set();
+            for (const site of sites) all.add(site);
+            passes.set(helper, all);
+        }
+    const viewFunctions = new Set(derived.map(({ fn }) => fn));
+    const viewsOnly = (fn: IrFunction, seen: Set<IrFunction>): boolean =>
+        viewFunctions.has(fn) ||
+        seen.has(fn) ||
+        ((!state.referenced.has(fn) || state.calledDirectly.has(fn)) &&
+            (state.callSites.get(fn) ?? []).every((site) => {
+                const caller = findEnclosingFunction(state, site);
+                return (
+                    passes.get(fn)?.has(site) &&
+                    caller !== undefined &&
+                    viewsOnly(caller, new Set(seen).add(fn))
+                );
+            }));
+    return derived.flatMap(({ definitions }) =>
+        [...definitions.calls]
+            .filter(([, holder]) => viewsOnly(holder, new Set()))
+            .map(([call]) => call),
+    );
 }
 
 interface ViewDerivingCandidate {
     readonly fn: IrFunction;
     readonly viewLocal: IrLocal;
     readonly sourceParamIndex: number;
+    readonly definitions: ViewDefinitions;
 }
 
 function findViewDerivingFunctions(state: ReachState): ViewDerivingCandidate[] {
@@ -234,7 +277,8 @@ function findViewDerivingFunctions(state: ReachState): ViewDerivingCandidate[] {
             }
         }).block(fn.body);
         if (!viewLocal || sourceParamIndex < 0) continue;
-        if (!definesOnView(fn, viewLocal)) continue;
+        const definitions = viewDefinitions(fn, viewLocal);
+        if (definitions.calls.size === 0) continue;
         // Must return `viewLocal` in at least one return statement.
         let returnsView = false;
         walker(
@@ -248,7 +292,7 @@ function findViewDerivingFunctions(state: ReachState): ViewDerivingCandidate[] {
             },
         ).block(fn.body);
         if (!returnsView) continue;
-        candidates.push({ fn, viewLocal, sourceParamIndex });
+        candidates.push({ fn, viewLocal, sourceParamIndex, definitions });
     }
     return candidates;
 }
@@ -1599,17 +1643,56 @@ function ownDescriptorValue(
     return { present: true, value: undefined };
 }
 
+/** The properties of a view its derived program is made of. */
+const viewProgramKeys: ReadonlySet<string> = new Set([
+    "vertexSource",
+    "fragmentSource",
+    "attributes",
+    "uniformDecls",
+    "samplerDecls",
+    "storageBufferDecls",
+    "depthOnlyFragment",
+    "blend",
+    "transmissive",
+    "needAlphaBlending",
+    "needAlphaTesting",
+    "backFaceCulling",
+    "depthWrite",
+]);
+
+/**
+ * The properties of a view its native record holds of itself: its slots, laid
+ * out for its program (`bind_shader_view_slots`), its revisions and the
+ * pipeline state the pin caches on a material.
+ */
+const viewStateKeys: ReadonlySet<string> = new Set([
+    "_uniformValues",
+    "_textureSlots",
+    "_storageBufferSlots",
+    "_uniformVersion",
+    "_resourceVersion",
+    "_uboVersion",
+    "_shaderDevice",
+    "_shaderBindings",
+    "_shaderCustomUbo",
+    "_shaderCustomSpec",
+    "_shaderCustomData",
+    "_shaderCustomVersion",
+]);
+
 /**
  * Converts a derived view object's own properties over `base` into
- * `SceneShaderProgramOptions`; undefined where the view changes nothing or
- * its stages do not lower. `lowers` holds that answer per serialized options,
- * for the pass: the combinations of one view repeat the same options.
+ * `SceneShaderProgramOptions`; "unchanged" where the view changes none of
+ * them. Throws where the view defines a property of neither, or its stages do
+ * not lower: `lowers` holds that answer per
+ * serialized options, for the pass, the combinations of one view repeating
+ * the same options.
  */
 function buildDerivedProgramOptions(
     base: CompiledShaderProgram,
     view: object,
     lowers: Map<string, boolean>,
-): { options: SceneShaderProgramOptions; transmissive: boolean } | undefined {
+): { options: SceneShaderProgramOptions; transmissive: boolean } | "unchanged" {
     const ownVertex = ownDescriptorValue(view, "vertexSource");
     const ownFragment = ownDescriptorValue(view, "fragmentSource");
     const ownAttributes = ownDescriptorValue(view, "attributes");
@@ -1624,23 +1707,11 @@ function buildDerivedProgramOptions(
     const ownBackFaceCulling = ownDescriptorValue(view, "backFaceCulling");
     const ownDepthWrite = ownDescriptorValue(view, "depthWrite");
 
-    if (
-        !ownVertex.present &&
-        !ownFragment.present &&
-        !ownAttributes.present &&
-        !ownUniformDecls.present &&
-        !ownSamplerDecls.present &&
-        !ownStorageDecls.present &&
-        !ownDepthOnly.present &&
-        !ownBlend.present &&
-        !ownTransmissive.present &&
-        !ownNeedAlphaBlending.present &&
-        !ownNeedAlphaTesting.present &&
-        !ownBackFaceCulling.present &&
-        !ownDepthWrite.present
-    ) {
-        return undefined;
-    }
+    const own = Object.getOwnPropertyNames(view);
+    for (const key of own)
+        if (!viewProgramKeys.has(key) && !viewStateKeys.has(key))
+            throw new Error(`A view's program holds no property '${key}'.`);
+    if (!own.some((key) => viewProgramKeys.has(key))) return "unchanged";
 
     const vertexSource =
         ownVertex.present && typeof ownVertex.value === "string"
@@ -1651,9 +1722,8 @@ function buildDerivedProgramOptions(
             ? ownFragment.value
             : base.fragmentSource;
 
-    if (!stagesAreVaryingCompatible(vertexSource, fragmentSource)) {
-        return undefined;
-    }
+    if (!stagesAreVaryingCompatible(vertexSource, fragmentSource))
+        throw new Error("The view's stages do not share their varyings.");
 
     const attributes =
         ownAttributes.present && Array.isArray(ownAttributes.value)
@@ -1894,7 +1964,8 @@ function buildDerivedProgramOptions(
         }
         lowers.set(key, valid);
     }
-    return valid ? { options, transmissive } : undefined;
+    if (!valid) throw new Error("The view's stages do not lower.");
+    return { options, transmissive };
 }
 
 /** Extracts any own uniform values added to `view._uniformValues` that vary with `runtimeParamLocal`. */
@@ -2038,6 +2109,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
     );
     const sourceFiles = state.compilerProgram.getSourceFiles();
 
+    const derived: ViewDerivingCandidate[] = [];
     for (const candidate of candidates) {
         const { fn, viewLocal, sourceParamIndex } = candidate;
         const referencedWeakMaps = findReferencedWeakMapDecls(fn, weakMaps);
@@ -2208,10 +2280,19 @@ export function lowerShaderMaterialViews(state: ReachState): void {
             readonly fingerprint: string;
         }
 
+        type FollowedView =
+            /** A view that defines nothing its program reads. */
+            | { readonly kind: "unchanged" }
+            | { readonly kind: "derived"; readonly outcome: EvaluatedOutcome };
         type EvaluatedViewResult =
             | { readonly kind: "no-view" }
-            | { readonly kind: "unmodified" }
-            | { readonly kind: "derived"; readonly outcome: EvaluatedOutcome };
+            /** A view whose definitions generation cannot derive a program from. */
+            | { readonly kind: "unfollowed" }
+            | FollowedView;
+        const followed = (
+            result: EvaluatedViewResult | undefined,
+        ): result is FollowedView =>
+            result?.kind === "unchanged" || result?.kind === "derived";
 
         const sameEvaluatedViewResult = (
             a: EvaluatedViewResult,
@@ -2236,12 +2317,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                 weakMapEntries,
             );
             if (!run1) return { kind: "no-view" };
-            let derived:
-                | {
-                      options: SceneShaderProgramOptions;
-                      transmissive: boolean;
-                  }
-                | undefined;
+            let derived: ReturnType<typeof buildDerivedProgramOptions>;
             try {
                 derived = buildDerivedProgramOptions(
                     run1.base,
@@ -2249,9 +2325,9 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                     derivedOptionsLower,
                 );
             } catch {
-                return { kind: "unmodified" };
+                return { kind: "unfollowed" };
             }
-            if (!derived) return { kind: "unmodified" };
+            if (derived === "unchanged") return { kind: "unchanged" };
 
             const baseUniformNames = new Set(
                 run1.base.uniforms.map((s) =>
@@ -2307,9 +2383,18 @@ export function lowerShaderMaterialViews(state: ReachState): void {
 
         const registerOutcome = (
             baseId: number,
-            outcome: EvaluatedOutcome,
+            result: FollowedView,
             guards: ShaderViewDerivationEntry["discreteGuards"],
         ): void => {
+            if (result.kind === "unchanged") {
+                entries.push({
+                    sourceVariantId: baseId,
+                    discreteGuards: guards,
+                    runtimeUniforms: [],
+                });
+                return;
+            }
+            const { outcome } = result;
             let reached: { name: string; id: number };
             try {
                 reached = reachSceneShaderProgram(
@@ -2329,10 +2414,19 @@ export function lowerShaderMaterialViews(state: ReachState): void {
             } catch {
                 return;
             }
+            // A view the program sets to cover is named by its source's program.
+            if (
+                state.sceneManifest.coversShaderProgram(
+                    basePrograms[baseId]!.name,
+                )
+            )
+                state.sceneManifest.coverShaderPrograms([reached.name]);
             entries.push({
                 sourceVariantId: baseId,
-                derivedVariantId: reached.id,
-                transmissive: outcome.derived.transmissive,
+                derived: {
+                    variantId: reached.id,
+                    transmissive: outcome.derived.transmissive,
+                },
                 discreteGuards: guards,
                 runtimeUniforms: outcome.runtimeUniforms,
             });
@@ -2368,8 +2462,8 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                         combo,
                         emptyWeakMapEntries,
                     );
-                    if (evaluated.kind === "derived") {
-                        registerOutcome(baseId, evaluated.outcome, baseGuards);
+                    if (followed(evaluated)) {
+                        registerOutcome(baseId, evaluated, baseGuards);
                     }
                     continue;
                 }
@@ -2458,7 +2552,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                     // and presence state; do not emit a guessed case.
                     continue;
                 }
-                if (!maskOutcomes.some((m) => m.kind === "derived")) {
+                if (!maskOutcomes.some(followed)) {
                     continue;
                 }
 
@@ -2477,14 +2571,14 @@ export function lowerShaderMaterialViews(state: ReachState): void {
 
                 interface GuardBucket {
                     readonly bits: readonly boolean[];
-                    readonly outcome: EvaluatedOutcome;
+                    readonly result: FollowedView;
                 }
 
                 const partitionByGuards = (
                     guardIndices: readonly number[],
                 ): GuardBucket[] | undefined => {
                     const bucketCount = 1 << guardIndices.length;
-                    const derivedBuckets: GuardBucket[] = [];
+                    const buckets: GuardBucket[] = [];
                     // Emit all-true combinations before false combinations so single-guard
                     // chains spell `if (local == true) ... else if (local == false) ...`.
                     for (let assign = bucketCount - 1; assign >= 0; assign--) {
@@ -2515,7 +2609,7 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                                 return undefined;
                             }
                         }
-                        if (bucketOutcome?.kind === "derived") {
+                        if (followed(bucketOutcome)) {
                             const bits: boolean[] = [];
                             for (let g = 0; g < guardIndices.length; g++) {
                                 bits.push(
@@ -2525,13 +2619,13 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                                         0,
                                 );
                             }
-                            derivedBuckets.push({
+                            buckets.push({
                                 bits,
-                                outcome: bucketOutcome.outcome,
+                                result: bucketOutcome,
                             });
                         }
                     }
-                    return derivedBuckets;
+                    return buckets;
                 };
 
                 const guardableIndices: number[] = [];
@@ -2598,23 +2692,27 @@ export function lowerShaderMaterialViews(state: ReachState): void {
                                 value: bucket.bits[g]!,
                             })),
                         ];
-                    registerOutcome(baseId, bucket.outcome, guards);
+                    registerOutcome(baseId, bucket.result, guards);
                 }
             }
         }
 
-        if (entries.length > 0) {
-            const derivation: ShaderViewDerivation = {
-                viewLocal,
-                entries,
-            };
-            state.shaderViewDerivations.set(fn, derivation);
+        if (entries.some((entry) => entry.derived)) {
+            state.shaderViewDerivations.set(fn, { viewLocal, entries });
+            derived.push(candidate);
         }
     }
+    for (const definition of heldDefinitions(state, derived))
+        state.heldViewDefinitions.add(definition);
 }
 
-/** Emits C++ statements deriving `view` before `return` in a view-deriving function. */
+/**
+ * Emits C++ statements deriving `view` before `return` in the view-deriving
+ * function `maker`: a source material whose view generation did not follow
+ * refuses.
+ */
 export function spellShaderViewDerivationCpp(
+    maker: string,
     derivation: ShaderViewDerivation,
     engineCpp: string,
     viewCpp: string,
@@ -2658,6 +2756,7 @@ export function spellShaderViewDerivationCpp(
     const lines: string[] = [];
     lines.push(
         `{ const std::uint32_t bbl_view_src = bbl::shader_material_view_variant(${engineCpp}, ${viewCpp});`,
+        "bool bbl_view_followed = false;",
     );
     for (const groups of chains.values()) {
         let firstGroup = true;
@@ -2691,7 +2790,7 @@ export function spellShaderViewDerivationCpp(
                     })
                     .join(" ");
                 lines.push(
-                    `case ${c.sourceVariantId}u: bbl::derive_shader_material_view(${engineCpp}, ${viewCpp}, ${c.derivedVariantId}u, ${c.transmissive ? "true" : "false"});${extraUniforms ? ` ${extraUniforms}` : ""} break;`,
+                    `case ${c.sourceVariantId}u:${c.derived ? ` bbl::derive_shader_material_view(${engineCpp}, ${viewCpp}, ${c.derived.variantId}u, ${c.derived.transmissive});` : ""}${extraUniforms ? ` ${extraUniforms}` : ""} bbl_view_followed = true; break;`,
                 );
             }
             lines.push("default: break; }");
@@ -2699,6 +2798,9 @@ export function spellShaderViewDerivationCpp(
             firstGroup = false;
         }
     }
-    lines.push("}");
+    lines.push(
+        `if (!bbl_view_followed) bbl::refuse_shader_material_view(${engineCpp}, ${viewCpp}, ${stringLiteral(maker)});`,
+        "}",
+    );
     return lines;
 }

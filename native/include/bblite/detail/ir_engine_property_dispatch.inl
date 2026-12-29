@@ -214,6 +214,69 @@ BBLITE_IR_ENGINE_INLINE bool thin_instance_pool_set(ThinInstancePoolData& pool,
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
+gpu_object_get(const GpuHandle& gpu, std::string_view key) {
+    if (key == "label")
+        return Value(gpu->label);
+    if (!gpu->buffer_capacity())
+        return std::nullopt;
+    if (key == "size")
+        return Value(gpu->size);
+    if (key == "usage")
+        return Value(static_cast<double>(gpu->usage));
+    if (key == "mapState") {
+        const auto* mapping = dynamic_cast<const GpuBufferMapping*>(gpu.get());
+        return Value(mapping ? mapping->map_state() : std::string("unmapped"));
+    }
+    if (key == "destroy") {
+        return native_function(std::tuple{gpu}, [](auto& held, Args) -> Value {
+            const GpuHandle& self = std::get<0>(held);
+            self->destroy();
+            return Value();
+        });
+    }
+    if (key == "unmap") {
+        return native_function(std::tuple{gpu}, [](auto& held, Args) -> Value {
+            const GpuHandle& self = std::get<0>(held);
+            if (auto* mapping = dynamic_cast<GpuBufferMapping*>(self.get()))
+                mapping->unmap();
+            return Value();
+        });
+    }
+    if (key == "getMappedRange") {
+        return native_function(std::tuple{gpu}, [](auto& held, Args args) -> Value {
+            const GpuHandle& self = std::get<0>(held);
+            return array_buffer_value(gpu_buffer_mapping(self).get_mapped_range(
+                present_number(args, 0), present_number(args, 1)));
+        });
+    }
+    if (key == "mapAsync") {
+        return native_function(std::tuple{gpu}, [](auto& held, Args args) -> Value {
+            const GpuHandle& self = std::get<0>(held);
+            try {
+                return promise_void(gpu_buffer_mapping(self).map_async(
+                    to_number(argument(args, 0)), present_number(args, 1), present_number(args, 2)));
+            } catch (...) {
+                return promise_reject(caught(std::current_exception()));
+            }
+        });
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool gpu_buffer_has(std::string_view key) {
+    static constexpr std::array<std::string_view, 7> kKeys{{"size", "usage", "mapState", "destroy", "unmap", "getMappedRange", "mapAsync"}};
+    for (const std::string_view candidate : kKeys)
+        if (key == candidate)
+            return true;
+    return false;
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool gpu_object_has(const GpuHandle& gpu,
+                                                          std::string_view key) {
+    return key == "label" || (gpu->buffer_capacity() && gpu_buffer_has(key));
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 picking_info_get(const PickingInfo& picking, std::string_view key) {
     const auto vec3_opt = [](const std::optional<std::array<double, 3>>& v) -> Value {
         if (!v)

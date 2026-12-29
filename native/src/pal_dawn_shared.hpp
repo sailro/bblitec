@@ -93,13 +93,13 @@
 
 namespace bbl::pal {
 
-// Translate shared scene and UI blend tuples; the operation is always add.
+// Translate shared scene and UI blend states.
 inline WGPUBlendState blend_state_from(const BlendFactors& factors) {
     WGPUBlendState blend{};
-    blend.color.operation = WGPUBlendOperation_Add;
+    blend.color.operation = dawn_blend_operation(factors.color_operation);
     blend.color.srcFactor = dawn_blend_factor(factors.src_color);
     blend.color.dstFactor = dawn_blend_factor(factors.dst_color);
-    blend.alpha.operation = WGPUBlendOperation_Add;
+    blend.alpha.operation = dawn_blend_operation(factors.alpha_operation);
     blend.alpha.srcFactor = dawn_blend_factor(factors.src_alpha);
     blend.alpha.dstFactor = dawn_blend_factor(factors.dst_alpha);
     return blend;

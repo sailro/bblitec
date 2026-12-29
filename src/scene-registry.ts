@@ -1301,6 +1301,31 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        // Views redefining their ShaderMaterial's stages, uniforms and blend,
+        // and the size of an instanced mesh's GPU buffer read back.
+        id: "regression-material-view",
+        name: "Regression - Material View",
+        source: "examples/regression-material-view.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Material View",
+        buildDirectory: "native/build-regression-material-view-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-material-view/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-material-view",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+            // The pool's buffer exists once a frame uploaded it.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "2",
+            },
+        },
+    },
+    {
         id: "regression-no-camera-floating-origin",
         name: "Regression - No Camera Floating Origin",
         source: "examples/regression-no-camera-floating-origin.ts",

@@ -1168,6 +1168,7 @@ export function returnStatement(
                 );
                 prefix.push(
                     ...spellShaderViewDerivationCpp(
+                        scope.function.name,
                         derivation,
                         engineCpp,
                         viewCpp,

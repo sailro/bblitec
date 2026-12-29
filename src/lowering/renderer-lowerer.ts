@@ -21,7 +21,7 @@ import {
     lowerThinInstanceBindingCreation,
     lowerThinInstanceBindingUpdate,
 } from "./thin-instance-binding-update.js";
-import { nativeBlendFactor } from "./pinned-blend-table.js";
+import { blendStateCpp } from "../compiler/blend-state.js";
 import { doubleLiteral as dvalue, stringLiteral } from "../cpp-literals.js";
 import { RendererFidelityManifest } from "../fidelity.js";
 import type {
@@ -729,13 +729,7 @@ export class RendererLowerer {
         LoweredShaderProgram
     >();
 
-    public constructor(
-        private readonly context: LoweringContext,
-        private readonly shaderMaterials: {
-            /** The scene reaches `setAlphaToCoverage` on a shader material (`material:shader-alpha-to-coverage`). */
-            readonly alphaToCoverage?: boolean;
-        } = {},
-    ) {}
+    public constructor(private readonly context: LoweringContext) {}
 
     /** A program's native stages and its discard-free specialization. */
     private loweredProgram(
@@ -746,7 +740,7 @@ export class RendererLowerer {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
                 source.blend,
-                this.shaderMaterials.alphaToCoverage ?? false,
+                source.alphaToCoverage ?? false,
             );
             lowered = {
                 program,
@@ -1345,7 +1339,7 @@ export class RendererLowerer {
         ${info.runtimeInstanceLayoutCheck},
         ${info.alphaBlending},
         ${info.additiveBlending},
-        ${info.blend ? `BlendFactors{${info.blend.map((factor) => `BlendFactor::${nativeBlendFactor(factor)}`).join(", ")}}` : "std::nullopt"},
+        ${info.blend ? blendStateCpp(info.blend) : "std::nullopt"},
         ${info.alphaTesting},
         ${info.backFaceCulling},
         ${info.depthWrite},

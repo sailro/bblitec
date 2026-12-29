@@ -19783,12 +19783,14 @@ void main();
         { fileName: "shader-blend-bundle-and-callsite-options.ts" },
     );
     assert.ok(manifest.customShaderPrograms.length >= 2);
-    assert.deepEqual(manifest.customShaderPrograms[0]?.blend, [
-        "src-alpha",
-        "one-minus-src-alpha",
-        "zero",
-        "zero",
-    ]);
+    assert.deepEqual(manifest.customShaderPrograms[0]?.blend, {
+        color: {
+            operation: "add",
+            srcFactor: "src-alpha",
+            dstFactor: "one-minus-src-alpha",
+        },
+        alpha: { operation: "add", srcFactor: "zero", dstFactor: "zero" },
+    });
     assert.match(cpp, /bbl::create_shader_material\(/);
 });
 
@@ -20004,6 +20006,85 @@ void main();
         manifest.features.includes("material:shader-declaration-lists"),
         "reading samplerDecls/uniformDecls activates material:shader-declaration-lists",
     );
+});
+
+/** A program whose `captureView` makes `definitions` on a shader material's view. */
+function capturedViews(definitions: string, more = ""): string {
+    return `import { createEngine, createMaterialView, createSceneContext, createShaderMaterial, registerScene, startEngine, type ShaderMaterial } from "babylon-lite";
+function redefine(target: object, key: string, value: unknown): void {
+    Object.defineProperty(target, key, { value, configurable: true });
+}
+function captureView(source: ShaderMaterial): ShaderMaterial {
+    const view = createMaterialView(source, { features: 0 }) as ShaderMaterial;
+    ${definitions}
+    return view;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    const water = createShaderMaterial({
+        vertexSource: \`struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn mainVertex(@location(0) position: vec3<f32>) -> Out {
+    var out: Out;
+    out.pos = scene.viewProjection * vec4<f32>(position, 1.0);
+    return out;
+}\`,
+        fragmentSource: \`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }\`,
+        attributes: ["position"],
+        uniforms: [],
+    });
+    const view = captureView(water);
+    ${more}
+    console.log(view.name);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`;
+}
+
+test("a ShaderMaterial view's program holds the definitions made on it", () => {
+    const greatest =
+        'redefine(view, "blend", { color: { srcFactor: "one", dstFactor: "one" }, alpha: { operation: "max", srcFactor: "one", dstFactor: "one" } });';
+    const { cpp, manifest } = compileIrSource(capturedViews(greatest), {
+        fileName: "shader-material-view-blend.ts",
+    });
+    assert.deepEqual(
+        manifest.customShaderPrograms.map(({ blend }) => blend),
+        [
+            undefined,
+            {
+                color: { operation: "add", srcFactor: "one", dstFactor: "one" },
+                alpha: { operation: "max", srcFactor: "one", dstFactor: "one" },
+            },
+        ],
+    );
+    assert.match(cpp, /bbl::ir::held_definition\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::object_define_property\(/);
+    // A source material generation did not follow refuses by its maker's name.
+    assert.match(
+        cpp,
+        /if \(!bbl_view_followed\) bbl::refuse_shader_material_view\([^;]*"captureView"\);/,
+    );
+
+    // A property no derived program holds: the view keeps its definitions, which refuse.
+    const unknown = compileIrSource(
+        capturedViews(`${greatest} redefine(view, "depthBias", 4);`),
+        { fileName: "shader-material-view-unknown-property.ts" },
+    );
+    assert.doesNotMatch(unknown.cpp, /bbl::derive_shader_material_view\(/);
+    assert.match(unknown.cpp, /bbl::ir::object_define_property\(/);
+
+    // The helper defines a property on another object too: it keeps its definition.
+    const shared = compileIrSource(
+        capturedViews(
+            greatest,
+            'const own: Record<string, unknown> = {}; redefine(own, "label", "water"); console.log(Object.keys(own).length);',
+        ),
+        { fileName: "shader-material-view-shared-helper.ts" },
+    );
+    assert.doesNotMatch(shared.cpp, /bbl::ir::held_definition\(/);
+    assert.match(shared.cpp, /bbl::derive_shader_material_view\(/);
 });
 
 test("derives WeakMap-registered ShaderMaterial views across multi-hop helpers, runtime uniforms, getters, and depthOnlyFragment", () => {

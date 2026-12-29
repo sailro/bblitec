@@ -5,6 +5,7 @@
  * `closedGenerationValue`, emission's top-level constants). Each answers for
  * values alone; reading them from expressions is its caller's.
  */
+import ts from "typescript";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
 import {
     foldNumberFormat,
@@ -28,6 +29,36 @@ export type GenerationValue =
 export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
 
 type Folded = GenerationValue | typeof UNKNOWN_AT_GENERATION;
+
+/** The literal of the source that makes each array or object generation knows. */
+const makers = new WeakMap<object, ts.Node>();
+
+/** An array or object generation knows, the literal `node` making it. */
+export function madeBy<T extends object>(node: ts.Node, value: T): T {
+    if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node))
+        makers.set(value, node);
+    return value;
+}
+
+/**
+ * Whether two arrays or objects generation knows are one: two literals never
+ * make the same, and one makes a single object where the program runs it once.
+ * Undefined where no value says.
+ */
+function sameObject(left: object, right: object): boolean | undefined {
+    const maker = makers.get(left);
+    const other = makers.get(right);
+    if (!maker || !other) return undefined;
+    if (maker !== other) return false;
+    const repeated = ts.findAncestor(
+        maker,
+        (node) =>
+            ts.isFunctionLike(node) ||
+            ts.isClassLike(node) ||
+            ts.isIterationStatement(node, false),
+    );
+    return repeated ? undefined : true;
+}
 
 /** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
 export function generationTruthy(value: GenerationValue): boolean {
@@ -68,9 +99,9 @@ export function foldUnary(
 
 /**
  * A binary operator over two values generation knows: a concatenation with a
- * string, a strict comparison of primitives, a loose one of two of one type
- * or with `null` or `undefined`, and the arithmetic, bitwise and relational
- * operators of numbers.
+ * string, a strict comparison (`sameObject` for two objects), a loose one of
+ * two primitives of one type or with `null` or `undefined`, and the
+ * arithmetic, bitwise and relational operators of numbers.
  */
 export function foldBinary(
     operator: (IrExpression & { kind: "binary" })["operator"],
@@ -91,13 +122,18 @@ export function foldBinary(
     switch (operator) {
         case "===":
         case "!==":
-            // Two objects are equal where they are one, which no value says.
-            return typeof left === "object" &&
+            if (
+                typeof left === "object" &&
                 left !== null &&
                 typeof right === "object" &&
                 right !== null
-                ? UNKNOWN_AT_GENERATION
-                : (left === right) === (operator === "===");
+            ) {
+                const same = sameObject(left, right);
+                return same === undefined
+                    ? UNKNOWN_AT_GENERATION
+                    : same === (operator === "===");
+            }
+            return (left === right) === (operator === "===");
         case "==":
         case "!=":
             if (nullish(left) || nullish(right))

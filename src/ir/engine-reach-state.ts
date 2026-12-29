@@ -148,8 +148,11 @@ export interface ShaderViewRuntimeUniform {
 /** One `(sourceVariant, discreteParams) -> derivedVariant` arm of a `ShaderMaterial` view derivation. */
 export interface ShaderViewDerivationEntry {
     readonly sourceVariantId: number;
-    readonly derivedVariantId: number;
-    readonly transmissive: boolean;
+    /** The view's own program; absent where it defines nothing its source's program does not hold. */
+    readonly derived?: {
+        readonly variantId: number;
+        readonly transmissive: boolean;
+    };
     readonly discreteGuards: readonly {
         readonly paramIndex: number;
         readonly local: IrLocal;
@@ -261,6 +264,8 @@ export interface EngineReach {
         IrFunction,
         ShaderViewDerivation
     >;
+    /** The definitions on those views their derived programs hold: emission evaluates only their arguments. */
+    readonly heldViewDefinitions: ReadonlySet<IrExpression>;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
     readonly jsRandomReached: boolean;
     /** The program's adaptations for its ordered features. */
@@ -1900,6 +1905,7 @@ export class ReachState {
     readonly materialExprVariants: Map<IrExpression, Set<string>>;
     /** Derived `ShaderMaterial` view dispatch tables populated by `lowerShaderMaterialViews`. */
     readonly shaderViewDerivations: Map<IrFunction, ShaderViewDerivation>;
+    readonly heldViewDefinitions: Set<IrExpression>;
     /** What each set site stored, under the key generation knew, on every walk that reached it. */
     readonly mapSetValues: Map<
         IrExpression,
@@ -2306,6 +2312,7 @@ export class ReachState {
             IrFunction,
             ShaderViewDerivation
         >();
+        this.heldViewDefinitions = new Set<IrExpression>();
         this.mapSetValues = new Map<
             IrExpression,
             {

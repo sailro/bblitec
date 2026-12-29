@@ -1,5 +1,6 @@
 #include <bblite/ir_engine.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/runtime.hpp>
 
 #include <algorithm>
@@ -232,6 +233,56 @@ void check_engine_and_light(StoredEngine& engine) {
            std::string::npos);
 }
 
+/** A buffer an offscreen device made. */
+struct Buffer final : pal::StorageBufferAllocation {
+    bool destroyed = false;
+    std::optional<std::size_t> buffer_capacity() const override { return gpu_size(size); }
+    void destroy() override { destroyed = true; }
+    void write_buffer_bytes(std::size_t, std::span<const std::uint8_t>) override {}
+};
+struct Device final : pal::OffscreenDevice {
+    std::shared_ptr<pal::StorageBufferAllocation>
+    create_storage_buffer(const pal::StorageBufferDescriptor&,
+                          std::optional<std::span<const std::uint8_t>>) override {
+        return std::make_shared<Buffer>();
+    }
+};
+struct Texture final : GpuObject {};
+
+/** An instanced mesh's uploaded buffers are `GPUBuffer`s: a program sums their `size`. */
+void check_instance_buffers(Engine& engine) {
+    MeshRecord mesh;
+    mesh.thin_instances = std::make_shared<ThinInstancePoolData>();
+    ThinInstancePoolData& pool = *mesh.thin_instances;
+    engine.meshes.push_back(std::move(mesh));
+    const Value instances =
+        read(box_engine(MeshHandle{static_cast<std::uint32_t>(engine.meshes.size() - 1)}),
+             "thinInstances");
+    assert(read(instances, "_gpuBuffer").is<Null>());
+
+    Device device;
+    pool.gpu_buffer = device.create_buffer({std::string("matrices"), 640.0, 40.0});
+    pool.color_gpu_buffer = device.create_buffer({{}, 160.0, 40.0});
+    const Value buffer = read(instances, "_gpuBuffer");
+    assert(buffer == read(instances, "_gpuBuffer"));
+    assert(!(buffer == read(instances, "_colorGpuBuffer")));
+    assert(to_number(read(buffer, "size")) == 640.0);
+    assert(to_number(read(read(instances, "_colorGpuBuffer"), "size")) == 160.0);
+    assert(to_number(read(buffer, "usage")) == 40.0);
+    assert(to_string(read(buffer, "label")) == "matrices");
+    assert(to_string(read(buffer, "mapState")) == "unmapped");
+    assert(has(buffer, "size") && has(buffer, "mapAsync") && !has(buffer, "width"));
+    static_cast<void>(call(read(buffer, "unmap"), buffer, {}));
+    static_cast<void>(call(read(buffer, "destroy"), buffer, {}));
+    assert(static_cast<const Buffer&>(*pool.gpu_buffer).destroyed);
+    assert(to_number(read(buffer, "size")) == 640.0);
+
+    // Another GPU object has no `size`.
+    const Value texture = box_engine(GpuHandle(std::make_shared<Texture>()));
+    assert(to_string(read(texture, "label")).empty() && !has(texture, "size"));
+    refuses_read(texture, "size");
+}
+
 /** `mesh.material = { ...mesh.material, <key>: value }`: each property is stored, or refuses. */
 void check_material_object(Engine& engine) {
     MaterialRecord record;
@@ -272,5 +323,6 @@ int main() {
     check_light_kinds(*engine);
     check_task(*engine);
     check_material_object(*engine);
+    check_instance_buffers(*engine);
     std::cout << "ok\n";
 }

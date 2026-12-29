@@ -6732,6 +6732,44 @@ console.log(counter.n, sub.n);`;
     return expectNodeOutput(t, "entry-shape", cpp, source);
 });
 
+// A number and a method of the names, and a method of the type, of functions
+// that read a `this`: only what the tables hold decides how they are called.
+test("calls a table's functions as values where no method moved may be one", async (t) => {
+    const source = `interface Row { tower: number; name: string }
+interface Lamp { tower: number; glow: number[] }
+const flags: Row[] = [{ tower: 1, name: "a" }];
+const lamps: Lamp[] = [{ tower: 2, glow: [1] }];
+const rows = { flag: () => flags, lamp: () => lamps };
+const kinds = JSON.parse('["flag","lamp"]') as (keyof typeof rows)[];
+class Counter {
+    n = 3;
+    at(k: number): number { return this.n + k; }
+    add(k: number): number { return this.n + k; }
+}
+const counter = new Counter();
+const copy = { n: 100, add: counter.add };
+const spot = { at: 4 };
+class Timer {
+    ticks = 0;
+    tick(): void { this.ticks++; }
+}
+const timer = new Timer();
+const shared = { ticks: 5, tick: timer.tick };
+shared.tick();
+const heard: ((lane: string) => void)[] = [(lane) => console.log(lane)];
+const steps: Partial<Record<string, (by: number) => number>> = { one: (by) => by, two: (by) => by * 2 };
+let seen = spot.at + counter.at(1) + copy.add(2) + shared.ticks;
+for (const name of ["two", "none"]) seen += steps[name]?.(3) ?? 0.5;
+for (const kind of kinds) if (rows[kind]()[0]?.tower === 2) seen++;
+for (let i = 0; i < heard.length; i++) heard[i]!("lane");
+for (const row of flags) seen += row.name.length;
+for (const lamp of lamps) seen += lamp.glow.length;
+console.log(seen);`;
+    const { cpp } = compileIrSource(source, { fileName: "value-table.ts" });
+    assert.doesNotMatch(cpp, /keyed_method\(/);
+    return expectNodeOutput(t, "value-table", cpp, source);
+});
+
 test("runs a class's method on the object it is copied to, as Node does", async (t) => {
     const source = `class Counter {
     n = 3;

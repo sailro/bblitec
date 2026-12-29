@@ -5302,7 +5302,7 @@ function fragmentHasSideEffects(
 }
 
 /**
- * Strip fragment output channels that a custom additive blend state provably
+ * Strip fragment output channels that a custom blend state provably
  * multiplies by zero and never references through destination factors, so
  * Tint and DXC dead-code-eliminate unreachable lighting, shadow and texture
  * work (and `pruneUnusedVertexOutputs` drops now-unused vertex outputs).
@@ -5315,7 +5315,8 @@ export function stripDeadBlendFragment(
     alphaToCoverage: boolean,
 ): ShaderIrProgram {
     if (!blend) return program;
-    const [srcColor, dstColor, srcAlpha, dstAlpha] = blend;
+    const { srcFactor: srcColor, dstFactor: dstColor } = blend.color;
+    const { srcFactor: srcAlpha, dstFactor: dstAlpha } = blend.alpha;
     const usesSrcColor = (factor: string): boolean =>
         factor === "src" || factor === "one-minus-src";
     const usesSrcAlpha = (factor: string): boolean =>

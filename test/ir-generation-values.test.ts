@@ -217,36 +217,45 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
     for (const [helpers, inner, mark, value] of known)
         assert.equal(shaderMark(helpers, inner, mark), value, helpers + inner);
     // A list pushes grow, read before the material is made and after a branch that throws.
-    const grown = (facade: string): string =>
+    const grown = (material: string): string =>
         `function build(opts: { facade: boolean }) {
     const attributes = ["position"];
     if (opts.facade) attributes.push("normal");
     const own = attributes.slice();
     if (own.length > 9) throw new Error("too many");
-    if (opts.facade) attributes.push("uv");
+    if (opts.facade) attributes.push("tangent", "uv");
+    if (opts.facade) attributes.push("uv2");
     return createShaderMaterial({
         name: "mark",
         vertexSource: "struct VertexOutput{@builtin(position) position:vec4<f32>,};@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}",
         fragmentSource: "@fragment fn mainFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}",
-        attributes: attributes as ("position" | "normal" | "uv")[],
+        attributes: attributes as ("position" | "normal" | "tangent" | "uv" | "uv2")[],
         uniforms: ["worldViewProjection"],
     });
 }
 ${engineProgram(
     `const ball = createSphere(engine, { segments: 8 });
-    ball.material = build({ facade: ${facade} });
+    ball.material = ${material};
     addToScene(scene, ball);`,
     { imports: ["addToScene", "createSphere", "createShaderMaterial"] },
 )}`;
-    const attributes = (facade: string): readonly string[] =>
-        compileIrSource(grown(facade), { fileName: "generation-values.ts" })
-            .manifest.customShaderPrograms[0]!.attributes;
-    assert.deepEqual(attributes("true"), ["position", "normal", "uv"]);
-    assert.deepEqual(attributes("false"), ["position"]);
-    // Whether a push runs is unknown: the list is, too.
+    const attributes = (material: string): readonly (readonly string[])[] =>
+        compileIrSource(grown(material), {
+            fileName: "generation-values.ts",
+        }).manifest.customShaderPrograms.map((each) => each.attributes);
+    const all = ["position", "normal", "tangent", "uv", "uv2"];
+    assert.deepEqual(attributes("build({ facade: true })"), [all]);
+    assert.deepEqual(attributes("build({ facade: false })"), [["position"]]);
+    // Whether a push runs is unknown: the list is, too, and the refusal names the form that is not.
     assert.throws(
-        () => attributes("performance.now() > 0"),
-        /attributes is not a value generation knows here/,
+        () => attributes("build({ facade: performance.now() > 0 })"),
+        /attributes is not a value generation knows here\. A list grown under a condition only the run knows is one: create a material for each case, its condition a constant\./,
+    );
+    assert.deepEqual(
+        attributes(
+            "performance.now() > 0 ? build({ facade: true }) : build({ facade: false })",
+        ),
+        [all, ["position"]],
     );
     // A builder's record holds a function that uses a registry the program fills: only reading it is refused.
     const registry = `const members = new Map<string, { count: number }>();
@@ -587,6 +596,29 @@ test("a large program keeps what generation knows of the literals it never chang
                 crowded(400),
                 "const defs: Row = { id: 4, tint: [1] }; kept(noted(defs));",
                 "defs.id.toFixed(1)",
+            ),
+        UNKNOWN_SOURCE,
+    );
+});
+
+test("two objects generation knows are one where the same literal makes them", () => {
+    const lanes = `interface Lane { readonly key: string }
+const FIRST: Lane = Object.freeze({ key: "1" });
+const SECOND: Lane = Object.freeze({ key: "2" });
+const suffix = (lane: Lane): string => lane === FIRST ? "0.5" : lane.key + ".0";
+`;
+    for (const [lane, mark] of [
+        ["FIRST", "0.5"],
+        ["SECOND", "2.0"],
+    ] as const)
+        assert.equal(shaderMark(lanes, "", `suffix(${lane})`), mark);
+    // A literal a function runs again makes another object, of the same value.
+    assert.throws(
+        () =>
+            shaderMark(
+                "const lane = (): { readonly key: string } => ({ key: 'first' });",
+                "const one = lane(); const other = lane();",
+                "one === other ? '1.0' : '2.0'",
             ),
         UNKNOWN_SOURCE,
     );

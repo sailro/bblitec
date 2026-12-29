@@ -1061,6 +1061,7 @@ function reachOnce(
         pickInputs: state.pickInputs,
         keyedStores: state.keyedStores,
         shaderViewDerivations: state.shaderViewDerivations,
+        heldViewDefinitions: state.heldViewDefinitions,
         jsRandomReached: state.jsRandomReached,
         adaptations: (ordered) =>
             compileAdaptations(

@@ -177,6 +177,13 @@ material_base_color_factor_value(const MaterialRecord& rec) {
                        Value(static_cast<double>(f.b)), Value(static_cast<double>(f.a))});
 }
 
+/** A call's optional number: absent where the argument is undefined or missing. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE js::Nullable<double> present_number(Args args,
+                                                                          std::size_t index) {
+    const Value value = argument(args, index);
+    return value.is<Undefined>() ? js::Nullable<double>{} : js::Nullable<double>(to_number(value));
+}
+
 } // namespace bbl::ir::detail
 
 #include <bblite/detail/ir_engine_property_dispatch.inl>
@@ -189,6 +196,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         return live_vec3_get(*lv, key);
     if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_get(**pool, key);
+    if (const auto* gpu = object.get_if<GpuHandle>())
+        return gpu_object_get(*gpu, key);
     if (const auto* tex = object.get_if<StoredTexture>()) {
         if (key == "width")
             return std::visit([](const auto& t) { return Value(static_cast<double>(t.width)); },
@@ -386,6 +395,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                key == "height";
     if (object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_has(key);
+    if (const auto* gpu = object.get_if<GpuHandle>())
+        return gpu_object_has(*gpu, key);
     if (object.get_if<PickingInfo>())
         return picking_info_has(key);
     if (object.get_if<Scene>())

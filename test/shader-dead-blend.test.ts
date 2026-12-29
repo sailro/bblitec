@@ -20,6 +20,21 @@ const fragmentSource = `@fragment fn mainFragment() -> @location(0) vec4<f32> {
     return vec4<f32>(0.25, 0.5, 0.75, 0.625);
 }`;
 
+/** The add equations of each component's source and destination factors. */
+function adding(
+    ...[color, alpha]: readonly [
+        color: readonly [string, string],
+        alpha: readonly [string, string],
+    ]
+): CompiledBlendState {
+    const component = ([srcFactor, dstFactor]: readonly [string, string]) => ({
+        operation: "add",
+        srcFactor,
+        dstFactor,
+    });
+    return { color: component(color), alpha: component(alpha) };
+}
+
 function strippedFragment(
     blend: CompiledBlendState,
     alphaToCoverage: boolean,
@@ -35,7 +50,7 @@ function strippedFragment(
 }
 
 test("drops the alpha a blend ignores, unless alpha-to-coverage reads it", () => {
-    const opaqueColor: CompiledBlendState = ["one", "zero", "zero", "one"];
+    const opaqueColor = adding(["one", "zero"], ["zero", "one"]);
     assert.match(
         strippedFragment(opaqueColor, false),
         /\(bbl_blend_out\)\.rgb, 0\.0\)/,
@@ -46,29 +61,29 @@ test("drops the alpha a blend ignores, unless alpha-to-coverage reads it", () =>
 });
 
 test("keeps the alpha of a covered fragment whose colour and alpha the blend ignores", () => {
-    const nothing: CompiledBlendState = ["zero", "one", "zero", "one"];
+    const nothing = adding(["zero", "one"], ["zero", "one"]);
     assert.doesNotMatch(strippedFragment(nothing, false), /0\.625/);
     const covered = strippedFragment(nothing, true);
     assert.match(covered, /0\.625/);
     assert.match(covered, /\(bbl_blend_out\)\.a/);
 });
 
-/** The native fragment module of a scene whose shader material ignores source alpha. */
-function sceneFragment(t: TestContext, coverage: string): string {
+/** The native fragment modules of a scene whose two shader materials ignore source alpha. */
+function sceneFragments(t: TestContext, coverage: string): readonly string[] {
     const { manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createShaderMaterial, registerScene, setAlphaToCoverage, startEngine, type ShaderMaterial } from "babylon-lite";
 function cover(material: ShaderMaterial): void { setAlphaToCoverage(material, true); }
 const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
-const material = createShaderMaterial({
+const made = (fragmentSource: string): ShaderMaterial => createShaderMaterial({
     vertexSource: \`struct Out { @builtin(position) position: vec4<f32> };
 @vertex fn mainVertex(input: VertexInput) -> Out {
     var o: Out;
     o.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
     return o;
 }\`,
-    fragmentSource: \`${fragmentSource}\`,
+    fragmentSource,
     attributes: ["position"],
     uniforms: ["worldViewProjection"],
     blend: {
@@ -76,10 +91,14 @@ const material = createShaderMaterial({
         alpha: { srcFactor: "zero", dstFactor: "one" },
     },
 });
+const material = made(\`${fragmentSource}\`);
+const other = made(\`${fragmentSource.replace("0.625", "0.875")}\`);
 ${coverage}
-const plane = createPlane(engine, { width: 1, height: 1 });
-plane.material = material;
-addToScene(scene, plane);
+for (const each of [material, other]) {
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = each;
+    addToScene(scene, plane);
+}
 await registerScene(scene);
 await startEngine(engine);
 `,
@@ -87,23 +106,35 @@ await startEngine(engine);
     );
     const out = mkdtempSync(join(tmpdir(), "bblite-covered-shader-"));
     t.after(() => rmSync(out, { recursive: true, force: true }));
-    const [program] = manifest.customShaderPrograms;
-    assert.ok(program);
+    assert.equal(manifest.customShaderPrograms.length, 2);
     emitUpstreamGenerated(out, manifest.features, {
         ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
         shaderPrograms: manifest.customShaderPrograms,
     });
-    return readFileSync(
-        join(out, "upstream", "shaders", `${program.name}.frag.native.wgsl`),
-        "utf8",
+    return manifest.customShaderPrograms.map(({ name }) =>
+        readFileSync(
+            join(out, "upstream", "shaders", `${name}.frag.native.wgsl`),
+            "utf8",
+        ),
     );
 }
 
-test("a scene that sets alpha-to-coverage on a shader material keeps its alpha", (t) => {
-    assert.match(sceneFragment(t, ""), /\(bbl_blend_out\)\.rgb, 0\.0\)/);
-    for (const coverage of [
-        "setAlphaToCoverage(material, true);",
-        "cover(material);",
-    ])
-        assert.doesNotMatch(sceneFragment(t, coverage), /bbl_blend_out/);
+test("the shader materials a scene sets alpha-to-coverage on keep their alpha, no other", (t) => {
+    const kept = (coverage: string): readonly boolean[] =>
+        sceneFragments(t, coverage).map((fragment) => {
+            const dropped = /\(bbl_blend_out\)\.rgb, 0\.0\)/.test(fragment);
+            assert.equal(/bbl_blend_out/.test(fragment), dropped);
+            return !dropped;
+        });
+    assert.deepEqual(kept(""), [false, false]);
+    assert.deepEqual(kept("setAlphaToCoverage(material, true);"), [
+        true,
+        false,
+    ]);
+    assert.deepEqual(kept("cover(other);"), [false, true]);
+    // Which one it takes is the run's.
+    assert.deepEqual(
+        kept("cover([material, other][Math.random() > 0.5 ? 0 : 1]!);"),
+        [true, true],
+    );
 });

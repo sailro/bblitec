@@ -1643,9 +1643,8 @@ struct CopyTaskOptions {
 };
 
 /**
- * A WebGPU blend factor, as this runtime's own enumerator, and the four a
- * blend state carries. The operation is always add — the pinned descriptors
- * this port reaches never write another one — so a state is its factors.
+ * WebGPU's blend factors and operations, as this runtime's own enumerators,
+ * and a blend state: its components' factors, then their operations.
  * Generated code names these (the post-process alpha modes) and so does every
  * blending pipeline in both backends, which is why they sit with the records
  * rather than in a PAL header.
@@ -1660,11 +1659,21 @@ enum class BlendFactor {
     one_minus_dst_alpha,
 };
 
+enum class BlendOperation {
+    add,
+    subtract,
+    reverse_subtract,
+    min,
+    max,
+};
+
 struct BlendFactors {
     BlendFactor src_color = BlendFactor::one;
     BlendFactor dst_color = BlendFactor::one;
     BlendFactor src_alpha = BlendFactor::one;
     BlendFactor dst_alpha = BlendFactor::one;
+    BlendOperation color_operation = BlendOperation::add;
+    BlendOperation alpha_operation = BlendOperation::add;
 };
 
 enum class PostProcessSampling {
@@ -10706,6 +10715,9 @@ void derive_shader_material_view(Engine& engine, MaterialHandle view, std::uint3
                                  bool transmissive);
 /** The shader variant a shader view draws. */
 std::uint32_t shader_material_view_variant(const Engine& engine, MaterialHandle view);
+/** Refuses the shader view `maker` made: its redefined properties are none generation derived a program from. */
+[[noreturn]] void refuse_shader_material_view(const Engine& engine, MaterialHandle view,
+                                              const char* maker);
 MaterialHandle create_node_no_color_material_view(Engine& engine, MaterialHandle source);
 void mark_material_ubo_dirty(Engine& engine, MaterialHandle material);
 void release_material_view_gpu(Engine& engine, MaterialHandle view);

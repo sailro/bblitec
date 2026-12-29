@@ -98,7 +98,6 @@ struct DawnWebGpuBuffer final : GpuObject,
                                 std::enable_shared_from_this<DawnWebGpuBuffer> {
     std::shared_ptr<DawnWebGpuOwner> owner;
     std::shared_ptr<DawnWebGpuBufferLease> lease;
-    std::uint32_t usage = 0;
     WebGpuBufferMapState mapping;
 
     std::size_t byte_size() const { return gpu_size(size); }
@@ -183,7 +182,6 @@ struct DawnWebGpuSampler final : GpuObject {
 struct DawnWebGpuTexture final : GpuObject {
     std::shared_ptr<DawnWebGpuOwner> owner;
     std::shared_ptr<DawnWebGpuTextureLease> lease;
-    std::uint32_t usage = 0;
     const void* device_identity() const override { return owner->queue; }
     void write_texture_bytes(std::span<const std::uint8_t> bytes,
                              const GpuTextureWriteLayout& layout,

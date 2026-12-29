@@ -23,6 +23,7 @@ import {
     DISPATCH_CUSTOM_EVENTS,
     FORM_NAMED_ITEM,
     GLOBAL_DEFINE_PROPERTY,
+    HELD_VIEW_DEFINITION,
     READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
@@ -8289,6 +8290,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Object.defineProperties",
         dynamicFunction("object_define_properties", 2, 2, "value"),
     ],
+    [HELD_VIEW_DEFINITION, dynamicFunction("held_definition", 2, 3, "value")],
     [
         "Clipboard.prototype.writeText",
         (call, spelling) => {

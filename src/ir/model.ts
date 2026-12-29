@@ -1004,6 +1004,8 @@ export interface IrStorage {
     ): "null" | "undefined" | undefined;
     /** Whether an optional call never runs: nothing gives the field it calls a function, and it evaluates no argument. */
     uncalled(call: IrExpression): boolean;
+    /** Whether no object or function the program makes is where a read finds its value: past the elements a list's literal gives. */
+    findsNothing(read: IrExpression): boolean;
     /** The functions the field a method call names holds. */
     fieldFunctions(call: IrExpression): readonly IrFunction[];
     /** How a native closure is given the `this` it reads; none for a value. */

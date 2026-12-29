@@ -11448,6 +11448,12 @@ inline Value object_define_property(Value target, const Value& key, const Value&
     return target;
 }
 
+/** A definition its view's derived program holds (`derive_shader_material_view`): its arguments run, the view stays. */
+template <typename... Definition>
+inline Value held_definition(Value target, [[maybe_unused]] const Definition&... definition) {
+    return target;
+}
+
 /** Object.defineProperties converts all descriptors before the first definition. */
 inline Value object_define_properties(Value target, const Value& descriptors) {
     detail::require_define_target(target);

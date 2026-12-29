@@ -3283,11 +3283,7 @@ ${wgsl}`,
         deployMipBlit: () => void,
     ): void {
         if (features.includes("renderer:scene")) {
-            const renderer = new RendererLowerer(context, {
-                alphaToCoverage: features.includes(
-                    "material:shader-alpha-to-coverage",
-                ),
-            });
+            const renderer = new RendererLowerer(context);
             this.writeSource(
                 "upstream/src/renderer_plan.cpp",
                 renderer.lowerRenderPlan({

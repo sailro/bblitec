@@ -151,7 +151,6 @@ export const featureSources: Record<Feature, string[]> = {
     "material:shader-declaration-lists": [],
     "material:shader-uniform-creation-lanes": [],
     "material:shader-slot-maps": [],
-    "material:shader-alpha-to-coverage": [],
     "material:shader-external-texture": [],
     "material:standard": [],
     "material:standard-diffuse-render-texture": [],

@@ -297,7 +297,6 @@ struct SdlWebGpuBuffer final : GpuObject,
                                std::enable_shared_from_this<SdlWebGpuBuffer> {
     std::shared_ptr<SdlWebGpuOwner> owner;
     SdlWebGpuBufferKind kind = SdlWebGpuBufferKind::gpu;
-    std::uint32_t usage = 0;
     WebGpuBufferMapState mapping;
     std::shared_ptr<SdlWebGpuBufferLease> buffer;
     std::shared_ptr<SdlWebGpuTransferLease> transfer;
@@ -422,7 +421,6 @@ struct SdlWebGpuSampler final : GpuObject {
 struct SdlWebGpuTexture final : GpuObject {
     std::shared_ptr<SdlWebGpuOwner> owner;
     std::shared_ptr<SdlWebGpuTextureLease> lease;
-    std::uint32_t usage = 0;
     const void* device_identity() const override { return owner->device; }
     void write_texture_bytes(std::span<const std::uint8_t> data,
                              const GpuTextureWriteLayout& layout,

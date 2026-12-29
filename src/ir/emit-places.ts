@@ -23,6 +23,7 @@ import {
     nativeContainerProperty,
     intrinsicInterface,
     closureOf,
+    functionRefOf,
     dictionaryOf,
     elementsOf,
     entriesOf,
@@ -822,9 +823,30 @@ export function nativeElementRead(
               };
     if (index.held !== "number")
         return refuse(node, "A native array's key is not a number.");
-    return this.sequenced([object, index], ([values, key]) =>
-        this.nativeElement(values!, key!, elements, kind, node),
+    return this.sequenced(
+        [object, index],
+        ([values, key]) =>
+            this.absentFunction(expression, elements, values!, key!) ??
+            this.nativeElement(values!, key!, elements, kind, node),
     );
+}
+
+/** What a read of a native array of functions gives where it finds none (`IrStorage.findsNothing`): undefined, `values` and `key` evaluated. */
+export function absentFunction(
+    this: ProgramEmitter,
+    read: IrExpression,
+    elements: Held,
+    values: string,
+    key: string,
+): Spelled | undefined {
+    return (closureOf(elements) !== undefined ||
+        functionRefOf(elements) !== undefined) &&
+        this.storage.findsNothing(read)
+        ? {
+              cpp: `(static_cast<void>(${values}), static_cast<void>(${key}), ${UNDEFINED_VALUE_CPP})`,
+              held: "value",
+          }
+        : undefined;
 }
 
 /** `values[key]` of a native array, both evaluated, the read held as `kind` (`nativeElementRead`). */

@@ -397,12 +397,12 @@ class Frontend {
     private readonly thisStates = new Map<ts.Node, FunctionState>();
     /** The function declarations a program reads as values, not only calls. */
     private readonly functionValues = new Set<ts.Node>();
-    /** The names of the methods and function properties that read their own `this`; undefined, one no name tells. */
-    private readonly thisReaders = new Set<string | undefined>();
+    /** The methods and function properties that read their own `this`, by name; undefined, those no name tells. */
+    private readonly thisReaders = new Map<string | undefined, ts.Node[]>();
     /** The classes that extend each class of the program, directly. */
     private readonly extensions = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
-    /** The names of the members a program reads as values, not only calls. */
-    private readonly readMembers = new Set<string>();
+    /** The members a program reads as values, not only calls, by name. */
+    private readonly readMembers = new Map<string, MemberRead[]>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
     /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
@@ -968,13 +968,15 @@ class Frontend {
         return symbol ? this.moduleNamespaceObject(node, symbol) : undefined;
     }
 
-    /** The name of the member `node` reads as a value (`c.m` in `{ m: c.m }`, `const { m } = c`), neither calling it, storing it nor reading a member of it. */
-    private memberRead(node: ts.Node): string | undefined {
+    /** The member `node` reads as a value, with its name (`c.m` in `{ m: c.m }`, `const { m } = c`), neither calling it, storing it nor reading a member of it. */
+    private memberRead(
+        node: ts.Node,
+    ): (MemberRead & { name: string }) | undefined {
         if (ts.isBindingElement(node)) {
             const name = node.propertyName ?? node.name;
             return ts.isObjectBindingPattern(node.parent) &&
                 (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
-                ? name.text
+                ? { name: name.text, owner: node.parent, value: node.name }
                 : undefined;
         }
         if (!isMemberAccess(node) || directCallOf(node)) return undefined;
@@ -987,16 +989,91 @@ class Frontend {
                 parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
         )
             return undefined;
-        return this.namedMember(node)?.name;
+        const name = this.namedMember(node)?.name;
+        return name === undefined
+            ? undefined
+            : { name, owner: node.expression, value: outer };
     }
 
-    /** Whether the program reads a method that reads its `this` as a value: an array or a key of another name may then hold it. */
-    private movesThisReader(): boolean {
-        return (this.thisReaderMoved ??= [...this.readMembers].some((name) =>
-            this.thisReaders.has(name),
+    /**
+     * The reads as values of a method that reads its `this`: each names one,
+     * or a member of a type that an object declaring one has.
+     */
+    private movedThisReaders(): readonly MemberRead[] {
+        return (this.thisReadersMoved ??= [...this.readMembers].flatMap(
+            ([name, reads]) => {
+                const readers = this.thisReaders.get(name);
+                return readers
+                    ? reads.filter((read) =>
+                          readers.some((reader) => this.mayRead(read, reader)),
+                      )
+                    : [];
+            },
         ));
     }
-    private thisReaderMoved: boolean | undefined;
+    private thisReadersMoved: readonly MemberRead[] | undefined;
+
+    /** Whether `read` may give the function `reader`, by the types of the objects both are members of. */
+    private mayRead(read: MemberRead, reader: ts.Node): boolean {
+        if (!mayBeCalled(this.checker.getTypeAtLocation(read.value)))
+            return false;
+        const { parent } = reader;
+        if (ts.isClassLike(parent)) {
+            const symbol = this.checker.getSymbolAtLocation(
+                parent.name ?? parent,
+            );
+            return (
+                !symbol ||
+                this.fits(
+                    parent,
+                    read.owner,
+                    ts.isMethodDeclaration(reader) &&
+                        ts.getCombinedModifierFlags(reader) &
+                            ts.ModifierFlags.Static
+                        ? this.checker.getTypeOfSymbol(symbol)
+                        : this.checker.getDeclaredTypeOfSymbol(symbol),
+                )
+            );
+        }
+        return this.fits(
+            ts.isPropertyAssignment(parent)
+                ? parent.parent
+                : ts.isBinaryExpression(parent) &&
+                    ts.isPropertyAccessExpression(parent.left)
+                  ? parent.left.expression
+                  : parent,
+            read.owner,
+        );
+    }
+
+    /**
+     * Whether an array's or a keyed member's call may be of a method that
+     * reads its `this`, moved there under another name: one read as a value
+     * has a type the callee's takes.
+     */
+    private callsMovedThisReader(callee: ts.Expression): boolean {
+        return this.movedThisReaders().some(({ value }) =>
+            this.fits(value, callee),
+        );
+    }
+
+    /** Whether the type of `place` takes a value of the type of `value`; a type parameter stands for any type. */
+    private fits(
+        value: ts.Node,
+        place: ts.Node,
+        type = this.checker.getTypeAtLocation(value),
+    ): boolean {
+        return (
+            inGenericDeclaration(value) ||
+            inGenericDeclaration(place) ||
+            this.checker.isTypeAssignableTo(
+                this.checker.getNonNullableType(type),
+                this.checker.getNonNullableType(
+                    this.checker.getTypeAtLocation(place),
+                ),
+            )
+        );
+    }
 
     /** Every function a program file reads as a value by its declared name (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
@@ -1016,11 +1093,13 @@ class Frontend {
                           ts.isPropertyAccessExpression(parent.left)
                         ? parent.left.name
                         : undefined;
-                this.thisReaders.add(
+                memo(
+                    this.thisReaders,
                     name && !ts.isComputedPropertyName(name)
                         ? name.text
                         : undefined,
-                );
+                    () => [],
+                ).push(node);
             }
             const heritage = ts.isClassLike(node)
                 ? classBaseExpression(node)
@@ -1035,7 +1114,7 @@ class Frontend {
                 else this.extensions.set(base, [node]);
             }
             const read = this.memberRead(node);
-            if (read !== undefined) this.readMembers.add(read);
+            if (read) memo(this.readMembers, read.name, () => []).push(read);
             // A namespace's member read as a value (`export const clone =
             // vec4.clone`) reads the function it names.
             if (
@@ -4518,7 +4597,7 @@ class Frontend {
             names === undefined ||
             names.size === 0 ||
             this.thisReaders.has(undefined) ||
-            this.movesThisReader()
+            this.callsMovedThisReader(callee)
         )
             return false;
         const receiver = this.checker.getNonNullableType(
@@ -4653,7 +4732,7 @@ class Frontend {
             };
         if (
             (callsArrayElement(this.checker, callee) &&
-                !this.movesThisReader()) ||
+                !this.callsMovedThisReader(callee)) ||
             this.callsThisFreeMember(callee)
         )
             return {
@@ -5082,6 +5161,32 @@ function isImportMetaEnv(node: ts.Expression): boolean {
         ts.isPropertyAccessExpression(inner) &&
         inner.name.text === "env" &&
         isImportMeta(inner.expression)
+    );
+}
+
+/** A member read as a value: the object it is read of, and the value. */
+interface MemberRead {
+    readonly owner: ts.Node;
+    readonly value: ts.Node;
+}
+
+/** Whether a value of `type` may be a function the program calls. */
+function mayBeCalled(type: ts.Type): boolean {
+    return type.isUnion()
+        ? type.types.some(mayBeCalled)
+        : (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)) !==
+              0 || type.getCallSignatures().length > 0;
+}
+
+/** Whether `node` is in a declaration of type parameters, which its type may name. */
+function inGenericDeclaration(node: ts.Node): boolean {
+    return (
+        ts.findAncestor(
+            node,
+            (each) =>
+                (ts.isFunctionLike(each) || ts.isClassLike(each)) &&
+                (each.typeParameters?.length ?? 0) > 0,
+        ) !== undefined
     );
 }
 

@@ -342,6 +342,75 @@ const THIN_INSTANCE_POOL_PROPERTIES: readonly DynamicPropertyEntry[] = [
     })),
 ];
 
+/** The body reading a method of a GPU buffer, which keeps the buffer it was read from: `body` answers a call. */
+function bufferMethod(
+    body: readonly string[],
+    parameters = "Args args",
+): readonly string[] {
+    return [
+        `return native_function(std::tuple{gpu}, [](auto& held, ${parameters}) -> Value {`,
+        "    const GpuHandle& self = std::get<0>(held);",
+        ...body.map((line) => `    ${line}`),
+        "});",
+    ];
+}
+
+/** `GPUBuffer`'s members. */
+const GPU_BUFFER_PROPERTIES: readonly DynamicPropertyEntry[] = [
+    { keys: ["size"], get: "Value(gpu->size)", has: "always" },
+    {
+        keys: ["usage"],
+        get: "Value(static_cast<double>(gpu->usage))",
+        has: "always",
+    },
+    // A buffer without mapping members is never mapped.
+    {
+        keys: ["mapState"],
+        getBody: [
+            "const auto* mapping = dynamic_cast<const GpuBufferMapping*>(gpu.get());",
+            'return Value(mapping ? mapping->map_state() : std::string("unmapped"));',
+        ],
+        has: "always",
+    },
+    {
+        keys: ["destroy"],
+        getBody: bufferMethod(["self->destroy();", "return Value();"], "Args"),
+        has: "always",
+    },
+    {
+        keys: ["unmap"],
+        getBody: bufferMethod(
+            [
+                "if (auto* mapping = dynamic_cast<GpuBufferMapping*>(self.get()))",
+                "    mapping->unmap();",
+                "return Value();",
+            ],
+            "Args",
+        ),
+        has: "always",
+    },
+    {
+        keys: ["getMappedRange"],
+        getBody: bufferMethod([
+            "return array_buffer_value(gpu_buffer_mapping(self).get_mapped_range(",
+            "    present_number(args, 0), present_number(args, 1)));",
+        ]),
+        has: "always",
+    },
+    {
+        keys: ["mapAsync"],
+        getBody: bufferMethod([
+            "try {",
+            "    return promise_void(gpu_buffer_mapping(self).map_async(",
+            "        to_number(argument(args, 0)), present_number(args, 1), present_number(args, 2)));",
+            "} catch (...) {",
+            "    return promise_reject(caught(std::current_exception()));",
+            "}",
+        ]),
+        has: "always",
+    },
+];
+
 const PICKING_INFO_PROPERTIES: readonly DynamicPropertyEntry[] = [
     { keys: ["hit"], get: "Value(picking.hit)", has: "always" },
     { keys: ["pickedMesh"], get: "picked_node(picking)", has: "always" },
@@ -1211,6 +1280,27 @@ export function renderEnginePropertyDispatch(): string {
             "thin_instance_pool_has",
             alwaysHasKeys(THIN_INSTANCE_POOL_PROPERTIES),
         ),
+        "",
+        // A GPU object: its label, and a buffer's members.
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
+        "gpu_object_get(const GpuHandle& gpu, std::string_view key) {",
+        '    if (key == "label")',
+        "        return Value(gpu->label);",
+        "    if (!gpu->buffer_capacity())",
+        "        return std::nullopt;",
+        ...renderGetBranches(GPU_BUFFER_PROPERTIES),
+        "    return std::nullopt;",
+        "}",
+        "",
+        renderKeyLookupFn(
+            "gpu_buffer_has",
+            alwaysHasKeys(GPU_BUFFER_PROPERTIES),
+        ),
+        "",
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool gpu_object_has(const GpuHandle& gpu,",
+        "                                                          std::string_view key) {",
+        '    return key == "label" || (gpu->buffer_capacity() && gpu_buffer_has(key));',
+        "}",
         "",
         // PickingInfo
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",

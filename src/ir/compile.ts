@@ -636,6 +636,7 @@ function engineProgram(
         keyedStores: lowered.reach.keyedStores,
         heldResults: lowered.reach.heldResults,
         shaderViewDerivations: lowered.reach.shaderViewDerivations,
+        heldViewDefinitions: lowered.reach.heldViewDefinitions,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
             return spelling?.kind === STORE_SPELLING_KIND.loweredFlat

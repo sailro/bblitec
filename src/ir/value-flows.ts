@@ -20,8 +20,10 @@
  * meet a place. Each question may take a quarter of what is left of them, and
  * at least `LEAST_VISITS`; `BBLITE_LITERAL_VISITS` sets another number.
  */
-const SPARE_VISITS = 6_000_000;
+const SPARE_VISITS = 3_000_000;
 const LEAST_VISITS = 20_000;
+/** How many changes a question may make, whatever its visits: each is held to be taken back, and an array holds some 100 million at most. */
+const MOST_CHANGES = 2 ** 25;
 
 /** What an object holds as an element, or a collection as a value. */
 export const ELEMENTS = "@elements";
@@ -138,21 +140,32 @@ interface Copy {
     readonly taking: Taking;
 }
 
+/** What a question changed, to be taken back: the keys it gave sets and maps, by far the most, and the rest. */
+interface Changes {
+    readonly holders: { delete(key: unknown): boolean }[];
+    readonly keys: unknown[];
+    readonly others: (() => void)[];
+}
+
 export class ValueFlows {
     private readonly wanting: Place[] = [];
     private readonly following: MadeObject[] = [];
     private readonly arrivals: [Place, MadeObject][] = [];
     /** Whether objects met their places: until then each has an arrival to come. */
     private solving = false;
-    /** What takes back each change of the question being answered, in their order. */
-    private undo: (() => void)[] | undefined;
+    /** What the question being answered changed. */
+    private changes: Changes | undefined;
     /** What the questions given up were about. */
     private readonly givenUp = new Set<Place | MadeObject>();
     /** Whether the question being answered depends on one of them. */
     private hopeless = false;
     /** What is left of `SPARE_VISITS`. */
     private spare = Number(process.env.BBLITE_LITERAL_VISITS ?? SPARE_VISITS);
+    /** Those of the last question. */
+    private visits = 0;
     private readonly least = Math.min(LEAST_VISITS, this.spare);
+
+    constructor(private readonly mostChanges = MOST_CHANGES) {}
 
     place(owner?: Place["owner"]): Place {
         return {
@@ -373,14 +386,17 @@ export class ValueFlows {
         if (about && this.givenUp.has(about)) return false;
         // The first question comes once every flow of the program is told.
         if (!this.solving) this.solve(Infinity);
-        const undo = (this.undo = []) as (() => void)[];
+        const changes: Changes = { holders: [], keys: [], others: [] };
+        this.changes = changes;
         ask();
         const visits = Math.max(this.least, this.spare / 4);
         const answered = this.solve(visits);
-        this.undo = undefined;
+        this.changes = undefined;
         if (answered) return true;
-        if (!this.hopeless) this.spare = Math.max(0, this.spare - visits);
-        for (const back of undo.reverse()) back();
+        this.spare = Math.max(0, this.spare - this.visits);
+        for (const [index, holder] of changes.holders.entries())
+            holder.delete(changes.keys[index]);
+        for (const back of changes.others) back();
         this.hopeless = false;
         this.wanting.length = 0;
         this.following.length = 0;
@@ -392,24 +408,29 @@ export class ValueFlows {
     private add<T>(set: Set<T>, value: T): void {
         if (set.has(value)) return;
         set.add(value);
-        this.undo?.push(() => set.delete(value));
+        this.gave(set, value);
     }
 
     private push<T>(list: T[], value: T): void {
         list.push(value);
-        this.undo?.push(() => list.pop());
+        this.changes?.others.push(() => list.pop());
     }
 
     private put<T>(map: Map<string, T>, key: string, value: T): void {
         map.set(key, value);
-        this.undo?.push(() => map.delete(key));
+        this.gave(map, key);
+    }
+
+    private gave(holder: Changes["holders"][number], key: unknown): void {
+        this.changes?.holders.push(holder);
+        this.changes?.keys.push(key);
     }
 
     private want(place: Place): void {
         if (place.wanted) return;
         if (this.givenUp.has(place)) this.hopeless = true;
         place.wanted = true;
-        this.undo?.push(() => (place.wanted = false));
+        this.changes?.others.push(() => (place.wanted = false));
         this.wanting.push(place);
     }
 
@@ -417,7 +438,7 @@ export class ValueFlows {
         if (object.followed) return;
         if (this.givenUp.has(object)) this.hopeless = true;
         object.followed = true;
-        this.undo?.push(() => (object.followed = false));
+        this.changes?.others.push(() => (object.followed = false));
         this.following.push(object);
     }
 
@@ -425,7 +446,7 @@ export class ValueFlows {
     private fill(object: MadeObject): void {
         if (object.filled) return;
         object.filled = true;
-        this.undo?.push(() => (object.filled = false));
+        this.changes?.others.push(() => (object.filled = false));
         this.follow(object);
         for (const from of object.copiedFrom) this.fill(from);
     }
@@ -443,19 +464,26 @@ export class ValueFlows {
         for (const object of place.holds) this.arrivals.push([place, object]);
     }
 
-    /** Whether everything asked for was found within a number of visits. */
+    /** Whether everything asked for was found within a number of visits, counted in `visits`, and `mostChanges`. */
     private solve(visits: number): boolean {
         this.solving = true;
-        for (let made = 0; !this.hopeless && made <= visits;) {
+        for (this.visits = 0; !this.hopeless && this.visits <= visits;) {
+            if (
+                Math.max(
+                    this.arrivals.length,
+                    this.changes?.holders.length ?? 0,
+                ) > this.mostChanges
+            )
+                return false;
             const arrival = this.arrivals.pop();
             if (arrival) {
-                made++;
+                this.visits++;
                 this.visit(...arrival);
                 continue;
             }
             const object = this.following.pop();
             if (object) {
-                made += object.places.size;
+                this.visits += object.places.size;
                 for (const place of [...object.places])
                     this.visit(place, object);
                 for (const each of object.calledAs) this.follow(each);
@@ -492,7 +520,7 @@ export class ValueFlows {
             if (followed || to.wanted) this.arrive(to, object);
         if (followed && !place.carries) {
             place.carries = true;
-            this.undo?.push(() => (place.carries = false));
+            this.changes?.others.push(() => (place.carries = false));
             for (const { owner, key } of place.storedIn) {
                 this.want(owner);
                 for (const held of [...owner.holds])
@@ -504,7 +532,7 @@ export class ValueFlows {
         }
         if (place.writesAny && !object.writtenAny) {
             object.writtenAny = true;
-            this.undo?.push(() => (object.writtenAny = false));
+            this.changes?.others.push(() => (object.writtenAny = false));
         }
         for (const name of place.writes) this.add(object.written, name);
         for (const [key, read] of place.reads)

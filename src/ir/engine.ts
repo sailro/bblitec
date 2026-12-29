@@ -100,6 +100,7 @@ import {
     foldLibraryCall,
     foldTemplate,
     foldUnary,
+    madeBy,
     generationTruthy,
     isGenerationScalar,
     knownMethodCall,
@@ -1330,6 +1331,23 @@ export function takeAssumedLiterals(): readonly IrLocal[] {
     return taken;
 }
 
+/** The questions of the aliases (`LiteralAliases`) each local was given up for: a later record of the same program gives them up too. */
+const givenUpQuestions = new WeakMap<IrLocal, Set<string>>();
+
+/** What the aliases answer for a local, `question` naming what is asked; undefined where finding it takes, or took, too long. */
+function askAliases(
+    local: IrLocal,
+    question: string,
+    ask: (aliases: LiteralAliases) => boolean | undefined,
+): boolean | undefined {
+    const givenUp = givenUpQuestions.get(local) ?? new Set();
+    if (givenUp.has(question)) return undefined;
+    const answer = ask(literalWrites());
+    if (answer === undefined)
+        givenUpQuestions.set(local, givenUp.add(question));
+    return answer;
+}
+
 /** Whether the program changes a local's literal through a read of the local itself, all there is to go by where the stores that reach it take too long to find. */
 function changesDirectly(local: IrLocal): boolean {
     if (changedLiterals.has(local)) return true;
@@ -1357,7 +1375,11 @@ function changesDeclared(
             : path.length === 1 && !nested)
     )
         return false;
-    return literalWrites().changes(local, value, path);
+    return askAliases(
+        local,
+        `${nested ? "all" : "one"} ${path.join(".")}`,
+        (aliases) => aliases.changes(local, value, path),
+    );
 }
 
 /** Whether a value generation knows is a primitive, or an array or a record of primitives. */
@@ -1391,7 +1413,10 @@ export function keepsDeclaredElements(local: IrLocal): boolean {
     return (
         wholeLiterals.has(local) ||
         readOnlyLiterals.has(local) ||
-        !(literalWrites().changesOwn(local) ?? changesDirectly(local))
+        !(
+            askAliases(local, "own", (aliases) => aliases.changesOwn(local)) ??
+            changesDirectly(local)
+        )
     );
 }
 
@@ -1429,7 +1454,8 @@ export function constantWritten(name: ts.Node): boolean {
         return false;
     const value = generationValue(initializer);
     return value === UNKNOWN_AT_GENERATION
-        ? (literalWrites().changesAny(local) ?? changesDirectly(local))
+        ? (askAliases(local, "any", (aliases) => aliases.changesAny(local)) ??
+              changesDirectly(local))
         : !readsAsDeclared(local, value);
 }
 
@@ -3408,7 +3434,7 @@ export function foldLiteral(
             else if (isGenerationList(value)) elements.push(...value);
             else return UNKNOWN_AT_GENERATION;
         }
-        return elements;
+        return madeBy(literal.node, elements);
     }
     const fields: Record<string, GenerationValue> = {};
     if (literal.kind === "object") {
@@ -3417,7 +3443,7 @@ export function foldLiteral(
             if (value === UNKNOWN_AT_GENERATION) return value;
             fields[name] = value;
         }
-        return fields;
+        return madeBy(literal.node, fields);
     }
     for (const member of literal.members) {
         if (member.kind !== "field" && member.kind !== "spread")
@@ -3429,7 +3455,7 @@ export function foldLiteral(
         else if (isGenerationRecord(value)) Object.assign(fields, value);
         else return UNKNOWN_AT_GENERATION;
     }
-    return fields;
+    return madeBy(literal.node, fields);
 }
 
 /**
