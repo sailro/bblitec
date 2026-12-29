@@ -839,14 +839,11 @@ void prewarm_volumetric_fog_resources(GpuState& state, const Engine& engine,
                 task.kind != FrameTaskKind::volumetric_fog_dust || !frame_task_executes(task) ||
                 task.volumetric_fog_dust.fog != handle)
                 continue;
-            // The task's first-frame mote count, from copies its time and drift advance on.
-            VolumetricFogDustCpuState probe_cpu{};
-            auto probe = task.volumetric_fog_dust;
-            const VolumetricFogDustPrep prep =
-                prepare_volumetric_fog_dust(probe_cpu, probe, 0.0, target_w, target_h);
-            if (prep.active)
+            const std::uint32_t count =
+                fog_dust_count(task.volumetric_fog_dust, target_w, target_h);
+            if (count != 0u)
                 ensure_sdl_fog_dust_visible(state, vfs.dust_instances[task_handle.value],
-                                            fog_dust_capacity(prep.count, engine));
+                                            fog_dust_capacity(count, engine));
         }
     }
     if (command && !command.submit())
@@ -869,11 +866,10 @@ void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine
     if (!scene.volumetric_fog)
         return;
     const VolumetricFogHandle handle = *scene.volumetric_fog;
-    if (handle.value >= engine.volumetric_fogs.size())
+    const VolumetricFogRecord* const live = live_volumetric_fog(engine, handle);
+    if (!live)
         return;
-    const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
-    if (fog.disposed)
-        return;
+    const VolumetricFogRecord& fog = *live;
     if (!fog.self_shadow_enabled || !fog.self_shadow_surfaces)
         return;
     SdlVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
@@ -947,19 +943,6 @@ std::span<const std::byte> volumetric_fog_active_transfer_control_bytes(GpuState
     const auto& arr = vfs.active_transfer_control_data ? *vfs.active_transfer_control_data
                                                        : vfs.fallback_control_data;
     return std::as_bytes(std::span{arr});
-}
-
-/** The shadow redraws and cookie versions this backend lights the fog of `scene` with. */
-static VolumetricFogFrameInputs volumetric_fog_frame_inputs(GpuState& state, const Scene& scene) {
-    VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
-#if BBLITE_LIGHT_COOKIES
-    const LightCookieVersions cookies = light_cookie_versions(state, scene);
-    inputs.cookie_data = cookies.data;
-    inputs.cookie_structure = cookies.structure;
-#else
-    static_cast<void>(scene);
-#endif
-    return inputs;
 }
 
 /** Adds what a pass binds, as this backend holds it. */
@@ -1219,16 +1202,13 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
     }
 }
 
-void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scene& scene,
-                                     TaskHandle task_handle, const CameraRecord& camera,
+void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, TaskHandle task_handle,
                                      const upstream::SceneUniforms& scene_block, double delta_ms,
                                      SDL_GPUCommandBuffer* command, SDL_GPUTexture* color_texture,
                                      SDL_GPUTexture* depth_texture,
                                      SDL_GPUTextureFormat depth_format, std::uint32_t width,
                                      std::uint32_t height, SDL_GPUSampleCount sample_count,
                                      bool store_depth) {
-    static_cast<void>(scene);
-    static_cast<void>(camera);
     if (task_handle.value >= engine.frame_tasks.size())
         return;
     auto& dust = engine.frame_tasks[task_handle.value].volumetric_fog_dust;
@@ -1248,7 +1228,7 @@ void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scen
     SdlFogDustInstance& dinst = vfs.dust_instances[task_handle.value];
     const VolumetricFogDustPrep prep =
         prepare_volumetric_fog_dust(dinst.cpu, dust, delta_ms, width, height);
-    if (!prep.active)
+    if (prep.count == 0u)
         return;
 
     if (dinst.program_id != fog.program_id || dinst.sample_count != sample_count ||

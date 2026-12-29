@@ -60,13 +60,13 @@ struct VolumetricFogGrid {
     return 0.0f;
 }
 
-/** The pin's `getViewProjectionMatrix` for the fog's own target. */
+/** The pin's `getViewProjectionMatrix` for the fog's own target, from the camera's view matrix. */
 [[nodiscard]] inline std::array<float, 16> fog_view_projection(const CameraRecord& camera,
+                                                               const std::array<float, 16>& view,
                                                                const VolumetricFogGrid& grid) {
     const double aspect = upstream::effective_aspect_ratio(
         camera, static_cast<double>(grid.target_width), static_cast<double>(grid.target_height));
-    return upstream::matrix_product(upstream::build_scene_projection(camera, aspect),
-                                    upstream::build_camera_view_matrix(camera));
+    return upstream::matrix_product(upstream::build_scene_projection(camera, aspect), view);
 }
 
 [[nodiscard]] inline double volumetric_fog_far_depth(const VolumetricFogRecord& fog,
@@ -288,6 +288,7 @@ struct VolumetricFogTemporalCpuState {
 
 /** What the pin's light set (`volumetric-fog-lights.ts`) and its clustered addition last lit with. */
 struct VolumetricFogLightHistory {
+    /** The storage the next frame's lanes are packed in, then swapped with `raw`. */
     std::vector<double> sources;
     std::vector<double> raw;
     std::vector<std::uint64_t> shadow_revisions;
@@ -481,25 +482,25 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
     }
 }
 
-/** The ordinary lights the injection reads: the selected ones, or the fog's sun. */
-[[nodiscard]] inline std::vector<VolumetricFogLightEntry>
-fog_light_sources(const VolumetricFogRecord& fog, const Engine& engine) {
+/** The ordinary lights the injection reads: the selected ones, or the fog's sun, written to `entry`. */
+[[nodiscard]] inline std::span<const VolumetricFogLightEntry>
+fog_light_sources(const VolumetricFogRecord& fog, const Engine& engine,
+                  VolumetricFogLightEntry& entry) {
     if (fog.selected_lights_enabled)
         return fog.selected_lights;
     const LightRecord* const sun = fog.sun ? handle_find(engine.lights, *fog.sun) : nullptr;
     if (!sun)
         return {};
-    VolumetricFogLightEntry entry{};
     entry.light = *fog.sun;
     entry.radiance_scale = fog.sun_radiance_scale;
     // Shadow controls sample the sun's map themselves over unshadowed lighting.
     entry.shadows = !fog.shadow_controls_enabled && sun->shadow_generator.value != invalid_handle;
-    return {entry};
+    return {&entry, 1};
 }
 
 /** Sixteen lanes a source, before the radiance scale of the stored volume. */
 inline void pack_fog_light_sources(std::vector<double>& raw,
-                                   const std::vector<VolumetricFogLightEntry>& sources,
+                                   std::span<const VolumetricFogLightEntry> sources,
                                    const Engine& engine, const Scene& scene) {
     raw.assign(sources.size() * 16u, 0.0);
     for (std::size_t idx = 0; idx < sources.size(); ++idx) {
@@ -709,7 +710,7 @@ inline std::uint32_t pack_fog_temporal_params(std::array<float, 32>& out,
     }
 
     t.next = FogTemporalSnapshot{
-        fog_view_projection(camera, grid),
+        fog_view_projection(camera, upstream::build_camera_view_matrix(camera), grid),
         grid.near_depth,
         grid.far_depth,
         camera.far_plane,
@@ -769,7 +770,7 @@ inline bool advance_fog_volume_camera(upstream::FogVolumeCamera& held, const Cam
     held.world = world;
     held.orthographic = camera.orthographic;
     held.view = upstream::build_camera_view_matrix(camera);
-    held.view_projection = fog_view_projection(camera, grid);
+    held.view_projection = fog_view_projection(camera, held.view, grid);
     return moved;
 }
 
@@ -889,16 +890,16 @@ inline bool advance_fog_volume_camera(upstream::FogVolumeCamera& held, const Cam
         }
         block[47] = static_cast<float>(blend);
         if (v.density_uniform_float_count > 0 && v.density_write_uniforms) {
-            std::vector<float> uniforms(v.density_uniform_float_count,
-                                        std::numeric_limits<float>::quiet_NaN());
+            const std::span<float> uniforms = std::span{packed}.subspan(
+                v.density_uniform_offset * std::size_t{4}, v.density_uniform_float_count);
+            std::ranges::fill(uniforms, std::numeric_limits<float>::quiet_NaN());
             v.density_write_uniforms(uniforms.data(), uniforms.size());
             if (!std::ranges::all_of(uniforms, [](float value) { return std::isfinite(value); }))
                 throw js::NamedError(
                     "RangeError",
                     "Fog volume density uniforms must be completely filled with finite values.");
-            uniforms_changed = uniforms_changed || held.uniforms != uniforms;
-            std::ranges::copy(uniforms, packed.begin() + v.density_uniform_offset * 4);
-            held.uniforms = std::move(uniforms);
+            uniforms_changed = uniforms_changed || !std::ranges::equal(held.uniforms, uniforms);
+            held.uniforms.assign(uniforms.begin(), uniforms.end());
         }
     }
     if (!std::isfinite(total_maximum) || total_maximum > fog.max_density * (1.0 + 1e-12))
@@ -960,6 +961,21 @@ struct VolumetricFogFrameInputs {
     std::uint64_t cookie_data = 0;
     std::uint64_t cookie_structure = 0;
 };
+
+/** What the backend holding `state` lights the fog of `scene` with. */
+template <class State>
+[[nodiscard]] VolumetricFogFrameInputs volumetric_fog_frame_inputs(State& state,
+                                                                   const Scene& scene) {
+    VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
+#if BBLITE_LIGHT_COOKIES
+    const LightCookieVersions cookies = light_cookie_versions(state, scene);
+    inputs.cookie_data = cookies.data;
+    inputs.cookie_structure = cookies.structure;
+#else
+    static_cast<void>(scene);
+#endif
+    return inputs;
+}
 
 struct VolumetricFogFramePrep {
     FogTransferMode transfer_mode = FogTransferMode::medium;
@@ -1060,9 +1076,10 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
                    const VolumetricFogRecord& fog, const Engine& engine, const Scene& scene,
                    const CameraRecord& camera, double radiance_scale,
                    const VolumetricFogFrameInputs& inputs) {
-    const std::vector<VolumetricFogLightEntry> sources = fog_light_sources(fog, engine);
+    VolumetricFogLightEntry sun{};
+    const std::span<const VolumetricFogLightEntry> sources = fog_light_sources(fog, engine, sun);
     pack_fog_light_sources(history.sources, sources, engine, scene);
-    const std::vector<double>& raw = history.sources;
+    std::vector<double>& raw = history.sources;
     const bool phase_free = fog.phase_free();
     bool restart =
         fog.clustered_lights_enabled && advance_fog_clustered_lights(history, fog, engine, scene);
@@ -1085,7 +1102,7 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
         data[i + 4u] =
             static_cast<float>(raw[i] * (fog_light_radiance_lane(lane) ? radiance_scale : 1.0));
     }
-    history.raw = raw;
+    raw.swap(history.raw);
 
     const std::array<double, 10> medium{
         fog.anisotropy,         fog.density,           fog.height,   fog.height_falloff,
@@ -1094,17 +1111,18 @@ advance_fog_lights(VolumetricFogLightHistory& history, std::vector<float>& data,
     restart = restart || history.medium != medium;
     history.medium = medium;
 
-    std::vector<std::uint64_t> revisions(sources.size(), 0u);
+    restart = restart || history.shadow_revisions.size() != sources.size();
+    history.shadow_revisions.resize(sources.size());
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const LightRecord* const light = handle_find(engine.lights, sources[i].light);
-        const bool lit =
-            raw[i * 16u + 4u] > 0.0 || raw[i * 16u + 5u] > 0.0 || raw[i * 16u + 6u] > 0.0;
+        const double* const radiance = &history.raw[i * 16u + 4u];
+        const bool lit = radiance[0] > 0.0 || radiance[1] > 0.0 || radiance[2] > 0.0;
+        std::uint64_t revision = 0u;
         if (light && lit && sources[i].shadows && fog.shadows_enabled &&
             light->shadow_generator.value < inputs.shadow_revisions.size())
-            revisions[i] = inputs.shadow_revisions[light->shadow_generator.value];
+            revision = inputs.shadow_revisions[light->shadow_generator.value];
+        restart = std::exchange(history.shadow_revisions[i], revision) != revision || restart;
     }
-    restart = restart || history.shadow_revisions != revisions;
-    history.shadow_revisions = std::move(revisions);
 
     const auto world = upstream::camera_world_matrix(camera);
     const std::array<double, 3> position{world[12], world[13], world[14]};
@@ -1672,18 +1690,21 @@ inline constexpr std::uint32_t kFogDustCapacityStep = 65536u;
     return static_cast<std::uint32_t>((std::min)(steps * kFogDustCapacityStep, limit));
 }
 
+/** The fog `handle` names, none once disposed. */
+[[nodiscard]] inline const VolumetricFogRecord* live_volumetric_fog(const Engine& engine,
+                                                                    VolumetricFogHandle handle) {
+    const VolumetricFogRecord* const fog = handle_find(engine.volumetric_fogs, handle);
+    return fog && !fog->disposed ? fog : nullptr;
+}
+
 /** Drops what the backend holds of the disposed fogs, and of the dust that is retired or reads one. */
 template <class Instances, class DustInstances>
 inline void release_disposed_volumetric_fogs(Instances& instances, DustInstances& dust_instances,
                                              const Engine& engine) {
-    const auto live = [&](VolumetricFogHandle handle) {
-        const VolumetricFogRecord* const fog = handle_find(engine.volumetric_fogs, handle);
-        return fog && !fog->disposed;
-    };
     for (std::size_t index = 0; index < instances.size(); ++index) {
         auto& instance = instances[index];
         if (instance.program_id != invalid_handle &&
-            !live(VolumetricFogHandle{static_cast<std::uint32_t>(index)}))
+            !live_volumetric_fog(engine, VolumetricFogHandle{static_cast<std::uint32_t>(index)}))
             instance = {};
     }
     std::erase_if(dust_instances, [&](const auto& entry) {
@@ -1691,7 +1712,7 @@ inline void release_disposed_volumetric_fogs(Instances& instances, DustInstances
             handle_find(engine.frame_tasks, TaskHandle{entry.first});
         return !task || task->disposed || task->slot_retired ||
                task->kind != FrameTaskKind::volumetric_fog_dust ||
-               !live(task->volumetric_fog_dust.fog);
+               !live_volumetric_fog(engine, task->volumetric_fog_dust.fog);
     });
 }
 
@@ -1701,11 +1722,20 @@ struct VolumetricFogDustCpuState {
 };
 
 struct VolumetricFogDustPrep {
-    bool active = false;
+    /** The motes simulated and drawn: none records nothing. */
     std::uint32_t count = 0;
     std::uint32_t groups_x = 0;
     std::uint32_t groups_y = 0;
 };
+
+/** The motes a dust task simulates over a target of this size. */
+[[nodiscard]] inline std::uint32_t fog_dust_count(const VolumetricFogDustTaskOptions& dust,
+                                                  std::uint32_t target_width,
+                                                  std::uint32_t target_height) {
+    if (!(dust.count > 0.0) || dust.intensity <= 0.0 || target_width == 0u || target_height == 0u)
+        return 0u;
+    return (std::min)(kFogDustMaxMotes, static_cast<std::uint32_t>(std::floor(dust.count)));
+}
 
 [[nodiscard]] inline VolumetricFogDustPrep
 prepare_volumetric_fog_dust(VolumetricFogDustCpuState& cpu, VolumetricFogDustTaskOptions& dust,
@@ -1724,13 +1754,9 @@ prepare_volumetric_fog_dust(VolumetricFogDustCpuState& cpu, VolumetricFogDustTas
             cpu.drift_offset[axis] = offset;
         }
     }
-    const std::uint32_t count =
-        dust.count > 0.0
-            ? (std::min)(kFogDustMaxMotes, static_cast<std::uint32_t>(std::floor(dust.count)))
-            : 0u;
-    if (count == 0u || dust.intensity <= 0.0 || target_width == 0u || target_height == 0u) {
+    const std::uint32_t count = fog_dust_count(dust, target_width, target_height);
+    if (count == 0u)
         return prep;
-    }
     cpu.uniforms.fill(0.0f);
     cpu.uniforms[0] = static_cast<float>(cpu.drift_offset[0]);
     cpu.uniforms[1] = static_cast<float>(cpu.drift_offset[1]);
@@ -1747,7 +1773,6 @@ prepare_volumetric_fog_dust(VolumetricFogDustCpuState& cpu, VolumetricFogDustTas
 
     const std::uint32_t groups = (count + 63u) / 64u;
     const std::uint32_t row_groups = kFogDustRow / 64u;
-    prep.active = true;
     prep.count = count;
     prep.groups_x = (std::min)(groups, row_groups);
     prep.groups_y = (groups + row_groups - 1u) / row_groups;

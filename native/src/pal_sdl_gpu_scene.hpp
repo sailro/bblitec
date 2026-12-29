@@ -3262,8 +3262,7 @@ void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Sc
                                  SDL_GPUTexture* color_texture, SDL_GPUTexture* depth_texture,
                                  std::uint32_t width, std::uint32_t height,
                                  SDL_GPUSampleCount sample_count);
-void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, const Scene& scene,
-                                     TaskHandle task_handle, const CameraRecord& camera,
+void record_volumetric_fog_dust_task(GpuState& state, Engine& engine, TaskHandle task_handle,
                                      const upstream::SceneUniforms& scene_block, double delta_ms,
                                      SDL_GPUCommandBuffer* command, SDL_GPUTexture* color_texture,
                                      SDL_GPUTexture* depth_texture,

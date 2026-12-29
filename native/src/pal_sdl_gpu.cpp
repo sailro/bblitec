@@ -6508,11 +6508,11 @@ public:
                                             owner_rec.render.depth_layer, linear_stage.depth,
                                             dust_stage.depth);
                                     record_volumetric_fog_dust_task(
-                                        state, engine, graph_scene, handle, *dust_cam,
-                                        dust_scene_block, current_frame().delta_ms, command,
-                                        color_rt.color, depth_rt.depth, depth_rt.depth_format,
-                                        color_rt.width, color_rt.height,
-                                        target_sample_count(state, rt_rec), store_depth);
+                                        state, engine, handle, dust_scene_block,
+                                        current_frame().delta_ms, command, color_rt.color,
+                                        depth_rt.depth, depth_rt.depth_format, color_rt.width,
+                                        color_rt.height, target_sample_count(state, rt_rec),
+                                        store_depth);
                                 }
                             }
 #endif

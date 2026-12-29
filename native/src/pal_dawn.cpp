@@ -4269,8 +4269,7 @@ public:
                                     !depth_rt.depth_layer_views.empty() &&
                                     owner_rt_state.pinned_scene_uniforms) {
                                     record_volumetric_fog_dust_task(
-                                        state, engine, graph_scene, handle, *dust_cam,
-                                        owner_rt_state.pinned_scene_uniforms,
+                                        state, engine, handle, owner_rt_state.pinned_scene_uniforms,
                                         current_frame().delta_ms, encoder, color_rt.color_view,
                                         depth_rt.depth_layer_views[0], depth_rt.depth_format,
                                         color_rt.width, color_rt.height,
