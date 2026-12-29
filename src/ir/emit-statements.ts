@@ -1458,6 +1458,8 @@ export function nativeRangeLoop(
     const { local } = statement;
     const source = this.temporary();
     const each = this.temporary();
+    // It names the container's own member, which the body may replace.
+    this.unchanging.delete(each);
     return this.withTarget(scope, "loop", statement.label, (target) => [
         "{",
         ...indent([

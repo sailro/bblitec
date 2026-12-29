@@ -87,25 +87,37 @@ console.log(b);
     });
 });
 
-test("a closure keeps its captures while a call it makes replaces what holds it, under AddressSanitizer", async (t) => {
-    const tools = optionalNativeFixtureTools(false);
-    if (!tools) {
-        t.skip("Requires the Windows native fixture compiler.");
-        return;
-    }
-    const fileName = resolve(
-        "test/fixtures/memory-programs/replaced-closures.ts",
-    );
-    const source = readFileSync(fileName, "utf8");
-    const { stdout, uncaught } = await nodeSettled(source);
-    assert.equal(uncaught, undefined);
-    runGeneratedProgram(
-        tools,
-        "ir-memory-safety/replaced-closures",
-        compileIrSource(source, { fileName }).cpp,
-        { flags: OBSERVE_CONSOLE_FLAGS, expectedOutput: stdout, asan: true },
-    );
-});
+for (const { program, keeps } of [
+    {
+        program: "replaced-closures",
+        keeps: "a closure keeps its captures while a call it makes replaces what holds it",
+    },
+    {
+        program: "removed-members",
+        keeps: "a loop keeps the member its body removes or replaces in the container",
+    },
+])
+    test(`${keeps}, under AddressSanitizer`, async (t) => {
+        const tools = optionalNativeFixtureTools(false);
+        if (!tools) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const fileName = resolve(`test/fixtures/memory-programs/${program}.ts`);
+        const source = readFileSync(fileName, "utf8");
+        const { stdout, uncaught } = await nodeSettled(source);
+        assert.equal(uncaught, undefined);
+        runGeneratedProgram(
+            tools,
+            `ir-memory-safety/${program}`,
+            compileIrSource(source, { fileName }).cpp,
+            {
+                flags: OBSERVE_CONSOLE_FLAGS,
+                expectedOutput: stdout,
+                asan: true,
+            },
+        );
+    });
 
 test("a terminated realm unwinds its program without running finally blocks or closing iterators", (t) => {
     const { cpp } = compileIrSource(
