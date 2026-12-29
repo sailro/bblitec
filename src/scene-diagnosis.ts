@@ -686,24 +686,33 @@ export async function runDiagnose(
     const pose = resolvePose(scene, seek);
     const backends = measuredBackends(backend, "diagnose");
     const steps: Array<{ name: string; verdict: string; ok: boolean }> = [];
-    const heading = (name: string): void => {
+    const step = async (
+        name: string,
+        run: () => Promise<{ verdict: string; ok: boolean }>,
+    ): Promise<void> => {
         console.log("");
         console.log(`=== diagnose: ${name} ===`);
+        try {
+            steps.push({ name, ...(await run()) });
+        } catch (error) {
+            steps.push({
+                name,
+                verdict: `FAILED: ${(error as Error).message}`,
+                ok: false,
+            });
+        }
     };
 
     // The decisive differential (or a single-backend parity): backend
     // agreement to one LSB puts a divergence on the CPU side.
-    const parityName = `parity (${backends.join(", ")})`;
-    heading(parityName);
-    try {
+    await step(`parity (${backends.join(", ")})`, async () => {
         await runParityBackends(scene, backends, {
             ...(seek !== undefined ? { seekSeconds: seek } : {}),
             attribute: false,
             recaptureReference: false,
             noFail: false,
         });
-        steps.push({
-            name: parityName,
+        return {
             verdict: `ok${parityVerdict(
                 parityOutputDirectory(
                     { ...scene, parity: parityDefinition },
@@ -712,44 +721,29 @@ export async function runDiagnose(
                 backends,
             )}`,
             ok: true,
-        });
-    } catch (error) {
-        steps.push({
-            name: parityName,
-            verdict: `FAILED: ${(error as Error).message}`,
-            ok: false,
-        });
-    }
+        };
+    });
 
     // The capture pairing, which recaptures stale evidence on its own and
     // reports value/draw/shader findings worst-first.
-    heading("diff");
-    try {
+    await step("diff", async () => {
         const findings = await runRenderDiff(idOrSource, {
             ...(backend !== undefined ? { backend } : {}),
             ...(seek !== undefined ? { seekSeconds: seek } : {}),
             recapture: false,
         });
-        steps.push({
-            name: "diff",
+        return {
             verdict:
                 findings.length === 0
                     ? "ok — no findings"
                     : `${findings.length} finding(s); first: ${findings[0]}`,
             ok: findings.length === 0,
-        });
-    } catch (error) {
-        steps.push({
-            name: "diff",
-            verdict: `FAILED: ${(error as Error).message}`,
-            ok: false,
-        });
-    }
+        };
+    });
 
     // The fragment composition against the capture diff just ensured is
     // fresh (same directory, same pose).
-    heading("diff --compose");
-    try {
+    await step("diff --compose", async () => {
         const { runComposeReport } = await import("./scene-compose-report.js");
         const compose = await runComposeReport(
             idOrSource,
@@ -759,21 +753,14 @@ export async function runDiagnose(
                 ...(seek !== undefined ? { seekSeconds: seek } : {}),
             },
         );
-        steps.push({
-            name: "diff --compose",
+        return {
             verdict:
                 compose.gaps === 0
                     ? "ok — every material composes to a captured fragment"
                     : `${compose.gaps} GAP(s) — a composed fragment matches no captured one`,
             ok: compose.gaps === 0,
-        });
-    } catch (error) {
-        steps.push({
-            name: "diff --compose",
-            verdict: `FAILED: ${(error as Error).message}`,
-            ok: false,
-        });
-    }
+        };
+    });
 
     console.log("");
     console.log(
@@ -781,10 +768,10 @@ export async function runDiagnose(
             (backend !== undefined ? ` (backend ${backend})` : "") +
             (seek !== undefined ? ` (seek ${seek}s)` : ""),
     );
-    for (const step of steps) {
-        console.log(`  ${step.name}: ${step.verdict}`);
+    for (const { name, verdict } of steps) {
+        console.log(`  ${name}: ${verdict}`);
     }
-    const ok = steps.every((step) => step.ok);
+    const ok = steps.every((result) => result.ok);
     if (ok) {
         console.log(
             "  every step is clean at this pose; a remaining residual is " +
