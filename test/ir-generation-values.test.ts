@@ -146,6 +146,13 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
             "[defs.a[0]!.toFixed(1), defs.N.toFixed(1)].join('+')",
             "4.0+4.0",
         ],
+        // An engine object beside it in a place, and one of its own properties defined.
+        [
+            "",
+            "const defs = { N: 4 }; const places = new Map<string, unknown>([['a', defs], ['b', scene]]); Object.defineProperties(scene, { mark: { value: true } }); console.log(places.size); scene.clearColor = { r: 0, g: 0, b: 0, a: 1 };",
+            n,
+            "4.0",
+        ],
         [
             "",
             "const defs = [{ N: 4 }]; const at = defs.find((each) => each.N === 4)!.N;",
@@ -155,6 +162,33 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
     ];
     for (const [helpers, inner, mark, value] of known)
         assert.equal(shaderMark(helpers, inner, mark), value, helpers + inner);
+    // The options of a material whose view has a property defined.
+    compileIrSource(
+        `interface Projection { readonly attributes: readonly "position"[]; readonly uniforms: readonly "worldViewProjection"[] }
+${engineProgram(
+    `const build = (projection: Projection) => createShaderMaterial({
+        name: "mark",
+        vertexSource: "struct VertexOutput{@builtin(position) position:vec4<f32>,};@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}",
+        fragmentSource: "@fragment fn mainFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}",
+        attributes: projection.attributes,
+        uniforms: projection.uniforms,
+    });
+    const ball = createSphere(engine, { segments: 8 });
+    const material = build({ attributes: ["position"], uniforms: ["worldViewProjection"] });
+    Object.defineProperties(createMaterialView(material, { features: 0 }), { depthOnlyFragment: { value: true } });
+    ball.material = material;
+    addToScene(scene, ball);`,
+    {
+        imports: [
+            "addToScene",
+            "createMaterialView",
+            "createSphere",
+            "createShaderMaterial",
+        ],
+    },
+)}`,
+        { fileName: "generation-values.ts" },
+    );
     const changed: readonly (readonly [string, string])[] = [
         ["const defs = { N: 4 }; const d = defs; d.N = 8;", n],
         ["const defs = { N: 4 }; const d = defs; d.N++;", n],
@@ -203,6 +237,14 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
             "const box = { set value(o: { N: number }) { o.N = 8; } }; box.value = defs;",
             "const other = Math.random() > 2 ? { N: 1 } : defs; other.N = 8;",
             "void Promise.resolve(defs).then((o) => { o.N = 8; });",
+            "const box: { of?: { N: number } } = {}; Object.defineProperty(box, 'of', { value: defs }); box.of!.N = 8;",
+            "const box: { of?: { N: number } } = {}; Object.defineProperties(box, { of: { get: () => defs } }); box.of!.N = 8;",
+            "const box: { of?: { N: number } } = {}; Object.defineProperty(box, 'of', { set(o: { N: number }) { o.N = 8; } }); box.of = defs;",
+            "Object.defineProperty(defs, 'N', { value: 8 });",
+            "setTimeout((o: { N: number }) => { o.N = 8; }, 0, defs);",
+            "const sent = new CustomEvent('sent', { detail: defs }); sent.detail.N = 8;",
+            "const raise = patch.bind(null, defs); raise();",
+            "const hooks = window as unknown as { defs: { N: number } }; hooks.defs = defs; hooks.defs.N = 8;",
         ].map((stores) => [`const defs = { N: 4 }; ${stores}`, n] as const),
     ];
     for (const [program, mark] of changed) {
@@ -218,6 +260,17 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
             program,
         );
     }
+    // An engine object hands on what a place that may hold others stores in it.
+    for (const stores of [
+        "scene.metadata = { defs }; scene.metadata.defs.N = 8;",
+        "const places: unknown[] = [scene, { N: 1 }]; (places[0] as { metadata: unknown }).metadata = defs; (scene.metadata as { N: number }).N = 8;",
+        "const key = String.fromCharCode(109) + 'etadata'; (scene as unknown as Record<string, unknown>)[key] = defs; (scene.metadata as { N: number }).N = 8;",
+    ])
+        assert.throws(
+            () => shaderMark("", `const defs = { N: 4 }; ${stores}`, n),
+            UNKNOWN_SOURCE,
+            stores,
+        );
     // A builder generation would run reads the record as its module builds it.
     assert.throws(
         () =>

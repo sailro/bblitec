@@ -21,6 +21,7 @@ import {
     classMethod,
     engineCallName,
     getterProperty,
+    isGlobalObject,
     unview,
     type IrArgument,
     type IrBlock,
@@ -43,10 +44,14 @@ import { engineHandleKind } from "./storage-types.js";
  * each name and the names a store writes. Two objects one place may hold are
  * of one class, so a store through any alias marks the literal's own.
  *
- * An engine operation reads its arguments but for the fields its descriptor
- * names (`writesFields`), and what it makes holds its options' fields; every
- * engine object is of one class. So is every object of the platform, with
- * what a platform call is given.
+ * The engine's objects are of one class and the platform's of another, their
+ * hosts: no literal is one, so a place that may hold one of them beside
+ * others is not of its class, but shares with it what it holds by name. An
+ * engine operation reads its arguments but for the fields its descriptor
+ * names (`writesFields`), and what it makes holds the fields of its options
+ * the type of the result declares. A platform call reads what it is given,
+ * and what its result, its callbacks and the platform's own properties of a
+ * program's type give may be any of it.
  */
 export interface LiteralAliases {
     /**
@@ -77,6 +82,10 @@ interface AliasClass {
     fields?: Map<string, AliasClass>;
     /** What they hold under a key only the run knows, which every property shares then. */
     elements?: AliasClass;
+    /** The hosts whose objects are among them: what both hold under one name is one class. */
+    hosts?: Set<AliasClass>;
+    /** Whether a name only the run knows reads them, a host's among them too. */
+    keyed?: boolean;
     /** The names a store writes. */
     written?: Set<string>;
     /** Whether a store may write any name. */
@@ -105,6 +114,9 @@ const SETTLED = "@value";
 const KEYS = "@key";
 /** What a generator's `next(value)` passes in. */
 const SENT = "@sent";
+
+/** What a host's objects hold by index. */
+const ITEMS = "@item";
 
 /** Library owners whose operations hand none of their arguments out. */
 const PURE_OWNERS =
@@ -146,9 +158,17 @@ function computeHolding(type: ts.Type): Holding {
     if (objects.length === 0) return "none";
     if (objects.every((member) => engineHandleKind(member) !== undefined))
         return "engine";
-    return objects.every((member) => declaredInDomLibrary(member.getSymbol()))
-        ? "platform"
-        : "plain";
+    return objects.every(isPlatformObject) ? "platform" : "plain";
+}
+
+/** Whether a type is a platform object's: one the platform's library declares a global for, as it does for no dictionary a literal is. */
+function isPlatformObject(type: ts.Type): boolean {
+    const symbol = type.getSymbol();
+    return (
+        symbol !== undefined &&
+        declaredInDomLibrary(symbol) &&
+        (symbol.flags & ts.SymbolFlags.Value) !== 0
+    );
 }
 
 /** The names a key's type allows, where it is a literal type or a union of them. */
@@ -175,6 +195,10 @@ export function literalAliases(
 ): LiteralAliases {
     const engine: AliasClass = {};
     const platform: AliasClass = {};
+    /** What the program gave the platform, which its properties may give back. */
+    const kept: AliasClass = {};
+    const isHost = (held: AliasClass): boolean =>
+        held === engine || held === platform;
     const thrown: AliasClass = {};
     const locals = new Map<IrLocal, AliasClass | undefined>();
     const functions = new Map<IrFunction, AliasClass>();
@@ -184,7 +208,14 @@ export function literalAliases(
     const copies: {
         readonly from: AliasClass;
         readonly to: AliasClass;
-        readonly named: boolean;
+        readonly named?: (name: string) => boolean;
+    }[] = [];
+    /** The properties a descriptor gives an object, one of a name or, where `all`, one by each of its own. */
+    const definitions: {
+        readonly target: AliasClass;
+        readonly descriptor: AliasClass;
+        readonly name?: string | undefined;
+        readonly all?: true;
     }[] = [];
     /** Counts what merges and new fields change, for the copies' fixpoint. */
     let changes = 0;
@@ -215,8 +246,39 @@ export function literalAliases(
             mergeRoots(find(next[0]), find(next[1]));
         merging = false;
     };
+    /** Has the objects of a host be among those of a class. */
+    const admit = (held: AliasClass, host: AliasClass): void => {
+        if (held.hosts?.has(host)) return;
+        (held.hosts ??= new Set()).add(host);
+        changes++;
+        shareWithHosts(held, held.fields?.keys() ?? []);
+        shareKeysWithHosts(held);
+    };
+    const shareWithHosts = (
+        held: AliasClass,
+        names: Iterable<string>,
+    ): void => {
+        if (!held.hosts) return;
+        for (const name of [...names])
+            if (!name.startsWith("@"))
+                for (const host of held.hosts)
+                    merge(
+                        held.elements ?? held.fields?.get(name),
+                        property(host, name),
+                    );
+    };
+    const shareKeysWithHosts = (held: AliasClass): void => {
+        if (!held.hosts || !held.keyed) return;
+        for (const host of held.hosts) merge(held.elements, keyed(host));
+    };
     const mergeRoots = (into: AliasClass, from: AliasClass): void => {
         if (into === from) return;
+        if (isHost(from)) [into, from] = [from, into];
+        if (isHost(into)) {
+            // A value of both is one of neither's: a cast the run refuses.
+            if (!isHost(from)) admit(from, into);
+            return;
+        }
         if ((from.fields?.size ?? 0) > (into.fields?.size ?? 0))
             [into, from] = [from, into];
         changes++;
@@ -224,6 +286,13 @@ export function literalAliases(
         if (from.writtenAny) into.writtenAny = true;
         if (from.opaque) into.opaque = true;
         if (from.instances) into.instances = true;
+        if (from.keyed) into.keyed = true;
+        for (const host of from.hosts ?? [])
+            (into.hosts ??= new Set()).add(host);
+        const names = into.hosts && [
+            ...(into.fields?.keys() ?? []),
+            ...(from.fields?.keys() ?? []),
+        ];
         if (from.written)
             if (into.written)
                 for (const name of from.written) into.written.add(name);
@@ -240,12 +309,15 @@ export function literalAliases(
             if (into.elements) merge(into.elements, from.elements);
             else into.elements = from.elements;
         shareProperties(into);
+        if (names) shareWithHosts(into, names);
+        shareKeysWithHosts(into);
         if (from.signature)
             if (into.signature) mergeSignatures(into.signature, from.signature);
             else into.signature = from.signature;
         delete from.fields;
         delete from.elements;
         delete from.written;
+        delete from.hosts;
         delete from.signature;
     };
     /** A key only the run knows may be any property's: those of a class read so are one class. */
@@ -268,15 +340,32 @@ export function literalAliases(
 
     const property = (of: AliasClass, name: string): AliasClass => {
         const held = find(of);
-        if (held.elements && !name.startsWith("@")) return find(held.elements);
+        if (held.elements && !name.startsWith("@")) {
+            shareWithHosts(held, [name]);
+            return find(find(held).elements!);
+        }
         const own = (held.fields ??= new Map()).get(name);
         if (own) return find(own);
         const made: AliasClass = {};
         held.fields.set(name, made);
         changes++;
-        return made;
+        shareWithHosts(held, [name]);
+        return find(made);
     };
-    const element = (of: AliasClass): AliasClass => {
+    /** What a class's objects hold by index, or under any name. */
+    const element = (of: AliasClass): AliasClass =>
+        isHost(find(of)) ? property(of, ITEMS) : elementsOf(of);
+    /** What they hold under a name only the run knows. */
+    const keyed = (of: AliasClass): AliasClass => {
+        const elements = elementsOf(of);
+        const held = find(of);
+        if (!held.keyed) {
+            held.keyed = true;
+            shareKeysWithHosts(held);
+        }
+        return find(elements);
+    };
+    const elementsOf = (of: AliasClass): AliasClass => {
         const held = find(of);
         if (!held.elements) {
             held.elements = {};
@@ -336,9 +425,8 @@ export function literalAliases(
         const holding = holdingOf(type);
         if (holding === "none") return undefined;
         if (holding === "plain") return held ?? {};
-        const own = holding === "engine" ? engine : platform;
-        merge(own, held);
-        return own;
+        // Whatever flows here, the value is the host's own.
+        return holding === "engine" ? engine : platform;
     };
     const local = (of: IrLocal): AliasClass | undefined => {
         if (!locals.has(of)) locals.set(of, typed(of.type));
@@ -519,7 +607,6 @@ export function literalAliases(
             copies.push({
                 from: constructorClass(cls.base),
                 to: made,
-                named: false,
             });
         return made;
     };
@@ -678,12 +765,50 @@ export function literalAliases(
         }
     };
 
+    /**
+     * What a library or platform function no table names does with what it is
+     * given: its result and its callbacks may be handed any of it, and the
+     * platform may keep it.
+     */
+    const unnamed = (
+        all: readonly Passed[],
+        result: ts.Type,
+    ): AliasClass | undefined => {
+        const isFunction = (type: ts.Type): boolean =>
+            type.getCallSignatures().length > 0;
+        const data = all.filter(
+            ({ held, type }) =>
+                held && !isHost(find(held)) && !isFunction(type),
+        );
+        const gives = holdingOf(result) === "plain";
+        const callbacks = all.filter(
+            ({ held, type }) => held && isFunction(type),
+        );
+        if (data.length === 0 && !gives) return undefined;
+        const mixed: AliasClass =
+            gives || callbacks.length > 0 ? blend(data) : {};
+        for (const { held, type } of callbacks) {
+            const of = signature(held!);
+            if (data.length > 0)
+                for (const [index] of (
+                    type.getCallSignatures()[0]?.parameters ?? []
+                ).entries()) {
+                    const parameter = parameterAt(of, index);
+                    if (!isHost(find(parameter))) merge(parameter, mixed);
+                }
+            if (gives) merge(mixed, of.result);
+        }
+        for (const { held } of data) merge(kept, held);
+        return gives ? settled(mixed) : undefined;
+    };
+
     /** What a library or platform call does with what it is given. */
     const library = (
         name: string,
         receiver: Passed | undefined,
         given: readonly Passed[],
         args: readonly IrArgument[],
+        result: ts.Type,
     ): AliasClass | undefined => {
         const own = receiver?.held;
         const first = given[0];
@@ -722,6 +847,7 @@ export function literalAliases(
                 if (own) {
                     const of = signature(own);
                     merge(of.receiver, first?.held);
+                    if (given.length < 2) return own;
                     const all: AliasClass = {};
                     for (const each of given.slice(1)) merge(all, each.held);
                     restFrom(of, 0, all);
@@ -808,6 +934,28 @@ export function literalAliases(
                 const entry = first && iterated(first.held, first.type);
                 return listOf(entry && property(entry, "1"));
             }
+            case "Object.defineProperties":
+                if (first?.held && given[1]?.held)
+                    definitions.push({
+                        target: first.held,
+                        descriptor: given[1].held,
+                        all: true,
+                    });
+                return first?.held;
+            case "Object.defineProperty":
+            case "Reflect.defineProperty": {
+                const names = args[1] && literalKeys(args[1].value.type);
+                if (first?.held && given[2]?.held)
+                    for (const key of names ?? [undefined])
+                        definitions.push({
+                            target: first.held,
+                            descriptor: given[2].held,
+                            name: key,
+                        });
+                return name === "Object.defineProperty"
+                    ? first?.held
+                    : undefined;
+            }
             case "Object.freeze":
             case "Object.seal":
             case "Object.preventExtensions":
@@ -827,7 +975,6 @@ export function literalAliases(
                         copies.push({
                             from: held,
                             to: first.held,
-                            named: false,
                         });
                 }
                 return first?.held;
@@ -843,20 +990,13 @@ export function literalAliases(
             return mixed;
         }
         if (PURE_OWNERS.test(name) || (receiver && !own)) return undefined;
-        // The platform reads what it is given and may hand it back.
-        let known = own !== undefined;
-        merge(platform, own);
-        for (const { held } of given)
-            if (held) {
-                merge(platform, held);
-                known = true;
-            }
-        return known ? platform : undefined;
+        return unnamed(receiver ? [receiver, ...given] : given, result);
     };
 
     const construction = (
         name: string,
         given: readonly Passed[],
+        result: ts.Type,
     ): AliasClass | undefined => {
         const [first, second] = given;
         switch (name) {
@@ -900,7 +1040,7 @@ export function literalAliases(
                 return first?.held;
             default:
                 if (LEAF_CLASSES.has(name)) return undefined;
-                return library(name, undefined, given, []);
+                return library(name, undefined, given, [], result);
         }
     };
 
@@ -919,6 +1059,7 @@ export function literalAliases(
         args: readonly IrArgument[],
         given: readonly Passed[],
         operation: string | undefined,
+        result: ts.Type,
     ): AliasClass | undefined => {
         switch (callee.kind) {
             case "function":
@@ -946,7 +1087,7 @@ export function literalAliases(
                 );
             }
             case "super-library":
-                for (const { held } of given) merge(platform, held);
+                unnamed(given, result);
                 return undefined;
             case "method": {
                 const receiver = expression(callee.receiver);
@@ -975,21 +1116,52 @@ export function literalAliases(
                     spread: false,
                 };
                 if (operation === undefined)
-                    return library(callee.name, receiver, given, args);
-                // What an engine operation makes holds its options' fields.
-                const made: AliasClass = {};
+                    return library(callee.name, receiver, given, args, result);
+                const made = resultOf(result);
                 const parameters = engineOperation(operation)?.parameters;
                 for (const [index, { held }] of given.entries()) {
-                    if (!held || find(held) === find(engine)) continue;
+                    if (!held || isHost(find(held))) continue;
                     const parameter = parameters?.[index];
                     if (parameter?.kind === "bag" && parameter.writesFields)
                         for (const name of parameter.writesFields)
                             write(held, name);
-                    copies.push({ from: held, to: made, named: true });
+                    copies.push({ from: held, ...made });
                 }
-                return made;
+                return made.held;
             }
         }
+    };
+
+    /**
+     * What an engine operation makes, a promise of it included, and which
+     * fields of its options a read of it gives: those its type declares,
+     * a function never read from it.
+     */
+    const resultOf = (
+        type: ts.Type,
+    ): {
+        readonly held: AliasClass;
+        readonly to: AliasClass;
+        readonly named: (name: string) => boolean;
+    } => {
+        const made = checker.getAwaitedType(type) ?? type;
+        const isObject = holdingOf(made) === "engine";
+        const to: AliasClass = isObject ? engine : {};
+        return {
+            held: made === type ? to : promiseOf(to),
+            to,
+            named: (name) => {
+                if (!isObject) return true;
+                const declared = checker.getPropertyOfType(
+                    checker.getNonNullableType(made),
+                    name,
+                );
+                return (
+                    declared !== undefined &&
+                    holdingOf(checker.getTypeOfSymbol(declared)) === "plain"
+                );
+            },
+        };
     };
 
     /** Walks a store's target; `held`, the value stored. */
@@ -1031,9 +1203,9 @@ export function literalAliases(
     ): AliasClass => {
         const names = literalKeys(index.type);
         const name = names?.length === 1 ? names[0] : undefined;
-        return name !== undefined && !checker.isArrayType(object.type)
-            ? property(held, name)
-            : element(held);
+        if (name !== undefined && !checker.isArrayType(object.type))
+            return property(held, name);
+        return holdsOnly(index.type, ["number"]) ? element(held) : keyed(held);
     };
 
     const expression = (value: IrExpression): AliasClass | undefined => {
@@ -1053,6 +1225,7 @@ export function literalAliases(
                     ? instanceClass(current.owner)
                     : signature(functionClass(current)).receiver;
             case "global": {
+                if (isGlobalObject(value)) return platform;
                 const facts = LIBRARY_CALL_FACTS.get(value.name);
                 const made: AliasClass = {};
                 if (
@@ -1071,9 +1244,23 @@ export function literalAliases(
                 return functionClass(value.function);
             case "property": {
                 const object = expression(value.object);
-                return object && holdingOf(value.type) !== "none"
-                    ? property(object, value.name)
-                    : undefined;
+                if (!object || holdingOf(value.type) === "none")
+                    return undefined;
+                const held = property(object, value.name);
+                if (
+                    holdingOf(value.type) === "plain" &&
+                    value.type.getCallSignatures().length === 0 &&
+                    declaredInDomLibrary(
+                        checker.getPropertyOfType(
+                            checker.getNonNullableType(value.object.type),
+                            value.name,
+                        ),
+                    )
+                ) {
+                    merge(held, kept);
+                    merge(held, element(kept));
+                }
+                return find(held);
             }
             case "private": {
                 const object = expression(value.object);
@@ -1099,6 +1286,7 @@ export function literalAliases(
                     value.arguments,
                     passed(value.arguments),
                     engineCallName(value),
+                    value.type,
                 );
             case "tagged-template": {
                 const given: Passed[] = value.values.map((each) => ({
@@ -1112,6 +1300,7 @@ export function literalAliases(
                     [],
                     [{ held: {}, type: value.type, spread: false }, ...given],
                     undefined,
+                    value.type,
                 );
             }
             case "new": {
@@ -1128,7 +1317,11 @@ export function literalAliases(
                     passed(value.arguments),
                 );
             case "new-intrinsic":
-                return construction(value.name, passed(value.arguments));
+                return construction(
+                    value.name,
+                    passed(value.arguments),
+                    value.type,
+                );
             case "dynamic-import":
                 expression(value.specifier);
                 return undefined;
@@ -1176,8 +1369,7 @@ export function literalAliases(
                         }
                         default: {
                             const from = expression(member.value);
-                            if (from)
-                                copies.push({ from, to: made, named: false });
+                            if (from) copies.push({ from, to: made });
                         }
                     }
                 return made;
@@ -1281,6 +1473,27 @@ export function literalAliases(
         if (name === PROXIED_FIELD) merge(made, held);
     };
 
+    /** Defines the property `name` of an object, or one of any name, by a descriptor. */
+    const define = (
+        target: AliasClass,
+        descriptor: AliasClass,
+        name: string | undefined,
+    ): void => {
+        write(target, name);
+        const { elements, fields } = find(descriptor);
+        const value = elements ?? fields?.get("value");
+        const get = elements ?? fields?.get("get");
+        const set = elements ?? fields?.get("set");
+        if (!value && !get && !set) return;
+        const held =
+            name === undefined ? keyed(target) : property(target, name);
+        merge(held, value);
+        for (const accessor of [get, set])
+            if (accessor) merge(signature(accessor).receiver, target);
+        if (get) merge(held, signature(get).result);
+        if (set) merge(held, parameterAt(signature(set), 0));
+    };
+
     const statement = (value: IrStatement): void => {
         switch (value.kind) {
             case "expression":
@@ -1379,11 +1592,22 @@ export function literalAliases(
         for (const { from, to, named } of copies) {
             const source = find(from);
             if (source === find(to)) continue;
-            if (source.elements && !named) merge(element(to), source.elements);
+            if (source.elements && (!named || source.keyed))
+                merge(keyed(to), source.elements);
             for (const [name, held] of [...(find(from).fields ?? [])])
-                if (!name.startsWith("@") || name === ITERATOR_FIELD)
+                if (
+                    (!name.startsWith("@") || name === ITERATOR_FIELD) &&
+                    (!named || named(name))
+                )
                     merge(property(to, name), held);
         }
+        for (const { target, descriptor, name, all } of definitions)
+            if (all) {
+                const { elements, fields } = find(descriptor);
+                if (elements) define(target, elements, undefined);
+                for (const [key, held] of [...(fields ?? [])])
+                    if (!key.startsWith("@")) define(target, held, key);
+            } else define(target, descriptor, name);
     }
     // Code not followed may change what it holds at any depth.
     const reached = new Set<AliasClass>();
