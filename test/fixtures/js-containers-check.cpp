@@ -1,5 +1,7 @@
 #include <bblite/js_data.hpp>
 
+#include "allocation-tracker.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -212,6 +214,32 @@ void collections_refill() {
     map.set(1.0, "again");
     REQUIRE(map.size() == 1 && *map.get_owned(1.0) == "again");
 }
+
+/** The allocations of `run`, the second time it runs: the first one may fill what is kept. */
+template <typename Run> std::size_t allocations_of(Run run) {
+    run();
+    const std::size_t before = allocation_count;
+    run();
+    return allocation_count - before;
+}
+
+/** An empty collection has no memory of its own to ask for, and one filled again asks for none. */
+void small_collections_allocate_little() {
+#if !defined(__SANITIZE_ADDRESS__)
+    REQUIRE(allocations_of([] { Map<double, double> empty; }) == 0);
+    REQUIRE(allocations_of([] { Set<std::string> empty; }) == 0);
+    Map<double, double> numbers;
+    Set<std::string> names;
+    REQUIRE(allocations_of([&] {
+                numbers.clear();
+                names.clear();
+                for (int key = 0; key < 10; ++key) {
+                    numbers.set(key, key);
+                    names.add(std::to_string(key));
+                }
+            }) == 0);
+#endif
+}
 } // namespace
 
 int main() {
@@ -220,5 +248,6 @@ int main() {
         [](int step) { return "a text longer than the inline room " + std::to_string(step); });
     numbers_key_a_map();
     collections_refill();
+    small_collections_allocate_little();
     std::puts("containers: ok");
 }

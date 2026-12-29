@@ -2613,7 +2613,7 @@ template <typename T> struct InsertionOrderedSlot {
 
 template <typename T> struct InsertionOrderedStorage {
     using Slot = InsertionOrderedSlot<T>;
-    using Slots = std::list<Slot, NodeAllocator<Slot>>;
+    using Slots = std::list<Slot, NodeAllocator<Slot, Slot>>;
 
     void sweep_deleted() {
         for (auto entry = entries.begin(); entry != entries.end();) {
@@ -2621,8 +2621,8 @@ template <typename T> struct InsertionOrderedStorage {
         }
     }
 
-    NodePool nodes;
-    Slots entries{NodeAllocator<Slot>(nodes)};
+    NodePool<Slot> nodes;
+    Slots entries{NodeAllocator<Slot, Slot>(nodes)};
     std::size_t iterator_count = 0;
     gc::Node* allocation = nullptr;
     void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
