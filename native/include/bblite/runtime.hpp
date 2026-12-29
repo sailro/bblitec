@@ -2387,6 +2387,12 @@ struct RenderTargetRecord {
     std::optional<DepthCompare> depth_compare{};
     /** A retired internal target keeps its handle slot without retaining attachments. */
     bool retired = false;
+    /**
+     * `disposeRenderTarget` destroyed a plain target's attachments. The
+     * program may still hold the target: the next frame whose task writes it
+     * allocates it again, as that task's record does in the pin.
+     */
+    mutable bool released = false;
     std::uint32_t generation = 0;
     /** The CSM static cache copies this depth into another target, or out of one. */
     bool copy_source = false;
@@ -7041,6 +7047,11 @@ inline void retire_material_record(Engine& engine, MaterialHandle handle) {
         engine.free_material_slots.push_back(handle.value);
 }
 
+/** Whether a target may hold attachments. */
+[[nodiscard]] inline bool render_target_allocated(const RenderTargetRecord& record) {
+    return !record.retired && !record.released;
+}
+
 /** Stores a render target record in a retired slot (at the next generation) or appends one. */
 inline RenderTargetHandle store_render_target_record(Engine& engine, RenderTargetRecord record) {
     record.retired = false;
@@ -7065,6 +7076,34 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
     ++engine.render_targets_version;
     if (has_next_generation(generation))
         engine.free_render_target_slots.push_back(handle.value);
+}
+
+/** Destroys a non-swapchain render target's attachments and keeps its record. */
+inline void release_render_target_record(Engine& engine, RenderTargetHandle handle) {
+    RenderTargetRecord* found = handle_find(engine.render_targets, handle);
+    if (!found || found->swapchain || !render_target_allocated(*found))
+        return;
+    found->released = true;
+    found->color_view = false;
+    found->color_texture = {};
+    ++engine.render_targets_version;
+}
+
+/**
+ * Disposes a target only its disposed owner names: its slot is offered for
+ * reuse, unless another target still takes its extent from it.
+ */
+inline void dispose_owned_render_target(Engine& engine, RenderTargetHandle handle) {
+    if (handle.value == invalid_handle)
+        return;
+    const bool scaled = std::any_of(engine.render_targets.begin(), engine.render_targets.end(),
+                                    [handle](const RenderTargetRecord& record) {
+                                        return !record.retired && record.scale_source == handle;
+                                    });
+    if (scaled)
+        release_render_target_record(engine, handle);
+    else
+        retire_render_target_record(engine, handle);
 }
 
 /** Engine identity in source data. Realm engines retain their actual owner;

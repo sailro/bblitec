@@ -781,6 +781,12 @@ function reachOnce(
                 ),
             () => undefined,
         );
+    // `disposeScene` disposes the scene's frame graph, each task its targets.
+    if (
+        state.features.has("scene:disposal") &&
+        state.features.has("frame-graph:resources")
+    )
+        reachFeature(state, "frame-graph:disposal");
     // The GPU task timer brackets the scene's frame graph tasks
     // (`gpuTaskTimerExecute`): a program timing them, wherever it reaches
     // the timing, registers each scene through its default render task.

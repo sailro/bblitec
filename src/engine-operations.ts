@@ -8376,7 +8376,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     disposeScene: {
-        features: [],
+        features: ["scene:disposal"],
         parameters: [handle("scene")],
         required: 1,
         spellNoEngine: ([scene]) => SCENE_REGISTRATION.disposeCpp(scene ?? ""),
@@ -13192,7 +13192,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     disposeUtilityLayer: {
-        features: [],
+        features: ["scene:disposal"],
         parameters: [handle("utility-layer")],
         required: 1,
         spell: (engine, [layer]) =>

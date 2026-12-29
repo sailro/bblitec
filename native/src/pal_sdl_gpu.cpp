@@ -2146,7 +2146,7 @@ class SdlSceneRun {
                     if (task.effect.effect.value >= engine.effect_wrappers.size() ||
                         task.effect.target.value >= engine.render_targets.size() ||
                         task.effect.target.value >= state.render_targets.size() ||
-                        engine.render_targets[task.effect.target.value].retired)
+                        !render_target_allocated(engine.render_targets[task.effect.target.value]))
                         continue;
                     if (state.effect_tasks.size() < engine.frame_tasks.size())
                         state.effect_tasks.resize(engine.frame_tasks.size());

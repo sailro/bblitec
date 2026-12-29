@@ -1349,6 +1349,29 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-scene-shared-target",
+        name: "Regression - Scene Shared Target",
+        source: "examples/regression-scene-shared-target.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Shared Target",
+        buildDirectory: "native/build-regression-scene-shared-target-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-scene-shared-target/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-scene-shared-target",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [0, 102, 26],
+            backgroundThreshold: 30,
+            // The second scene draws once the first one is disposed.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "20",
+            },
+        },
+    },
+    {
         id: "regression-no-camera-floating-origin",
         name: "Regression - No Camera Floating Origin",
         source: "examples/regression-no-camera-floating-origin.ts",

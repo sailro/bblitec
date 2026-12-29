@@ -241,6 +241,7 @@ export const featureSources: Record<Feature, string[]> = {
     "scene:node-transforms": [],
     "scene:node-hierarchy": [],
     "scene:overlay": [],
+    "scene:disposal": [],
     "shadow:esm": [],
     "shadow:pcf": [],
     "shadow:pcf-directional": [],
@@ -368,6 +369,7 @@ export const featureSources: Record<Feature, string[]> = {
     "frame-graph:task-build": [],
     "frame-graph:task-disposal": [],
     "frame-graph:task-method-slots": [],
+    "frame-graph:disposal": [],
     "frame-graph:live-task-add": [],
     "frame-graph:task-removal": [],
     // A standalone FrameGraphContext has its own task-only driver. It does
@@ -523,8 +525,8 @@ export function asFeatures(names: readonly string[]): Feature[] {
  * same site, and its own implications follow in turn.
  */
 const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
-    "frame-graph:task-method-slots": [
-        "effect:wrapper",
+    "frame-graph:task-method-slots": ["effect:wrapper", "frame-graph:disposal"],
+    "frame-graph:disposal": [
         "frame-graph:task-disposal",
         "frame-graph:target-disposal",
     ],

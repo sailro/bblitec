@@ -2050,6 +2050,7 @@ export type Feature =
     | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
+    | "scene:disposal"
     // The Vec3 arithmetic of `src/math`, which a scene calls directly and
     // the pin's detailed picking imports.
     | "math:vec3"
@@ -2169,6 +2170,7 @@ export type Feature =
     | "frame-graph:task-build"
     | "frame-graph:task-disposal"
     | "frame-graph:task-method-slots"
+    | "frame-graph:disposal"
     | "frame-graph:live-task-add"
     | "frame-graph:task-removal"
     | "renderer:frame-graph"

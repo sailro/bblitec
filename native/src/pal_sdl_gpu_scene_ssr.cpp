@@ -614,7 +614,7 @@ void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
         if (task.kind == FrameTaskKind::generate_mipmaps &&
             task.generate_mipmaps.target.value < engine.render_targets.size() &&
             task.generate_mipmaps.target.value < state.render_targets.size() &&
-            !engine.render_targets[task.generate_mipmaps.target.value].retired) {
+            render_target_allocated(engine.render_targets[task.generate_mipmaps.target.value])) {
             const GpuRenderTarget& target =
                 pal::resolve_gpu_target(engine, state.render_targets, task.generate_mipmaps.target,
                                         pal::task_target_user(task));
@@ -702,7 +702,7 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
                 const RenderTargetHandle th = task.depth_pyramid.source->target;
                 if (th.value >= engine.render_targets.size() ||
                     th.value >= state.render_targets.size() ||
-                    engine.render_targets[th.value].retired)
+                    !render_target_allocated(engine.render_targets[th.value]))
                     continue;
                 const GpuRenderTarget& rt = pal::resolve_gpu_target(
                     engine, state.render_targets, th, pal::task_target_user(task));
@@ -727,7 +727,7 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
                 const RenderTargetHandle th = opts.source_texture.target;
                 if (th.value >= engine.render_targets.size() ||
                     th.value >= state.render_targets.size() ||
-                    engine.render_targets[th.value].retired)
+                    !render_target_allocated(engine.render_targets[th.value]))
                     continue;
                 const GpuRenderTarget& rt = pal::resolve_gpu_target(
                     engine, state.render_targets, th, pal::task_target_user(task));
@@ -749,7 +749,7 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
         if (task.kind == FrameTaskKind::generate_mipmaps &&
             task.generate_mipmaps.target.value < engine.render_targets.size() &&
             task.generate_mipmaps.target.value < state.render_targets.size() &&
-            !engine.render_targets[task.generate_mipmaps.target.value].retired) {
+            render_target_allocated(engine.render_targets[task.generate_mipmaps.target.value])) {
             const GpuRenderTarget& target =
                 pal::resolve_gpu_target(engine, state.render_targets, task.generate_mipmaps.target,
                                         pal::task_target_user(task));

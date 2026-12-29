@@ -122,7 +122,7 @@ inline const RenderTargetRecord& resolve_render_target(const Engine& engine,
 #if BBLITE_RENDER_TARGET_DISPOSAL
     if (handle.value < engine.render_targets.size()) {
         const RenderTargetRecord& slot = engine.render_targets[handle.value];
-        if (slot.retired || slot.generation != handle.generation)
+        if (!render_target_allocated(slot) || slot.generation != handle.generation)
             refuse_disposed_render_target(user);
     }
 #endif
@@ -239,13 +239,16 @@ void visit_task_textures(const FrameTaskRecord& task, Sampled&& sampled, Attache
 
 #if BBLITE_RENDER_TARGET_DISPOSAL
 namespace detail {
-/** Each render target an executed task's own record names, before the frame encodes it. */
-template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visit&& visit) {
-    const auto texture = [&visit](const RenderTextureRef& reference) {
-        if (reference.source == RenderTextureSource::render_target)
-            visit(reference.target);
+/** The render targets an executed task's record reads (`sampled`) and writes (`written`). */
+template <class Sampled, class Written>
+void visit_task_targets(const FrameTaskRecord& task, Sampled&& sampled, Written&& visit) {
+    const auto texture = [](auto& target) {
+        return [&target](const RenderTextureRef& reference) {
+            if (reference.source == RenderTextureSource::render_target)
+                target(reference.target);
+        };
     };
-    visit_task_textures(task, texture, texture);
+    visit_task_textures(task, texture(sampled), texture(visit));
     const auto passes = [&](const PostProcessTaskOptions& options) {
         for (const PostProcessPassOptions& pass : options.passes) {
             visit(pass.target);
@@ -269,9 +272,9 @@ template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visi
         passes(task.post_process);
         return;
     case FrameTaskKind::screen_space:
-        for (const RenderTargetHandle target :
-             {task.screen_space.source, task.screen_space.depth, task.screen_space.target})
-            visit(target);
+        sampled(task.screen_space.source);
+        sampled(task.screen_space.depth);
+        visit(task.screen_space.target);
         for (const RenderTargetHandle target : task.screen_space.intermediates)
             visit(target);
         for (const RenderTargetHandle target :
@@ -283,7 +286,7 @@ template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visi
         visit(task.effect.target);
         return;
     case FrameTaskKind::depth_resolve:
-        visit(task.depth_resolve.source);
+        sampled(task.depth_resolve.source);
         visit(task.depth_resolve.target);
         return;
     case FrameTaskKind::ssr:
@@ -310,37 +313,63 @@ template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visi
 #endif
 
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-/**
- * Every registered scene's and frame-graph context's executed tasks, before
- * a frame encodes any: each is recorded and not disposed (the generated
- * `require_executable_task`) and names only live targets.
- */
-inline void require_executable_frame_tasks(const Engine& engine) {
-    const auto require = [&engine](TaskHandle handle) {
+/** Every registered scene's and frame-graph context's executed tasks. */
+template <class Visit> void visit_executed_frame_tasks(const Engine& engine, Visit&& visit) {
+    const auto each = [&](TaskHandle handle) {
         const FrameTaskRecord* task = handle_find(engine.frame_tasks, handle);
-        if (!task || !frame_task_executes(*task))
-            return;
-#if BBLITE_TASK_DISPOSAL || BBLITE_LIVE_TASK_ADD
-        require_executable_task(*task);
-#endif
-#if BBLITE_RENDER_TARGET_DISPOSAL
-        // The encoding resolves each through the same lookup; this refuses
-        // before the frame encodes anything.
-        detail::visit_task_targets(
-            *task, [&engine, user = task_target_user(*task)](RenderTargetHandle target) {
-                if (target.value != invalid_handle && target.value < engine.render_targets.size())
-                    resolve_render_target(engine, target, user);
-            });
-#endif
+        if (task && frame_task_executes(*task))
+            visit(*task);
     };
     for (const auto& scene : engine.scenes())
         if (scene)
             for (const TaskHandle task : scene->frame_passes())
-                require(task);
+                each(task);
     for (const FrameGraphContext* graph : engine.frame_graph_contexts())
         if (graph)
             for (const TaskHandle task : graph->tasks)
-                require(task);
+                each(task);
+}
+
+/**
+ * The executed tasks before a frame encodes any: each is recorded and not
+ * disposed (the generated `require_executable_task`) and names only live
+ * targets, a released one it writes being live again. Whether a target came
+ * back, which the frame then allocates.
+ */
+[[nodiscard]] inline bool prepare_executed_frame_tasks(const Engine& engine) {
+    bool revived = false;
+#if BBLITE_RENDER_TARGET_DISPOSAL
+    visit_executed_frame_tasks(engine, [&](const FrameTaskRecord& task) {
+#if BBLITE_TASK_DISPOSAL
+        if (task.disposed)
+            return;
+#endif
+        detail::visit_task_targets(
+            task, [](RenderTargetHandle) {},
+            [&](RenderTargetHandle target) {
+                const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+                if (!record || record->retired || !record->released)
+                    return;
+                record->released = false;
+                revived = true;
+            });
+    });
+#endif
+    visit_executed_frame_tasks(engine, [&](const FrameTaskRecord& task) {
+#if BBLITE_TASK_DISPOSAL || BBLITE_LIVE_TASK_ADD
+        require_executable_task(task);
+#endif
+#if BBLITE_RENDER_TARGET_DISPOSAL
+        // The encoding resolves each through the same lookup; this refuses
+        // before the frame encodes anything.
+        const auto live = [&engine, user = task_target_user(task)](RenderTargetHandle target) {
+            if (target.value != invalid_handle && target.value < engine.render_targets.size())
+                resolve_render_target(engine, target, user);
+        };
+        detail::visit_task_targets(task, live, live);
+#endif
+    });
+    return revived;
 }
 #endif
 
