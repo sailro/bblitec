@@ -180,7 +180,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 200 | <img src="images/scenes/scene200.png" alt="Scene 200 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix Off |
 | 201 | <img src="images/scenes/scene201.png" alt="Scene 201 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix On |
 | 202 | <img src="images/scenes/scene202.png" alt="Scene 202 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Point Light |
-| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Floating Origin Spot Light |
+| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Spot Light |
 | 204 | <img src="images/scenes/scene204.png" alt="Scene 204 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Thin Instances |
 | 205 | <img src="images/scenes/scene205.png" alt="Scene 205 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Facing Billboards |
 | 206 | <img src="images/scenes/scene206.png" alt="Scene 206 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Cutout Billboards |
@@ -300,7 +300,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 351 | <img src="images/scenes/scene351.png" alt="Scene 351 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Volumetric Fog Atmosphere; height falloff, self-shadowing, far field, temporal reprojection, PCF shadows |
 | 352 | <img src="images/scenes/scene352.png" alt="Scene 352 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Fog Volumes; additive/replace/override/subtract volumes, custom density source, 3D density mask, self-shadowing |
 | 353 | <img src="images/scenes/scene353.png" alt="Scene 353 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bent Normals (Right-Handed) |
-| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
+| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
 | 359 | <img src="images/scenes/scene359.png" alt="Scene 359 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Values and Math |
 | 360 | <img src="images/scenes/scene360.png" alt="Scene 360 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Shared Buffers |
 | 361 | <img src="images/scenes/scene361.png" alt="Scene 361 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Morph Targets |
