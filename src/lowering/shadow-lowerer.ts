@@ -1906,8 +1906,8 @@ inline std::uint64_t shadow_caster_version_sum(
 struct ShadowRefreshGate {
     std::uint64_t last_caster_version = 0;
     std::uint64_t last_caster_packet_version = 0;
-    Vec3 last_light_position{};
-    Vec3 last_light_direction{};
+    Vec3d last_light_position{};
+    Vec3d last_light_direction{};
     std::array<float, 16> last_light_matrix{};
     double last_light_angle = 0.0;
     double last_light_parameter_version = 0.0;
@@ -2429,6 +2429,7 @@ export function shadowFactorySource(
 ${csmCache ? "#include <bblite/upstream/csm_static_cache.hpp>\n" : ""}\
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -2440,14 +2441,17 @@ ${shadowGeneratorFactory({
     options: "PcfSpotShadowOptions",
     article: "A PCF spotlight shadow generator",
     lightKind: "spot",
-    fields: ["map_size", "bias", "darkness", "near_plane", "far_plane"],
+    fields: ["map_size", "bias", "darkness", "near_plane"],
     // A first fit before any frame. The pin leaves `_lightMatrix` zero until
     // `renderPcfShadowMap` runs, so this is this port's own eagerness rather
     // than the factory's -- harmless because the refresh runs before the
     // first draw, and taken at the zero offset because a camera that has not
     // moved is the zero offset in either mode.
-    tail: `    upstream::update_pcf_spot_shadow(
-        generator, ${recordAt("engine.lights", "light")}, Vec3d{});`,
+    tail: `    const LightRecord& spot = ${recordAt("engine.lights", "light")};
+    generator.far_plane = options.far_plane.value_or(
+        spot.range == std::numeric_limits<double>::max()
+            ? upstream::pcf_spot_unbounded_far : spot.range);
+    upstream::update_pcf_spot_shadow(generator, spot, Vec3d{});`,
 })}
 ${
     !pcfDirectionalShadows

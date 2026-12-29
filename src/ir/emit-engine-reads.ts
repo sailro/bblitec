@@ -3,7 +3,12 @@
  * queries (`inTest`, `read`, `wholeRead`, `vectorComponentRead`, `colorField`,
  * `taskTexture`, `styleAttribute`, `markupQuery`, `packagedFetch`).
  */
-import { lightVectorAxis } from "../compiler/assignments.js";
+import {
+    CLUSTERED_CONTAINER_FIELDS,
+    CLUSTERED_LIGHT_FIELDS,
+    CLUSTERED_LIGHT_LISTS,
+    lightVectorAxis,
+} from "../compiler/assignments.js";
 import { offscreenCanvasSizeCpp } from "../compiler/canvas.js";
 import {
     cameraVectorComponentRead,
@@ -464,16 +469,19 @@ export function emitEngineRead(
             value: true,
         };
     }
-    if (
-        object.handle === "clustered-light-container" &&
-        (name === "pointLights" || name === "spotLights")
-    ) {
-        const field = name === "pointLights" ? "point_lights" : "spot_lights";
-        const isSpot = name === "spotLights" ? "true" : "false";
-        return {
-            cpp: `[&](const bbl::ClusteredLightContainerHandle c) -> bbl::ir::Value { const auto n = bbl::handle_at(${engine()}.clustered_light_containers, c).${field}.size(); bbl::js::Array<bbl::ir::Value> out; out.reserve(n); for (std::size_t i = 0; i < n; ++i) out.push_back(bbl::ir::box_engine<bbl::ClusteredLightHandle>(bbl::ClusteredLightHandle{static_cast<std::uint32_t>(i), c, ${isSpot}})); return bbl::ir::Value(std::move(out)); }(${object.cpp})`,
-            value: true,
-        };
+    if (object.handle === "clustered-light-container") {
+        const spots = CLUSTERED_LIGHT_LISTS[name];
+        if (spots !== undefined)
+            return {
+                cpp: `bbl::ir::clustered_lights_value(${engine()}, ${object.cpp}, ${spots})`,
+                value: true,
+            };
+        const field = CLUSTERED_CONTAINER_FIELDS[name];
+        if (field)
+            return {
+                cpp: `${recordAt(`${engine()}.clustered_light_containers`, object.cpp)}.${field}`,
+                primitive: "number",
+            };
     }
     const shaderRead =
         object.handle === "material"
@@ -557,19 +565,18 @@ export function emitEngineRead(
             handle: "message-port",
         };
     }
-    if (object.handle === "clustered-light") {
-        if (name === "intensity" || name === "range" || name === "angle") {
-            return {
-                cpp: `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name}`,
-                primitive: "number",
-            };
-        }
-        if (name === "position" || name === "diffuse" || name === "direction") {
-            return {
-                cpp: `[&](const auto& v) { return bbl::ir::record_numbers({v[0], v[1], v[2]}); }(bbl::clustered_light_at(${engine()}, ${object.cpp}).${name})`,
-                value: true,
-            };
-        }
+    const clusteredField =
+        object.handle === "clustered-light"
+            ? CLUSTERED_LIGHT_FIELDS[name]
+            : undefined;
+    if (clusteredField) {
+        const field = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name}`;
+        return clusteredField.kind === "number"
+            ? { cpp: field, primitive: "number" }
+            : {
+                  cpp: `bbl::ir::clustered_vector_value(${field})`,
+                  value: true,
+              };
     }
     const location =
         object.handle &&

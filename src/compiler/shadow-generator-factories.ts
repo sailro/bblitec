@@ -152,14 +152,13 @@ export const SHADOW_GENERATOR_FACTORIES: Readonly<
         options: spotOptions,
         unread: pcfUnreadOptions,
         emitted: spotOptions,
-        // `far` resolves against the light's own range, which a scene-code
-        // spot leaves at MAX_VALUE.
+        // An omitted `far` is the light's range where the generator is made.
         defaults: {
             mapSize: "bbl::upstream::pcf_spot_default_map_size",
             bias: "bbl::upstream::pcf_spot_default_bias",
             darkness: "bbl::upstream::pcf_spot_default_darkness",
             near: "bbl::upstream::pcf_spot_default_near",
-            far: "bbl::upstream::pcf_spot_unbounded_far",
+            far: "std::optional<double>{}",
         },
         generationResolved: [],
         runtimeExtents: ["mapSize"],

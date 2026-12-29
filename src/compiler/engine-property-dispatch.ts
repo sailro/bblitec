@@ -9,7 +9,9 @@
  */
 import { stringLiteral } from "../cpp-literals.js";
 import {
-    directPropertyPrecision,
+    CLUSTERED_CONTAINER_FIELDS,
+    CLUSTERED_LIGHT_FIELDS,
+    CLUSTERED_LIGHT_LISTS,
     lightProperties,
     lightSetter,
     materialRecordField,
@@ -181,7 +183,7 @@ function materialRecordFieldProperties(): DynamicPropertyEntry[] {
         }
         return familyProperty(found.family, {
             keys: [name],
-            get: `Value(static_cast<double>(${field}))`,
+            get: `Value(${field})`,
             set: [
                 `${field} = static_cast<float>(to_number(value));`,
                 "++rec.ubo_version;",
@@ -518,7 +520,7 @@ const CAMERA_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["target", "position"],
         getBody: [
-            "LiveVec3 live{WeakEngine{engine}, {}, {}, LiveVec3::Kind::camera_position, handle};",
+            "LiveVec3 live{WeakEngine{engine}, {}, LiveVec3::Kind::camera_position, handle};",
             'if (key == "target") {',
             "    if (rec.target_object)",
             "        return stored_camera_target(rec);",
@@ -551,47 +553,49 @@ const TASK_PROPERTIES: readonly DynamicPropertyEntry[] = [
     recordFieldProperty("task", "enabled", true),
 ];
 
-const CLUSTERED_LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
+/** A clustered light's fields (`CLUSTERED_LIGHT_FIELDS`); only a spot has a cone. */
+const CLUSTERED_LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] =
+    Object.entries(CLUSTERED_LIGHT_FIELDS).map(
+        ([name, { kind, spot }]): DynamicPropertyEntry => {
+            const field = `rec.${name}`;
+            const entry =
+                kind === "number"
+                    ? {
+                          get: `Value(${field})`,
+                          set: [`${field} = to_number(value);`],
+                      }
+                    : {
+                          get: `clustered_vector_value(${field})`,
+                          set: [`${field} = clustered_vector(value);`],
+                      };
+            return spot
+                ? memberWhen("handle.spot", { keys: [name], ...entry })
+                : { keys: [name], ...entry, has: "always" };
+        },
+    );
+
+/** A clustered container's tiling and its light lists. */
+const CLUSTERED_CONTAINER_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
-        keys: ["range"],
-        get: "Value(rec.range)",
-        set: ["rec.range = to_number(value);"],
+        keys: ["kind"],
+        get: 'Value(std::string("clusteredLightContainer"))',
         has: "always",
     },
-    {
-        keys: ["intensity"],
-        get: "Value(rec.intensity)",
-        set: ["rec.intensity = to_number(value);"],
-        has: "always",
-    },
-    {
-        keys: ["angle"],
-        get: "Value(rec.angle)",
-        set: ["rec.angle = to_number(value);"],
-        has: "always",
-    },
-    {
-        keys: ["position", "diffuse", "direction"],
-        getBody: [
-            "const LiveVec3::Kind kind =",
-            '    key == "position"',
-            "        ? LiveVec3::Kind::clustered_position",
-            '        : (key == "diffuse" ? LiveVec3::Kind::clustered_diffuse',
-            "                            : LiveVec3::Kind::clustered_direction);",
-            "return box_engine(LiveVec3{WeakEngine{engine}, LightHandle{}, handle, kind});",
-        ],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "const js::Tuple<3> v3{lanes[0], lanes[1], lanes[2]};",
-            'if (key == "position")',
-            "    rec.position = v3;",
-            'else if (key == "diffuse")',
-            "    rec.diffuse = v3;",
-            "else",
-            "    rec.direction = v3;",
-        ],
-        has: "always",
-    },
+    ...Object.entries(CLUSTERED_CONTAINER_FIELDS).map(
+        ([name, field]): DynamicPropertyEntry => ({
+            keys: [name],
+            get: `Value(rec.${field})`,
+            set: [`rec.${field} = to_number(value);`],
+            has: "always",
+        }),
+    ),
+    ...Object.entries(CLUSTERED_LIGHT_LISTS).map(
+        ([name, spot]): DynamicPropertyEntry => ({
+            keys: [name],
+            get: `clustered_lights_value(engine, handle, ${spot})`,
+            has: "always",
+        }),
+    ),
 ];
 
 const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] = [
@@ -718,9 +722,9 @@ function lightKindCpp(kinds: readonly LightKind[]): string {
 
 /**
  * Each scalar and colour of a light, of the kinds that have it, stored as
- * the typed stores do (`lightProperties`). An accessor's setter checks or
- * derives from the value (`lightSetter`): the kind reads its field and its
- * write refuses.
+ * the typed stores do (`lightProperties`). An accessor's store goes through
+ * the setter the light's factory installed (`LightRecord::accessors`), which
+ * checks or derives from the value.
  */
 function lightRecordFieldProperties(): DynamicPropertyEntry[] {
     const accessor = (kind: LightKind, name: string): boolean =>
@@ -732,39 +736,46 @@ function lightRecordFieldProperties(): DynamicPropertyEntry[] {
         ]),
     );
     return [...names].map((name): DynamicPropertyEntry => {
-        const stored = lightKinds.filter(
+        const plain = lightKinds.filter(
             (kind) => name in lightProperties[kind] && !accessor(kind, name),
         );
-        const held = lightKinds.filter(
-            (kind) => stored.includes(kind) || accessor(kind, name),
-        );
-        const store = stored[0] && lightProperties[stored[0]][name];
+        const derived = lightKinds.filter((kind) => accessor(kind, name));
+        const store = plain[0] && lightProperties[plain[0]][name];
         const field = `rec.${store?.nativeProperty ?? name}`;
-        const lane = `static_cast<decltype(${field}.r)>`;
+        const setter = `rec.accessors->${name}`;
         const entry =
             store?.valueKind === "color3"
                 ? {
-                      keys: [name],
                       get: `make_array({Value(${field}.r), Value(${field}.g), Value(${field}.b)})`,
                       set: [
                           "const auto lanes = tuple_numbers(value, 3);",
-                          `${field} = {${lane}(lanes[0]), ${lane}(lanes[1]), ${lane}(lanes[2])};`,
+                          `${field} = {lanes[0], lanes[1], lanes[2]};`,
                       ],
                   }
                 : {
-                      keys: [name],
-                      get: `Value(static_cast<double>(${field}))`,
-                      ...(store
-                          ? {
-                                set: [
-                                    directPropertyPrecision(store) === "float"
-                                        ? `${field} = static_cast<float>(to_number(value));`
-                                        : `${field} = to_number(value);`,
-                                ],
-                            }
-                          : {}),
+                      get: `Value(${field})`,
+                      set: [
+                          ...(derived.length === 0
+                              ? []
+                              : store
+                                ? [
+                                      `if (rec.accessors && ${setter}) {`,
+                                      `    ${setter}(rec, to_number(value));`,
+                                      "    return true;",
+                                      "}",
+                                  ]
+                                : [
+                                      `if (!rec.accessors || !${setter})`,
+                                      "    return false;",
+                                      `${setter}(rec, to_number(value));`,
+                                  ]),
+                          ...(store ? [`${field} = to_number(value);`] : []),
+                      ],
                   };
-        return memberWhen(lightKindCpp(held), entry, lightKindCpp(stored));
+        return memberWhen(lightKindCpp([...plain, ...derived]), {
+            keys: [name],
+            ...entry,
+        });
     });
 }
 
@@ -772,9 +783,10 @@ function lightRecordFieldProperties(): DynamicPropertyEntry[] {
 function lightVectorSet(field: "position" | "direction"): string[] {
     return [
         "const auto lanes = tuple_numbers(value, 3);",
-        `rec.${field} = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),`,
-        "    static_cast<float>(lanes[2])};",
-        "rec.parameter_version += 1.0;",
+        `rec.${field} = Vec3d{lanes[0], lanes[1], lanes[2]};`,
+        field === "position"
+            ? "light_moved(engine, rec);"
+            : "rec.parameter_version += 1.0;",
     ];
 }
 
@@ -783,19 +795,23 @@ const LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["position"],
         getBody: [
-            "return box_engine(LiveVec3{WeakEngine{engine}, handle, ClusteredLightHandle{},",
+            "return box_engine(LiveVec3{WeakEngine{engine}, handle,",
             "                           LiveVec3::Kind::light_position});",
         ],
         set: lightVectorSet("position"),
         has: "always",
     },
     {
-        keys: ["direction"],
-        set: [
-            `if (!(${lightKindCpp(lightKinds.filter((kind) => lightKindFacts[kind].direction))}))`,
-            "    return false;",
-            ...lightVectorSet("direction"),
-        ],
+        ...memberWhen(
+            lightKindCpp(
+                lightKinds.filter((kind) => lightKindFacts[kind].direction),
+            ),
+            {
+                keys: ["direction"],
+                get: "box_engine(LiveVec3{WeakEngine{engine}, handle, LiveVec3::Kind::light_direction})",
+                set: lightVectorSet("direction"),
+            },
+        ),
     },
     {
         keys: ["children"],
@@ -812,7 +828,12 @@ const LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         keys: ["_gpu", "material", "skeleton", "thinInstances", "metadata"],
         get: "Value()",
     },
-    { keys: ["name"], get: "Value(std::string())" },
+    {
+        keys: ["name"],
+        get: "Value(rec.name)",
+        set: ["rec.name = to_string(value);"],
+        has: "always",
+    },
 ];
 
 const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
@@ -1187,11 +1208,11 @@ function alwaysHasKeys(entries: readonly DynamicPropertyEntry[]): string[] {
     return out;
 }
 
-/** Whether the record `record` of `handle` has `key`: a table's names, and those a predicate gates. */
+/** Whether the record `record` of `handle` has `key`: a table's names, and those a predicate gates, of the record or, with none, of the handle. */
 function renderRecordHasFn(
     name: string,
     handle: string,
-    record: string,
+    record: string | undefined,
     entries: readonly DynamicPropertyEntry[],
     names: readonly string[] = [],
 ): string {
@@ -1201,11 +1222,13 @@ function renderRecordHasFn(
             ...alwaysHasKeys(entries),
         ]),
         "",
-        `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(const Engine& engine, ${handle} handle,`,
+        `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(${record === undefined ? "" : "const Engine& engine, "}${handle} handle,`,
         "    std::string_view key) {",
         `    if (${name}_always(key))`,
         "        return true;",
-        `    const auto& rec = handle_at(engine.${record}, handle);`,
+        ...(record === undefined
+            ? []
+            : [`    const auto& rec = handle_at(engine.${record}, handle);`]),
         ...entries.flatMap((entry) =>
             typeof entry.has === "object"
                 ? [
@@ -1357,7 +1380,7 @@ export function renderEnginePropertyDispatch(): string {
         // ClusteredLight
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
         "clustered_light_get(Engine& engine, ClusteredLightHandle handle, std::string_view key) {",
-        "    const auto& rec = clustered_light_at(engine, handle);",
+        "    auto& rec = clustered_light_at(engine, handle);",
         ...renderGetBranches(CLUSTERED_LIGHT_PROPERTIES),
         "    return std::nullopt;",
         "}",
@@ -1369,9 +1392,31 @@ export function renderEnginePropertyDispatch(): string {
         "    return false;",
         "}",
         "",
-        renderKeyLookupFn(
+        renderRecordHasFn(
             "clustered_light_has",
-            alwaysHasKeys(CLUSTERED_LIGHT_PROPERTIES),
+            "ClusteredLightHandle",
+            undefined,
+            CLUSTERED_LIGHT_PROPERTIES,
+        ),
+        "",
+        // ClusteredLightContainer
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
+        "clustered_container_get(Engine& engine, ClusteredLightContainerHandle handle, std::string_view key) {",
+        "    const auto& rec = handle_at(engine.clustered_light_containers, handle);",
+        ...renderGetBranches(CLUSTERED_CONTAINER_PROPERTIES),
+        "    return std::nullopt;",
+        "}",
+        "",
+        "BBLITE_IR_ENGINE_INLINE bool clustered_container_set(Engine& engine, ClusteredLightContainerHandle handle,",
+        "                                                     std::string_view key, const Value& value) {",
+        "    auto& rec = handle_at(engine.clustered_light_containers, handle);",
+        ...renderSetBranches(CLUSTERED_CONTAINER_PROPERTIES),
+        "    return false;",
+        "}",
+        "",
+        renderKeyLookupFn(
+            "clustered_container_has",
+            alwaysHasKeys(CLUSTERED_CONTAINER_PROPERTIES),
         ),
         "",
         // RenderTarget

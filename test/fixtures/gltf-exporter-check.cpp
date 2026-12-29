@@ -121,8 +121,12 @@ std::uint32_t geometry(bbl::Engine& engine, const json& from) {
 
 bbl::LightHandle light(bbl::Engine& engine, const json& from) {
     const std::string kind = from.at("kind");
-    const bbl::Vec3 position = vec3(from, "position", {});
-    const bbl::Vec3 direction = vec3(from, "direction", {0, -1, 0});
+    const auto lanes = [&](const char* key, std::array<double, 3> fallback) {
+        const auto value = read(from, key, fallback);
+        return bbl::Vec3d{value[0], value[1], value[2]};
+    };
+    const bbl::Vec3d position = lanes("position", {});
+    const bbl::Vec3d direction = lanes("direction", {0, -1, 0});
     const double intensity = read(from, "intensity", 1.0);
     bbl::LightHandle handle;
     if (kind == "hemispheric")
@@ -133,7 +137,7 @@ bbl::LightHandle light(bbl::Engine& engine, const json& from) {
         handle = bbl::create_point_light(engine, position, intensity);
     else
         handle = bbl::create_spot_light(engine, position, direction, read(from, "angle", 1.0),
-                                        read(from, "exponent", 1.0f), intensity);
+                                        read(from, "exponent", 1.0), intensity);
     bbl::LightRecord& record = engine.lights.at(handle.value);
     record.name = read(from, "name", std::string{});
     if (from.contains("diffuse")) {
@@ -141,7 +145,7 @@ bbl::LightHandle light(bbl::Engine& engine, const json& from) {
         record.diffuse_color = {color[0], color[1], color[2]};
     }
     if (from.contains("range"))
-        record.range = from.at("range").get<float>();
+        record.range = from.at("range").get<double>();
     if (from.contains("parent"))
         record.parent_node = bbl::TransformNodeHandle{from.at("parent").get<std::uint32_t>()};
     return handle;

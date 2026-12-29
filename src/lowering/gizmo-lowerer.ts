@@ -4811,7 +4811,7 @@ void attach_camera_gizmo_to_camera(
                         ts.isIdentifier(node.expression) &&
                         node.expression.text === direction.text
                     )
-                        return `static_cast<double>(light.direction.${node.name.text})`;
+                        return `light.direction.${node.name.text}`;
                     return undefined;
                 },
                 // `const dir = (light as ...).direction`: the light record's own.

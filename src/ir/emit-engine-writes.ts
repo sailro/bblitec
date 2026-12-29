@@ -6,7 +6,8 @@
 import type ts from "typescript";
 import { isNullable } from "../compiler/type-facts.js";
 import {
-    directPropertyPrecision,
+    CLUSTERED_CONTAINER_FIELDS,
+    CLUSTERED_LIGHT_FIELDS,
     gltfGroupFieldStore,
     lightProperties,
     lightSetter,
@@ -946,11 +947,8 @@ export function emitEngineWrite(
             const place = `${recordAt(`${engine()}.${assignment.collection}`, object.cpp)}.${assignment.nativeProperty}`;
             return `${place} = ${spellArgument(
                 assignment.valueKind === "color3"
-                    ? { kind: "color3" }
-                    : {
-                          kind: "number",
-                          precision: directPropertyPrecision(assignment),
-                      },
+                    ? { kind: "color3", precision: "double" }
+                    : { kind: "number", precision: "double" },
                 value,
                 name,
             )};`;
@@ -1292,20 +1290,27 @@ export function emitEngineWrite(
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `static_cast<void>(${valCpp});`;
     }
-    if (object.handle === "clustered-light") {
-        if (name === "intensity" || name === "range" || name === "angle") {
-            const num = spellDouble(value, name);
-            return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${num};`;
-        }
-        if (name === "position" || name === "diffuse" || name === "direction") {
-            const vec = spellArgument(
-                { kind: "vec3", precision: "double" },
-                value,
-                name,
-            );
-            return `{ const auto v = ${vec}; bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = bbl::js::Tuple<3>{v.x, v.y, v.z}; }`;
-        }
+    if (object.handle === "clustered-light-container") {
+        const field = CLUSTERED_CONTAINER_FIELDS[name];
+        if (field)
+            return `${recordAt(`${engine()}.clustered_light_containers`, object.cpp)}.${field} = ${spellDouble(value, name)};`;
     }
+    const clusteredField =
+        object.handle === "clustered-light"
+            ? CLUSTERED_LIGHT_FIELDS[name]
+            : undefined;
+    if (clusteredField)
+        return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${
+            clusteredField.kind === "number"
+                ? spellDouble(value, name)
+                : `bbl::ir::clustered_vector(${
+                      value.boxed?.() ??
+                      refuse(
+                          node,
+                          `A clustered light's ${name} is not held as a value here.`,
+                      )
+                  })`
+        };`;
     const location =
         object.handle &&
         fieldLocation(object.handle, name, object.cpp, engine());
@@ -1382,17 +1387,17 @@ export function emitEngineVectorComponentWrite(
     }
     if (
         object.handle === "clustered-light" &&
-        (vector === "position" ||
-            vector === "diffuse" ||
-            vector === "direction") &&
-        (component === "0" || component === "1" || component === "2")
+        CLUSTERED_LIGHT_FIELDS[vector]?.kind === "vector" &&
+        ["0", "1", "2"].includes(component)
     ) {
-        const num = spellDouble(value, component);
-        const ref = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${vector}[${component}]`;
+        const lanes = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${vector}`;
+        const number = spellDouble(value, component);
         return [
-            operator === undefined
-                ? `${ref} = ${num};`
-                : `${ref} = ${ref} ${arithmetic(operator, node)} (${num});`,
+            `${lanes}.set(${component}, ${
+                operator === undefined
+                    ? number
+                    : `${lanes}[${component}] ${arithmetic(operator, node)} (${number})`
+            });`,
         ];
     }
     // A text layer's position lane, the previous value read first
@@ -1449,11 +1454,7 @@ export function emitEngineVectorComponentWrite(
                 object.cpp,
                 vector,
                 axis,
-                spellArgument(
-                    { kind: "number", precision: "float" },
-                    value,
-                    component,
-                ),
+                spellDouble(value, component),
             ),
         ];
     }
@@ -1704,7 +1705,7 @@ export function emitEngineVectorSet(
                 lightVector,
                 engine(),
                 object.cpp,
-                `bbl::Vec3{${components(3, "float").join(", ")}}`,
+                `bbl::Vec3d{${components(3, "double").join(", ")}}`,
             ),
         ];
     // A camera's vector whole, through its generated setter, which marks

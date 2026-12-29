@@ -1618,9 +1618,9 @@ json light_block(ExportContext& ctx, const LightRecord& light) {
         block["color"] = color;
     if (const double intensity = light.intensity * peak; intensity != 1.0)
         block["intensity"] = intensity;
-    if (light.kind != LightKind::directional && std::isfinite(light.range) && light.range > 0.0f &&
-        light.range != std::numeric_limits<float>::max())
-        block["range"] = static_cast<double>(light.range);
+    if (light.kind != LightKind::directional && std::isfinite(light.range) && light.range > 0.0 &&
+        light.range != std::numeric_limits<double>::max())
+        block["range"] = light.range;
     if (light.kind == LightKind::spot) {
         json spot = json::object();
         double outer = light.angle / 2.0;
@@ -1634,7 +1634,7 @@ json light_block(ExportContext& ctx, const LightRecord& light) {
         if (std::abs(outer - ${Math.PI / 4}) > 1e-9)
             spot["outerConeAngle"] = outer;
         block["spot"] = std::move(spot);
-        if (light.exponent != 1.0f)
+        if (light.exponent != 1.0)
             ${warn("spotFalloff")};
     }
     return block;

@@ -1113,18 +1113,56 @@ struct GpuPickerRecord {
     bool detailed = false;
 };
 
+/** An array a program holds, whose numbers an engine record reads where they are. */
+struct ProgramNumbers {
+    ProgramNumbers() = default;
+    ProgramNumbers(const ProgramNumbers&) = delete;
+    ProgramNumbers& operator=(const ProgramNumbers&) = delete;
+    virtual ~ProgramNumbers() = default;
+    [[nodiscard]] virtual double read(std::size_t lane) const = 0;
+    virtual void write(std::size_t lane, double value) = 0;
+};
+
+/**
+ * A `[number, number, number]` a clustered light keeps: its own lanes until
+ * the program gives it an array or reads it whole, then that array.
+ */
+class ClusteredVector {
+public:
+    ClusteredVector() = default;
+    ClusteredVector(double x, double y, double z) : lanes_{x, y, z} {}
+    explicit ClusteredVector(std::shared_ptr<ProgramNumbers> program)
+        : program_(std::move(program)) {}
+    [[nodiscard]] double operator[](std::size_t lane) const {
+        return program_ ? program_->read(lane) : lanes_[lane];
+    }
+    void set(std::size_t lane, double value) {
+        if (program_)
+            program_->write(lane, value);
+        else
+            lanes_[lane] = value;
+    }
+    [[nodiscard]] const std::shared_ptr<ProgramNumbers>& program() const noexcept {
+        return program_;
+    }
+
+private:
+    std::array<double, 3> lanes_{};
+    std::shared_ptr<ProgramNumbers> program_;
+};
+
 /**
  * One light in a clustered container: the pin's `ClusteredPointLight`, and
  * the direction and cone its `ClusteredSpotLight` adds. The factories
  * resolve every option, so the members carry no defaults of their own.
  */
 struct ClusteredLight {
-    js::Tuple<3> position{};
-    js::Tuple<3> diffuse{};
+    ClusteredVector position{};
+    ClusteredVector diffuse{};
     double range = 0.0;
     double intensity = 0.0;
     /** Spot only; a point light leaves the cone unset. */
-    js::Tuple<3> direction{};
+    ClusteredVector direction{};
     double angle = 0.0;
 };
 
@@ -4748,7 +4786,20 @@ inline std::string_view material_family_name(const MaterialRecord& record) {
     return record.standard_material ? "standard" : "pbr";
 }
 
+struct LightRecord;
+
+/** The accessors a kind's factory defines on its light: a store through one checks or derives from the value. */
+struct LightAccessors {
+    using Setter = void (*)(LightRecord&, double);
+    Setter angle = nullptr;
+    Setter width = nullptr;
+    Setter height = nullptr;
+    Setter intensity = nullptr;
+};
+
 struct LightRecord {
+    /** The accessors of the light's kind; null for a kind of plain fields. */
+    const LightAccessors* accessors = nullptr;
     /** `Light.name`: empty until the program names the light. */
     std::string name;
     LightKind kind = LightKind::directional;
@@ -4768,20 +4819,21 @@ struct LightRecord {
     std::vector<MeshHandle> parented_meshes;
     /** A rectangular light's `emissionTexture`: a processed image, or null. */
     std::shared_ptr<const AreaLightImage> emission_texture;
-    Vec3 position{};
+    Vec3d position{};
     Vec3 rotation{};
     Vec3 scaling{1.0f, 1.0f, 1.0f};
     Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
     bool has_rotation_quaternion = false;
-    Vec3 direction{0.0f, 1.0f, 0.0f};
+    Vec3d direction{0.0, 1.0, 0.0};
     double intensity = 1.0;
-    float range = std::numeric_limits<float>::max();
+    /** `Number.MAX_VALUE`, unbounded, until stored. */
+    double range = std::numeric_limits<double>::max();
     // cos(angle/2) for a spot cone, which is what the pinned spot light packs
     // into its direction slot. glTF gives the half-angle directly as
     // spot.outerConeAngle, and the pinned loader doubles it into the full
     // cone angle the light stores, so the cosine of the half-angle is the
     // cosine of outerConeAngle.
-    float cos_half_angle = 1.0f;
+    double cos_half_angle = 1.0;
     /**
      * The full cone angle the cosine above was taken of, at the width the
      * pinned factory holds it (a JavaScript number). Shading reads only the
@@ -4794,10 +4846,10 @@ struct LightRecord {
     // cone cosine to it, so a higher value sharpens the edge. A glTF spot
     // carries no exponent and the PBR path shades cones by inverse-square
     // falloff instead, which never reads this.
-    float exponent = 1.0f;
+    double exponent = 1.0;
     Color3d diffuse_color{};
-    Color3 specular_color{};
-    Color3 ground_color{0.0f, 0.0f, 0.0f};
+    Color3d specular_color{};
+    Color3d ground_color{0.0, 0.0, 0.0};
     // A parent matrix is resolved at each read so ancestor motion stays live.
     std::function<std::array<float, 16>()> parent_world_matrix;
     /** `includedOnlyMeshIds` and `excludedMeshIds`, joined with `MeshRecord::id` at each read. */
@@ -10825,16 +10877,16 @@ inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
         },
         texture);
 }
-LightHandle create_hemispheric_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_directional_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_point_light(Engine& engine, Vec3 position, double intensity = 1.0);
-LightHandle create_spot_light(Engine& engine, Vec3 position, Vec3 direction, double angle,
-                              float exponent, double intensity = 1.0);
+LightHandle create_hemispheric_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_directional_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_point_light(Engine& engine, Vec3d position, double intensity = 1.0);
+LightHandle create_spot_light(Engine& engine, Vec3d position, Vec3d direction, double angle,
+                              double exponent, double intensity = 1.0);
 // src/light/rect-area-light.ts createRectAreaLight, with its validateSize
 // checks; width, height and intensity are validating accessors upstream.
-LightHandle create_rect_area_light(Engine& engine, Vec3 position, double width, double height,
+LightHandle create_rect_area_light(Engine& engine, Vec3d position, double width, double height,
                                    double intensity);
-void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3 position);
+void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3d position);
 void set_rect_area_light_width(Engine& engine, LightHandle light, double width);
 void set_rect_area_light_height(Engine& engine, LightHandle light, double height);
 void set_rect_area_light_intensity(Engine& engine, LightHandle light, double intensity);
@@ -10871,11 +10923,11 @@ void set_mesh_light_parent(Engine& engine, MeshHandle mesh, LightHandle light);
 void set_light_rotation_quaternion(Engine& engine, LightHandle light, Vec4 rotation);
 // Per-kind ObservableVec3 setters. Lighting and shadow fits read these fields;
 // light_world_matrix recomposes the current transform when consumed.
-void set_point_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3 direction);
-void set_directional_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_directional_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_point_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3d direction);
+void set_directional_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_directional_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // src/scene/transform-node.ts createTransformNode: a SceneNode with the
 // pinned factory's own TRS defaults. Its setters take the same shape the
 // light vector setters take -- the field write plus the version bump a
@@ -10987,8 +11039,8 @@ BoundingBoxGizmoHandle create_bounding_box_gizmo(Engine& engine, UtilityLayerHan
                                                  std::optional<double> rotation_anchor_size);
 void attach_bounding_box_gizmo_to_node(Engine& engine, BoundingBoxGizmoHandle gizmo,
                                        TransformNodeHandle node);
-void set_spot_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_spot_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_spot_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_spot_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // The spot cone angle is an accessor upstream rather than a field: its setter
 // recomputes the cone cosine `_writeLightUbo` packs. The record holds both, so
 // this entry point writes the pair from the pin's own half-angle expression.
@@ -11710,7 +11762,8 @@ struct PcfSpotShadowOptions {
     double bias;
     double darkness;
     double near_plane;
-    double far_plane;
+    /** Absent, the light's range where the generator is made (`light.range === MAX_VALUE ? 10000 : light.range`). */
+    std::optional<double> far_plane;
 };
 
 /**

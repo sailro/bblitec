@@ -12012,7 +12012,7 @@ main().catch(console.error);
     });
     for (const pattern of [
         /bbl::create_clustered_light_container\(\w+, bbl::ClusteredLightContainerOptions\{\.horizontalTiles = 16\.0\}\)/,
-        /bbl::create_clustered_point_light\(\w+, \w+, bbl::ClusteredPointLightOptions\{\.position = bbl::js::Tuple<3>\{[^}]*\}, \.diffuse = bbl::js::Tuple<3>\{1\.0, 0\.5, 0\.25\}, \.range = 2\.0\}\)/,
+        /bbl::create_clustered_point_light\(\w+, \w+, bbl::ClusteredPointLightOptions\{\.position = bbl::ClusteredVector\{[^}]*\}, \.diffuse = bbl::ClusteredVector\{1\.0, 0\.5, 0\.25\}, \.range = 2\.0\}\)/,
         /bbl::create_clustered_spot_light\(/,
         /bbl::add_clustered_light_container\(\w+, \w+, \w+\)/,
     ])
@@ -12023,6 +12023,35 @@ main().catch(console.error);
         "ir-engine-native/clustered-lights",
         cpp,
         manifest.features,
+    );
+    // A light keeps the arrays the program holds, as the pin does.
+    const kept = compileIrSource(
+        source(`const place: [number, number, number] = [1, 2, 3];
+    const lights = clustered.pointLights;
+    const lamp = lights[0]!;
+    lamp.position = place;
+    lamp.diffuse[1] += 0.5;
+    place[0] = lamp.position[2] + clustered.zSlices;`).replace(
+            "for (let i",
+            `const shared: [number, number, number] = [4, 5, 6];
+    createClusteredPointLight(clustered, { position: shared, diffuse: [1, 1, 1] });
+    shared[1] = 7;
+    for (let i`,
+        ),
+        { fileName: "clustered-lights.ts" },
+    );
+    for (const pattern of [
+        /\{\.position = bbl::ir::clustered_vector\(l\d+_shared\), /,
+        /\)\.position = bbl::ir::clustered_vector\(bbl::ir::box_native\(l\d+_place\)\);/,
+        /\)\.diffuse\.set\(1, bbl::clustered_light_at\([^;]*\)\.diffuse\[1\] \+ \(0\.5\)\);/,
+        /\.z_slices/,
+    ])
+        assert.match(kept.cpp, pattern);
+    buildIrNative(
+        t,
+        "ir-engine-native/clustered-vectors",
+        kept.cpp,
+        kept.manifest.features,
     );
     for (const [after, option, detail] of [
         [

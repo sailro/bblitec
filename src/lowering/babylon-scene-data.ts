@@ -375,7 +375,7 @@ export function lowerBabylonSceneData(
                     ];
                 if (field === "range")
                     return [
-                        `${indent}${recordAt("engine.lights", "pl")}.range = static_cast<float>(${lowerer.expression(expression.right)}.get<double>());`,
+                        `${indent}${recordAt("engine.lights", "pl")}.range = ${lowerer.expression(expression.right)}.get<double>();`,
                     ];
                 if (
                     field === "excludedMeshIds" ||

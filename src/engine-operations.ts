@@ -1614,6 +1614,8 @@ export type EngineArgument =
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | {
           readonly kind: "color3";
+          /** The width of its lanes, a float unless declared. */
+          readonly precision?: "float" | "double";
           /**
            * Whether the engine reach reads the colour generation knows of
            * it (`setPbrUnlit`'s tint): a call passing a function's
@@ -2452,7 +2454,7 @@ export const CLUSTERED_LIGHTS = {
     dirtyFeature: "light:clustered" satisfies Feature,
     /**
      * A factory's options struct: each option the scene named, in the
-     * interface's order, spelled by `spell` (a tuple a `bbl::js::Tuple<3>`,
+     * interface's order, spelled by `spell` (a tuple a `bbl::ClusteredVector`,
      * a number a double); the rest absent so the factory's own `??`
      * resolves them, a required one refusing through `fail`.
      */
@@ -2509,21 +2511,19 @@ function clusteredOptionsFromBag(
             if (!value) return undefined;
             if (field.kind === "number")
                 return spelledNumber(value, `its ${field.name}`);
-            const lanes =
-                value
-                    .elements?.()
-                    .map(
-                        (lane) =>
-                            lane.number?.() ??
-                            lane.fail(
-                                `its ${field.name} lanes are numbers here.`,
-                            ),
-                    ) ??
-                value.lanes?.(3) ??
-                value.fail(`its ${field.name} is a three-number tuple here.`);
-            if (lanes.length !== 3)
-                value.fail(`its ${field.name} is a three-number tuple here.`);
-            return `bbl::js::Tuple<3>{${lanes.join(", ")}}`;
+            const refusal = `its ${field.name} is a three-number tuple here.`;
+            const lanes = value
+                .elements?.()
+                .map(
+                    (lane) =>
+                        lane.number?.() ??
+                        lane.fail(`its ${field.name} lanes are numbers here.`),
+                );
+            // The light keeps an array the program holds, as the pin does.
+            if (!lanes)
+                return `bbl::ir::clustered_vector(${value.boxed?.() ?? value.fail(refusal)})`;
+            if (lanes.length !== 3) value.fail(refusal);
+            return `bbl::ClusteredVector{${lanes.join(", ")}}`;
         },
         bag.fail,
     );
@@ -9038,6 +9038,7 @@ export const ENGINE_OPERATIONS = operations({
                         handle("clustered-light-container"),
                         {
                             kind: "bag",
+                            boxedFields: ["position", "direction", "diffuse"],
                             spell: (options) =>
                                 clusteredOptionsFromBag(
                                     CLUSTERED_LIGHTS.options[kind],
@@ -9890,7 +9891,7 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "rectArea",
         features: [lightKindFacts.rectArea.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
@@ -9913,12 +9914,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "directional",
         features: [lightKindFacts.directional.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 1,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? floatLiteral(lightIntensityDefault("directional"))})`,
+            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? doubleLiteral(lightIntensityDefault("directional"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9926,12 +9927,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "hemispheric",
         features: [lightKindFacts.hemispheric.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 0,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_hemispheric_light(${engine}, ${direction ?? `bbl::Vec3{${hemisphericDirectionDefault().map(floatLiteral).join(", ")}}`}, ${intensity ?? floatLiteral(lightIntensityDefault("hemispheric"))})`,
+            `bbl::create_hemispheric_light(${engine}, ${direction ?? `bbl::Vec3d{${hemisphericDirectionDefault().map(doubleLiteral).join(", ")}}`}, ${intensity ?? doubleLiteral(lightIntensityDefault("hemispheric"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9939,12 +9940,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "point",
         features: [lightKindFacts.point.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 1,
         spell: (engine, [position, intensity]) =>
-            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? floatLiteral(lightIntensityDefault("point"))})`,
+            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? doubleLiteral(lightIntensityDefault("point"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9958,15 +9959,15 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "spot",
         features: [lightKindFacts.spot.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "number", precision: "float" },
+            { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 4,
         spell: (engine, [position, direction, angle, exponent, intensity]) =>
-            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? floatLiteral(lightIntensityDefault("spot"))})`,
+            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? doubleLiteral(lightIntensityDefault("spot"))})`,
         result: "light",
         synchronous: true,
     },

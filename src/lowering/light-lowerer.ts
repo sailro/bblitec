@@ -114,25 +114,27 @@ export class LightLowerer {
                     { cpp: "angle", type: "scalar" },
                 ],
                 ["_angle", { cpp: "light.angle", type: "scalar" }],
-                ["_cosHalfAngle", { cpp: "cos_half_angle", type: "scalar" }],
+                [
+                    "_cosHalfAngle",
+                    { cpp: "light.cos_half_angle", type: "scalar" },
+                ],
             ]),
-            // Native light uniforms read live state every frame.
-            calls: new Map([["lvs.b", () => "(void)0"]]),
+            calls: new Map([["lvs.b", () => "bump()"]]),
         });
         return {
             initialize: `
 void initialize_spot_light_cone(LightRecord& light, double angle) {
 ${initialBody}
     light.angle = _angle;
-    light.cos_half_angle = static_cast<float>(_cosHalfAngle);
+    light.cos_half_angle = _cosHalfAngle;
 }
 `,
             refresh: `
 void refresh_spot_light_cone(LightRecord& light, double angle) {
-    double cos_half_angle = light.cos_half_angle;
+    const auto bump = [&light] { ${lightVersionBumpBody(this.context, "light.parameter_version").trim()} };
 ${setterBody}
-    light.cos_half_angle = static_cast<float>(cos_half_angle);
 }
+constexpr LightAccessors spot_light_accessors{.angle = refresh_spot_light_cone};
 `,
         };
     }
@@ -157,7 +159,7 @@ ${setterBody}
             "direction",
         );
         const signature = `void write_world_light_direction(std::array<float, 3>& data,
-    std::size_t offset, const std::array<float, 16>& world, const Vec3& direction)`;
+    std::size_t offset, const std::array<float, 16>& world, const Vec3d& direction)`;
         return {
             modulePath,
             symbolName,
@@ -202,7 +204,7 @@ ${body}
                 ...["x", "y", "z"].map((axis): [string, PinnedBinding] => [
                     `direction.${axis}`,
                     {
-                        cpp: `static_cast<double>(${direction}.${axis})`,
+                        cpp: `${direction}.${axis}`,
                         type: "scalar",
                     },
                 ]),
@@ -332,9 +334,9 @@ ${hooked
         );
         const position = positional
             ? "position"
-            : `Vec3{${this.context
+            : `Vec3d{${this.context
                   .numericTuple(base.arguments[0]!, file)
-                  .map((value) => this.context.floatLiteral(value))
+                  .map((value) => this.context.doubleLiteral(value))
                   .join(", ")}}`;
         const object = this.context.callObjectArgument(
             declaration,
@@ -349,9 +351,9 @@ ${hooked
             );
         const parameters = [
             "Engine& engine",
-            ...(positional ? ["Vec3 position"] : []),
-            ...(hasDirection ? ["Vec3 direction"] : []),
-            ...(kind === "spot" ? ["double angle", "float exponent"] : []),
+            ...(positional ? ["Vec3d position"] : []),
+            ...(hasDirection ? ["Vec3d direction"] : []),
+            ...(kind === "spot" ? ["double angle", "double exponent"] : []),
             ...(extension?.parameters ?? []),
             "double intensity",
         ];
@@ -359,7 +361,7 @@ ${hooked
         const setters = vectors
             .map(
                 (vector) => `
-void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3 value) {
+void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3d value) {
     auto& record = ${recordAt("engine.lights", "light")};
     record.${vector} = value;
     ${lightVersionBumpBody(this.context, "record.parameter_version")}${
@@ -379,7 +381,7 @@ void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3 value
                 ? `light.ground_color = ${this.context.cppColor3(defaults.groundColor)};`
                 : extension
                   ? extension.fields
-                  : "light.range = std::numeric_limits<float>::max();";
+                  : "light.range = std::numeric_limits<double>::max();";
         // The spot's cone is its own slice of the shared shape; every other
         // kind's additions arrive through the extension, after it.
         const spot = kind === "spot";
@@ -423,7 +425,7 @@ ${extension?.prologue ?? ""}    LightRecord light;
     light.diffuse_color = ${this.context.cppColor3(defaults.diffuseColor)};
     light.specular_color = ${this.context.cppColor3(defaults.specularColor)};
     ${kindFields}
-    ${spot ? "light.exponent = exponent; initialize_spot_light_cone(light, angle);" : ""}
+    ${spot ? "light.exponent = exponent; initialize_spot_light_cone(light, angle); light.accessors = &spot_light_accessors;" : ""}
     engine.lights.push_back(light);
     return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
 }

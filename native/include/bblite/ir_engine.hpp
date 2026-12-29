@@ -823,6 +823,45 @@ private:
 };
 } // namespace detail
 
+namespace detail {
+/** The array a program shares with an engine record. */
+class ProgramArray final : public ProgramNumbers {
+public:
+    explicit ProgramArray(Value stored) : array(std::move(stored)) {}
+    [[nodiscard]] double read(std::size_t lane) const override { return tuple_number(array, lane); }
+    void write(std::size_t lane, double value) override {
+        set_element(array, static_cast<double>(lane), Value(value));
+    }
+    const Value array;
+};
+} // namespace detail
+
+/** The vector a clustered light keeps of `array`: the array itself. */
+[[nodiscard]] inline ClusteredVector clustered_vector(Value array) {
+    return ClusteredVector(std::make_shared<detail::ProgramArray>(std::move(array)));
+}
+
+/** A clustered light's vector read whole: the array the light keeps, the same one at each read. */
+[[nodiscard]] inline Value clustered_vector_value(ClusteredVector& vector) {
+    if (!vector.program())
+        vector =
+            clustered_vector(make_array({Value(vector[0]), Value(vector[1]), Value(vector[2])}));
+    return static_cast<const detail::ProgramArray&>(*vector.program()).array;
+}
+
+/** A clustered container's `pointLights`, or its `spotLights`: a list of its lights as they are now. */
+[[nodiscard]] inline Value
+clustered_lights_value(Engine& engine, ClusteredLightContainerHandle container, bool spot) {
+    const auto& record = handle_at(engine.clustered_light_containers, container);
+    const std::size_t count = (spot ? record.spot_lights : record.point_lights).size();
+    Array<Value> lights;
+    lights.reserve(count);
+    for (std::size_t index = 0; index < count; ++index)
+        lights.push_back(
+            box_engine(ClusteredLightHandle{static_cast<std::uint32_t>(index), container, spot}));
+    return Value(std::move(lights));
+}
+
 /** `camera.target = object`: the camera holds the program's object, and its matrix stays until a write marks it dirty. */
 inline void store_camera_target(Engine& engine, CameraHandle camera, Value object) {
     handle_at(engine.cameras, camera).target_object =

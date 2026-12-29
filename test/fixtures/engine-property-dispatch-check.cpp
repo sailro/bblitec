@@ -199,15 +199,101 @@ void check_light_kinds(Engine& engine) {
     write(spot, "exponent", Value(8.0));
     write(spot, "range", Value(12.0));
     write(spot, "diffuse", red);
-    assert(engine.lights[cone.value].exponent == 8.0f && engine.lights[cone.value].range == 12.0f);
-    assert(engine.lights[cone.value].parameter_version == 0.0);
+    LightRecord& cone_record = engine.lights[cone.value];
+    assert(cone_record.exponent == 8.0 && cone_record.range == 12.0);
+    // Numbers keep JavaScript's width, and a color its lanes'.
+    write(spot, "exponent", Value(0.1));
+    assert(to_number(read(spot, "exponent")) == 0.1);
+    assert(cone_record.parameter_version == 0.0);
     refuses_write(spot, "groundColor", red);
-    refuses_write(spot, "angle", Value(1.0));
 
-    const Value area = box_engine(add(LightKind::rect_area));
+    // An accessor's store runs the setter the factory installed.
+    static constexpr LightAccessors cone_accessors{
+        .angle = [](LightRecord& light, double angle) { light.angle = angle * 2.0; }};
+    cone_record.accessors = &cone_accessors;
+    write(spot, "angle", Value(1.0));
+    assert(cone_record.angle == 2.0);
+    write(spot, "intensity", Value(4.0));
+    assert(cone_record.intensity == 4.0);
+
+    // A vector is live, and only a lane that changes moves the version.
+    const Value aim = read(spot, "direction");
+    write(aim, "x", Value(0.1));
+    write(aim, "x", Value(0.1));
+    assert(to_number(read(aim, "x")) == 0.1 && cone_record.direction.x == 0.1);
+    assert(cone_record.parameter_version == 1.0);
+    const Value place = read(spot, "position");
+    write(place, "z", Value(0.3));
+    assert(to_number(read(read(spot, "position"), "z")) == 0.3);
+    assert(cone_record.parameter_version == 2.0);
+
+    const LightHandle panel = add(LightKind::rect_area);
+    static constexpr LightAccessors panel_accessors{
+        .width = [](LightRecord& light, double value) { light.width = value; },
+        .height = [](LightRecord& light, double value) { light.height = value; },
+        .intensity = [](LightRecord& light, double value) { light.intensity = value + 1.0; },
+    };
+    engine.lights[panel.value].accessors = &panel_accessors;
+    const Value area = box_engine(panel);
     assert(to_number(read(area, "intensity")) == 1.0 && has(area, "width") && !has(spot, "width"));
-    refuses_write(area, "intensity", Value(-1.0));
+    write(area, "width", Value(3.0));
+    write(area, "height", Value(0.5));
+    assert(to_number(read(area, "width")) == 3.0 && to_number(read(area, "height")) == 0.5);
+    write(area, "intensity", Value(2.0));
+    assert(to_number(read(area, "intensity")) == 3.0);
+    assert(is_nullish(read(area, "direction")));
     refuses_write(area, "direction", red);
+}
+
+/** A light has a name of its own, and an unbounded range until one is stored. */
+void check_light_name_and_range(Engine& engine) {
+    LightRecord record;
+    record.kind = LightKind::point;
+    engine.lights.push_back(record);
+    const Value light =
+        box_engine(LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)});
+    assert(to_string(read(light, "name")).empty() && has(light, "name"));
+    write(light, "name", Value(std::string("lamp")));
+    assert(to_string(read(light, "name")) == "lamp");
+    assert(engine.lights.back().name == "lamp");
+    assert(to_number(read(light, "range")) == std::numeric_limits<double>::max());
+}
+
+/** A clustered light keeps the arrays the program gives it, and only a spot has a cone. */
+void check_clustered_lights(Engine& engine) {
+    ClusteredLightContainer& record = engine.clustered_light_containers.emplace_back();
+    record.horizontal_tiles = 64.0;
+    record.point_lights.push_back(ClusteredLight{.position = {1.0, 2.0, 3.0}});
+    record.spot_lights.push_back(ClusteredLight{.angle = 0.5});
+    const Value container = box_engine(ClusteredLightContainerHandle{0});
+    assert(to_number(read(container, "horizontalTiles")) == 64.0);
+    write(container, "zSlices", Value(8.0));
+    assert(record.z_slices == 8.0 && has(container, "pointLights"));
+    const Value point = element(read(container, "pointLights"), 0.0);
+    const Value spot = element(read(container, "spotLights"), 0.0);
+    ClusteredLight& lamp = record.point_lights[0];
+
+    assert(is_nullish(read(point, "angle")) && !has(point, "direction"));
+    refuses_write(point, "angle", Value(1.0));
+    write(spot, "angle", Value(0.25));
+    assert(record.spot_lights[0].angle == 0.25 && has(spot, "direction"));
+
+    // The vector read whole is one array, whose lanes are the light's.
+    const Value place = read(point, "position");
+    assert(place == read(point, "position"));
+    assert(to_number(read(place, "length")) == 3.0 && to_number(element(place, 2.0)) == 3.0);
+    set_element(place, 0.0, Value(9.0));
+    assert(lamp.position[0] == 9.0);
+    lamp.position.set(1, 7.0);
+    assert(to_number(element(place, 1.0)) == 7.0);
+
+    // One stored is the light's own from then on, and the former is not.
+    const Value moved = make_array({Value(4.0), Value(5.0), Value(6.0)});
+    write(point, "position", moved);
+    set_element(moved, 2.0, Value(0.1));
+    set_element(place, 0.0, Value(1.0));
+    assert(read(point, "position") == moved);
+    assert(lamp.position[0] == 4.0 && lamp.position[2] == 0.1);
 }
 
 /** A task's gates are its typed ones. */
@@ -321,6 +407,8 @@ int main() {
     check_camera(*engine);
     check_engine_and_light(engine);
     check_light_kinds(*engine);
+    check_light_name_and_range(*engine);
+    check_clustered_lights(*engine);
     check_task(*engine);
     check_material_object(*engine);
     check_instance_buffers(*engine);

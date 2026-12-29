@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
     animateLight(std::vector<float>{.5f}, 0.0); assert(reads == 1 && bumps == 0 && light.angle == .6);
     present = true; light.intensity = 3.0f;
     animateLight(std::vector<float>{.5f}, 0.0);
-    assert(reads == 2 && bumps == 1 && light.angle == 1.0 && light.cos_half_angle == static_cast<float>(std::cos(.5)) && light.intensity == 3.0f && light.range == std::numeric_limits<float>::max());
+    assert(reads == 2 && bumps == 1 && light.angle == 1.0 && light.cos_half_angle == std::cos(.5) && light.intensity == 3.0 && light.range == std::numeric_limits<double>::max());
     std::weak_ptr<GltfAnimationPointerRuntime> lifetime = runtime;
     base = {}; transmission = {}; uv = {}; animateIor = {}; animateThickness = {}; animateLight = {}; runtime.reset(); assert(lifetime.expired());
 }
