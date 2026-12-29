@@ -1,5 +1,5 @@
 /**
- * The names of the trees derived from a registry scene: its no-query twin,
+ * The names of the trees a scene builds in: its own, its no-query twin,
  * its attribution twin and its shipping builds. The commands that write one
  * and `scene -- clean`, which must not take it for an orphan, both name it
  * through here.
@@ -13,10 +13,11 @@ import { compiledBackend, NATIVE_BACKENDS } from "./tooling/backends.js";
 export const MAC_ARCHITECTURES = ["x86_64", "arm64"] as const;
 export type MacArchitecture = (typeof MAC_ARCHITECTURES)[number];
 
-/** A derived scene's own identity and trees. */
-type DerivedTree = Pick<SceneDefinition, "id" | "output" | "buildDirectory">;
+/** A scene's own identity and trees. */
+type SceneTree = Pick<SceneDefinition, "id" | "output" | "buildDirectory">;
 
-function derivedTree(id: string): DerivedTree {
+/** The trees a scene builds in unless its registry entry names others. */
+export function sceneTree(id: string): SceneTree {
     return {
         id,
         output: `generated/${id}`,
@@ -25,13 +26,13 @@ function derivedTree(id: string): DerivedTree {
 }
 
 /** The byte-identical no-query twin (`check` with `twin: true`). */
-export function twinTree(sceneId: string): DerivedTree {
-    return derivedTree(`${sceneId}-live`);
+export function twinTree(sceneId: string): SceneTree {
+    return sceneTree(`${sceneId}-live`);
 }
 
 /** The instrumented twin of `parity --attribute`. */
-export function attributionTree(sceneId: string): DerivedTree {
-    return derivedTree(`${sceneId}-attribution`);
+export function attributionTree(sceneId: string): SceneTree {
+    return sceneTree(`${sceneId}-attribution`);
 }
 
 /** A minimal-size build: the packaging input of one scene, one per macOS slice. */
