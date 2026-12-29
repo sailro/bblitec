@@ -408,13 +408,16 @@ interface Token {
     template?: "open" | "close";
 }
 
-const shaderTypes = new Set<ShaderType>([
+const shaderTypes: ReadonlySet<string> = new Set<ShaderType>([
     "f32",
     "mat4x4<f32>",
     "vec2<f32>",
     "vec3<f32>",
     "vec4<f32>",
 ]);
+
+const isShaderType = (type: string): type is ShaderType =>
+    shaderTypes.has(type);
 
 /** Multi-character WGSL symbols, longest first. */
 const operatorTokens = [
@@ -1397,13 +1400,10 @@ class WgslParser {
                 );
             }
             const arguments_ = this.parseArguments();
-            return shaderTypes.has(type.text as ShaderType)
-                ? {
-                      kind: "construct",
-                      type: type.text as ShaderType,
-                      arguments: arguments_,
-                  }
-                : { kind: "call", name: type.text, arguments: arguments_ };
+            const { text } = type;
+            return isShaderType(text)
+                ? { kind: "construct", type: text, arguments: arguments_ }
+                : { kind: "call", name: text, arguments: arguments_ };
         }
         const name = this.expectIdentifier();
         const shorthand = shaderTypeShorthands[name];
@@ -2842,6 +2842,18 @@ export function statementSome(
  * parts), and a sampler read is the bare `<name>` / `<name>Sampler` the
  * caller's `textureSample` names (one part).
  */
+/** Whether a shader expression is exactly the dotted path `parts` spells. */
+export function isShaderPath(
+    value: ShaderExpression,
+    ...parts: string[]
+): boolean {
+    return (
+        value.kind === "path" &&
+        value.parts.length === parts.length &&
+        value.parts.every((part, index) => part === parts[index])
+    );
+}
+
 function expressionUsesPath(
     expression: ShaderExpression,
     matches: (parts: readonly string[]) => boolean,
@@ -2913,12 +2925,11 @@ export function shaderSystemUniformType(name: ShaderSystemMatrix): ShaderType {
 }
 
 function admittedUniformType(type: string, signature: string): ShaderType {
-    const admitted = [...shaderTypes].find((candidate) => candidate === type);
-    if (!admitted)
+    if (!isShaderType(type))
         throw new Error(
             `Shader uniform '${signature}' has the unsupported type '${type}'.`,
         );
-    return admitted;
+    return type;
 }
 
 /** A program's `uniforms` entry, refused where no native stage fills it. */
@@ -2998,28 +3009,24 @@ function reflectUniformBlock(
     // System and custom members share WGSL host-shareable alignment in
     // declaration order: notably, a vec3 starts on a 16-byte boundary even
     // after a scalar.
-    const systemMatrices = uniforms
-        .filter(
-            ({ name }) =>
-                isShaderSystemMatrix(name) &&
-                stageReadsUniform(module, "shaderSystem", name),
-        )
-        .map(({ name }) => name as ShaderSystemMatrix);
+    const system = uniforms.flatMap(({ name, type }) =>
+        isShaderSystemMatrix(name) &&
+        stageReadsUniform(module, "shaderSystem", name)
+            ? [{ name, type }]
+            : [],
+    );
     const custom = uniforms.filter(
         ({ name }) =>
             !isShaderSystemMatrix(name) &&
             stageReadsUniform(module, "shaderUniforms", name),
     );
-    if (systemMatrices.length === 0 && custom.length === 0) return undefined;
+    if (system.length === 0 && custom.length === 0) return undefined;
 
     let byteOffset = 0;
-    const systemOffsets = systemMatrices.map((name) => {
-        byteOffset = roundUp(
-            uniformTypeAlignment(shaderSystemUniformType(name)),
-            byteOffset,
-        );
+    const systemOffsets = system.map(({ type }) => {
+        byteOffset = roundUp(uniformTypeAlignment(type), byteOffset);
         const offset = byteOffset;
-        byteOffset += typeComponents(shaderSystemUniformType(name)) * 4;
+        byteOffset += typeComponents(type) * 4;
         return offset;
     });
     const members: ShaderUniformMemberReflection[] = [];
@@ -3043,15 +3050,18 @@ function reflectUniformBlock(
         binding: 0,
         space: stage === "vertex" ? 1 : 3,
         size: roundUp(16, byteOffset),
-        systemMatrices,
+        systemMatrices: system.map(({ name }) => name),
         systemOffsets,
         members,
     };
 }
 
 /** Reads the prelude the pin builds for a program (`buildShaderPrelude`). */
-function shaderPrelude(source: ShaderMaterialProgramSource): ShaderPrelude {
-    const text = pinnedShaderPreludeText(source);
+function shaderPrelude(
+    source: ShaderMaterialProgramSource,
+    samplers: readonly CompiledShaderSampler[],
+): ShaderPrelude {
+    const text = pinnedShaderPreludeText(source, samplers);
     const changed = (what: string): never => {
         throw new Error(
             `Pinned buildShaderPrelude no longer declares ${what} for shader '${source.name}'.`,
@@ -3063,7 +3073,7 @@ function shaderPrelude(source: ShaderMaterialProgramSource): ShaderPrelude {
             binding.type?.text,
         ]),
     );
-    const textures = shaderSamplerDeclarations(source).map(({ name }) => ({
+    const textures = samplers.map(({ name }) => ({
         name,
         textureType: bindings.get(name) ?? changed(`texture '${name}'`),
         samplerType:
@@ -3113,7 +3123,7 @@ export function lowerWgslShaderProgram(
                     wgslVector(type)?.element ??
                     (type.arguments.length === 0 ? type.name : undefined);
                 if (
-                    !shaderTypes.has(member.type as ShaderType) &&
+                    !isShaderType(member.type) &&
                     scalar !== "i32" &&
                     scalar !== "u32" &&
                     scalar !== "bool"
@@ -3168,13 +3178,13 @@ export function lowerWgslShaderProgram(
     };
     const vertex = lowerModule(source.vertexSource, "vertex");
     const fragment = lowerModule(source.fragmentSource, "fragment");
-    const prelude = shaderPrelude(source);
+    const samplerDeclarations = shaderSamplerDeclarations(source);
+    const prelude = shaderPrelude(source, samplerDeclarations);
     const attributes = prelude.attributes.map(nativeAttribute);
     const uniforms = source.uniforms.map(admittedUniform);
     for (const name of sceneSystemUniforms)
         if (!uniforms.some((uniform) => uniform.name === name))
             uniforms.push({ name, type: shaderSystemUniformType(name) });
-    const samplerDeclarations = shaderSamplerDeclarations(source);
     const samplers = samplerDeclarations.map(({ name }) => name);
     const storageBuffers = (source.storageBuffers ?? []).map((buffer) => ({
         ...buffer,

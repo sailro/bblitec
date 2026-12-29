@@ -1160,7 +1160,9 @@ export class RendererLowerer {
                     : this.loweredProgram(program);
             const noDiscard = lowered?.noDiscard;
             const reflection = lowered?.program.reflection;
-            const samplerDeclarations = shaderSamplerDeclarations(program);
+            const samplerDeclarations =
+                reflection?.samplerDeclarations ??
+                shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
             // order, sized by component count. The material record
             // stores this flat vector; per-stage gathers map it into
@@ -1259,15 +1261,16 @@ export class RendererLowerer {
                 attributes: program.attributes,
                 vertexSource: program.vertexSource,
                 fragmentSource: program.fragmentSource,
-                uniformSlots: shaderUniformSlots(program.uniforms).map(
-                    (slot) => ({
-                        ...slot,
-                        defaults:
-                            program.uniformDefaults.find(
-                                (entry) => entry.name === slot.name,
-                            )?.values ?? [],
-                    }),
-                ),
+                uniformSlots: shaderUniformSlots(
+                    program.uniforms,
+                    valueLayout,
+                ).map((slot) => ({
+                    ...slot,
+                    defaults:
+                        program.uniformDefaults.find(
+                            (entry) => entry.name === slot.name,
+                        )?.values ?? [],
+                })),
                 vertex: stageBlock("vertex"),
                 fragment: stageBlock("fragment"),
                 system: systemLayout([

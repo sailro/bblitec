@@ -1,6 +1,7 @@
 import { LoweringContext } from "./lowering/context.js";
 import { PinnedShaderBuilders } from "./lowering/pinned-shader-builders.js";
 import {
+    isShaderPath,
     mapShaderExpression,
     mapShaderStatements,
     parseWgslFunction,
@@ -29,11 +30,6 @@ const assign = (name: string, value: ShaderExpression): ShaderStatement => ({
     target: path(...name.split(".")),
     value,
 });
-/** Whether a shader expression is exactly the dotted path `parts` spells. */
-const isPath = (value: ShaderExpression, ...parts: string[]): boolean =>
-    value.kind === "path" &&
-    value.parts.length === parts.length &&
-    value.parts.every((part, index) => part === parts[index]);
 const isNumber = (
     value: ShaderExpression | undefined,
     number: number,
@@ -140,10 +136,10 @@ function pinnedVertexOutputs(
     requireShape(
         clip.kind === "binary" &&
             clip.operator === "*" &&
-            isPath(clip.left, "scene", "viewProjection") &&
+            isShaderPath(clip.left, "scene", "viewProjection") &&
             clip.right.kind === "binary" &&
             clip.right.operator === "*" &&
-            isPath(clip.right.left, "mesh", "world") &&
+            isShaderPath(clip.right.left, "mesh", "world") &&
             clip.right.right.kind === "construct" &&
             clip.right.right.type === "vec4<f32>" &&
             clip.right.right.arguments.length === 2 &&
@@ -221,7 +217,7 @@ export function pinnedMaterialVertex(
         );
         const last = instance.at(-1);
         requireShape(
-            last?.kind === "assign" && isPath(last.target, "finalWorld"),
+            last?.kind === "assign" && isShaderPath(last.target, "finalWorld"),
             "instance world assignment",
         );
         const bindings = new Map<string, ShaderExpression>();
@@ -284,10 +280,10 @@ export function pinnedMaterialVertex(
         const last = skin.at(-1);
         requireShape(
             last?.kind === "assign" &&
-                isPath(last.target, "finalWorld") &&
+                isShaderPath(last.target, "finalWorld") &&
                 last.value.kind === "binary" &&
                 last.value.operator === "*" &&
-                isPath(last.value.left, "mesh", "world"),
+                isShaderPath(last.value.left, "mesh", "world"),
             "palette world",
         );
         const skinInputs = new Map([
@@ -305,7 +301,10 @@ export function pinnedMaterialVertex(
                 ) {
                     requireShape(
                         expression.arguments.length === 2 &&
-                            isPath(expression.arguments[0]!, "boneSampler"),
+                            isShaderPath(
+                                expression.arguments[0]!,
+                                "boneSampler",
+                            ),
                         "bone reader call",
                     );
                     return call("bblReadBoneMatrix", expression.arguments[1]!);
@@ -401,7 +400,7 @@ function paletteReader(source: string, requireShape: RequireShape): string {
             address.left.kind === "call" &&
             address.left.name === "i32" &&
             address.left.arguments.length === 1 &&
-            isPath(address.left.arguments[0]!, index.name),
+            isShaderPath(address.left.arguments[0]!, index.name),
         "four-column bone texture address",
     );
     let loads = 0;
@@ -413,7 +412,7 @@ function paletteReader(source: string, requireShape: RequireShape): string {
             const coordinate = expression.arguments[1];
             requireShape(
                 expression.arguments.length === 3 &&
-                    isPath(expression.arguments[0]!, sampler.name) &&
+                    isShaderPath(expression.arguments[0]!, sampler.name) &&
                     isNumber(expression.arguments[2], 0) &&
                     coordinate?.kind === "call" &&
                     coordinate.name === "vec2<i32>" &&
@@ -425,7 +424,7 @@ function paletteReader(source: string, requireShape: RequireShape): string {
             requireShape(
                 column?.kind === "binary" &&
                     column.operator === "+" &&
-                    isPath(column.left, offset.name) &&
+                    isShaderPath(column.left, offset.name) &&
                     [0, 1, 2, 3].some((value) => isNumber(column.right, value)),
                 "bone texture column",
             );

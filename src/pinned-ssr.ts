@@ -13,15 +13,16 @@ import { refuseGeneration } from "./generation-refusal.js";
 import {
     expressionSome,
     forEachShaderStatement,
+    isShaderPath,
     mapShaderStatements,
     reflectWgslBindings,
     reflectWgslModule,
+    reflectWgslStruct,
     statementExpressions,
     wgslEntryPoints,
-    type ShaderExpression,
-    type WgslStructDeclaration,
 } from "./shader-ir.js";
 import { emitWgslStatements } from "./shader-wgsl-emitter.js";
+import { applyTextEdits } from "./text-edits.js";
 
 export interface PinnedDepthPyramidShaders {
     readonly copy: string;
@@ -58,10 +59,6 @@ export interface PinnedPrefilterCubeShaders {
     readonly face: string;
 }
 
-const isPath = (expression: ShaderExpression, ...parts: string[]): boolean =>
-    expression.kind === "path" &&
-    expression.parts.join(".") === parts.join(".");
-
 /**
  * The prefilter kernel over one face of the cube. SDL_GPU binds one layer of
  * a storage texture, so the face the pin takes from its third dispatch
@@ -73,21 +70,21 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
             "texture/prefilter-cube-texture.js",
             `Pinned PREFILTER_WGSL no longer ${what}.`,
         );
-    const module = reflectWgslModule(wgsl);
-    const [entry, ...others] = wgslEntryPoints(module, "compute");
+    const [entry, ...others] = wgslEntryPoints(
+        reflectWgslModule(wgsl),
+        "compute",
+    );
     const invocation = entry?.parameters[0];
-    const [target] = reflectWgslBindings(wgsl).filter(
+    const bindings = reflectWgslBindings(wgsl);
+    const target = bindings.find(
         ({ type }) =>
             type?.text === "texture_storage_2d_array<rgba16float,write>",
     );
-    const parameters = reflectWgslBindings(wgsl).find(
+    const parameters = bindings.find(
         ({ addressSpace }) => addressSpace === "uniform",
     );
-    const block = module.declarations.find(
-        (declaration): declaration is WgslStructDeclaration =>
-            declaration.kind === "struct" &&
-            declaration.name === parameters?.type?.text,
-    );
+    const block =
+        parameters?.type && reflectWgslStruct(wgsl, parameters.type.text);
     if (
         !entry ||
         others.length > 0 ||
@@ -108,7 +105,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
         if (
             expression.kind === "binary" &&
             expression.operator === ">=" &&
-            isPath(expression.left, ...face)
+            isShaderPath(expression.left, ...face)
         ) {
             ++bounds;
             return {
@@ -120,7 +117,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
         if (
             expression.name === "faceDirection" &&
             expression.arguments[0] &&
-            isPath(expression.arguments[0], ...face)
+            isShaderPath(expression.arguments[0], ...face)
         ) {
             ++directions;
             return {
@@ -140,7 +137,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
         if (
             expression.name === "textureStore" &&
             expression.arguments.length === 4 &&
-            isPath(expression.arguments[0]!, target.name)
+            isShaderPath(expression.arguments[0]!, target.name)
         ) {
             ++stores;
             return {
@@ -156,7 +153,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
     forEachShaderStatement(statements, (statement) => {
         for (const expression of statementExpressions(statement))
             expressionSome(expression, (node) => {
-                if (isPath(node, ...face)) ++faceReads;
+                if (isShaderPath(node, ...face)) ++faceReads;
                 return false;
             });
     });
@@ -164,8 +161,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
         return refuse(
             "reads its face in one bound, one direction and its stores alone",
         );
-    // Spliced from the end, so the earlier offsets stay the source's own.
-    const edits = [
+    return applyTextEdits(wgsl, [
         { ...entry.body, text: `\n${emitWgslStatements(statements)}\n` },
         {
             start: target.head.end,
@@ -180,12 +176,7 @@ function projectPrefilterCubeToSingleFace(wgsl: string): string {
                 .map(({ name, type }) => `${name}:${type.source},`)
                 .join("")}face:f32,pad0:f32}`,
         },
-    ].sort((left, right) => right.start - left.start);
-    return edits.reduce(
-        (text, { start, end, text: replacement }) =>
-            text.slice(0, start) + replacement + text.slice(end),
-        wgsl,
-    );
+    ]);
 }
 
 export async function composePrefilterCubeShader(): Promise<PinnedPrefilterCubeShaders> {

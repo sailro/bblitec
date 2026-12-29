@@ -164,13 +164,15 @@ export function shaderUniformDeclaration(signature: string): {
 }
 
 /** Public uniform slots include system declarations even though their stored values are not camera caches. */
-export function shaderUniformSlots(uniforms: string[]): Array<{
+export function shaderUniformSlots(
+    uniforms: string[],
+    layout = shaderUniformValueLayout(uniforms),
+): Array<{
     name: string;
     type: string;
     count: number;
     offset?: number;
 }> {
-    const layout = shaderUniformValueLayout(uniforms);
     return uniforms.map((signature) => {
         const field = shaderUniformDeclaration(signature);
         const count = typeComponents(field.type);
