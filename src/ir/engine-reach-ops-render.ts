@@ -270,7 +270,6 @@ import {
     type PreparedKeyValue,
     preparedOnce,
     type FogMaskKey,
-    preparedSpelling,
     type Reached,
     reachFeature,
     type ReachState,
@@ -428,6 +427,22 @@ function taskNameCpp(
     );
 }
 
+/** A texture option of a screen-space task: a published texture, a render target's colour attachment, or a value holding one. */
+function renderTextureOptionCpp(
+    bag: SpelledField,
+    operation: string,
+    name: string,
+): string {
+    const field = bag.field?.(name);
+    if (!field) return bag.fail(`${operation} requires ${name}.`);
+    const published = field.renderTexture?.();
+    if (published) return published;
+    if (field.handle === "render-target") return renderTextureFieldCpp(field);
+    const boxed = field.boxed?.();
+    if (boxed) return renderTextureValueCpp(boxed);
+    return field.fail(`${operation} ${name} is not a render texture.`);
+}
+
 function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
     return filter === "esm"
         ? 1
@@ -541,6 +556,16 @@ function fogShaderSource(
     };
 }
 
+/** Reads `writeUniforms` of the density source `ds_val` into the options `o`. */
+const DENSITY_WRITER_CPP =
+    `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
+    `if (wu_fn.is<bbl::ir::Function>()) { ` +
+    `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
+    `bbl::js::TypedArray<float> arr(count); ` +
+    `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
+    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
+    `}; } `;
+
 function densityWriteUniformsCpp(
     dsField: SpelledField | undefined,
     uniformFloatCount: number,
@@ -551,16 +576,7 @@ function densityWriteUniformsCpp(
         dsField.fail(
             "densitySource with writeUniforms must be held as a value.",
         );
-    return (
-        `{ const bbl::ir::Value ds_val = ${boxed}; ` +
-        `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
-        `if (wu_fn.is<bbl::ir::Function>()) { ` +
-        `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
-        `bbl::js::TypedArray<float> arr(count); ` +
-        `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
-        `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
-        `}; } } `
-    );
+    return `{ const bbl::ir::Value ds_val = ${boxed}; ${DENSITY_WRITER_CPP}} `;
 }
 
 function sceneMaterialPreparedKey(
@@ -3477,19 +3493,16 @@ export function reachRenderOperation(
                     atRunTime,
                 );
             if (runtimeDefaults.length === 0)
-                state.prepared.set(
-                    options,
-                    preparedSpelling(
-                        sceneMaterialPreparedKey(
-                            name,
-                            slot,
-                            atRunTime,
-                            id,
-                            transmissive,
-                        ),
-                        creation,
+                state.prepared.set(options, {
+                    key: sceneMaterialPreparedKey(
+                        name,
+                        slot,
+                        atRunTime,
+                        id,
+                        transmissive,
                     ),
-                );
+                    spell: creation,
+                });
             // A default only the run knows is written once the material
             // is made, as the pin's creation stores it.
             else {
@@ -4611,12 +4624,10 @@ export function reachRenderOperation(
                                   cube.fail(
                                       "prefilterCubeTexture requires a CubeTexture.",
                                   ));
-                        const gammaSpace = operands[2]
-                            ? bagOptions(operands[2], name).boolean(
-                                  "gammaSpace",
-                                  "true",
-                              )
-                            : "true";
+                        const gammaSpace = bagOptions(
+                            operands[2],
+                            name,
+                        ).boolean("gammaSpace", "true");
                         return `bbl::prefilter_cube_texture(${engine}, ${cubeCpp}, ${gammaSpace})`;
                     },
                     { features: ["texture:prefilter-cube"] },
@@ -4718,22 +4729,8 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const bag = at(0);
                         const scene = at(2).cpp;
-                        const texCpp = (field: string): string => {
-                            const f = bag.field?.(field);
-                            if (!f)
-                                return bag.fail(
-                                    `createScreenSpaceReflectionTask requires ${field}.`,
-                                );
-                            const rt = f.renderTexture?.();
-                            if (rt) return rt;
-                            if (f.handle === "render-target")
-                                return renderTextureFieldCpp(f);
-                            const boxed = f.boxed?.();
-                            if (boxed) return renderTextureValueCpp(boxed);
-                            return f.fail(
-                                `createScreenSpaceReflectionTask ${field} is not a render texture.`,
-                            );
-                        };
+                        const texCpp = (field: string): string =>
+                            renderTextureOptionCpp(bag, name, field);
                         const { number: optNum } = bagOptions(bag, name);
                         const pyrField = bag.field?.("depthPyramid");
                         const pyrCpp =
@@ -4888,27 +4885,15 @@ export function reachRenderOperation(
                                   bag.fail(
                                       "createScreenSpaceReflectionCompositeTask requires reflections.",
                                   ));
-                        const texCpp = (field: string): string => {
-                            const f = bag.field?.(field);
-                            if (!f)
-                                return bag.fail(
-                                    `createScreenSpaceReflectionCompositeTask requires ${field}.`,
-                                );
-                            const rt = f.renderTexture?.();
-                            if (rt) return rt;
-                            if (f.handle === "render-target")
-                                return renderTextureFieldCpp(f);
-                            const boxed = f.boxed?.();
-                            if (boxed) return renderTextureValueCpp(boxed);
-                            return f.fail(
-                                `createScreenSpaceReflectionCompositeTask ${field} is not a render texture.`,
-                            );
-                        };
                         const colorField = bag.field?.("colorTexture");
                         const colorCpp = colorField
-                            ? texCpp("colorTexture")
+                            ? renderTextureOptionCpp(bag, name, "colorTexture")
                             : `${recordAt(`${engine}.frame_tasks`, reflCpp)}.ssr.source_texture`;
-                        const specCpp = texCpp("specularTexture");
+                        const specCpp = renderTextureOptionCpp(
+                            bag,
+                            name,
+                            "specularTexture",
+                        );
                         const strengthCpp = bagOptions(bag, name).number(
                             "strength",
                             "1.0",
@@ -5161,30 +5146,33 @@ export function reachRenderOperation(
                                       ? "true"
                                       : "false";
 
+                            const commonOptionsCpp = (): string =>
+                                `o.density = ${optNum("density", "0.0")}; ` +
+                                `o.height = ${optNum("height", "0.0")}; ` +
+                                `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
+                                `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
+                                `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
+                                `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
+                                `o.sun = ${sunCpp}; ` +
+                                `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
+                                `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
+                                `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
+                                `o.max_distance = ${optNum("maxDistance", `bbl::default_volumetric_fog_distance(${engine}, ${scene})`)}; ` +
+                                `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
+                                `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
+                                `o.depth_mapping_kind = ${dmKindCpp}; ` +
+                                `o.depth_mapping_exponent = ${dmExpCpp}; ` +
+                                `o.depth_mapping_offset = ${dmOffsetCpp}; ` +
+                                `o.ray_distance_sampling = ${rayCpp}; ` +
+                                `o.temporal_reprojection = ${tempCpp}; ` +
+                                `o.temporal_history_weight = ${optNum("temporalHistoryWeight", "0.9")}; `;
+
                             if (!builder.variantPrograms) {
                                 return (
                                     `[&]() { ` +
                                     `bbl::VolumetricFogOptions o; ` +
                                     `o.program_id = ${builder.programId}u; ` +
-                                    `o.density = ${optNum("density", "0.0")}; ` +
-                                    `o.height = ${optNum("height", "0.0")}; ` +
-                                    `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
-                                    `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
-                                    `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
-                                    `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
-                                    `o.sun = ${sunCpp}; ` +
-                                    `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
-                                    `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
-                                    `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
-                                    `o.max_distance = ${optNum("maxDistance", `bbl::default_volumetric_fog_distance(${engine}, ${scene})`)}; ` +
-                                    `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
-                                    `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
-                                    `o.depth_mapping_kind = ${dmKindCpp}; ` +
-                                    `o.depth_mapping_exponent = ${dmExpCpp}; ` +
-                                    `o.depth_mapping_offset = ${dmOffsetCpp}; ` +
-                                    `o.ray_distance_sampling = ${rayCpp}; ` +
-                                    `o.temporal_reprojection = ${tempCpp}; ` +
-                                    `o.temporal_history_weight = ${optNum("temporalHistoryWeight", "0.9")}; ` +
+                                    commonOptionsCpp() +
                                     `o.density_uniform_float_count = ${builder.densityUniformFloatCount}u; ` +
                                     densityWriteUniformsCpp(
                                         getField("densitySource"),
@@ -5211,13 +5199,7 @@ export function reachRenderOperation(
                                   `const std::string ds_shader = bbl::ir::to_string(bbl::ir::get(ds_val, "shader")); ` +
                                   `${dsMatchCases} ` +
                                   `if (o.density_uniform_float_count > 0u) { ` +
-                                  `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
-                                  `if (wu_fn.is<bbl::ir::Function>()) { ` +
-                                  `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
-                                  `bbl::js::TypedArray<float> arr(count); ` +
-                                  `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
-                                  `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
-                                  `}; } } } } `
+                                  `${DENSITY_WRITER_CPP}} } } `
                                 : `int density_idx = -1; o.density_uniform_float_count = 0u; `;
                             const programSelectCpp = fogVariantSelectorCpp(
                                 builder.variantPrograms,
@@ -5230,25 +5212,7 @@ export function reachRenderOperation(
                             return (
                                 `[&]() { ` +
                                 `bbl::VolumetricFogOptions o; ` +
-                                `o.density = ${optNum("density", "0.0")}; ` +
-                                `o.height = ${optNum("height", "0.0")}; ` +
-                                `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
-                                `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
-                                `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
-                                `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
-                                `o.sun = ${sunCpp}; ` +
-                                `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
-                                `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
-                                `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
-                                `o.max_distance = ${optNum("maxDistance", `bbl::default_volumetric_fog_distance(${engine}, ${scene})`)}; ` +
-                                `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
-                                `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
-                                `o.depth_mapping_kind = ${dmKindCpp}; ` +
-                                `o.depth_mapping_exponent = ${dmExpCpp}; ` +
-                                `o.depth_mapping_offset = ${dmOffsetCpp}; ` +
-                                `o.ray_distance_sampling = ${rayCpp}; ` +
-                                `o.temporal_reprojection = ${tempCpp}; ` +
-                                `o.temporal_history_weight = ${optNum("temporalHistoryWeight", "0.9")}; ` +
+                                commonOptionsCpp() +
                                 dsDispatchCpp +
                                 `o.program_id = ${programSelectCpp}; ` +
                                 `return o; }()`
@@ -5961,12 +5925,10 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
                         const containerCpp = at(1).cpp;
-                        const rsCpp = operands[2]
-                            ? bagOptions(operands[2], name).number(
-                                  "radianceScale",
-                                  "1.0",
-                              )
-                            : "1.0";
+                        const rsCpp = bagOptions(operands[2], name).number(
+                            "radianceScale",
+                            "1.0",
+                        );
                         return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
                     },
                     {
@@ -6078,10 +6040,7 @@ export function reachRenderOperation(
                         const nameCpp = bag
                             ? taskNameCpp(bag, name, "volumetric-fog-dust")
                             : stringLiteral("volumetric-fog-dust");
-                        const optNum = (field: string, absent: string) =>
-                            bag
-                                ? bagOptions(bag, name).number(field, absent)
-                                : absent;
+                        const { number: optNum } = bagOptions(bag, name);
                         const driftF = bag?.field?.("drift");
                         const driftCpp = driftF
                             ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +

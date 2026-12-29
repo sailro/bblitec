@@ -55,6 +55,7 @@ import {
     ENGINE_IN_TEST_DISPATCH,
     ENGINE_MEMBER_DISPATCH,
     isSceneNodeHandle,
+    SHADER_MATERIAL_READS,
     STORE_SPELLING_KIND,
     STORED_ENGINE_HANDLE_CPP,
     type MarkupQuerySpelling,
@@ -62,25 +63,6 @@ import {
 import type { IrExpression } from "./model.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
-
-/**
- * A ShaderMaterial's own members, by the runtime function answering each off
- * its record: `undefined` for a material of another family.
- */
-const SHADER_MATERIAL_READS: ReadonlyMap<string, string> = new Map([
-    ["uniformDecls", "shader_uniform_decls_value"],
-    ["storageBufferDecls", "shader_storage_buffer_decls_value"],
-    ["samplerDecls", "shader_sampler_decls_value"],
-    ["attributes", "shader_attributes_value"],
-    ["vertexSource", "shader_vertex_source_value"],
-    ["fragmentSource", "shader_fragment_source_value"],
-    ["_uniformValues", "shader_uniform_slots_value"],
-    ["_textureSlots", "shader_texture_slots_value"],
-    ["_storageBufferSlots", "shader_storage_buffer_slots_value"],
-    ["_uniformVersion", "shader_uniform_version_value"],
-    ["_resourceVersion", "shader_resource_version_value"],
-    ["_uboVersion", "material_ubo_version_value"],
-]);
 
 /** A record's colour or vector read as the program's array (`bbl::ir::record_numbers`). */
 function recordNumbersCpp(place: string, lanes: "rgb" | "xyz"): string {
@@ -493,7 +475,7 @@ export function emitEngineRead(
             : undefined;
     if (shaderRead)
         return {
-            cpp: `bbl::ir::${shaderRead}(${engine()}, ${object.cpp})`,
+            cpp: `bbl::ir::${shaderRead.helper}(${engine()}, ${object.cpp})`,
             value: true,
         };
     if (object.handle === "texture" && name === "texture") {
@@ -544,7 +526,7 @@ export function emitEngineRead(
             };
         }
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record"))
+    if (object.handle === "task" && FRAME_TASK_METHODS.has(name))
         return {
             cpp: FRAME_TASK_METHODS.readCpp(engine(), object.cpp, name),
             value: true,

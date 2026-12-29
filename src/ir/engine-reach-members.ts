@@ -133,6 +133,7 @@ import {
     ENGINE_MEMBER_DISPATCH,
     ENGINE_METHOD_DISPATCH,
     isSceneNodeHandle,
+    SHADER_MATERIAL_READS,
     STORE_SPELLING_KIND,
 } from "./engine-dispatch.js";
 import {
@@ -2560,8 +2561,8 @@ function recordFoldedReads(
 ): number | undefined {
     if (reads.size === 0) return undefined;
     const { checkedFolds } = state;
-    if (!checkedFolds.includes(store)) checkedFolds.push(store);
-    const fold = checkedFolds.indexOf(store);
+    const fold = checkedFolds.get(store) ?? checkedFolds.size;
+    checkedFolds.set(store, fold);
     for (const [read, value] of reads)
         state.storeSpellings.set(read, {
             kind: STORE_SPELLING_KIND.foldedRead,
@@ -2628,72 +2629,41 @@ export function materialPluginsStore(
                     });
             }).expression(own);
     }
-    let plugins: ReturnType<typeof foldMaterialPluginList>;
-    let members: ReturnType<typeof runTimePluginMembers>;
+    let folded: FoldedMaterialPlugins;
     let checked: number | undefined;
     if (appended) {
         try {
-            const foldedAppended = foldMaterialPluginElements(
-                fold,
-                appended,
-                family,
-            );
-            const existing =
-                owner.value.scenePbrMaterialIndex !== undefined
-                    ? (state.sceneManifest.scenePbrMaterials[
-                          owner.value.scenePbrMaterialIndex
-                      ]?.plugins ?? [])
-                    : [];
-            plugins = {
-                manifests: [...existing, ...foldedAppended.manifests],
-                writesUniforms: [
-                    ...existing.map(() => false),
-                    ...foldedAppended.writesUniforms,
-                ],
-            };
-            members = runTimePluginMembers(foldedAppended);
+            folded = foldMaterialPluginElements(fold, appended, family);
         } catch (error) {
-            if (error instanceof IrRefusal) {
-                const executed =
-                    resolveGlbJson &&
-                    tryFoldExecutedMaterialPlugins(
-                        state,
-                        value,
-                        family,
-                        resolveGlbJson,
-                    );
-                if (executed) {
-                    const existing =
-                        owner.value.scenePbrMaterialIndex !== undefined
-                            ? (state.sceneManifest.scenePbrMaterials[
-                                  owner.value.scenePbrMaterialIndex
-                              ]?.plugins ?? [])
-                            : [];
-                    plugins = {
-                        manifests: [...existing, ...executed.manifests],
-                        writesUniforms: [
-                            ...existing.map(() => false),
-                            ...executed.writesUniforms,
-                        ],
-                    };
-                    members = runTimePluginMembers(executed);
-                    checked = recordFoldedReads(state, value, executed.reads);
-                } else {
-                    state.storeSpellings.set(value, {
-                        kind: STORE_SPELLING_KIND.materialPlugins,
-                        signature: -1,
-                        members: [],
-                    });
-                    return;
-                }
-            } else {
-                throw error;
+            if (!(error instanceof IrRefusal)) throw error;
+            const executed =
+                resolveGlbJson &&
+                tryFoldExecutedMaterialPlugins(
+                    state,
+                    value,
+                    family,
+                    resolveGlbJson,
+                );
+            if (!executed) {
+                state.storeSpellings.set(value, {
+                    kind: STORE_SPELLING_KIND.materialPlugins,
+                    signature: -1,
+                    members: [],
+                });
+                return;
             }
+            folded = executed;
+            checked = recordFoldedReads(state, value, executed.reads);
         }
-    } else {
-        plugins = foldMaterialPluginList(fold, node.right, family);
-        members = runTimePluginMembers(plugins);
-    }
+    } else folded = foldMaterialPluginList(fold, node.right, family);
+    // The plugins the material's own list held before the appended ones.
+    const existing =
+        appended && owner.value.scenePbrMaterialIndex !== undefined
+            ? (state.sceneManifest.scenePbrMaterials[
+                  owner.value.scenePbrMaterialIndex
+              ]?.plugins ?? [])
+            : [];
+    const members = runTimePluginMembers(folded);
     reachFeature(state, "material:plugin-index", node);
     // The plugins whose members the run calls take the list as it
     // runs; else generation read the list whole: it, and a constant
@@ -2728,22 +2698,13 @@ export function materialPluginsStore(
     }
     state.storeSpellings.set(value, {
         kind: STORE_SPELLING_KIND.materialPlugins,
-        signature: recordMaterialPluginList(
-            state.sceneManifest,
-            owner.value,
-            plugins,
-        ),
+        signature: recordMaterialPluginList(state.sceneManifest, owner.value, {
+            manifests: [...existing, ...folded.manifests],
+        }),
         members,
         ...(checked === undefined ? {} : { checked }),
     });
 }
-
-/** A ShaderMaterial's slot maps, whose slots the run reads off its record. */
-const SHADER_SLOT_MAPS: ReadonlySet<string> = new Set([
-    "_uniformValues",
-    "_textureSlots",
-    "_storageBufferSlots",
-]);
 
 export function reachMemberFeature(
     state: ReachState,
@@ -2806,19 +2767,11 @@ export function reachMemberFeature(
         value.kind === "property" &&
         engineHandleKind(
             state.checker.getNonNullableType(unview(value.object).type),
-        ) === "material" &&
-        (value.name === "uniformDecls" ||
-            value.name === "samplerDecls" ||
-            value.name === "storageBufferDecls" ||
-            value.name === "attributes" ||
-            value.name === "vertexSource" ||
-            value.name === "fragmentSource" ||
-            SHADER_SLOT_MAPS.has(value.name))
-    ) {
-        reachFeature(state, "material:shader-declaration-lists", value.node);
-        if (SHADER_SLOT_MAPS.has(value.name))
-            reachFeature(state, "material:shader-slot-maps", value.node);
-    }
+        ) === "material"
+    )
+        for (const feature of SHADER_MATERIAL_READS.get(value.name)?.features ??
+            [])
+            reachFeature(state, feature, value.node);
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

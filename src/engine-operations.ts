@@ -2650,13 +2650,15 @@ export const RENDER_TASK_MESH_REFRESH = {
  * `dispose` is called only.
  */
 export const FRAME_TASK_METHODS = {
+    /** Whether `name` is one of them. */
+    has: (name: string): boolean => name === "dispose" || name === "record",
     /** Which of them `type` has here, `use` a call of the task's method, a read or a store. */
     owner: (
         type: ts.Type,
         name: string,
         use: "call" | "read" | "store",
     ): "effect" | "render" | "refused" | undefined => {
-        if (name !== "dispose" && name !== "record") return undefined;
+        if (!FRAME_TASK_METHODS.has(name)) return undefined;
         const named = (...types: string[]): boolean =>
             presentMembers(type).every((member) => isPinnedType(member, types));
         return named("EffectRenderTask", "Task")

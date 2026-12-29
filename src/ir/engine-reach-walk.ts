@@ -3128,28 +3128,32 @@ function operationNames(
     return new Set(names);
 }
 
-/** The setters of a scene's volumetric fog. */
-const VOLUMETRIC_FOG_SETUPS = [
-    "enableVolumetricFogColorField",
-    "enableVolumetricFogEmissionField",
-    "enableVolumetricFogEnvironmentAmbient",
-    "enableVolumetricFogFarField",
-    "enableVolumetricFogSelfShadowing",
-    "enableVolumetricFogShadowControls",
-    "enableVolumetricFogVolumes",
-    "enableVolumetricFogLights",
-    "enableVolumetricFogClusteredLights",
-    "enableVolumetricFogTransparency",
-] as const;
-
-/** The setups of a scene, each reached once at its site. */
-const SCENE_SETUPS = operationNames(
-    ...VOLUMETRIC_FOG_SETUPS,
-    "enableVolumetricFog",
-    "createFogVolume",
-    "enablePcfReceiverPlaneBias",
-    "enableLinearStandardMaterials",
+/** The ordered operations on a volumetric fog, whose options a program function's call sites give. */
+const VOLUMETRIC_FOG_MODIFIERS: ReadonlyMap<string, EngineOperation> = new Map(
+    Object.entries<EngineOperation>(ENGINE_OPERATIONS).filter(
+        ([, { ordered, parameters }]) => {
+            const [first] = parameters;
+            return (
+                ordered &&
+                first?.kind === "handle" &&
+                first.handle === "volumetric-fog"
+            );
+        },
+    ),
 );
+
+/** The setups of a scene, each reached once at its site: those of its volumetric fog are the modifiers but the tasks. */
+const SCENE_SETUPS: ReadonlySet<string> = new Set([
+    ...[...VOLUMETRIC_FOG_MODIFIERS].flatMap(([name, { result }]) =>
+        result === "task" ? [] : [name],
+    ),
+    ...operationNames(
+        "enableVolumetricFog",
+        "createFogVolume",
+        "enablePcfReceiverPlaneBias",
+        "enableLinearStandardMaterials",
+    ),
+]);
 
 /**
  * The frame-graph creations and attachments reached whole where they
@@ -3493,12 +3497,6 @@ function parametersOf(fn: IrFunction): ReadonlySet<IrLocal> {
     return new Set(fn.parameters.map((parameter) => parameter.local));
 }
 
-/** The operations whose options a program function's call sites give. */
-const VOLUMETRIC_FOG_MODIFIER_OPS = operationNames(
-    ...VOLUMETRIC_FOG_SETUPS,
-    "createVolumetricFogDustTask",
-);
-
 function reachUnorderedVolumetricFogHelper(
     state: ReachState,
     fn: IrFunction,
@@ -3550,8 +3548,7 @@ function constructAt(
     call: IrExpression,
 ): Reached | undefined {
     const perCallSiteFogModifier =
-        state.callSiteArgExprs.size > 0 &&
-        VOLUMETRIC_FOG_MODIFIER_OPS.has(name);
+        state.callSiteArgExprs.size > 0 && VOLUMETRIC_FOG_MODIFIERS.has(name);
     if (!perCallSiteFogModifier && state.atRunTime.has(call))
         return state.atRunTime.get(call);
     if (!perCallSiteFogModifier) state.atRunTime.set(call, undefined);
