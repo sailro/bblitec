@@ -132,7 +132,7 @@ std::array<std::size_t, 1> standard_renderable_mesh_features{base | pinned_msh_r
 std::size_t pbr_runtime_mesh_features = base, standard_runtime_mesh_features = base;
 constexpr unsigned standard_no_color_output_flag = 1, standard_alpha_blend_flag = 2, standard_esm_shadow_output_flag = 4;
 unsigned standard_material_features(const MaterialRecord&) { return 0; }
-bool light_affects_mesh(const LightRecord&, MeshHandle) { return false; }
+bool light_affects_mesh(const LightRecord&, const MeshRecord&) { return false; }
 std::string_view pinned_light_type(LightKind) { return {}; }
 struct MeshLightSelection { std::uint32_t count = 0; std::string_view single_type; };
 MeshLightSelection mesh_light_selection(const Engine&, const Scene&, MeshHandle) { return {}; }
@@ -141,6 +141,7 @@ unsigned pinned_pbr_light_mode(unsigned, bool) { return 0; }
 ${runtimeGltfProfiles.definitions}
 namespace bbl::pal {
 constexpr auto npos = std::size_t(-1);
+${cppFunction(readFileSync("native/src/pal_gpu_materials.hpp", "utf8"), "inline void require_composed_plugins(")}
 ${["PinnedVariantKey", "PinnedSceneVariantContext", "StandardVariantKey", "PinnedPbrMaterialRow"].map((name) => cppRecord(source, `struct ${name} {`)).join("\n")}
 ${[
     "inline void require_composed_plugins(",

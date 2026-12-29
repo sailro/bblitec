@@ -11,7 +11,7 @@ import {
 import { runBabylonLoaderCheck } from "./babylon-loader-fixture.js";
 import { cppFunction, optionalNativeFixtureTools } from "./native-fixture.js";
 
-test("a .babylon light affects the meshes the pin's id sets select, none when an inclusion names no mesh", async (t) => {
+test("a .babylon light affects each mesh carrying an id its sets name, of its own file or another", async (t) => {
     const native = optionalNativeFixtureTools();
     if (!native) {
         t.skip("Native fixture compiler unavailable.");
@@ -99,12 +99,14 @@ test("a .babylon light affects the meshes the pin's id sets select, none when an
     std::ifstream("expected.json") >> expected;
     Engine engine;
     const auto loaded=load_babylon(engine,"source.json");
+    // The pin joins ids at each read: the second load's meshes carry them too.
+    const auto other=load_babylon(engine,"source.json");
     const auto& asset=engine.assets.at(loaded.value);
     assert(asset.lights.size()==expected.size());
     for(std::size_t light=0;light<expected.size();++light)
-        for(std::size_t mesh=0;mesh<asset.meshes.size();++mesh)
-            if(light_affects_mesh(engine.lights.at(asset.lights[light].value),asset.meshes[mesh])!=expected[light][mesh].get<bool>())
-                throw std::runtime_error("light "+std::to_string(light)+" mesh "+std::to_string(mesh));`,
-        true,
+        for(const auto& meshes:{asset.meshes,engine.assets.at(other.value).meshes})
+            for(std::size_t mesh=0;mesh<meshes.size();++mesh)
+                if(light_affects_mesh(engine.lights.at(asset.lights[light].value),handle_at(engine.meshes,meshes[mesh]))!=expected[light][mesh].get<bool>())
+                    throw std::runtime_error("light "+std::to_string(light)+" mesh "+std::to_string(mesh));`,
     );
 });

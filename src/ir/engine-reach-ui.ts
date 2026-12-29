@@ -1212,8 +1212,7 @@ function flatString(
 
 /**
  * The stores the engine's state joins, by their owner's kind: a mesh's id
- * and a light's include set, which join when the set is stored
- * (`includedMeshesDefinition`).
+ * and a light's include set (`light_affects_mesh`).
  */
 export function joinedStoreKind(
     owner: string | undefined,

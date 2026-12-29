@@ -699,6 +699,9 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     ${materialTexture("emissive_transform")}
     material.has_public_base_color_texture = props.get("baseColorTexture").truthy();
     if (const auto name = props.get("name"); !name.nullish()) material.name = name.string();
+    // gltf-feature-extras.ts#applyMaterial.
+    if (core._rawMatDef)
+        if (const auto extras = optional(*core._rawMatDef, "extras")) material.gltf_extras_json = extras->stringify();
     const auto base_factor = props.get("baseColorFactor");
     if (!base_factor.nullish()) {
         if (!base_factor.is_array() || base_factor.size() != 4) throw std::runtime_error("Invalid glTF base color width.");

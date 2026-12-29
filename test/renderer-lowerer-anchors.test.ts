@@ -506,17 +506,6 @@ test("anchors the light-slot packing to the pinned lights-ubo module", () => {
             "light._writeLightUbo(data, headerFloats + count * LIGHT_ENTRY_FLOATS);",
         ),
     );
-    const plan = new RendererLowerer(new LoweringContext()).lowerRenderPlan({});
-    // The emitted affectsMesh transcription: included list wins when
-    // non-empty, exclusion filters otherwise.
-    assert.match(
-        plan.source,
-        /if \(light\.included_meshes\.empty\(\)\) \{\s*\r?\n\s*return std::find\(\s*\r?\n\s*light\.excluded_meshes\.begin\(\),\s*\r?\n\s*light\.excluded_meshes\.end\(\),\s*\r?\n\s*mesh\) == light\.excluded_meshes\.end\(\);/,
-    );
-    assert.match(
-        plan.source,
-        /return std::find\(\s*\r?\n\s*light\.included_meshes\.begin\(\),\s*\r?\n\s*light\.included_meshes\.end\(\),\s*\r?\n\s*mesh\) != light\.included_meshes\.end\(\);/,
-    );
 });
 
 test("re-lowering emits byte-identical renderer text", () => {

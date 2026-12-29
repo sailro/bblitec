@@ -2,14 +2,7 @@ import { CUBE_FACE_SUFFIXES } from "../../cube-face-suffixes.js";
 import { GLTF_MESH_WALKS } from "../../gltf-document.js";
 import { recordAt } from "../../compiler/record-access.js";
 
-/**
- * The generated `.babylon` loader.
- *
- * `lightMeshLists` mirrors what the asset declares: a light carries
- * `includedOnlyMeshesIds` or `excludedMeshesIds` naming the meshes it lights,
- * which the pinned engine keeps as a per-mesh light set. A file whose lights
- * name neither emits this loader without the resolution.
- */
+/** The generated `.babylon` loader's lowered passes. */
 interface BabylonLoaderLoweredSegments {
     /**
      * `bake_local_matrix`, lowered whole from
@@ -37,7 +30,6 @@ export function babylonLoaderCpp(
     // nor the camera selection is compiled then.
     cameraParser: string | undefined,
     lowered: BabylonLoaderLoweredSegments,
-    lightMeshLists = false,
 ): string {
     return `// ${provenance}
 #include <bblite/pal.hpp>
@@ -295,6 +287,7 @@ std::size_t create_babylon_mesh(Engine& engine, std::vector<BabylonHierarchyNode
     std::uint32_t geometry, const upstream::TrsLanes& transform) {
     MeshRecord mesh;
     mesh.name = name;
+    mesh.id = id;
     mesh.geometry = geometry;
     mesh.material = material;
     mesh.receives_shadows = receives_shadows;
@@ -322,30 +315,6 @@ std::size_t create_babylon_container(std::vector<BabylonHierarchyNode>& nodes, c
 
 ${lowered.meshConstruction}
 
-${
-    lightMeshLists
-        ? `std::vector<MeshHandle> resolve_babylon_light_meshes(const Json& ids,
-    const std::unordered_map<std::string, std::vector<std::size_t>>& meshes_by_id,
-    const std::vector<BabylonHierarchyNode>& nodes) {
-    std::unordered_set<std::string> seen;
-    std::vector<MeshHandle> result;
-    for (const auto& value : ids) {
-        if (!value.is_string()) continue;
-        const auto id = value.get<std::string>();
-        if (!seen.insert(id).second) continue;
-        const auto found = meshes_by_id.find(id);
-        if (found == meshes_by_id.end()) continue;
-        for (const auto index : found->second) result.push_back(nodes.at(index).mesh);
-    }
-    // The pin gates on the id set being non-empty, so an inclusion naming no
-    // mesh lights nothing: the invalid handle, which no mesh matches, keeps
-    // the list non-empty.
-    if (!ids.empty() && result.empty()) result.push_back(MeshHandle{});
-    return result;
-}
-`
-        : ""
-}
 ${lowered.sceneData}
 
 std::vector<std::string> babylon_material_ids(const Json& values) {
@@ -383,7 +352,7 @@ AssetHandle load_babylon(Engine& engine, const std::string& path, bool load_came
         realize_babylon_hierarchy(engine, asset, nodes, roots);
     }
 
-    load_babylon_lights(engine, asset, document${lightMeshLists ? ", meshes_by_id, nodes" : ""});
+    load_babylon_lights(engine, asset, document);
     if (const auto color = babylon_clear_color(document)) {
         asset.clear_color = *color;
         asset.has_clear_color = true;

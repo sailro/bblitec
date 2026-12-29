@@ -160,9 +160,10 @@ inline void pinned_mesh_light_selection(const Scene& scene, const Engine& engine
                       block.lc;
                   }) {
         std::uint32_t count = 0;
+        const MeshRecord& record = handle_at(engine.meshes, mesh);
         for_each_packed_light(scene, engine, upstream::pinned_max_lights,
                               [&](const LightRecord& light, std::size_t slot) {
-                                  if (!upstream::light_affects_mesh(light, mesh))
+                                  if (!upstream::light_affects_mesh(light, record))
                                       return;
                                   block.li[count / 4][count % 4] = static_cast<std::uint32_t>(slot);
                                   ++count;

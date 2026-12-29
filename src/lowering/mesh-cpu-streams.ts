@@ -57,7 +57,7 @@ function lowerFactoryRecoveryCapture(context: LoweringContext): string {
         [
             "engine._deviceLostRecovery?._meshCaptureRefs",
             {
-                cpp: '(engine.device_recovery && std::ranges::any_of(engine.device_recovery->registrations, [](const auto& registration) { return registration->kind == "scene"; }))',
+                cpp: "captures_mesh_recovery(engine)",
                 type: "bool",
             },
         ],

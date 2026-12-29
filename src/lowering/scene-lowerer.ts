@@ -1974,6 +1974,7 @@ ${options.meshGpuDisposal ? lowerMeshGpuDisposal(this.context, options.thinBindi
 // failure-safe retirement order.
 void remove_from_scene(Scene& scene, LightHandle light) {
     require_scene_engine(scene);
+${options.lightChildren ? "    // detachParent, whether or not the scene held the light.\n    set_light_parent(*scene.engine, light, AssetHandle{});\n" : ""}\
     const auto found = std::find_if(
         scene.lights.begin(),
         scene.lights.end(),

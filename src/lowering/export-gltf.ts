@@ -1107,6 +1107,8 @@ std::optional<std::size_t> export_material(ExportContext& ctx, MaterialHandle ha
         export_pbr_material(slots, mat, out);
     if (out["pbrMetallicRoughness"].empty())
         out.erase("pbrMetallicRoughness");
+    if (mat.gltf_extras_json)
+        out["extras"] = json::parse(*mat.gltf_extras_json);
 
     const std::size_t index = ctx.materials.size();
     ctx.materials.push_back(std::move(out));
@@ -1196,10 +1198,10 @@ std::vector<std::uint32_t> reversed_triangles(const std::vector<std::uint32_t>& 
     return out;
 }
 
-std::size_t index_accessor(ExportContext& ctx, const std::vector<std::uint32_t>& indices) {
+std::size_t index_accessor(ExportContext& ctx, const std::vector<std::uint32_t>& indices, bool keeps_u32) {
     const std::uint32_t max_idx = indices.empty() ? 0u : *std::max_element(indices.begin(), indices.end());
     // 65535 is the 16-bit primitive-restart value.
-    if (max_idx < 65535u) {
+    if (!keeps_u32 && max_idx < 65535u) {
         const std::vector<std::uint16_t> narrow(indices.begin(), indices.end());
         const std::size_t bv = ctx.buffers.add_buffer_view(
             narrow.data(), narrow.size() * sizeof(std::uint16_t), kElementArrayBuffer);
@@ -1322,7 +1324,7 @@ std::optional<ExportedPrimitive> export_primitive(ExportContext& ctx, const Mesh
     auto indices = ctx.accessor_cache.find(idx_key);
     if (indices == ctx.accessor_cache.end()) {
         const std::vector<std::uint32_t> list = streams.indices.copy();
-        indices = ctx.accessor_cache.emplace(idx_key, index_accessor(ctx, flip ? reversed_triangles(list, strip) : list)).first;
+        indices = ctx.accessor_cache.emplace(idx_key, index_accessor(ctx, flip ? reversed_triangles(list, strip) : list, mesh.retains_u32_gpu_indices)).first;
     }
     primitive["indices"] = indices->second;
     if (const int mode = strip ? 4 : source_mode; mode != 4)
@@ -1609,8 +1611,10 @@ std::optional<NodeKey> light_parent_of(const LightRecord& light) {
 
 // ${context.provenance("src/export-gltf/ext/export-ext-lights-punctual.ts", "buildLightBlock")}
 json light_block(ExportContext& ctx, const LightRecord& light) {
-    const std::string name;
+    const std::string& name = light.name;
     json block = {{"type", light.kind == LightKind::point ? "point" : light.kind == LightKind::spot ? "spot" : "directional"}};
+    if (!name.empty())
+        block["name"] = name;
     const Color3d& d = light.diffuse_color;
     const double peak = std::max({1.0, d.r, d.g, d.b});
     const std::array<double, 3> color = {std::max(d.r, 0.0) / peak, std::max(d.g, 0.0) / peak, std::max(d.b, 0.0) / peak};
@@ -1638,6 +1642,14 @@ json light_block(ExportContext& ctx, const LightRecord& light) {
             ${warn("spotFalloff")};
     }
     return block;
+}
+
+/** A light's own node, named as the light. */
+json light_node(const LightRecord& light, const std::array<double, 4>& rotation, const std::array<double, 3>& translation) {
+    json node = placed_node(rotation, translation);
+    if (!light.name.empty())
+        node["name"] = light.name;
+    return node;
 }
 
 // ${context.provenance("src/export-gltf/ext/export-ext-lights-punctual.ts", "exportLights")}
@@ -1678,8 +1690,8 @@ void export_lights(ExportContext& ctx, const std::vector<LightHandle>& lights) {
                 q = multiply_quat(q, rotation_to_direction(aimed[0], aimed[1], aimed[2]));
             if (convert)
                 q = convert_rotation(q[0], q[1], q[2], q[3]);
-            json node = placed_node(normalize_quat(q[0], q[1], q[2], q[3]),
-                                    {convert ? -position[0] : position[0], position[1], position[2]});
+            json node = light_node(light, normalize_quat(q[0], q[1], q[2], q[3]),
+                                   {convert ? -position[0] : position[0], position[1], position[2]});
             ctx.attach_extension(node, extension, {{"light", light_index}});
             ctx.nodes[parent_index]["children"].push_back(ctx.nodes.size());
             ctx.nodes.push_back(std::move(node));
@@ -1698,7 +1710,7 @@ void export_lights(ExportContext& ctx, const std::vector<LightHandle>& lights) {
             const double len = length == 0.0 ? 1.0 : length;
             q = rotation_to_direction(mirror * axis(0) / len, axis(1) / len, axis(2) / len);
         }
-        json node = placed_node(q, {mirror * cell(12), cell(13), cell(14)});
+        json node = light_node(light, q, {mirror * cell(12), cell(13), cell(14)});
         ctx.attach_extension(node, extension, {{"light", light_index}});
         ctx.scene_nodes.push_back(ctx.nodes.size());
         ctx.nodes.push_back(std::move(node));

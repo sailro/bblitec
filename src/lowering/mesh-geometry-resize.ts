@@ -118,6 +118,7 @@ static void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh, 
     record.bounds_min_override={};
     record.bounds_max_override={};
     record.cpu_streams.reset();
+    record.retains_u32_gpu_indices = true;
 }
 // ${context.provenance(module, "resizeMeshGeometry")}
 void resize_mesh_geometry(Engine& engine, MeshHandle mesh, ${parameters}) {

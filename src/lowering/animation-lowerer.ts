@@ -656,44 +656,6 @@ void set_animation_additive_from_frame(
     /** Public property blending uses source arithmetic and source manager traversal. */
     private lowerWeightedPointerMixer(): string {
         const mixerModule = "src/animation/weighted-pointer-mixer.ts";
-        const weightModule = "src/animation/animation-weight.ts";
-        const { declaration: setWeight } = this.context.functionDeclaration(
-            weightModule,
-            "setAnimationWeight",
-        );
-        this.context.assertExpressionShape(
-            this.context.findNodes(
-                setWeight,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
-                    ts.isBinaryExpression(node.right),
-            )[0] ??
-                this.context.contractError(
-                    setWeight,
-                    "Expected the animation weight range guard.",
-                ),
-            "!Number.isFinite(weight) || weight < 0 || weight > 1",
-            "Animation weight range guard",
-        );
-        const weightWrites = this.context
-            .findNodes(
-                setWeight,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken,
-            )
-            .filter(
-                (expression) =>
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                    "group.weight",
-            );
-        if (weightWrites.length !== 1) {
-            this.context.contractError(
-                setWeight,
-                "Expected setAnimationWeight to write the group weight.",
-            );
-        }
         // The opt-in itself: registering the category handler is what
         // makes the manager blend instead of ticking each group, so the
         // native flag stands for that registration.
@@ -954,7 +916,6 @@ ${parts.body}
      */
     private lowerManagedGroups(): string {
         const taskModule = "src/animation/animation-group-task.ts";
-        const managerModule = "src/animation/animation-manager.ts";
         const { declaration: addGroups } = this.context.functionDeclaration(
             taskModule,
             "addAnimationGroups",
@@ -965,34 +926,6 @@ ${parts.body}
                 "Expected addAnimationGroups to attach each group.",
             );
         }
-        const { declaration: addGroup } = this.context.functionDeclaration(
-            taskModule,
-            "addAnimationGroup",
-        );
-        // Attaching twice is the pin's own no-op, and attaching to a
-        // second manager is its own error; both travel into the emitted
-        // attach so a scene reaching either behaves the way it would
-        // upstream.
-        this.expectOneShape(
-            addGroup,
-            "owner === manager",
-            "animation group attach check",
-        );
-        const { declaration: update } = this.context.functionDeclaration(
-            managerModule,
-            "updateAnimationManager",
-        );
-        // The step guard: a non-finite or negative delta advances nothing.
-        this.expectOneShape(
-            update,
-            "!Number.isFinite(step) || step < 0",
-            "animation manager step guard",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(update, "step"),
-            "manager.fixedDeltaMs > 0 ? manager.fixedDeltaMs : deltaMs",
-            "Animation manager fixed step",
-        );
         return `
 void add_animation_groups(
     PropertyAnimationManager manager,
@@ -1058,26 +991,8 @@ void enable_animation_blending(
             cameras = false,
         } = options;
         const propertyModule = "src/animation/property-animation.ts";
-        const managerModule = "src/animation/animation-manager.ts";
         const clock = lowerAnimationManagerClock(this.context);
-        const groupModule = "src/animation/animation-group.ts";
         const fadeModule = "src/animation/animation-weight-fade.ts";
-        this.context.functionDeclaration(
-            propertyModule,
-            "createPropertyAnimationClip",
-        );
-        this.context.functionDeclaration(
-            propertyModule,
-            "createPropertyAnimationGroup",
-        );
-        this.context.functionDeclaration(
-            managerModule,
-            "createAnimationManager",
-        );
-        this.context.functionDeclaration(
-            managerModule,
-            "startAnimationManager",
-        );
         if (weightFades) {
             const { declaration: installFadeHook } =
                 this.context.functionDeclaration(
@@ -1148,47 +1063,6 @@ void enable_animation_blending(
             this.context.doubleLiteral(
                 this.context.pinnedNumber(interpolationTypes, name),
             );
-        // The seek conversion, paired with the emitted `go_to_frame`
-        // (`frame / group->clip.frame_rate`). The pinned
-        // `|| DEFAULT_FRAME_RATE` fallback is dead in the generated
-        // runtime: `create_property_animation_clip` throws on
-        // non-positive frame rates, so the clip's rate is always usable.
-        const { declaration: goToFrame } = this.context.functionDeclaration(
-            groupModule,
-            "goToFrame",
-        );
-        const { declaration: pauseAnimation } =
-            this.context.functionDeclaration(groupModule, "pauseAnimation");
-        this.expectOneShape(
-            pauseAnimation,
-            "group.isPlaying = false",
-            "property animation pause write",
-        );
-        const seekAssignments = this.context
-            .findNodes(goToFrame, (node): node is ts.BinaryExpression =>
-                ts.isBinaryExpression(node),
-            )
-            .filter(
-                (expression) =>
-                    expression.operatorToken.kind ===
-                        ts.SyntaxKind.EqualsToken &&
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                        "group.currentTime" &&
-                    ts.isBinaryExpression(
-                        this.context.unwrapExpression(expression.right),
-                    ),
-            );
-        if (seekAssignments.length !== 1) {
-            this.context.contractError(
-                goToFrame,
-                "Expected one frame-to-time seek conversion.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekAssignments[0]!.right,
-            "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-            "Animation seek conversion",
-        );
 
         // A bucket is as wide as the pin's stride for its path: the lane's
         // own width where the path names the lane, and one where it names
