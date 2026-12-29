@@ -6005,7 +6005,7 @@ public:
                                        geometry.params, &geometry.velocity
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                        ,
-                                       nullptr, false
+                                       nullptr, std::nullopt
 #if BBLITE_HAS_TAA
                                        ,
                                        nullptr, {}
