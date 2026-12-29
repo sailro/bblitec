@@ -9,6 +9,7 @@
 #include <bblite/js_error.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/fog_volume.hpp>
+#include <bblite/upstream/light_matrix.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
@@ -116,30 +117,10 @@ inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor:
     return grid;
 }
 
-[[nodiscard]] inline double volumetric_fog_phase_maximum(double anisotropy) {
-    constexpr double kPi = 3.14159265358979323846;
-    const double g = std::abs(anisotropy);
-    const double denom = 4.0 * kPi * (1.0 - g) * (1.0 - g);
-    return ((1.0 + g) / denom) * (g == 0.0 ? 1.0 : 3.0 / (2.0 + g * g));
-}
-
-[[nodiscard]] inline double fog_env_phase_band1(double g, double g2) {
-    return 0.6 * g * (4.0 + g2) / (2.0 + g2);
-}
-
-[[nodiscard]] inline double fog_env_phase_band2(double g2) {
-    return g2 == 0.0 ? 0.0 : (7.0 + 80.0 * g2 + 18.0 * g2 * g2) / (35.0 * (2.0 + g2));
-}
-
 [[nodiscard]] inline double compute_volumetric_fog_radiance_scale(const VolumetricFogRecord& fog,
                                                                   const Engine& engine,
                                                                   const Scene& scene,
                                                                   const VolumetricFogGrid& grid) {
-    const double range = (std::max)(0.0, grid.far_depth - grid.near_depth);
-    const double optical_depth = fog.max_density * range;
-    const double phase = volumetric_fog_phase_maximum(fog.anisotropy);
-    const bool phase_free = fog.phase_free();
-
     std::array<double, 3> ambient_bound{
         static_cast<double>(fog.ambient_radiance.r),
         static_cast<double>(fog.ambient_radiance.g),
@@ -150,8 +131,8 @@ inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor:
         fog.environment_ambient_intensity > 0.0) {
         const double g = fog.anisotropy;
         const double g2 = g * g;
-        const double k1 = 1.5 * std::abs(fog_env_phase_band1(g, g2));
-        const double k2 = 4.0 * fog_env_phase_band2(g2);
+        const double k1 = 1.5 * std::abs(upstream::fog_env_phase_band1(g, g2));
+        const double k2 = 4.0 * upstream::fog_env_phase_band2(g2);
         const auto& sh = scene.environment.spherical_harmonics;
         const auto band_c = [&](std::size_t idx, std::size_t ch) -> double {
             return ch == 0   ? static_cast<double>(sh[idx].r)
@@ -246,40 +227,16 @@ inline constexpr BlendFactors fog_composite_blend{BlendFactor::one, BlendFactor:
         static_cast<double>(fog.albedo.g),
         static_cast<double>(fog.albedo.b),
     };
-    double maximum = 0.0;
-    for (std::size_t ch = 0; ch < 3; ++ch) {
-        const double directional = direct_bound[ch];
-        const double phased = directional * phase;
-        const double injection =
-            albedo[ch] * fog.max_density * (phase_free ? directional : ambient_bound[ch] + phased);
-        const double integrated = albedo[ch] * (integrated_ambient[ch] + phased) *
-                                  (fog.ray_distance_sampling ? optical_depth : 1.0);
-        maximum = (std::max)({maximum, injection, integrated});
-    }
-    return maximum > 65504.0 ? std::pow(2.0, std::floor(std::log2(65504.0 / maximum))) : 1.0;
+    return upstream::volumetric_fog_radiance_scale(
+        fog.max_density, grid.far_depth - grid.near_depth, albedo, ambient_bound, direct_bound, 1.0,
+        fog.anisotropy, fog.phase_free(), fog.ray_distance_sampling, integrated_ambient);
 }
 
-inline void write_world_light_direction(float* dst, const LightRecord& light) {
-    const std::array<float, 16> world = upstream::light_world_matrix(light);
-    const double dx = static_cast<double>(light.direction.x);
-    const double dy = static_cast<double>(light.direction.y);
-    const double dz = static_cast<double>(light.direction.z);
-    const double wx = static_cast<double>(world[0]) * dx + static_cast<double>(world[4]) * dy +
-                      static_cast<double>(world[8]) * dz;
-    const double wy = static_cast<double>(world[1]) * dx + static_cast<double>(world[5]) * dy +
-                      static_cast<double>(world[9]) * dz;
-    const double wz = static_cast<double>(world[2]) * dx + static_cast<double>(world[6]) * dy +
-                      static_cast<double>(world[10]) * dz;
-    const double len = std::sqrt(wx * wx + wy * wy + wz * wz);
-    if (len > 1e-8) {
-        dst[0] = static_cast<float>(wx / len);
-        dst[1] = static_cast<float>(wy / len);
-        dst[2] = static_cast<float>(wz / len);
-    } else {
-        dst[0] = 0.0f;
-        dst[1] = -1.0f;
-        dst[2] = 0.0f;
-    }
+[[nodiscard]] inline std::array<float, 3> fog_light_direction(const LightRecord& light) {
+    std::array<float, 3> direction{};
+    upstream::write_world_light_direction(direction, 0u, upstream::light_world_matrix(light),
+                                          light.direction);
+    return direction;
 }
 
 inline void pack_fog_camera_world(std::array<float, 68>& data, const CameraRecord& camera) {
@@ -457,7 +414,7 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
                                  : nullptr;
     // Phase-weighted lights carry the sun themselves.
     if (sun && (!uses_lighting_ext || fog.phase_free())) {
-        write_world_light_direction(&data[36], *sun);
+        std::ranges::copy(fog_light_direction(*sun), &data[36]);
         data[39] =
             uses_lighting_ext
                 ? 0.0f
@@ -511,7 +468,7 @@ inline void pack_fog_params(std::array<float, 68>& data, const VolumetricFogReco
         constexpr double kMaxFarSky = 1.0e20;
         data[63] = static_cast<float>((std::min)(fog.far_field_sky_distance, kMaxFarSky));
         if (sun) {
-            write_world_light_direction(&data[64], *sun);
+            std::ranges::copy(fog_light_direction(*sun), &data[64]);
         } else {
             data[64] = 0.0f;
             data[65] = -1.0f;
@@ -569,9 +526,7 @@ inline void pack_fog_light_sources(std::vector<double>& raw,
             lanes[14] = static_cast<double>(light->ground_color.b) * intensity;
         }
         if (light->kind != LightKind::point) {
-            std::array<float, 3> direction{};
-            write_world_light_direction(direction.data(), *light);
-            std::copy(direction.begin(), direction.end(), lanes + 8);
+            std::ranges::copy(fog_light_direction(*light), lanes + 8);
             if (light->kind == LightKind::spot) {
                 lanes[11] = std::cos(light->angle * 0.5);
                 lanes[15] = entry.falloff_physical
@@ -626,8 +581,8 @@ inline void pack_fog_environment_sh(std::array<float, 36>& data, const Volumetri
     data.fill(0.0f);
     const double g = fog.anisotropy;
     const double g2 = g * g;
-    const double k1 = fog_env_phase_band1(g, g2);
-    const double k2 = fog_env_phase_band2(g2);
+    const double k1 = upstream::fog_env_phase_band1(g, g2);
+    const double k2 = upstream::fog_env_phase_band2(g2);
     if (scene.environment.has_irradiance) {
         const auto& sh = scene.environment.spherical_harmonics;
         for (std::size_t index = 0; index < 9; ++index) {
@@ -656,8 +611,7 @@ inline bool pack_fog_self_shadow_space(std::array<float, 16>& space, const Volum
         return false;
     }
     const LightRecord& sun = engine.lights[fog.sun->value];
-    std::array<float, 3> dir{};
-    write_world_light_direction(dir.data(), sun);
+    const std::array<float, 3> dir = fog_light_direction(sun);
     const double fx = static_cast<double>(dir[0]);
     const double fy = static_cast<double>(dir[1]);
     const double fz = static_cast<double>(dir[2]);

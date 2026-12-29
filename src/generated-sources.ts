@@ -243,6 +243,7 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
             "light:spot",
             "light:point",
             "light:rect-area",
+            "renderer:volumetric-fog",
         ],
     },
     {

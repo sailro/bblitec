@@ -1,8 +1,8 @@
 /**
- * `fog-volume.ts` and `fog-volume-spatial.ts`, translated from their own
- * bodies: the check each frame makes of a volume, its transformed support
- * and the froxels it covers. What a frame packs of them is the PAL's
- * (`pal_gpu_volumetric_fog.hpp`).
+ * The volumetric fog's own functions, translated from their bodies: the
+ * check each frame makes of a volume, its transformed support, the froxels
+ * it covers, and the storage units and limits of the radiance. What a frame
+ * packs of them is the PAL's (`pal_gpu_volumetric_fog.hpp`).
  */
 import ts from "typescript";
 import { sameSource } from "../compiler/syntax.js";
@@ -21,6 +21,8 @@ import type {
 const volumeModule = "src/volumetric-fog/fog-volume.ts";
 const spatialModule = "src/volumetric-fog/fog-volume-spatial.ts";
 const gridModule = "src/render/volume/view-volume-grid.ts";
+const radianceModule = "src/volumetric-fog/volumetric-fog-radiance.ts";
+const environmentModule = "src/volumetric-fog/volumetric-fog-environment.ts";
 
 const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
 const bool = (cpp: string): PinnedBinding => ({ cpp, type: "bool" });
@@ -336,10 +338,88 @@ function spatialWriters(context: LoweringContext): string {
     ].join("\n\n");
 }
 
+/**
+ * The radiance units of the stored volume, with the limits the pin refuses
+ * beyond, and the environment's phase bands. The PAL always hands the light's
+ * colour, black without a light. The ray-distance profile's own check follows
+ * from those limits.
+ */
+function radianceWriters(context: LoweringContext): string {
+    const parameter = (
+        pinned: string,
+        kind: "number" | "boolean" = "number",
+    ): PinnedFunctionParameter => ({ pinned, cpp: pinned, kind });
+    const rgb = (
+        pinned: string,
+        annotation = "OpticalRgb",
+    ): PinnedFunctionParameter => ({
+        pinned,
+        cpp: pinned,
+        kind: "numberList",
+        annotation,
+        cppType: "std::array<double, 3>",
+    });
+    const calls = new Map([
+        ["volumetricFogPhaseMaximum", call("volumetric_fog_phase_maximum")],
+    ]);
+    const writer = (
+        module: string,
+        pinned: string,
+        cppName: string,
+        parameters: readonly PinnedFunctionParameter[],
+    ): string =>
+        lowerPinnedFunction(context, module, pinned, parameters, {
+            cppName,
+            returns: "double",
+            inline: true,
+            calls,
+            memberBindings: new Map([
+                ["Math.PI", scalar("std::numbers::pi")],
+                [
+                    "sunColor?.[channel]",
+                    scalar("sunColor[static_cast<std::size_t>(channel)]"),
+                ],
+            ]),
+        });
+    return [
+        writer(
+            radianceModule,
+            "volumetricFogPhaseMaximum",
+            "volumetric_fog_phase_maximum",
+            [parameter("anisotropy")],
+        ),
+        writer(
+            radianceModule,
+            "volumetricFogRadianceScale",
+            "volumetric_fog_radiance_scale",
+            [
+                parameter("maxDensity"),
+                parameter("range"),
+                rgb("albedo"),
+                rgb("ambient"),
+                rgb("sunColor", "OpticalRgb | null"),
+                parameter("sunIntensity"),
+                parameter("anisotropy"),
+                parameter("phaseFree", "boolean"),
+                parameter("radial", "boolean"),
+                rgb("integratedAmbient"),
+            ],
+        ),
+        writer(environmentModule, "phaseBand1", "fog_env_phase_band1", [
+            parameter("g"),
+            parameter("g2"),
+        ]),
+        writer(environmentModule, "phaseBand2", "fog_env_phase_band2", [
+            parameter("g2"),
+        ]),
+    ].join("\n\n");
+}
+
 /** The generated header of a scene that reaches volumetric fog. */
 export function fogVolumeHeader(context: LoweringContext): string {
     return pinnedHeader(
         [
+            "<bblite/js_data.hpp>",
             "<bblite/runtime.hpp>",
             "<bblite/upstream/pinned_matrix.hpp>",
             "<bblite/upstream/pinned_world_transform.hpp>",
@@ -349,6 +429,7 @@ export function fogVolumeHeader(context: LoweringContext): string {
             "<cmath>",
             "<cstdint>",
             "<limits>",
+            "<numbers>",
             "<stdexcept>",
             "<string>",
             "<string_view>",
@@ -402,6 +483,8 @@ ${gridWriters(context)}
 ${volumeCheck(context)}
 
 ${spatialWriters(context)}
+
+${radianceWriters(context)}
 `,
     );
 }

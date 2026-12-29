@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { fogVolumeHeader } from "../src/lowering/fog-volume-lowerer.js";
+import { LightLowerer } from "../src/lowering/light-lowerer.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
@@ -302,6 +303,7 @@ inline Matrix build_scene_projection(const CameraRecord&, double) {
 }
 inline double effective_aspect_ratio(const CameraRecord&, double width, double height) { return width / height; }
 }
+${headerBody(new LightLowerer(new LoweringContext()).lowerMatrix().source)}
 ${headerBody(fogVolumeHeader(new LoweringContext()))}
 ${headerBody(readFileSync("native/src/pal_gpu_volumetric_fog.hpp", "utf8"))}
 using namespace bbl;
@@ -862,6 +864,163 @@ int main() {
         // The steps cover both answers of the restart and of the emptiness.
         for (const outcome of [/: 0 0 /, /: 1 0 /, /: 1 1 /, /RangeError/])
             assert.ok(pinned.steps.some((line) => outcome.test(line)));
+    },
+);
+
+/** What a fog and its sun hold, on either side of the pin's limits. */
+interface Radiance {
+    readonly name: string;
+    readonly maxDensity: number;
+    readonly intensity: number;
+    readonly phaseFree?: true;
+    readonly radial?: true;
+}
+const RADIANCES: readonly Radiance[] = [
+    { name: "dim", maxDensity: 0.5, intensity: 2 },
+    { name: "bright", maxDensity: 0.5, intensity: 1e7 },
+    { name: "phase free", maxDensity: 0.5, intensity: 1e7, phaseFree: true },
+    { name: "along the ray", maxDensity: 0.5, intensity: 1e5, radial: true },
+    { name: "dense", maxDensity: 65505, intensity: 1 },
+    { name: "deep", maxDensity: 1000, intensity: 1 },
+    {
+        name: "deep along the ray",
+        maxDensity: 1000,
+        intensity: 1,
+        radial: true,
+    },
+    { name: "blinding", maxDensity: 0.5, intensity: 1e300 },
+];
+
+test(
+    "a fog's radiance takes the pin's storage units and limits, and its sun the pin's direction",
+    { skip: !nativeTools },
+    async () => {
+        assert.ok(nativeTools);
+        const { volumetricFogRadianceScale } = await importPinnedModule<{
+            volumetricFogRadianceScale(
+                this: void,
+                maxDensity: number,
+                range: number,
+                albedo: Triple,
+                ambient: Triple,
+                sunColor: Triple,
+                sunIntensity: number,
+                anisotropy: number,
+                phaseFree: boolean,
+                radial: boolean,
+            ): number;
+        }>("volumetric-fog/volumetric-fog-radiance.js");
+        const { writeWorldLightDirection } = await importPinnedModule<{
+            writeWorldLightDirection(
+                this: void,
+                data: Float32Array,
+                offset: number,
+                world: readonly number[],
+                direction: { x: number; y: number; z: number },
+            ): void;
+        }>("light/light-base.js");
+        const directions: readonly Triple[] = [
+            [0, -2, 0],
+            [3, -4, 12],
+        ];
+        const output = runGeneratedProgram(
+            nativeTools,
+            "volumetric-fog-radiance",
+            `${macros}${fogSource()}
+int main() {
+    Engine engine;
+    Scene scene; scene.engine = &engine;
+    LightRecord sun{};
+    sun.kind = LightKind::directional;
+    sun.diffuse_color = {1.0f, 0.5f, 0.25f};
+    engine.lights.push_back(sun);
+    const auto options = [] {
+        VolumetricFogRecord fog{};
+        fog.enabled = true;
+        fog.density = 0.1;
+        fog.albedo = {1.0f, 0.5f, 0.75f};
+        fog.ambient_radiance = {0.25f, 0.5f, 0.125f};
+        fog.anisotropy = 0.5;
+        fog.temporal_reprojection = false;
+        fog.sun = LightHandle{0};
+        return fog;
+    };
+    const auto radiance = [&](const char* name, double max_density, double intensity, bool phase_free, bool radial) {
+        VolumetricFogRecord fog = options();
+        fog.max_density = max_density;
+        fog.temporal_reprojection = phase_free;
+        fog.ray_distance_sampling = radial;
+        engine.lights[0].intensity = intensity;
+        VolumetricFogGrid grid{};
+        grid.near_depth = 1.0;
+        grid.far_depth = 101.0;
+        try {
+            std::printf("%s: %.17g\\n", name, compute_volumetric_fog_radiance_scale(fog, engine, scene, grid));
+        } catch (const js::NamedError& error) {
+            std::printf("%s: %s: %s\\n", name, error.name.c_str(), error.what());
+        }
+    };
+    ${RADIANCES.map(
+        ({ name, maxDensity, intensity, phaseFree, radial }) =>
+            `radiance("${name}", ${maxDensity.toExponential()}, ${intensity.toExponential()}, ${phaseFree ?? false}, ${radial ?? false});`,
+    ).join("\n    ")}
+    const auto direction = [&](Vec3 value) {
+        engine.lights[0].intensity = 1.0;
+        engine.lights[0].direction = value;
+        VolumetricFogRecord fog = options();
+        fog.max_density = 0.5;
+        VolumetricFogCpuState cpu{};
+        static_cast<void>(frame(cpu, fog, engine, scene, {}));
+        std::printf("%.9g %.9g %.9g\\n", cpu.params_data[36], cpu.params_data[37], cpu.params_data[38]);
+    };
+    ${directions
+        .map(
+            (lanes) =>
+                `direction({${lanes.map((lane) => `${lane}.0f`).join(", ")}});`,
+        )
+        .join("\n    ")}
+}
+`,
+        );
+        const lines = output.trim().split(/\r?\n/);
+        assert.deepEqual(
+            lines.slice(0, RADIANCES.length).map((line) => {
+                const [name, ...rest] = line.split(": ");
+                const value = Number(rest[0]);
+                return [name, Number.isNaN(value) ? rest.join(": ") : value];
+            }),
+            RADIANCES.map((row) => {
+                try {
+                    return [
+                        row.name,
+                        volumetricFogRadianceScale(
+                            row.maxDensity,
+                            100,
+                            [1, 0.5, 0.75],
+                            [0.25, 0.5, 0.125],
+                            [1, 0.5, 0.25],
+                            row.intensity,
+                            0.5,
+                            row.phaseFree ?? false,
+                            row.radial ?? false,
+                        ),
+                    ];
+                } catch (error) {
+                    assert.ok(error instanceof RangeError);
+                    return [row.name, `${error.name}: ${error.message}`];
+                }
+            }),
+        );
+        assert.deepEqual(
+            lines
+                .slice(RADIANCES.length)
+                .map((line) => Float32Array.from(line.split(" "), Number)),
+            directions.map(([x, y, z]) => {
+                const data = new Float32Array(3);
+                writeWorldLightDirection(data, 0, IDENTITY, { x, y, z });
+                return data;
+            }),
+        );
     },
 );
 
