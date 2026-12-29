@@ -8786,7 +8786,12 @@ export const ENGINE_OPERATIONS = operations({
             "material:shader",
             "renderer:scene",
         ],
-        parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            // Rows generation knows, or the run's own: nothing per call.
+            { kind: "prepared", anywhere: true },
+        ],
         required: 3,
         spellNoEngine: () => "",
         synchronous: true,

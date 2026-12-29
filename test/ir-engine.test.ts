@@ -18080,6 +18080,43 @@ main().catch(console.error);
     );
 });
 
+test("replaces a line system's points and colours from a frame callback", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const white = { r: 1, g: 1, b: 1, a: 1 };
+    const mesh = createLineSystem(engine, {
+        name: "trail",
+        lines: [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }]],
+        colors: [[white, white]],
+    });
+    addToScene(scene, mesh);
+    let time = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        time += deltaMs;
+        const points = [0, 1].map((x) => ({ x, y: Math.sin(time + x), z: 0 }));
+        const colors = points.map(({ y }) => ({ r: 1, g: y, b: 0, a: 1 }));
+        updateLineSystem(engine, mesh, { lines: [points], colors: [colors] });
+    });`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createLineSystem",
+                    "onBeforeRender",
+                    "updateLineSystem",
+                ],
+            },
+        ),
+        { fileName: "line-trail.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::update_line_system\([^;]*bbl::ir::line_rows\([^;]*bbl::ir::line_colors\(/,
+    );
+    buildIrNative(t, "ir-engine-native/line-trail", cpp, manifest.features);
+});
+
 test("creates a line material, draws a line system through it and replaces its geometry", (t) => {
     const source = (extra: string) =>
         engineProgram(

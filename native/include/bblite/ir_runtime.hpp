@@ -8564,31 +8564,41 @@ template <typename Vector> [[nodiscard]] Vector vec4_point(const Value& point) {
                   static_cast<Lane>(to_number(get(point, "w", caches.w)))};
 }
 
-/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors (`vec3_point`). */
-template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& given) {
+/** A run-time array of point records, each as `read` takes it. */
+template <typename Read> [[nodiscard]] auto record_list(const Value& given, Read read) {
     const Value list = detail::plain(given);
     const auto* values = list.get_if<Array<Value>>();
     if (!values)
         throw js::NamedError("TypeError", type_of(list) + " is not an array of points");
-    std::vector<Vector> vectors;
-    vectors.reserve(values->size());
+    std::vector<std::invoke_result_t<Read&, const Value&>> records;
+    records.reserve(values->size());
     for (std::size_t index = 0; index < values->size(); ++index)
-        vectors.push_back(vec3_point<Vector>(element(list, static_cast<double>(index))));
-    return vectors;
+        records.push_back(read(element(list, static_cast<double>(index))));
+    return records;
+}
+
+/** A run-time array of such arrays, each as `record_list` reads it. */
+template <typename Read> [[nodiscard]] auto record_lists(const Value& given, Read read) {
+    const Value lists = detail::plain(given);
+    const auto* values = lists.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
+    std::vector<decltype(record_list(given, read))> paths;
+    paths.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index)
+        paths.push_back(record_list(element(lists, static_cast<double>(index)), read));
+    return paths;
+}
+
+/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors (`vec3_point`). */
+template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& given) {
+    return record_list(given, vec3_point<Vector>);
 }
 
 /** A run-time array of point arrays (a ribbon's paths), each as `vec3_list` reads it. */
 template <typename Vector>
 [[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& given) {
-    const Value lists = detail::plain(given);
-    const auto* values = lists.get_if<Array<Value>>();
-    if (!values)
-        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
-    std::vector<std::vector<Vector>> paths;
-    paths.reserve(values->size());
-    for (std::size_t index = 0; index < values->size(); ++index)
-        paths.push_back(vec3_list<Vector>(element(lists, static_cast<double>(index))));
-    return paths;
+    return record_lists(given, vec3_point<Vector>);
 }
 
 /**

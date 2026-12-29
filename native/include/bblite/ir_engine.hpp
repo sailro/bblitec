@@ -686,6 +686,22 @@ inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
     return vec3_lists<Vec3>(lines);
 }
 
+/** Their `{ r, g, b, a }` rows, each lane ToNumber; none where the program leaves them out. */
+[[nodiscard]] inline std::optional<std::vector<std::vector<Vec4>>> line_colors(const Value& rows) {
+    if (is_nullish(rows))
+        return std::nullopt;
+    return record_lists(rows, [](const Value& color) {
+        static thread_local struct {
+            PropertyCache r, g, b, a;
+        } caches;
+        const auto lane = [&](std::string_view name, PropertyCache& cache) {
+            return static_cast<float>(to_number(get(color, name, cache)));
+        };
+        return Vec4{lane("r", caches.r), lane("g", caches.g), lane("b", caches.b),
+                    lane("a", caches.a)};
+    });
+}
+
 /**
  * A mesh's `_gpu` as the program sees it: present and truthy for every mesh
  * the loader made; its fields are the engine's, a dynamic read of which is

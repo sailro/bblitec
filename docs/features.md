@@ -125,7 +125,7 @@ Backends: [backends](backends.md#backend-comparison). Build commands: [Android](
 ## Meshes and hierarchy
 
 - Data mesh creation/replacement accepts numeric buffer views; retained CPU streams preserve aliases. Attribute uploads (position, normal, colour, tangent, UV) accept runtime mesh loops (GPU buffers only).
-- Reached builders, data factories, lines, CSG, and thin instances with admitted options. `createLines`/`createLineSystem` take static or runtime `Vec3` points (static colour rows) and construct at run time.
+- Reached builders, data factories, lines, CSG, and thin instances with admitted options. `createLines`/`createLineSystem` take static or runtime `Vec3` points and colour rows and construct at run time; `updateLineSystem` replaces them from anywhere, frame callbacks included.
 - Thin-instance pools refuse compute or geometry-output tasks; device recovery registration is admitted but recovery fails explicitly while thin-instance GPU buffers remain owned.
 - Mesh `parent` accepts meshes, transform nodes, lights, or `IWorldMatrixProvider` records (polled per frame); transform nodes parent only to transform nodes. Scene writes to imported nodes load the pin's glTF hierarchy (animated/morphed assets, punctual lights, and cameras then refuse).
 - `mesh.skeleton`/`morphTargets` presence reads loader facts; a `skeleton`'s or `vat`'s `joints1Buffer`/`weights1Buffer` are null and its other members refuse; `container.entities` is a node list (runtime documents verify a sole root). Transform-node `worldMatrix` preserves local/world buffer identity and lazy subtree invalidation (including via stored `SceneNode` handles).
