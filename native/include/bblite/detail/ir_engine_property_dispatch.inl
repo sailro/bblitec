@@ -571,53 +571,38 @@ BBLITE_IR_ENGINE_INLINE bool clustered_container_set(Engine& engine, ClusteredLi
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>
 render_target_get(Engine& engine, RenderTargetHandle handle, std::string_view key) {
-    auto& rec = handle_at(engine.render_targets, handle);
-    if (key == "_colorTexture") {
-        if (!rec.has_color || rec.retired)
-            return Value(Null{});
-        if (rec.allocation == TargetAllocation::record)
-            return nullable_engine(render_target_color_texture(engine, handle));
-        return box_engine(published_attachment(
-            engine, rec.eager_color,
-            rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-    }
-    if (key == "_depthTexture") {
-        if (!rec.has_depth || rec.retired)
-            return Value(Null{});
-        return box_engine(published_attachment(
-            engine, rec.eager_depth,
-            rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));
-    }
-    if (key == "_colorView") {
-        if (!rec.has_color || rec.retired)
-            return Value(Null{});
-        if (rec.allocation == TargetAllocation::record)
-            return nullable_engine(render_target_color_view_object(engine, handle));
-        const auto tex = published_attachment(
-            engine, rec.eager_color,
-            rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-        return box_engine(GpuTextureView{tex, tex.object});
-    }
-    if (key == "_depthView") {
-        if (!rec.has_depth || rec.retired)
-            return Value(Null{});
-        const auto tex = published_attachment(
-            engine, rec.eager_depth,
-            rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);
-        return box_engine(GpuTextureView{tex, tex.object});
-    }
+    if (key == "_colorTexture")
+        return nullable_engine(render_target_attachment(engine, handle, false));
+    if (key == "_depthTexture")
+        return nullable_engine(render_target_attachment(engine, handle, true));
+    if (key == "_colorView")
+        return nullable_engine(render_target_attachment_view(engine, handle, false));
+    if (key == "_depthView")
+        return nullable_engine(render_target_attachment_view(engine, handle, true));
+#if BBLITE_HAS_FRAME_GRAPH_RENDERER
     if (key == "_width")
-        return Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width));
+        return Value(render_target_extent(engine, handle, false));
+#endif
+#if BBLITE_HAS_FRAME_GRAPH_RENDERER
     if (key == "_height")
-        return Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height));
+        return Value(render_target_extent(engine, handle, true));
+#endif
     return std::nullopt;
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE bool render_target_has(std::string_view key) {
-    static constexpr std::array<std::string_view, 6> kKeys{{"_colorTexture", "_depthTexture", "_colorView", "_depthView", "_width", "_height"}};
+    static constexpr std::array<std::string_view, 4> kKeys{{"_colorTexture", "_depthTexture", "_colorView", "_depthView"}};
     for (const std::string_view candidate : kKeys)
         if (key == candidate)
             return true;
+#if BBLITE_HAS_FRAME_GRAPH_RENDERER
+    if (key == "_width")
+        return true;
+#endif
+#if BBLITE_HAS_FRAME_GRAPH_RENDERER
+    if (key == "_height")
+        return true;
+#endif
     return false;
 }
 

@@ -2411,6 +2411,18 @@ void require_effect_uniform_size(const EffectWrapperRecord& wrapper, std::uint32
                              std::to_string(uniform_bytes) + ".");
 }
 
+std::pair<std::uint32_t, std::uint32_t> render_target_extent(const Engine& engine,
+                                                             RenderTargetHandle target) {
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.scale_source.value == invalid_handle)
+        return surface_target_extent(engine, record,
+                                     static_cast<std::uint32_t>(engine.options.width),
+                                     static_cast<std::uint32_t>(engine.options.height));
+    const auto [width, height] = render_target_extent(engine, record.scale_source);
+    const ScaledExtents scaled = scaled_target_extents(record, width, height);
+    return {scaled.width, scaled.height};
+}
+
 ScaledExtents scaled_target_extents(const RenderTargetRecord& record, std::uint32_t source_width,
                                     std::uint32_t source_height) {
     if (record.resolve_surface_size) {

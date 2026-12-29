@@ -18,7 +18,7 @@ import {
     materialSourceStoreCpp,
     type MaterialRecordField,
 } from "./assignments.js";
-import { recordFieldRow } from "./properties.js";
+import { recordFieldRow, RENDER_TARGET_READS } from "./properties.js";
 import { lightKindFacts, lightKinds, type LightKind } from "./types.js";
 import {
     UI_CHILD_COLLECTIONS,
@@ -598,68 +598,19 @@ const CLUSTERED_CONTAINER_PROPERTIES: readonly DynamicPropertyEntry[] = [
     ),
 ];
 
-const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    {
-        keys: ["_colorTexture"],
-        getBody: [
-            "if (!rec.has_color || rec.retired)",
-            "    return Value(Null{});",
-            "if (rec.allocation == TargetAllocation::record)",
-            "    return nullable_engine(render_target_color_texture(engine, handle));",
-            "return box_engine(published_attachment(",
-            "    engine, rec.eager_color,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_depthTexture"],
-        getBody: [
-            "if (!rec.has_depth || rec.retired)",
-            "    return Value(Null{});",
-            "return box_engine(published_attachment(",
-            "    engine, rec.eager_depth,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_colorView"],
-        getBody: [
-            "if (!rec.has_color || rec.retired)",
-            "    return Value(Null{});",
-            "if (rec.allocation == TargetAllocation::record)",
-            "    return nullable_engine(render_target_color_view_object(engine, handle));",
-            "const auto tex = published_attachment(",
-            "    engine, rec.eager_color,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);",
-            "return box_engine(GpuTextureView{tex, tex.object});",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_depthView"],
-        getBody: [
-            "if (!rec.has_depth || rec.retired)",
-            "    return Value(Null{});",
-            "const auto tex = published_attachment(",
-            "    engine, rec.eager_depth,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);",
-            "return box_engine(GpuTextureView{tex, tex.object});",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_width"],
-        get: "Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width))",
-        has: "always",
-    },
-    {
-        keys: ["_height"],
-        get: "Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height))",
-        has: "always",
-    },
-];
+/** A render target's reads, through the helpers its typed ones call (`RENDER_TARGET_READS`). */
+const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] =
+    Object.entries(RENDER_TARGET_READS).map(
+        ([name, { helper, argument, handle }]): DynamicPropertyEntry => {
+            const read = `${helper}(engine, handle, ${argument})`;
+            return {
+                keys: [name],
+                get: handle ? `nullable_engine(${read})` : `Value(${read})`,
+                has: "always",
+                ...(handle ? {} : { guard: "BBLITE_HAS_FRAME_GRAPH_RENDERER" }),
+            };
+        },
+    );
 
 const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     { keys: ["surface"], get: "Value(true)", has: "always" },
@@ -1193,11 +1144,19 @@ function renderSetBranches(entries: readonly DynamicPropertyEntry[]): string[] {
     return out;
 }
 
+/** The properties every build with their guard has. */
+function guardedKeys(
+    entries: readonly DynamicPropertyEntry[],
+): DynamicPropertyEntry[] {
+    return entries.filter(({ guard, has }) => guard && has === "always");
+}
+
+/** The names every build has. */
 function alwaysHasKeys(entries: readonly DynamicPropertyEntry[]): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const entry of entries) {
-        if (entry.has !== "always") continue;
+        if (entry.has !== "always" || entry.guard) continue;
         for (const k of entry.keys) {
             if (!seen.has(k)) {
                 seen.add(k);
@@ -1422,7 +1381,6 @@ export function renderEnginePropertyDispatch(): string {
         // RenderTarget
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
         "render_target_get(Engine& engine, RenderTargetHandle handle, std::string_view key) {",
-        "    auto& rec = handle_at(engine.render_targets, handle);",
         ...renderGetBranches(RENDER_TARGET_PROPERTIES),
         "    return std::nullopt;",
         "}",
@@ -1430,6 +1388,7 @@ export function renderEnginePropertyDispatch(): string {
         renderKeyLookupFn(
             "render_target_has",
             alwaysHasKeys(RENDER_TARGET_PROPERTIES),
+            guardedKeys(RENDER_TARGET_PROPERTIES),
         ),
         "",
         // StoredEngine
@@ -1498,10 +1457,8 @@ export function renderEnginePropertyDispatch(): string {
         "",
         renderKeyLookupFn(
             "ui_element_has",
-            alwaysHasKeys(UI_ELEMENT_PROPERTIES.filter(({ guard }) => !guard)),
-            UI_ELEMENT_PROPERTIES.filter(
-                ({ guard, has }) => guard && has === "always",
-            ),
+            alwaysHasKeys(UI_ELEMENT_PROPERTIES),
+            guardedKeys(UI_ELEMENT_PROPERTIES),
         ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,",

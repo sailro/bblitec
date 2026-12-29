@@ -2434,15 +2434,17 @@ struct RenderTargetRecord {
      */
     std::optional<TextureSamplerState> sampler{}, depth_sampler{};
     /**
-     * The pin's `_colorView` is set: from creation for an eager target, and
-     * once a task's record built it otherwise (`record_task_color_views`).
+     * `buildRenderTarget` allocated the attachments: from creation for an
+     * eager target, and once a task's record built it otherwise
+     * (`record_task_targets`).
      */
-    bool color_view = false;
+    bool built = false;
     /**
-     * The pin's `_colorTexture` object, published with each colour
-     * allocation `buildRenderTarget` makes; read while `_colorView` is set.
+     * The pin's `_colorTexture` and `_depthTexture` objects of a target the
+     * records allocate, published with each build; read while `built` is set.
      */
     GpuTextureIdentity color_texture{};
+    GpuTextureIdentity depth_texture{};
     /**
      * The ordinal of the backend's allocation of this target's attachments,
      * written as it allocates them (`create_frame_graph_textures`); 0 until
@@ -7581,22 +7583,25 @@ inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture
             reference->record_sampler_object};
 }
 /**
- * The colour attachments a task's record builds (`buildRenderTarget`): a
+ * The targets a task's record builds (`buildRenderTarget`): a
  * render task its own target and, under MSAA, its resolve target unless the
  * target is shared; an effect task its target; a copy task its target and
  * resolve target; a geometry task its target; a post-process task its
  * output; a depth-resolve task its target while that has no depth texture.
- * Each build of a target the records allocate is a new colour texture.
+ * Each build of a target the records allocate makes new textures.
  */
-inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task) {
+inline void record_task_targets(Engine& engine, const FrameTaskRecord& task) {
     const auto build = [&engine](RenderTargetHandle target) {
         auto* record = handle_find(engine.render_targets, target);
         if (!record)
             return;
-        record->color_view = record->has_color;
-        if (record->has_color && !record->swapchain &&
-            record->allocation == TargetAllocation::record)
+        record->built = true;
+        if (record->swapchain || record->allocation != TargetAllocation::record)
+            return;
+        if (record->has_color)
             record->color_texture = publish_gpu_texture_identity(engine);
+        if (record->has_depth)
+            record->depth_texture = publish_gpu_texture_identity(engine);
     };
     switch (task.kind) {
     case FrameTaskKind::render:
@@ -7623,36 +7628,12 @@ inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task)
     case FrameTaskKind::depth_resolve:
         // `!target._depthTexture`: none declared, or not yet allocated.
         if (const auto* target = handle_find(engine.render_targets, task.depth_resolve.target);
-            target && (!target->has_depth || !target->color_view))
+            target && (!target->has_depth || !target->built))
             build(task.depth_resolve.target);
         return;
     default:
         return;
     }
-}
-/** `rt._colorView`'s presence: the swapchain's always, another's once built, none once disposed. */
-[[nodiscard]] inline bool render_target_color_view_set(const Engine& engine,
-                                                       RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    return !record.retired && record.has_color && (record.swapchain || record.color_view);
-}
-/**
- * `rt._colorTexture`: null until a build allocated it and after disposal,
- * set with `_colorView`. The swapchain's is the texture each frame acquires
- * and a surface target's follows its resize replacements; neither is
- * represented.
- */
-[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
-render_target_color_texture(const Engine& engine, RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    if (!record.retired && record.swapchain)
-        throw std::runtime_error("The swapchain target's _colorTexture is not represented.");
-    if (!record.retired && record.allocation == TargetAllocation::surface)
-        throw std::runtime_error(
-            "A surface render-target texture's _colorTexture is not represented.");
-    if (!render_target_color_view_set(engine, target))
-        return std::nullopt;
-    return record.color_texture;
 }
 /**
  * `published`'s identity for the backend's allocation `allocation`: the one
@@ -7667,6 +7648,31 @@ published_attachment(Engine& engine, PublishedAttachment& published, std::uint64
         published.texture = publish_gpu_texture_identity(engine);
     published.allocation = allocation;
     return published.texture;
+}
+/**
+ * `rt._colorTexture`, or its `_depthTexture`: null for an attachment the
+ * target does not have, until a build allocated it and after disposal. The
+ * swapchain's is the texture each frame acquires, a surface target's follows
+ * its resize replacements, and an eager target's is its facade's
+ * `.texture`.
+ */
+[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
+render_target_attachment(Engine& engine, RenderTargetHandle target, bool depth) {
+    auto& record = handle_at(engine.render_targets, target);
+    if (record.retired || !(depth ? record.has_depth : record.has_color))
+        return std::nullopt;
+    if (record.swapchain)
+        return published_attachment(
+            engine, record.eager_color,
+            std::bit_cast<std::uint64_t>(engine.animation_frame_timestamp_ms));
+    if (record.allocation == TargetAllocation::record) {
+        if (!record.built)
+            return std::nullopt;
+        return depth ? record.depth_texture : record.color_texture;
+    }
+    return published_attachment(
+        engine, depth ? record.eager_depth : record.eager_color,
+        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
 }
 /**
  * `texture.texture` of a render-target or transmission-depth Texture2D: the
@@ -7690,17 +7696,12 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine,
     if (texture.depth_only || !record.has_color)
         throw std::runtime_error("A render target's depth facade does not represent the "
                                  "GPUTexture behind it.");
-    if (record.allocation == TargetAllocation::record) {
-        const js::Nullable<GpuTextureIdentity> built =
-            render_target_color_texture(engine, texture.target);
-        if (!built)
-            throw std::runtime_error(
-                "A frame-graph render target has no colour texture before its build.");
-        return *built;
-    }
-    return published_attachment(
-        engine, record.eager_color,
-        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+    const js::Nullable<GpuTextureIdentity> built =
+        render_target_attachment(engine, texture.target, false);
+    if (!built)
+        throw std::runtime_error(
+            "A frame-graph render target has no colour texture before its build.");
+    return *built;
 }
 /** `texture.texture` of a stored Texture2D: its render source's (`render_texture_gpu_texture`). */
 inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
@@ -7716,21 +7717,10 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
         if (reference->source == RenderTextureSource::transmission_depth)
             return render_texture_gpu_texture(engine, *reference);
         if (reference->source == RenderTextureSource::render_target) {
-            auto& record = handle_at(engine.render_targets, reference->target);
-            if (!reference->depth_only && record.has_color) {
-                if (record.allocation == TargetAllocation::record) {
-                    const js::Nullable<GpuTextureIdentity> built =
-                        render_target_color_texture(engine, reference->target);
-                    return built ? *built : GpuTextureIdentity{};
-                }
-                return published_attachment(engine, record.eager_color,
-                                            record.allocation == TargetAllocation::surface
-                                                ? record.attachment_allocation
-                                                : 0);
-            }
-            return published_attachment(
-                engine, record.eager_depth,
-                record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+            const auto& record = handle_at(engine.render_targets, reference->target);
+            return render_target_attachment(engine, reference->target,
+                                            reference->depth_only || !record.has_color)
+                .value_or(GpuTextureIdentity{});
         }
     }
     GpuTextureIdentity id{};
@@ -7739,13 +7729,14 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
     return id;
 }
 /**
- * `rt._colorView`: the one view `buildRenderTarget` creates with each
- * `_colorTexture`, so that allocation's ordinal names the view object too
- * (the shared counter gives no other object that ordinal).
+ * `rt._colorView`, or its `_depthView`: the one view `buildRenderTarget`
+ * creates with each texture, so that allocation's ordinal names the view
+ * object too (the shared counter gives no other object that ordinal).
  */
 [[nodiscard]] inline js::Nullable<GpuTextureView>
-render_target_color_view_object(const Engine& engine, RenderTargetHandle target) {
-    const js::Nullable<GpuTextureIdentity> texture = render_target_color_texture(engine, target);
+render_target_attachment_view(Engine& engine, RenderTargetHandle target, bool depth) {
+    const js::Nullable<GpuTextureIdentity> texture =
+        render_target_attachment(engine, target, depth);
     if (!texture)
         return std::nullopt;
     return GpuTextureView{*texture, texture->object};
@@ -9540,7 +9531,7 @@ inline void rebuild_canvas_task_targets(Engine& engine) {
                 FrameTaskRecordState::pending_build)
                 continue;
             run_frame_task_record_override(engine, handle);
-            record_task_color_views(engine, handle_at(engine.frame_tasks, handle));
+            record_task_targets(engine, handle_at(engine.frame_tasks, handle));
         }
     }
 }
@@ -9721,18 +9712,27 @@ template <class Visit> void visit_composited_scenes(const Engine& engine, Visit 
     return shown;
 }
 
+namespace pal {
+/** The pixels a target's attachments take at the canvas's present size. */
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
+render_target_extent(const Engine& engine, RenderTargetHandle target);
+} // namespace pal
+
 /**
- * `RenderTarget._width` (`_height` when `height`) of the swapchain target: the canvas backing
- * store, which `setSurfaceSize` and each frame's `_refreshScRT` keep it at. Another target's is
- * its frame-graph-built attachment's, which no native record holds.
+ * `RenderTarget._width` (`_height` when `height`): zero until a build and after disposal. The
+ * swapchain target's is the canvas backing store, which `setSurfaceSize` and each frame's
+ * `_refreshScRT` keep it at; a canvas-sized one is rebuilt with each canvas resize.
  */
-[[nodiscard]] inline double swapchain_render_target_extent(Engine& engine,
-                                                           RenderTargetHandle target, bool height) {
-    if (!is_swapchain_target(engine, target))
-        throw std::runtime_error(
-            "RenderTarget._width and _height are read only on the swapchain target.");
+[[nodiscard]] inline double render_target_extent(Engine& engine, RenderTargetHandle target,
+                                                 bool height) {
     ensure_canvas_box(engine);
-    return static_cast<double>(height ? engine.options.height : engine.options.width);
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.swapchain)
+        return static_cast<double>(height ? engine.options.height : engine.options.width);
+    if (record.retired || (record.allocation == TargetAllocation::record && !record.built))
+        return 0.0;
+    const auto [columns, rows] = pal::render_target_extent(engine, target);
+    return static_cast<double>(height ? rows : columns);
 }
 
 /** The live public config's color outputs, independent of execution gates. */

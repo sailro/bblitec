@@ -8,6 +8,10 @@ import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
+import {
+    RENDER_TARGET_READS,
+    RENDER_TARGET_STATE_FEATURE,
+} from "../compiler/properties.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
@@ -91,7 +95,7 @@ import {
     trialRefusals,
 } from "./refusal.js";
 import { childPush, childrenMutation } from "./scene-node-reads.js";
-import { engineHandleKind } from "./storage.js";
+import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import { someExpression, walkFunction } from "./walk.js";
 
 export type {
@@ -792,6 +796,21 @@ function reachOnce(
                 kind: STORE_SPELLING_KIND.defaultTaskSceneRegistration,
             });
         }
+    // A render target read through a value whose type does not name it.
+    if (state.features.has("frame-graph:resources"))
+        for (const fn of state.program.functions)
+            walkFunction(fn, (value) => {
+                if (
+                    value.kind === "property" &&
+                    Object.hasOwn(RENDER_TARGET_READS, value.name) &&
+                    presentEngineHandleKind(value.object.type) === undefined
+                )
+                    reachFeature(
+                        state,
+                        RENDER_TARGET_STATE_FEATURE,
+                        value.node,
+                    );
+            });
     // A trial `engineReach` runs again leaves the program as it found it.
     if (state.mixed.length === 0) eraseGenerated(state);
     state.sceneManifest.settle();

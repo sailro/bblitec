@@ -158,6 +158,51 @@ interface RefusedProperty {
     unsupported: string;
 }
 
+/** What a render target's reads allocate and publish with each build. */
+export const RENDER_TARGET_STATE_FEATURE: Feature =
+    "frame-graph:color-texture-identity";
+
+/**
+ * The state `buildRenderTarget` gives a render target, read through a cast:
+ * the native helper of each member, and its last argument.
+ */
+export const RENDER_TARGET_READS: Readonly<
+    Record<
+        string,
+        {
+            /** `(engine, target, argument)`. */
+            readonly helper: string;
+            /** The depth attachment's, or the height. */
+            readonly argument: boolean;
+            /** What the helper optionally returns; absent, it is a number. */
+            readonly handle?: HandleKind;
+        }
+    >
+> = {
+    _colorTexture: {
+        helper: "render_target_attachment",
+        argument: false,
+        handle: "gpu-texture",
+    },
+    _depthTexture: {
+        helper: "render_target_attachment",
+        argument: true,
+        handle: "gpu-texture",
+    },
+    _colorView: {
+        helper: "render_target_attachment_view",
+        argument: false,
+        handle: "gpu-texture-view",
+    },
+    _depthView: {
+        helper: "render_target_attachment_view",
+        argument: true,
+        handle: "gpu-texture-view",
+    },
+    _width: { helper: "render_target_extent", argument: false },
+    _height: { helper: "render_target_extent", argument: true },
+};
+
 interface PropertyRead {
     /** The value kind the owner must have. */
     owner: PropertyOwner;
@@ -1533,45 +1578,28 @@ function buildPropertyRules(): readonly PropertyRule[] {
             helper: "bbl::swapchain_render_target",
             feature: "frame-graph:resources",
         },
-        // A render target's `_width`/`_height`, read through a cast: the
-        // swapchain target's is the canvas backing store, as it is now.
-        ...(["_width", "_height"] as const).map((property): PropertyRead => ({
-            owner: "render-target",
-            property,
-            value: "number",
-            helper: "bbl::swapchain_render_target_extent",
-            helperTakesEngine: true,
-            helperArgument: String(property === "_height"),
-        })),
-        // A render target's `_colorTexture`, read through a cast: null until a
-        // build allocated it and after disposal, and a new object at each
-        // allocation `buildRenderTarget` makes.
-        {
-            owner: "render-target",
-            property: "_colorTexture",
-            value: "data",
-            dataType: {
-                kind: "optional",
-                inner: { kind: "handle", handle: "gpu-texture" },
-            },
-            helper: "bbl::render_target_color_texture",
-            helperTakesEngine: true,
-            feature: "frame-graph:color-texture-identity",
-        },
-        // Its `_colorView`, read through a cast: the view `buildRenderTarget`
-        // creates with each `_colorTexture`, null when that is.
-        {
-            owner: "render-target",
-            property: "_colorView",
-            value: "data",
-            dataType: {
-                kind: "optional",
-                inner: { kind: "handle", handle: "gpu-texture-view" },
-            },
-            helper: "bbl::render_target_color_view_object",
-            helperTakesEngine: true,
-            feature: "frame-graph:color-texture-identity",
-        },
+        // A render target's size, textures and views, read through a cast
+        // (`RENDER_TARGET_READS`): zero or null until a build allocated them
+        // and after disposal.
+        ...Object.entries(RENDER_TARGET_READS).map(
+            ([property, { helper, argument, handle }]): PropertyRead => ({
+                owner: "render-target",
+                property,
+                ...(handle
+                    ? {
+                          value: "data",
+                          dataType: {
+                              kind: "optional",
+                              inner: { kind: "handle", handle },
+                          },
+                      }
+                    : { value: "number" }),
+                helper: `bbl::${helper}`,
+                helperTakesEngine: true,
+                helperArgument: String(argument),
+                feature: RENDER_TARGET_STATE_FEATURE,
+            }),
+        ),
         {
             owner: "camera",
             property: "alpha",

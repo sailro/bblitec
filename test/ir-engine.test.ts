@@ -21937,3 +21937,38 @@ main().catch(console.error);
         /GPUQueue\.writeBuffer takes a buffer of the program's engine, its offset, an ArrayBuffer/,
     );
 });
+
+test("a render target's textures and size are published for a read whose type does not name it", () => {
+    const source = (read: string) =>
+        `import { createEngine, createRenderTarget, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+interface BuiltTarget { _depthTexture: unknown; _width: number; }
+const held: unknown[] = [];
+let total = 0;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    held.push(createRenderTarget({ lbl: "aux", format: "rgba8unorm", samples: 1, size: engine }));
+    onBeforeRender(scene, () => {
+        ${read}
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`;
+    const features = (read: string): readonly string[] =>
+        compileIrSource(source(read), { fileName: "held-render-target.ts" })
+            .manifest.features;
+    const published = "frame-graph:color-texture-identity";
+    assert.ok(
+        features(
+            "for (const each of held) total += (each as BuiltTarget)._width; console.log(total);",
+        ).includes(published),
+    );
+    assert.ok(
+        !features("total += held.length; console.log(total);").includes(
+            published,
+        ),
+    );
+});

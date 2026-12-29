@@ -8,6 +8,17 @@
 #include <iostream>
 #include <string>
 
+namespace bbl {
+RenderTargetHandle swapchain_render_target(Engine& engine) { return engine.swapchain_target; }
+namespace pal {
+std::pair<std::uint32_t, std::uint32_t> render_target_extent(const Engine& engine,
+                                                             RenderTargetHandle target) {
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    return {record.width, record.height};
+}
+} // namespace pal
+} // namespace bbl
+
 namespace {
 
 using namespace bbl;
@@ -394,6 +405,64 @@ void check_material_object(Engine& engine) {
     assert(engine.meshes[0].material == clone);
 }
 
+/** A render target's attachments and size: null and zero until a build, and once disposed. */
+void check_render_target(Engine& engine) {
+    RenderTargetRecord graph;
+    graph.has_color = graph.has_depth = true;
+    graph.width = 64;
+    graph.height = 32;
+    RenderTargetRecord eager = graph;
+    eager.has_depth = false;
+    eager.built = true;
+    eager.allocation = TargetAllocation::fixed;
+    RenderTargetRecord swapchain;
+    swapchain.has_color = swapchain.swapchain = true;
+    engine.render_targets = {graph, eager, swapchain};
+    engine.swapchain_target = RenderTargetHandle{2};
+    const auto same = [](const Value& left, const Value& right) {
+        return strict_equals(left, right);
+    };
+
+    const Value target = box_engine(RenderTargetHandle{0});
+    for (const char* key : {"_colorTexture", "_colorView", "_depthTexture", "_depthView"})
+        assert(is_nullish(read(target, key)) && has(target, key));
+    assert(to_number(read(target, "_width")) == 0.0 && has(target, "_width"));
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::effect;
+    task.effect.target = RenderTargetHandle{0};
+    record_task_targets(engine, task);
+    const Value color = read(target, "_colorTexture");
+    const Value depth = read(target, "_depthTexture");
+    assert(same(color, read(target, "_colorTexture")) && !same(color, depth));
+    assert(!is_nullish(read(target, "_depthView")) &&
+           same(read(target, "_depthView"), read(target, "_depthView")));
+    assert(to_number(read(target, "_width")) == 64.0 && to_number(read(target, "_height")) == 32.0);
+    record_task_targets(engine, task);
+    assert(!same(color, read(target, "_colorTexture")) &&
+           !same(depth, read(target, "_depthTexture")));
+    engine.render_targets[0].retired = true;
+    assert(is_nullish(read(target, "_colorTexture")) && is_nullish(read(target, "_depthView")));
+    assert(to_number(read(target, "_height")) == 0.0);
+
+    // An eager target's texture is its facade's.
+    const Value fixed = box_engine(RenderTargetHandle{1});
+    RenderTextureRef facade;
+    facade.target = RenderTargetHandle{1};
+    assert(
+        same(read(fixed, "_colorTexture"), box_engine(render_texture_gpu_texture(engine, facade))));
+    assert(is_nullish(read(fixed, "_depthTexture")) && is_nullish(read(fixed, "_depthView")));
+
+    // The canvas's texture is the one the frame acquired.
+    const Value canvas = box_engine(RenderTargetHandle{2});
+    engine.options.width = 640;
+    engine.animation_frame_timestamp_ms = 16.0;
+    const Value acquired = read(canvas, "_colorTexture");
+    assert(!is_nullish(acquired) && same(acquired, read(canvas, "_colorTexture")));
+    engine.animation_frame_timestamp_ms += 16.0;
+    assert(!same(acquired, read(canvas, "_colorTexture")));
+    assert(to_number(read(canvas, "_width")) == 640.0);
+}
+
 } // namespace
 
 int main() {
@@ -409,6 +478,7 @@ int main() {
     check_light_kinds(*engine);
     check_light_name_and_range(*engine);
     check_clustered_lights(*engine);
+    check_render_target(*engine);
     check_task(*engine);
     check_material_object(*engine);
     check_instance_buffers(*engine);
