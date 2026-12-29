@@ -6030,6 +6030,33 @@ console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps
     return expectNodeOutput(t, "closure-capture-alias", cpp, source);
 });
 
+test("calls a private field, getter or method behind an optional link, as Node does", (t) => {
+    const source = `class Machine {
+    #step: ((by: number) => number) | undefined;
+    #count = 0;
+    get #current(): (() => number) | undefined { return this.#count > 2 ? () => this.#count : undefined; }
+    #log(text: string): string { return text + this.#count; }
+    start(): void { this.#step = (by) => (this.#count += by); }
+    stop(): void { this.#step = undefined; }
+    run(other: Machine | undefined, seen: string[]): string {
+        const argument = (): number => { seen.push("evaluated"); return 2; };
+        return [this.#step?.(argument()), this.#current?.(), other?.#step?.(argument()), other?.#log("o"), this.#log?.("t")].join();
+    }
+}
+const machine = new Machine(), other = new Machine(), seen: string[] = [];
+console.log(machine.run(undefined, seen), seen.length);
+machine.start();
+other.start();
+console.log(machine.run(other, seen), seen.length);
+console.log(machine.run(other, seen), seen.length);
+other.stop();
+console.log(machine.run(other, seen), seen.length);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "private-optional-calls.ts",
+    });
+    return expectNodeOutput(t, "private-optional-calls", cpp, source);
+});
+
 test("passes a closure's captures by reference, a closure its body replaces copied once, as Node does", (t) => {
     const source = `interface Item { x: number; name: string }
 let version = 0;

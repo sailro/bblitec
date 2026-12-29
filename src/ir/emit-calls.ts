@@ -357,7 +357,8 @@ export function call(
         }
         case "private":
             return this.privateMethodCall(
-                callee,
+                this.operand(callee.receiver, scope),
+                callee.name,
                 expression.arguments,
                 scope,
                 node,
@@ -1903,18 +1904,18 @@ export function privateMemberCall(
 /** `receiver.#m(...)`: a private method called directly, or a field's function called on the receiver. */
 export function privateMethodCall(
     this: ProgramEmitter,
-    callee: IrCallee & { kind: "private" },
+    receiver: Operand,
+    name: IrPrivateName,
     args: readonly IrArgument[],
     scope: Scope,
     node: ts.Node,
 ): Spelled {
-    const receiver = this.operand(callee.receiver, scope);
     const boxed: Operand = {
         ...receiver,
         cpp: this.boxed(receiver, node),
         held: "value",
     };
-    const member = callee.name.member;
+    const member = name.member;
     if (member.kind === "method") {
         const fn = member.function;
         const { operands, spell, bindOnce } = this.callArguments(
@@ -1929,7 +1930,7 @@ export function privateMethodCall(
                 this.privateMemberCall(
                     fn,
                     self!,
-                    callee.name,
+                    name,
                     spell(values),
                     scope,
                     node,
@@ -1944,7 +1945,7 @@ export function privateMethodCall(
         );
     const { operands, array } = this.dynamicCallArguments(args, scope, node);
     return this.sequenced([boxed, ...operands], ([self, ...values]) => ({
-        cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, ${array(values)})`,
+        cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(name)!}, ${array(values)})`,
         held: "value",
     }));
 }
@@ -2451,6 +2452,37 @@ export function chainLink(
                     );
                     return as({
                         cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                        held: "value",
+                    });
+                }
+                case "private": {
+                    const receiver = object(
+                        callee.receiver,
+                        callee.optional,
+                        true,
+                    );
+                    if (!link.optional || callee.name.member.kind === "method")
+                        return as(
+                            this.privateMethodCall(
+                                receiver,
+                                callee.name,
+                                link.arguments,
+                                scope,
+                                node,
+                            ),
+                        );
+                    // `o.#f?.()`: the field's or getter's value is tested, then called on `o`.
+                    const self = this.boxed(receiver, node);
+                    const method = presentPast(
+                        hold(this.privateRead(self, callee.name, scope, node)),
+                    );
+                    const { operands, array } = this.dynamicCallArguments(
+                        link.arguments,
+                        scope,
+                        node,
+                    );
+                    return as({
+                        cpp: `bbl::ir::call(${this.boxed(method, node)}, ${self}, ${array(operands.map((operand) => operand.cpp))})`,
                         held: "value",
                     });
                 }
