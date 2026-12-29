@@ -120,6 +120,12 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
     const n = "defs.N.toFixed(1)";
     const joined = 'defs.join("+")';
     const patch = "function patch(o: { N: number }): void { o.N = 8; }\n";
+    const withDecl =
+        "function withDecl<T extends { name: string }>(decls: readonly T[], decl: T): T[] { return decls.some((each) => each.name === decl.name) ? [...decls] : [...decls, decl]; }\n";
+    const wind =
+        "interface Wind { time: number; gust: number }\ninterface Look { wind: Wind; hosted: boolean }\n" +
+        "function gust(at: Wind): string { return [at.gust].join(''); }\nfunction time(at: Wind): string { return [at.time].join(''); }\n" +
+        "function hosted(look: Look): string { return look.hosted ? [look.wind.gust].join('') : 'none'; }\n";
     const known: readonly (readonly [string, string, string, string])[] = [
         ["", "const defs = { N: 4 };", n, "4.0"],
         ["const defs = { N: 4 };\n", "", n, "4.0"],
@@ -146,6 +152,54 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
             "[defs.a[0]!.toFixed(1), defs.N.toFixed(1)].join('+')",
             "4.0+4.0",
         ],
+        // A helper reads it and writes what another argument names.
+        [
+            "function copy(o: { N: number }, out: { N: number }): { N: number } { out.N = o.N; return out; }\n",
+            "const defs = { N: 4 }; const taken = copy(defs, { N: 1 }); taken.N = 8;",
+            n,
+            "4.0",
+        ],
+        // It is held beside an object that changes, behind a proxy.
+        [
+            "",
+            "const defs = { N: 4 }; const world = { defs, at: { N: 1 } }; const seen = new Proxy(world, { get: (target, key) => Reflect.get(target, key) }); world.at.N = 8; console.log(seen.at.N);",
+            n,
+            "4.0",
+        ],
+        // Its records are elements of a list, which a map holds with it.
+        [
+            "",
+            "const defs = { parts: [{ N: 4 }, { N: 1 }] }; const held = new Map([['a', defs]]); console.log(held.size);",
+            "defs.parts.map((each) => each.N.toFixed(1)).join('+')",
+            "4.0+1.0",
+        ],
+        // A helper copies it from list to list, and the program grows the last one.
+        [
+            withDecl,
+            "const defs = { name: 'a', N: 4 }; const all = [...withDecl(withDecl([{ name: 'b', N: 1 }], defs), { name: 'c', N: 2 })]; all.push({ name: 'd', N: 3 }); console.log(all.length);",
+            n,
+            "4.0",
+        ],
+        // The same helper takes a record that changes.
+        [
+            withDecl,
+            "const defs = { name: 'a', N: 4 }; const other = { name: 'b', N: 1 }; console.log(withDecl([], defs).length, withDecl([], other).length); other.N = 8;",
+            n,
+            "4.0",
+        ],
+        // One member of a record changes, in place or in one that holds it.
+        [
+            wind,
+            "const now: Wind = { time: 0, gust: 2 }; setInterval(() => { now.time += 1; }, 16);",
+            "gust(now)",
+            "2",
+        ],
+        [
+            wind,
+            "const now: Wind = { time: 0, gust: 2 }; setInterval(() => { now.time += 1; }, 16); const look: Look = { wind: now, hosted: true };",
+            "hosted(look)",
+            "2",
+        ],
         // An engine object beside it in a place, and one of its own properties defined.
         [
             "",
@@ -162,6 +216,66 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
     ];
     for (const [helpers, inner, mark, value] of known)
         assert.equal(shaderMark(helpers, inner, mark), value, helpers + inner);
+    // A list pushes grow, read before the material is made and after a branch that throws.
+    const grown = (facade: string): string =>
+        `function build(opts: { facade: boolean }) {
+    const attributes = ["position"];
+    if (opts.facade) attributes.push("normal");
+    const own = attributes.slice();
+    if (own.length > 9) throw new Error("too many");
+    if (opts.facade) attributes.push("uv");
+    return createShaderMaterial({
+        name: "mark",
+        vertexSource: "struct VertexOutput{@builtin(position) position:vec4<f32>,};@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}",
+        fragmentSource: "@fragment fn mainFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}",
+        attributes: attributes as ("position" | "normal" | "uv")[],
+        uniforms: ["worldViewProjection"],
+    });
+}
+${engineProgram(
+    `const ball = createSphere(engine, { segments: 8 });
+    ball.material = build({ facade: ${facade} });
+    addToScene(scene, ball);`,
+    { imports: ["addToScene", "createSphere", "createShaderMaterial"] },
+)}`;
+    const attributes = (facade: string): readonly string[] =>
+        compileIrSource(grown(facade), { fileName: "generation-values.ts" })
+            .manifest.customShaderPrograms[0]!.attributes;
+    assert.deepEqual(attributes("true"), ["position", "normal", "uv"]);
+    assert.deepEqual(attributes("false"), ["position"]);
+    // Whether a push runs is unknown: the list is, too.
+    assert.throws(
+        () => attributes("performance.now() > 0"),
+        /attributes is not a value generation knows here/,
+    );
+    // A builder's record holds a function that uses a registry the program fills: only reading it is refused.
+    const registry = `const members = new Map<string, { count: number }>();
+function member(name: string): { count: number } { let held = members.get(name); if (!held) { held = { count: 0 }; members.set(name, held); } return held; }
+const OPT_OUT = { text: "1.0", bind: () => undefined };
+function composition(shared: boolean): { text: string; bind: () => void } { return shared ? { text: "2.0", bind: () => { member("fade").count++; } } : OPT_OUT; }
+`;
+    for (const [shared, value] of [
+        ["true", "2.0"],
+        ["false", "1.0"],
+    ] as const)
+        assert.equal(
+            shaderMark(
+                `${registry}function source(shared: boolean): string { const own = composition(shared); return [own.text].join(""); }\n`,
+                `composition(${shared}).bind();`,
+                `source(${shared})`,
+            ),
+            value,
+        );
+    for (const read of ["members.size", "Object.keys({ members }).length"])
+        assert.throws(
+            () =>
+                shaderMark(
+                    `${registry}function source(): string { return [${read}].join(""); }\n`,
+                    "composition(true).bind();",
+                    "source()",
+                ),
+            UNKNOWN_SOURCE,
+        );
     // The options of a material whose view has a property defined.
     compileIrSource(
         `interface Projection { readonly attributes: readonly "position"[]; readonly uniforms: readonly "worldViewProjection"[] }
@@ -241,6 +355,11 @@ ${engineProgram(
             "const box: { of?: { N: number } } = {}; Object.defineProperties(box, { of: { get: () => defs } }); box.of!.N = 8;",
             "const box: { of?: { N: number } } = {}; Object.defineProperty(box, 'of', { set(o: { N: number }) { o.N = 8; } }); box.of = defs;",
             "Object.defineProperty(defs, 'N', { value: 8 });",
+            "const view = Object.defineProperties({} as { held: { N: number } }, { held: { value: defs } }); view.held.N = 8;",
+            "class Shared { static held = defs; } class Own extends Shared {} Own.held.N = 8;",
+            "const list = [defs, { N: 1 }]; const at = list.length - 2; list[at]!.N = 8;",
+            "const cast = [defs] as unknown as { N: number }[]; for (const each of cast) each.N = 8;",
+            "const seen = new Proxy({ defs }, {}); seen.defs.N = 8;",
             "setTimeout((o: { N: number }) => { o.N = 8; }, 0, defs);",
             "const sent = new CustomEvent('sent', { detail: defs }); sent.detail.N = 8;",
             "const raise = patch.bind(null, defs); raise();",
@@ -260,6 +379,34 @@ ${engineProgram(
             program,
         );
     }
+    // The member that changes is not known, nor any where another record may be.
+    for (const [inner, mark] of [
+        ["setInterval(() => { now.time += 1; }, 16);", "time(now)"],
+        [
+            "const look: Look = { wind: now, hosted: true }; setInterval(() => { look.wind = { time: 1, gust: 3 }; }, 16);",
+            "hosted(look)",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                shaderMark(
+                    wind,
+                    `const now: Wind = { time: 0, gust: 2 }; ${inner}`,
+                    mark,
+                ),
+            UNKNOWN_SOURCE,
+            inner,
+        );
+    // The lists a helper copies hold the record itself.
+    assert.throws(
+        () =>
+            shaderMark(
+                withDecl,
+                "const defs = { name: 'a', N: 4 }; const all = [...withDecl([{ name: 'b', N: 1 }], defs)]; all[all.length - 1]!.N = 8;",
+                n,
+            ),
+        UNKNOWN_SOURCE,
+    );
     // An engine object hands on what a place that may hold others stores in it.
     for (const stores of [
         "scene.metadata = { defs }; scene.metadata.defs.N = 8;",
@@ -290,4 +437,157 @@ ${engineProgram(
             UNKNOWN_SOURCE,
             inner,
         );
+});
+
+test("a material's options are known through the objects a program keeps them in", () => {
+    const stages = `const VERTEX = "/*HEAD*/struct VertexOutput{@builtin(position) position:vec4<f32>,};@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}";
+const FRAGMENT = "@fragment fn mainFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}";
+type Options = Parameters<typeof createShaderMaterial>[0];
+`;
+    const programs: readonly (readonly [string, string, string, number])[] = [
+        [
+            "a factory keeps each material's options, beside a list of strings the program changes",
+            `function put(list: string[], at: number): void { list[at] = "changed"; }
+const recipes = new WeakMap<ShaderMaterial, { readonly options: Options }>();
+function make(options: Options): ShaderMaterial {
+    const material = createShaderMaterial(options);
+    recipes.set(material, { options });
+    return material;
+}
+interface Projection { readonly vertexSource: string; readonly attributes: readonly "position"[]; readonly culled?: boolean }
+function project(projection: Projection): ShaderMaterial {
+    return make({
+        name: "projected", vertexSource: projection.vertexSource, fragmentSource: FRAGMENT, attributes: [...projection.attributes], uniforms: ["worldViewProjection"],
+        ...(projection.culled !== undefined ? { backFaceCulling: projection.culled } : {}),
+    });
+}
+`,
+            `const list = ["one", "two"]; put(list, canvas.width & 1);
+    const first = make({ name: "first", vertexSource: VERTEX, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    const second = project({ vertexSource: VERTEX, attributes: ["position"] });
+    console.log(list.length, recipes.get(first) === recipes.get(second));`,
+            1,
+        ],
+        [
+            "a closure reads a variable its function reassigns",
+            `function make(name: string, lifted: boolean): ShaderMaterial {
+    let source = VERTEX;
+    if (lifted) source = source.replace("/*HEAD*/", "/* lifted */");
+    const composed = (spaced: boolean): string => source.replace("mainVertex(", spaced ? "mainVertex( " : "mainVertex(");
+    return createShaderMaterial({ name, vertexSource: composed(false), fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}
+`,
+            `const first = make("first", false); const second = make("second", true);`,
+            2,
+        ],
+    ];
+    for (const [what, helpers, inner, materials] of programs) {
+        const { manifest } = compileIrSource(
+            stages +
+                helpers +
+                engineProgram(
+                    `${inner}
+    for (const material of [first, second]) {
+        const ball = createSphere(engine, { segments: 8 });
+        ball.material = material;
+        addToScene(scene, ball);
+    }`,
+                    {
+                        imports: [
+                            "addToScene",
+                            "createSphere",
+                            "createShaderMaterial",
+                            "type ShaderMaterial",
+                        ],
+                    },
+                ),
+            { fileName: "generation-values.ts" },
+        );
+        assert.equal(manifest.customShaderPrograms.length, materials, what);
+    }
+});
+
+/**
+ * A program whose `kinds` of records, each changed, all go through the same
+ * helpers, in the same registries and beside the engine's objects.
+ */
+const crowded = (kinds: number): string =>
+    `interface Row { id: number; tint: number[]; next?: Row }
+const registry = new Map<string, unknown>();
+const rows: Row[] = [];
+const listeners: ((row: Row) => void)[] = [];
+function cloned<T extends object>(value: T): T { return { ...value }; }
+function merged(base: unknown, over: unknown): unknown {
+    if (typeof over !== "object" || over === null) return over;
+    const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+    for (const [key, value] of Object.entries(over)) out[key] = merged(out[key], value);
+    return out;
+}
+function noted(row: Row): Row { registry.set("last", row.id); return row; }
+function ids(list: readonly Row[]): string { return [...list].map((row) => noted(row).id).join(); }
+function kept(row: Row): Row { rows.push(row); registry.set(String(row.id), row); for (const listener of listeners) listener(row); return row; }
+listeners.push((row) => { row.id += 1; row.tint[0] = row.id; });
+${Array.from(
+    { length: kinds },
+    (
+        _,
+        at,
+    ) => `const base${at} = { id: ${at}, tint: [${at}, 1], own${at}: { level: ${at} } };
+function make${at}(over: { id?: number }): Row {
+    const row = cloned(merged(base${at}, over) as typeof base${at});
+    row.own${at}.level += 1;
+    row.tint[1] = ${at};
+    const last = rows[rows.length - 1];
+    if (last) last.next = row;
+    return kept(row);
+}
+make${at}({ id: ${at + 1} });
+`,
+).join("")}`;
+
+test("a large program keeps what generation knows of the literals it never changes", (t) => {
+    const warn = t.mock.method(console, "warn", () => undefined);
+    // It goes through the helpers that only read, as every record of its type.
+    assert.equal(
+        shaderMark(
+            crowded(400),
+            "const defs: Row = { id: 4, tint: [1] }; console.log(ids([defs]), ids(rows));",
+            "defs.id.toFixed(1)",
+        ),
+        "4.0",
+    );
+    assert.deepEqual(
+        warn.mock.calls.map(({ arguments: [message] }) => String(message)),
+        [],
+    );
+    // Past the steps it may take, a store through another name is missed, which generation tells; one through its own never is.
+    const { BBLITE_LITERAL_VISITS } = process.env;
+    t.after(() => {
+        if (BBLITE_LITERAL_VISITS === undefined)
+            delete process.env.BBLITE_LITERAL_VISITS;
+        else process.env.BBLITE_LITERAL_VISITS = BBLITE_LITERAL_VISITS;
+    });
+    process.env.BBLITE_LITERAL_VISITS = "1";
+    const defs = "const defs: Row = { id: 4, tint: [1] }; kept(noted(defs));";
+    const id = "defs.id.toFixed(1)";
+    assert.equal(shaderMark(crowded(1), defs, id), "4.0");
+    assert.match(
+        String(warn.mock.calls.at(-1)?.arguments[0]),
+        /^\d+ literals are taken as declared: /,
+    );
+    assert.throws(
+        () => shaderMark(crowded(1), `${defs} defs.id = 8;`, id),
+        UNKNOWN_SOURCE,
+    );
+    delete process.env.BBLITE_LITERAL_VISITS;
+    // What the helpers may change stays the run's, whatever else they hold.
+    assert.throws(
+        () =>
+            shaderMark(
+                crowded(400),
+                "const defs: Row = { id: 4, tint: [1] }; kept(noted(defs));",
+                "defs.id.toFixed(1)",
+            ),
+        UNKNOWN_SOURCE,
+    );
 });

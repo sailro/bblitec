@@ -46,6 +46,7 @@ import { frozenArgument } from "./model.js";
 import {
     dropUnreachedFunctions,
     constantWritten,
+    declaredPart,
     engineCallName,
     generationValue,
     hasPathValues,
@@ -426,8 +427,9 @@ export function bindCallArguments(
         local: IrLocal,
         val: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     ): void => {
-        if (val !== UNKNOWN_AT_GENERATION && readsAsDeclared(local, val))
-            bound.set(local, val);
+        const part =
+            val === UNKNOWN_AT_GENERATION ? val : declaredPart(local, val);
+        if (part !== UNKNOWN_AT_GENERATION) bound.set(local, part);
     };
     for (let i = 0; i < fn.parameters.length; i++) {
         const param = fn.parameters[i]!;

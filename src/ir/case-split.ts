@@ -47,6 +47,7 @@ import {
     passedArguments,
     pathMember,
     leavesObjects,
+    declaredPart,
     readsAsDeclared,
     reassignedByClosure,
     rewriteBlocks,
@@ -3507,12 +3508,19 @@ function helperParamPropertyPaths(
     return helperParamPropertyReads(callee, param).map((each) => each.path);
 }
 
+/** Whether a block's own last statement ends the function's run. */
+function endsRun(block: IrBlock): boolean {
+    const last = block.statements.at(-1);
+    return last?.kind === "throw" || last?.kind === "return";
+}
+
 /**
  * The values the locals of a function hold where `call` runs, walking its
  * statements before it in order (a declaration, a store, a `push` on a
  * list, an `if` the bound values settle). A local a statement stores
- * otherwise is unknown there, as is one whose object, or whose closures,
- * an effect the walk does not follow may change (`readsAsDeclared`).
+ * otherwise is unknown there, as is what an effect the walk does not follow
+ * may change: a local a closure reassigns, a member of its object
+ * (`declaredPart`).
  * Undefined when the walk does not reach `call`.
  */
 function walkedLocals(
@@ -3550,14 +3558,25 @@ function walkedLocals(
         outExprs?.delete(local);
     };
     const settle = (kept?: IrLocal): void => {
-        for (const [local, value] of [...values])
-            if (
-                local !== kept &&
-                (reassignedByClosure(local) || !readsAsDeclared(local, value))
-            )
-                drop(local);
+        for (const [local, value] of [...values]) {
+            if (local === kept) continue;
+            const part = reassignedByClosure(local)
+                ? UNKNOWN_AT_GENERATION
+                : declaredPart(local, value);
+            if (part === value) continue;
+            drop(local);
+            if (part !== UNKNOWN_AT_GENERATION) values.set(local, part);
+        }
     };
     const forget = (statement: IrStatement): void => {
+        // What runs of an `if` where `call` is reached after it.
+        if (statement.kind === "if" && !holds(statement)) {
+            forget({ kind: "expression", value: statement.test });
+            for (const branch of [statement.then, statement.otherwise])
+                if (branch && !endsRun(branch))
+                    branch.statements.forEach(forget);
+            return;
+        }
         let leaves = true;
         walker((expression) => {
             leaves &&= leavesObjects(expression, reads);
@@ -3828,7 +3847,8 @@ function typeSymbol(
 /**
  * Discovers closed constant-descriptor interfaces (where every constructed
  * instance of that interface type in the program folds to a plain record
- * with a unique primitive key field, e.g. `key`, `id`, `kind`, `name`).
+ * with a unique primitive key field, e.g. `key`, `id`, `kind`, `name`), each
+ * without the members the program changes.
  */
 function closedInterfaceCatalog(
     program: IrProgram,
@@ -3870,14 +3890,12 @@ function closedInterfaceCatalog(
                     checker,
                 );
                 if (!isGenerationRecord(val)) return;
-                // A record the program changes is no constant of its type.
-                if (!readsAsDeclared(statement.local, val)) {
-                    disqualified.add(sym);
-                    return;
-                }
+                // What the program changes of a record is no constant of its type.
+                const part = declaredPart(statement.local, val);
+                if (!isGenerationRecord(part)) return;
                 let list = candidates.get(sym);
                 if (!list) candidates.set(sym, (list = []));
-                list.push(val);
+                list.push(part);
             },
         ).block(fn.body);
     }
@@ -3896,7 +3914,7 @@ function closedInterfaceCatalog(
         if (disqualified.has(sym)) continue;
         const uniqueByJson = new Map<string, Record<string, GenerationValue>>();
         for (const rec of rawList) {
-            const json = JSON.stringify(rec);
+            const json = `${isPartialRecord(rec)} ${JSON.stringify(rec)}`;
             if (!uniqueByJson.has(json)) uniqueByJson.set(json, rec);
         }
         const list = [...uniqueByJson.values()];
@@ -4185,9 +4203,7 @@ function partialGenerationValue(
                 nextSeen,
             );
             if (resolved !== UNKNOWN_AT_GENERATION)
-                return readsAsDeclared(at.local, resolved)
-                    ? resolved
-                    : UNKNOWN_AT_GENERATION;
+                return declaredPart(at.local, resolved);
         }
     }
     if (at.kind === "logical" && at.operator === "??") {

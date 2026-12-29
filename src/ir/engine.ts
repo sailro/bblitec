@@ -23,6 +23,10 @@ import {
     PAGE_ENTRY_IMPORT_UNREACHED,
 } from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
+import {
+    CONTAINER_METHOD_FACTS,
+    LIBRARY_CALL_FACTS,
+} from "../compiler/library-call-facts.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
@@ -933,8 +937,8 @@ function engineObjectStore(object: IrExpression): boolean {
 /**
  * Whether evaluating the expression itself, once its operands are, leaves
  * every object of the program as it is: one without effects, a store to a
- * local or an engine object, or an engine operation that writes none of its
- * arguments and is given no function to call.
+ * local or an engine object, or an engine operation or a library call that
+ * writes none of its arguments and is given no function to call.
  */
 export function leavesObjects(
     expression: IrExpression,
@@ -949,11 +953,16 @@ export function leavesObjects(
         );
     if (expression.kind !== "call") return false;
     const operation = engineOperation(engineCallName(expression) ?? "");
+    const library =
+        expression.callee.kind === "intrinsic" ? expression.callee.name : "";
     return (
-        operation !== undefined &&
-        !operation.parameters.some(
-            (parameter) => parameter.kind === "bag" && parameter.writesFields,
-        ) &&
+        (operation
+            ? !operation.parameters.some(
+                  (parameter) =>
+                      parameter.kind === "bag" && parameter.writesFields,
+              )
+            : LIBRARY_CALL_FACTS.get(library)?.arguments === "reads" ||
+              CONTAINER_METHOD_FACTS.get(library)?.receiver === "reads") &&
         !expression.arguments.some(
             ({ value }) =>
                 value.kind === "closure" ||
@@ -1278,17 +1287,66 @@ let literalWrites: () => LiteralAliases = () => {
  * of it. A primitive, a decoded document (which no run reads, so none
  * changes), a literal of primitives, or of records of them, no read of the
  * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the
- * program can reach (`LiteralAliases`).
+ * program can reach (`LiteralAliases`), or may, for all that is known
+ * (`changesDirectly`).
  */
 export function readsAsDeclared(
     local: IrLocal,
     value: GenerationValue,
     ...path: readonly string[]
 ): boolean {
+    return !(changesDeclared(local, value, path) ?? changesDirectly(local));
+}
+
+/**
+ * What the run still reads of `value`, which a local holds from its start:
+ * all of it (`readsAsDeclared`), or the members of a record that no store
+ * changes, as a partial record.
+ */
+export function declaredPart(
+    local: IrLocal,
+    value: GenerationValue,
+    ...path: readonly string[]
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (readsAsDeclared(local, value, ...path)) return value;
+    if (!isGenerationRecord(value)) return UNKNOWN_AT_GENERATION;
+    const part: Record<string, GenerationValue> = {};
+    for (const [name, member] of Object.entries(value)) {
+        // Another object may be there: not even its presence is known.
+        if (!readsAsDeclared(local, undefined, ...path, name)) continue;
+        const kept = declaredPart(local, member, ...path, name);
+        if (kept !== UNKNOWN_AT_GENERATION) part[name] = kept;
+    }
+    return markPartialRecord(part);
+}
+
+/** The locals taken to keep their literal because finding every store that reaches it takes too long. */
+const assumedLiterals = new Set<IrLocal>();
+
+/** The literals the program compiled since the last call is assumed to keep, by the local each is held in. */
+export function takeAssumedLiterals(): readonly IrLocal[] {
+    const taken = [...assumedLiterals];
+    assumedLiterals.clear();
+    return taken;
+}
+
+/** Whether the program changes a local's literal through a read of the local itself, all there is to go by where the stores that reach it take too long to find. */
+function changesDirectly(local: IrLocal): boolean {
+    if (changedLiterals.has(local)) return true;
+    assumedLiterals.add(local);
+    return false;
+}
+
+/** Whether the run may change what `readsAsDeclared` reads; undefined where finding it takes too long. */
+function changesDeclared(
+    local: IrLocal,
+    value: GenerationValue,
+    path: readonly string[],
+): boolean | undefined {
     const nested = typeof value === "object" && value !== null;
-    if (path.length === 0 && !nested) return true;
-    if (nested && documentObjects.has(value)) return true;
-    if (wholeLiterals.has(local)) return true;
+    if (path.length === 0 && !nested) return false;
+    if (nested && documentObjects.has(value)) return false;
+    if (wholeLiterals.has(local)) return false;
     if (
         readOnlyLiterals.has(local) &&
         (path.length === 0
@@ -1298,8 +1356,8 @@ export function readsAsDeclared(
                   writesElements(local))
             : path.length === 1 && !nested)
     )
-        return true;
-    return !literalWrites().changes(local, value, path);
+        return false;
+    return literalWrites().changes(local, value, path);
 }
 
 /** Whether a value generation knows is a primitive, or an array or a record of primitives. */
@@ -1333,7 +1391,7 @@ export function keepsDeclaredElements(local: IrLocal): boolean {
     return (
         wholeLiterals.has(local) ||
         readOnlyLiterals.has(local) ||
-        !literalWrites().changesOwn(local)
+        !(literalWrites().changesOwn(local) ?? changesDirectly(local))
     );
 }
 
@@ -1371,7 +1429,7 @@ export function constantWritten(name: ts.Node): boolean {
         return false;
     const value = generationValue(initializer);
     return value === UNKNOWN_AT_GENERATION
-        ? literalWrites().changesAny(local)
+        ? (literalWrites().changesAny(local) ?? changesDirectly(local))
         : !readsAsDeclared(local, value);
 }
 
@@ -1398,7 +1456,8 @@ function readOnlyValue(
     readingLocals.add(local);
     try {
         const value = generationValue(source);
-        return value === UNKNOWN_AT_GENERATION || readsAsDeclared(local, value)
+        return value === UNKNOWN_AT_GENERATION ||
+            changesDeclared(local, value, []) === false
             ? value
             : UNKNOWN_AT_GENERATION;
     } finally {

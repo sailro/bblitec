@@ -284,10 +284,12 @@ function runApplicationFunction(
     label: string,
 ): ExecutedResult & { readonly parse: (text: string) => unknown } {
     const closure = new ExecutedClosure(context, target, label);
-    // The first pinned function the run uses, and the first module-scope
-    // write it makes, which a catch in the run cannot hide: the run then
-    // describes no run.
+    // The first pinned function the run uses, the first constant it reads
+    // that the program writes through, and the first module-scope write it
+    // makes, which a catch in the run cannot hide: the run then describes
+    // no run.
     let pinnedUse: string | undefined;
+    let writtenRead: string | undefined;
     let moduleWrite: string | undefined;
     let unreadField: string | undefined;
     const program = closure.program(
@@ -296,6 +298,10 @@ function runApplicationFunction(
         },
         (where) => {
             moduleWrite ??= where;
+        },
+        (name) => {
+            writtenRead ??= name;
+            throw new Error(`it reads '${name}', which the program writes`);
         },
     );
     const refuseEffect = (): never | undefined =>
@@ -311,7 +317,12 @@ function runApplicationFunction(
                       target,
                       `${label} writes a module-scope binding at ${moduleWrite}, so one execution would not describe every call.`,
                   )
-                : undefined;
+                : writtenRead !== undefined
+                  ? context.fail(
+                        target,
+                        `${label} reads '${writtenRead}', which the program writes through.`,
+                    )
+                  : undefined;
     // The realm's global object is this fresh record (`vm.createContext`
     // contextifies it in place), which the realm's own globals extend.
     const globals: Record<string, unknown> = {
@@ -405,6 +416,7 @@ function runApplicationFunction(
                 pinned: program.bindings.pinned,
                 opaque: program.bindings.opaque,
                 written: program.bindings.written,
+                read: program.bindings.read,
                 enclosing: Object.fromEntries(
                     Object.entries(program.bindings.enclosing).map(
                         ([name, value]) => [name, inRealm(value)],
@@ -697,6 +709,14 @@ class ExecutedClosure {
      * where it writes (`program`'s `written`), which refuses the run.
      */
     private readonly guardedWrites = new Set<ts.Node>();
+    /**
+     * Scratch of one execution's analysis, discarded with it:
+     * the reads of module constants the program writes through, each run as
+     * a report of the constant (`program`'s `read`), which refuses the run.
+     */
+    private readonly guardedReads = new Set<ts.Identifier>();
+    /** Scratch of one execution's analysis, discarded with it: what `writtenThrough` answered. */
+    private readonly writtenConstants = new Map<ts.Identifier, boolean>();
     /** Scratch of one execution's analysis, discarded with it. */
     private readonly queue: Array<{ root: ts.Node; file: ts.SourceFile }> = [];
     /**
@@ -716,6 +736,7 @@ class ExecutedClosure {
     public program(
         used: (name: string) => void,
         written: (where: string) => void,
+        read: (name: string) => never,
     ): {
         javascript: string;
         bindings: {
@@ -723,6 +744,7 @@ class ExecutedClosure {
             opaque: Record<string, unknown>;
             enclosing: Record<string, ExecutedArgument>;
             written: (where: string) => void;
+            read: (name: string) => never;
         };
     } {
         const targetFile = this.target.getSourceFile();
@@ -844,7 +866,7 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
         }
         return {
             javascript: compiled.javascript,
-            bindings: { pinned, opaque, enclosing, written },
+            bindings: { pinned, opaque, enclosing, written, read },
         };
     }
 
@@ -931,24 +953,32 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 `${this.label} reads a module-scope 'let' or 'var', which the scene may reassign after generation ran it.`,
             );
         }
-        if (
-            !this.context.model &&
-            ts.isVariableStatement(statement) &&
-            this.context.writtenThrough
-        )
-            for (const name of statementDeclaredNames(statement))
-                if (
-                    typeCanCarryReference(
-                        this.context.checker.getTypeAtLocation(name),
-                    ) &&
-                    this.context.writtenThrough(name)
-                )
-                    this.context.fail(
-                        name,
-                        `${this.label} reads '${name.text}', which the program writes through.`,
-                    );
+        for (const name of statementDeclaredNames(statement))
+            if (this.writtenThrough(name, statement))
+                this.context.fail(
+                    name,
+                    `${this.label} reads '${name.text}', which the program writes through.`,
+                );
         part.statements.add(statement);
         this.queue.push({ root: statement, file: statement.getSourceFile() });
+    }
+
+    /** Whether `name` declares a module constant the program writes through (`ExecutedFunctionContext.writtenThrough`). */
+    private writtenThrough(
+        name: ts.Identifier,
+        statement: ts.Statement,
+    ): boolean {
+        const known = this.writtenConstants.get(name);
+        if (known !== undefined) return known;
+        const written =
+            !this.context.model &&
+            ts.isVariableStatement(statement) &&
+            typeCanCarryReference(
+                this.context.checker.getTypeAtLocation(name),
+            ) &&
+            this.context.writtenThrough?.(name) === true;
+        this.writtenConstants.set(name, written);
+        return written;
     }
 
     /** Every binding `root` reaches, resolved into the closure or refused. */
@@ -1079,6 +1109,18 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
         );
     }
 
+    /** Whether a declaration of `statement` names one constant, `writtenThrough`. */
+    private declaresWritten(
+        declaration: ts.Declaration,
+        statement: ts.Statement,
+    ): boolean {
+        return (
+            ts.isVariableDeclaration(declaration) &&
+            ts.isIdentifier(declaration.name) &&
+            this.writtenThrough(declaration.name, statement)
+        );
+    }
+
     /** Whether a model run binds the name to an opaque value (`opaque`). */
     private opaqueBinding(identifier: ts.Identifier): boolean {
         return (
@@ -1156,6 +1198,8 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
             }
             if (opaque && soleBinding(statement, declaration))
                 this.part(file).opaque.add(identifier.text);
+            else if (this.declaresWritten(declaration, statement))
+                this.guardedReads.add(identifier);
             else this.include(statement);
             return;
         }
@@ -1270,6 +1314,10 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 return;
             }
         }
+        if (this.declaresWritten(declaration, statement)) {
+            this.guardedReads.add(identifier);
+            return;
+        }
         if (
             this.opaqueBinding(identifier) &&
             soleBinding(statement, declaration)
@@ -1311,7 +1359,9 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
 
     /**
      * A range of `file` as it runs: each deployment constant as its literal,
-     * each guarded write (`guardedWrites`) reporting where it writes first.
+     * each read of a constant the program writes through as its report
+     * (`guardedReads`), each guarded write (`guardedWrites`) reporting where it
+     * writes first.
      */
     private sourceText(
         file: ts.SourceFile,
@@ -1337,6 +1387,15 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                     from: node.getStart(file),
                     to: node.end,
                     text: `(${JSON.stringify(value)})`,
+                    rank: 2,
+                    order: 0,
+                });
+        for (const node of this.guardedReads)
+            if (within(node))
+                edits.push({
+                    from: node.getStart(file),
+                    to: node.end,
+                    text: `${ts.isShorthandPropertyAssignment(node.parent) ? `${node.text}: ` : ""}__bblBindings.read(${JSON.stringify(node.text)})`,
                     rank: 2,
                     order: 0,
                 });

@@ -36,22 +36,34 @@ import {
     type IrStatement,
 } from "./model.js";
 import { engineHandleKind } from "./storage-types.js";
+import {
+    ELEMENTS,
+    EVERY,
+    INDEXED,
+    NAMES,
+    RECEIVER,
+    RESULT,
+    ValueFlows,
+    argumentKey,
+    argumentOf,
+    type CopiedNames,
+    type MadeObject,
+    type Place,
+} from "./value-flows.js";
 
 /**
- * Which stores of a program reach which of its literals: the objects a
- * program makes, in classes of those one place may hold (a union-find over
- * every flow of a value), each class with the class its objects hold under
- * each name and the names a store writes. Two objects one place may hold are
- * of one class, so a store through any alias marks the literal's own.
+ * Which stores of a program reach which of its literals: each object a
+ * program makes flows to the places it is given to (`ValueFlows`), and a
+ * store writes those its place may hold.
  *
- * The engine's objects are of one class and the platform's of another, their
- * hosts: no literal is one, so a place that may hold one of them beside
- * others is not of its class, but shares with it what it holds by name. An
- * engine operation reads its arguments but for the fields its descriptor
- * names (`writesFields`), and what it makes holds the fields of its options
- * the type of the result declares. A platform call reads what it is given,
- * and what its result, its callbacks and the platform's own properties of a
- * program's type give may be any of it.
+ * The engine's objects are one object and the platform's another, their
+ * hosts. An engine operation reads its arguments but for the fields its
+ * descriptor names (`writesFields`), and what it makes holds the fields of
+ * its options the type of the result declares. A platform call reads what
+ * it is given, and what its result, its callbacks and the platform's own
+ * properties of a program's type give may be any of it.
+ *
+ * A question whose answer takes too long to find has none (`undefined`).
  */
 export interface LiteralAliases {
     /**
@@ -59,11 +71,15 @@ export interface LiteralAliases {
      * the literal `local` holds: a property of the path, or anything of the
      * value, at any depth.
      */
-    changes(local: IrLocal, value: unknown, path: readonly string[]): boolean;
+    changes(
+        local: IrLocal,
+        value: unknown,
+        path: readonly string[],
+    ): boolean | undefined;
     /** Whether a store may change a property or an element of the object `local` holds itself. */
-    changesOwn(local: IrLocal): boolean;
+    changesOwn(local: IrLocal): boolean | undefined;
     /** Whether a store may change the object `local` holds or a plain one it holds, at any depth. */
-    changesAny(local: IrLocal): boolean;
+    changesAny(local: IrLocal): boolean | undefined;
 }
 
 /** What a value generation knows in part says of itself. */
@@ -74,49 +90,18 @@ export interface PartialValues {
     readonly isPartial: (value: object) => boolean;
 }
 
-/** The objects one place may hold. */
-interface AliasClass {
-    /** The class this one was merged into. */
-    parent?: AliasClass;
-    /** What the objects hold by name; names of `@` are no property's. */
-    fields?: Map<string, AliasClass>;
-    /** What they hold under a key only the run knows, which every property shares then. */
-    elements?: AliasClass;
-    /** The hosts whose objects are among them: what both hold under one name is one class. */
-    hosts?: Set<AliasClass>;
-    /** Whether a name only the run knows reads them, a host's among them too. */
-    keyed?: boolean;
-    /** The names a store writes. */
-    written?: Set<string>;
-    /** Whether a store may write any name. */
-    writtenAny?: boolean;
-    /** Whether code the analysis does not follow may change the objects, and all they hold. */
-    opaque?: boolean;
-    /** Whether they are a class's instances. */
-    instances?: boolean;
-    /** What a call of the functions takes and gives. */
-    signature?: Signature;
-}
-
-interface Signature {
-    readonly parameters: AliasClass[];
-    /** What each argument past `parameters` is, where a rest parameter or a spread takes them. */
-    rest?: AliasClass;
-    readonly receiver: AliasClass;
-    readonly result: AliasClass;
-    /** The signature this one was merged into. */
-    mergedInto?: Signature;
-}
-
+/** The expressions making an object of their own. */
+const LITERALS: ReadonlySet<IrExpression["kind"]> = new Set([
+    "object",
+    "object-members",
+    "array",
+]);
 /** What a promise settles to, a WeakRef holds. */
 const SETTLED = "@value";
 /** A map's keys. */
 const KEYS = "@key";
 /** What a generator's `next(value)` passes in. */
 const SENT = "@sent";
-
-/** What a host's objects hold by index. */
-const ITEMS = "@item";
 
 /** Library owners whose operations hand none of their arguments out. */
 const PURE_OWNERS =
@@ -163,6 +148,8 @@ function computeHolding(type: ts.Type): Holding {
 
 /** Whether a type is a platform object's: one the platform's library declares a global for, as it does for no dictionary a literal is. */
 function isPlatformObject(type: ts.Type): boolean {
+    // The global object is a `Window` and what the program declares.
+    if (type.isIntersection()) return type.types.some(isPlatformObject);
     const symbol = type.getSymbol();
     return (
         symbol !== undefined &&
@@ -172,7 +159,11 @@ function isPlatformObject(type: ts.Type): boolean {
 }
 
 /** The names a key's type allows, where it is a literal type or a union of them. */
-function literalKeys(type: ts.Type): readonly string[] | undefined {
+function literalKeys(key: IrExpression): readonly string[] | undefined {
+    const { kind, value, type } = unview(key) as IrExpression & {
+        value?: unknown;
+    };
+    if (kind === "constant") return [String(value)];
     const members = type.isUnion() ? type.types : [type];
     return members.every(
         (member) => member.isStringLiteral() || member.isNumberLiteral(),
@@ -181,263 +172,124 @@ function literalKeys(type: ts.Type): readonly string[] | undefined {
         : undefined;
 }
 
-/** An argument's class, none for a value holding no object, and whether it is spread. */
+/** What a key whose value only the run knows names: an element, or any name. */
+const unnamedKey = (type: ts.Type): string =>
+    holdsOnly(type, ["number"]) ? ELEMENTS : NAMES;
+
+/** An argument's place, none for a value holding no object, and whether it is spread. */
 interface Passed {
-    readonly held: AliasClass | undefined;
+    readonly held: Place | undefined;
     readonly type: ts.Type;
     readonly spread: boolean;
 }
+
+const isFunctionType = (type: ts.Type): boolean =>
+    type.getCallSignatures().length > 0;
 
 export function literalAliases(
     program: IrProgram,
     checker: ts.TypeChecker,
     { isScalar, isPartial }: PartialValues,
 ): LiteralAliases {
-    const engine: AliasClass = {};
-    const platform: AliasClass = {};
-    /** What the program gave the platform, which its properties may give back. */
-    const kept: AliasClass = {};
-    const isHost = (held: AliasClass): boolean =>
+    const flows = new ValueFlows();
+    const place = (): Place => flows.place();
+
+    const made = (): Place => flows.holding(flows.object());
+    const engine = made();
+    const platform = made();
+    const hosts = new Set([...engine.holds, ...platform.holds]);
+    const isHost = (held: Place): boolean =>
         held === engine || held === platform;
-    const thrown: AliasClass = {};
-    const locals = new Map<IrLocal, AliasClass | undefined>();
-    const functions = new Map<IrFunction, AliasClass>();
-    const instances = new Map<IrClass, AliasClass>();
-    const constructors = new Map<IrClass, AliasClass>();
-    /** The objects whose properties another takes, those by name alone where `named`. */
-    const copies: {
-        readonly from: AliasClass;
-        readonly to: AliasClass;
-        readonly named?: (name: string) => boolean;
-    }[] = [];
-    /** The properties a descriptor gives an object, one of a name or, where `all`, one by each of its own. */
-    const definitions: {
-        readonly target: AliasClass;
-        readonly descriptor: AliasClass;
-        readonly name?: string | undefined;
-        readonly all?: true;
-    }[] = [];
-    /** Counts what merges and new fields change, for the copies' fixpoint. */
-    let changes = 0;
+    const thrown = place();
+    /** What the program gave the platform, which its properties may give back. */
+    const kept = place();
+    /** What code the analysis does not follow may change, at any depth. */
+    const unknown = flows.object();
+    const hidden = flows.holding(unknown);
+    /** A function giving `to` each argument of its calls. */
+    const givingTo = (object: MadeObject, to: Place): void => {
+        to.givenBy.push(object);
+        object.given = (key, value) => {
+            if (argumentOf(key)) flows.flow(value, to);
+        };
+    };
+    givingTo(unknown, hidden);
+    flows.write(hidden);
+    flows.flow(flows.read(hidden, EVERY), hidden);
+    flows.flow(flows.read(hidden, RESULT), hidden);
+    flows.store(hidden, argumentKey(0, true), hidden);
 
-    const find = (held: AliasClass): AliasClass => {
-        let root = held;
-        while (root.parent) root = root.parent;
-        for (let at = held; at.parent;) {
-            const next = at.parent;
-            at.parent = root;
-            at = next;
-        }
-        return root;
-    };
+    const locals = new Map<IrLocal, Place | undefined>();
+    const functions = new Map<IrFunction, MadeObject>();
+    const instances = new Map<IrClass, Place>();
+    const constructors = new Map<IrClass, Place>();
+    /** The literals `Object.freeze` takes as they are made: no store changes one. */
+    const frozen = new Set<MadeObject>();
+    /** The class instances and functions, which are no literal. */
+    const others = new Set<MadeObject>();
 
-    const merges: [AliasClass, AliasClass][] = [];
-    let merging = false;
-    /** Merges two classes, and what they hold under each name. */
-    const merge = (
-        one: AliasClass | undefined,
-        other: AliasClass | undefined,
-    ): void => {
-        if (!one || !other || one === other) return;
-        merges.push([one, other]);
-        if (merging) return;
-        merging = true;
-        for (let next = merges.pop(); next; next = merges.pop())
-            mergeRoots(find(next[0]), find(next[1]));
-        merging = false;
-    };
-    /** Has the objects of a host be among those of a class. */
-    const admit = (held: AliasClass, host: AliasClass): void => {
-        if (held.hosts?.has(host)) return;
-        (held.hosts ??= new Set()).add(host);
-        changes++;
-        shareWithHosts(held, held.fields?.keys() ?? []);
-        shareKeysWithHosts(held);
-    };
-    const shareWithHosts = (
-        held: AliasClass,
-        names: Iterable<string>,
-    ): void => {
-        if (!held.hosts) return;
-        for (const name of [...names])
-            if (!name.startsWith("@"))
-                for (const host of held.hosts)
-                    merge(
-                        held.elements ?? held.fields?.get(name),
-                        property(host, name),
-                    );
-    };
-    const shareKeysWithHosts = (held: AliasClass): void => {
-        if (!held.hosts || !held.keyed) return;
-        for (const host of held.hosts) merge(held.elements, keyed(host));
-    };
-    const mergeRoots = (into: AliasClass, from: AliasClass): void => {
-        if (into === from) return;
-        if (isHost(from)) [into, from] = [from, into];
-        if (isHost(into)) {
-            // A value of both is one of neither's: a cast the run refuses.
-            if (!isHost(from)) admit(from, into);
-            return;
-        }
-        if ((from.fields?.size ?? 0) > (into.fields?.size ?? 0))
-            [into, from] = [from, into];
-        changes++;
-        from.parent = into;
-        if (from.writtenAny) into.writtenAny = true;
-        if (from.opaque) into.opaque = true;
-        if (from.instances) into.instances = true;
-        if (from.keyed) into.keyed = true;
-        for (const host of from.hosts ?? [])
-            (into.hosts ??= new Set()).add(host);
-        const names = into.hosts && [
-            ...(into.fields?.keys() ?? []),
-            ...(from.fields?.keys() ?? []),
-        ];
-        if (from.written)
-            if (into.written)
-                for (const name of from.written) into.written.add(name);
-            else into.written = from.written;
-        if (from.fields)
-            if (into.fields)
-                for (const [name, held] of from.fields) {
-                    const own = into.fields.get(name);
-                    if (own) merge(own, held);
-                    else into.fields.set(name, held);
-                }
-            else into.fields = from.fields;
-        if (from.elements)
-            if (into.elements) merge(into.elements, from.elements);
-            else into.elements = from.elements;
-        shareProperties(into);
-        if (names) shareWithHosts(into, names);
-        shareKeysWithHosts(into);
-        if (from.signature)
-            if (into.signature) mergeSignatures(into.signature, from.signature);
-            else into.signature = from.signature;
-        delete from.fields;
-        delete from.elements;
-        delete from.written;
-        delete from.hosts;
-        delete from.signature;
-    };
-    /** A key only the run knows may be any property's: those of a class read so are one class. */
-    const shareProperties = (held: AliasClass): void => {
-        const { elements, fields } = held;
-        if (!elements || !fields) return;
-        // Taken out first: a merge may merge `held` itself.
-        const own = [...fields].filter(([name]) => !name.startsWith("@"));
-        for (const [name] of own) fields.delete(name);
-        for (const [, field] of own) merge(elements, field);
-    };
-    const mergeSignatures = (into: Signature, from: Signature): void => {
-        from.mergedInto = into;
-        merge(into.receiver, from.receiver);
-        merge(into.result, from.result);
-        for (const [index, parameter] of from.parameters.entries())
-            merge(parameterAt(into, index), parameter);
-        if (from.rest) restFrom(into, from.parameters.length, from.rest);
-    };
-
-    const property = (of: AliasClass, name: string): AliasClass => {
-        const held = find(of);
-        if (held.elements && !name.startsWith("@")) {
-            shareWithHosts(held, [name]);
-            return find(find(held).elements!);
-        }
-        const own = (held.fields ??= new Map()).get(name);
-        if (own) return find(own);
-        const made: AliasClass = {};
-        held.fields.set(name, made);
-        changes++;
-        shareWithHosts(held, [name]);
-        return find(made);
-    };
-    /** What a class's objects hold by index, or under any name. */
-    const element = (of: AliasClass): AliasClass =>
-        isHost(find(of)) ? property(of, ITEMS) : elementsOf(of);
-    /** What they hold under a name only the run knows. */
-    const keyed = (of: AliasClass): AliasClass => {
-        const elements = elementsOf(of);
-        const held = find(of);
-        if (!held.keyed) {
-            held.keyed = true;
-            shareKeysWithHosts(held);
-        }
-        return find(elements);
-    };
-    const elementsOf = (of: AliasClass): AliasClass => {
-        const held = find(of);
-        if (!held.elements) {
-            held.elements = {};
-            changes++;
-            shareProperties(held);
-        }
-        return find(find(held).elements!);
-    };
-    const signature = (of: AliasClass): Signature =>
-        (find(of).signature ??= {
-            parameters: [],
-            receiver: {},
-            result: {},
-        });
-    const parameterAt = (given: Signature, index: number): AliasClass => {
-        const of = currentSignature(given);
-        while (of.parameters.length <= index) {
-            if (of.rest) return of.rest;
-            of.parameters.push({});
-        }
-        return of.parameters[index]!;
-    };
-    /** A signature through those it was merged into. */
-    const currentSignature = (of: Signature): Signature =>
-        of.mergedInto ? currentSignature(of.mergedInto) : of;
-    /** Has every argument from `index` on be of the class `held`. */
-    const restFrom = (
-        given: Signature,
-        index: number,
-        held: AliasClass,
-    ): void => {
-        const of = currentSignature(given);
-        const { rest } = of;
-        of.rest ??= held;
-        const taken = of.parameters.slice(index);
-        merge(rest, held);
-        for (const parameter of taken) merge(parameter, held);
-    };
-
-    const write = (of: AliasClass | undefined, name?: string): void => {
-        if (!of) return;
-        const held = find(of);
-        if (name === undefined) held.writtenAny = true;
-        else (held.written ??= new Set()).add(name);
-    };
-    /** The objects code the analysis does not follow may change. */
-    const hidden: AliasClass[] = [];
-    const hide = (of: AliasClass | undefined): void => {
-        if (of) hidden.push(of);
-    };
-
-    /** The class of a value of a type, `held` where a flow gives it one. */
+    /** What a place gives where its type is a host object's: whatever flows there, one of the host's own. */
     const typed = (
         type: ts.Type,
-        held?: AliasClass,
-    ): AliasClass | undefined => {
-        const holding = holdingOf(type);
-        if (holding === "none") return undefined;
-        if (holding === "plain") return held ?? {};
-        // Whatever flows here, the value is the host's own.
-        return holding === "engine" ? engine : platform;
+        held: () => Place | undefined,
+    ): Place | undefined => {
+        switch (holdingOf(type)) {
+            case "none":
+                return undefined;
+            case "engine":
+                return engine;
+            case "platform":
+                return platform;
+            case "plain":
+                return held();
+        }
     };
-    const local = (of: IrLocal): AliasClass | undefined => {
-        if (!locals.has(of)) locals.set(of, typed(of.type));
+    const flow = (from: Place | undefined, to: Place | undefined): void => {
+        if (to && !isHost(to)) flows.flow(from, to);
+    };
+    const local = (of: IrLocal): Place | undefined => {
+        if (!locals.has(of)) locals.set(of, typed(of.type, place));
         return locals.get(of);
+    };
+    const read = (held: Place, name: string): Place => flows.read(held, name);
+
+    /** What a call of the functions a place holds answers. */
+    const call = (
+        callee: Place,
+        receiver: Place | undefined,
+        given: readonly (Place | undefined)[],
+    ): Place => {
+        flows.store(callee, RECEIVER, receiver);
+        for (const [index, held] of given.entries())
+            flows.store(callee, argumentKey(index), held);
+        return read(callee, RESULT);
+    };
+    const run = (
+        callee: Place | undefined,
+        receiver: Place | undefined,
+        given: readonly Passed[],
+    ): Place | undefined => {
+        if (!callee) return undefined;
+        const spread = given.findIndex((each) => each.spread);
+        const named = spread < 0 ? given : given.slice(0, spread);
+        for (const each of given.slice(named.length))
+            flows.store(
+                callee,
+                argumentKey(named.length, true),
+                each.spread ? iterated(each.held, each.type) : each.held,
+            );
+        return call(
+            callee,
+            receiver,
+            named.map(({ held }) => held),
+        );
     };
 
     /** The value a promise settles to, or the value itself where its type says it is none. */
     const awaited = (
-        held: AliasClass | undefined,
+        held: Place | undefined,
         type: ts.Type,
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         if (!held) return undefined;
         const promises = unionMembers(type)
             .filter((member) => !PRIMITIVE_KINDS.includes(valueKindOf(member)))
@@ -450,37 +302,33 @@ export function literalAliases(
                     : false;
             });
         if (promises.every((promise) => promise === true))
-            return property(held, SETTLED);
+            return read(held, SETTLED);
         return promises.every((promise) => promise === false)
             ? held
             : settled(held);
     };
-    /** A value that may be a promise of what it stands for. */
-    const settled = (held: AliasClass): AliasClass => {
-        merge(held, property(held, SETTLED));
-        return find(held);
+    /** What a value gives that may be a promise. */
+    const settled = (held: Place): Place =>
+        flows.either(held, read(held, SETTLED))!;
+    const objectOf = (
+        ...held: readonly (readonly [key: string, Place | undefined])[]
+    ): Place => {
+        const object = made();
+        for (const [key, value] of held) flows.store(object, key, value);
+        return object;
     };
-    const promiseOf = (value: AliasClass | undefined): AliasClass => {
-        const promise: AliasClass = {};
-        if (value) merge(property(promise, SETTLED), value);
-        return promise;
-    };
-    const listOf = (elements: AliasClass | undefined): AliasClass =>
-        elements ? { elements } : {};
-    const entryOf = (key: AliasClass, value: AliasClass): AliasClass => ({
-        fields: new Map([
-            ["0", key],
-            ["1", value],
-        ]),
-    });
-    const mapEntry = (map: AliasClass): AliasClass =>
-        entryOf(property(map, KEYS), element(map));
+    const promiseOf = (value: Place | undefined): Place =>
+        objectOf([SETTLED, value]);
+    const listOf = (...elements: readonly (Place | undefined)[]): Place =>
+        objectOf(...elements.map((each) => [ELEMENTS, each] as const));
+    const mapEntry = (map: Place): Place =>
+        objectOf(["0", read(map, KEYS)], ["1", read(map, EVERY)]);
 
     /** What an iteration of a value gives, one by one. */
     const iterated = (
-        held: AliasClass | undefined,
+        held: Place | undefined,
         type: ts.Type,
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         if (!held) return undefined;
         const kinds = unionMembers(type)
             .filter((member) => !PRIMITIVE_KINDS.includes(valueKindOf(member)))
@@ -498,267 +346,302 @@ export function literalAliases(
             });
         if (kinds.length > 0 && kinds.every((kind) => kind === "map"))
             return mapEntry(held);
-        const elements = element(held);
+        const elements = read(held, EVERY);
         if (kinds.every((kind) => kind === "elements")) return elements;
         // An iterable of the program's own, or one its type does not name.
-        merge(elements, mapEntry(held));
-        const iterator = signature(property(held, ITERATOR_FIELD)).result;
-        merge(elements, element(iterator));
-        merge(
+        const iterator = call(read(held, ITERATOR_FIELD), held, []);
+        const step = call(read(iterator, "next"), iterator, []);
+        return flows.either(
             elements,
-            property(signature(property(iterator, "next")).result, "value"),
+            mapEntry(held),
+            read(iterator, EVERY),
+            read(step, "value"),
         );
-        return find(elements);
     };
 
-    const functionClass = (fn: IrFunction): AliasClass => {
+    /** What a call of a function gives, by key. */
+    const ofCall = (fn: IrFunction, key: string): Place =>
+        flows.content(functionObject(fn), key);
+    /** The object a generator's call or an async function's gives. */
+    const outcomes = new Map<IrFunction, Place>();
+    const outcome = (fn: IrFunction): Place => {
+        let held = outcomes.get(fn);
+        if (!held) {
+            outcomes.set(fn, (held = made()));
+            flow(held, ofCall(fn, RESULT));
+        }
+        return held;
+    };
+    const receivers = new Map<IrFunction, Place>();
+    const receiverOf = (fn: IrFunction): Place => {
+        if (fn.owner) return instanceOf(fn.owner);
+        let held = receivers.get(fn);
+        if (!held) {
+            held = place();
+            held.givenBy.push(functionObject(fn));
+            receivers.set(fn, held);
+        }
+        return held;
+    };
+    const functionObject = (fn: IrFunction): MadeObject => {
         const known = functions.get(fn);
         if (known) return known;
-        const receiver = fn.owner ? instanceClass(fn.owner) : {};
-        // Its class's instances hold it.
-        const held = functions.get(fn);
-        if (held) return held;
-        const parameters: AliasClass[] = [];
-        let rest: AliasClass | undefined;
+        const object = flows.object();
+        others.add(object);
+        functions.set(fn, object);
+        const parameters: (Place | undefined)[] = [];
+        let rest: Place | undefined;
         for (const parameter of fn.parameters) {
-            const taken = local(parameter.local) ?? {};
-            if (parameter.rest) rest = element(taken);
-            else parameters.push(taken);
+            const taken = local(parameter.local);
+            if (parameter.rest) {
+                if (!taken || isHost(taken)) continue;
+                const list = flows.object();
+                rest = flows.content(list, ELEMENTS);
+                rest.givenBy.push(object);
+                flow(flows.holding(list), taken);
+            } else {
+                parameters.push(taken);
+                if (taken && !isHost(taken)) taken.givenBy.push(object);
+            }
         }
-        const made: AliasClass = {
-            signature: {
-                parameters,
-                ...(rest && { rest }),
-                receiver,
-                result: {},
-            },
+        object.given = (key, value) => {
+            const argument = argumentOf(key);
+            if (!argument) {
+                if (!fn.owner) flow(value, receiverOf(fn));
+                return;
+            }
+            const { index, onwards } = argument;
+            for (const taken of parameters.slice(
+                index,
+                onwards ? undefined : index + 1,
+            ))
+                flow(value, taken);
+            if (onwards || index >= parameters.length) flow(value, rest);
         };
-        functions.set(fn, made);
-        return made;
+        return object;
     };
+    const functionPlaces = new Map<IrFunction, Place>();
+    /** A function as a value. */
+    const functionValue = (fn: IrFunction): Place => {
+        let held = functionPlaces.get(fn);
+        if (!held)
+            functionPlaces.set(fn, (held = flows.holding(functionObject(fn))));
+        return held;
+    };
+
     /** The instances of a class and of those it extends or that extend it. */
-    const instanceClass = (cls: IrClass): AliasClass => {
+    const instanceOf = (cls: IrClass): Place => {
         const known = instances.get(cls);
         if (known) return known;
-        const made: AliasClass = cls.base
-            ? instanceClass(cls.base)
-            : { instances: true };
-        instances.set(cls, made);
+        const held = cls.base ? instanceOf(cls.base) : made();
+        instances.set(cls, held);
+        const [object] = held.holds;
+        others.add(object!);
+        const content = (name: string): Place => flows.declared(object!, name);
         if (cls.libraryBase && !DATA_BASES.test(cls.libraryBase))
-            merge(made, platform);
+            for (const host of platform.holds) {
+                flows.link(object!, host);
+                flows.link(host, object!);
+            }
         for (const [name, method] of cls.methods)
-            merge(property(made, name), functionClass(method));
+            flow(functionValue(method), content(name));
         for (const [name, accessor] of cls.accessors)
-            holdAccessor(property(made, name), accessor);
+            holdAccessor(content(name), accessor);
         for (const name of cls.privates)
-            holdPrivate(name.static ? constructorClass(cls) : made, name);
-        for (const method of cls.keyedMethods) {
-            const owner = method.static ? constructorClass(cls) : made;
-            merge(
-                property(owner, ITERATOR_FIELD),
-                functionClass(method.function),
+            if (name.static) holdPrivate(constructorValue(cls), name);
+            else holdPrivate(held, name);
+        for (const method of cls.keyedMethods)
+            flows.store(
+                method.static ? constructorValue(cls) : held,
+                ITERATOR_FIELD,
+                functionValue(method.function),
             );
-        }
-        return made;
+        return held;
     };
     const holdAccessor = (
-        held: AliasClass,
+        held: Place,
         accessor: { readonly get?: IrFunction; readonly set?: IrFunction },
     ): void => {
-        if (accessor.get)
-            merge(held, signature(functionClass(accessor.get)).result);
-        if (accessor.set)
-            merge(held, parameterAt(signature(functionClass(accessor.set)), 0));
+        if (accessor.get) flow(ofCall(accessor.get, RESULT), held);
+        if (accessor.set) flow(held, ofCall(accessor.set, argumentKey(0)));
     };
     const privateKey = (name: IrPrivateName): string =>
         `@${name.class.id}${name.name}`;
-    const holdPrivate = (owner: AliasClass, name: IrPrivateName): void => {
-        const held = property(owner, privateKey(name));
+    const holdPrivate = (owner: Place, name: IrPrivateName): void => {
+        const key = privateKey(name);
         if (name.member.kind === "method")
-            merge(held, functionClass(name.member.function));
+            flows.store(owner, key, functionValue(name.member.function));
         else if (name.member.kind === "accessor")
-            holdAccessor(held, name.member);
+            for (const object of owner.holds)
+                holdAccessor(flows.content(object, key), name.member);
     };
     /** The function a construction of `cls` runs. */
     const constructorOf = (cls: IrClass | undefined): IrFunction | undefined =>
         cls && (cls.construct ?? constructorOf(cls.base));
     /** A class itself, as a value. */
-    const constructorClass = (cls: IrClass): AliasClass => {
+    const constructorValue = (cls: IrClass): Place => {
         const known = constructors.get(cls);
         if (known) return known;
-        const result = instanceClass(cls);
+        const object = flows.object();
+        others.add(object);
+        const held = flows.holding(object);
+        constructors.set(cls, held);
+        flow(instanceOf(cls), flows.content(object, RESULT));
         const construct = constructorOf(cls);
-        const runs = construct && signature(functionClass(construct));
-        // Its instances' class may ask for it.
-        const held = constructors.get(cls);
-        if (held) return held;
-        const made: AliasClass = {
-            signature: {
-                parameters: [...(runs?.parameters ?? [])],
-                ...(runs?.rest && { rest: runs.rest }),
-                receiver: {},
-                result,
-            },
-        };
-        constructors.set(cls, made);
-        for (const [name, value] of cls.statics)
-            merge(property(made, name), local(value));
-        if (cls.base)
-            copies.push({
-                from: constructorClass(cls.base),
-                to: made,
-            });
-        return made;
+        if (construct) {
+            const runs = functionObject(construct);
+            runs.calledAs.push(object);
+            object.given = (key, value) =>
+                flow(value, flows.content(runs, key));
+        }
+        for (const [name, value] of cls.statics) {
+            const field = flows.declared(object, name);
+            flow(local(value), field);
+            flow(field, local(value));
+        }
+        if (cls.base) flows.copy(constructorValue(cls.base), held);
+        return held;
     };
 
-    const pass = (into: Signature, given: readonly Passed[]): void => {
-        for (const [index, argument] of given.entries()) {
-            if (argument.spread) {
-                const rest: AliasClass = {};
-                for (const later of given.slice(index))
-                    merge(
-                        rest,
-                        later.spread
-                            ? iterated(later.held, later.type)
-                            : later.held,
-                    );
-                restFrom(into, index, rest);
-                return;
-            }
-            const parameter = parameterAt(into, index);
-            merge(parameter, argument.held);
-        }
-    };
-    const run = (
-        called: AliasClass | undefined,
-        receiver: AliasClass | undefined,
+    /** The function binding others to a receiver and first arguments gives. */
+    const bound = (
+        callee: Place,
+        receiver: Place | undefined,
         given: readonly Passed[],
-    ): AliasClass | undefined => {
-        if (!called) return undefined;
-        const of = signature(called);
-        merge(of.receiver, receiver);
-        pass(of, given);
-        return of.result;
-    };
-    /** Every value given, and what is made of them, as one. */
-    const blend = (given: readonly Passed[]): AliasClass => {
-        const mixed: AliasClass = {};
-        for (const { held } of given) merge(mixed, held);
-        merge(mixed, element(mixed));
-        return find(mixed);
+    ): Place => {
+        run(callee, receiver, given);
+        const object = flows.object();
+        others.add(object);
+        flows.calls(callee, object);
+        flow(read(callee, RESULT), flows.content(object, RESULT));
+        const spread = given.some((each) => each.spread);
+        object.given = (key, value) => {
+            const argument = argumentOf(key);
+            if (argument)
+                flows.store(
+                    callee,
+                    argumentKey(
+                        argument.index + (spread ? 0 : given.length),
+                        spread || argument.onwards,
+                    ),
+                    value,
+                );
+        };
+        return flows.holding(object);
     };
 
     const container = (
         name: string,
         owner: string,
         method: string,
-        receiver: AliasClass,
-        type: ts.Type,
+        receiver: Place,
         given: readonly Passed[],
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         const facts = CONTAINER_METHOD_FACTS.get(name);
         if (!facts) {
-            const all = [{ held: receiver, type, spread: false }, ...given];
-            hide(blend(all));
-            return receiver;
+            flow(receiver, hidden);
+            for (const { held } of given) flow(held, hidden);
+            return hidden;
         }
-        if (facts.receiver !== "reads") write(receiver);
+        if (facts.receiver !== "reads") flows.write(receiver);
         const array = owner === "Array";
+        const elements = read(receiver, EVERY);
         const callback = given[0]?.held;
         if (method === "reduce" || method === "reduceRight") {
-            const total = given[1]?.held ?? element(receiver);
-            const of = callback && signature(callback);
-            if (of) {
-                merge(parameterAt(of, 0), total);
-                merge(parameterAt(of, 1), element(receiver));
-                merge(parameterAt(of, 3), receiver);
-                merge(of.result, total);
-            }
+            const total = place();
+            flow(given.length > 1 ? given[1]!.held : elements, total);
+            if (callback)
+                flow(
+                    call(callback, undefined, [
+                        total,
+                        elements,
+                        undefined,
+                        receiver,
+                    ]),
+                    total,
+                );
             return total;
         }
         if (facts.calls && callback) {
-            const of = signature(callback);
-            merge(parameterAt(of, 0), element(receiver));
             // A comparison takes two elements; a walk, a map's key or an index.
-            if (method.toLowerCase().includes("sort"))
-                merge(parameterAt(of, 1), element(receiver));
-            else {
-                if (!array)
-                    merge(
-                        parameterAt(of, 1),
-                        owner === "Map"
-                            ? property(receiver, KEYS)
-                            : element(receiver),
-                    );
-                merge(parameterAt(of, 2), receiver);
-            }
-            merge(of.receiver, given[1]?.held);
-            if (method === "map") return listOf(of.result);
-            if (method === "flatMap") {
-                merge(of.result, element(of.result));
-                return listOf(of.result);
-            }
+            const second = method.toLowerCase().includes("sort")
+                ? elements
+                : array
+                  ? undefined
+                  : owner === "Map"
+                    ? read(receiver, KEYS)
+                    : elements;
+            const answer = call(callback, given[1]?.held, [
+                elements,
+                second,
+                receiver,
+            ]);
+            if (method === "map") return listOf(answer);
+            if (method === "flatMap")
+                return listOf(answer, read(answer, EVERY));
         }
         if (facts.computed) return undefined;
         if (owner === "Map" || owner === "WeakMap")
             switch (method) {
                 case "get":
-                    return element(receiver);
+                    return elements;
                 case "set":
-                    merge(property(receiver, KEYS), given[0]?.held);
-                    if (given[1]?.held) merge(element(receiver), given[1].held);
+                    flows.store(receiver, KEYS, given[0]?.held);
+                    flows.store(receiver, ELEMENTS, given[1]?.held);
                     return receiver;
                 case "keys":
-                    return listOf(property(receiver, KEYS));
+                    return listOf(read(receiver, KEYS));
                 case "entries":
                     return listOf(mapEntry(receiver));
                 case "values":
-                    return listOf(element(receiver));
+                    return listOf(elements);
                 default:
                     return undefined;
             }
-        if (facts.receiver === "stores" || method === "concat")
-            for (const each of given) {
-                if (!each.held) continue;
-                const list = method === "concat" || each.spread;
-                if (list) merge(element(receiver), element(each.held));
-                if (!each.spread && !(list && checker.isArrayType(each.type)))
-                    merge(element(receiver), each.held);
-            }
+        const taken = given.map((each) =>
+            each.spread ? iterated(each.held, each.type) : each.held,
+        );
+        if (facts.receiver === "stores")
+            for (const held of taken) flows.store(receiver, ELEMENTS, held);
         switch (method) {
             case "at":
             case "find":
             case "findLast":
             case "pop":
             case "shift":
-                return element(receiver);
+                return elements;
             case "entries":
                 return listOf(
-                    entryOf(array ? {} : element(receiver), element(receiver)),
+                    objectOf(
+                        ["0", array ? undefined : elements],
+                        ["1", elements],
+                    ),
                 );
-            case "flat":
-                merge(element(receiver), element(element(receiver)));
-                return listOf(element(receiver));
+            case "flat": {
+                const deep = place();
+                flow(elements, deep);
+                flow(read(deep, EVERY), deep);
+                return listOf(deep);
+            }
             case "with":
             case "toSpliced":
-                for (const each of given)
-                    merge(
-                        element(receiver),
-                        each.spread
-                            ? iterated(each.held, each.type)
-                            : each.held,
-                    );
-                return listOf(element(receiver));
+                return listOf(elements, ...taken);
             case "concat":
+                return listOf(
+                    elements,
+                    ...taken.flatMap((held) =>
+                        held ? [held, read(held, EVERY)] : [],
+                    ),
+                );
             case "filter":
             case "slice":
             case "splice":
             case "toReversed":
             case "toSorted":
             case "values":
-                return listOf(element(receiver));
+                return listOf(elements);
             case "keys":
-                return array ? undefined : listOf(element(receiver));
+                return array ? undefined : listOf(elements);
             default:
                 // `add`, `fill`, `copyWithin`, `reverse` and `sort` answer the receiver.
                 return receiver;
@@ -767,39 +650,75 @@ export function literalAliases(
 
     /**
      * What a library or platform function no table names does with what it is
-     * given: its result and its callbacks may be handed any of it, and the
-     * platform may keep it.
+     * given: its result and its callbacks may be handed any of it, at any
+     * depth, and the platform may keep it.
      */
     const unnamed = (
         all: readonly Passed[],
         result: ts.Type,
-    ): AliasClass | undefined => {
-        const isFunction = (type: ts.Type): boolean =>
-            type.getCallSignatures().length > 0;
-        const data = all.filter(
-            ({ held, type }) =>
-                held && !isHost(find(held)) && !isFunction(type),
-        );
-        const gives = holdingOf(result) === "plain";
-        const callbacks = all.filter(
-            ({ held, type }) => held && isFunction(type),
-        );
-        if (data.length === 0 && !gives) return undefined;
-        const mixed: AliasClass =
-            gives || callbacks.length > 0 ? blend(data) : {};
-        for (const { held, type } of callbacks) {
-            const of = signature(held!);
-            if (data.length > 0)
-                for (const [index] of (
-                    type.getCallSignatures()[0]?.parameters ?? []
-                ).entries()) {
-                    const parameter = parameterAt(of, index);
-                    if (!isHost(find(parameter))) merge(parameter, mixed);
-                }
-            if (gives) merge(mixed, of.result);
+    ): Place | undefined => {
+        const mixed = place();
+        flow(read(mixed, EVERY), mixed);
+        const callbacks: Passed[] = [];
+        for (const each of all) {
+            const { held, type } = each;
+            if (!held || isHost(held)) continue;
+            if (isFunctionType(type)) callbacks.push(each);
+            else {
+                flow(held, mixed);
+                flow(held, kept);
+            }
         }
-        for (const { held } of data) merge(kept, held);
-        return gives ? settled(mixed) : undefined;
+        const answers = callbacks.map(({ held, type }) =>
+            call(
+                held!,
+                undefined,
+                (type.getCallSignatures()[0]?.parameters ?? []).map(
+                    () => mixed,
+                ),
+            ),
+        );
+        if (holdingOf(result) !== "plain") return undefined;
+        for (const answer of answers) flow(answer, mixed);
+        return flows.either(
+            mixed,
+            objectOf([SETTLED, mixed], [KEYS, mixed], [NAMES, mixed]),
+        );
+    };
+
+    /** Whether a platform property gives what the program gave the platform: its declaration names no type of it. */
+    const givesBack = (value: IrExpression & { kind: "property" }): boolean => {
+        const property = checker.getPropertyOfType(
+            checker.getNonNullableType(value.object.type),
+            value.name,
+        );
+        if (!declaredInDomLibrary(property)) return false;
+        const { valueDeclaration } = property!;
+        const declared =
+            valueDeclaration &&
+            ts.isPropertySignature(valueDeclaration) &&
+            valueDeclaration.type
+                ? checker.getTypeFromTypeNode(valueDeclaration.type)
+                : value.type;
+        return unionMembers(declared).some(
+            (member) =>
+                valueKindOf(member) === "unknown" ||
+                Boolean(member.flags & ts.TypeFlags.TypeParameter),
+        );
+    };
+
+    /** Defines a property of the objects of a place, or one of any name, by a descriptor. */
+    const define = (
+        target: Place,
+        descriptor: Place | undefined,
+        name: string | undefined,
+    ): void => {
+        flows.write(target, name);
+        if (!descriptor) return;
+        const key = name ?? NAMES;
+        flows.store(target, key, read(descriptor, "value"));
+        flows.store(target, key, call(read(descriptor, "get"), target, []));
+        call(read(descriptor, "set"), target, [read(target, name ?? EVERY)]);
     };
 
     /** What a library or platform call does with what it is given. */
@@ -809,28 +728,17 @@ export function literalAliases(
         given: readonly Passed[],
         args: readonly IrArgument[],
         result: ts.Type,
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         const own = receiver?.held;
         const first = given[0];
         const method = CONTAINER_METHOD.exec(name);
         if (method)
-            return own
-                ? container(
-                      name,
-                      method[1]!,
-                      method[2]!,
-                      own,
-                      receiver.type,
-                      given,
-                  )
-                : undefined;
+            return own && container(name, method[1]!, method[2]!, own, given);
         const step = ITERATOR_STEP.exec(name);
         if (step && own) {
-            if (first?.held) merge(property(own, SENT), first.held);
-            const result: AliasClass = {
-                fields: new Map([["value", element(own)]]),
-            };
-            return step[1] ? promiseOf(result) : result;
+            flows.store(own, SENT, first?.held);
+            const answer = objectOf(["value", read(own, EVERY)]);
+            return step[1] ? promiseOf(answer) : answer;
         }
         switch (name) {
             case "Function.prototype.call":
@@ -844,41 +752,39 @@ export function literalAliases(
                         .map((list) => ({ ...list, spread: true })),
                 );
             case "Function.prototype.bind":
-                if (own) {
-                    const of = signature(own);
-                    merge(of.receiver, first?.held);
-                    if (given.length < 2) return own;
-                    const all: AliasClass = {};
-                    for (const each of given.slice(1)) merge(all, each.held);
-                    restFrom(of, 0, all);
-                }
-                return own;
+                return own && bound(own, first?.held, given.slice(1));
             case "Promise.prototype.then":
             case "Promise.prototype.catch":
             case "Promise.prototype.finally": {
                 if (!own) return undefined;
-                const next: AliasClass = {};
-                const value = property(next, SETTLED);
-                const caught = name === "Promise.prototype.catch";
-                if (name !== "Promise.prototype.then" || !first?.held)
-                    merge(value, property(own, SETTLED));
-                if (name === "Promise.prototype.finally") return next;
-                for (const [index, handler] of given.entries()) {
-                    if (!handler.held) continue;
-                    const of = signature(handler.held);
-                    merge(
-                        parameterAt(of, 0),
-                        caught || index > 0 ? thrown : property(own, SETTLED),
-                    );
-                    merge(value, settled(of.result));
-                }
+                const kind = name.slice("Promise.prototype.".length);
+                const value = read(own, SETTLED);
+                const next = promiseOf(
+                    kind !== "then" || !first?.held ? value : undefined,
+                );
+                for (const [index, { held }] of given.entries())
+                    if (held) {
+                        const answer = call(
+                            held,
+                            undefined,
+                            kind === "finally"
+                                ? []
+                                : [
+                                      kind === "catch" || index > 0
+                                          ? thrown
+                                          : value,
+                                  ],
+                        );
+                        if (kind !== "finally")
+                            flows.store(next, SETTLED, settled(answer));
+                    }
                 return next;
             }
             case "Promise.resolve":
                 return promiseOf(first && awaited(first.held, first.type));
             case "Promise.reject":
-                merge(thrown, first?.held);
-                return {};
+                flow(first?.held, thrown);
+                return made();
             case "Promise.all": {
                 const list = args[0] && unview(args[0].value);
                 if (
@@ -886,17 +792,21 @@ export function literalAliases(
                     list?.kind === "array" &&
                     checker.isTupleType(list.type) &&
                     list.elements.every(({ spread }) => !spread)
-                ) {
-                    const all: AliasClass = {};
-                    for (const [index, each] of list.elements.entries()) {
-                        const held = awaited(
-                            property(first.held, String(index)),
-                            each.value.type,
-                        );
-                        merge(property(all, String(index)), held);
-                    }
-                    return promiseOf(all);
-                }
+                )
+                    return promiseOf(
+                        objectOf(
+                            ...list.elements.map(
+                                (each, index) =>
+                                    [
+                                        String(index),
+                                        awaited(
+                                            read(first.held!, String(index)),
+                                            each.value.type,
+                                        ),
+                                    ] as const,
+                            ),
+                        ),
+                    );
                 const each = first && iterated(first.held, first.type);
                 return promiseOf(listOf(each && settled(each)));
             }
@@ -907,56 +817,70 @@ export function literalAliases(
             }
             case "Promise.allSettled": {
                 const each = first && iterated(first.held, first.type);
-                const outcome: AliasClass = {
-                    fields: new Map([["reason", thrown]]),
-                };
-                if (each) merge(property(outcome, "value"), settled(each));
-                return promiseOf(listOf(outcome));
+                return promiseOf(
+                    listOf(
+                        objectOf(
+                            ["reason", thrown],
+                            ["value", each && settled(each)],
+                        ),
+                    ),
+                );
             }
             case "WeakRef.prototype.deref":
-                return own && property(own, SETTLED);
+                return own && read(own, SETTLED);
             case "Array.from": {
-                if (!first?.held) {
-                    const made = given[1]?.held;
-                    return listOf(made && signature(made).result);
-                }
-                const each = iterated(first.held, first.type);
-                const made = given[1]?.held;
-                if (!made) return listOf(each);
-                merge(parameterAt(signature(made), 0), each);
-                return listOf(signature(made).result);
+                const each = first && iterated(first.held, first.type);
+                const maker = given[1]?.held;
+                return listOf(
+                    maker ? call(maker, given[2]?.held, [each]) : each,
+                );
             }
             case "Object.values":
-                return listOf(first?.held && element(first.held));
+                return listOf(first?.held && read(first.held, EVERY));
             case "Object.entries":
-                return listOf(first?.held && entryOf({}, element(first.held)));
+                return listOf(
+                    first?.held && objectOf(["1", read(first.held, EVERY)]),
+                );
             case "Object.fromEntries": {
                 const entry = first && iterated(first.held, first.type);
-                return listOf(entry && property(entry, "1"));
+                return objectOf([NAMES, entry && read(entry, "1")]);
             }
-            case "Object.defineProperties":
-                if (first?.held && given[1]?.held)
-                    definitions.push({
-                        target: first.held,
-                        descriptor: given[1].held,
-                        all: true,
-                    });
-                return first?.held;
+            case "Object.defineProperties": {
+                const [target, descriptors] = given;
+                if (!target?.held || !descriptors?.held) return target?.held;
+                flows.write(target.held);
+                flows.copy(descriptors.held, target.held, { of: "value" });
+                define(
+                    target.held,
+                    objectOf(
+                        ...["get", "set"].map(
+                            (half) =>
+                                [
+                                    half,
+                                    read(read(descriptors.held!, EVERY), half),
+                                ] as const,
+                        ),
+                    ),
+                    undefined,
+                );
+                return target.held;
+            }
             case "Object.defineProperty":
             case "Reflect.defineProperty": {
-                const names = args[1] && literalKeys(args[1].value.type);
-                if (first?.held && given[2]?.held)
+                const names = args[1] && literalKeys(args[1].value);
+                if (first?.held)
                     for (const key of names ?? [undefined])
-                        definitions.push({
-                            target: first.held,
-                            descriptor: given[2].held,
-                            name: key,
-                        });
+                        define(first.held, given[2]?.held, key);
                 return name === "Object.defineProperty"
                     ? first?.held
                     : undefined;
             }
-            case "Object.freeze":
+            case "Object.freeze": {
+                const kind = args[0] && unview(args[0].value).kind;
+                if (kind && LITERALS.has(kind))
+                    for (const object of first!.held!.holds) frozen.add(object);
+                return first?.held;
+            }
             case "Object.seal":
             case "Object.preventExtensions":
                 return first?.held;
@@ -965,17 +889,13 @@ export function literalAliases(
                     const literal = unview(source.value);
                     if (!source.spread && literal.kind === "object")
                         for (const field of literal.layout.fields)
-                            write(first?.held, field.name);
-                    else write(first?.held);
+                            flows.write(first?.held, field.name);
+                    else flows.write(first?.held);
                     const from = given[index + 1]!;
                     const held = from.spread
                         ? iterated(from.held, from.type)
                         : from.held;
-                    if (held && first?.held)
-                        copies.push({
-                            from: held,
-                            to: first.held,
-                        });
+                    if (held && first?.held) flows.copy(held, first.held);
                 }
                 return first?.held;
             }
@@ -984,60 +904,92 @@ export function literalAliases(
         if (facts) {
             if (facts.result === "computed" && facts.arguments === "reads")
                 return undefined;
-            if (!given.some(({ held }) => held)) return undefined;
-            const mixed = blend(given);
-            if (facts.arguments !== "reads") hide(mixed);
-            return mixed;
+            const mixed = place();
+            for (const { held } of given) flow(held, mixed);
+            flow(read(mixed, EVERY), mixed);
+            if (facts.arguments !== "reads") flow(mixed, hidden);
+            return flows.either(
+                mixed,
+                objectOf([NAMES, mixed], [SETTLED, mixed]),
+            );
         }
         if (PURE_OWNERS.test(name) || (receiver && !own)) return undefined;
         return unnamed(receiver ? [receiver, ...given] : given, result);
+    };
+
+    /** What a proxy stands for: its target, and what its handler's traps give. */
+    const proxy = (
+        target: Place | undefined,
+        handler: Place | undefined,
+    ): Place => {
+        const stands = made();
+        const trap = (
+            name: string,
+            ...given: readonly (Place | undefined)[]
+        ): Place | undefined =>
+            handler && call(read(handler, name), handler, [target, ...given]);
+        flows.store(stands, NAMES, trap("get", undefined, stands));
+        trap("set", undefined, read(stands, EVERY), stands);
+        const descriptor = trap("getOwnPropertyDescriptor");
+        if (descriptor) flows.store(stands, NAMES, read(descriptor, "value"));
+        trap(
+            "defineProperty",
+            undefined,
+            objectOf(["value", read(stands, EVERY)]),
+        );
+        for (const name of ["has", "deleteProperty", "ownKeys"]) trap(name);
+        const passedOn = place();
+        for (const object of stands.holds) givingTo(object, passedOn);
+        const list = listOf(passedOn);
+        for (const name of ["apply", "construct"]) {
+            const answer = trap(name, undefined, list);
+            if (answer) flows.store(stands, RESULT, answer);
+        }
+        return flows.either(target, stands)!;
     };
 
     const construction = (
         name: string,
         given: readonly Passed[],
         result: ts.Type,
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         const [first, second] = given;
         switch (name) {
             case "Map":
             case "WeakMap": {
                 const entry = first && iterated(first.held, first.type);
-                const made: AliasClass = {};
-                if (entry) {
-                    merge(property(made, KEYS), property(entry, "0"));
-                    merge(element(made), property(entry, "1"));
-                }
-                return made;
+                return entry
+                    ? objectOf(
+                          [KEYS, read(entry, "0")],
+                          [ELEMENTS, read(entry, "1")],
+                      )
+                    : made();
             }
             case "Set":
             case "WeakSet":
                 return listOf(first && iterated(first.held, first.type));
-            case "Array": {
-                const made: AliasClass = {};
-                for (const { held } of given) merge(element(made), held);
-                return made;
-            }
+            case "Array":
+                return listOf(...given.map(({ held }) => held));
             case "WeakRef":
                 return promiseOf(first?.held);
             case "Promise": {
-                const made: AliasClass = {};
+                const value = place();
                 if (first?.held) {
-                    const executor = signature(first.held);
-                    const resolve = signature(parameterAt(executor, 0));
-                    const reject = signature(parameterAt(executor, 1));
-                    merge(
-                        property(made, SETTLED),
-                        settled(parameterAt(resolve, 0)),
-                    );
-                    merge(thrown, parameterAt(reject, 0));
+                    const resolved = place();
+                    flow(settled(resolved), value);
+                    const resolve = flows.object();
+                    givingTo(resolve, resolved);
+                    const reject = flows.object();
+                    givingTo(reject, thrown);
+                    call(first.held, undefined, [
+                        flows.holding(resolve),
+                        flows.holding(reject),
+                    ]);
                 }
-                return made;
+                return promiseOf(value);
             }
             case "Proxy":
-                hide(first?.held);
-                hide(second?.held);
-                return first?.held;
+                return proxy(first?.held, second?.held);
             default:
                 if (LEAF_CLASSES.has(name)) return undefined;
                 return library(name, undefined, given, [], result);
@@ -1054,33 +1006,71 @@ export function literalAliases(
             spread,
         }));
 
-    const call = (
+    /**
+     * What an engine operation makes, a promise of it included, and which
+     * fields of its options a read of it gives: those its type declares,
+     * a function never read from it.
+     */
+    const resultOf = (
+        type: ts.Type,
+    ): {
+        readonly held: Place;
+        readonly to: Place;
+        readonly named?: CopiedNames;
+    } => {
+        const awaitedType = checker.getAwaitedType(type) ?? type;
+        const isObject = holdingOf(awaitedType) === "engine";
+        const to = isObject ? engine : made();
+        const held = awaitedType === type ? to : promiseOf(to);
+        if (!isObject) return { held, to };
+        const named = (name: string): boolean => {
+            const declared = checker.getPropertyOfType(
+                checker.getNonNullableType(awaitedType),
+                name,
+            );
+            return (
+                declared !== undefined &&
+                holdingOf(checker.getTypeOfSymbol(declared)) === "plain"
+            );
+        };
+        return { held, to, named };
+    };
+
+    const callOf = (
         callee: IrCallee,
         args: readonly IrArgument[],
         given: readonly Passed[],
         operation: string | undefined,
         result: ts.Type,
-    ): AliasClass | undefined => {
+    ): Place | undefined => {
         switch (callee.kind) {
             case "function":
                 return run(
-                    functionClass(callee.function),
+                    functionValue(callee.function),
                     callee.receiver && expression(callee.receiver),
                     given,
                 );
             case "keyed-method": {
                 const receiver = expression(callee.receiver);
                 expression(callee.key);
-                if (!receiver) return undefined;
-                merge(element(receiver), property(receiver, ITERATOR_FIELD));
-                return run(element(receiver), receiver, given);
+                return (
+                    receiver &&
+                    run(
+                        flows.either(
+                            read(receiver, EVERY),
+                            read(receiver, ITERATOR_FIELD),
+                        ),
+                        receiver,
+                        given,
+                    )
+                );
             }
             case "private": {
                 const receiver = expression(callee.receiver);
                 return (
                     receiver &&
                     run(
-                        property(receiver, privateKey(callee.name)),
+                        read(receiver, privateKey(callee.name)),
                         receiver,
                         given,
                     )
@@ -1093,7 +1083,7 @@ export function literalAliases(
                 const receiver = expression(callee.receiver);
                 return (
                     receiver &&
-                    run(property(receiver, callee.name), receiver, given)
+                    run(read(receiver, callee.name), receiver, given)
                 );
             }
             case "value":
@@ -1101,13 +1091,13 @@ export function literalAliases(
             case "super": {
                 const construct = constructorOf(callee.class);
                 return (
-                    construct && run(functionClass(construct), undefined, given)
+                    construct && run(functionValue(construct), undefined, given)
                 );
             }
             case "super-method": {
                 const receiver = expression(callee.receiver);
                 const method = classMethod(callee.class, callee.name);
-                return method && run(functionClass(method), receiver, given);
+                return method && run(functionValue(method), receiver, given);
             }
             case "intrinsic": {
                 const receiver = callee.receiver && {
@@ -1117,102 +1107,65 @@ export function literalAliases(
                 };
                 if (operation === undefined)
                     return library(callee.name, receiver, given, args, result);
-                const made = resultOf(result);
+                const { held, to, named } = resultOf(result);
                 const parameters = engineOperation(operation)?.parameters;
-                for (const [index, { held }] of given.entries()) {
-                    if (!held || isHost(find(held))) continue;
+                for (const [index, each] of given.entries()) {
+                    if (!each.held || isHost(each.held)) continue;
                     const parameter = parameters?.[index];
                     if (parameter?.kind === "bag" && parameter.writesFields)
                         for (const name of parameter.writesFields)
-                            write(held, name);
-                    copies.push({ from: held, ...made });
+                            flows.write(each.held, name);
+                    // A list is no options.
+                    if (!named || !checker.isArrayLikeType(each.type))
+                        flows.copy(each.held, to, { named });
                 }
-                return made.held;
+                return held;
             }
         }
     };
 
-    /**
-     * What an engine operation makes, a promise of it included, and which
-     * fields of its options a read of it gives: those its type declares,
-     * a function never read from it.
-     */
-    const resultOf = (
-        type: ts.Type,
-    ): {
-        readonly held: AliasClass;
-        readonly to: AliasClass;
-        readonly named: (name: string) => boolean;
-    } => {
-        const made = checker.getAwaitedType(type) ?? type;
-        const isObject = holdingOf(made) === "engine";
-        const to: AliasClass = isObject ? engine : {};
-        return {
-            held: made === type ? to : promiseOf(to),
-            to,
-            named: (name) => {
-                if (!isObject) return true;
-                const declared = checker.getPropertyOfType(
-                    checker.getNonNullableType(made),
-                    name,
-                );
-                return (
-                    declared !== undefined &&
-                    holdingOf(checker.getTypeOfSymbol(declared)) === "plain"
-                );
-            },
-        };
-    };
-
     /** Walks a store's target; `held`, the value stored. */
-    const store = (target: IrPlace, held: AliasClass | undefined): void => {
+    const store = (target: IrPlace, held: Place | undefined): void => {
         switch (target.kind) {
             case "local":
             case "static":
-                merge(local(target.local), held);
+                flow(held, local(target.local));
                 break;
             case "property": {
                 const object = expression(target.object);
-                write(object, target.name);
-                if (object && held) merge(property(object, target.name), held);
+                if (!object) break;
+                flows.write(object, target.name);
+                flows.store(object, target.name, held);
                 break;
             }
             case "private": {
                 const object = expression(target.object);
-                if (object && held)
-                    merge(property(object, privateKey(target.name)), held);
+                if (object) flows.store(object, privateKey(target.name), held);
                 break;
             }
             case "element": {
                 const object = expression(target.object);
                 expression(target.index);
-                const names = literalKeys(target.index.type);
-                for (const name of names ?? [undefined]) write(object, name);
-                if (object && held)
-                    merge(at(object, target.object, target.index), held);
+                if (!object) break;
+                for (const name of literalKeys(target.index) ?? [undefined]) {
+                    flows.write(object, name);
+                    flows.store(
+                        object,
+                        name ?? unnamedKey(target.index.type),
+                        held,
+                    );
+                }
                 break;
             }
         }
     };
 
-    /** What an object holds under a key. */
-    const at = (
-        held: AliasClass,
-        object: IrExpression,
-        index: IrExpression,
-    ): AliasClass => {
-        const names = literalKeys(index.type);
-        const name = names?.length === 1 ? names[0] : undefined;
-        if (name !== undefined && !checker.isArrayType(object.type))
-            return property(held, name);
-        return holdsOnly(index.type, ["number"]) ? element(held) : keyed(held);
-    };
-
-    const expression = (value: IrExpression): AliasClass | undefined => {
+    const expression = (value: IrExpression): Place | undefined => {
         const held = flowOf(value);
-        return typed(value.type, held);
+        // One no flow gives is an object of its own.
+        return typed(value.type, () => held ?? made());
     };
-    const flowOf = (value: IrExpression): AliasClass | undefined => {
+    const flowOf = (value: IrExpression): Place | undefined => {
         switch (value.kind) {
             case "constant":
             case "unbound":
@@ -1221,67 +1174,59 @@ export function literalAliases(
             case "local":
                 return local(value.local);
             case "this":
-                return current.owner
-                    ? instanceClass(current.owner)
-                    : signature(functionClass(current)).receiver;
+                return receiverOf(current);
             case "global": {
                 if (isGlobalObject(value)) return platform;
                 const facts = LIBRARY_CALL_FACTS.get(value.name);
-                const made: AliasClass = {};
-                if (
-                    value.type.getCallSignatures().length > 0 &&
+                return isFunctionType(value.type) &&
                     !(
                         facts?.arguments === "reads" &&
                         facts.result === "computed"
                     )
-                )
-                    hide(made);
-                return made;
+                    ? hidden
+                    : undefined;
             }
             case "class":
-                return constructorClass(value.class);
+                return constructorValue(value.class);
             case "closure":
-                return functionClass(value.function);
+                return functionValue(value.function);
             case "property": {
                 const object = expression(value.object);
-                if (!object || holdingOf(value.type) === "none")
+                if (!object || holdingOf(value.type) !== "plain")
                     return undefined;
-                const held = property(object, value.name);
-                if (
-                    holdingOf(value.type) === "plain" &&
-                    value.type.getCallSignatures().length === 0 &&
-                    declaredInDomLibrary(
-                        checker.getPropertyOfType(
-                            checker.getNonNullableType(value.object.type),
-                            value.name,
-                        ),
-                    )
-                ) {
-                    merge(held, kept);
-                    merge(held, element(kept));
-                }
-                return find(held);
+                const held = read(object, value.name);
+                return givesBack(value)
+                    ? flows.either(held, kept, read(kept, EVERY))
+                    : held;
             }
             case "private": {
                 const object = expression(value.object);
-                return object && property(object, privateKey(value.name));
+                return object && read(object, privateKey(value.name));
             }
             case "super-property": {
                 const receiver = expression(value.receiver);
-                return receiver && property(receiver, value.name);
+                return receiver && read(receiver, value.name);
             }
             case "element": {
                 const object = expression(value.object);
                 expression(value.index);
-                return object && holdingOf(value.type) !== "none"
-                    ? at(object, value.object, value.index)
-                    : undefined;
+                if (!object || holdingOf(value.type) !== "plain")
+                    return undefined;
+                const names = literalKeys(value.index);
+                return names
+                    ? flows.either(...names.map((name) => read(object, name)))
+                    : read(
+                          object,
+                          unnamedKey(value.index.type) === ELEMENTS
+                              ? INDEXED
+                              : EVERY,
+                      );
             }
             case "has-private":
                 expression(value.object);
                 return undefined;
             case "call":
-                return call(
+                return callOf(
                     value.callee,
                     value.arguments,
                     passed(value.arguments),
@@ -1295,10 +1240,13 @@ export function literalAliases(
                     spread: false,
                 }));
                 if (value.callee.kind === "intrinsic") return undefined;
-                return call(
+                return callOf(
                     value.callee,
                     [],
-                    [{ held: {}, type: value.type, spread: false }, ...given],
+                    [
+                        { held: made(), type: value.type, spread: false },
+                        ...given,
+                    ],
                     undefined,
                     value.type,
                 );
@@ -1306,9 +1254,9 @@ export function literalAliases(
             case "new": {
                 const construct = constructorOf(value.class);
                 const given = passed(value.arguments);
-                const made = instanceClass(value.class);
-                if (construct) run(functionClass(construct), made, given);
-                return made;
+                const instance = instanceOf(value.class);
+                if (construct) run(functionValue(construct), instance, given);
+                return instance;
             }
             case "construct":
                 return run(
@@ -1326,88 +1274,86 @@ export function literalAliases(
                 expression(value.specifier);
                 return undefined;
             case "object": {
-                const made: AliasClass = {};
-                for (const [index, field] of value.fields.entries())
-                    hold(
-                        made,
-                        value.layout.fields[index]!.name,
-                        expression(field),
-                    );
-                return made;
+                const object = made();
+                const proxied = value.fields.flatMap((field, index) => {
+                    const { name } = value.layout.fields[index]!;
+                    const held = expression(field);
+                    hold(object, name, held);
+                    return name === PROXIED_FIELD ? [held] : [];
+                });
+                return flows.either(object, ...proxied);
             }
             case "object-members": {
-                const made: AliasClass = {};
+                const object = made();
+                const proxied: (Place | undefined)[] = [];
                 for (const member of value.members)
                     switch (member.kind) {
-                        case "field":
-                            hold(
-                                made,
-                                value.layout.fields[member.field]!.name,
-                                expression(member.value),
-                            );
+                        case "field": {
+                            const { name } = value.layout.fields[member.field]!;
+                            const held = expression(member.value);
+                            hold(object, name, held);
+                            if (name === PROXIED_FIELD) proxied.push(held);
                             break;
-                        case "accessor":
-                            holdAccessor(
-                                property(
-                                    made,
-                                    value.layout.fields[member.field]!.name,
-                                ),
-                                member,
-                            );
+                        }
+                        case "accessor": {
+                            const { name } = value.layout.fields[member.field]!;
+                            for (const each of object.holds)
+                                holdAccessor(
+                                    flows.declared(each, name),
+                                    member,
+                                );
                             for (const fn of [member.get, member.set])
-                                if (fn)
-                                    merge(
-                                        signature(functionClass(fn)).receiver,
-                                        made,
-                                    );
+                                if (fn) flow(object, ofCall(fn, RECEIVER));
                             break;
+                        }
                         case "keyed": {
                             expression(member.key);
                             const held = expression(member.value);
-                            if (held) merge(at(made, value, member.key), held);
+                            for (const name of literalKeys(member.key) ?? [
+                                unnamedKey(member.key.type),
+                            ])
+                                flows.store(object, name, held);
                             break;
                         }
                         default: {
                             const from = expression(member.value);
-                            if (from) copies.push({ from, to: made });
+                            if (from) flows.copy(from, object);
                         }
                     }
-                return made;
+                return flows.either(object, ...proxied);
             }
             case "array": {
-                const made: AliasClass = {};
+                const list = made();
                 const named =
                     checker.isTupleType(value.made ?? value.type) &&
                     value.elements.every(({ spread }) => !spread);
                 for (const [index, each] of value.elements.entries()) {
                     const held = expression(each.value);
-                    const taken = each.spread
-                        ? iterated(held, each.value.type)
-                        : held;
-                    if (taken)
-                        merge(
-                            named
-                                ? property(made, String(index))
-                                : element(made),
-                            taken,
-                        );
+                    flows.store(
+                        list,
+                        named ? String(index) : ELEMENTS,
+                        each.spread ? iterated(held, each.value.type) : held,
+                    );
                 }
-                return made;
+                return list;
             }
             case "iterated":
                 return listOf(
                     iterated(expression(value.value), value.value.type),
                 );
             case "yield": {
-                const iterator = signature(functionClass(current)).result;
+                const iterator = outcome(current);
                 if (value.value) {
                     const held = expression(value.value);
-                    const given = value.delegate
-                        ? iterated(held, value.value.type)
-                        : awaited(held, value.value.type);
-                    if (given) merge(element(iterator), given);
+                    flows.store(
+                        iterator,
+                        ELEMENTS,
+                        value.delegate
+                            ? iterated(held, value.value.type)
+                            : awaited(held, value.value.type),
+                    );
                 }
-                return property(iterator, SENT);
+                return read(iterator, SENT);
             }
             case "delete":
                 store(value.target, undefined);
@@ -1421,6 +1367,7 @@ export function literalAliases(
                 store(value.target, undefined);
                 return undefined;
             case "optional-chain":
+                return expression(value.value);
             case "view":
                 return expression(value.value);
             case "await":
@@ -1433,10 +1380,13 @@ export function literalAliases(
                 expression(value.right);
                 return undefined;
             case "logical":
-                return either(expression(value.left), expression(value.right));
+                return flows.either(
+                    expression(value.left),
+                    expression(value.right),
+                );
             case "conditional":
                 expression(value.test);
-                return either(
+                return flows.either(
                     expression(value.then),
                     expression(value.otherwise),
                 );
@@ -1444,54 +1394,22 @@ export function literalAliases(
                 for (const each of value.values) expression(each);
                 return undefined;
             case "sequence": {
-                let last: AliasClass | undefined;
+                let last: Place | undefined;
                 for (const each of value.expressions) last = expression(each);
                 return last;
             }
         }
     };
-    const either = (
-        one: AliasClass | undefined,
-        other: AliasClass | undefined,
-    ): AliasClass | undefined => {
-        merge(one, other);
-        return one ?? other;
-    };
-    /** A literal's field, a getter's function and a proxied object standing for what reads of the object give. */
+    /** Has a literal hold a field, or what the getter standing for one gives. */
     const hold = (
-        made: AliasClass,
+        object: Place,
         name: string,
-        held: AliasClass | undefined,
+        held: Place | undefined,
     ): void => {
         if (!held) return;
-        merge(property(made, name), held);
+        flows.store(object, name, held);
         const got = getterProperty(name);
-        if (got !== undefined) {
-            merge(property(made, got), signature(held).result);
-            merge(signature(held).receiver, made);
-        }
-        if (name === PROXIED_FIELD) merge(made, held);
-    };
-
-    /** Defines the property `name` of an object, or one of any name, by a descriptor. */
-    const define = (
-        target: AliasClass,
-        descriptor: AliasClass,
-        name: string | undefined,
-    ): void => {
-        write(target, name);
-        const { elements, fields } = find(descriptor);
-        const value = elements ?? fields?.get("value");
-        const get = elements ?? fields?.get("get");
-        const set = elements ?? fields?.get("set");
-        if (!value && !get && !set) return;
-        const held =
-            name === undefined ? keyed(target) : property(target, name);
-        merge(held, value);
-        for (const accessor of [get, set])
-            if (accessor) merge(signature(accessor).receiver, target);
-        if (get) merge(held, signature(get).result);
-        if (set) merge(held, parameterAt(signature(set), 0));
+        if (got !== undefined) flows.store(object, got, call(held, object, []));
     };
 
     const statement = (value: IrStatement): void => {
@@ -1500,11 +1418,11 @@ export function literalAliases(
                 expression(value.value);
                 break;
             case "throw":
-                merge(thrown, expression(value.value));
+                flow(expression(value.value), thrown);
                 break;
             case "declare":
                 if (value.initializer)
-                    merge(local(value.local), expression(value.initializer));
+                    flow(expression(value.initializer), local(value.local));
                 break;
             case "block":
             case "labeled":
@@ -1523,9 +1441,9 @@ export function literalAliases(
             case "for-of": {
                 const { type } = value.iterable;
                 const each = iterated(expression(value.iterable), type);
-                merge(
-                    local(value.local),
+                flow(
                     value.await && each ? settled(each) : each,
+                    local(value.local),
                 );
                 block(value.body);
                 break;
@@ -1544,23 +1462,19 @@ export function literalAliases(
             case "return": {
                 const held = value.value && expression(value.value);
                 if (!held) break;
-                const { result } = signature(functionClass(current));
                 const given = current.async
                     ? awaited(held, value.value.type)
                     : held;
-                merge(
-                    current.generator
-                        ? element(result)
-                        : current.async
-                          ? property(result, SETTLED)
-                          : result,
-                    given,
-                );
+                if (current.generator)
+                    flows.store(outcome(current), ELEMENTS, given);
+                else if (current.async)
+                    flows.store(outcome(current), SETTLED, given);
+                else flow(given, ofCall(current, RESULT));
                 break;
             }
             case "try":
                 block(value.body);
-                if (value.catchLocal) merge(local(value.catchLocal), thrown);
+                if (value.catchLocal) flow(thrown, local(value.catchLocal));
                 if (value.handler) block(value.handler);
                 if (value.finalizer) block(value.finalizer);
                 break;
@@ -1573,119 +1487,111 @@ export function literalAliases(
         for (const each of value.statements) statement(each);
     };
 
-    for (const cls of program.classes) {
-        instanceClass(cls);
-        constructorClass(cls);
-    }
+    for (const cls of program.classes) constructorValue(cls);
     for (const fn of program.functions) {
         current = fn;
         for (const parameter of fn.parameters)
             if (parameter.initializer)
-                merge(
-                    local(parameter.local),
-                    expression(parameter.initializer),
-                );
+                flow(expression(parameter.initializer), local(parameter.local));
         block(fn.body);
     }
-    for (let before = -1; before !== changes;) {
-        before = changes;
-        for (const { from, to, named } of copies) {
-            const source = find(from);
-            if (source === find(to)) continue;
-            if (source.elements && (!named || source.keyed))
-                merge(keyed(to), source.elements);
-            for (const [name, held] of [...(find(from).fields ?? [])])
-                if (
-                    (!name.startsWith("@") || name === ITERATOR_FIELD) &&
-                    (!named || named(name))
-                )
-                    merge(property(to, name), held);
-        }
-        for (const { target, descriptor, name, all } of definitions)
-            if (all) {
-                const { elements, fields } = find(descriptor);
-                if (elements) define(target, elements, undefined);
-                for (const [key, held] of [...(fields ?? [])])
-                    if (!key.startsWith("@")) define(target, held, key);
-            } else define(target, descriptor, name);
-    }
-    // Code not followed may change what it holds at any depth.
-    const reached = new Set<AliasClass>();
-    for (let next = hidden.pop(); next; next = hidden.pop()) {
-        const held = find(next);
-        if (reached.has(held)) continue;
-        reached.add(held);
-        held.opaque = true;
-        hidden.push(...(held.fields?.values() ?? []));
-        if (held.elements) hidden.push(held.elements);
-        if (held.signature) {
-            const { parameters, rest, receiver, result } = held.signature;
-            hidden.push(...parameters, receiver, result);
-            if (rest) hidden.push(rest);
-        }
-    }
 
-    const ownWritten = (held: AliasClass): boolean =>
-        held.writtenAny === true ||
-        held.opaque === true ||
-        (held.written?.size ?? 0) > 0;
-    const writes = (held: AliasClass, name: string): boolean =>
-        held.writtenAny === true ||
-        held.opaque === true ||
-        held.written?.has(name) === true;
-    const heldAt = (held: AliasClass, name: string): AliasClass | undefined => {
-        const next = held.elements ?? held.fields?.get(name);
-        return next && find(next);
+    // Made now, no question takes back what gives them their values.
+    for (const fn of program.functions) if (!fn.owner) receiverOf(fn);
+
+    type Objects = ReadonlySet<MadeObject>;
+    /** Whether finding the answer to the current question took too long. */
+    let givenUp = false;
+    const answer = (changes: () => boolean): boolean | undefined => {
+        givenUp = false;
+        const answered = changes();
+        return givenUp ? undefined : answered;
+    };
+    const isWritten = (object: MadeObject, name?: string): boolean => {
+        if (frozen.has(object)) return false;
+        if (!flows.everyPlace(object)) return (givenUp = true);
+        return (
+            object.writtenAny ||
+            (name === undefined
+                ? object.written.size > 0
+                : object.written.has(name))
+        );
+    };
+    const ownWritten = (held: Objects): boolean =>
+        [...held].some((object) => isWritten(object));
+    const writes = (held: Objects, name: string): boolean =>
+        [...held].some((object) => isWritten(object, name));
+    /** What the objects `held` hold under a name; nothing where it is not known. */
+    const heldAt = (held: Objects, name: string): Objects => {
+        const all = new Set<MadeObject>();
+        for (const object of held) {
+            const each = flows.everyContent(object, name);
+            if (!each) {
+                givenUp = true;
+                return new Set();
+            }
+            for (const at of each) all.add(at);
+        }
+        return all;
     };
     /** Whether a store changes a value generation read off the objects `held`, at any depth. */
-    const written = (held: AliasClass | undefined, value: unknown): boolean => {
+    const written = (held: Objects, value: unknown): boolean => {
         if (typeof value !== "object" || value === null || isScalar(value))
             return false;
         const known = Object.entries(value);
         // Generation reads nothing else of a record it knows in part.
         if (isPartial(value) && known.length === 0) return false;
         return (
-            !held ||
+            held.size === 0 ||
             (isPartial(value)
                 ? known.some(([name]) => writes(held, name))
                 : ownWritten(held)) ||
-            known.some(([name, each]) => written(heldAt(held, name), each))
+            known.some(
+                ([name, each]) =>
+                    typeof each === "object" &&
+                    each !== null &&
+                    written(heldAt(held, name), each),
+            )
         );
     };
-    /** What a local holds; undefined for one no function of the program had when its flows were read. */
-    const rootOf = (of: IrLocal): AliasClass | undefined => {
+    /** What a local holds; nothing where it is not known, as for one no function of the program had when its flows were read. */
+    const objectsOf = (of: IrLocal): Objects => {
         const held = locals.get(of);
-        return held && find(held);
+        const objects = held && flows.everyObject(held);
+        if (held && !objects) givenUp = true;
+        return objects ?? new Set();
     };
     return {
-        changes(of, value, path) {
-            let held = rootOf(of);
-            for (const [index, name] of path.entries()) {
-                if (!held || writes(held, name)) return true;
-                held = heldAt(held, name);
-                if (!held && index < path.length - 1) return true;
-            }
-            return written(held, value);
-        },
-        changesOwn(of) {
-            const held = rootOf(of);
-            return !held || ownWritten(held);
-        },
-        changesAny(of) {
-            const held = rootOf(of);
-            if (!held) return holdingOf(of.type) !== "none";
-            const visited = new Set<AliasClass>([find(engine), find(platform)]);
-            const stack = [held];
-            for (let next = stack.pop(); next; next = stack.pop()) {
-                const root = find(next);
-                if (visited.has(root) || root.instances) continue;
-                visited.add(root);
-                if (ownWritten(root)) return true;
-                if (root.elements) stack.push(root.elements);
-                for (const [name, field] of root.fields ?? [])
-                    if (!name.startsWith("@")) stack.push(field);
-            }
-            return false;
-        },
+        changes: (of, value, path) =>
+            answer(() => {
+                let held = objectsOf(of);
+                for (const [index, name] of path.entries()) {
+                    if (held.size === 0 || writes(held, name)) return true;
+                    if (index < path.length - 1 || typeof value === "object")
+                        held = heldAt(held, name);
+                }
+                return written(held, value);
+            }),
+        changesOwn: (of) =>
+            answer(() => {
+                const held = objectsOf(of);
+                return held.size === 0 || ownWritten(held);
+            }),
+        changesAny: (of) =>
+            answer(() => {
+                const held = objectsOf(of);
+                if (held.size === 0) return holdingOf(of.type) !== "none";
+                const visited = new Set<MadeObject>([...hosts, ...others]);
+                const stack = [...held];
+                for (let next = stack.pop(); next; next = stack.pop()) {
+                    if (visited.has(next)) continue;
+                    visited.add(next);
+                    if (isWritten(next)) return true;
+                    const contents = flows.everyContent(next, EVERY);
+                    if (!contents) return (givenUp = true);
+                    stack.push(...contents);
+                }
+                return false;
+            }),
     };
 }
