@@ -34,6 +34,7 @@ import {
 } from "./parity-scene.js";
 import {
     AD_HOC_SOURCE_FLAGS,
+    adHocSceneOptionsFrom,
     type CommandMode,
     flagNumber,
     type FlagSpec,
@@ -61,6 +62,7 @@ import {
     toolIdentity,
 } from "./tooling/records.js";
 import {
+    compiledSceneLibraries,
     compiledSceneReaches,
     formatAdaptations,
     formatFeatureActivation,
@@ -336,7 +338,7 @@ async function compileScenes(
     }
     const generations = new Map<
         string,
-        { startedAt: number; durationMs: number }
+        { startedAt: number; durationMs: number; physicsViewer: boolean }
     >();
     // The longest generations start first: in registry order the largest
     // applications, registered last, used to finish the stage alone.
@@ -355,11 +357,17 @@ async function compileScenes(
                     [...COMPILER_NODE_FLAGS, ...arguments_],
                     buildConditionsEnvironment(scene.conditions ?? []),
                 );
+                const durationMs = Date.now() - startedAt;
+                const physicsViewer = compiledSceneReaches(
+                    scene.output,
+                    "physics:viewer",
+                );
                 generations.set(scene.id, {
                     startedAt,
-                    durationMs: Date.now() - startedAt,
+                    durationMs,
+                    physicsViewer,
                 });
-                if (!compiledSceneReaches(scene.output, "physics:viewer"))
+                if (!physicsViewer)
                     recordGeneration(scene, arguments_, startedAt);
             }),
         { completed: "compiled" },
@@ -367,10 +375,9 @@ async function compileScenes(
     // The emitted extraction entry executes only admitted startup construction.
     // Keep native bootstrap builds serialized; the ordinary compile pool remains
     // independent and no renderer or physics frame runs during this stage.
-    for (const scene of stale.filter((scene) =>
-        compiledSceneReaches(scene.output, "physics:viewer"),
-    )) {
+    for (const scene of stale) {
         const generation = generations.get(scene.id)!;
+        if (!generation.physicsViewer) continue;
         const specializedAt = Date.now();
         await specializePhysicsDebugGeometry(scene);
         // Its cost is its own generation and specialization, not the wait
@@ -410,8 +417,7 @@ async function processTwin(
 ): Promise<void> {
     requireDevelopmentPreflight({
         browser: false,
-        labSound: compiledSceneReaches(twin.output, "audio:engine"),
-        rmlUi: compiledSceneReaches(twin.output, "ui:rml"),
+        ...compiledSceneLibraries(twin.output),
         shaders: true,
     });
     await compileScenes([twin]);
@@ -430,8 +436,7 @@ async function specializePhysicsDebugGeometry(
 ): Promise<void> {
     requireDevelopmentPreflight({
         browser: false,
-        labSound: compiledSceneReaches(scene.output, "audio:engine"),
-        rmlUi: compiledSceneReaches(scene.output, "ui:rml"),
+        ...compiledSceneLibraries(scene.output),
         shaders: false,
     });
     await buildScenes([scene]);
@@ -703,23 +708,23 @@ async function parity(
     await runParityBackends(scene, backends, gate);
 }
 
+/** The prebuilt libraries one scene links, or every one for the registry (undefined). */
+function requiredLibraries(
+    scene: SceneDefinition | undefined,
+): ReturnType<typeof compiledSceneLibraries> {
+    return scene
+        ? compiledSceneLibraries(scene.output)
+        : { labSound: true, rmlUi: true };
+}
+
 async function build(idOrSource: string): Promise<void> {
-    const selected = idOrSource === "all" ? scenes : [resolveScene(idOrSource)];
-    const reachesAudio =
-        idOrSource === "all" ||
-        selected.some((scene) =>
-            compiledSceneReaches(scene.output, "audio:engine"),
-        );
-    const reachesUi =
-        idOrSource === "all" ||
-        selected.some((scene) => compiledSceneReaches(scene.output, "ui:rml"));
+    const scene = idOrSource === "all" ? undefined : resolveScene(idOrSource);
     requireDevelopmentPreflight({
         browser: false,
-        labSound: reachesAudio,
-        rmlUi: reachesUi,
+        ...requiredLibraries(scene),
         shaders: false,
     });
-    await buildScenes(selected);
+    await buildScenes(scene ? [scene] : scenes);
 }
 
 /** A positive-integer environment override, rejected loudly if malformed. */
@@ -1166,11 +1171,7 @@ async function runValidate(
     const requestedBackend = parsed.values.get("--backend");
     requireDevelopmentPreflight({
         browser: true,
-        labSound:
-            scene === undefined ||
-            compiledSceneReaches(scene.output, "audio:engine"),
-        rmlUi:
-            scene === undefined || compiledSceneReaches(scene.output, "ui:rml"),
+        ...requiredLibraries(scene),
         shaders: true,
     });
     const selectedScenes = scene ? [scene] : scenes;
@@ -1199,33 +1200,26 @@ async function runValidate(
         {
             name: "verify-status",
             body: async () => {
-                const { problems } = verifyStatus();
                 // A single-scene validate answers for that scene's row;
                 // other rows may be legitimately unmeasured on this
-                // checkout. Both spellings the checker uses: the id
-                // followed by a column name, and by a colon ("no parity
-                // report").
-                const relevant = scene
-                    ? problems.filter(
-                          (problem) =>
-                              problem.includes(` ${scene.id} `) ||
-                              problem.includes(` ${scene.id}:`),
-                      )
-                    : problems;
-                if (relevant.length > 0) {
-                    for (const problem of relevant) {
+                // checkout.
+                const { problems } = verifyStatus(
+                    scene ? { sceneId: scene.id } : {},
+                );
+                if (problems.length > 0) {
+                    for (const problem of problems) {
                         console.error(problem);
                     }
                     throw new Error(
-                        `${relevant.length} published value(s) disagree with the measured reports.`,
+                        `${problems.length} published value(s) disagree with the measured reports.`,
                     );
                 }
             },
         },
     ];
-    const failures: string[] = [];
+    let failedStage: string | undefined;
     for (const stage of stages) {
-        if (failures.length > 0) {
+        if (failedStage !== undefined) {
             console.log(
                 `validate: ${stage.name} skipped (an earlier stage failed).`,
             );
@@ -1238,7 +1232,7 @@ async function runValidate(
             await stage.body();
             console.log(`validate: ${stage.name} ok (${seconds()}s).`);
         } catch (error) {
-            failures.push(stage.name);
+            failedStage = stage.name;
             console.error(
                 `validate: ${stage.name} FAILED (${seconds()}s): ${
                     (error as Error).message
@@ -1246,9 +1240,9 @@ async function runValidate(
             );
         }
     }
-    if (failures.length > 0) {
+    if (failedStage !== undefined) {
         throw new Error(
-            `validate: ${failures.join(", ")} failed; later stages skipped. ` +
+            `validate: ${failedStage} failed; later stages skipped. ` +
                 "Artifacts from the completed stages are preserved under artifacts/ and generated/ for inspection.",
         );
     }
@@ -1267,13 +1261,7 @@ async function runValidate(
  */
 async function runSurvey(name: string, parsed: ParsedFlags): Promise<void> {
     const all = name === "all";
-    const siteRoot = parsed.values.get("--site-root");
-    const publicDir = parsed.values.get("--public-dir");
-    const adHoc = {
-        ...(siteRoot !== undefined ? { siteRoot } : {}),
-        ...(publicDir !== undefined ? { publicDir } : {}),
-    };
-    if (!all) resolveScene(name);
+    const scene = all ? undefined : resolveScene(name);
     const entryPath = resolve(name);
     const directory = resolve(
         artifactDirectory(
@@ -1283,10 +1271,10 @@ async function runSurvey(name: string, parsed: ParsedFlags): Promise<void> {
                 : `${basename(dirname(entryPath))}-${parse(entryPath).name}`,
         ),
     );
-    if (!all) {
+    if (scene) {
         const { writeProjectApiReport } = await import("./api-command.js");
         await writeProjectApiReport(
-            resolve(resolveScene(name).source),
+            resolve(scene.source),
             join(directory, "api"),
         );
     }
@@ -1294,7 +1282,7 @@ async function runSurvey(name: string, parsed: ParsedFlags): Promise<void> {
     const previousPath = parsed.values.get("--previous");
     const crashed = await surveyRefusals({
         programs: all ? scenes.map(({ id }) => id) : [name],
-        adHoc,
+        adHoc: adHocSceneOptionsFrom(parsed),
         directory,
         rank: all ? "blocks" : "weight",
         ...(previousPath !== undefined ? { previousPath } : {}),
@@ -1781,16 +1769,12 @@ async function main(args: readonly string[]): Promise<void> {
     // One strict parse per invocation, against the command's own spec.
     const parsed = parseFlags(rest, commandFlags(spec), command);
     if (parsed.flags.has("--gpu-debug")) enableGpuDebug();
-    const siteRoot = parsed.values.get("--site-root");
-    const publicDir = parsed.values.get("--public-dir");
-    if (id === "all" && (siteRoot !== undefined || publicDir !== undefined))
+    const adHoc = adHocSceneOptionsFrom(parsed);
+    if (id === "all" && Object.keys(adHoc).length > 0)
         throw new Error(
             `${command}: --site-root and --public-dir apply to one ad-hoc source.`,
         );
-    configureAdHocScenes({
-        ...(siteRoot !== undefined ? { siteRoot } : {}),
-        ...(publicDir !== undefined ? { publicDir } : {}),
-    });
+    configureAdHocScenes(adHoc);
     switch (command) {
         case "doctor":
             runDoctor();

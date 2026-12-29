@@ -70,15 +70,29 @@ export function readCompiledSceneManifest(
     };
 }
 
-/** Whether a generated tree reaches `feature`; a tree not generated yet reaches none. */
+/** The features a generated tree reaches; a tree not generated yet reaches none. */
+function compiledSceneFeatures(outputDirectory: string): readonly string[] {
+    return existsSync(resolve(outputDirectory, "manifest.json"))
+        ? readCompiledSceneManifest(outputDirectory).features
+        : [];
+}
+
+/** Whether a generated tree reaches `feature`. */
 export function compiledSceneReaches(
     outputDirectory: string,
     feature: Feature,
 ): boolean {
-    return (
-        existsSync(resolve(outputDirectory, "manifest.json")) &&
-        readCompiledSceneManifest(outputDirectory).features.includes(feature)
-    );
+    return compiledSceneFeatures(outputDirectory).includes(feature);
+}
+
+/** The prebuilt native libraries a generated tree links, for the preflight. */
+export function compiledSceneLibraries(outputDirectory: string): {
+    labSound: boolean;
+    rmlUi: boolean;
+} {
+    const features = compiledSceneFeatures(outputDirectory);
+    const reaches = (feature: Feature): boolean => features.includes(feature);
+    return { labSound: reaches("audio:engine"), rmlUi: reaches("ui:rml") };
 }
 
 /** Where each asset of the generated tree came from (a URL or a corpus path), as packages credit them. */

@@ -9,6 +9,7 @@
  */
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { AdHocSceneOptions } from "../scene-registry.js";
 
 export interface FlagSpec {
     /** Flags that take a value, e.g. `--backend dawn`. */
@@ -25,6 +26,18 @@ export interface FlagSpec {
 
 /** Where an ad-hoc page or entry's root-relative URLs resolve. */
 export const AD_HOC_SOURCE_FLAGS = ["--site-root", "--public-dir"] as const;
+
+/** The ad-hoc source options a command line spells. */
+export function adHocSceneOptionsFrom({
+    values,
+}: Pick<ParsedFlags, "values">): AdHocSceneOptions {
+    const siteRoot = values.get("--site-root");
+    const publicDir = values.get("--public-dir");
+    return {
+        ...(siteRoot !== undefined ? { siteRoot } : {}),
+        ...(publicDir !== undefined ? { publicDir } : {}),
+    };
+}
 
 /**
  * The flags every measuring command shares, spelled once: the backend,
