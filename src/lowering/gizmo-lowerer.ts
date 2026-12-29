@@ -4521,16 +4521,13 @@ void attach_bounding_box_gizmo_to_node(
     private writtenColor(
         factory: ts.FunctionDeclaration,
         member: string,
-    ): string {
+    ): [number, number, number] {
         const { right } = this.context.soleMemberAssignment(
             factory,
             member,
             `Expected one pinned '${member}' write.`,
         );
-        return this.context
-            .numericTuple(right, factory.getSourceFile())
-            .map((lane) => this.context.floatLiteral(lane))
-            .join(", ");
+        return this.context.numericTuple(right, factory.getSourceFile());
     }
 
     /**
@@ -4594,12 +4591,12 @@ void attach_bounding_box_gizmo_to_node(
     set_material_diffuse_color(engine, gizmo.material,
         js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{${this.writtenColor(cameraFactory, "specularColor")}};
+        ${this.context.cppColor3(this.writtenColor(cameraFactory, "specularColor"))};
     gizmo.frustum_material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.frustum_material,
         js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "frustumColor")}});
     ${recordAt("engine.materials", "gizmo.frustum_material")}.emissive_factor =
-        Color3{${this.writtenColor(cameraFactory, "emissiveColor")}};
+        ${this.context.cppColor3(this.writtenColor(cameraFactory, "emissiveColor"))};
     ${recordAt("engine.materials", "gizmo.frustum_material")}.disable_lighting = true;
     gizmo.root = create_transform_node(
         engine,
@@ -5075,7 +5072,7 @@ void build_light_lines(
     set_material_diffuse_color(engine, gizmo.material,
         js::Array<double>{${this.optionColor(LIGHT_MODULE, lightFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{${this.writtenColor(lightFactory, "specularColor")}};
+        ${this.context.cppColor3(this.writtenColor(lightFactory, "specularColor"))};
     gizmo.root = create_transform_node(
         engine,
         ${this.displayNodeArguments(lightFactory, "root", lightMath)});
@@ -5359,7 +5356,7 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
         );
         const utilityDirection = this.context
             .numericTuple(utilityLight.arguments[0]!, utilityFile)
-            .map((component) => this.context.floatLiteral(component))
+            .map((component) => this.context.doubleLiteral(component))
             .join(", ");
         // `light.intensity = options.lightIntensity ?? 2` -- the pin's own
         // default, read from the coalesce rather than restated.
@@ -5480,9 +5477,9 @@ UtilityLayerHandle create_utility_layer(Scene& main_scene, OverlayTargets target
     });
     const LightHandle light = create_hemispheric_light(
         engine,
-        Vec3{${utilityDirection}},
-        ${this.context.floatLiteral(utilityIntensity)});
-    ${recordAt("engine.lights", "light")}.ground_color = Color3{${this.writtenColor(utility.declaration, "groundColor")}};
+        Vec3d{${utilityDirection}},
+        ${this.context.doubleLiteral(utilityIntensity)});
+    ${recordAt("engine.lights", "light")}.ground_color = ${this.context.cppColor3d(this.writtenColor(utility.declaration, "groundColor"))};
     add_to_scene(record->scene, light);
     engine.utility_layers.push_back(std::move(record));
     return UtilityLayerHandle{

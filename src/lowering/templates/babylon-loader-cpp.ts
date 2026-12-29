@@ -252,8 +252,8 @@ Vec3d babylon_vec3(const std::array<double, 3>& values) {
     return Vec3d{values[0], values[1], values[2]};
 }
 
-Color3 babylon_color3(const std::array<double, 3>& values) {
-    return Color3{static_cast<float>(values[0]), static_cast<float>(values[1]), static_cast<float>(values[2])};
+Color3d babylon_color3(const std::array<double, 3>& values) {
+    return Color3d{values[0], values[1], values[2]};
 }
 
 std::vector<float> babylon_f32(const Json& values) {

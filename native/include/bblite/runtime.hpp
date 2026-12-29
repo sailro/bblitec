@@ -175,7 +175,6 @@ struct Color3d {
     double b = 1.0;
     Color3d() = default;
     Color3d(double red, double green, double blue) : r(red), g(green), b(blue) {}
-    Color3d(Color3 value) : r(value.r), g(value.g), b(value.b) {}
 };
 
 // A plain value, zero until written: every producer states all four lanes,

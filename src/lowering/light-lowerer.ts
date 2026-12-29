@@ -378,7 +378,7 @@ void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3d valu
         // that instead.
         const kindFields =
             defaults.groundColor !== undefined
-                ? `light.ground_color = ${this.context.cppColor3(defaults.groundColor)};`
+                ? `light.ground_color = ${this.context.cppColor3d(defaults.groundColor)};`
                 : extension
                   ? extension.fields
                   : "light.range = std::numeric_limits<double>::max();";
@@ -422,8 +422,8 @@ ${extension?.prologue ?? ""}    LightRecord light;
     light.position = ${position};
     ${hasDirection ? "light.direction = direction;" : ""}
     light.intensity = intensity;
-    light.diffuse_color = ${this.context.cppColor3(defaults.diffuseColor)};
-    light.specular_color = ${this.context.cppColor3(defaults.specularColor)};
+    light.diffuse_color = ${this.context.cppColor3d(defaults.diffuseColor)};
+    light.specular_color = ${this.context.cppColor3d(defaults.specularColor)};
     ${kindFields}
     ${spot ? "light.exponent = exponent; initialize_spot_light_cone(light, angle); light.accessors = &spot_light_accessors;" : ""}
     engine.lights.push_back(light);
