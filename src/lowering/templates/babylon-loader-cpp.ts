@@ -17,6 +17,8 @@ interface BabylonLoaderLoweredSegments {
     fileTextureLoad: string;
     submeshDefaults: string;
     hierarchy: string;
+    /** The fold the pin makes of a mesh's `_cpuPositions` where it bounds them. */
+    computeAabb: string;
     meshConstruction: string;
     sceneData: string;
     materialMaps: string;
@@ -267,6 +269,8 @@ std::vector<std::uint32_t> babylon_u32(const Json& values) {
     return result;
 }
 
+${lowered.computeAabb}
+
 std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& positions,
     const std::vector<float>& normals, const std::vector<std::uint32_t>& indices,
     const std::vector<float>& uvs, const std::vector<float>& uvs2) {
@@ -279,6 +283,15 @@ std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& posi
     const std::vector<float> absent;
     geometry.vertices = pal::pack_mesh_vertices(positions, normals, uvs, uvs2, absent, absent);
     geometry.indices = indices;
+    if (vertex_count > 0) {
+        const auto bounds = babylon_compute_aabb(positions);
+        const auto corner = [&](std::size_t end) {
+            return Vec3{static_cast<float>(bounds[end][0]), static_cast<float>(bounds[end][1]),
+                static_cast<float>(bounds[end][2])};
+        };
+        geometry.bounds_min = corner(0);
+        geometry.bounds_max = corner(1);
+    }
     return store_geometry_record(engine, std::move(geometry));
 }
 

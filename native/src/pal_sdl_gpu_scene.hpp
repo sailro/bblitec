@@ -211,14 +211,11 @@ void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camer
     return clockwise ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
 }
 
-/**
- * Local-space bounding sphere `{cx, cy, cz, radius}`. A geometry's box, folded from its positions,
- * is read before a bound the scene assigned, which only bounds a mesh without positions.
- */
+/** Local-space bounding sphere `{cx, cy, cz, radius}` of the box culling reads. */
 [[nodiscard]] inline bool compute_mesh_local_bounding_sphere(const Engine& engine,
                                                              const MeshRecord& record,
                                                              std::array<float, 4>& out) {
-    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+    const MeshLocalBounds bounds = mesh_position_bounds(engine, record);
     if (!bounds.minimum || !bounds.maximum)
         return false;
     const Vec3& minimum = *bounds.minimum;

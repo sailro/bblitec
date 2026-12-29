@@ -3565,7 +3565,10 @@ struct ModelGeometry {
     /** A glTF primitive's TEXCOORD_1 stream, whether or not the CPU keeps it (`cpu_uv2s`). */
     bool gltf_uv2s = false;
     bool has_vertex_colors = false;
-    /** The object-local box `Mesh.boundMin`/`boundMax` hold. */
+    /**
+     * The object-local box of the vertices, which a Mesh's
+     * `boundMin`/`boundMax` hold where its producer gives them.
+     */
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     /** Bumped after each in-place procedural attribute upload. */
@@ -8192,8 +8195,8 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
 
 /**
  * The object-local bounds a mesh has: the box its producer gave the pin's
- * Mesh (`has_bounds`; a `.babylon` mesh has none, though its geometry
- * records one), under whichever sides scene code assigned.
+ * Mesh (`has_bounds`; a `.babylon` mesh has none, `mesh_position_bounds`
+ * though it has), under whichever sides scene code assigned.
  */
 [[nodiscard]] inline MeshLocalBounds mesh_local_bounds(const Engine& engine,
                                                        const MeshRecord& mesh) {
@@ -8207,6 +8210,20 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
             bounds.maximum = geometry.bounds_max;
     }
     return bounds;
+}
+
+/**
+ * The box the pin folds from a mesh's own positions where it culls it
+ * (`computeLocalSphere`), whatever its `boundMin`/`boundMax` say: they bound
+ * a mesh without CPU positions alone.
+ */
+[[nodiscard]] inline MeshLocalBounds mesh_position_bounds(const Engine& engine,
+                                                          const MeshRecord& mesh) {
+    if (mesh.geometry < engine.geometries.size())
+        if (const ModelGeometry& geometry = engine.geometries[mesh.geometry];
+            !geometry.vertices.empty())
+            return {geometry.bounds_min, geometry.bounds_max};
+    return mesh_local_bounds(engine, mesh);
 }
 
 /**
