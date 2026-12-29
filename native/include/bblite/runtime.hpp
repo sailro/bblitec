@@ -2609,6 +2609,9 @@ struct TextureUvTransform {
     bool operator==(const TextureUvTransform&) const = default;
 };
 
+/** The texel a draw samples where a material's slot holds no texture. */
+inline constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
+
 /**
  * A 1x1 texture `createSolidTexture2D` built.
  *
@@ -2619,9 +2622,6 @@ struct TextureUvTransform {
  * and everything downstream reads the result: no consumer re-derives the
  * formula, which is what kept three spellings of it in the tree.
  */
-/** The texel a draw samples where a material's slot holds no texture. */
-inline constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
-
 struct SolidTexture {
     Color4 color{};
     std::array<std::uint8_t, 4> texel{};

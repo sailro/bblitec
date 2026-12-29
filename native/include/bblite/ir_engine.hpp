@@ -837,9 +837,7 @@ private:
     mutable std::array<PropertyCache, 3> caches_;
     MethodCache set_cache_;
 };
-} // namespace detail
 
-namespace detail {
 /** The array a program shares with an engine record. */
 class ProgramArray final : public ProgramNumbers {
 public:
