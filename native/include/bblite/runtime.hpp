@@ -510,6 +510,8 @@ struct StorageBufferHandle {
     std::uint32_t value = invalid_handle;
     std::weak_ptr<Engine> engine{};
     std::uint32_t generation = 0;
+    /** The pin's own `byteLength` field, which outlives the allocation. */
+    double byte_length = 0;
     [[nodiscard]] bool operator==(const StorageBufferHandle& other) const {
         return value == other.value && generation == other.generation &&
                !engine.owner_before(other.engine) && !other.engine.owner_before(engine);
@@ -8323,13 +8325,14 @@ template <typename Data>
 /** Stores a storage buffer in a disposed slot (at the next generation) or appends one. */
 [[nodiscard]] inline StorageBufferHandle
 store_storage_buffer_record(Engine& engine, Engine::StorageBufferRecord record) {
+    const double byte_length = record.byte_length;
     const auto slot = detail::allocate_generational_slot(
         engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
         "Native storage buffer handle space exhausted.",
         [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
             next.version = existing.version + 1;
         });
-    return StorageBufferHandle{slot.index, {}, slot.generation};
+    return StorageBufferHandle{slot.index, {}, slot.generation, byte_length};
 }
 
 /** The record `handle` names; a disposed one once its slot holds a later buffer. */
@@ -8356,6 +8359,7 @@ template <typename Data>
     if (byte_length != 0) {
         std::memcpy(record.bytes.data(), bytes.data(), byte_length);
     }
+    record.byte_length = static_cast<double>(byte_length);
     record.label = std::move(label);
     return store_storage_buffer_record(engine, std::move(record));
 }

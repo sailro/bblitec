@@ -19185,6 +19185,32 @@ window.addEventListener("keydown", (event: KeyboardEvent) => {
     );
 });
 
+test("a storage buffer's handle keeps its byteLength past its disposal", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createStorageBuffer, disposeStorageBuffer, type StorageBuffer } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    const held: StorageBuffer[] = [createStorageBuffer(engine, new Float32Array(4), { label: "first" })];
+    disposeStorageBuffer(held[0]!);
+    held.push(createStorageBuffer(engine, new Float32Array(16), { label: "second" }));
+    canvas.dataset.lengths = held.map((buffer) => buffer.byteLength).join();
+    canvas.dataset.first = String(held[0]!.byteLength);
+}
+main().catch(console.error);`,
+        { fileName: "storage-length.ts" },
+    );
+    assert.match(cpp, /\.byte_length\b/);
+    buildIrNative(
+        t,
+        "ir-engine-native/storage-length",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
+    );
+});
+
 test("reaches the compute family, each resource the kind its types prove, through wrappers' call sites", (t) => {
     const { cpp, manifest } = compileIrSource(COMPUTE_PROGRAM("samples"), {
         fileName: "compute.ts",
