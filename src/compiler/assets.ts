@@ -15,7 +15,7 @@ import {
     type DeploymentOptions,
 } from "./deployment.js";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { findRepositoryRoot, readUpstreamPin } from "../upstream-source.js";
 import { enclosingRepositoryRoot } from "../repository-root.js";
@@ -28,7 +28,7 @@ import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { imageCodecForFileName } from "../image-codec-manifest.js";
-import { listDirectoryFiles } from "./static-fetch.js";
+import { listFiles } from "../tooling/records.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
@@ -540,6 +540,13 @@ export function resolveBundledAsset(
 /** Asset family predicates for explicit whole-directory public mirroring (`--mirror-public-dir`). */
 export type PublicMirrorAssetKind =
     "texture" | "ktx2" | "gltf" | "env" | "fetch";
+
+/** Every file under `directory`, sorted; a missing directory throws. */
+export function listDirectoryFiles(directory: string): string[] {
+    if (!statSync(directory).isDirectory())
+        throw new Error(`${directory} is not a directory.`);
+    return listFiles(directory);
+}
 
 /** One lazy directory snapshot per reach, filtered by the loader predicates. */
 export function createPublicMirror(

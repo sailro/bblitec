@@ -4,13 +4,16 @@ import { statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
-import { canonicalLocalAssetSource, resolveBundledAsset } from "./assets.js";
+import {
+    canonicalLocalAssetSource,
+    listDirectoryFiles,
+    resolveBundledAsset,
+} from "./assets.js";
 import {
     deploymentAssetSource,
     deploymentUrl,
     packagedResponseUrl,
 } from "./deployment.js";
-import { listFiles } from "../tooling/records.js";
 
 export interface StaticFetchContext extends Pick<
     ReachServices,
@@ -231,11 +234,4 @@ export function packagedAssetTableCpp(
     return `std::array<std::pair<std::string_view, std::string_view>, ${entries.length}>{{${entries
         .map(({ key, output }) => `{${cppString(key)}, ${cppString(output)}}`)
         .join(", ")}}}`;
-}
-
-/** Every file under `directory`, sorted; a missing directory throws. */
-export function listDirectoryFiles(directory: string): string[] {
-    if (!statSync(directory).isDirectory())
-        throw new Error(`${directory} is not a directory.`);
-    return listFiles(directory);
 }
