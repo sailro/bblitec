@@ -4,7 +4,7 @@ import { isStaticMember } from "../compiler/class-members.js";
 import { pinnedMatrix } from "../compiler/data-types.js";
 import {
     CONTAINER_METHOD_FACTS,
-    LIBRARY_CALL_FACTS,
+    keepsNothing,
 } from "../compiler/library-call-facts.js";
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
@@ -568,24 +568,6 @@ function lenientNumberReads(
 /** The name of a document's members at an index (`documentMember`), which no property has. */
 const DOCUMENT_ITEMS = "[]";
 
-/** Library operations outside the containers' that neither keep, call nor change what they are given. */
-const KEEPING_NOTHING_CALLS: ReadonlySet<string> = new Set([
-    "console.debug",
-    "console.error",
-    "console.info",
-    "console.log",
-    "console.warn",
-]);
-/** Whether a library operation neither keeps, calls nor changes what it is given. */
-const keepsNothing = (name: string): boolean => {
-    const facts = LIBRARY_CALL_FACTS.get(name);
-    const method = CONTAINER_METHOD_FACTS.get(name);
-    return (
-        KEEPING_NOTHING_CALLS.has(name) ||
-        (method?.computed === true && !method.calls) ||
-        (facts?.arguments === "reads" && facts.result === "computed")
-    );
-};
 /**
  * Library operations and constructors that may change the objects they are
  * given or give them back (`Object.defineProperty`, `event.detail`): any

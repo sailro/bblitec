@@ -1,4 +1,8 @@
 import ts from "typescript";
+import {
+    CONTAINER_METHOD_FACTS,
+    keepsNothing,
+} from "../compiler/library-call-facts.js";
 import { site } from "./site.js";
 import {
     arrayElementType,
@@ -1454,16 +1458,19 @@ export function analyzeNativeAllocations(
     const openMethods = new Set<string>();
     const openLayouts = new Set<IrLayout>();
     const trackedExprs = new Set<IrExpression>();
-    /** The intrinsics that store their arguments in their receiver, and the container it must be. */
-    const containerStores = new Map<string, (held: Allocation) => boolean>([
-        ["Array.prototype.push", isArraySite],
-        ["Array.prototype.unshift", isArraySite],
-        ["Map.prototype.set", isMapSite],
-        ["WeakMap.prototype.set", isMapSite],
-        ["Set.prototype.add", isSetSite],
-    ]);
-    const trackedIntrinsicReceivers = new Set([
-        ...containerStores.keys(),
+    /** The container an intrinsic that stores its arguments in its receiver stores them in. */
+    const containerStore = (
+        name: string,
+    ): ((held: Allocation) => boolean) | undefined =>
+        CONTAINER_METHOD_FACTS.get(name)?.receiver !== "stores"
+            ? undefined
+            : name.startsWith("Array.")
+              ? isArraySite
+              : name.includes("Map.")
+                ? isMapSite
+                : isSetSite;
+    /** The other intrinsics the flow follows through a tracked receiver. */
+    const trackedIntrinsicReceivers: ReadonlySet<string> = new Set([
         ...TRACKED_ELEMENT_CALLBACKS,
         "Array.prototype.pop",
         "Array.prototype.shift",
@@ -1699,7 +1706,8 @@ export function analyzeNativeAllocations(
                             }
                         } else if (
                             callee.kind === "intrinsic" &&
-                            trackedIntrinsicReceivers.has(callee.name) &&
+                            (containerStore(callee.name) !== undefined ||
+                                trackedIntrinsicReceivers.has(callee.name)) &&
                             !value.optional &&
                             value.arguments.every((a) => !a.spread)
                         ) {
@@ -1710,7 +1718,7 @@ export function analyzeNativeAllocations(
                                 !untracked(recv) &&
                                 recvHeld.length > 0;
                             const name = callee.name;
-                            const store = containerStores.get(name);
+                            const store = containerStore(name);
                             if (store) {
                                 if (recvTracked && recvHeld.every(store)) {
                                     markTracked(recv);
@@ -2079,20 +2087,9 @@ export function analyzeNativeAllocations(
     // called directly or through closed-set method dispatch), even when their
     // closure value is boxed in a table/namespace object inspected by
     // non-invoking operations (e.g. `Object.entries(ns).filter(...typeof v === "number")`).
-    // Pure intrinsics returning primitives (or `Object.freeze` / `Array.of`
-    // whose full flow is unconditional in `storage-flow.ts`).
-    const NON_INVOKING_PRIMITIVE_INTRINSICS: ReadonlySet<string> = new Set([
-        "Object.keys",
-        "Object.freeze",
-        "String",
-        "Boolean",
-        "Array.isArray",
-        "Array.of",
-        "Array.prototype.join",
-        "Array.prototype.includes",
-        "Array.prototype.indexOf",
-        "Array.prototype.lastIndexOf",
-    ]);
+    /** Operations that invoke nothing, or whose whole flow `storage-flow.ts` follows unconditionally. */
+    const invokesNothing = (name: string): boolean =>
+        keepsNothing(name) || name === "Object.freeze" || name === "Array.of";
     // Non-mutating array intrinsics whose output flow in `storage-flow.ts`
     // depends on the receiver being a tracked `ArraySite` or `EntriesArraySite`.
     const TRACKED_ARRAY_INTRINSICS: ReadonlySet<string> = new Set([
@@ -2312,11 +2309,7 @@ export function analyzeNativeAllocations(
                             !value.optional &&
                             value.arguments.every((a) => !a.spread)
                         ) {
-                            if (
-                                NON_INVOKING_PRIMITIVE_INTRINSICS.has(
-                                    callee.name,
-                                )
-                            ) {
+                            if (invokesNothing(callee.name)) {
                                 markInvTracked(callee.receiver);
                                 for (const arg of value.arguments)
                                     markInvTracked(arg.value);

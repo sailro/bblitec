@@ -50,6 +50,11 @@ export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
         ["Atomics.xor", writesFirst],
         ["BigInt", reads("holds")],
         ["Boolean", converts],
+        ["console.debug", reads("computed")],
+        ["console.error", reads("computed")],
+        ["console.info", reads("computed")],
+        ["console.log", reads("computed")],
+        ["console.warn", reads("computed")],
         ["JSON.parse", { result: "computed" }],
         ["JSON.stringify", reads("computed")],
         ["Number", converts],
@@ -131,7 +136,7 @@ const CONTAINER_REMOVAL: ContainerMethodFacts = {
 /**
  * The methods of the library's containers, by the intrinsic's name: the one
  * table for which of them change an array's slots, store what they are given
- * or keep nothing of it (ir/storage-flow.ts, ir/case-split.ts).
+ * or keep nothing of it (`keepsNothing`).
  */
 export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
     new Map<string, ContainerMethodFacts>([
@@ -198,6 +203,16 @@ export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
         ["WeakSet.prototype.delete", CONTAINER_REMOVAL],
         ["WeakSet.prototype.has", CONTAINER_TEST],
     ]);
+
+/** Whether a library operation neither keeps, calls nor changes what it is given. */
+export function keepsNothing(name: string): boolean {
+    const facts = LIBRARY_CALL_FACTS.get(name);
+    const method = CONTAINER_METHOD_FACTS.get(name);
+    return (
+        (method?.computed === true && !method.calls) ||
+        (facts?.arguments === "reads" && facts.result === "computed")
+    );
+}
 
 /**
  * Library methods whose result holds an argument: a new array or
