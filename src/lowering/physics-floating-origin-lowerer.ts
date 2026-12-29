@@ -220,6 +220,17 @@ export function bodyMembers(
     ];
 }
 
+/** The members of a pinned `as const` enum, each the number it is. */
+export function physicsEnumBindings(
+    type: string,
+    members: Iterable<readonly [member: string, value: number]>,
+): [string, PinnedBinding][] {
+    return Array.from(members, ([member, value]) => [
+        `${type}.${member}`,
+        { ...scalar(`${value}.0`), staticNumber: value },
+    ]);
+}
+
 /**
  * The pin's `as const` motion and prestep types, compared as the numbers
  * they are; the native enumerators carry the same values.
@@ -233,12 +244,7 @@ export function physicsTypeBindings(
             ["PhysicsMotionType", motionTypes],
             ["PhysicsPrestepType", prestepTypes],
         ] as const
-    ).flatMap(([type, members]) =>
-        [...members].map(([member, value]): [string, PinnedBinding] => [
-            `${type}.${member}`,
-            { ...scalar(`${value}.0`), staticNumber: value },
-        ]),
-    );
+    ).flatMap(([type, members]) => physicsEnumBindings(type, members));
 }
 
 /** A `pal::PhysicsTransform` binding and its `[0]`/`[1]` lanes. */
