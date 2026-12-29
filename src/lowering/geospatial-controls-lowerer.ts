@@ -13,6 +13,7 @@ import { pinnedHeader } from "./pinned-header.js";
 import {
     type CallAdapter,
     type MemberSpec,
+    ownRecord,
     PinnedRecordModel,
     type RecordSpec,
 } from "./pinned-record-lowerer.js";
@@ -109,42 +110,36 @@ const RECORDS: readonly RecordSpec[] = [
         ["radiusMin", field(number, "radius_min")],
         ["radiusMax", field(number, "radius_max")],
     ]),
-    {
-        pinned: ["GeospatialCamera"],
-        cpp: `${GLUE}::Camera`,
-        reference: false,
-        native: true,
-        members: members([
-            ["center", cameraVector("center")],
-            ["position", cameraVector("position")],
-            ["_lookAt", cameraVector("look_at")],
-            ["yaw", cameraScalar("yaw")],
-            ["pitch", cameraScalar("pitch")],
-            ["radius", cameraScalar("radius")],
-            [
-                "limits",
-                reads(
-                    record("GeospatialLimits"),
-                    (owner) => `${owner}.record().limits`,
-                ),
-            ],
-            [
-                "_setOrientation",
-                spelled(
-                    fn([number, number, number, record("Vec3")], none),
-                    (owner, [yaw, pitch, radius, center]) =>
-                        `upstream::geospatial_apply_orientation(${owner}.record(), ${yaw}, ${pitch}, ${radius}, *${center})`,
-                ),
-            ],
-            [
-                "_cancelFly",
-                reads(
-                    optional(fn([], none)),
-                    (owner) => `${owner}.record().cancel_fly`,
-                ),
-            ],
-        ]),
-    },
+    descriptor("GeospatialCamera", `${GLUE}::Camera`, [
+        ["center", cameraVector("center")],
+        ["position", cameraVector("position")],
+        ["_lookAt", cameraVector("look_at")],
+        ["yaw", cameraScalar("yaw")],
+        ["pitch", cameraScalar("pitch")],
+        ["radius", cameraScalar("radius")],
+        [
+            "limits",
+            reads(
+                record("GeospatialLimits"),
+                (owner) => `${owner}.record().limits`,
+            ),
+        ],
+        [
+            "_setOrientation",
+            spelled(
+                fn([number, number, number, record("Vec3")], none),
+                (owner, [yaw, pitch, radius, center]) =>
+                    `upstream::geospatial_apply_orientation(${owner}.record(), ${yaw}, ${pitch}, ${radius}, *${center})`,
+            ),
+        ],
+        [
+            "_cancelFly",
+            reads(
+                optional(fn([], none)),
+                (owner) => `${owner}.record().cancel_fly`,
+            ),
+        ],
+    ]),
     nativeObject(["SceneContext"], `${GLUE}::Scene`, [
         [
             "_beforeRender",
@@ -277,17 +272,9 @@ const RECORDS: readonly RecordSpec[] = [
         ["clientX", field(number, "client_x")],
         ["clientY", field(number, "client_y")],
     ]),
-    { pinned: ["PickResult"], cpp: "GeospatialPickResult", reference: false },
-    {
-        pinned: ["GeospatialControlOptions"],
-        cpp: "GeospatialControlOptions",
-        reference: false,
-    },
-    {
-        pinned: ["GeospatialFlyOptions"],
-        cpp: "GeospatialFlyOptions",
-        reference: false,
-    },
+    ownRecord("PickResult", false, { cpp: "GeospatialPickResult" }),
+    ownRecord("GeospatialControlOptions", false),
+    ownRecord("GeospatialFlyOptions", false),
     descriptor("Ray", "PickRay", [
         ["origin", rayLanes("origin")],
         ["direction", rayLanes("direction")],

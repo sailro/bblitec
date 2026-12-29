@@ -12,6 +12,7 @@ import { sprite2DLayerDefaults } from "./pinned-factory-defaults.js";
 import {
     type CallAdapter,
     type MemberSpec,
+    ownRecord,
     PinnedRecordModel,
     type RecordSpec,
 } from "./pinned-record-lowerer.js";
@@ -146,15 +147,11 @@ const VIEW: readonly [string, MemberSpec] = [
 ];
 
 const OPTIONS: readonly RecordSpec[] = [
+    ownRecord("GridAtlasOptions", false, { cpp: "BridgeAtlasOptions" }),
     {
-        pinned: ["GridAtlasOptions"],
-        cpp: "BridgeAtlasOptions",
-        reference: false,
-    },
-    {
-        pinned: ["Sprite2DLayerOptions"],
-        cpp: "BridgeLayerOptions",
-        reference: false,
+        ...ownRecord("Sprite2DLayerOptions", false, {
+            cpp: "BridgeLayerOptions",
+        }),
         members: new Map([
             ["blendMode", field(recordOf("SpriteBlendDescriptor"))],
             VIEW,
@@ -165,20 +162,14 @@ const OPTIONS: readonly RecordSpec[] = [
         ]),
     },
     {
-        pinned: ["BridgeLayerPresentation"],
+        ...ownRecord("BridgeLayerPresentation", false),
         typeOf: `${BRIDGE_MODULE}#ParticleSprite2DBridgeOptions.layer`,
-        cpp: "BridgeLayerPresentation",
-        reference: false,
         members: new Map([VIEW]),
     },
-    {
-        pinned: [
-            "RegisterNodeParticleSet2DOptions",
-            "ParticleSprite2DBridgeOptions",
-        ],
+    ownRecord("RegisterNodeParticleSet2DOptions", false, {
         cpp: "BridgeRegistrationOptions",
-        reference: false,
-    },
+        views: ["ParticleSprite2DBridgeOptions"],
+    }),
 ];
 
 const UNDISPOSED = new Map([
@@ -188,29 +179,14 @@ const UNDISPOSED = new Map([
     ],
 ]);
 
-const BRIDGE: RecordSpec = {
-    pinned: ["ParticleSprite2DBridge"],
-    cpp: "ParticleSprite2DBridge",
-    reference: true,
-};
+const BRIDGE = ownRecord("ParticleSprite2DBridge", true);
 const PLAIN_RECORDS: readonly RecordSpec[] = [
-    {
-        pinned: ["NodeParticleSet2DBinding"],
-        cpp: "NodeParticleSet2DBinding",
-        reference: true,
-        omit: UNDISPOSED,
-    },
+    { ...ownRecord("NodeParticleSet2DBinding", true), omit: UNDISPOSED },
 ];
 const EXACT_RECORDS: readonly RecordSpec[] = [
+    ownRecord("ParticleSprite2DBlendModesBridge", true),
     {
-        pinned: ["ParticleSprite2DBlendModesBridge"],
-        cpp: "ParticleSprite2DBlendModesBridge",
-        reference: true,
-    },
-    {
-        pinned: ["NodeParticleSet2DBlendModesBinding"],
-        cpp: "NodeParticleSet2DBlendModesBinding",
-        reference: true,
+        ...ownRecord("NodeParticleSet2DBlendModesBinding", true),
         omit: UNDISPOSED,
     },
 ];

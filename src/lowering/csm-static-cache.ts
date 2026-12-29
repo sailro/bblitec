@@ -8,12 +8,14 @@ import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
 import {
     type CallAdapter,
     type MemberSpec,
+    ownRecord,
     PinnedRecordModel,
     type RecordSchema,
     type RecordSpec,
 } from "./pinned-record-lowerer.js";
 import {
     arrayOf,
+    descriptor,
     functionOf,
     matrixValues,
     members,
@@ -69,31 +71,17 @@ const gateRecords: readonly RecordSpec[] = [
             ],
         ]),
     },
-    {
-        pinned: ["CsmRefitThinView"],
-        cpp: "CsmRefitThinView",
-        reference: false,
-        native: true,
-        members: members([
-            [
-                "_version",
-                reads(recordScalars.number, (owner) => `${owner}.version`),
-            ],
-        ]),
-    },
-    {
-        pinned: ["CsmRefitGateOptions"],
-        cpp: "CsmRefitGateOptions",
-        reference: false,
-    },
-    { pinned: ["CsmRefitDecision"], cpp: "CsmRefitDecision", reference: false },
-    { pinned: ["CasterSlot"], cpp: "CsmCasterSlot", reference: true },
-    { pinned: ["CsmRefitGate"], cpp: "CsmRefitGate", reference: true },
-    {
-        pinned: ["CsmStaticRefitScheduler"],
-        cpp: "CsmStaticRefitScheduler",
-        reference: true,
-    },
+    descriptor("CsmRefitThinView", "CsmRefitThinView", [
+        [
+            "_version",
+            reads(recordScalars.number, (owner) => `${owner}.version`),
+        ],
+    ]),
+    ownRecord("CsmRefitGateOptions", false),
+    ownRecord("CsmRefitDecision", false),
+    ownRecord("CasterSlot", true, { cpp: "CsmCasterSlot" }),
+    ownRecord("CsmRefitGate", true),
+    ownRecord("CsmStaticRefitScheduler", true),
 ];
 
 const { number, boolean, void: none } = recordScalars;
@@ -284,50 +272,31 @@ const frameRecords = (gate: GateShape): readonly RecordSpec[] => [
             ),
         ],
     ]),
-    {
-        pinned: ["RenderTask"],
-        cpp: "CsmCascadeTask",
-        reference: false,
-        native: true,
-        members: members([
-            [
-                "execute",
-                spelled(
-                    functionOf([], number),
-                    (owner) => `${owner}.execute()`,
-                ),
-            ],
-            // A cascade's pass lists its casters by mesh: what it draws is
-            // resolved from them, so none is ever left pending.
-            [
-                "_renderables",
-                reads(recordOf("CascadeRenderables"), (owner) => owner),
-            ],
-            [
-                "_pendingMeshes",
-                reads(
-                    optionalOf(recordOf("CascadePending")),
-                    () => "js::Nullable<CsmNoPendingMeshes>()",
-                ),
-            ],
-        ]),
-    },
-    {
-        pinned: ["CascadeRenderables"],
-        cpp: "CsmCascadeTask",
-        reference: false,
-        native: true,
-        members: members([
-            ["length", reads(number, (owner) => `${owner}.drawn()`)],
-        ]),
-    },
-    {
-        pinned: ["CascadePending"],
-        cpp: "CsmNoPendingMeshes",
-        reference: false,
-        native: true,
-        members: members([["length", reads(number, () => "0.0")]]),
-    },
+    descriptor("RenderTask", "CsmCascadeTask", [
+        [
+            "execute",
+            spelled(functionOf([], number), (owner) => `${owner}.execute()`),
+        ],
+        // A cascade's pass lists its casters by mesh: what it draws is
+        // resolved from them, so none is ever left pending.
+        [
+            "_renderables",
+            reads(recordOf("CascadeRenderables"), (owner) => owner),
+        ],
+        [
+            "_pendingMeshes",
+            reads(
+                optionalOf(recordOf("CascadePending")),
+                () => "js::Nullable<CsmNoPendingMeshes>()",
+            ),
+        ],
+    ]),
+    descriptor("CascadeRenderables", "CsmCascadeTask", [
+        ["length", reads(number, (owner) => `${owner}.drawn()`)],
+    ]),
+    descriptor("CascadePending", "CsmNoPendingMeshes", [
+        ["length", reads(number, () => "0.0")],
+    ]),
     nativeObject(["CsmCascades"], "CsmFittedCascadesRef", []),
 ];
 
@@ -522,18 +491,7 @@ function csmRefitLibrary(context: LoweringContext): {
         model.functionDeclaration(cacheModule, "renderCsmShadowMapCached"),
     ]);
     const records = gateRecords.map((spec) => spec.pinned[0]!);
-    for (const name of records)
-        if (!model.isGenericRecord(name)) model.record(name).members();
-    const emitted = [
-        ...records,
-        ...model.instantiatedRecords(),
-        ...model.literalRecords(),
-    ].filter(
-        (name, index, names) =>
-            names.indexOf(name) === index &&
-            !model.record(name).spec.native &&
-            !model.isGenericRecord(name),
-    );
+    const emitted = model.emittedRecords(records);
     return {
         includes: ["bblite/pinned_records.hpp", ...model.includes],
         source: `namespace bbl {
