@@ -294,6 +294,7 @@ inline std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { ret
 }
 namespace bbl::pal {
 ${cppFunction(readFileSync("native/src/pal_gpu_targets.hpp", "utf8"), "inline std::uint32_t render_target_mip_level_count(")}
+${cppFunction(readFileSync("native/src/pal_gpu_shared.cpp", "utf8"), "bool environment_cube_present(")}
 inline std::vector<std::uint8_t> read_binary_file(const std::string&) { return {}; }
 ${cppFunction(readFileSync("native/src/pal_gpu_shared.cpp", "utf8"), "bool environment_cube_present(")}
 }
