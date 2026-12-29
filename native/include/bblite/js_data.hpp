@@ -5282,9 +5282,12 @@ infinity_at(std::string_view value, std::size_t index) {
     double integer = std::floor(magnitude);
     double fraction = magnitude - integer;
     // Half the distance to the next double: digits below it name no other number.
-    double delta = std::max(
-        std::numeric_limits<double>::denorm_min(),
-        0.5 * (std::nextafter(magnitude, std::numeric_limits<double>::infinity()) - magnitude));
+    double delta =
+        fraction == 0.0
+            ? 1.0
+            : std::max(std::numeric_limits<double>::denorm_min(),
+                       0.5 * (std::nextafter(magnitude, std::numeric_limits<double>::infinity()) -
+                              magnitude));
     std::string fraction_digits;
     while (fraction >= delta) {
         fraction *= radix;
@@ -5305,19 +5308,41 @@ infinity_at(std::string_view value, std::size_t index) {
         }
     }
     // The integer digits come out least significant first; those below a double's precision are 0.
-    std::string result;
-    while (integer / radix >= 9007199254740992.0) {
-        integer /= radix;
-        result += '0';
+    constexpr double exact_integers = 9007199254740992.0;
+    std::string low_digits;
+    if (integer >= exact_integers) {
+        while (integer / radix >= exact_integers) {
+            integer /= radix;
+            low_digits += '0';
+        }
+        while (integer >= exact_integers) {
+            const double remainder = std::fmod(integer, static_cast<double>(radix));
+            low_digits += digits[static_cast<std::size_t>(remainder)];
+            integer = (integer - remainder) / radix;
+        }
+        std::reverse(low_digits.begin(), low_digits.end());
     }
-    do {
-        const double remainder = std::fmod(integer, static_cast<double>(radix));
-        result += digits[static_cast<std::size_t>(remainder)];
-        integer = (integer - remainder) / radix;
-    } while (integer > 0.0);
+    // The sign and the 53 bits left, in the smallest radix.
+    std::array<char, 54> high_digits;
+    std::size_t first = high_digits.size();
+    auto rest = static_cast<std::uint64_t>(integer);
+    const auto base = static_cast<unsigned>(radix);
+    if (std::has_single_bit(base)) {
+        const int width = std::countr_zero(base);
+        do {
+            high_digits[--first] = digits[static_cast<std::size_t>(rest & (base - 1u))];
+            rest >>= width;
+        } while (rest != 0);
+    } else {
+        do {
+            high_digits[--first] = digits[static_cast<std::size_t>(rest % base)];
+            rest /= base;
+        } while (rest != 0);
+    }
     if (value < 0.0)
-        result += '-';
-    std::reverse(result.begin(), result.end());
+        high_digits[--first] = '-';
+    std::string result(high_digits.data() + first, high_digits.size() - first);
+    result += low_digits;
     if (!fraction_digits.empty())
         result += '.' + fraction_digits;
     return result;
@@ -5872,19 +5897,18 @@ template <typename Replacement>
 }
 
 /**
- * The number an integer's digits name. Ten digits are exact in every radix
- * (36^10 < 2^53). Of more, radix 10 and the powers of two round once, to
- * even; another radix is accumulated in parts of 32 bits, whose rounding is
- * the one browsers give.
+ * How many digits name their number as a 64-bit integer that becomes the
+ * right double: 19 fit in radix 10, which rounds once, and 10 are exact in
+ * every radix (36^10 < 2^53).
  */
-[[nodiscard]] inline double digits_value(std::string_view digits, int radix) {
-    if (digits.size() <= 10) {
-        std::uint64_t value = 0;
-        for (const char each : digits)
-            value = value * static_cast<std::uint64_t>(radix) +
-                    static_cast<std::uint64_t>(radix_digit(each));
-        return static_cast<double>(value);
-    }
+[[nodiscard]] constexpr std::size_t integer_digits(int radix) { return radix == 10 ? 19 : 10; }
+
+/**
+ * The number more than `integer_digits` digits name. Radix 10 and the powers
+ * of two round once, to even; another radix is accumulated in parts of 32
+ * bits, whose rounding is the one browsers give.
+ */
+[[nodiscard]] inline double long_digits_value(std::string_view digits, int radix) {
     if (radix == 10)
         return std::strtod(std::string(digits).c_str(), nullptr);
     if (std::has_single_bit(static_cast<unsigned>(radix))) {
@@ -5937,12 +5961,21 @@ template <typename Replacement>
         radix = 16;
     }
     const std::size_t begin = index;
-    while (index < value.size() && radix_digit(value[index]) >= 0 &&
-           radix_digit(value[index]) < radix)
-        ++index;
-    if (index == begin)
+    // Wraps past `integer_digits`, where it is not read.
+    std::uint64_t integer = 0;
+    for (; index < value.size(); ++index) {
+        const int digit = radix_digit(value[index]);
+        if (digit < 0 || digit >= radix)
+            break;
+        integer = integer * static_cast<unsigned>(radix) + static_cast<unsigned>(digit);
+    }
+    const std::size_t count = index - begin;
+    if (count == 0)
         return std::numeric_limits<double>::quiet_NaN();
-    const double parsed = digits_value(std::string_view(value).substr(begin, index - begin), radix);
+    const double parsed =
+        count <= integer_digits(radix)
+            ? static_cast<double>(integer)
+            : long_digits_value(std::string_view(value).substr(begin, count), radix);
     return negative ? -parsed : parsed;
 }
 
