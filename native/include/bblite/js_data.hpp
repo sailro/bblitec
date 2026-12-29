@@ -3,6 +3,7 @@
 #include <bblite/byte_hash.hpp>
 #include <bblite/js_binding.hpp>
 #include <bblite/js_module_namespace.hpp>
+#include <bblite/js_node_pool.hpp>
 #include <bblite/js_callback.hpp>
 #include <bblite/js_error.hpp>
 #include <bblite/js_accessor.hpp>
@@ -2734,7 +2735,7 @@ template <typename T> struct InsertionOrderedSlot {
 
 template <typename T> struct InsertionOrderedStorage {
     using Slot = InsertionOrderedSlot<T>;
-    using Slots = std::list<Slot>;
+    using Slots = std::list<Slot, NodeAllocator<Slot>>;
 
     void sweep_deleted() {
         for (auto entry = entries.begin(); entry != entries.end();) {
@@ -2742,7 +2743,8 @@ template <typename T> struct InsertionOrderedStorage {
         }
     }
 
-    Slots entries;
+    NodePool nodes;
+    Slots entries{NodeAllocator<Slot>(nodes)};
     std::size_t iterator_count = 0;
     gc::Node* allocation = nullptr;
     void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
@@ -2865,10 +2867,10 @@ template <typename T> inline constexpr bool is_tagged_v<Tagged<T>> = true;
 
 /** A number key's hash under SameValueZero: every NaN is one key and -0 is the +0 key. */
 [[nodiscard]] inline std::size_t number_key_hash(double value) noexcept {
-    if (std::isnan(value))
+    if (std::isnan(value)) [[unlikely]]
         value = std::numeric_limits<double>::quiet_NaN();
-    else if (value == 0.0)
-        value = 0.0;
+    else
+        value += 0.0; // -0 + 0 is +0
     return static_cast<std::size_t>(std::bit_cast<std::uint64_t>(value));
 }
 
@@ -3096,7 +3098,7 @@ public:
     /** The cell filed under `tag` whose entry `matches`, or null. */
     template <typename Matches>
     [[nodiscard]] Cell* find(std::uint64_t tag, Matches&& matches) const {
-        if (count_ == 0)
+        if (!cells_)
             return nullptr;
         for (std::size_t index = home(tag);; index = (index + 1) & mask_) {
             Cell& cell = cells_[index];
@@ -3156,15 +3158,19 @@ public:
     /**
      * Empty the index. A map cleared and refilled every frame keeps its
      * cells, as an erased one does, instead of growing them again; only a
-     * table past `kept_capacity` -- a one-off bulk load -- is released.
+     * table past `kept_capacity` -- a one-off bulk load -- is released, which
+     * the result says.
      */
-    void clear() noexcept {
+    bool clear() noexcept {
         if (capacity() > kept_capacity) {
             reset();
-        } else if (count_ > 0) {
+            return true;
+        }
+        if (count_ > 0) {
             std::fill_n(cells_.get(), capacity(), Cell{});
             count_ = 0;
         }
+        return false;
     }
 
     /** Empty the index and release its table storage immediately. */
@@ -3252,10 +3258,12 @@ public:
         return true;
     }
     void clear() {
-        storage_->index.clear();
+        const bool released = storage_->index.clear();
         if constexpr (dense_keys) {
-            if (storage_->dense.slots)
+            if (storage_->dense.slots) {
                 storage_->dense.slots->clear();
+                storage_->dense.held = 0;
+            }
         }
         if (storage_->iterator_count > 0) {
             for (Slot& entry : storage_->entries) {
@@ -3263,6 +3271,8 @@ public:
             }
         } else {
             storage_->entries.clear();
+            if (released)
+                storage_->nodes.trim();
         }
     }
     [[nodiscard]] Iterator begin() {
@@ -3290,14 +3300,18 @@ protected:
     static constexpr bool dense_keys = std::is_same_v<KeyT, double>;
     /**
      * Number keys that are small non-negative integers -- a table keyed by
-     * block, tile or enum id, read like an array -- are also indexed by
-     * their value once the map has served `dense_after` lookups: position k
-     * holds key k's slot, or null, up to the largest such key present. It is
-     * built from the entries when the map turns hot and kept key by key by
-     * insert and erase; until then a map carries only the null pointer.
+     * block, tile or enum id, or by the ids its owner counts up -- are also
+     * indexed by their value, read like an array, once the map has served
+     * `dense_after` lookups: position k holds key k's slot, or null. It holds
+     * every present key below its size, and is at least as long as the
+     * largest one below `dense_limit`; it is longer than that where the keys
+     * it `held` fill half of it. It is built from the entries when the map
+     * turns hot and kept key by key by insert and erase; until then, and once
+     * few of its keys are left, a map carries only the null pointer.
      */
     struct DenseKeys {
         std::unique_ptr<std::vector<Slot*>> slots;
+        std::size_t held = 0;
         std::uint32_t lookups = 0;
     };
     struct NoDenseKeys {};
@@ -3323,12 +3337,15 @@ protected:
         if constexpr (dense_keys) {
             DenseKeys& dense = storage_->dense;
             if (dense.slots) {
+                const auto& slots = *dense.slots;
                 if (const auto position = dense_position(key)) {
-                    const auto& slots = *dense.slots;
-                    return *position < slots.size() ? slots[*position] : nullptr;
+                    if (*position < slots.size())
+                        return slots[*position];
+                    if (*position < dense_limit)
+                        return nullptr;
                 }
-            } else if (++dense.lookups == dense_after) {
-                index_dense_keys();
+            } else if (++dense.lookups == dense_after) [[unlikely]] {
+                return locate_indexing(key);
             }
         }
         return locate(key, tag_of(key));
@@ -3349,8 +3366,10 @@ protected:
         const auto slot = std::prev(storage.entries.end());
         storage.index.insert(tag, slot);
         if constexpr (dense_keys) {
-            if (position)
+            if (position) {
                 (*storage.dense.slots)[*position] = &*slot;
+                ++storage.dense.held;
+            }
         }
     }
 
@@ -3360,8 +3379,8 @@ protected:
 private:
     // Lookups a number-keyed map serves before it indexes its dense keys.
     static constexpr std::uint32_t dense_after = 64;
-    // Number keys below this are dense keys.
-    static constexpr double dense_limit = 256.0;
+    // A map's dense index holds every number key below this.
+    static constexpr std::size_t dense_limit = 256;
 
     [[nodiscard]] typename Index::Cell* find_cell(const KeyT& key, std::uint64_t tag) const {
         return storage_->index.find(tag, [&](const auto& position) {
@@ -3369,10 +3388,13 @@ private:
         });
     }
 
-    /** The dense position of a small non-negative integer number key. */
+    /**
+     * The position a dense index would give a number key: itself, when it is
+     * an integer. A negative one is past every length, and -0 is the +0 key.
+     */
     [[nodiscard]] static std::optional<std::size_t> dense_position(double key) {
-        // SameValueZero: -0 is the +0 key.
-        if (!(key >= 0.0 && key < dense_limit))
+        constexpr double limit = 4294967296.0;
+        if (!(std::fabs(key) < limit))
             return std::nullopt;
         // Signed: one conversion each way, where an unsigned one branches.
         const auto integer = static_cast<std::int64_t>(key);
@@ -3381,19 +3403,67 @@ private:
         return static_cast<std::size_t>(integer);
     }
 
+    /** The lookup that turns the map hot, out of the way of every other one. */
+    [[nodiscard]] BBLITE_NOINLINE Slot* locate_indexing(const KeyT& key) const {
+        index_dense_keys();
+        return locate(key);
+    }
+
     /** Index every dense key the entries hold: the map has turned hot. */
     void index_dense_keys() const {
-        auto slots = std::make_unique<std::vector<Slot*>>();
+        DenseKeys& dense = storage_->dense;
+        dense.slots = std::make_unique<std::vector<Slot*>>();
+        dense.held = 0;
+        const std::size_t limit = std::bit_floor(2 * this->size());
+        if (limit > dense_limit) {
+            file_dense_keys(0, limit);
+            if (2 * dense.held >= limit)
+                return;
+            dense.slots->clear();
+            dense.held = 0;
+        }
+        file_dense_keys(0, dense_limit);
+        if (few_dense_keys())
+            cool_dense_keys();
+    }
+
+    /** Whether the dense index answers too few lookups, or is too empty, to be worth a test of every key. */
+    [[nodiscard]] bool few_dense_keys() const {
+        const DenseKeys& dense = storage_->dense;
+        const std::size_t length = dense.slots->size();
+        return 8 * dense.held < std::max(this->size(), length > dense_limit ? length : 1);
+    }
+
+    /** File the entries whose keys lie in [`from`, `to`) by their value. */
+    void file_dense_keys(std::size_t from, std::size_t to) const {
+        DenseKeys& dense = storage_->dense;
+        auto& slots = *dense.slots;
         for (Slot& slot : storage_->entries) {
             if (!slot.active)
                 continue;
-            if (const auto position = dense_position(*entry_key(slot.value))) {
-                if (*position >= slots->size())
-                    slots->resize(*position + 1);
-                (*slots)[*position] = &slot;
-            }
+            const auto position = dense_position(*entry_key(slot.value));
+            if (!position || *position < from || *position >= to)
+                continue;
+            if (*position >= slots.size())
+                slots.resize(*position + 1);
+            slots[*position] = &slot;
+            ++dense.held;
         }
-        storage_->dense.slots = std::move(slots);
+    }
+
+    /** Too few keys are dense: look again after so many lookups that filing the entries costs each of them little. */
+    void cool_dense_keys() const {
+        DenseKeys& dense = storage_->dense;
+        dense.slots.reset();
+        dense.lookups = dense_after - dense_after * static_cast<std::uint32_t>(this->size() + 1);
+    }
+
+    /** Lengthen the dense index past `dense_limit`, with the keys filed so far by their hash alone. */
+    BBLITE_NOINLINE void extend_dense_keys(std::size_t length) {
+        auto& slots = *storage_->dense.slots;
+        const std::size_t covered = slots.size();
+        slots.resize(length);
+        file_dense_keys(covered, length);
     }
 
     /** Room in the dense index for `key` about to be inserted: its position, if it has one. */
@@ -3403,8 +3473,19 @@ private:
             if (!slots)
                 return std::nullopt;
             const auto position = dense_position(key);
-            if (position && *position >= slots->size())
+            if (!position || *position < slots->size())
+                return position;
+            if (*position < dense_limit) {
                 slots->resize(*position + 1);
+                return position;
+            }
+            const std::size_t most = 2 * (storage_->dense.held + 1);
+            if (*position >= most)
+                return std::nullopt;
+            const std::size_t length = std::bit_ceil(*position + 1);
+            if (length > most)
+                return std::nullopt;
+            extend_dense_keys(length);
             return position;
         } else {
             static_cast<void>(key);
@@ -3415,11 +3496,16 @@ private:
     /** Forget `key`'s dense position once it is erased. */
     void forget_dense_key(const KeyT& key) {
         if constexpr (dense_keys) {
-            auto& slots = storage_->dense.slots;
-            if (!slots)
+            DenseKeys& dense = storage_->dense;
+            if (!dense.slots)
                 return;
-            if (const auto position = dense_position(key); position && *position < slots->size())
-                (*slots)[*position] = nullptr;
+            const auto position = dense_position(key);
+            if (!position || *position >= dense.slots->size())
+                return;
+            (*dense.slots)[*position] = nullptr;
+            --dense.held;
+            if (few_dense_keys())
+                cool_dense_keys();
         } else {
             static_cast<void>(key);
         }
