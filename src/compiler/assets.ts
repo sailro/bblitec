@@ -17,7 +17,7 @@ import {
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { findRepositoryRoot, readUpstreamPin } from "../upstream-source.js";
+import { readUpstreamPin } from "../upstream-source.js";
 import { enclosingRepositoryRoot } from "../repository-root.js";
 import { pinnedLabPublicUrl } from "../pinned-lab-public.js";
 import { pinnedLabPublicAsset } from "../pinned-lab-materializers.js";
@@ -511,10 +511,8 @@ export function resolveBundledAsset(
         entryFileName &&
         deployment.publicUrl === pinnedLabPublicUrl()
     ) {
-        const local = pinnedLabPublicAsset(
-            findRepositoryRoot(dirname(resolve(entryFileName))),
-            urlFilePath(source),
-        );
+        const root = enclosingRepositoryRoot(dirname(resolve(entryFileName)));
+        const local = root && pinnedLabPublicAsset(root, urlFilePath(source));
         if (local) return local;
     }
     if (source.startsWith("/") && entryFileName) {
