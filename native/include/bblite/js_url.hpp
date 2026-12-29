@@ -967,9 +967,11 @@ private:
     }
 }
 
-/** Whether a source is a `data:` URL rather than a location. */
-[[nodiscard]] inline bool is_data_url(std::string_view source) {
-    return source.size() >= 5 && string_lower(std::string(source.substr(0, 5))) == "data:";
+/** What follows the scheme of a `data:` URL; nothing for a location. */
+[[nodiscard]] inline std::optional<std::string_view> data_url_body(std::string_view source) {
+    if (source.size() < 5 || string_lower(std::string(source.substr(0, 5))) != "data:")
+        return std::nullopt;
+    return source.substr(5);
 }
 
 /** A `data:` URL's media type, lowercase and without parameters, and its base64 text. */
@@ -978,18 +980,16 @@ struct Base64DataUrl {
     std::string base64;
 };
 
-/** The parts of a base64 `data:` URL; nothing for another source or another encoding. */
-[[nodiscard]] inline std::optional<Base64DataUrl> parse_base64_data_url(std::string_view source) {
-    if (!is_data_url(source))
-        return std::nullopt;
-    const auto comma = source.find(',');
+/** The parts of a base64 `data:` URL's `data_url_body`; nothing for another encoding. */
+[[nodiscard]] inline std::optional<Base64DataUrl> parse_base64_data_url(std::string_view body) {
+    const auto comma = body.find(',');
     if (comma == std::string_view::npos)
         return std::nullopt;
-    const std::string header = string_lower(std::string(source.substr(5, comma - 5)));
+    const std::string header = string_lower(std::string(body.substr(0, comma)));
     if (!header.ends_with(";base64"))
         return std::nullopt;
     return Base64DataUrl{header.substr(0, header.find(';')),
-                         url_detail::percent_decode(source.substr(comma + 1))};
+                         url_detail::percent_decode(body.substr(comma + 1))};
 }
 
 } // namespace bbl::js

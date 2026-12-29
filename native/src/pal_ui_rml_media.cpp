@@ -71,8 +71,8 @@ struct ImageSourceBytes {
  * asset path, on the realm's thread: the packaged responses are the realm's.
  */
 ImageSourceBytes locate_image_source(const std::string& source) {
-    if (js::is_data_url(source)) {
-        const auto data = js::parse_base64_data_url(source);
+    if (const auto body = js::data_url_body(source)) {
+        const auto data = js::parse_base64_data_url(*body);
         if (!data)
             throw std::runtime_error("A data: image URL that is not base64 is unsupported.");
         return {js::base64_to_bytes(data->base64), {}};

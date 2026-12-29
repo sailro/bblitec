@@ -893,8 +893,8 @@ static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rm
                                     std::vector<Rml::byte>& encoded, Rml::String& extension) {
     encoded.clear();
     extension.clear();
-    if (js::is_data_url(resolved_source)) {
-        const auto data = js::parse_base64_data_url(resolved_source);
+    if (const auto body = js::data_url_body(resolved_source)) {
+        const auto data = js::parse_base64_data_url(*body);
         if (!data)
             return false;
         if (data->type == "image/png")
