@@ -442,9 +442,13 @@ public:
                code.starts_with(page_prefix) || code == device_loss_entry;
     }
 
-    [[nodiscard]] bool has_pending(const Engine& engine) {
-        take_live_lines(engine);
-        return engine.input_replay_next_frame < entries_.size();
+    [[nodiscard]] bool has_pending(const Engine& engine) const {
+        if (engine.input_replay_next_frame < entries_.size())
+            return true;
+        if (!live_)
+            return false;
+        const std::lock_guard lock(live_->mutex);
+        return !live_->lines.empty();
     }
 
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
@@ -452,8 +456,10 @@ public:
         if (OffscreenRun::current())
             return; // The Window owns the input tape.
 #endif
+        if (frame < 0 || frame == last_frame_)
+            return;
         take_live_lines(engine);
-        if (entries_.empty() || frame < 0 || frame == last_frame_)
+        if (entries_.empty())
             return;
         last_frame_ = frame;
         const std::size_t index = engine.input_replay_next_frame;
@@ -489,7 +495,7 @@ private:
         return tape;
     }
 
-    /** Takes the next line once the previous ones have played: a replaced document leaves the rest. */
+    /** Takes the next line to play once the previous ones have: a replaced document leaves the rest. */
     void take_live_lines(const Engine& engine) {
         if (!live_)
             return;

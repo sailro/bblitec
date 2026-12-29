@@ -169,11 +169,17 @@ public:
 
         bool terminated() const noexcept { return terminated_.load(std::memory_order_relaxed); }
 
+        /** Whether the realm closed or was terminated: `post` refuses every later event. */
+        bool closed() const {
+            std::lock_guard lock(mutex_);
+            return closed_ || terminated();
+        }
+
     private:
         friend class EventLoop;
         struct AnimationTick {};
         using QueuedTask = std::variant<Task, std::unique_ptr<ExternalEvent>, AnimationTick>;
-        std::mutex mutex_;
+        mutable std::mutex mutex_;
         std::condition_variable wake_;
         std::deque<QueuedTask> priority_tasks_;
         std::deque<QueuedTask> tasks_;
@@ -689,10 +695,7 @@ private:
     double profile_milliseconds() const {
         return std::chrono::duration<double, std::milli>(Clock::now() - origin_).count();
     }
-    bool closed() const {
-        std::lock_guard lock(inbox_->mutex_);
-        return inbox_->closed_ || inbox_->terminated();
-    }
+    bool closed() const { return inbox_->closed(); }
     /** The fixed clock's time a timer of `delay` set now comes due. */
     double fixed_due(Clock::duration delay) const {
         return fixed_frame_time_ + std::chrono::duration<double, std::milli>(delay).count();

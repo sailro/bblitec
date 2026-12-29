@@ -4018,7 +4018,8 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      monotonic_milliseconds() - started);
                     // A skipped canvas sequence does not consume an input. Advance once
                     // per new sequence presented, or per presentation without a live canvas.
-                    if (!waiting_for_engine)
+                    // A closed realm hears nothing more: the tape waits for the next document.
+                    if (!waiting_for_engine && !services->inbox->closed())
                         input_replay.dispatch(
                             frames.empty() || frozen ? presented : static_cast<long>(engine_frames),
                             window.get(), display);
