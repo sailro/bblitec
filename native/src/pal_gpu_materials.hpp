@@ -489,6 +489,21 @@ inline const upstream::NodeVariantEntry& node_slot_view(std::size_t slot) {
     return upstream::node_variants[node_slot_variant(slot)];
 }
 
+/** What the view of a node draw writes, in either backend's composed stages. */
+template <class Stages>
+void set_node_variant_outputs(Stages& composed, bool shadow_pass, NodeCasterKind caster_kind,
+                              std::size_t geometry_variant) {
+    const bool geometry_view = geometry_variant != no_node_geometry_variant;
+    composed.no_color_output = caster_kind == NodeCasterKind::pcf;
+    // Shadow views force the pin's alpha mode 0, and `ensureGeometryCompile` passes it.
+    composed.opaque_view = shadow_pass || caster_kind != NodeCasterKind::none || geometry_view;
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+    if (geometry_view)
+        composed.color_target_count =
+            upstream::node_geometry_variants[geometry_variant].color_target_count;
+#endif
+}
+
 /**
  * The two stems one slot's modules deploy under.
  *

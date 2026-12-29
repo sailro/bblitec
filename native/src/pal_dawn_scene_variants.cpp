@@ -2030,16 +2030,8 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
             .inputs = variant_attributes(std::span(upstream::node_variant_attributes)
                                              .subspan(view.first_attribute, view.attribute_count),
                                          "node"),
-            .no_color_output = caster_kind == pal::NodeCasterKind::pcf,
-            // Shadow views force the pin's alpha mode 0, and
-            // `ensureGeometryCompile` passes it.
-            .opaque_view = shadow_pass || caster_kind != pal::NodeCasterKind::none || geometry_view,
         };
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-        if (geometry_view)
-            composed.color_target_count =
-                upstream::node_geometry_variants[geometry_variant].color_target_count;
-#endif
+        pal::set_node_variant_outputs(composed, shadow_pass, caster_kind, geometry_variant);
         return composed;
     };
     const auto built = [&]([[maybe_unused]] WGPURenderPipeline result,
