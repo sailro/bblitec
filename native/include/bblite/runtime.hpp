@@ -7167,8 +7167,9 @@ inline void release_render_target_record(Engine& engine, RenderTargetHandle hand
     if (!found || found->swapchain || !render_target_allocated(*found))
         return;
     found->released = true;
-    found->color_view = false;
+    found->built = false;
     found->color_texture = {};
+    found->depth_texture = {};
     ++engine.render_targets_version;
 }
 
@@ -7708,7 +7709,7 @@ published_attachment(Engine& engine, PublishedAttachment& published, std::uint64
 [[nodiscard]] inline js::Nullable<GpuTextureIdentity>
 render_target_attachment(Engine& engine, RenderTargetHandle target, bool depth) {
     auto& record = handle_at(engine.render_targets, target);
-    if (record.retired || !(depth ? record.has_depth : record.has_color))
+    if (!render_target_allocated(record) || !(depth ? record.has_depth : record.has_color))
         return std::nullopt;
     if (record.swapchain)
         return published_attachment(
@@ -9741,7 +9742,8 @@ render_target_extent(const Engine& engine, RenderTargetHandle target);
     const RenderTargetRecord& record = handle_at(engine.render_targets, target);
     if (record.swapchain)
         return static_cast<double>(height ? engine.options.height : engine.options.width);
-    if (record.retired || (record.allocation == TargetAllocation::record && !record.built))
+    if (!render_target_allocated(record) ||
+        (record.allocation == TargetAllocation::record && !record.built))
         return 0.0;
     const auto [columns, rows] = pal::render_target_extent(engine, target);
     return static_cast<double>(height ? rows : columns);
