@@ -121,10 +121,7 @@ ${lowerPinnedFunction(
     ],
     {
         cppName: "compute_thin_cull_local_sphere",
-        returns: {
-            type: "bool",
-            value: (lowerer, expression) => lowerer.expression(expression!),
-        },
+        returns: "bool",
         templateParameters,
         statement: laneAssignment,
         // A caller folds the positions into the box when the geometry is made.

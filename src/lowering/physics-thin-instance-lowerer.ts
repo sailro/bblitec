@@ -5,9 +5,11 @@ import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
+    lowerMat4ComposeWriterCpp,
     lowerPinnedFunction,
     MAT4_BUFFER_ANNOTATION,
     MAT4_INPUT_ANNOTATION,
+    TRS_OPERANDS,
 } from "./pinned-function-lowerer.js";
 import { lowerMat4Determinant3 } from "./pinned-mat4-decompose.js";
 import {
@@ -169,10 +171,7 @@ export function lowerPhysicsThinInstances(
                     },
                 ],
             ]),
-            returns: {
-                type: "double",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
+            returns: "double",
         },
     );
 
@@ -183,10 +182,7 @@ export function lowerPhysicsThinInstances(
         [{ pinned: "largest", cpp: "largest", kind: "number" }],
         {
             cppName: "thin_basis_power_of_two_scale",
-            returns: {
-                type: "double",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
+            returns: "double",
         },
     );
 
@@ -245,10 +241,7 @@ export function lowerPhysicsThinInstances(
                     scalar("std::numeric_limits<double>::epsilon()"),
                 ],
             ]),
-            returns: {
-                type: "bool",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
+            returns: "bool",
         },
     );
 
@@ -280,10 +273,7 @@ export function lowerPhysicsThinInstances(
                     scalar("std::numeric_limits<double>::max()"),
                 ],
             ]),
-            returns: {
-                type: "double",
-                value: (numeric, expr) => numeric.expression(expr!),
-            },
+            returns: "double",
         },
     );
 
@@ -443,64 +433,20 @@ bool thin_write_rigid_rotation(const Source& source, double offset, std::array<d
 ${writeRigidBody}
 }`;
 
-    const numericNames = [
-        "off",
-        "tx",
-        "ty",
-        "tz",
-        "qx",
-        "qy",
-        "qz",
-        "qw",
-        "sx",
-        "sy",
-        "sz",
-    ];
-    const composeWriter = (
-        cppName: string,
-        kind: "mat4" | "mat4F64",
-        cppType: string,
-    ): string =>
-        lowerPinnedFunction(
-            context,
-            "src/math/compose-mat4-into-buffer.ts",
-            "composeMat4IntoBuffer",
-            [
-                {
-                    pinned: "dst",
-                    cpp: "dst",
-                    kind,
-                    annotation: MAT4_BUFFER_ANNOTATION,
-                    cppType,
-                    mutableRecord: true,
-                },
-                ...numericNames.map((pinned) => ({
-                    pinned,
-                    cpp: pinned,
-                    kind: "number" as const,
-                })),
-            ],
-            { cppName, returns: "void" },
-        );
-    const compose = composeWriter(
-        "thin_compose_matrix",
-        "mat4",
-        "std::vector<float>",
-    );
-    const composeDouble = composeWriter(
-        "thin_compose_matrix_f64",
-        "mat4F64",
-        "std::vector<double>",
-    );
+    const compose = lowerMat4ComposeWriterCpp(context, {
+        cppName: "thin_compose_matrix",
+        container: "std::vector<float>",
+    });
+    const composeDouble = lowerMat4ComposeWriterCpp(context, {
+        cppName: "thin_compose_matrix_f64",
+        kind: "mat4F64",
+        container: "std::vector<double>",
+    });
     const composeValue = lowerPinnedFunction(
         context,
         "src/math/compose-mat4.ts",
         "composeMat4",
-        numericNames.slice(1).map((pinned) => ({
-            pinned,
-            cpp: pinned,
-            kind: "number" as const,
-        })),
+        TRS_OPERANDS,
         {
             cppName: "thin_compose_value",
             returns: { type: "std::vector<float>", value: () => "out" },

@@ -203,16 +203,7 @@ export class TubeLowerer {
             ],
             {
                 cppName: "tube_within_epsilon",
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        expression
-                            ? lowerer.expression(expression)
-                            : this.context.contractError(
-                                  this.context.sourceFile(PATH_MODULE),
-                                  "Expected withinEpsilon to return a test.",
-                              ),
-                },
+                returns: "bool",
                 calls: this.vectorCalls,
             },
         );

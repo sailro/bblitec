@@ -29,6 +29,7 @@ import {
 import {
     vec3MemberBindings,
     lowerPinnedFunction,
+    numberParameters,
     type PinnedFunctionParameter,
     lowerMat4InvertCpp,
     lowerTupleComponents,
@@ -100,11 +101,7 @@ function lowerBuildLightViewMatrix(context: LoweringContext): string {
         context,
         baseModule,
         "buildLightViewMatrix",
-        ["dirX", "dirY", "dirZ", "px", "py", "pz"].map((pinned) => ({
-            pinned,
-            kind: "number" as const,
-            cpp: pinned,
-        })),
+        numberParameters(["dirX", "dirY", "dirZ", "px", "py", "pz"]),
         {
             cppName: "build_light_view_matrix",
             inline: true,
@@ -132,11 +129,7 @@ function lowerShadowLightView(context: LoweringContext): string {
                 cpp: "light",
                 cppType: "LightRecord",
             },
-            ...["offX", "offY", "offZ"].map((pinned) => ({
-                pinned,
-                kind: "number" as const,
-                cpp: pinned,
-            })),
+            ...numberParameters(["offX", "offY", "offZ"]),
         ],
         {
             cppName: "shadow_light_view",

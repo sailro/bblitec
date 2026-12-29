@@ -420,20 +420,7 @@ inline void validate_geometry_velocity_camera(const GeometryTaskOptions& task, c
                 cppName: "try_invert_mat4_to_ref",
                 inline: true,
                 templateParameters: ["typename Matrix"],
-                calls: new Map(),
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        expression
-                            ? lowerer.expression(expression)
-                            : this.context.contractError(
-                                  this.context.functionDeclaration(
-                                      "src/math/invert-mat4-to-ref.ts",
-                                      "tryInvertMat4ToRef",
-                                  ).declaration,
-                                  "Expected tryInvertMat4ToRef to return a boolean.",
-                              ),
-                },
+                returns: "bool",
             },
         );
     }

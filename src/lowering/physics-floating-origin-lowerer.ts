@@ -1189,10 +1189,7 @@ export function floatingOriginFunctionsCpp(
                 { pinned: "z", kind: "number", cpp: "z" },
                 { pinned: "radius", kind: "number", cpp: "radius" },
             ],
-            {
-                type: "bool",
-                value: (lowerer, expression) => lowerer.expression(expression!),
-            },
+            "bool",
             "*world.engine",
         ),
         lower(

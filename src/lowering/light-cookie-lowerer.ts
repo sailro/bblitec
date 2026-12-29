@@ -218,20 +218,7 @@ function unitCoordinate(context: LoweringContext): string {
         [{ pinned: "value", cpp: "value", kind: "number" }],
         {
             cppName: "is_unit_coordinate",
-            returns: {
-                type: "bool",
-                value: (lowerer, expression) =>
-                    lowerer.expression(
-                        expression ??
-                            context.contractError(
-                                context.functionDeclaration(
-                                    modulePath,
-                                    "isUnitCoordinate",
-                                ).declaration,
-                                "Expected a returned coordinate test.",
-                            ),
-                    ),
-            },
+            returns: "bool",
             inline: true,
         },
     );

@@ -446,6 +446,66 @@ export function lowerMat4MultiplyWriterCpp(
     );
 }
 
+/** Scalar parameters whose native names are their pinned ones. */
+export function numberParameters(
+    names: readonly string[],
+): PinnedFunctionParameter[] {
+    return names.map((name) => ({ pinned: name, cpp: name, kind: "number" }));
+}
+
+/** The TRS operands `composeMat4` and its buffer writer take, in order. */
+export const TRS_OPERANDS = numberParameters([
+    "tx",
+    "ty",
+    "tz",
+    "qx",
+    "qy",
+    "qz",
+    "qw",
+    "sx",
+    "sy",
+    "sz",
+]);
+
+/**
+ * The pinned TRS matrix writer, into the storage the caller holds: sixteen
+ * lanes of `kind`'s width, or the `container` that has them at `off`.
+ */
+export function lowerMat4ComposeWriterCpp(
+    context: LoweringContext,
+    options: {
+        cppName: string;
+        inline?: boolean;
+        kind?: "mat4" | "mat4F64";
+        container?: string;
+        offset?: "number" | "index";
+    },
+): string {
+    return lowerPinnedFunction(
+        context,
+        "src/math/compose-mat4-into-buffer.ts",
+        "composeMat4IntoBuffer",
+        [
+            {
+                pinned: "dst",
+                cpp: "dst",
+                kind: options.kind ?? "mat4",
+                annotation: MAT4_BUFFER_ANNOTATION,
+                ...(options.container
+                    ? { cppType: options.container, mutableRecord: true }
+                    : {}),
+            },
+            { pinned: "off", cpp: "off", kind: options.offset ?? "number" },
+            ...TRS_OPERANDS,
+        ],
+        {
+            cppName: options.cppName,
+            returns: "void",
+            inline: options.inline ?? false,
+        },
+    );
+}
+
 /**
  * A function declared INSIDE a pinned function's body, by name.
  *
@@ -537,11 +597,15 @@ export function lowerMat4InvertCpp(
 /**
  * `invertMat4ToRefOrIdentity`, over any 16-element matrix the caller holds
  * (`Matrix`), into an f32 result: one lowering for every translation unit
- * that reaches it.
+ * that reaches it. `fixedInput` takes sixteen f32 lanes instead.
  */
 export function lowerInvertMat4ToRefOrIdentityCpp(
     context: LoweringContext,
-    calls: ReadonlyMap<string, (args: readonly string[]) => string>,
+    options: {
+        calls?: ReadonlyMap<string, (args: readonly string[]) => string>;
+        cppName?: string;
+        fixedInput?: boolean;
+    } = {},
 ): string {
     return lowerPinnedFunction(
         context,
@@ -552,7 +616,7 @@ export function lowerInvertMat4ToRefOrIdentityCpp(
                 pinned: "input",
                 kind: "mat4Const",
                 cpp: "input",
-                cppType: "Matrix",
+                ...(options.fixedInput ? {} : { cppType: "Matrix" }),
             },
             {
                 pinned: "result",
@@ -562,10 +626,12 @@ export function lowerInvertMat4ToRefOrIdentityCpp(
             },
         ],
         {
-            cppName: "mat4_invert_to_ref_or_identity",
+            cppName: options.cppName ?? "mat4_invert_to_ref_or_identity",
             inline: true,
-            templateParameters: ["typename Matrix"],
-            calls,
+            ...(options.fixedInput
+                ? {}
+                : { templateParameters: ["typename Matrix"] }),
+            ...(options.calls ? { calls: options.calls } : {}),
             returns: "void",
         },
     );
@@ -664,8 +730,8 @@ export function lowerPinnedFunction(
     options: {
         cppName: string;
         /**
-         * `void` emits no return contract and `double` wires the value
-         * through unchanged; a `{ type, value }` pair is a caller-owned
+         * `void` emits no return contract, `double` and `bool` wire the
+         * value through unchanged; a `{ type, value }` pair is a caller-owned
          * return — the emitted C++ type, and how a returned expression
          * becomes it (a `new F32([...])` literal, an object literal the
          * caller mirrors as a struct). The lowerer is passed in so the
@@ -674,6 +740,7 @@ export function lowerPinnedFunction(
         returns:
             | "void"
             | "double"
+            | "bool"
             | {
                   type: string;
                   value: (

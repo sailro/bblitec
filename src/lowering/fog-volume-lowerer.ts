@@ -8,13 +8,13 @@ import ts from "typescript";
 import { sameSource } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import {
+    lowerInvertMat4ToRefOrIdentityCpp,
     lowerPinnedFunction,
     type PinnedFunctionParameter,
 } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import type {
     PinnedBinding,
-    PinnedNumericLowerer,
     PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
 
@@ -49,17 +49,6 @@ const VOLUME = record("volume", "FogVolume", "FogVolumeView");
 const CAMERA = record("camera", "Camera", "FogVolumeCamera");
 const GRID = record("grid", "ViewVolumeGrid", "Grid");
 const SPATIAL_ANNOTATION = "ReturnType<typeof createFogVolumeSpatial>";
-
-const boolean = (at: string) => ({
-    type: "bool",
-    value: (
-        lowerer: PinnedNumericLowerer,
-        expression: ts.Expression | undefined,
-    ): string => {
-        if (!expression) throw new Error(`Expected ${at} to return a boolean.`);
-        return lowerer.expression(expression);
-    },
-});
 
 const nullable = (cpp: string, absentCpp: string): PinnedBinding => ({
     ...lanes(cpp),
@@ -247,30 +236,11 @@ function volumeCheck(context: LoweringContext): string {
 
 function spatialWriters(context: LoweringContext): string {
     const state = record("state", SPATIAL_ANNOTATION, "FogVolumeSpatial", true);
-    const matrixParameter = (
-        pinned: string,
-        kind: "mat4Const" | "mat4",
-    ): PinnedFunctionParameter => ({
-        pinned,
-        cpp: pinned,
-        kind,
-        annotation: "Mat4",
-    });
     return [
-        lowerPinnedFunction(
-            context,
-            "src/math/invert-mat4-to-ref-or-identity.ts",
-            "invertMat4ToRefOrIdentity",
-            [
-                matrixParameter("input", "mat4Const"),
-                matrixParameter("result", "mat4"),
-            ],
-            {
-                cppName: "invert_mat4_to_ref_or_identity",
-                returns: "void",
-                inline: true,
-            },
-        ),
+        lowerInvertMat4ToRefOrIdentityCpp(context, {
+            cppName: "invert_mat4_to_ref_or_identity",
+            fixedInput: true,
+        }),
         lowerPinnedFunction(
             context,
             spatialModule,
@@ -316,7 +286,7 @@ function spatialWriters(context: LoweringContext): string {
             ],
             {
                 cppName: "project_fog_volume",
-                returns: boolean("projectFogVolume"),
+                returns: "bool",
                 templateParameters: ["typename Grid"],
                 memberBindings: new Map([
                     ...cameraMembers,

@@ -46,7 +46,7 @@ import { LoweredSource, LoweringContext } from "./context.js";
 import { COMPOSITE_GIZMOS, EDIT_GIZMOS } from "../gizmo-shapes.js";
 import { snakeCase } from "../cpp-literals.js";
 import {
-    MAT4_BUFFER_ANNOTATION,
+    lowerMat4ComposeWriterCpp,
     vec3MemberBindings,
     lowerObjectComponents,
     lowerPinnedFunction,
@@ -121,7 +121,6 @@ function vec4f(lanes: readonly string[]): string {
 }
 
 const MAT4_FROM_QUAT_MODULE = "src/math/create-mat4-from-quat.ts";
-const MAT4_COMPOSE_MODULE = "src/math/compose-mat4-into-buffer.ts";
 
 /**
  * Where a folded sub-gizmo call may be broken across lines. The composite
@@ -3966,31 +3965,7 @@ ${pinnedGizmoBoundsGeometry(this.context)}
 
 using upstream::mat4_multiply_into;
 
-${lowerPinnedFunction(
-    this.context,
-    MAT4_COMPOSE_MODULE,
-    "composeMat4IntoBuffer",
-    [
-        {
-            pinned: "dst",
-            kind: "mat4",
-            annotation: MAT4_BUFFER_ANNOTATION,
-            cpp: "dst",
-        },
-        { pinned: "off", kind: "number", cpp: "off" },
-        { pinned: "tx", kind: "number", cpp: "tx" },
-        { pinned: "ty", kind: "number", cpp: "ty" },
-        { pinned: "tz", kind: "number", cpp: "tz" },
-        { pinned: "qx", kind: "number", cpp: "qx" },
-        { pinned: "qy", kind: "number", cpp: "qy" },
-        { pinned: "qz", kind: "number", cpp: "qz" },
-        { pinned: "qw", kind: "number", cpp: "qw" },
-        { pinned: "sx", kind: "number", cpp: "sx" },
-        { pinned: "sy", kind: "number", cpp: "sy" },
-        { pinned: "sz", kind: "number", cpp: "sz" },
-    ],
-    { cppName: "mat4_compose_into", returns: "void" },
-)}
+${lowerMat4ComposeWriterCpp(this.context, { cppName: "mat4_compose_into" })}
 
 ${fromQuat}
 

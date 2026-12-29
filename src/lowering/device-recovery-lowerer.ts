@@ -799,19 +799,7 @@ function forcedLossCpp(context: LoweringContext): string {
         ],
         {
             cppName: "mark_next_device_loss_for_recovery",
-            returns: {
-                type: "bool",
-                value: (lowerer, expression) =>
-                    expression
-                        ? lowerer.expression(expression)
-                        : context.contractError(
-                              context.functionDeclaration(
-                                  recoveryModule,
-                                  "markNextDeviceLossForRecovery",
-                              ).declaration,
-                              "Expected markNextDeviceLossForRecovery to return its answer.",
-                          ),
-            },
+            returns: "bool",
             ...coordinatorScope(context, {
                 bindings: [
                     // `engine._deviceLostRecovery`, absent until the first

@@ -568,7 +568,9 @@ function lowerCsmMatrixHelpers(context: LoweringContext): string {
                 returns: "void",
             },
         ),
-        lowerInvertMat4ToRefOrIdentityCpp(context, numericScope().calls),
+        lowerInvertMat4ToRefOrIdentityCpp(context, {
+            calls: numericScope().calls,
+        }),
         lowerPinnedFunction(
             context,
             modulePath,
