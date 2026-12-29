@@ -3564,6 +3564,7 @@ main().catch(console.error);
     );
     for (const feature of ["platform:workers", "platform:window", "ui:rml"])
         assert.ok(manifest.features.includes(feature), feature);
+    assert.equal(manifest.canvasReadyGate, true);
     const lines = cpp.split("\n").map((line) => line.trim());
     // The window's primary canvas exists before the program runs, and its
     // readiness gates the capture.
