@@ -4,6 +4,8 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import type { Feature } from "../src/compiler/types.js";
 import type { JsonObject } from "../src/json-fields.js";
+import { gpuMapModeConstants } from "../src/lowering/gpu-schema.js";
+import { webgpuFlagNamespaces } from "../src/webgpu-flags.js";
 import { readGlbFixture } from "./glb-fixture.js";
 import {
     optionalNativeFixtureTools,
@@ -193,28 +195,16 @@ function memoryDevice(): object {
     };
 }
 
-function flags(names: readonly string[]): Record<string, number> {
-    return Object.fromEntries(names.map((name, index) => [name, 1 << index]));
-}
-
 /** The pinned exporter's file for a scene. */
 async function pinnedExport(
     definition: SceneDefinition,
 ): Promise<{ glb: Uint8Array; warnings: string[] }> {
     Object.assign(globalThis, {
-        GPUBufferUsage: flags(
-            "MAP_READ MAP_WRITE COPY_SRC COPY_DST INDEX VERTEX UNIFORM STORAGE INDIRECT QUERY_RESOLVE".split(
-                " ",
-            ),
-        ),
-        GPUTextureUsage: flags(
-            "COPY_SRC COPY_DST TEXTURE_BINDING STORAGE_BINDING RENDER_ATTACHMENT".split(
-                " ",
-            ),
-        ),
-        GPUShaderStage: flags(["VERTEX", "FRAGMENT", "COMPUTE"]),
-        GPUMapMode: flags(["READ", "WRITE"]),
-        GPUColorWrite: { ALL: 15 },
+        ...webgpuFlagNamespaces,
+        GPUMapMode: {
+            READ: gpuMapModeConstants.get("GPUMapMode.READ"),
+            WRITE: gpuMapModeConstants.get("GPUMapMode.WRITE"),
+        },
     });
     const lite = await import("@babylonjs/lite");
     const engine = lite.createNullEngine();
@@ -471,13 +461,12 @@ function assertSame(actual: JsonValue, expected: JsonValue, at: string): void {
 
 type Native = { glb: number[]; error?: never } | { error: string };
 
-let nativeRuns: string | undefined;
 function nativeExport(scenes: readonly SceneDefinition[]): Native[] {
     const directory = resolve("artifacts", "gltf-exporter");
     mkdirSync(directory, { recursive: true });
     const path = join(directory, `${scenes.length}.json`);
     writeFileSync(path, JSON.stringify(scenes));
-    nativeRuns = runNativeFixture(tools!, "gltf-exporter-check", {
+    return runNativeFixture(tools!, "gltf-exporter-check", {
         upstream: {
             features,
             sources: [
@@ -499,8 +488,7 @@ function nativeExport(scenes: readonly SceneDefinition[]): Native[] {
         sources: ["native/src/pal_image.cpp"],
         libraries: ["SDL3.lib", "SDL3_image.lib"],
         args: [path],
-    });
-    return nativeRuns
+    })
         .trim()
         .split(/\r?\n/)
         .map((line) => JSON.parse(line) as Native);

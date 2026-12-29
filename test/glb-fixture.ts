@@ -39,6 +39,22 @@ export function buildGlb(
     return glb;
 }
 
+/** The parts end to end as one buffer 0, and the view of each. */
+export function binaryLayout(parts: readonly Uint8Array[]): {
+    binary: Buffer;
+    bufferViews: { buffer: 0; byteOffset: number; byteLength: number }[];
+} {
+    let end = 0;
+    return {
+        binary: Buffer.concat(parts),
+        bufferViews: parts.map(({ byteLength }) => {
+            const byteOffset = end;
+            end += byteLength;
+            return { buffer: 0, byteOffset, byteLength };
+        }),
+    };
+}
+
 /** `buildGlb`, written to `path`. */
 export function writeGlbFixture(
     path: string,

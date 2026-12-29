@@ -5,7 +5,7 @@ import test from "node:test";
 import type { JsonObject } from "../src/json-fields.js";
 import { packageGltfMeshPlan } from "../src/gltf-mesh-plan.js";
 import { doctoredContext } from "./doctored-store.js";
-import { writeGlbFixture } from "./glb-fixture.js";
+import { binaryLayout, writeGlbFixture } from "./glb-fixture.js";
 import { gltfMeshPlan } from "./gltf-mesh-fixture.js";
 import {
     optionalNativeFixtureTools,
@@ -24,22 +24,12 @@ function rig(): { document: JsonObject; bin: DataView } {
             new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]).buffer,
         ),
     ];
-    let offset = 0;
-    const bufferViews = parts.map((part) => {
-        const view = {
-            buffer: 0,
-            byteOffset: offset,
-            byteLength: part.length,
-        };
-        offset += part.length;
-        return view;
-    });
+    const { binary, bufferViews } = binaryLayout(parts);
     const primitive = {
         attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 },
     };
-    const bytes = Buffer.concat(parts);
     return {
-        bin: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        bin: new DataView(binary.buffer, binary.byteOffset, binary.byteLength),
         document: {
             asset: { version: "2.0" },
             scene: 0,
@@ -65,7 +55,7 @@ function rig(): { document: JsonObject; bin: DataView } {
                 { bufferView: 2, componentType: 5126, count: 3, type: "VEC4" },
             ],
             bufferViews,
-            buffers: [{ byteLength: offset }],
+            buffers: [{ byteLength: binary.length }],
         },
     };
 }
