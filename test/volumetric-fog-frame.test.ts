@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { LoweringContext } from "../src/lowering/context.js";
+import { sharedPinnedContext } from "../src/lowering/context.js";
 import { fogVolumeHeader } from "../src/lowering/fog-volume-lowerer.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
@@ -278,12 +278,24 @@ const headerBody = (header: string): string =>
     header
         .replace("#pragma once", "")
         .replace(/#include <bblite\/(?:upstream|features)\/.*\n/g, "");
-const fogSource = (projection: Iterable<number> = IDENTITY): string =>
-    `#include <bblite/runtime.hpp>
+/** The pinned and PAL code every fog program holds, as `fogSource` places it. */
+const lowerFogHeaders = () => {
+    const context = sharedPinnedContext();
+    return {
+        transforms: `${headerBody(pinnedMatrixHeader(context))}
+${headerBody(pinnedWorldTransformHeader(context))}`,
+        fog: `${headerBody(new LightLowerer(context).lowerMatrix().source)}
+${headerBody(fogVolumeHeader(context))}
+${headerBody(readFileSync("native/src/pal_gpu_volumetric_fog.hpp", "utf8"))}`,
+    };
+};
+let fogHeaders: ReturnType<typeof lowerFogHeaders> | undefined;
+const fogSource = (projection: Iterable<number> = IDENTITY): string => {
+    fogHeaders ??= lowerFogHeaders();
+    return `#include <bblite/runtime.hpp>
 #include <cstdio>
 #include <span>
-${headerBody(pinnedMatrixHeader(new LoweringContext()))}
-${headerBody(pinnedWorldTransformHeader(new LoweringContext()))}
+${fogHeaders.transforms}
 static double camera_x = 0.0;
 namespace bbl::upstream {
 using Matrix = std::array<float, 16>;
@@ -303,9 +315,7 @@ inline Matrix build_scene_projection(const CameraRecord&, double) {
 }
 inline double effective_aspect_ratio(const CameraRecord&, double width, double height) { return width / height; }
 }
-${headerBody(new LightLowerer(new LoweringContext()).lowerMatrix().source)}
-${headerBody(fogVolumeHeader(new LoweringContext()))}
-${headerBody(readFileSync("native/src/pal_gpu_volumetric_fog.hpp", "utf8"))}
+${fogHeaders.fog}
 using namespace bbl;
 using namespace bbl::pal;
 const char* flag(bool value) { return value ? "1" : "0"; }
@@ -323,6 +333,7 @@ VolumetricFogFramePrep frame(VolumetricFogCpuState& cpu, const VolumetricFogReco
     return prep;
 }
 `;
+};
 const macros = `#define BBLITE_LIGHT_COOKIES 0
 #define BBLITE_SHADOW_RECEIVERS 0
 `;

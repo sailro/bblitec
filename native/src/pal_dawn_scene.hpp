@@ -3870,8 +3870,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                                  WGPUTextureView color_view, WGPUTextureView depth_view,
                                  std::uint32_t width, std::uint32_t height,
                                  std::uint32_t sample_count);
-void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Scene& scene,
-                                     TaskHandle task_handle, const CameraRecord& camera,
+void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, TaskHandle task_handle,
                                      WGPUBuffer scene_ubo, double delta_ms,
                                      WGPUCommandEncoder encoder, WGPUTextureView color_view,
                                      WGPUTextureView depth_view, WGPUTextureFormat depth_format,

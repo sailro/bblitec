@@ -54,12 +54,8 @@ function doubleArray(values: Float64Array): string {
     ).join(",")}}`;
 }
 
-test("whole pinned scene pack matches bytes, optional contributors and getter ordering", async (t) => {
-    const native = optionalNativeFixtureTools(false);
-    if (!native) {
-        t.skip("Native fixture compiler unavailable.");
-        return;
-    }
+/** The pin's scene block packer, and the calls that give a scene its optional contributors. */
+async function pinnedScenePack() {
     const { _packSceneUniforms } = await importPinnedModule<{
         _packSceneUniforms(
             this: void,
@@ -75,6 +71,16 @@ test("whole pinned scene pack matches bytes, optional contributors and getter or
         setClipPlane(this: void, scene: Scene, plane: number[]): void;
         registerEnvSceneUniforms(this: void, scene: Scene): void;
     }>("scene/scene-ubo-extras.js");
+    return { _packSceneUniforms, extras };
+}
+
+test("whole pinned scene pack matches bytes, optional contributors and getter ordering", async (t) => {
+    const native = optionalNativeFixtureTools(false);
+    if (!native) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const { _packSceneUniforms, extras } = await pinnedScenePack();
     const { packMat4IntoF32 } = await importPinnedModule<{
         packMat4IntoF32(
             this: void,
@@ -399,21 +405,7 @@ test("the backends' scene block holds a scene's fog, clip plane and environment 
         t.skip("Native fixture compiler unavailable.");
         return;
     }
-    const { _packSceneUniforms } = await importPinnedModule<{
-        _packSceneUniforms(
-            this: void,
-            data: Float32Array,
-            engine: object,
-            scene: Scene,
-            camera: object,
-            aspect: number,
-        ): void;
-    }>("frame-graph/scene-uniforms-pack.js");
-    const extras = await importPinnedModule<{
-        setFog(this: void, scene: Scene, fog: Fog): void;
-        setClipPlane(this: void, scene: Scene, plane: number[]): void;
-        registerEnvSceneUniforms(this: void, scene: Scene): void;
-    }>("scene/scene-ubo-extras.js");
+    const { _packSceneUniforms, extras } = await pinnedScenePack();
     const matrix = (offset: number): Float32Array =>
         Float32Array.from({ length: 16 }, (_, i) => offset + i / 4);
     const camera = {

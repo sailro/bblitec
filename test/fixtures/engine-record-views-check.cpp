@@ -1,11 +1,7 @@
+#include "no-image-decoder.hpp"
 #include <bblite/ir_engine.hpp>
-#include <bblite/pal_image.hpp>
 #include <cstdio>
 #include <cstdlib>
-
-namespace bbl::pal {
-DecodedImage decode_image(std::span<const std::uint8_t>) { std::abort(); }
-} // namespace bbl::pal
 
 using namespace bbl;
 

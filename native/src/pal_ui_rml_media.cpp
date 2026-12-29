@@ -71,8 +71,8 @@ struct ImageSourceBytes {
  * asset path, on the realm's thread: the packaged responses are the realm's.
  */
 ImageSourceBytes locate_image_source(const std::string& source) {
-    if (js::is_data_url(source)) {
-        const auto data = js::parse_base64_data_url(source);
+    if (const auto body = js::data_url_body(source)) {
+        const auto data = js::parse_base64_data_url(*body);
         if (!data)
             throw std::runtime_error("A data: image URL that is not base64 is unsupported.");
         return {js::base64_to_bytes(data->base64), {}};
@@ -546,14 +546,21 @@ void ui_canvas_clear_rect(Engine& engine, UiElementHandle element, double x, dou
 
 namespace {
 
+/** `shadowColor` while a draw casts a shadow. */
+auto cast_shadow_color(const UiElementRecord::CanvasState& canvas) {
+    const auto color = pal::canvas_color(canvas.drawing.shadow_color);
+    return color.alpha == 0 || canvas.drawing.shadow_blur == 0.0 ? std::nullopt
+                                                                 : std::optional{color};
+}
+
 /**
  * Retains the shadow a shape casts, beneath the draw that follows: its alpha blurred by half
  * `shadowBlur`, whatever the transform, in `shadowColor`.
  */
 void retain_canvas_shadow(UiElementRecord::CanvasState& canvas,
                           const UiElementRecord::CanvasDrawCommand& shape) {
-    const auto color = pal::canvas_color(canvas.drawing.shadow_color);
-    if (color.alpha == 0 || canvas.drawing.shadow_blur == 0.0 || shape.points.empty())
+    const auto color = cast_shadow_color(canvas);
+    if (!color || shape.points.empty())
         return;
     const auto bounds = *pal::canvas_draw_bounds(shape);
     const auto sigma = static_cast<float>(canvas.drawing.shadow_blur * 0.5);
@@ -582,7 +589,7 @@ void retain_canvas_shadow(UiElementRecord::CanvasState& canvas,
     pal::shadow_alpha(alpha, scratch, columns, rows, sigma, true);
     pal::shadow_alpha(alpha, scratch, columns, rows, sigma, false);
     for (std::size_t index = 0; index < alpha.size(); ++index) {
-        const std::array channels{color.red, color.green, color.blue, color.alpha};
+        const std::array channels{color->red, color->green, color->blue, color->alpha};
         for (std::size_t channel = 0; channel < 4; ++channel)
             raster.pixels[index * 4 + channel] =
                 pal::round_u8_clamped(alpha[index] * channels[channel]);
@@ -626,7 +633,13 @@ void ui_canvas_fill_rect(Engine& engine, UiElementHandle element, double x, doub
     const auto color = pal::canvas_color(canvas.drawing.fill_style);
     if (color.alpha == 0)
         return;
-    retain_canvas_shadow(canvas, pal::canvas_rect_draw(canvas.drawing, x, y, width, height));
+    if (!pal::canvas_axis_aligned(canvas.drawing.transform)) {
+        retain_canvas_shape(engine, canvas,
+                            pal::canvas_rect_draw(canvas.drawing, x, y, width, height));
+        return;
+    }
+    if (cast_shadow_color(canvas))
+        retain_canvas_shadow(canvas, pal::canvas_rect_draw(canvas.drawing, x, y, width, height));
     pal::retain_canvas_fill_rect(canvas, x, y, width, height, color.alpha == 255);
     mark_canvas_changed(engine, canvas);
 }
@@ -815,7 +828,7 @@ pal::CanvasImageSource canvas_image_source(Engine& engine, UiElementHandle sourc
 #endif
 }
 
-/** `drawImage(source, ...)` with 2, 4 or 8 numbers, as `pal::retain_canvas_image` takes them. */
+/** `drawImage(source, ...)` with 2, 4 or 8 numbers, as `pal::canvas_image_draw` takes them. */
 template <typename... Numbers>
 void retain_canvas_image(Engine& engine, UiElementHandle destination, UiElementHandle source,
                          Numbers... numbers) {
@@ -823,12 +836,11 @@ void retain_canvas_image(Engine& engine, UiElementHandle destination, UiElementH
     if (!image)
         return;
     auto& canvas = ui_canvas(engine, destination);
-    if (!pal::retain_canvas_image(canvas, image, numbers...))
+    auto draw = pal::canvas_image_draw(canvas.drawing, image, numbers...);
+    if (!draw)
         return;
-    auto draw = std::move(canvas.draws.back());
-    canvas.draws.pop_back();
-    retain_canvas_shadow(canvas, draw);
-    canvas.draws.push_back(std::move(draw));
+    retain_canvas_shadow(canvas, *draw);
+    canvas.draws.push_back(std::move(*draw));
     mark_canvas_changed(engine, canvas);
 }
 

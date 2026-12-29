@@ -147,7 +147,6 @@ struct UiOverlayLayerSummary {
         std::vector<std::uint32_t> draws;
         std::vector<NestedRef> nested_composites;
         std::uint32_t reset_count = 0;
-        bool has_nested = false;
     };
     struct Item {
         bool is_composite = false;
@@ -373,13 +372,10 @@ inline bool ui_overlay_composites_equal(const std::vector<UiRenderVertex>& av,
                                         const UiLayerComposite& a,
                                         const std::vector<UiRenderVertex>& bv,
                                         const std::vector<std::uint32_t>& bi,
-                                        const UiLayerComposite& b,
-                                        bool match_layers = true) noexcept {
-    if (match_layers ? (a.source != b.source || a.destination != b.destination)
-                     : ((a.destination == 0) != (b.destination == 0)))
-        return false;
-    if (a.left != b.left || a.top != b.top || a.width != b.width || a.height != b.height ||
-        a.blend != b.blend || a.index_count != b.index_count || a.filters != b.filters)
+                                        const UiLayerComposite& b) noexcept {
+    if ((a.destination == 0) != (b.destination == 0) || a.left != b.left || a.top != b.top ||
+        a.width != b.width || a.height != b.height || a.blend != b.blend ||
+        a.index_count != b.index_count || a.filters != b.filters)
         return false;
     return ui_indexed_vertices_equal(av, ai, a.first_index, bv, bi, b.first_index, a.index_count);
 }
@@ -503,7 +499,6 @@ build_ui_overlay_layer_summary(std::uint32_t width, std::uint32_t height, std::u
                 sum.layer0_items.push_back({true, op.index});
             } else {
                 auto& dst_layer = sum.layers[comp.destination];
-                dst_layer.has_nested = true;
                 dst_layer.nested_composites.push_back(
                     {op.index, static_cast<std::uint32_t>(dst_layer.draws.size())});
             }
@@ -550,8 +545,7 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(SpriteUiOverlaySnaps
         if (prev_sum.full_comp_hashes[pci] != curr_sum.full_comp_hashes[cci])
             return false;
         if (!ui_overlay_composites_equal(prev.vertices, prev.indices, prev.composites[pci],
-                                         frame.vertices, frame.indices, frame.composites[cci],
-                                         false))
+                                         frame.vertices, frame.indices, frame.composites[cci]))
             return false;
         const auto& p_layer = prev_sum.layers[prev.composites[pci].source];
         const auto& c_layer = curr_sum.layers[frame.composites[cci].source];
@@ -603,41 +597,30 @@ inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(SpriteUiOverlaySnaps
         dirty.add(UiScissorRect{left, top, std::min(fw, box.right + 1) - left,
                                 std::min(fh, box.bottom + 1) - top});
     };
-    const auto mark_prev_changed = [&](std::size_t prev_i) noexcept -> bool {
-        const auto& item = prev_items[prev_i];
+    const auto mark_changed = [&](const auto& item, const UiOverlayFrameMeta& item_meta,
+                                  const UiOverlayLayerSummary& summary,
+                                  const std::vector<UiLayerComposite>& composites) noexcept {
         if (!item.is_composite) {
-            if (!prev.meta.draws[item.index].has_box)
+            if (!item_meta.draws[item.index].has_box)
                 return false;
-            include_dirty(prev.meta.draws[item.index].box);
+            include_dirty(item_meta.draws[item.index].box);
             return true;
         }
-        const UiLayerComposite& comp = prev.composites[item.index];
-        if (prev_sum.layers[comp.source].has_nested)
+        const UiLayerComposite& comp = composites[item.index];
+        if (!summary.layers[comp.source].nested_composites.empty())
             return false;
         if (comp.index_count > 0) {
-            if (item.index >= prev.meta.composite_boxes.size())
+            if (item.index >= item_meta.composite_boxes.size())
                 return false;
-            include_dirty(prev.meta.composite_boxes[item.index]);
+            include_dirty(item_meta.composite_boxes[item.index]);
         }
         return true;
     };
-    const auto mark_curr_changed = [&](std::size_t ci) noexcept -> bool {
-        const auto& item = curr_items[ci];
-        if (!item.is_composite) {
-            if (!meta.draws[item.index].has_box)
-                return false;
-            include_dirty(meta.draws[item.index].box);
-            return true;
-        }
-        const UiLayerComposite& comp = frame.composites[item.index];
-        if (curr_sum.layers[comp.source].has_nested)
-            return false;
-        if (comp.index_count > 0) {
-            if (item.index >= meta.composite_boxes.size())
-                return false;
-            include_dirty(meta.composite_boxes[item.index]);
-        }
-        return true;
+    const auto mark_prev_changed = [&](std::size_t prev_i) noexcept {
+        return mark_changed(prev_items[prev_i], prev.meta, prev_sum, prev.composites);
+    };
+    const auto mark_curr_changed = [&](std::size_t ci) noexcept {
+        return mark_changed(curr_items[ci], meta, curr_sum, frame.composites);
     };
 
     std::size_t ps = 0;

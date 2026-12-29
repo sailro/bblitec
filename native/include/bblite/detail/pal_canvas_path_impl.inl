@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <span>
 
 namespace bbl::pal {
 
@@ -103,7 +104,7 @@ public:
                 from = from - reach;
             if (square && index + 1 == segments)
                 to = to + reach;
-            piece({from + side, to + side, to - side, from - side});
+            piece(std::array{from + side, to + side, to - side, from - side});
         }
         for (std::size_t index = closed ? 0 : 1; index < segments; ++index)
             join(points[index], directions[(index + segments - 1) % segments], directions[index]);
@@ -118,7 +119,11 @@ private:
         return Point{-direction.y, direction.x} * half_width_;
     }
 
-    void piece(std::vector<Point> points) {
+    template <std::size_t Count> void piece(std::array<Point, Count> points) {
+        piece(std::span<Point>{points});
+    }
+
+    void piece(std::span<Point> points) {
         for (auto& point : points)
             point = canvas_transformed(state_.transform, point.x, point.y);
         double area = 0.0;
@@ -135,7 +140,7 @@ private:
         std::vector<Point> points{centre, centre + side};
         append_canvas_arc(points, centre, half_width_, std::atan2(side.y, side.x), sweep,
                           state_.transform);
-        piece(std::move(points));
+        piece(std::span<Point>{points});
     }
 
     void half_disc(Point centre, Point side) { pie(centre, side, std::numbers::pi); }
@@ -156,10 +161,10 @@ private:
         // The miter's length over the line's width is 1 / sqrt((1 + cosine) / 2).
         constexpr double miter_limit = 10.0;
         if (state_.line_join == "miter" && (1.0 + cosine) * miter_limit * miter_limit >= 2.0)
-            piece({corner, corner + first, corner + (first + second) * (1.0 / (1.0 + cosine)),
-                   corner + second});
+            piece(std::array{corner, corner + first,
+                             corner + (first + second) * (1.0 / (1.0 + cosine)), corner + second});
         else
-            piece({corner, corner + first, corner + second});
+            piece(std::array{corner, corner + first, corner + second});
     }
 
     const UiElementRecord::CanvasDrawingState& state_;
@@ -421,15 +426,16 @@ canvas_fill_coverage(const UiElementRecord::CanvasDrawCommand& draw, long long l
                 along(y1, each.right_top, each.right_bottom), y0 - y1);
         }
     }
-    std::vector<float> coverage(columns * rows);
+    // The coverage packs its rows without their two spare columns: no write passes a read.
     for (std::size_t row = 0; row < rows; ++row) {
         float sum = 0.0f;
         for (std::size_t column = 0; column < columns; ++column) {
             sum += areas[row * stride + column];
-            coverage[row * columns + column] = std::clamp(sum, 0.0f, 1.0f);
+            areas[row * columns + column] = std::clamp(sum, 0.0f, 1.0f);
         }
     }
-    return coverage;
+    areas.resize(columns * rows);
+    return areas;
 }
 
 } // namespace bbl::pal

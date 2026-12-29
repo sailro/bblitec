@@ -1,4 +1,3 @@
-import { inlineCpp } from "./generated-cpp.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -7,7 +6,6 @@ import test from "node:test";
 import { floatLiteral } from "../src/cpp-literals.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
-import { pinnedPbrVariantsHeader } from "../src/pinned-pbr-variant-cpp.js";
 import {
     composePinnedPbrVariant,
     type PinnedComposeOptions,
@@ -17,6 +15,10 @@ import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import {
+    pbrTestVariantHeader,
+    type MaterialUboSpec,
+} from "./variant-headers.js";
 
 const context = new LoweringContext();
 const tools = optionalNativeFixtureTools(false);
@@ -38,12 +40,6 @@ function runFixture(name: string, source: string): void {
     );
 }
 
-interface MaterialUboSpec {
-    _offsets: Map<string, number>;
-    _totalBytes: number;
-    _structBody: string;
-}
-
 /** A material's composed block and one of its emitted writers, as C++. */
 async function emittedWriter(
     material: PinnedMaterialInput,
@@ -52,33 +48,7 @@ async function emittedWriter(
 ): Promise<{ spec: MaterialUboSpec; declarations: string }> {
     const variant = await composePinnedPbrVariant(material, options);
     const spec = variant.materialUboSpec as MaterialUboSpec;
-    const header = inlineCpp(
-        pinnedPbrVariantsHeader(
-            context,
-            variant.vertexWgsl,
-            368,
-            20,
-            4,
-            "test",
-            [
-                {
-                    fragmentKey: variant.fragmentKey,
-                    pipeline: "test",
-                    selectors: [],
-                    vertex: "",
-                    fragment: "",
-                    vertexWgsl: variant.vertexWgsl,
-                    fragmentWgsl: variant.fragmentWgsl,
-                    materialUbo: {
-                        ...spec,
-                        _offsets: Object.fromEntries(spec._offsets),
-                    },
-                },
-            ],
-            [],
-            [],
-        ),
-    );
+    const header = pbrTestVariantHeader(context, variant);
     const start = header.indexOf("struct PbrTestMaterialUniforms");
     const structEnd = header.indexOf(
         "inline void write_PbrTest_material",

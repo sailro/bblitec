@@ -1,15 +1,8 @@
 #include "pal_physics_bullet.cpp"
 #include "physics.cpp"
+#include "physics-no-geometry.hpp"
 #include <cassert>
 #include <iostream>
-
-// Geometry aggregation is outside this lifetime fixture. Refuse any accidental
-// call instead of linking the renderer merely to provide its transform entry.
-namespace bbl::upstream {
-std::array<float, 16> mesh_local_matrix(const MeshRecord&) { std::abort(); }
-std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { std::abort(); }
-std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { std::abort(); }
-} // namespace bbl::upstream
 
 int main() {
     using namespace bbl;

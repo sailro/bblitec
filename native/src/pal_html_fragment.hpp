@@ -66,18 +66,16 @@ inline std::string decode_html_references(std::string_view input, bool attribute
             ++end;
             const bool hexadecimal = end < input.size() && (input[end] == 'x' || input[end] == 'X');
             end += hexadecimal;
+            const int radix = hexadecimal ? 16 : 10;
             const std::size_t first = end;
             std::uint32_t code = 0;
             for (; end < input.size(); ++end) {
-                const char character = html_lower(input.substr(end, 1)).front();
-                std::uint32_t digit = 0;
-                if (html_digit(character))
-                    digit = static_cast<std::uint32_t>(character - '0');
-                else if (hexadecimal && character >= 'a' && character <= 'f')
-                    digit = static_cast<std::uint32_t>(10 + character - 'a');
-                else
+                const int digit = js::radix_digit(input[end]);
+                if (digit < 0 || digit >= radix)
                     break;
-                code = std::min(code * (hexadecimal ? 16u : 10u) + digit, 0x110000u);
+                code = std::min(code * static_cast<std::uint32_t>(radix) +
+                                    static_cast<std::uint32_t>(digit),
+                                0x110000u);
             }
             if (end == first) {
                 out.append(input.substr(at, end - at));
@@ -131,7 +129,6 @@ private:
     struct Tag {
         std::string name;
         std::vector<std::pair<std::string, std::string>> attributes;
-        bool end = false;
         bool self_closing = false;
     };
     using Names = std::initializer_list<std::string_view>;
@@ -427,10 +424,9 @@ private:
             refuse(std::string(what) + " directly inside a table, which HTML moves before it");
     }
 
-    void text(std::string_view content) {
-        if (content.empty())
+    void text(std::string value) {
+        if (value.empty())
             return;
-        std::string value(content);
         if (current().svg) {
             replace_nulls(value);
         } else {
@@ -722,8 +718,7 @@ private:
             const std::size_t first = at_;
             while (at_ < source_.size() && !ends(source_[at_]))
                 ++at_;
-            std::string value = source_.substr(first, at_ - first);
-            return value;
+            return std::string_view(source_).substr(first, at_ - first);
         };
         tag.name = html_lower(until([](char character) {
             return html_space(character) || character == '/' || character == '>';
@@ -783,10 +778,15 @@ private:
             at_ += 4 + (rest.front() == '>' ? 1 : 2);
             return;
         }
-        const auto plain = rest.find("-->"), marked = rest.find("--!>");
-        const auto end = std::min(plain, marked);
-        at_ =
-            end == std::string_view::npos ? source_.size() : at_ + 4 + end + (end == plain ? 3 : 4);
+        for (auto dashes = rest.find("--"); dashes != std::string_view::npos;
+             dashes = rest.find("--", dashes + 1)) {
+            const std::string_view after = rest.substr(dashes + 2);
+            if (after.starts_with(">") || after.starts_with("!>")) {
+                at_ += 4 + dashes + 2 + (after.front() == '>' ? 1 : 2);
+                return;
+            }
+        }
+        at_ = source_.size();
     }
 
     void run() {

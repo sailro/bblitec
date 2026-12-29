@@ -118,27 +118,35 @@ template <typename Number> void normalize_extent(Number& start, Number& extent) 
 using CanvasImageSource = std::shared_ptr<const UiElementRecord::CanvasBitmap>;
 
 /**
- * `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)` retained as a blit under the current
- * transform; false when it draws nothing (a non-finite or empty rectangle, or a source rectangle
- * off the image).
+ * `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)` as a blit under the state's transform;
+ * empty when it draws nothing (a non-finite or empty rectangle, or a source rectangle off the
+ * image).
  */
-BBLITE_CANVAS_INLINE bool retain_canvas_image(UiElementRecord::CanvasState& canvas,
-                                              const CanvasImageSource& image, double sx, double sy,
-                                              double sw, double sh, double dx, double dy, double dw,
-                                              double dh);
+BBLITE_CANVAS_INLINE std::optional<UiElementRecord::CanvasDrawCommand>
+canvas_image_draw(const UiElementRecord::CanvasDrawingState& state, const CanvasImageSource& image,
+                  double sx, double sy, double sw, double sh, double dx, double dy, double dw,
+                  double dh);
 
 /** `drawImage(image, dx, dy, dw, dh)`: the whole image into that rectangle. */
-inline bool retain_canvas_image(UiElementRecord::CanvasState& canvas,
-                                const CanvasImageSource& image, double dx, double dy, double dw,
-                                double dh) {
-    return retain_canvas_image(canvas, image, 0.0, 0.0, image->width, image->height, dx, dy, dw,
-                               dh);
+inline std::optional<UiElementRecord::CanvasDrawCommand>
+canvas_image_draw(const UiElementRecord::CanvasDrawingState& state, const CanvasImageSource& image,
+                  double dx, double dy, double dw, double dh) {
+    return canvas_image_draw(state, image, 0.0, 0.0, image->width, image->height, dx, dy, dw, dh);
 }
 
 /** `drawImage(image, dx, dy)`: the whole image at its size. */
-inline bool retain_canvas_image(UiElementRecord::CanvasState& canvas,
-                                const CanvasImageSource& image, double dx, double dy) {
-    return retain_canvas_image(canvas, image, dx, dy, image->width, image->height);
+inline std::optional<UiElementRecord::CanvasDrawCommand>
+canvas_image_draw(const UiElementRecord::CanvasDrawingState& state, const CanvasImageSource& image,
+                  double dx, double dy) {
+    return canvas_image_draw(state, image, dx, dy, image->width, image->height);
+}
+
+/** Retains `drawImage` with 2, 4 or 8 numbers, as `canvas_image_draw` takes them. */
+template <typename... Numbers>
+void retain_canvas_image(UiElementRecord::CanvasState& canvas, const CanvasImageSource& image,
+                         Numbers... numbers) {
+    if (auto draw = canvas_image_draw(canvas.drawing, image, numbers...))
+        canvas.draws.push_back(std::move(*draw));
 }
 
 inline std::uint8_t straight_channel(float channel, float alpha) {

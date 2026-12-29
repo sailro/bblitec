@@ -372,22 +372,14 @@ test("bblitec and api-command print usage to stdout and exit 0 on --help/-h", ()
 });
 
 test("every entry point prints its usage on --help and exits 0", () => {
-    const entries = readdirSync("src").filter(
-        (file) =>
-            file.endsWith(".ts") &&
-            /^run(?:Cli|Main)\(\s*import\.meta\.url,/m.test(
-                readFileSync(resolve("src", file), "utf8"),
-            ),
-    );
+    const entries = readdirSync("src").filter((file) => {
+        if (!file.endsWith(".ts")) return false;
+        const source = readFileSync(resolve("src", file), "utf8");
+        // An entry point guards its own main module nowhere else.
+        assert.doesNotMatch(source, /isMainModule/, file);
+        return /^run(?:Cli|Main)\(\s*import\.meta\.url,/m.test(source);
+    });
     assert.ok(entries.length >= 15, entries.join(", "));
-    // An entry point guards its own main module nowhere else.
-    for (const file of readdirSync("src"))
-        if (file.endsWith(".ts"))
-            assert.doesNotMatch(
-                readFileSync(resolve("src", file), "utf8"),
-                /isMainModule/,
-                file,
-            );
     for (const file of entries) {
         const module = resolve("dist/src", file.replace(/\.ts$/, ".js"));
         const run = (...args: string[]) =>

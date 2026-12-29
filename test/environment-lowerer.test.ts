@@ -4,52 +4,11 @@ import { LoweringContext } from "../src/lowering/context.js";
 import assert from "node:assert/strict";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import ts from "typescript";
-import { doctoredContext } from "./doctored-store.js";
+import { doctoredContext, DoctoredStore } from "./doctored-store.js";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-/** A doctored store replacing every occurrence in each listed module. */
-class ReplaceAllStore extends UpstreamSourceStore {
-    private edits: ReadonlyMap<string, readonly [string, string]> | undefined;
-    private readonly doctoredFiles = new Map<string, ts.SourceFile>();
-
-    public withEdits(
-        edits: ReadonlyMap<string, readonly [string, string]>,
-    ): this {
-        this.edits = edits;
-        return this;
-    }
-
-    public override getSource(modulePath: string): string {
-        const source = super.getSource(modulePath);
-        const edit = this.edits?.get(modulePath.replace(/\\/g, "/"));
-        if (!edit) return source;
-        assert.ok(
-            source.includes(edit[0]),
-            `the pinned source ${modulePath} no longer contains '${edit[0]}'`,
-        );
-        return source.replaceAll(edit[0], edit[1]);
-    }
-
-    public override getSourceFile(modulePath: string): ts.SourceFile {
-        const normalized = modulePath.replace(/\\/g, "/");
-        if (!this.edits?.has(normalized)) {
-            return super.getSourceFile(modulePath);
-        }
-        const cached = this.doctoredFiles.get(normalized);
-        if (cached) return cached;
-        const file = ts.createSourceFile(
-            normalized,
-            this.getSource(normalized),
-            ts.ScriptTarget.Latest,
-            true,
-            ts.ScriptKind.TS,
-        );
-        this.doctoredFiles.set(normalized, file);
-        return file;
-    }
-}
-
+/** A context over the pin with every occurrence replaced in each listed module. */
 function replaceAllContext(
     edits: readonly (readonly [
         modulePath: string,
@@ -58,8 +17,9 @@ function replaceAllContext(
     ])[],
 ): LoweringContext {
     return new LoweringContext(
-        new ReplaceAllStore().withEdits(
+        new DoctoredStore().withEdits(
             new Map(edits.map(([mod, a, b]) => [mod, [a, b] as const])),
+            "all",
         ),
     );
 }

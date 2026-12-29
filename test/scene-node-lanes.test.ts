@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
 import test from "node:test";
 import { doubleLiteral, floatLiteral } from "../src/cpp-literals.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
-import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import {
     optionalNativeFixtureTools,
-    runNativeFixture,
+    runSceneCoreFixture,
 } from "./native-fixture.js";
 
 /**
@@ -128,33 +125,19 @@ const SCENE_NODE_FEATURES = [
 
 /** Runs the scripts over the scene core a scene of these features generates. */
 function runScripts(name: string, statements: string): void {
-    const folder = resolve("artifacts/scene-node-lanes-check", name);
-    rmSync(join(folder, "upstream"), { recursive: true, force: true });
-    mkdirSync(folder, { recursive: true });
-    emitUpstreamGenerated(folder, [...SCENE_NODE_FEATURES]);
     assert.match(
-        runNativeFixture(tools!, "scene-node-lanes-check", {
-            variant: name,
-            flags: ["/O2", "/DSDL_STATIC_LIB"],
-            files: {
-                "scene-node-lanes.hpp": `void run_script() {\n${statements}\n}\n`,
+        runSceneCoreFixture(
+            tools!,
+            "scene-node-lanes-check",
+            SCENE_NODE_FEATURES,
+            {
+                variant: name,
+                flags: ["/O2"],
+                files: {
+                    "scene-node-lanes.hpp": `void run_script() {\n${statements}\n}\n`,
+                },
             },
-            includes: [
-                join(folder, "upstream/include"),
-                join(folder, "upstream/src"),
-            ],
-            // The engine factory's unit needs the platform layer.
-            sources: [
-                "native/src/pal_gpu_shared.cpp",
-                "native/src/pal_gpu_images.cpp",
-                ...readdirSync(join(folder, "upstream/src"))
-                    .filter(
-                        (unit) =>
-                            unit.endsWith(".cpp") && unit !== "engine.cpp",
-                    )
-                    .map((unit) => join(folder, "upstream/src", unit)),
-            ],
-        }),
+        ),
         /scene-node-lanes-check: ok/,
     );
 }

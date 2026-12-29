@@ -11,12 +11,15 @@ import { UpstreamSourceStore } from "../src/upstream-source.js";
  */
 export class DoctoredStore extends UpstreamSourceStore {
     private edits: ReadonlyMap<string, readonly [string, string]> | undefined;
+    private occurrences: "first" | "all" = "first";
     private readonly doctoredFiles = new Map<string, ts.SourceFile>();
 
     public withEdits(
         edits: ReadonlyMap<string, readonly [string, string]>,
+        occurrences: "first" | "all" = "first",
     ): this {
         this.edits = edits;
+        this.occurrences = occurrences;
         return this;
     }
 
@@ -26,9 +29,11 @@ export class DoctoredStore extends UpstreamSourceStore {
         if (!edit) return source;
         assert.ok(
             source.includes(edit[0]),
-            `the pinned source no longer contains '${edit[0]}'`,
+            `the pinned source ${modulePath} no longer contains '${edit[0]}'`,
         );
-        return source.replace(edit[0], edit[1]);
+        return this.occurrences === "all"
+            ? source.replaceAll(edit[0], edit[1])
+            : source.replace(edit[0], edit[1]);
     }
 
     public override getSourceFile(modulePath: string): ts.SourceFile {

@@ -449,7 +449,7 @@ export const featureSources: Record<Feature, string[]> = {
  * The scene driver's optional units, each compiled where a program renders a
  * scene and reaches one of its features.
  */
-export const optionalSceneSources: readonly {
+const optionalSceneSources: readonly {
     source: string;
     features: readonly Feature[];
 }[] = [

@@ -10,7 +10,7 @@ import {
 import { GLTF_MESH_PLAN } from "../src/gltf-document.js";
 import { asRecords } from "../src/json-fields.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
-import { writeGlbFixture } from "./glb-fixture.js";
+import { binaryLayout, writeGlbFixture } from "./glb-fixture.js";
 import { readPackedGltfAttribute } from "./gltf-mesh-fixture.js";
 import {
     optionalNativeFixtureTools,
@@ -82,21 +82,12 @@ function lamps(
         times,
         ...channels.map(({ keys }) => keys.flat()),
     ].map((values) => Buffer.from(new Float32Array(values).buffer));
-    let offset = 0;
-    const bufferViews = parts.map((part) => {
-        const view = {
-            buffer: 0,
-            byteOffset: offset,
-            byteLength: part.length,
-        };
-        offset += part.length;
-        return view;
-    });
+    const { binary, bufferViews } = binaryLayout(parts);
     const light = (index: number): JsonObject => ({
         extensions: { KHR_lights_punctual: { light: index } },
     });
     return {
-        binary: Buffer.concat(parts),
+        binary,
         document: {
             asset: { version: "2.0" },
             extensionsUsed: ["KHR_lights_punctual"],
@@ -137,7 +128,7 @@ function lamps(
                 })),
             ],
             bufferViews,
-            buffers: [{ byteLength: offset }],
+            buffers: [{ byteLength: binary.length }],
             animations: [
                 {
                     samplers: channels.map(({ path }, index) => ({

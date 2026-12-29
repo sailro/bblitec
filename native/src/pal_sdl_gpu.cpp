@@ -5393,9 +5393,8 @@ public:
                                         graph_scene, "a temporal anti-aliasing source pass");
 #endif
 #if BBLITE_HAS_SPLATS
-                                    if (task.render.auto_mirror)
-                                        refuse_splats(graph_scene,
-                                                      "a temporal anti-aliasing source pass");
+                                    refuse_splats(task.render, graph_scene,
+                                                  "a temporal anti-aliasing source pass");
 #endif
                                     PreparedSdlScenePass prepared;
                                     prepared.target = color;
@@ -5430,8 +5429,7 @@ public:
                                                                 "a depth-only render task");
 #endif
 #if BBLITE_HAS_SPLATS
-                                if (task.render.auto_mirror)
-                                    refuse_splats(graph_scene, "a depth-only render task");
+                                refuse_splats(task.render, graph_scene, "a depth-only render task");
 #endif
                                 SDL_GPUDepthStencilTargetInfo task_depth{};
                                 task_depth.texture = target.depth;
@@ -5875,7 +5873,8 @@ public:
                             // where the scene's own pass does.
                             if (task.render.auto_mirror) {
                                 if (task.render.split_linear_opaque)
-                                    refuse_splats(graph_scene, "a split linear scene pass");
+                                    refuse_splats(task.render, graph_scene,
+                                                  "a split linear scene pass");
                                 record_splat_passes(
                                     state.device, command, task_pass, state.splat_pipelines,
                                     {task_shader_target.color, task_shader_target.depth,
@@ -6508,11 +6507,11 @@ public:
                                             owner_rec.render.depth_layer, linear_stage.depth,
                                             dust_stage.depth);
                                     record_volumetric_fog_dust_task(
-                                        state, engine, graph_scene, handle, *dust_cam,
-                                        dust_scene_block, current_frame().delta_ms, command,
-                                        color_rt.color, depth_rt.depth, depth_rt.depth_format,
-                                        color_rt.width, color_rt.height,
-                                        target_sample_count(state, rt_rec), store_depth);
+                                        state, engine, handle, dust_scene_block,
+                                        current_frame().delta_ms, command, color_rt.color,
+                                        depth_rt.depth, depth_rt.depth_format, color_rt.width,
+                                        color_rt.height, target_sample_count(state, rt_rec),
+                                        store_depth);
                                 }
                             }
 #endif

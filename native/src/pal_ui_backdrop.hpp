@@ -999,8 +999,8 @@ inline void shadow_alpha(std::vector<float>& alpha, std::vector<float>& output, 
         for (int y = 0; y < height; ++y) {
             const float* row = src + std::size_t(y) * width;
             float* out_row = dst + std::size_t(y) * width;
-            const int left_end = std::min(max_offset, width);
-            for (int x = 0; x < left_end; ++x) {
+            // A pixel near an end takes what lies within the row.
+            const auto blur_edge = [&](int x) {
                 float sum = row[x] * w0;
                 for (int k = 1; k <= max_k; ++k) {
                     const int off = offsets[k];
@@ -1012,7 +1012,10 @@ inline void shadow_alpha(std::vector<float>& alpha, std::vector<float>& output, 
                     sum += pair * weights[k];
                 }
                 out_row[x] = sum;
-            }
+            };
+            const int left_end = std::min(max_offset, width);
+            for (int x = 0; x < left_end; ++x)
+                blur_edge(x);
             for (int x = left_end; x < safe_end; ++x) {
                 float sum = row[x] * w0;
                 for (int k = 1; k <= max_k; ++k) {
@@ -1021,19 +1024,8 @@ inline void shadow_alpha(std::vector<float>& alpha, std::vector<float>& output, 
                 }
                 out_row[x] = sum;
             }
-            for (int x = std::max(left_end, safe_end); x < width; ++x) {
-                float sum = row[x] * w0;
-                for (int k = 1; k <= max_k; ++k) {
-                    const int off = offsets[k];
-                    float pair = 0.f;
-                    if (x >= off)
-                        pair += row[x - off];
-                    if (x + off < width)
-                        pair += row[x + off];
-                    sum += pair * weights[k];
-                }
-                out_row[x] = sum;
-            }
+            for (int x = std::max(left_end, safe_end); x < width; ++x)
+                blur_edge(x);
         }
     } else {
         for (int y = 0; y < height; ++y) {

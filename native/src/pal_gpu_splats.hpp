@@ -85,15 +85,14 @@ void sync_splat_data(const SplatMeshRecord& record, Pass& pass, Writer&& writer)
     pass.data_version = record.data_version;
 }
 
-/** The uniform block of `record` seen through `camera` over a `width` by `height` surface. */
-inline upstream::SplatUniforms splat_uniforms([[maybe_unused]] const Scene& scene,
-                                              [[maybe_unused]] const Engine& engine,
-                                              const CameraRecord& camera,
-                                              const SplatMeshRecord& record, double width,
-                                              double height) {
+/** `splat_uniforms` from the cloud's world matrix and the camera's view matrix. */
+inline upstream::SplatUniforms
+pack_splat_uniforms([[maybe_unused]] const Scene& scene, [[maybe_unused]] const Engine& engine,
+                    const CameraRecord& camera, const SplatMeshRecord& record,
+                    const std::array<float, 16>& world, const std::array<float, 16>& view,
+                    double width, double height) {
     upstream::SplatUniforms uniforms;
-    upstream::write_splat_uniforms(uniforms, upstream::build_splat_world(record),
-                                   upstream::build_camera_view_matrix(camera),
+    upstream::write_splat_uniforms(uniforms, world, view,
                                    upstream::build_scene_projection(camera, width / height), width,
                                    height, record.texture_width, record.texture_height
 #if BBLITE_SPLAT_SH
@@ -102,6 +101,15 @@ inline upstream::SplatUniforms splat_uniforms([[maybe_unused]] const Scene& scen
 #endif
     );
     return uniforms;
+}
+
+/** The uniform block of `record` seen through `camera` over a `width` by `height` surface. */
+inline upstream::SplatUniforms splat_uniforms(const Scene& scene, const Engine& engine,
+                                              const CameraRecord& camera,
+                                              const SplatMeshRecord& record, double width,
+                                              double height) {
+    return pack_splat_uniforms(scene, engine, camera, record, upstream::build_splat_world(record),
+                               upstream::build_camera_view_matrix(camera), width, height);
 }
 
 /**
@@ -117,9 +125,9 @@ void update_splat_pass(const Scene& scene, Engine& engine, Pass& pass, double wi
         return;
     const SplatMeshRecord& record = handle_at(engine.splat_meshes, pass.mesh);
     sync_splat_data(record, pass, writer);
-    if (upstream::splat_sort_dirty(upstream::build_splat_world(record),
-                                   upstream::build_camera_view_matrix(*camera),
-                                   pass.depth_transform)) {
+    const std::array<float, 16> world = upstream::build_splat_world(record);
+    const std::array<float, 16> view = upstream::build_camera_view_matrix(*camera);
+    if (upstream::splat_sort_dirty(world, view, pass.depth_transform)) {
         upstream::sort_splats_back_to_front(record.positions,
                                             static_cast<double>(record.vertex_count),
                                             pass.depth_transform, pass.cpu_order, pass.scratch);
@@ -127,7 +135,8 @@ void update_splat_pass(const Scene& scene, Engine& engine, Pass& pass, double wi
             pass.order_floats[index] = static_cast<float>(pass.cpu_order[index]);
         writer.write_order(pass);
     }
-    writer.write_uniforms(pass, splat_uniforms(scene, engine, *camera, record, width, height));
+    writer.write_uniforms(
+        pass, pack_splat_uniforms(scene, engine, *camera, record, world, view, width, height));
 }
 
 /**
@@ -215,9 +224,9 @@ private:
     std::deque<std::pair<Target, Pipeline>> entries_;
 };
 
-/** A pass that cannot draw its scene's clouds (`what`) refuses a scene that has some. */
-inline void refuse_splats(const Scene& scene, const char* what) {
-    if (!scene.splat_meshes.empty())
+/** A task that cannot draw clouds (`what`) refuses to mirror a scene that has some. */
+inline void refuse_splats(const RenderTaskOptions& render, const Scene& scene, const char* what) {
+    if (render.auto_mirror && !scene.splat_meshes.empty())
         throw std::runtime_error(std::string("Gaussian splat clouds in ") + what +
                                  " are not lowered.");
 }

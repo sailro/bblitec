@@ -371,11 +371,10 @@ void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engin
     if (!scene.volumetric_fog)
         return;
     const VolumetricFogHandle handle = *scene.volumetric_fog;
-    if (handle.value >= engine.volumetric_fogs.size())
+    const VolumetricFogRecord* const live = live_volumetric_fog(engine, handle);
+    if (!live)
         return;
-    const VolumetricFogRecord& fog = engine.volumetric_fogs[handle.value];
-    if (fog.disposed)
-        return;
+    const VolumetricFogRecord& fog = *live;
     DawnVolumetricFogInstance& inst = ensure_fog_instance(state, handle, fog, std::nullopt);
     if (fog.transparency_enabled) {
         if (!inst.integrated.texture) {
@@ -442,19 +441,6 @@ WGPUBuffer volumetric_fog_active_params_buffer(DawnState& state) {
 WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state) {
     DawnVolumetricFogState& vfs = ensure_volumetric_fog_state(state);
     return vfs.active_transfer_control ? vfs.active_transfer_control : vfs.fallback_control;
-}
-
-/** The shadow redraws and cookie versions this backend lights the fog of `scene` with. */
-static VolumetricFogFrameInputs volumetric_fog_frame_inputs(DawnState& state, const Scene& scene) {
-    VolumetricFogFrameInputs inputs{state.shadow_refresh.revisions};
-#if BBLITE_LIGHT_COOKIES
-    const LightCookieVersions cookies = light_cookie_versions(state, scene);
-    inputs.cookie_data = cookies.data;
-    inputs.cookie_structure = cookies.structure;
-#else
-    static_cast<void>(scene);
-#endif
-    return inputs;
 }
 
 /** The entry of what a pass binds, as this backend holds it. */
@@ -740,15 +726,12 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
     }
 }
 
-void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Scene& scene,
-                                     TaskHandle task_handle, const CameraRecord& camera,
+void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, TaskHandle task_handle,
                                      WGPUBuffer scene_ubo, double delta_ms,
                                      WGPUCommandEncoder encoder, WGPUTextureView color_view,
                                      WGPUTextureView depth_view, WGPUTextureFormat depth_format,
                                      std::uint32_t width, std::uint32_t height,
                                      std::uint32_t sample_count) {
-    static_cast<void>(scene);
-    static_cast<void>(camera);
     if (task_handle.value >= engine.frame_tasks.size())
         return;
     auto& dust = engine.frame_tasks[task_handle.value].volumetric_fog_dust;
@@ -768,7 +751,7 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
     DawnFogDustInstance& dinst = vfs.dust_instances[task_handle.value];
     const VolumetricFogDustPrep prep =
         prepare_volumetric_fog_dust(dinst.cpu, dust, delta_ms, width, height);
-    if (!prep.active)
+    if (prep.count == 0u)
         return;
 
     const std::uint32_t samples = (std::max)(1u, sample_count);

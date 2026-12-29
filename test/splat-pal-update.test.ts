@@ -51,6 +51,10 @@ test(
                 ),
                 cppFunction(
                     shared,
+                    "inline upstream::SplatUniforms pack_splat_uniforms(",
+                ),
+                cppFunction(
+                    shared,
                     "inline upstream::SplatUniforms splat_uniforms(",
                 ),
                 cppFunction(
