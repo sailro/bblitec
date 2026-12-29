@@ -17,10 +17,12 @@ import {
 import { writeSeekMeta } from "../src/tooling/artifacts.js";
 import {
     defaultExecutable,
+    measuredBuildDirectory,
     resolveNativeExecutable,
     withEnvironment,
 } from "../src/tooling/native-run.js";
 import { compiledBuildDirectory } from "../src/build-options.js";
+import { computeBuildStamp } from "../src/build-stamp.js";
 import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { diagnosticVertexWgsl } from "../src/shader-builtins-standard.js";
@@ -29,6 +31,10 @@ import { findRepositoryRoot } from "../src/upstream-source.js";
 test("measured runs select coexisting backend builds without modifying their payloads", async () => {
     const root = mkdtempSync(join(tmpdir(), "bblite-backends-"));
     const directory = join(root, "build-scene-release");
+    const scene = {
+        output: join(root, "generated"),
+        buildDirectory: directory,
+    };
     try {
         await withEnvironment("BBLITE_NATIVE_EXE", undefined, async () => {
             for (const backend of ["BOTH", "SDL_GPU", "DAWN"] as const) {
@@ -45,15 +51,56 @@ test("measured runs select coexisting backend builds without modifying their pay
                 await withEnvironment("BBLITE_BACKEND", backend, async () => {
                     const executable = resolveNativeExecutable(
                         undefined,
-                        directory,
+                        scene,
                     );
                     assert.equal(readFileSync(executable, "utf8"), backend);
                     assert.equal(
-                        resolveNativeExecutable("explicit/exe", directory),
+                        resolveNativeExecutable("explicit/exe", scene),
                         resolve("explicit/exe"),
                     );
                 });
             }
+        });
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a command measuring one backend runs that backend's current build", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-selected-"));
+    const directory = join(root, "build-scene-release");
+    const output = join(root, "generated");
+    const scene = { output, buildDirectory: directory };
+    const build = (backend: "BOTH" | "DAWN", stamp: string): string => {
+        const tree = compiledBuildDirectory(directory, backend);
+        mkdirSync(tree, { recursive: true });
+        writeFileSync(defaultExecutable(tree), `${backend} ${stamp}`);
+        return tree;
+    };
+    try {
+        mkdirSync(output);
+        writeFileSync(join(output, "main.cpp"), "int main() {}\n");
+        const { stamp } = computeBuildStamp(output);
+        await withEnvironment("BBLITE_BACKEND", undefined, async () => {
+            // Nothing built: the backend's own build is the one to make.
+            assert.equal(
+                measuredBuildDirectory(scene, ["dawn"]),
+                compiledBuildDirectory(directory, "DAWN"),
+            );
+            const both = build("BOTH", stamp);
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), both);
+            const dawn = build("DAWN", stamp);
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), dawn);
+            assert.equal(measuredBuildDirectory(scene, ["sdl_gpu"]), both);
+            assert.equal(
+                measuredBuildDirectory(scene, ["sdl_gpu", "dawn"]),
+                both,
+            );
+            // A build left from other sources is not the scene's build.
+            build("DAWN", "stale");
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), both);
+            build("BOTH", "stale");
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), dawn);
         });
     } finally {
         rmSync(root, { recursive: true, force: true });
@@ -159,28 +206,26 @@ test("a cached impostor reference is evidence only for its pose, pin and module"
 
 test("the executable chain is explicit, then BBLITE_NATIVE_EXE, then the build", () => {
     const previous = process.env.BBLITE_NATIVE_EXE;
+    const scene145 = {
+        output: "generated/scene145",
+        buildDirectory: "native/build-scene145-release",
+    };
     try {
         process.env.BBLITE_NATIVE_EXE = join("elsewhere", "bblite_native.exe");
         // An explicit executable (the probe's resolved binary) wins over
         // the ambient override.
         assert.equal(
-            resolveNativeExecutable(
-                join("explicit", "exe"),
-                "native/build-scene145-release",
-            ),
+            resolveNativeExecutable(join("explicit", "exe"), scene145),
             resolve("explicit", "exe"),
         );
         // The ambient override wins over the scene's own build.
         assert.equal(
-            resolveNativeExecutable(undefined, "native/build-scene145-release"),
+            resolveNativeExecutable(undefined, scene145),
             resolve("elsewhere", "bblite_native.exe"),
         );
         // Without either, the scene's Release build answers.
         delete process.env.BBLITE_NATIVE_EXE;
-        const fallback = resolveNativeExecutable(
-            undefined,
-            "native/build-scene145-release",
-        );
+        const fallback = resolveNativeExecutable(undefined, scene145);
         assert.ok(
             fallback.includes(join("native", "build-scene145-release")),
             `default resolves into the build directory (got ${fallback})`,

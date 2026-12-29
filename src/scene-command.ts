@@ -75,6 +75,7 @@ import {
 } from "./tooling/generated-readers.js";
 import {
     enableGpuDebug,
+    measuredBuildDirectory,
     resolveNativeExecutable,
     runMeasured,
     withEnvironment,
@@ -453,7 +454,7 @@ async function specializePhysicsDebugGeometry(
     // so the scene's own build is named directly. The run still goes
     // through the measured-run gate: the payload beside the executable is
     // verified and the npm_* variables are scrubbed.
-    runMeasured(resolveNativeExecutable(undefined, scene.buildDirectory), {
+    runMeasured(resolveNativeExecutable(undefined, scene), {
         generatedDirectory: scene.output,
         arguments: ["--physics-constructor-inputs", inputPath],
         timeoutMs: 60_000,
@@ -1357,10 +1358,11 @@ function runStatus(idOrSource: string, parsed: ParsedFlags): boolean {
     const backend = optionalBackend(parsed, "status");
     if (run) holdDistLock(`status ${idOrSource}`);
     const scene = resolveScene(idOrSource);
-    const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
+    const measured = backend === undefined ? undefined : [backend];
+    const executable = resolveNativeExecutable(undefined, scene, measured);
     const status = readSceneStatus(
         scene.output,
-        compiledBuildDirectory(scene.buildDirectory),
+        measuredBuildDirectory(scene, measured),
         executable,
         generationIsCurrent(scene, compilerArguments(scene)),
     );
@@ -1419,16 +1421,17 @@ async function runDeclaredCheck(
     const tree = spec.twin ? twinScene(scene) : scene;
     if (spec.twin) await processTwin(tree);
     const phase = parsed.values.get("--phase");
+    const backends = measuredBackends(parsed.values.get("--backend"), "check");
     const verdict = await runCheck({
         checkId,
         scene,
         spec,
         target: {
             output: tree.output,
-            buildDirectory: compiledBuildDirectory(tree.buildDirectory),
-            executable: resolveNativeExecutable(undefined, tree.buildDirectory),
+            buildDirectory: measuredBuildDirectory(tree, backends),
+            executable: resolveNativeExecutable(undefined, tree, backends),
         },
-        backends: measuredBackends(parsed.values.get("--backend"), "check"),
+        backends,
         ...(phase !== undefined ? { phase } : {}),
         keep: parsed.flags.has("--keep"),
     });
