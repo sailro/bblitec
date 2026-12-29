@@ -64,6 +64,7 @@ test(
             "0007-output-in-place-bus.patch",
             "0008-explicit-channel-inputs.patch",
             "0009-analyser-max-decibels.patch",
+            "0010-sampled-source-bounds.patch",
         ];
         assert.deepEqual(names("labsound", []), [
             "0001-lazy-decoders.patch",
@@ -134,7 +135,7 @@ test(
             runPatchIdentity(tools.cmake!, "record", "labsound", {
                 variants: ["core-only"],
             }),
-            /^set\(BBLITE_LABSOUND_SOURCE "[0-9a-f]{40}"\)\nset\(BBLITE_LABSOUND_PATCHES "0001-lazy-decoders\.patch=[0-9a-f]{64};0002-core-only\.patch=[0-9a-f]{64}(?:;000[3-9]-[a-z-]+\.patch=[0-9a-f]{64}){7}"\)\nset\(BBLITE_LABSOUND_VARIANTS "core-only"\)\n$/,
+            /^set\(BBLITE_LABSOUND_SOURCE "[0-9a-f]{40}"\)\nset\(BBLITE_LABSOUND_PATCHES "0001-lazy-decoders\.patch=[0-9a-f]{64};0002-core-only\.patch=[0-9a-f]{64}(?:;00(?:0[3-9]|10)-[a-z-]+\.patch=[0-9a-f]{64}){8}"\)\nset\(BBLITE_LABSOUND_VARIANTS "core-only"\)\n$/,
         );
     },
 );
