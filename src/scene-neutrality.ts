@@ -57,7 +57,6 @@ const imageCells = new Set([
  * | 14 | SDL_GPU | differ, worst MAD 0.000002, max 1 | byte-identical |
  * | 37 | Dawn | differ | byte-identical |
  * | 37 | SDL_GPU | differ, worst MAD 0.000059, max 1 | byte-identical |
- * | 44 | both | the 2000 ms drop is a wall-clock timer: the collapse pose rolls 0.005--0.006 / 0.033--0.037 | n/a |
  * | 120 | Dawn | differ | byte-identical |
  * | 120 | SDL_GPU | differ, worst MAD 0.000250, max 2 | byte-identical |
  * | 121 | SDL_GPU | differ, worst MAD 0.000636, max 2 | byte-identical |
@@ -100,7 +99,6 @@ const wobbleScenes: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     ["regression-opacity-alpha-write", new Set(["dawn"])],
     ["scene14", new Set(["sdl_gpu"])],
     ["scene37", new Set(["dawn", "sdl_gpu"])],
-    ["scene44", new Set(["dawn", "sdl_gpu"])],
     ["scene120", new Set(["dawn", "sdl_gpu"])],
     ["scene121", new Set(["dawn", "sdl_gpu"])],
     ["scene122", new Set(["dawn", "sdl_gpu"])],

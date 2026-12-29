@@ -422,6 +422,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
         );
     const result = projectCompileResult({
         ...lowered.parts,
+        ...(lowered.facts.canvasReadyGate
+            ? { canvasReadyGate: true as const }
+            : {}),
         render: (features) => {
             const emitted = emitProgramUnits(
                 lowered.ir,

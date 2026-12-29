@@ -33,14 +33,12 @@ inline constexpr std::size_t dawn_splat_first_texture_binding = 2u;
 inline constexpr std::size_t dawn_splat_binding_count =
     dawn_splat_first_texture_binding + splat_texture_count;
 
-using DawnSplatTarget = SplatTarget<WGPUTextureFormat, std::uint32_t>;
-
 /** What every cloud's pass shares: the module's bind-group layouts and its pipelines. */
 struct DawnSplatPrograms {
     /** Group 0, declared empty so the layout's indexes line up. */
     DawnBindGroupLayout frame_layout;
     DawnBindGroupLayout layout;
-    SplatPipelines<DawnSplatTarget, DawnRenderPipeline> pipelines;
+    TargetPipelines<DawnPassTarget, DawnRenderPipeline> pipelines;
 };
 
 /** One uniform block and the group that binds it. */
@@ -139,7 +137,7 @@ inline WGPUBindGroupLayout create_dawn_splat_layout(WGPUDevice device) {
  */
 inline DawnRenderPipeline create_dawn_splat_pipeline(WGPUDevice device,
                                                      const DawnSplatPrograms& programs,
-                                                     const DawnSplatTarget& signature) {
+                                                     const DawnPassTarget& signature) {
     // The pin's one module, deployed whole: both stages enter where the
     // module declares its vertex and fragment entry points.
     DawnShaderModule module{load_wgsl_module(device, "splat.frag")};
@@ -363,14 +361,14 @@ inline void draw_dawn_splat_quads(WGPURenderPassEncoder encoder, const DawnSplat
 
 /** Draws the clouds into a pass over `target` the caller opened. */
 inline void record_dawn_splat_passes(WGPUDevice device, WGPURenderPassEncoder encoder,
-                                     DawnSplatPrograms& programs, const DawnSplatTarget& target,
+                                     DawnSplatPrograms& programs, const DawnPassTarget& target,
                                      std::span<const DawnSplatPass> passes) {
     if (passes.empty())
         return;
     if (target.depth == WGPUTextureFormat_Undefined)
         dawn_error("a Gaussian splat cloud's render pass has no depth attachment");
     const DawnRenderPipeline& pipeline =
-        programs.pipelines.get(target, [&](const DawnSplatTarget& key) {
+        programs.pipelines.get(target, [&](const DawnPassTarget& key) {
             return create_dawn_splat_pipeline(device, programs, key);
         });
     for (const DawnSplatPass& pass : passes) {

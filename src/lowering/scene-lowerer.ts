@@ -165,6 +165,10 @@ interface SceneCoreOptions {
     taskDisposal?: boolean;
     /** Scene code replaces an effect task's `record` / `dispose`. */
     taskMethodSlots?: boolean;
+    /** `disposeScene` disposes frame tasks (`lowerFrameTaskDisposal`). */
+    frameGraphDisposal?: boolean;
+    /** The program holds render tasks (`dispose_render_task`). */
+    renderTasks?: boolean;
     /** The program reads a deformed vertex (`computeDeformedPositionToRef`). */
     deformedPosition?: boolean;
     /** A CSM generator keeps a static cache target (`enableCsmStaticCache`). */
@@ -1729,7 +1733,7 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
         clear: (name: string) => number,
         options: SceneCoreOptions,
     ): string {
-        if (options.taskMethodSlots) {
+        if (options.frameGraphDisposal) {
             const graphDispose = this.context.propertyFunction(
                 "src/frame-graph/frame-graph.ts",
                 "createFrameGraph",
@@ -1753,7 +1757,7 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
                 "Scene frame-graph disposal",
             );
         }
-        return `${options.taskMethodSlots ? lowerFrameTaskDisposal(this.context) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
+        return `${options.frameGraphDisposal ? lowerFrameTaskDisposal(this.context, { effect: options.effectTasks ?? false, render: options.renderTasks ?? false }) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
     return ${callbackDelta};
 }
 
@@ -1761,7 +1765,7 @@ Scene create_scene_context(Engine& engine) {
     Scene scene;
     scene.engine = &engine;
 ${
-    options.taskMethodSlots
+    options.frameGraphDisposal
         ? `    // createSceneContext's first disposable is the frame graph.
     scene.disposables.emplace_back([owner = &engine, weak = std::weak_ptr<SceneState>(scene.state)] {
         const auto state = weak.lock();

@@ -48,13 +48,13 @@ std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* 
 /** Refuses an environment without a complete DDS skybox payload. */
 void require_dds_skybox(const EnvironmentState& environment);
 
+#endif
+
 /**
  * Whether the compiled environment carries a complete specular cube: a
  * nonzero extent and mip count, and one face per (mip, face) cell. Without
- * one, SDL uploads fallback faces and Dawn keeps its startup fallback cube.
+ * one, a scene's cube is a black stand-in.
  */
-#endif
-
 bool environment_cube_present(const EnvironmentState& environment);
 
 /**

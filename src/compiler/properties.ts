@@ -1245,6 +1245,13 @@ function buildPropertyRules(): readonly PropertyRule[] {
             value: "physics-shape",
             field: "shape",
         },
+        // The length the pin's object keeps past its disposal.
+        {
+            owner: "storage-buffer",
+            property: "byteLength",
+            value: "number",
+            field: "byte_length",
+        },
         // --- Web Audio ------------------------------------------------------
         // The seam the pinned `src/audio/*.ts` reaches is the browser's API,
         // so these read like any other handle's properties: a helper that

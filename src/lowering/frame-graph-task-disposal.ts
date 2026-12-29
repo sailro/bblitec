@@ -264,9 +264,13 @@ const OWNED_TARGETS: readonly {
  * `Task.dispose()` as the frame graph calls it, for a task of any kind: the
  * targets its factory made are released, so none outlives the target it is
  * sized from. The other kinds make no target of their own: what a backend
- * built for one is the backend's to release.
+ * built for one is the backend's to release. `effect` and `render`: the
+ * program holds such tasks, whose own disposal is defined.
  */
-export function lowerFrameTaskDisposal(context: LoweringContext): string {
+export function lowerFrameTaskDisposal(
+    context: LoweringContext,
+    { effect, render }: { readonly effect: boolean; readonly render: boolean },
+): string {
     for (const { module, factory, releases, shared } of OWNED_TARGETS) {
         const dispose = context.propertyFunction(module, factory, "dispose", {
             unique: true,
@@ -284,24 +288,22 @@ export function lowerFrameTaskDisposal(context: LoweringContext): string {
     return `// ${context.provenance("src/frame-graph/frame-graph.ts", "createFrameGraph dispose", OWNED_TARGETS.map(({ module, factory }) => `${module}#${factory}`).join(", "))}
 void dispose_frame_task(Engine& engine, TaskHandle handle) {
     FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
-    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);
-    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);
+${effect ? "    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);\n" : ""}\
+${render ? "    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);\n" : ""}\
     if (task.disposed) return;
     task.disposed = true;
     if (task.copy.owns_target) dispose_render_target(engine, task.copy.target);
     // A pass its caller gave no target draws into its own.
     for (const PostProcessPassOptions& pass : task.post_process.passes)
-        if (pass.target.value == invalid_handle) dispose_render_target(engine, pass.output_target);
-    for (const RenderTargetHandle target : task.post_process.intermediates)
-        dispose_render_target(engine, target);
-    for (const RenderTargetHandle target : task.screen_space.intermediates)
-        dispose_render_target(engine, target);
-    dispose_render_target(engine, task.screen_space.stable);
-    dispose_render_target(engine, task.screen_space.history);
-    dispose_render_target(engine, task.msaa_resolve.output_target);
-    dispose_render_target(engine, task.msaa_resolve.depth_target);
-    dispose_render_target(engine, task.ssr.output_target);
-    dispose_render_target(engine, task.ssr_composite.output_target);
+        if (pass.target.value == invalid_handle) dispose_owned_render_target(engine, pass.output_target);
+    // The later ones are sized from the earlier.
+    for (const auto* targets : {&task.post_process.intermediates, &task.screen_space.intermediates})
+        for (auto target = targets->rbegin(); target != targets->rend(); ++target)
+            dispose_owned_render_target(engine, *target);
+    for (const RenderTargetHandle target :
+         {task.screen_space.stable, task.screen_space.history, task.msaa_resolve.output_target,
+          task.msaa_resolve.depth_target, task.ssr.output_target, task.ssr_composite.output_target})
+        dispose_owned_render_target(engine, target);
 }
 
 `;

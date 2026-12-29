@@ -20,7 +20,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -198,31 +197,6 @@ void update_splat_scenes(SplatScenes<Pass>& splats,
             update_splat_pass(*scene, engine, pass, extent.width, extent.height, writer);
     }
 }
-
-/** The render-target signature a cloud's pipeline is built for (`targetSignatureKey`). */
-template <class Format, class Samples> struct SplatTarget {
-    Format color{};
-    Format depth{};
-    Samples samples{};
-    DepthCompare depth_compare = upstream::pinned_depth_compare;
-
-    bool operator==(const SplatTarget&) const = default;
-};
-
-/** The pipelines of the splat module, one per target signature, shared by every cloud. */
-template <class Target, class Pipeline> class SplatPipelines {
-public:
-    template <class Create> const Pipeline& get(const Target& target, Create&& create) {
-        for (const auto& [key, pipeline] : entries_)
-            if (key == target)
-                return pipeline;
-        return entries_.emplace_back(target, create(target)).second;
-    }
-    void clear() { entries_.clear(); }
-
-private:
-    std::deque<std::pair<Target, Pipeline>> entries_;
-};
 
 /** A task that cannot draw clouds (`what`) refuses to mirror a scene that has some. */
 inline void refuse_splats(const RenderTaskOptions& render, const Scene& scene, const char* what) {

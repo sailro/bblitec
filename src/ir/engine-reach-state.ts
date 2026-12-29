@@ -2467,7 +2467,7 @@ function inCallback(state: ReachState): boolean {
 export function reachFeature(
     state: ReachState,
     feature: Feature,
-    site: ts.Node,
+    site?: ts.Node,
 ): void {
     if (!state.realmFrame && featureRequiresApplicationRealm(feature))
         state.operationRealm = true;
@@ -2483,7 +2483,8 @@ export function reachFeature(
             realm: state.facts.realm,
             entry: state.sourceFile,
             entryName: state.fileName,
-            fail: (node, message) => refuse(node ?? site, message),
+            fail: (node, message) =>
+                refuse(node ?? site ?? state.sourceFile, message),
         },
         feature,
         site,

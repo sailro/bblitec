@@ -16,6 +16,11 @@ import { listFiles } from "../src/tooling/records.js";
 // `artifacts/<name>` a maintained source spells must be listed.
 
 const scannedRoots = ["src", "tools", "checks"];
+// The native test harness keeps its caches there too; a test's own output
+// folder is disposable.
+const fixtureHarness = ["native-fixture.ts", "native-fixture-cache.ts"].map(
+    (name) => join("test", name),
+);
 const nativeBuildScripts = readdirSync("native")
     .filter((name) => name === "CMakeLists.txt" || name.endsWith(".cmake"))
     .map((name) => join("native", name));
@@ -26,6 +31,7 @@ function referencedRoots(): Map<string, string> {
     const files = [
         ...scannedRoots.flatMap((root) => listFiles(root)),
         ...nativeBuildScripts,
+        ...fixtureHarness,
     ].filter((file) => /\.(ts|mjs|js|json|ps1|psm1|cmake|txt)$/.test(file));
     const patterns = [
         // artifacts/<name> and artifacts\<name>

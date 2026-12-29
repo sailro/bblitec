@@ -20,6 +20,7 @@
 #include <bblite/features/shadows_csm.hpp>
 #include <bblite/features/thin_instances.hpp>
 
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_images.hpp"
@@ -534,16 +535,19 @@ BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
     return plan;
 }
 
-BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle handle,
-                                          std::uint32_t sample_count) {
+BillboardPipelineSource billboard_pipeline_source(const BillboardSystemRecord& system,
+                                                  std::uint32_t sample_count,
+                                                  DepthCompare target_compare) {
+    return {billboard_draw_plan(system, sample_count), system.blend, system.add_pass_blend,
+            system.depth_compare.value_or(target_compare)};
+}
+
+BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle handle) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, handle);
     const SpriteAtlasRecord& atlas = handle_at(engine.sprite_atlases, system.atlas);
     BillboardPassSource source;
     source.system = handle;
-    source.plan = billboard_draw_plan(system, sample_count);
-    source.blend = system.blend;
-    source.add_pass_blend = system.add_pass_blend;
-    source.depth_compare = system.depth_compare;
+    source.particle_shader = system.is_particle_shader;
     source.particle_ubo = billboard_particle_ubo(system);
     source.capacity = system.capacity;
     source.custom_shader = system.custom_shader != 0u;
@@ -2591,32 +2595,32 @@ void require_geometry_target_count(const GeometryTargetClasses& classes,
 }
 
 #if BBLITE_PINNED_BACKGROUNDS
-PinnedBackgroundDraws select_pinned_backgrounds(const FrameOptions& options,
-                                                const EnvironmentState& environment) {
+std::vector<upstream::PinnedBackgroundArmKind>
+select_pinned_backgrounds(const FrameOptions& options, const EnvironmentState& environment) {
     using Kind = upstream::PinnedBackgroundArmKind;
-    PinnedBackgroundDraws draws;
+    std::vector<Kind> kinds;
     const bool background = options.background_enabled(environment);
     if (background && environment.has_solid_skybox)
-        draws.solid = Kind::solid_skybox;
+        kinds.push_back(Kind::solid_skybox);
     if (options.skybox_enabled(environment)) {
-        draws.environment = environment.skybox_uses_environment ? Kind::hdr_skybox
-                            : environment.enable_noise          ? Kind::dds_skybox
-                                                                : Kind::dds_skybox_no_dither;
+        kinds.push_back(environment.skybox_uses_environment ? Kind::hdr_skybox
+                        : environment.enable_noise          ? Kind::dds_skybox
+                                                            : Kind::dds_skybox_no_dither);
     }
     if (background && environment.has_image_skybox)
-        draws.image = Kind::image_skybox;
+        kinds.push_back(Kind::image_skybox);
     if (options.ground_enabled(environment))
-        draws.ground = environment.enable_noise ? Kind::ground_dither : Kind::ground;
-    return draws;
+        kinds.push_back(environment.enable_noise ? Kind::ground_dither : Kind::ground);
+    return kinds;
 }
 
-std::vector<PinnedBackgroundArmBuffers>
-pinned_background_arm_buffers(const PinnedBackgroundDraws& draws, const Scene& scene) {
+std::vector<PinnedBackgroundArmBuffers> pinned_background_arm_buffers(const FrameOptions& options,
+                                                                      const Scene& scene) {
     std::vector<PinnedBackgroundArmBuffers> arms;
-    draws.for_each([&](upstream::PinnedBackgroundArmKind kind) {
+    for (const upstream::PinnedBackgroundArmKind kind :
+         select_pinned_backgrounds(options, scene.environment))
         arms.push_back({kind, upstream::pinned_background_buffers(
                                   upstream::pinned_background_arm(kind), scene)});
-    });
     return arms;
 }
 #endif

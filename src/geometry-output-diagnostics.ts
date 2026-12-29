@@ -209,7 +209,11 @@ export async function runGeometryOutputDiagnostics(
             `Scene '${scene.id}' has no geometry-output copy tasks.`,
         );
     }
-    const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
+    const executable = resolveNativeExecutable(
+        undefined,
+        scene,
+        options.backends,
+    );
     const outputDirectory = resolve(config.outputDirectory, "geometry");
     mkdirSync(outputDirectory, { recursive: true });
     const provenance = {

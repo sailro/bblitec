@@ -52,7 +52,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 41 | <img src="images/scenes/scene41.png" alt="Scene 41 rendering" width="160"> | 0.215/0.284 | 0.215/0.284 | Physics Shape Debug Viewer; Mesh, hull and compound bodies with retained debug overlays; free fall |
 | 42 | <img src="images/scenes/scene42.png" alt="Scene 42 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Physics Clone Pre-Step |
 | 43 | <img src="images/scenes/scene43.png" alt="Scene 43 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Parametric Proximity Path |
-| 44 | <img src="images/scenes/scene44.png" alt="Scene 44 rendering" width="160"> | 0.004/0.016 | 0.004/0.016 | Physics Sleeping Towers |
+| 44 | <img src="images/scenes/scene44.png" alt="Scene 44 rendering" width="160"> | 0.033/0.188 | 0.033/0.188 | Physics Sleeping Towers |
 | 45 | <img src="images/scenes/scene45.png" alt="Scene 45 rendering" width="160"> | 0.039/0.074 | 0.039/0.074 | Physics Collision Filtering; landing hops under -1 gravity |
 | 46 | <img src="images/scenes/scene46.png" alt="Scene 46 rendering" width="160"> | 0.001/0.077 | 0.001/0.077 | Physics Constraints; Seven constraint types including radial limits; upstream frame 10. Later trajectories differ between solvers |
 | 47 | <img src="images/scenes/scene47.png" alt="Scene 47 rendering" width="160"> | 0.000/0.001 | 0.000/0.001 | Physics Heightfield; Heightfield and six falling shape types; upstream frame 1. Later contact trajectories differ between solvers |
@@ -379,6 +379,7 @@ Repository fixtures against pinned Babylon Lite.
 | uniform-discard | <img src="images/scenes/regression-uniform-discard.png" alt="Uniform discard rendering" width="160"> | pixel‑perfect | pixel‑perfect | Uniform Discard |
 | material-view | <img src="images/scenes/regression-material-view.png" alt="Material view rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material View |
 | scene-replacement | <img src="images/scenes/regression-scene-replacement.png" alt="Scene replacement rendering" width="160"> | pixel‑perfect | pixel‑perfect | Scene Replacement |
+| scene-shared-target | <img src="images/scenes/regression-scene-shared-target.png" alt="Scene shared target rendering" width="160"> | pixel‑perfect | pixel‑perfect | Scene Shared Target |
 | csm-static-cache | <img src="images/scenes/regression-csm-static-cache.png" alt="CSM static cache rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Static Cache |
 | csm-coverage | <img src="images/scenes/regression-csm-coverage.png" alt="CSM coverage refit rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Coverage Refit |
 | render-task-transmission | <img src="images/scenes/regression-render-task-transmission.png" alt="Render task transmission rendering" width="160"> | pixel‑perfect | pixel‑perfect | Render Task Transmission |
@@ -410,6 +411,10 @@ Repository fixtures against pinned Babylon Lite.
 | cookies | <img src="images/scenes/regression-cookies.png" alt="Two scenes with cookies rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Cookies |
 | two-shadows | <img src="images/scenes/regression-two-shadows.png" alt="Two scenes with shadows rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Shadows |
 | splat-scenes | <img src="images/scenes/regression-splat-scenes.png" alt="Gaussian clouds in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Gaussian Clouds in Layered Scenes |
+| offscreen-scene | <img src="images/scenes/regression-offscreen-scene.png" alt="Scene rendering only offscreen" width="160"> | pixel‑perfect | pixel‑perfect | Scene Rendering Only Offscreen |
+| layered-environments | <img src="images/scenes/regression-layered-environments.png" alt="Environments in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environments in Layered Scenes |
+| layered-renderables | <img src="images/scenes/regression-layered-renderables.png" alt="Billboards, sprites and text in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Billboards, Sprites and Text in Layered Scenes |
+| mirrored-renderables | <img src="images/scenes/regression-mirrored-renderables.png" alt="Backgrounds, billboards and sprites in a mirroring task rendering" width="160"> | pixel‑perfect | pixel‑perfect | Backgrounds, Billboards and Sprites in a Mirroring Task |
 | node-local-attributes | <img src="images/scenes/regression-node-local-attributes.png" alt="Node local attributes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Local Attributes |
 | morph-ground | <img src="images/scenes/regression-morph-ground.png" alt="Morph storage ground rendering" width="160"> | pixel‑perfect | pixel‑perfect | Morph Storage Ground |
 | timer-callback-cells | <img src="images/scenes/regression-timer-callback-cells.png" alt="Timer callback cells rendering" width="160"> | pixel‑perfect | pixel‑perfect | Timer Callback Cells |

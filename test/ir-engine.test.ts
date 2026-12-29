@@ -3273,6 +3273,31 @@ main().catch(console.error);
     ]);
 });
 
+test("composes with and without an environment once a registered scene loads none", () => {
+    const optional = (loads: string): boolean | undefined =>
+        compileIrSource(
+            `import { createEngine, createOverlayScene, createSceneContext, loadEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const root = createSceneContext(engine);
+    const { rt, rst } = root.defaultRenderTask!.config;
+    const layer = createOverlayScene(root, { rt, rst });
+    const options = { skipSkybox: true, skipGround: true, brdfUrl: "/brdf-lut.png" };
+    ${loads}
+    await registerScene(root);
+    await registerScene(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "layered-environments.ts" },
+        ).manifest.optionalEnvironment;
+    const load = (scene: string): string =>
+        `await loadEnvironment(${scene}, "https://assets.babylonjs.com/environments/environmentSpecular.env", options);`;
+    assert.equal(optional(load("root")), true);
+    assert.equal(optional(load("root") + load("layer")), undefined);
+});
+
 test("registers a device recovery's option callbacks, each called with what the runtime passes it", () => {
     const source = (options: string) =>
         `import { createEngine, createSceneContext, enableDeviceLostSceneRecovery, forceWebGpuDeviceLossForTesting, registerScene, startEngine } from "babylon-lite";
@@ -3564,6 +3589,7 @@ main().catch(console.error);
     );
     for (const feature of ["platform:workers", "platform:window", "ui:rml"])
         assert.ok(manifest.features.includes(feature), feature);
+    assert.equal(manifest.canvasReadyGate, true);
     const lines = cpp.split("\n").map((line) => line.trim());
     // The window's primary canvas exists before the program runs, and its
     // readiness gates the capture.
@@ -19181,6 +19207,32 @@ window.addEventListener("keydown", (event: KeyboardEvent) => {
         cpp,
         manifest.features,
         { flags: ["/DBBLITE_HAS_UI=1"] },
+    );
+});
+
+test("a storage buffer's handle keeps its byteLength past its disposal", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createStorageBuffer, disposeStorageBuffer, type StorageBuffer } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    const held: StorageBuffer[] = [createStorageBuffer(engine, new Float32Array(4), { label: "first" })];
+    disposeStorageBuffer(held[0]!);
+    held.push(createStorageBuffer(engine, new Float32Array(16), { label: "second" }));
+    canvas.dataset.lengths = held.map((buffer) => buffer.byteLength).join();
+    canvas.dataset.first = String(held[0]!.byteLength);
+}
+main().catch(console.error);`,
+        { fileName: "storage-length.ts" },
+    );
+    assert.match(cpp, /\.byte_length\b/);
+    buildIrNative(
+        t,
+        "ir-engine-native/storage-length",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
     );
 });
 

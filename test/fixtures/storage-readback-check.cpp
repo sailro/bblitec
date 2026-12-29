@@ -133,6 +133,7 @@ bbl::js::Promise<bbl::js::PromiseVoid> checks(bbl::pal::EventLoop& loop, bool& d
         for (const auto& stale : {buffer, readonly})
             if (stale.value == next_buffer.value) {
                 assert(!(stale == next_buffer));
+                assert(stale.byte_length == 64 && next_buffer.byte_length == 8);
                 assert(refusal([&] { engine->assert_storage_buffer_handle(*engine, stale); }) ==
                        disposed);
                 assert(!refusal([&] {

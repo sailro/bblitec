@@ -625,7 +625,8 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
         SDL_GPUSampleCount composite_samples = state.sample_count;
         if (scene->state->linear_scene_tasks &&
             scene->state->linear_scene_tasks->scene_texture.value < engine.render_targets.size() &&
-            !engine.render_targets[scene->state->linear_scene_tasks->scene_texture.value].retired) {
+            render_target_allocated(
+                engine.render_targets[scene->state->linear_scene_tasks->scene_texture.value])) {
             const RenderTargetRecord& rt_rec =
                 pal::resolve_render_target(engine, scene->state->linear_scene_tasks->scene_texture,
                                            pal::frame_pass_target_user);
@@ -637,7 +638,7 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
                 const FrameTaskRecord& task = handle_at(engine.frame_tasks, pass_handle);
                 if (task.kind == FrameTaskKind::render && task.render.volumetric_fog_after_opaque &&
                     task.render.target.value < engine.render_targets.size() &&
-                    !engine.render_targets[task.render.target.value].retired) {
+                    render_target_allocated(engine.render_targets[task.render.target.value])) {
                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
                         engine, task.render.target, pal::task_target_user(task));
                     composite_samples = target_sample_count(state, rt_rec);
@@ -713,7 +714,7 @@ void prepare_volumetric_fog_pipeline_jobs(GpuState& state, const Engine& engine,
             const RenderTargetHandle color_handle = stage->color;
             const RenderTargetHandle depth_handle = stage->depth;
             if (color_handle.value >= engine.render_targets.size() ||
-                engine.render_targets[color_handle.value].retired ||
+                !render_target_allocated(engine.render_targets[color_handle.value]) ||
                 depth_handle.value >= state.render_targets.size())
                 continue;
             const RenderTargetRecord& rt_rec =

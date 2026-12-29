@@ -479,9 +479,7 @@ struct TaskColorPassShape {
     bool swapchain = false;
     /** The temporal source arm, whose pass is encoded outside the task. */
     bool temporal = false;
-    /** Compiler-owned scene stages, whose billboards interleave the transparent list. */
-    bool billboard_stages = false;
-    /** External renderables, which interleave the transparent list too. */
+    /** External renderables, which interleave the transparent list. */
     bool external_renderables = false;
 };
 
@@ -505,9 +503,6 @@ public:
         if (shape.temporal)
             throw std::runtime_error(
                 "Render-task transmission with temporal anti-aliasing is not lowered.");
-        if (shape.billboard_stages)
-            throw std::runtime_error(
-                "Render-task transmission with billboard scene stages is not lowered.");
         if (shape.external_renderables)
             throw std::runtime_error(
                 "Render-task transmission with external renderables is not lowered.");

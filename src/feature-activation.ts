@@ -1044,6 +1044,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
         consumers: CMAKE,
     },
+    // The compiler's walk reads it to reach the frame graph's own disposal.
+    "scene:disposal": {
+        provenance: "src/scene/scene-core.ts#disposeScene",
+        consumers: INVENTORY,
+    },
     // Overlay scenes and the registration that keeps each after its base.
     "scene:overlay": {
         provenance: "src/scene/overlay-scene.ts",
@@ -1688,6 +1693,12 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/frame-graph/frame-graph.ts#recordTask (task.record()) + " +
             "EffectRenderTask.dispose read and replaced by scene code",
+        consumers: GENERATOR,
+    },
+    "frame-graph:disposal": {
+        provenance:
+            "src/frame-graph/frame-graph.ts#createFrameGraph dispose, which " +
+            "disposeScene runs, in a program with task targets",
         consumers: GENERATOR,
     },
     "frame-graph:task-disposal": {

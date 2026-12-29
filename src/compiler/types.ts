@@ -297,7 +297,8 @@ export interface CompileManifest {
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
     /** True when `environment:ibl` is reached conditionally or in a multi-mode
-     *  program so scenes can draw both with and without an environment. */
+     *  program, or when one of several registered scenes loads no environment
+     *  generation knows, so scenes can draw both with and without one. */
     optionalEnvironment?: boolean;
     /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
     volumetricFogPrograms?: VolumetricFogProgramManifest[];
@@ -1767,6 +1768,8 @@ interface SceneTopologyState {
         readonly identity: LightIdentity;
         readonly kind: LightKind;
     }>;
+    /** An environment loader the program calls takes the scene. */
+    readonly loadsEnvironment?: true;
 }
 
 /** What generation knows of a material, a mesh, a light or a scene; written in place only through `writable()`. */
@@ -2050,6 +2053,7 @@ export type Feature =
     | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
+    | "scene:disposal"
     // The Vec3 arithmetic of `src/math`, which a scene calls directly and
     // the pin's detailed picking imports.
     | "math:vec3"
@@ -2169,6 +2173,7 @@ export type Feature =
     | "frame-graph:task-build"
     | "frame-graph:task-disposal"
     | "frame-graph:task-method-slots"
+    | "frame-graph:disposal"
     | "frame-graph:live-task-add"
     | "frame-graph:task-removal"
     | "renderer:frame-graph"

@@ -147,19 +147,18 @@ struct DawnState {
     WGPUBindGroup image_processing_group = nullptr, pinned_frame_group = nullptr;
     WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr,
                pinned_scene_uniforms = nullptr, view_projection = nullptr;
-    WGPUTextureView transmission_color_view = nullptr, brdf_view = nullptr,
-                    environment_cube_view = nullptr, normal_flat_view = nullptr,
+    WGPUTextureView transmission_color_view = nullptr, normal_flat_view = nullptr,
                     black_cube_view = nullptr, black_view = nullptr, white_view = nullptr,
                     depth_view = nullptr, depth_only_view = nullptr, msaa_color_view = nullptr;
-    WGPUTexture transmission_color = nullptr, brdf_texture = nullptr, environment_cube = nullptr,
-                normal_flat_texture = nullptr, black_cube = nullptr, black_texture = nullptr,
-                white_texture = nullptr, depth = nullptr, msaa_color = nullptr;
+    WGPUTexture transmission_color = nullptr, normal_flat_texture = nullptr, black_cube = nullptr,
+                black_texture = nullptr, white_texture = nullptr, depth = nullptr,
+                msaa_color = nullptr;
     WGPUSampler transmission_sampler = nullptr, transmission_grab_sampler = nullptr,
                 nearest_sampler = nullptr, ground_sampler = nullptr, clamp_sampler = nullptr,
                 default_sampler = nullptr;
     std::vector<std::pair<TextureSamplerState, WGPUSampler>> render_texture_samplers;
-    // The background arms own their resources; teardown clears them first.
-    std::vector<int> background_arms;
+    // The scenes' environments own their resources; teardown clears them first.
+    std::vector<int> environments;
     struct OverlayFrame {
         WGPUBindGroup frame_group = nullptr;
         WGPUBuffer lights_uniforms = nullptr, scene_uniforms = nullptr;

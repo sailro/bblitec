@@ -1497,6 +1497,8 @@ ${lowerThinInstanceSync(context)}
                 taskMethodSlots: features.includes(
                     "frame-graph:task-method-slots",
                 ),
+                frameGraphDisposal: features.includes("frame-graph:disposal"),
+                renderTasks: features.includes("renderer:geometry-output"),
                 deformedPosition: features.includes("mesh:deformed-position"),
                 csmStaticCache: features.includes("shadow:csm-static-cache"),
                 sceneTransmission: features.includes("renderer:transmission"),

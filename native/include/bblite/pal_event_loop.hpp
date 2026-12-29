@@ -234,7 +234,9 @@ public:
      * Step animation frames and timers by `delta_ms`. A `held` clock stays at
      * zero until `start_fixed_animation_time()`: an engine's capture clock
      * starts with its first rendered frame, as the browser capture's does, so
-     * renderer setup spanning animation frames takes no time.
+     * renderer setup spanning animation frames takes no time. Timers still
+     * pending come due their delay after that start: setup's
+     * `performance.now()` is the epoch's.
      */
     void use_fixed_animation_time(double delta_ms, bool held = false) {
         require_owner();
@@ -243,9 +245,17 @@ public:
                 "A fixed animation clock requires a positive finite delta.");
         if (fixed_frame_delta_ && *fixed_frame_delta_ != delta_ms)
             throw std::logic_error("Engines in one realm must share their capture clock.");
-        if (!fixed_frame_delta_)
-            fixed_clock_ = held ? FixedClock::held : FixedClock::first_frame;
+        if (fixed_frame_delta_)
+            return;
+        fixed_clock_ = held ? FixedClock::held : FixedClock::first_frame;
         fixed_frame_delta_ = delta_ms;
+        deadlines_ = {};
+        for (auto& [id, timer] : timers_) {
+            static_cast<void>(id);
+            timer.frame_due = fixed_due(timer.delay);
+        }
+        if (!timers_.empty())
+            request_fixed_frame();
     }
     /** Release a held fixed clock: the next animation frame is one step later. */
     void start_fixed_animation_time() {
@@ -683,6 +693,15 @@ private:
         std::lock_guard lock(inbox_->mutex_);
         return inbox_->closed_ || inbox_->terminated();
     }
+    /** The fixed clock's time a timer of `delay` set now comes due. */
+    double fixed_due(Clock::duration delay) const {
+        return fixed_frame_time_ + std::chrono::duration<double, std::milli>(delay).count();
+    }
+    /** Fixed-clock timers fire in animation frames. */
+    void request_fixed_frame() {
+        std::lock_guard lock(inbox_->mutex_);
+        inbox_->animation_requested_ = true;
+    }
     TimerId add_timer(Task task, Clock::duration delay, bool repeat, unsigned nesting) {
         const TimerId id = next_timer_++;
         if (id == 0)
@@ -693,12 +712,8 @@ private:
                 static_cast<void*>(this), static_cast<unsigned long long>(id), repeat ? 1u : 0u,
                 std::chrono::duration<double, std::milli>(delay).count(), profile_milliseconds());
         if (fixed_frame_delta_) {
-            timers_.emplace(id,
-                            Timer{std::move(task), delay, repeat, nesting,
-                                  fixed_frame_time_ +
-                                      std::chrono::duration<double, std::milli>(delay).count()});
-            std::lock_guard lock(inbox_->mutex_);
-            inbox_->animation_requested_ = true;
+            timers_.emplace(id, Timer{std::move(task), delay, repeat, nesting, fixed_due(delay)});
+            request_fixed_frame();
         } else {
             timers_.emplace(id, Timer{std::move(task), delay, repeat, nesting});
             deadlines_.push(Deadline{Clock::now() + delay, id});

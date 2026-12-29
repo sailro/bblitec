@@ -146,7 +146,8 @@ void fixed_animation_clock() {
     std::vector<std::string> order;
     EventLoop::TimerId interval = 0;
     loop.post([&] {
-        loop.set_timeout([&] { order.push_back("real"); }, 0);
+        // Still pending when the clock is selected, it comes due at the epoch.
+        loop.set_timeout([&] { order.push_back("pending"); }, 0);
         loop.use_fixed_animation_time(10);
         loop.set_timeout([&] { order.push_back("timeout"); }, 25);
         interval = loop.set_timeout(
@@ -170,7 +171,7 @@ void fixed_animation_clock() {
         while (loop.poll()) {
         }
     }
-    require(order == std::vector<std::string>{"real", "frame", "interval:10", "interval:20",
+    require(order == std::vector<std::string>{"frame", "pending", "interval:10", "interval:20",
                                               "timeout", "interval:30", "late"},
             "Fixed frame timers must drain once per frame, after RAF, without wall-clock catch-up");
     require(loop.now() == 40, "Fixed clock followed display frequency");
@@ -204,6 +205,9 @@ void held_fixed_animation_clock() {
         loop.await_engine_clock();
         require(loop.awaiting_engine_clock() && !loop.fixed_animation_time(),
                 "Setup must hold only the performance epoch");
+        // Set on wall time during setup, and still pending when the engine starts.
+        loop.set_timeout([&] { order.push_back(stamp("early", loop.now())); }, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         loop.use_fixed_animation_time(10, /*held=*/true);
         loop.set_timeout([&] { order.push_back(stamp("timeout", loop.now())); }, 10);
         loop.on_rendering_update([&] {
@@ -220,8 +224,8 @@ void held_fixed_animation_clock() {
         }
     }
     require(order == std::vector<std::string>{"setup:0", "render:0", "setup:0", "render:0",
-                                              "frame:0", "render:0", "frame:10", "timeout:10",
-                                              "render:10", "frame:20", "render:20"},
+                                              "frame:0", "render:0", "frame:10", "early:10",
+                                              "timeout:10", "render:10", "frame:20", "render:20"},
             "A held fixed clock must start with the first rendered frame and render each frame");
     loop.close();
 }

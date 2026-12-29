@@ -70,14 +70,6 @@ inline bool scenes_run_frame_graphs(std::span<const std::shared_ptr<Scene>> scen
 }
 
 /**
- * Whether a scene after the root (`scenes.front()`) records anything once
- * the root's direct pass ends.
- */
-inline bool scenes_record_after_root(std::span<const std::shared_ptr<Scene>> scenes) {
-    return scenes_run_frame_graphs(scenes.subspan(1));
-}
-
-/**
  * The equal pane of `scene` among the primary scene and the unplaced
  * auxiliary surface scenes, or nullopt when there is no such split (one
  * pane only) or `scene` is not one of them (a utility-layer overlay).
@@ -105,7 +97,7 @@ inline bool surface_targets_changed(const Engine& engine, const Targets& targets
                                     std::uint32_t width, std::uint32_t height) {
     for (std::size_t i = 0; i < engine.render_targets.size(); ++i) {
         const auto& record = engine.render_targets[i];
-        if (!record.surface_canvas || record.retired)
+        if (!record.surface_canvas || !render_target_allocated(record))
             continue;
         const auto [expected_width, expected_height] =
             surface_target_extent(engine, record, width, height);
@@ -178,9 +170,11 @@ inline const CameraRecord no_camera_record{};
  * high-precision matrix the camera's storage is F64, so the offset is the
  * unrounded eye and every `large - large = small` runs at full width.
  */
-inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
-    const CameraRecord* camera = handle_find(engine.cameras, scene.camera);
+inline Vec3d floating_origin_offset(const CameraRecord* camera) {
     return camera ? upstream::arc_rotate_eye_position(*camera) : Vec3d{};
+}
+inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
+    return floating_origin_offset(handle_find(engine.cameras, scene.camera));
 }
 
 /**
@@ -196,6 +190,15 @@ inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
 void apply_light_floating_origin(std::span<upstream::LightEntry> entries, const Scene& scene,
                                  const Engine& engine);
 #endif
+
+/** The offset of a pass rendering through `camera`, or zero when the mode is off. */
+inline Vec3d pass_floating_origin_offset([[maybe_unused]] const CameraRecord* camera) {
+#if BBLITE_FLOATING_ORIGIN
+    return floating_origin_offset(camera);
+#else
+    return Vec3d{};
+#endif
+}
 
 #if BBLITE_HAS_PBR_RENDERER
 /**

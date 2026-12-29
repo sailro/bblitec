@@ -510,6 +510,8 @@ struct StorageBufferHandle {
     std::uint32_t value = invalid_handle;
     std::weak_ptr<Engine> engine{};
     std::uint32_t generation = 0;
+    /** The pin's own `byteLength` field, which outlives the allocation. */
+    double byte_length = 0;
     [[nodiscard]] bool operator==(const StorageBufferHandle& other) const {
         return value == other.value && generation == other.generation &&
                !engine.owner_before(other.engine) && !other.engine.owner_before(engine);
@@ -2385,6 +2387,12 @@ struct RenderTargetRecord {
     std::optional<DepthCompare> depth_compare{};
     /** A retired internal target keeps its handle slot without retaining attachments. */
     bool retired = false;
+    /**
+     * `disposeRenderTarget` destroyed a plain target's attachments. The
+     * program may still hold the target: the next frame whose task writes it
+     * allocates it again, as that task's record does in the pin.
+     */
+    mutable bool released = false;
     std::uint32_t generation = 0;
     /** The CSM static cache copies this depth into another target, or out of one. */
     bool copy_source = false;
@@ -3563,7 +3571,10 @@ struct ModelGeometry {
     /** A glTF primitive's TEXCOORD_1 stream, whether or not the CPU keeps it (`cpu_uv2s`). */
     bool gltf_uv2s = false;
     bool has_vertex_colors = false;
-    /** The object-local box `Mesh.boundMin`/`boundMax` hold. */
+    /**
+     * The object-local box of the vertices, which a Mesh's
+     * `boundMin`/`boundMax` hold where its producer gives them.
+     */
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     /** Bumped after each in-place procedural attribute upload. */
@@ -7036,6 +7047,11 @@ inline void retire_material_record(Engine& engine, MaterialHandle handle) {
         engine.free_material_slots.push_back(handle.value);
 }
 
+/** Whether a target may hold attachments. */
+[[nodiscard]] inline bool render_target_allocated(const RenderTargetRecord& record) {
+    return !record.retired && !record.released;
+}
+
 /** Stores a render target record in a retired slot (at the next generation) or appends one. */
 inline RenderTargetHandle store_render_target_record(Engine& engine, RenderTargetRecord record) {
     record.retired = false;
@@ -7060,6 +7076,34 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
     ++engine.render_targets_version;
     if (has_next_generation(generation))
         engine.free_render_target_slots.push_back(handle.value);
+}
+
+/** Destroys a non-swapchain render target's attachments and keeps its record. */
+inline void release_render_target_record(Engine& engine, RenderTargetHandle handle) {
+    RenderTargetRecord* found = handle_find(engine.render_targets, handle);
+    if (!found || found->swapchain || !render_target_allocated(*found))
+        return;
+    found->released = true;
+    found->color_view = false;
+    found->color_texture = {};
+    ++engine.render_targets_version;
+}
+
+/**
+ * Disposes a target only its disposed owner names: its slot is offered for
+ * reuse, unless another target still takes its extent from it.
+ */
+inline void dispose_owned_render_target(Engine& engine, RenderTargetHandle handle) {
+    if (handle.value == invalid_handle)
+        return;
+    const bool scaled = std::any_of(engine.render_targets.begin(), engine.render_targets.end(),
+                                    [handle](const RenderTargetRecord& record) {
+                                        return !record.retired && record.scale_source == handle;
+                                    });
+    if (scaled)
+        release_render_target_record(engine, handle);
+    else
+        retire_render_target_record(engine, handle);
 }
 
 /** Engine identity in source data. Realm engines retain their actual owner;
@@ -8190,8 +8234,8 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
 
 /**
  * The object-local bounds a mesh has: the box its producer gave the pin's
- * Mesh (`has_bounds`; a `.babylon` mesh has none, though its geometry
- * records one), under whichever sides scene code assigned.
+ * Mesh (`has_bounds`; a `.babylon` mesh has none, `mesh_position_bounds`
+ * though it has), under whichever sides scene code assigned.
  */
 [[nodiscard]] inline MeshLocalBounds mesh_local_bounds(const Engine& engine,
                                                        const MeshRecord& mesh) {
@@ -8205,6 +8249,20 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
             bounds.maximum = geometry.bounds_max;
     }
     return bounds;
+}
+
+/**
+ * The box the pin folds from a mesh's own positions where it culls it
+ * (`computeLocalSphere`), whatever its `boundMin`/`boundMax` say: they bound
+ * a mesh without CPU positions alone.
+ */
+[[nodiscard]] inline MeshLocalBounds mesh_position_bounds(const Engine& engine,
+                                                          const MeshRecord& mesh) {
+    if (mesh.geometry < engine.geometries.size())
+        if (const ModelGeometry& geometry = engine.geometries[mesh.geometry];
+            !geometry.vertices.empty())
+            return {geometry.bounds_min, geometry.bounds_max};
+    return mesh_local_bounds(engine, mesh);
 }
 
 /**
@@ -8323,13 +8381,14 @@ template <typename Data>
 /** Stores a storage buffer in a disposed slot (at the next generation) or appends one. */
 [[nodiscard]] inline StorageBufferHandle
 store_storage_buffer_record(Engine& engine, Engine::StorageBufferRecord record) {
+    const double byte_length = record.byte_length;
     const auto slot = detail::allocate_generational_slot(
         engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
         "Native storage buffer handle space exhausted.",
         [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
             next.version = existing.version + 1;
         });
-    return StorageBufferHandle{slot.index, {}, slot.generation};
+    return StorageBufferHandle{slot.index, {}, slot.generation, byte_length};
 }
 
 /** The record `handle` names; a disposed one once its slot holds a later buffer. */
@@ -8356,6 +8415,7 @@ template <typename Data>
     if (byte_length != 0) {
         std::memcpy(record.bytes.data(), bytes.data(), byte_length);
     }
+    record.byte_length = static_cast<double>(byte_length);
     record.label = std::move(label);
     return store_storage_buffer_record(engine, std::move(record));
 }
@@ -9132,19 +9192,31 @@ struct SceneState {
 /**
  * Every pass a scene's frame graph executes, in order: the internal passes
  * ahead of every task, then each task followed by the passes it anchors.
+ * Stops at the first that `predicate` holds for, and answers whether one did.
  */
+template <class Predicate>
+[[nodiscard]] bool any_frame_pass(const SceneState& state, Predicate&& predicate) {
+    for (const SceneInternalPass& pass : state.internal_passes)
+        if (pass.after.value == invalid_handle && predicate(pass.task))
+            return true;
+    for (const TaskHandle task : state.tasks) {
+        if (predicate(task))
+            return true;
+        for (const SceneInternalPass& pass : state.internal_passes)
+            if (pass.after.value != invalid_handle && pass.after == task && predicate(pass.task))
+                return true;
+    }
+    return false;
+}
+
+/** The passes `any_frame_pass` visits, as a list a pass may change the scene under. */
 [[nodiscard]] inline std::vector<TaskHandle> scene_frame_passes(const SceneState& state) {
     std::vector<TaskHandle> passes;
     passes.reserve(state.tasks.size() + state.internal_passes.size());
-    for (const SceneInternalPass& pass : state.internal_passes)
-        if (pass.after.value == invalid_handle)
-            passes.push_back(pass.task);
-    for (const TaskHandle task : state.tasks) {
-        passes.push_back(task);
-        for (const SceneInternalPass& pass : state.internal_passes)
-            if (pass.after.value != invalid_handle && pass.after == task)
-                passes.push_back(pass.task);
-    }
+    (void)any_frame_pass(state, [&](TaskHandle pass) {
+        passes.push_back(pass);
+        return false;
+    });
     return passes;
 }
 
@@ -9578,71 +9650,6 @@ inline void read_depth_pyramid_sources(Engine& engine) {
 [[nodiscard]] inline bool is_swapchain_target(const Engine& engine, RenderTargetHandle target) {
     const RenderTargetRecord* record = handle_find(engine.render_targets, target);
     return record && record->swapchain;
-}
-
-/**
- * Whether `scene` draws over what its surface holds: the first pass of its frame
- * graph that writes the swapchain loads it (`clear: false`).
- */
-[[nodiscard]] inline bool scene_loads_surface(const Engine& engine, const Scene& scene) {
-    for (const TaskHandle handle : scene.frame_passes()) {
-        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-        if (task.kind == FrameTaskKind::render && is_swapchain_target(engine, task.render.target))
-            return !task.render.clear;
-        if (task.kind == FrameTaskKind::copy && is_swapchain_target(engine, task.copy.target))
-            return false;
-        if (task.kind == FrameTaskKind::effect && is_swapchain_target(engine, task.effect.target))
-            return !task.effect.clear;
-        if (task.kind == FrameTaskKind::post_process)
-            for (const PostProcessPassOptions& pass : task.post_process.passes)
-                if (is_swapchain_target(engine, pass.output_target))
-                    return !pass.clear;
-    }
-    return false;
-}
-
-/**
- * Visit the registered scenes whose pixels a frame keeps, in
- * rendering-context order, until `visit` answers false. A registered scene
- * clears its surface unless `createOverlayScene` made it or its frame graph
- * loads the surface, so each surface keeps its last clearing scene and those
- * after it, without the suspended overlays. Renderers draw the first as their root.
- */
-template <class Visit> void visit_composited_scenes(const Engine& engine, Visit visit) {
-    const auto scenes = engine.scenes();
-    for (auto at = scenes.begin(); at != scenes.end(); ++at) {
-        const std::shared_ptr<Scene>& scene = *at;
-        if (!scene || (scene->state->overlay_base && overlay_scene_suspended(engine, *scene)))
-            continue;
-        const bool cleared =
-            std::any_of(std::next(at), scenes.end(), [&](const std::shared_ptr<Scene>& later) {
-                return later && !later->state->overlay_base &&
-                       scene_on_surface(*later, scene->surface_canvas) &&
-                       !scene_loads_surface(engine, *later);
-            });
-        if (!cleared && !visit(scene))
-            return;
-    }
-}
-
-/** The first scene `visit_composited_scenes` visits, the frame's root; null when none. */
-[[nodiscard]] inline std::shared_ptr<Scene> composited_root(const Engine& engine) {
-    std::shared_ptr<Scene> root;
-    visit_composited_scenes(engine, [&root](const std::shared_ptr<Scene>& scene) {
-        root = scene;
-        return false;
-    });
-    return root;
-}
-
-/** Every scene `visit_composited_scenes` visits, as a run's plan holds them. */
-[[nodiscard]] inline std::vector<std::shared_ptr<Scene>> composited_scenes(const Engine& engine) {
-    std::vector<std::shared_ptr<Scene>> shown;
-    visit_composited_scenes(engine, [&shown](const std::shared_ptr<Scene>& scene) {
-        shown.push_back(scene);
-        return true;
-    });
-    return shown;
 }
 
 /**

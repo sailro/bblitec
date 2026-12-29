@@ -20,13 +20,12 @@ namespace bbl::pal {
  */
 struct SdlTextGpuDevice final : SdlTextGpuResources, TextPipelineProvider {
     std::shared_ptr<SdlTextSamplerLease> sampler;
-    /** The target formats this device's passes draw into. */
+    /** The format of the surface the registered text renderers draw into. */
     SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
-    SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     TextPipelineDeviceCacheHandle cache;
-    std::map<
-        std::tuple<const upstream::TextPipelineInfo*, SDL_GPUTextureFormat, SDL_GPUTextureFormat>,
-        std::shared_ptr<SdlTextGpuPipeline>>
+    std::map<std::tuple<const upstream::TextPipelineInfo*, SDL_GPUTextureFormat,
+                        SDL_GPUTextureFormat, DepthCompare>,
+             std::shared_ptr<SdlTextGpuPipeline>>
         pipelines;
 
     using SdlTextGpuResources::SdlTextGpuResources;
@@ -67,29 +66,31 @@ struct SdlTextGpuDevice final : SdlTextGpuResources, TextPipelineProvider {
                                   const bbl::js::Nullable<std::string>& depth_stencil_format,
                                   bool depth_write, const std::shared_ptr<const void>& owner_object,
                                   const std::string& depth_compare) override {
-        if (format != sdl_webgpu_format_name(color_format))
-            throw std::runtime_error("Text pipeline format differs from the SDL target: " + format);
         const auto samples = gpu_u32(gpu_size(sample_count));
         const bool has_depth = depth_stencil_format.has_value();
         const bool alpha_to_coverage =
             text_pipeline_alpha_to_coverage(sample_count, depth_write, owner_object);
-        const auto& base_info =
-            text_pipeline_info(samples, has_depth, depth_write, alpha_to_coverage);
-        if (has_depth && depth_compare != "greater-equal")
-            throw std::runtime_error("Unmapped text depth compare: " + depth_compare);
+        const auto color = sdl_webgpu_format(format);
+        const auto depth =
+            has_depth ? sdl_webgpu_format(*depth_stencil_format) : SDL_GPU_TEXTUREFORMAT_INVALID;
+        const DepthCompare compare = depth_compare_from_name(depth_compare);
+        const auto variant = [&](bool weighted) {
+            return pipeline(text_pipeline_info(samples, has_depth, depth_write && has_depth,
+                                               alpha_to_coverage, weighted),
+                            color, depth, compare);
+        };
         TextPipelineSet result;
         result.cache = text_pipeline_cache();
-        result.pipeline = pipeline(base_info);
-        result.variant_pipeline = text_weight_installed
-                                      ? pipeline(text_pipeline_info(samples, has_depth, depth_write,
-                                                                    alpha_to_coverage, true))
-                                      : result.pipeline;
+        result.pipeline = variant(false);
+        result.variant_pipeline = text_weight_installed ? variant(true) : result.pipeline;
         return result;
     }
 
-    std::shared_ptr<SdlTextGpuPipeline> pipeline(const upstream::TextPipelineInfo& info) {
-        const auto depth = info.has_depth ? depth_format : SDL_GPU_TEXTUREFORMAT_INVALID;
-        const auto key = std::tuple{&info, color_format, depth};
+    std::shared_ptr<SdlTextGpuPipeline> pipeline(const upstream::TextPipelineInfo& info,
+                                                 SDL_GPUTextureFormat color,
+                                                 SDL_GPUTextureFormat depth_target,
+                                                 DepthCompare compare) {
+        const auto key = std::tuple{&info, color, depth_target, compare};
         if (const auto found = pipelines.find(key); found != pipelines.end())
             return found->second;
         auto created = std::make_shared<SdlTextGpuPipeline>();
@@ -129,7 +130,7 @@ struct SdlTextGpuDevice final : SdlTextGpuResources, TextPipelineProvider {
             buffers.push_back(target);
         }
         SDL_GPUColorTargetDescription target{};
-        target.format = color_format;
+        target.format = color;
         if (info.blend_enabled)
             target.blend_state = blend_state_from(info.blend);
         SDL_GPUGraphicsPipelineCreateInfo descriptor{};
@@ -148,32 +149,32 @@ struct SdlTextGpuDevice final : SdlTextGpuResources, TextPipelineProvider {
         descriptor.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         descriptor.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         descriptor.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-        descriptor.depth_stencil_state.compare_op = gpu_depth_compare(info.depth_compare);
+        descriptor.depth_stencil_state.compare_op = gpu_depth_compare(compare);
         descriptor.depth_stencil_state.enable_depth_test = info.has_depth;
         descriptor.depth_stencil_state.enable_depth_write = info.depth_write;
         descriptor.multisample_state.sample_count = gpu_sample_count_from(info.sample_count);
         descriptor.multisample_state.enable_alpha_to_coverage = info.alpha_to_coverage;
         descriptor.target_info.color_target_descriptions = &target;
         descriptor.target_info.num_color_targets = 1;
-        descriptor.target_info.depth_stencil_format = depth;
+        descriptor.target_info.depth_stencil_format = depth_target;
         descriptor.target_info.has_depth_stencil_target = info.has_depth;
         created->pipeline = retain_sdl_gpu_text_resource<SdlTextPipelineLease>(
             owner, create_sdl_gpu_graphics_pipeline(owner->device, vertex, &descriptor),
             "pipeline");
         if (owner->capture.enabled())
-            created->capture =
-                text_pipeline_capture(info, sdl_webgpu_format_name(color_format),
-                                      info.has_depth ? sdl_webgpu_format_name(depth) : "");
+            created->capture = text_pipeline_capture(
+                info, sdl_webgpu_format_name(color),
+                info.has_depth ? sdl_webgpu_format_name(depth_target) : "", compare);
         pipelines.emplace(key, created);
         return created;
     }
 };
 
-/** The SDL text device, and the scene pass that draws the scene's text through it. */
+/** The SDL text device, and the passes that draw each scene's text through it. */
 struct SdlTextRenderer {
     std::shared_ptr<SdlTextGpuDevice> device;
 #if BBLITE_HAS_TEXT_RENDERABLE
-    TextScenePass scene;
+    TextScenePasses passes;
 #endif
     SdlTextRenderer(SDL_GPUDevice* gpu, bool capture)
         : device(std::make_shared<SdlTextGpuDevice>(gpu, capture)) {}
