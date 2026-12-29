@@ -4792,7 +4792,7 @@ export function reachRenderOperation(
                             `${optNum("roughnessBlur", "1.0")}, ` +
                             `${envCubeCpp}, ${useSceneEnvCpp}, ` +
                             `${optNum("environmentIntensity", "1.0")}, ` +
-                            `${optNum("environmentRotationY", "0.0")}, false, 0.5})`
+                            `${optNum("environmentRotationY", "0.0")}})`
                         );
                     },
                     { features: ["renderer:ssr"] },

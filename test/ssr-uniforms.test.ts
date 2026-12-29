@@ -13,6 +13,7 @@ import {
     prefilterCubeParamsHeader,
     ssrUniformsHeader,
 } from "../src/lowering/ssr-uniforms-lowerer.js";
+import { ssrValidationHeader } from "../src/lowering/ssr-validation-lowerer.js";
 import { thinInstanceCullHeader } from "../src/lowering/thin-instance-cull-lowerer.js";
 import {
     importPinnedModule,
@@ -294,8 +295,10 @@ inline std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { ret
 namespace bbl::pal {
 ${cppFunction(readFileSync("native/src/pal_gpu_targets.hpp", "utf8"), "inline std::uint32_t render_target_mip_level_count(")}
 inline std::vector<std::uint8_t> read_binary_file(const std::string&) { return {}; }
+${cppFunction(readFileSync("native/src/pal_gpu_shared.cpp", "utf8"), "bool environment_cube_present(")}
 }
 ${body(ssrUniformsHeader(context))}
+${body(ssrValidationHeader(context))}
 ${body(prefilterCubeParamsHeader(context))}
 ${body(readFileSync("native/src/pal_gpu_ssr.hpp", "utf8"))}
 ${PRINT}
@@ -304,6 +307,9 @@ int main() {
     Engine engine;
     Scene scene; scene.engine = &engine;
     scene.environment.lod_generation_scale = 0.375f;
+    scene.environment.specular_width = 1;
+    scene.environment.specular_mip_count = 1;
+    scene.environment.specular_faces.resize(6);
     engine.cameras.emplace_back();
     FrameTaskRecord task{};
     task.source_scene = scene.state;
@@ -322,7 +328,7 @@ int main() {
     options.environment_intensity = 0.6;
     options.environment_rotation_y = 0.25;
     const upstream::SsrFrame frame =
-        pal::ssr_frame(engine, task, ${width}u, ${height}u, 8u, pal::ssr_environment(options, true));
+        pal::ssr_frame(engine, task, ${width}u, ${height}u, 8u, pal::ssr_environment(task));
     print(pal::pack_ssr_uniforms(options, frame));
     SsrCompositeTaskOptions composite{};
     composite.strength = 0.8;

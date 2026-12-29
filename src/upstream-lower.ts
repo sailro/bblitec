@@ -68,6 +68,7 @@ import {
     prefilterCubeParamsHeader,
     ssrUniformsHeader,
 } from "./lowering/ssr-uniforms-lowerer.js";
+import { ssrValidationHeader } from "./lowering/ssr-validation-lowerer.js";
 import { thinInstanceCullHeader } from "./lowering/thin-instance-cull-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
@@ -1179,6 +1180,10 @@ class GeneratedSourceWriter {
                 "upstream/include/bblite/upstream/ssr_uniforms.hpp",
                 ssrUniformsHeader(context),
             );
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_validation.hpp",
+                ssrValidationHeader(context),
+            );
         }
         if (
             features.includes("renderer:ssr") ||
@@ -1491,6 +1496,7 @@ ${lowerThinInstanceSync(context)}
                 effectTasks: features.includes("effect:task"),
                 liveTaskAdd: features.includes("frame-graph:live-task-add"),
                 renderTargetState,
+                ssrTasks: features.includes("renderer:ssr"),
                 taskRemoval: features.includes("frame-graph:task-removal"),
                 taskDisposal: features.includes("frame-graph:task-disposal"),
                 taskMethodSlots: features.includes(

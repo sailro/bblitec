@@ -6239,6 +6239,7 @@ public:
 #endif
 #if BBLITE_HAS_SSR
                         if (task.kind == FrameTaskKind::ssr) {
+                            pal::validate_ssr_frame(engine, task);
                             std::uint32_t sw = width;
                             std::uint32_t sh = height;
                             std::uint32_t smips = 1u;
@@ -6259,6 +6260,7 @@ public:
                             continue;
                         }
                         if (task.kind == FrameTaskKind::ssr_composite) {
+                            pal::validate_ssr_frame(engine, task);
                             const FrameTaskRecord& ssr_rec =
                                 handle_at(engine.frame_tasks, task.ssr_composite.reflections_task);
                             std::uint32_t cw = width;

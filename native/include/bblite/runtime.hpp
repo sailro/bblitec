@@ -2291,7 +2291,8 @@ struct DepthPyramidRecord {
     std::uint32_t width = 1;
     std::uint32_t height = 1;
     DepthPyramidReduce reduce = DepthPyramidReduce::max;
-    RenderTextureRef source{};
+    /** A task built it from its source: the pin's `source` is set. */
+    bool built = false;
 };
 
 struct DepthPyramidTaskOptions {
@@ -2325,6 +2326,8 @@ struct SsrTaskOptions {
     bool use_scene_environment = false;
     double environment_intensity = 1.0;
     double environment_rotation_y = 0.0;
+    /** `enableScreenSpaceReflectionReducedResolution` ran: its settings follow. */
+    bool reduced_installed = false;
     bool reduced_enabled = false;
     double reduced_scale = 0.5;
 };
@@ -11075,42 +11078,14 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
 void dispose_render_target(Engine& engine, RenderTargetHandle handle);
 
-inline TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
-    (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
-    RenderTargetOptions output_desc;
-    output_desc.samples = 1;
-    output_desc.has_color = true;
-    output_desc.has_depth = false;
-    output_desc.format = TextureFormatClass::rgba16_float;
-    output_desc.has_format = true;
-    output_desc.scale_source = options.source_texture.target;
-    output_desc.width_ratio = 1.0;
-    output_desc.height_ratio = 1.0;
-    options.output_target = create_render_target(engine, output_desc);
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::ssr;
-    task.source_scene = scene.state;
-    task.ssr = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-inline TaskHandle create_ssr_composite_task(Engine& engine, Scene&,
-                                            SsrCompositeTaskOptions options) {
-    RenderTargetOptions output_desc;
-    output_desc.samples = 1;
-    output_desc.has_color = true;
-    output_desc.has_depth = false;
-    output_desc.format = TextureFormatClass::rgba16_float;
-    output_desc.has_format = true;
-    output_desc.scale_source = options.color_texture.target;
-    output_desc.width_ratio = 1.0;
-    output_desc.height_ratio = 1.0;
-    options.output_target = create_render_target(engine, output_desc);
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::ssr_composite;
-    task.ssr_composite = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
+/** `createScreenSpaceReflectionTask` and its composite, refusing what the pin's creation does. */
+TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options);
+TaskHandle create_ssr_composite_task(Engine& engine, Scene& scene, SsrCompositeTaskOptions options);
+/**
+ * The checks an SSR task's or its composite's `record()` makes as registration
+ * builds `scene`'s frame graph: its inputs exist once an earlier task built them.
+ */
+void record_ssr_inputs(Engine& engine, const Scene& scene, TaskHandle handle);
 
 inline TaskHandle create_generate_mipmaps_task(Engine& engine, Scene&,
                                                GenerateMipMapsTaskOptions options) {
@@ -11123,7 +11098,9 @@ inline TaskHandle create_generate_mipmaps_task(Engine& engine, Scene&,
 
 inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task) {
     FrameTaskRecord& record = handle_at(engine.frame_tasks, task);
-    if (!record.ssr.reduced_enabled) {
+    // A later call returns the settings as the program left them.
+    if (!record.ssr.reduced_installed) {
+        record.ssr.reduced_installed = true;
         record.ssr.reduced_enabled = true;
         record.ssr.reduced_scale = 0.5;
     }

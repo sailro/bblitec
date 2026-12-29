@@ -790,6 +790,7 @@ void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handl
     entry.source_depth = depth_texture;
     record.width = src_w;
     record.height = src_h;
+    record.built = true;
 
     const bool pair = record.reduce == DepthPyramidReduce::nearest_farthest;
     const SdlSsrProgram& first_program =

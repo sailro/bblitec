@@ -836,7 +836,8 @@ export interface PinnedNumericScope {
 /**
  * The JavaScript built-ins a numeric body calls that have one meaning
  * whatever the body: `Object.is` is SameValue (NaN equal to itself, the two
- * zeros apart) and `Number.isFinite` rejects NaN and both infinities. A
+ * zeros apart), `Number.isFinite` rejects NaN and both infinities, and
+ * `Number.isInteger` those and every fraction. A
  * caller's own `calls` entry for the same name still wins.
  */
 const JS_BUILTIN_CALLS: ReadonlyMap<
@@ -850,14 +851,21 @@ const JS_BUILTIN_CALLS: ReadonlyMap<
             spell: (args: readonly string[]) => jsSameValue(args[0]!, args[1]!),
         },
     ],
-    [
-        "Number.isFinite",
-        {
-            arity: 1,
-            spell: (args: readonly string[]) =>
-                `${numberPredicateCpp("isFinite")!}(${args[0]})`,
-        },
-    ],
+    ...["isFinite", "isInteger"].map(
+        (
+            predicate,
+        ): [
+            string,
+            { arity: number; spell: (args: readonly string[]) => string },
+        ] => [
+            `Number.${predicate}`,
+            {
+                arity: 1,
+                spell: (args) =>
+                    `${numberPredicateCpp(predicate)!}(${args[0]})`,
+            },
+        ],
+    ),
 ]);
 
 /**
