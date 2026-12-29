@@ -4044,12 +4044,95 @@ void main();
     // The append attaches its plugin, the first of the list it builds, to the material's own.
     assert.match(
         cpp,
-        /set_material_plugins\([^;]*\); bbl::ir::add_material_plugin_writer\([^;]*, bbl::ir::element\(plugin_list, 0\.0\)\);/,
+        /set_material_plugin_signature\([^;]*\); bbl::ir::add_material_plugin_writer\([^;]*, bbl::ir::element\(plugin_list, 0\.0\)\);/,
     );
     assert.equal(cpp.match(/bbl::ir::material_plugins_value\(/g)?.length, 1);
     buildIrNative(t, "ir-engine-native/plugin-reads", cpp, manifest.features, {
         flags: HEADLESS_REALM_FLAGS,
     });
+});
+
+test("a plugin appended to a material keeps what its earlier plugins bound, in the pin's order", (t) => {
+    const program = (creation: string, priority = "") =>
+        compileIrSource(
+            `
+import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialPlugins, registerScene, startEngine, type MaterialPlugin, type Texture2D } from "@babylonjs/lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const texel = (red: number): Texture2D => createTexture2DFromPixels(engine, new Uint8Array([red, 128, 255, 255]), 1, 1);
+    const tiles = { base: texel(200), detail: texel(100) };
+    const base: MaterialPlugin = {
+        name: "base",
+        getSamplers: () => [{ texture: "baseT", sampler: "baseS" }],
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_UPDATE_ALPHA: "baseColor = baseColor * textureSample(baseT, baseS, vec2<f32>(0.5)).rgb;" } : null),
+        bindTextures: (out) => { out.push({ texture: tiles.base }); },
+        getActiveTextures: (out) => { out.push(tiles.base); },
+    };
+    const detail: MaterialPlugin = {
+        name: "detail",${priority}
+        getSamplers: () => [{ texture: "detailT", sampler: "detailS" }],
+        getCustomCode: (stage) => (stage === "fragment" ? { CUSTOM_FRAGMENT_UPDATE_ALPHA: "baseColor = baseColor * textureSample(detailT, detailS, vec2<f32>(0.5)).rgb;" } : null),
+        bindTextures: (out) => { out.push({ texture: tiles.detail }); },
+        getActiveTextures: (out) => { out.push(tiles.detail); },
+    };
+    ${creation}
+    material.plugins = [...(material.plugins ?? []), detail];
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+            { fileName: "plugin-append.ts" },
+        );
+    const appended = (cpp: string) =>
+        [
+            ...cpp.matchAll(
+                /set_material_plugin_signature\([^;]*; bbl::ir::add_material_plugin_bound_textures\([^;]*\{\{"detailT", "detailS"\}\}(, \d+)?\);/g,
+            ),
+        ].map(([, before]) => before);
+    const names = (plugins?: readonly { readonly name: string }[]) =>
+        plugins?.map(({ name }) => name);
+    for (const [family, creation] of [
+        ["pbr", "const material = createPbrMaterial({ plugins: [base] });"],
+        [
+            "standard",
+            "const material = createStandardMaterial();\n    material.plugins = [base];",
+        ],
+    ] as const) {
+        const { cpp, manifest } = program(creation);
+        // The material's own list, then the one appended to it.
+        assert.equal(cpp.match(/bbl::set_material_plugins\(/g)?.length, 1);
+        assert.deepEqual(appended(cpp), [undefined]);
+        // Both plugins compose the material's shader.
+        assert.deepEqual(
+            names(
+                family === "pbr"
+                    ? manifest.scenePbrMaterials[0]?.plugins
+                    : manifest.standardMaterialPlugins.at(-1),
+            ),
+            ["base", "detail"],
+        );
+        buildIrNative(
+            t,
+            `ir-engine-native/plugin-append-${family}`,
+            cpp,
+            manifest.features,
+            { flags: HEADLESS_REALM_FLAGS },
+        );
+        // A plugin of an earlier priority binds ahead of the material's own.
+        assert.deepEqual(
+            appended(program(creation, "\n        priority: 10,").cpp),
+            [", 0"],
+        );
+    }
 });
 
 test("plugin WGSL folded with the canvas size and the camera fov is checked against the run's", (t) => {
@@ -4100,7 +4183,7 @@ void main();
         );
     assert.match(
         cpp,
-        /bbl::ir::check_folded_reads<0>\(\); bbl::set_material_plugins\(/,
+        /bbl::ir::check_folded_reads<0>\(\); bbl::set_material_plugin_signature\(/,
     );
     buildIrNative(t, "ir-engine-native/sized-plugin", cpp, manifest.features, {
         flags: HEADLESS_REALM_FLAGS,

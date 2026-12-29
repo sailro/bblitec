@@ -453,6 +453,7 @@ export function emitEngineWrite(
                       engine(),
                       object.cpp,
                       spelling.signature,
+                      spelling.appended,
                   )
                 : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
                       engine(),
@@ -460,6 +461,7 @@ export function emitEngineWrite(
                       spelling.signature,
                       spelling.members,
                       "plugin_list",
+                      spelling.appended,
                   )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`)
         );
     }

@@ -1474,15 +1474,24 @@ template <std::size_t Fold> void check_folded_reads() {
             "fov the program was generated with; this run reads others.");
 }
 
+/** The last `count` elements of `list` moved after its first `before`. */
+template <typename Element>
+void place_last(std::vector<Element>& list, std::size_t count, std::size_t before) {
+    std::rotate(list.begin() + static_cast<std::ptrdiff_t>(before),
+                list.end() - static_cast<std::ptrdiff_t>(count), list.end());
+}
+
 /**
  * The textures a material plugin binds, added to `material` after its list's
  * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called
  * once, as the pin calls it to build the bind group, each binding's texture
- * filling the sampler pair declared at its position.
+ * filling the sampler pair declared at its position. They follow the
+ * material's, or the first `before` of them.
  */
 inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle material,
                                                const Value& plugin,
-                                               std::initializer_list<PluginSamplerNames> samplers) {
+                                               std::initializer_list<PluginSamplerNames> samplers,
+                                               std::optional<std::size_t> before = {}) {
     const Value out = make_array({});
     MethodCache method;
     static_cast<void>(call_method(plugin, "bindTextures", method, Args{out}));
@@ -1498,6 +1507,8 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
             unbox_engine<StoredTexture>(get(element(out, index++), "texture", cache), "a texture"),
             names.texture, names.sampler);
     }
+    if (before)
+        place_last(handle_at(engine.materials, material).plugin_textures, samplers.size(), *before);
 }
 
 /**
@@ -1529,10 +1540,13 @@ struct PluginUniformWriter {
 };
 
 /** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */
-inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin) {
+inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin,
+                                       std::optional<std::size_t> before = {}) {
     add_material_plugin_uniform_writer(
         engine, material,
         MaterialRecord::PluginUniformWriter(PluginUniformWriter{std::move(plugin)}));
+    if (before)
+        place_last(*handle_at(engine.materials, material).plugin_uniform_writers, 1, *before);
 }
 
 /** The canvas proxy objects' pointer drag dispatchers, owned per engine and keyed weakly by proxy. */
