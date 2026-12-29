@@ -69,7 +69,7 @@ Rules:
 - **Environments, baking & particles**:
   - HDR (pinned GGX prefilter), DDS, `.env`, baked BRDF LUT, static local probes, procedural sky; live probe rebuilding refuses.
   - Closed Chromium producers bake canvas pixels/atlases; CSG2 bakes identity-transform boxes/spheres.
-  - Node particles: frozen/baked sets, Sprite2D sheets, native pure-2D graphs, emitter providers; mixed frozen/native sets, dynamic emission shapes, and post-registration texture/blend changes refuse.
+  - Node particles: frozen/baked sets, Sprite2D sheets, native pure-2D graphs with live and frozen systems, emitter providers; provider-backed beside generation-only sets, dynamic emission shapes, and post-registration texture/blend changes refuse.
 
 ## Engine and frame loop
 
