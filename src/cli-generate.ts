@@ -538,7 +538,7 @@ export function liveNodeParticleSystemBake(
  * pin's own texture block resolved, which becomes an ordinary packaged
  * asset from here on.
  */
-async function bakeNodeParticleSystems(
+export async function bakeNodeParticleSystems(
     program: CompiledNodeParticles,
     assetPayloads: Map<string, string>,
     compileOptions: CompileOptions,
@@ -674,6 +674,7 @@ async function bakeNodeParticleSystems(
             pixelsPerUnit: request.pixelsPerUnit,
             originPx: request.originPx,
             invertY: request.invertY,
+            ...(request.live ? { live: true as const } : {}),
             ...(request.retainFrozen ||
             expansion.systems.some((entry) =>
                 systems.some(

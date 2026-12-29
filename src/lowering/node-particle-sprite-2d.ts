@@ -310,6 +310,8 @@ export interface ParticleSprite2DBinding {
     readonly exact: boolean;
     /** Reads the frozen system's retained sheet and continuation. */
     readonly retained: boolean;
+    /** Scene code may read its bridges. */
+    readonly live?: true;
     readonly autoStart: boolean;
     readonly pixelsPerUnit: number;
     readonly originPx: readonly [number, number];
@@ -350,9 +352,7 @@ export function particleSprite2DRegistration(
     const exact = bindings.some((binding) => binding.exact);
     const plain = bindings.some((binding) => !binding.exact);
     const retained = bindings.some((binding) => binding.retained);
-    const live = bindings.some((binding) =>
-        binding.systems.some((entry) => entry.simulation !== undefined),
-    );
+    const live = bindings.some((binding) => binding.live);
     const { includes, structs, functions } = lowerRegistrars(context, {
         plain,
         exact,
@@ -672,7 +672,8 @@ void set_node_particle_2d_origin(int request, int bridge, int axis, double value
 }
 
 double node_particle_2d_alive(int request, int bridge) {
-    return live_bridge(request, bridge).system.simulation->alive();
+    const ParticleSystemView& system = live_bridge(request, bridge).system;
+    return system.simulation ? system.simulation->alive() : static_cast<double>(system.baked->particle_count);
 }
 `
         : ""

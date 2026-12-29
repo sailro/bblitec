@@ -28,7 +28,10 @@ import type {
     NodeParticleManifest,
     PixelsTextureSource,
 } from "../types.js";
-import type { NodeParticleSprite2DRequest } from "../../pinned-node-particle.js";
+import {
+    type NodeParticleSprite2DRequest,
+    settledParticleSystems,
+} from "../../pinned-node-particle.js";
 // The pin's own bridge defaults, read from the one table
 // `node-particle-lowerer.ts` asserts against the pinned declarations —
 // so the values resolved here cannot drift from the pin unseen.
@@ -349,12 +352,13 @@ export type ParticleSprite2DOptions = Omit<
 
 /**
  * `registerNodeParticleSet2D` (`exact`: `...WithBlendModes`): one binding
- * per set. A set the scene never stepped or froze is live: the pin's
+ * per set. A system the scene never stepped or froze is live: the pin's
  * registrar animates it every frame from the renderer's hook, and the
  * lowering simulates it natively from the graph
  * (`src/lowering/node-particle-live-lowerer.ts`), its random draws the
- * pinned generator's. Its request index, which the native binding names
- * (`particleSprite2DCpp`).
+ * pinned generator's. The set is `live` when it, or a system pushed into
+ * it, is one; the bake tells its systems apart. Its request index, which
+ * the native binding names (`particleSprite2DCpp`).
  */
 export function recordParticleSprite2D(
     context: ParticleBakeContext,
@@ -375,18 +379,29 @@ export function recordParticleSprite2D(
             "This node-particle set already has a pure-2D " +
                 "binding; the bake carries one state per system.",
         );
+    const settled = settledParticleSystems(program);
+    const untouched = !settled.some((entry) => entry.set === set);
     const live =
-        !program.steps.some((step) => "set" in step && step.set === set) &&
-        !program.billboards.some((frozen) => frozen.set === set);
+        untouched ||
+        program.steps.some(
+            (step) =>
+                step.op === "push-system" &&
+                step.set === set &&
+                !settled.some(
+                    (entry) =>
+                        entry.set === step.fromSet &&
+                        entry.system === step.fromSystem,
+                ),
+        );
     const sheet = program.buffers.some(
         (buffer) => buffer.set === set && buffer.sheet,
     );
-    if (live && sheet)
+    if (untouched && sheet)
         context.fail(
             node,
             "A scene-supplied particle sprite sheet requires a frozen system; live sprite-sheet simulation is not lowered.",
         );
-    if (live && program.buffers.some((buffer) => buffer.set === set))
+    if (untouched && program.buffers.some((buffer) => buffer.set === set))
         context.fail(
             node,
             "A frozen particle buffer read cannot be combined with live particle simulation.",

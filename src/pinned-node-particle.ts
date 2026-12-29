@@ -207,9 +207,10 @@ export interface NodeParticleSprite2DRequest {
     visible?: boolean;
     order?: number;
     /**
-     * The scene never stepped or froze this set: the renderer's own hook
-     * animates it every frame, so the bake reports the built graph and the
-     * system's build facts for the live lowering instead of a frozen state.
+     * The set holds a system the scene never stepped or froze: the
+     * renderer's own hook animates it every frame, so the bake reports its
+     * built graph and build facts for the live lowering instead of a frozen
+     * state, and scene code reads the binding's bridges.
      */
     live?: true;
     /** Retain the frozen bridge so shared sprite-sheet indices sync each frame. */
@@ -263,9 +264,6 @@ export interface NodeParticleFrozenBufferRequest {
  */
 export interface NodeParticleLiveBake {
     snapshot?: NodeParticleSnapshot;
-    /** Index into the request's `sprite2d` list, and the bridge within it. */
-    request?: number;
-    bridge?: number;
     /** Provider-backed systems execute source initialization and frame steps natively. */
     provider?: true;
     set: number;
@@ -326,6 +324,16 @@ export interface NodeParticleBakeRequest {
     /** The pure-2D bridges a scene registered on a SpriteRenderer. */
     sprite2d?: readonly NodeParticleSprite2DRequest[];
     buffers?: readonly NodeParticleFrozenBufferRequest[];
+}
+
+/** The systems scene code stepped, wrote or froze before the frame loop. */
+export function settledParticleSystems(
+    program: Pick<NodeParticleBakeRequest, "steps" | "billboards">,
+): readonly { readonly set: number; readonly system: number }[] {
+    return [
+        ...program.steps.flatMap((step) => ("system" in step ? [step] : [])),
+        ...program.billboards,
+    ];
 }
 
 /** The pinned `loadTexture2D` call the graph's texture block made. */
@@ -409,7 +417,7 @@ interface NodeParticleBake {
     registrations: NodeParticleExpansion[];
     /** `registerNodeParticleSet2D*` expansions, in request order. */
     sprite2d: NodeParticleExpansion[];
-    /** The systems live pure-2D bindings walk, with their build facts. */
+    /** The systems the pure-2D bindings animate, with their build facts. */
     live: NodeParticleLiveBake[];
 }
 
@@ -773,16 +781,29 @@ ${stepProgram(request.steps)}
             .map(({ set, system }) => ({ set, system })),
     ])};
     const bufferRequests = ${JSON.stringify(request.buffers ?? [])};
-    // A live binding's systems are not frozen: the renderer animates them
-    // every frame, and the live lowering takes the built graph instead.
+    // A system the scene neither stepped nor froze is live in a pure-2D
+    // binding: the renderer animates it every frame, and the live lowering
+    // takes the built graph instead. \`set.systems\` can hold both kinds.
+    const settled = new Set(${JSON.stringify([
+        ...new Set(
+            [
+                ...settledParticleSystems(request),
+                ...(request.buffers ?? []),
+            ].map(({ set, system }) => `${set}:${system}`),
+        ),
+    ])});
+    const live2d = new Map();
     const nativeSets = ${JSON.stringify(request.sets.flatMap((set, index) => (set.native ? [index] : [])))};
-    const expand = (requests) =>
-        requests.map(({ set: setIndex, autoStart, live }, request) => ({
+    const expand = (requests, sprite2d) =>
+        requests.map(({ set: setIndex, autoStart }, request) => ({
             request,
             autoStart: autoStart ?? true,
             systems: sets[setIndex].systems.map((system) => {
                 const origin = originOf(system);
-                if (!live && !nativeSets.includes(origin.set) && !frozen.some((entry) =>
+                const key = origin.set + ":" + origin.system;
+                if (sprite2d && !settled.has(key)) {
+                    live2d.set(key, origin);
+                } else if (!nativeSets.includes(origin.set) && !frozen.some((entry) =>
                     entry.set === origin.set && entry.system === origin.system)) {
                     frozen.push({ set: origin.set, system: origin.system });
                 }
@@ -791,10 +812,10 @@ ${stepProgram(request.steps)}
         }));
     const registrationExpansions = expand(${JSON.stringify([
         ...(request.registrations ?? []),
-    ])});
+    ])}, false);
     const sprite2dExpansions = expand(${JSON.stringify([
         ...(request.sprite2d ?? []),
-    ])});
+    ])}, true);
     const sceneTextures = ${JSON.stringify(
         (request.textures ?? []).map(({ set, system }) => ({ set, system })),
     )};
@@ -910,13 +931,8 @@ ${stepProgram(request.steps)}
     // installed, read off the system itself so the live lowering's own
     // evaluation of the same graph has something to be checked against.
     const live = [];
-    const liveRequests = ${JSON.stringify(
-        (request.sprite2d ?? []).flatMap((entry, index) =>
-            entry.live ? [index] : [],
-        ),
-    )};
     const emitters = ${JSON.stringify(request.sets.map((set) => set.emitter))};
-    const liveExpansions = sprite2dExpansions.filter((entry) => liveRequests.includes(entry.request));
+    const liveExpansions = [{ systems: [...live2d.values()] }];
     for (const set of nativeSets) {
         liveExpansions.push({ provider: true, systems: sets[set].systems.map(originOf) });
     }
@@ -924,8 +940,7 @@ ${stepProgram(request.steps)}
         liveExpansions.push({ snapshot: true, systems: [entry] });
     }
     for (const expansion of liveExpansions) {
-        for (let bridge = 0; bridge < expansion.systems.length; bridge++) {
-            const entry = expansion.systems[bridge];
+        for (const entry of expansion.systems) {
             const system = systemAt(entry.set, entry.system);
             const graph = graphs[entry.set];
             const systemBlockId = graph.systemBlockIds[entry.system];
@@ -958,7 +973,7 @@ ${stepProgram(request.steps)}
                     alive: system.buffer.alive,
                     nextId: system.buffer._nextId,
                 } } : {}),
-                ...(expansion.provider ? { provider: true } : { request: expansion.request, bridge }),
+                ...(expansion.provider ? { provider: true } : {}),
                 set: entry.set,
                 system: entry.system,
                 graph: {

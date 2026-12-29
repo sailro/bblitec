@@ -12574,6 +12574,7 @@ main().catch(console.error);
 test("composes one built set's system into another's as a step the bake replays before the 2D registration", () => {
     const source = (
         pushed: string,
+        warmUp = "startParticleSystem(b);\n    animateParticleSystem(b, 1);",
     ) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
 const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
 async function main(): Promise<void> {
@@ -12585,8 +12586,7 @@ async function main(): Promise<void> {
     const b = second.systems[0]!;
     startParticleSystem(a);
     animateParticleSystem(a, 1);
-    startParticleSystem(b);
-    animateParticleSystem(b, 1);
+    ${warmUp}
     first.systems.push(${pushed});
     const renderer = createSpriteRenderer(engine, { layers: [] });
     registerNodeParticleSet2DWithBlendModes(renderer, first, { autoStart: false, invertY: false });
@@ -12602,6 +12602,14 @@ main().catch(console.error);
     assert.deepEqual(
         nodeParticles?.steps.filter((step) => step.op === "push-system"),
         [{ op: "push-system", set: 0, fromSet: 1, fromSystem: 0 }],
+    );
+    assert.equal(nodeParticles?.sprite2d[0]?.live, undefined);
+    // A pushed system the scene never stepped is the renderer's to animate.
+    assert.equal(
+        compileIrSource(source("b", ""), {
+            fileName: "node-particles-push-live.ts",
+        }).nodeParticles?.sprite2d[0]?.live,
+        true,
     );
     assert.throws(
         () =>

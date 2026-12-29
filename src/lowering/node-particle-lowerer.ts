@@ -113,6 +113,8 @@ export interface NodeParticleSprite2DEmit extends NodeParticleRegistrationEmit {
     exact: boolean;
     /** Frozen simulation whose shared sprite-sheet cells remain live. */
     retainFrozen?: true;
+    /** Scene code may read the binding's bridges. */
+    live?: true;
     /**
      * `options.autoStart ?? true`: whether the registrar starts each
      * system. The frozen registrar replays it in the driver; the live one
@@ -735,27 +737,15 @@ export class NodeParticleLowerer {
         if (sprite2d.length > 0) {
             this.assertSprite2dDefaults();
         }
-        // The live half: every system a live binding walks is lowered from
-        // its graph, and the registrar for such a binding is the pin's own
-        // per-frame animate-and-sync rather than a one-time fill.
+        // The live half: every system a binding animates is lowered from its
+        // graph, and simulated by the pin's own per-frame animate-and-sync
+        // rather than filled once.
         const liveSystems = systems.filter((entry) => entry.live);
-        const liveRequests = new Set<number>();
-        sprite2d.forEach((binding, request) => {
-            const walked = binding.systems.map(nodeParticleKey);
-            const live = walked.filter((key) =>
-                liveSystems.some(
-                    (entry) => nodeParticleKey(entry.bake) === key,
-                ),
-            );
-            if (live.length === 0) return;
-            if (live.length !== walked.length) {
-                throw new Error(
-                    "A pure-2D node-particle binding walks both live and " +
-                        `frozen systems; the registrar takes one kind.${refusalSite}`,
-                );
-            }
-            liveRequests.add(request);
-        });
+        const simulated = new Set(
+            liveSystems
+                .map((entry) => nodeParticleKey(entry.bake))
+                .filter((key) => hooked.has(key)),
+        );
         const liveLowerer = new NodeParticleLiveLowerer(this.context);
         const nativeSystems = systems.filter(
             (entry) => entry.live || entry.continuation,
@@ -787,19 +777,19 @@ export class NodeParticleLowerer {
                 ? this.frozenSectionCpp(systems, sprite2d, lowered)
                 : undefined;
         const live =
-            liveRequests.size > 0
-                ? liveSimulationsCpp(lowered, sprite2d, liveRequests)
+            simulated.size > 0
+                ? liveSimulationsCpp(lowered, sprite2d, simulated)
                 : undefined;
         const registration =
             sprite2d.length > 0
                 ? particleSprite2DRegistration(
                       this.context,
-                      sprite2d.map((binding, request) => ({
+                      sprite2d.map((binding) => ({
                           ...binding,
                           retained: !!binding.retainFrozen,
                           systems: binding.systems.map((entry) => ({
                               ...entry,
-                              ...(liveRequests.has(request)
+                              ...(simulated.has(nodeParticleKey(entry))
                                   ? { simulation: simulationSymbol(entry) }
                                   : {}),
                           })),
@@ -1818,29 +1808,23 @@ function simulationSymbol(entry: { set: number; system: number }): string {
 }
 
 /**
- * The simulations the live pure-2D bindings walk, each lowered by
+ * The live simulations the pure-2D bindings walk, each lowered by
  * `NodeParticleLiveLowerer` into its own namespace.
  */
 function liveSimulationsCpp(
     lowered: ReadonlyMap<string, LoweredLiveSystem>,
     sprite2d: readonly NodeParticleSprite2DEmit[],
-    liveRequests: ReadonlySet<number>,
+    simulated: ReadonlySet<string>,
 ): string {
-    const rows = new Map<string, string>();
-    sprite2d.forEach((binding, request) => {
-        if (!liveRequests.has(request)) return;
-        for (const entry of binding.systems) {
-            const system = lowered.get(nodeParticleKey(entry));
-            if (!system)
-                throw new Error(
-                    `No live lowering for node-particle system ${nodeParticleKey(entry)}.`,
-                );
-            rows.set(
+    const rows = new Map(
+        sprite2d
+            .flatMap((binding) => binding.systems)
+            .filter((entry) => simulated.has(nodeParticleKey(entry)))
+            .map((entry) => [
                 simulationSymbol(entry),
-                `live_simulation<${system.namespace}::state>`,
-            );
-        }
-    });
+                `live_simulation<${lowered.get(nodeParticleKey(entry))!.namespace}::state>`,
+            ]),
+    );
     return `
 /** One lowered system's operations, over the state its namespace's accessor owns. */
 template <auto state>
