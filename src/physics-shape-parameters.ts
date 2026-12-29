@@ -45,7 +45,7 @@ const qualifiedShapeParameterStorage = (shape: ShapeParameterKind): string => {
 };
 
 /** How one of those members compiles: a number or an `{ x, y, z }`. */
-type ShapeParameterKind = (typeof SHAPE_PARAMETERS)[number][2];
+export type ShapeParameterKind = (typeof SHAPE_PARAMETERS)[number][2];
 
 /** An optional physics lane (`SHAPE_PARAMETERS`' storage): absent, or the value spelled. */
 export function nullablePhysicsLaneCpp(

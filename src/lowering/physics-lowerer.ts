@@ -18,7 +18,7 @@
  * - `createPhysicsAggregate`'s own ordering (shape, body, shape assignment,
  *   material, then mass) and its `?? 0.2` friction/restitution defaults;
  * - the shape sizing `_buildShapeParams` derives from the mesh's own bound
- *   pair and the node's scaling, term for term.
+ *   pair and the node's scaling (`physics-shape-params-lowerer.ts`).
  *
  * What it deliberately does NOT emit is any solver arithmetic. There is
  * none in the pinned module to emit.
@@ -28,14 +28,10 @@
  * contract is in `docs/fidelity.md#physics-contract`.
  */
 import ts from "typescript";
-import {
-    statementKind,
-    type LoweredSource,
-    type LoweringContext,
-} from "./context.js";
+import { type LoweredSource, type LoweringContext } from "./context.js";
 import { lowerPhysicsBodyControls } from "./physics-body-control-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { pinnedErrorCodeOf } from "./pinned-error.js";
+import { pinnedErrorCode, pinnedErrorCodeOf } from "./pinned-error.js";
 import {
     lowerObjectComponents,
     lowerPinnedFunction,
@@ -49,6 +45,7 @@ import {
     pinnedOptionDefaults,
     pinnedOptionFallback,
 } from "./pinned-option-defaults.js";
+import { lowerPhysicsShapeParams } from "./physics-shape-params-lowerer.js";
 import { lowerPhysicsQueries } from "./physics-query-lowerer.js";
 import { lowerPhysicsContainer } from "./physics-container-lowerer.js";
 import {
@@ -84,7 +81,6 @@ import {
     floatingOriginStructs,
     havokFloatingOriginModule,
 } from "./physics-floating-origin-lowerer.js";
-import { bindingElementKey, sameSource } from "../compiler/syntax.js";
 
 /**
  * The five geometry lanes both pinned bags declare, as a struct body.
@@ -142,9 +138,6 @@ interface PhysicsLoweringOptions {
     readonly thinInstances?: boolean;
 }
 
-/** The pinned builder every aggregate's shape parameters come from. */
-const buildShapeParams = "_buildShapeParams";
-
 /** The pinned factory both shape paths fork on. */
 const primitiveShapeHandle = "createPrimitivePhysicsShapeHandle";
 
@@ -163,22 +156,6 @@ const PRIMITIVE_SHAPE_ARMS: ReadonlyArray<readonly [string, string, string]> = [
     ["CAPSULE", "HP_Shape_CreateCapsule", "physics_shape_create_capsule"],
     ["CYLINDER", "HP_Shape_CreateCylinder", "physics_shape_create_cylinder"],
 ];
-
-/**
- * `_buildShapeParams`'s prelude scalars, as (the pin's name, the emitted
- * field).
- *
- * One table because four things have to agree about each pair: the binding
- * every case reads it through, the emitted struct's field, the assignment
- * that fills it, and the declaration inventory below. Stated four times, a
- * mismatched pairing -- binding `scaleY` while assigning from
- * `scaleYMagnitude` -- would pass every check and ship the wrong scale.
- */
-const PRELUDE_SCALARS = [
-    ["scaleX", "scale_x"],
-    ["scaleY", "scale_y"],
-    ["scaleZ", "scale_z"],
-] as const;
 
 export class PhysicsLowerer {
     public constructor(private readonly context: LoweringContext) {}
@@ -260,430 +237,6 @@ export class PhysicsLowerer {
             this.context.sourceFile(modulePath),
             name,
         );
-    }
-
-    /**
-     * `_buildShapeParams`, translated from its own AST.
-     *
-     * 1.25.0 deleted `_boundingCenter`, `_boundingExtents` and
-     * `_boundingRadius` and states the whole derivation inline instead --
-     * scaled by the node's own scaling, with a capsule and a cylinder
-     * spanning the mesh's Y range where the old defaults gave both the unit
-     * segment. So the port follows the derivation to where it now lives:
-     * every number below is one of the pin's own expressions.
-     *
-     * Two specializations, and they are the ones the deleted helpers
-     * already made: the optional bound arrays become `MeshLocalBounds`'
-     * two sides, with each `??` taking the pin's own literal, and every component
-     * widens to the JavaScript-number double the pin computes in.
-     *
-     * Every per-case `??` is emitted as its RIGHT arm alone -- the derived
-     * value, read from the pin rather than restated. The left arm is the
-     * aggregate's own explicit override, and it lives at the one call site
-     * that has an options bag to read it from (`create_physics_aggregate`),
-     * because the other caller of these helpers -- a standalone
-     * `createPhysicsShape` -- has none.
-     */
-    private lowerShapeParams(): string {
-        const build = this.context.functionDeclaration(
-            havokModule,
-            buildShapeParams,
-        );
-        const root = this.context.functionDeclaration(
-            havokModule,
-            "_rootShapeParams",
-        );
-        const infer = this.context.functionDeclaration(
-            primitiveShapeParamsModule,
-            "inferPrimitiveShapeParams",
-        );
-        if (
-            !build.declaration.body ||
-            !root.declaration.body ||
-            !infer.declaration.body
-        ) {
-            this.context.contractError(
-                build.declaration,
-                `Expected ${buildShapeParams}, _rootShapeParams and inferPrimitiveShapeParams to have bodies.`,
-            );
-        }
-        const statementName = (statement: ts.Statement): string =>
-            ts.isVariableStatement(statement)
-                ? statement.declarationList.declarations
-                      .map((entry) =>
-                          ts.isIdentifier(entry.name) ? entry.name.text : "",
-                      )
-                      .join(", ")
-                : statementKind(statement);
-        this.context.assertStatementInventory(
-            build.declaration,
-            build.declaration.body.statements,
-            buildShapeParams,
-            "the emitted builder reads node bounds and delegates unparented scaling to _rootShapeParams",
-            ["min", "max", "return statement"],
-            statementName,
-        );
-        const buildReturn = build.declaration.body.statements[2]!;
-        if (!ts.isReturnStatement(buildReturn) || !buildReturn.expression) {
-            this.context.contractError(
-                buildReturn,
-                `Expected ${buildShapeParams} to return its delegated shape parameters.`,
-            );
-        }
-        this.context.assertExpressionShape(
-            buildReturn.expression,
-            "world._parent?.shapeParams(world, node, type, options, applyNodeScale, min, max) ?? _rootShapeParams(node.scaling, type, options, applyNodeScale, min, max)",
-            "_buildShapeParams delegation",
-        );
-        this.context.assertStatementInventory(
-            root.declaration,
-            root.declaration.body.statements,
-            "_rootShapeParams",
-            "the emitted builder computes signed root scale and delegates to inferPrimitiveShapeParams",
-            ["scaleY", "return statement"],
-            statementName,
-        );
-        const scaleParam = root.declaration.parameters[0];
-        if (!scaleParam || !ts.isObjectBindingPattern(scaleParam.name)) {
-            this.context.contractError(
-                root.declaration,
-                "Expected _rootShapeParams parameter 0 to destructure { x, y, z }.",
-            );
-        }
-        const rootAxes = scaleParam.name.elements.map((element) =>
-            bindingElementKey(element),
-        );
-        if (rootAxes.join(",") !== "x,y,z") {
-            this.context.contractError(
-                scaleParam,
-                "Expected _rootShapeParams parameter 0 to bind x, y, z.",
-            );
-        }
-        const rootReturn = root.declaration.body.statements[1]!;
-        const rootCall =
-            ts.isReturnStatement(rootReturn) &&
-            rootReturn.expression &&
-            ts.isCallExpression(rootReturn.expression)
-                ? rootReturn.expression
-                : undefined;
-        if (
-            !rootCall ||
-            !sameSource(rootCall.expression, "inferPrimitiveShapeParams") ||
-            rootCall.arguments.length !== 7
-        ) {
-            this.context.contractError(
-                rootReturn,
-                "Expected _rootShapeParams to return inferPrimitiveShapeParams(type, options, min, max, scaleX, scaleY, scaleZ).",
-            );
-        }
-        const endpointX = this.context.numericParameterDefault(
-            infer.declaration,
-            7,
-            "endpointX",
-        );
-        const endpointZ = this.context.numericParameterDefault(
-            infer.declaration,
-            8,
-            "endpointZ",
-        );
-        this.context.assertStatementInventory(
-            infer.declaration,
-            infer.declaration.body.statements,
-            "inferPrimitiveShapeParams",
-            "the emitted shape helpers restate the primitive parameter derivations",
-            ["extents", "params", "if statement", "return statement"],
-            statementName,
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(infer.declaration, "params"),
-            "{ center: options.center, rotation: options.rotation }",
-            "inferPrimitiveShapeParams initial params",
-        );
-        const branch = infer.declaration.body.statements[2]!;
-        if (
-            !ts.isIfStatement(branch) ||
-            !ts.isBlock(branch.thenStatement) ||
-            !branch.elseStatement ||
-            !ts.isIfStatement(branch.elseStatement) ||
-            !ts.isBlock(branch.elseStatement.thenStatement) ||
-            branch.elseStatement.elseStatement !== undefined
-        ) {
-            this.context.contractError(
-                branch,
-                "Expected inferPrimitiveShapeParams to branch on SPHERE/BOX and CAPSULE/CYLINDER.",
-            );
-        }
-        this.context.assertExpressionShape(
-            branch.expression,
-            "type === PhysicsShapeType.SPHERE || type === PhysicsShapeType.BOX",
-            "inferPrimitiveShapeParams SPHERE/BOX branch",
-        );
-        this.context.assertExpressionShape(
-            branch.elseStatement.expression,
-            "type === PhysicsShapeType.CAPSULE || type === PhysicsShapeType.CYLINDER",
-            "inferPrimitiveShapeParams CAPSULE/CYLINDER branch",
-        );
-        const sphereBoxStmts = branch.thenStatement.statements;
-        if (
-            sphereBoxStmts.length !== 2 ||
-            !ts.isIfStatement(sphereBoxStmts[0]!) ||
-            !ts.isBlock(sphereBoxStmts[0].thenStatement) ||
-            !sphereBoxStmts[0].elseStatement ||
-            !ts.isBlock(sphereBoxStmts[0].elseStatement)
-        ) {
-            this.context.contractError(
-                branch.thenStatement,
-                "Expected SPHERE/BOX branch to assign radius/extents and then center.",
-            );
-        }
-        this.context.assertExpressionShape(
-            sphereBoxStmts[0].expression,
-            "type === PhysicsShapeType.SPHERE",
-            "inferPrimitiveShapeParams SPHERE guard",
-        );
-        const derivedOverride = (
-            owner: ts.Node,
-            property: string,
-            operator: ts.SyntaxKind = ts.SyntaxKind.EqualsToken,
-        ): ts.Expression => {
-            const assignment = this.context
-                .findNodes(owner, ts.isBinaryExpression)
-                .find(
-                    (candidate) =>
-                        candidate.operatorToken.kind === operator &&
-                        this.context.expressionMatchesShape(
-                            candidate.left,
-                            `params.${property}`,
-                        ),
-                );
-            if (!assignment) {
-                return this.context.contractError(
-                    owner,
-                    `Expected inferPrimitiveShapeParams to assign params.${property}.`,
-                );
-            }
-            if (operator === ts.SyntaxKind.QuestionQuestionEqualsToken) {
-                return assignment.right;
-            }
-            const derived = this.context.nullishDefault(assignment.right);
-            if (!derived) {
-                return this.context.contractError(
-                    assignment.right,
-                    `Expected inferPrimitiveShapeParams to derive params.${property} behind an option '??'.`,
-                );
-            }
-            return derived.right;
-        };
-        const axes = ["x", "y", "z"] as const;
-        const scalar = (cpp: string): PinnedBinding => ({
-            cpp,
-            type: "scalar",
-        });
-        const rootLowerer = new PinnedNumericLowerer(root.file, {
-            bindings: new Map<string, PinnedBinding>([
-                ...axes.map((axis): [string, PinnedBinding] => [
-                    axis,
-                    scalar(`static_cast<double>(scaling.${axis})`),
-                ]),
-                ["scaleY", scalar("signed_scale_y")],
-                ["applyNodeScale", { cpp: "apply_node_scale", type: "bool" }],
-            ]),
-            calls: new Map(),
-        });
-        const signedScaleY = rootLowerer.expression(
-            this.context.variableInitializer(root.declaration, "scaleY"),
-        );
-        const rootScaleExprs = [4, 5, 6].map((index) =>
-            rootLowerer.expression(rootCall.arguments[index]!),
-        );
-        const makeInferLowerer = (
-            extra: readonly (readonly [string, PinnedBinding])[] = [],
-        ) =>
-            new PinnedNumericLowerer(infer.file, {
-                bindings: new Map<string, PinnedBinding>([
-                    ...PRELUDE_SCALARS.map(
-                        ([pinned, field]): [string, PinnedBinding] => [
-                            pinned,
-                            scalar(`shape.${field}`),
-                        ],
-                    ),
-                    ...axes.flatMap(
-                        (axis, index): Array<[string, PinnedBinding]> => [
-                            [`min[${index}]`, scalar(`shape.minimum.${axis}`)],
-                            [`max[${index}]`, scalar(`shape.maximum.${axis}`)],
-                        ],
-                    ),
-                    ["extents", { cpp: "shape.extents", type: "vec3" }],
-                    [
-                        "endpointX",
-                        scalar(this.context.doubleLiteral(endpointX)),
-                    ],
-                    [
-                        "endpointZ",
-                        scalar(this.context.doubleLiteral(endpointZ)),
-                    ],
-                    ...extra,
-                ]),
-                calls: new Map(),
-            });
-        const lowerer = makeInferLowerer();
-        const vector = (
-            expression: ts.Expression,
-            numeric = lowerer,
-        ): string => {
-            const unwrapped = this.context.unwrapExpression(expression);
-            if (!ts.isObjectLiteralExpression(unwrapped)) {
-                return numeric.expression(unwrapped);
-            }
-            return `Vec3d{${lowerObjectComponents(
-                this.context,
-                numeric,
-                unwrapped,
-                [...axes],
-            ).join(", ")}}`;
-        };
-        const buildLowerer = new PinnedNumericLowerer(build.file, {
-            bindings: new Map<string, PinnedBinding>([
-                ["node.boundMin", { cpp: "box.minimum", type: "bool" }],
-                ["node.boundMax", { cpp: "box.maximum", type: "bool" }],
-            ]),
-            calls: new Map(),
-        });
-        const boundVector = (name: "min" | "max"): string => {
-            const member = name === "min" ? "minimum" : "maximum";
-            const initializer = this.context.variableInitializer(
-                build.declaration,
-                name,
-            );
-            const split = this.context.nullishDefault(initializer);
-            const fallback = split
-                ? this.context.unwrapExpression(split.right)
-                : undefined;
-            if (
-                !split ||
-                !fallback ||
-                !ts.isArrayLiteralExpression(fallback) ||
-                fallback.elements.length !== axes.length
-            ) {
-                this.context.contractError(
-                    initializer,
-                    `Expected ${buildShapeParams}'s '${name}' to be the ` +
-                        "optional bound array over a three-component " +
-                        "literal fallback.",
-                );
-            }
-            const present = buildLowerer.expression(split.left);
-            return `Vec3d{${axes
-                .map(
-                    (axis, index) =>
-                        `${present} ? static_cast<double>(` +
-                        `box.${member}->${axis}) : ` +
-                        this.context.doubleLiteral(
-                            this.context.numericValue(
-                                fallback.elements[index]!,
-                                build.file,
-                            ),
-                        ),
-                )
-                .join(", ")}}`;
-        };
-        const sphereRadius = lowerer.expression(
-            derivedOverride(sphereBoxStmts[0].thenStatement, "radius"),
-        );
-        const boxExtents = vector(
-            derivedOverride(sphereBoxStmts[0].elseStatement, "extents"),
-        );
-        const center = vector(
-            derivedOverride(
-                sphereBoxStmts[1]!,
-                "center",
-                ts.SyntaxKind.QuestionQuestionEqualsToken,
-            ),
-        );
-        const segmentBlock = branch.elseStatement.thenStatement;
-        const segmentDecls = this.context.findNodes(
-            segmentBlock,
-            ts.isVariableDeclaration,
-        );
-        const segment = (caseName: "CAPSULE" | "CYLINDER"): string => {
-            const isCapsule = caseName === "CAPSULE";
-            const segLowerer = makeInferLowerer([
-                [
-                    "type === PhysicsShapeType.CAPSULE",
-                    {
-                        cpp: isCapsule ? "true" : "false",
-                        type: "bool",
-                        staticBoolean: isCapsule,
-                    },
-                ],
-            ]);
-            const locals = segmentDecls
-                .map((local) => {
-                    if (!ts.isIdentifier(local.name) || !local.initializer) {
-                        return this.context.contractError(
-                            local,
-                            `Expected the ${caseName} local to be a named initialized binding.`,
-                        );
-                    }
-                    const expr = segLowerer.expression(local.initializer);
-                    segLowerer.bindLocal(local.name, scalar(local.name.text));
-                    return `    const double ${local.name.text} = ${expr};\n`;
-                })
-                .join("");
-            return `PinnedSegmentShape ${caseName.toLowerCase()}_shape(
-    const PinnedShapeBounds& shape) {
-${locals}    return PinnedSegmentShape{
-        ${segLowerer.expression(derivedOverride(segmentBlock, "radius"))},
-        ${vector(derivedOverride(segmentBlock, "pointA"), segLowerer)},
-        ${vector(derivedOverride(segmentBlock, "pointB"), segLowerer)}};
-}`;
-        };
-        return `struct PinnedShapeBounds {
-${PRELUDE_SCALARS.map(([, field]) => `    double ${field} = 0.0;`).join("\n")}
-    Vec3d minimum{};
-    Vec3d maximum{};
-    Vec3d extents{};
-};
-
-/** A capsule's and a cylinder's own three parameters. */
-struct PinnedSegmentShape {
-    double radius = 0.0;
-    Vec3d point_a{};
-    Vec3d point_b{};
-};
-
-PinnedShapeBounds pinned_shape_bounds(
-    const MeshLocalBounds& box,
-    const Vec3& scaling, bool apply_node_scale = true) {
-    PinnedShapeBounds shape{};
-    const double signed_scale_y = ${signedScaleY};
-    shape.scale_x = ${rootScaleExprs[0]};
-    shape.scale_y = ${rootScaleExprs[1]};
-    shape.scale_z = ${rootScaleExprs[2]};
-    shape.minimum = ${boundVector("min")};
-    shape.maximum = ${boundVector("max")};
-    shape.extents = ${vector(
-        this.context.variableInitializer(infer.declaration, "extents"),
-    )};
-    return shape;
-}
-
-/** The centre the SPHERE and BOX cases both state. */
-Vec3d bounding_center(const PinnedShapeBounds& shape) {
-    return ${center};
-}
-
-double sphere_radius(const PinnedShapeBounds& shape) {
-    return ${sphereRadius};
-}
-
-Vec3d box_extents(const PinnedShapeBounds& shape) {
-    return ${boxExtents};
-}
-
-${segment("CAPSULE")}
-
-${segment("CYLINDER")}`;
     }
 
     /**
@@ -1069,20 +622,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             ],
         ],
         [
-            // The material array in the pin own field order. Which combine
-            // mode applies to which channel travels across the PAL surface
-            // as data, so a flip upstream has to fail here. The static
-            // channel is its own parameter since 1.25.0; the emitted
-            // template still writes ONE friction into both, which is only
-            // right while that parameter defaults to the dynamic one -- so
-            // the default is asserted beside the array rather than assumed
-            // (`staticFrictionDefault` below).
-            "setPhysicsShapeMaterial",
-            [
-                "[staticFriction, friction, restitution, combines.MINIMUM, combines.MAXIMUM]",
-            ],
-        ],
-        [
             // The motion-type mapping the generated body factory performs.
             // Upstream does not pass its own enum to the solver either.
             "nativeMotionType",
@@ -1270,7 +809,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             resolve,
             PhysicsLowerer.inventoryContracts,
         );
-        this.assertStaticFrictionDefault();
+        this.assertShapeMaterialWrite();
         // The accumulator's rules live in a class METHOD, which
         // `pinnedDeclaration` does not reach -- but the walk only ever needs a
         // root to search and an owner to blame, so the module file is a legal
@@ -1291,52 +830,34 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
     }
 
     /**
-     * The two rules `MeshAccumulator` states that the emitted accumulator
-     * restates, asserted where they are stated.
-     *
-     * They cannot go in `shapeContracts`: `MeshAccumulator` is a class and
-     * its rules live in a METHOD, which `functionDeclaration` does not
-     * reach. Both are silent if they drift. The offset is read before the
-     * node's own vertices join the list, so a pin that moved the read would
-     * address a child's triangles into the wrong vertices; and the winding
-     * reversal decides which side of every triangle the back end pushes a
-     * resting body out of.
+     * `setPhysicsShapeMaterial`: the tuple's channel order, the combine mode
+     * of each channel, and the static friction that is the dynamic one where
+     * a caller leaves it out.
      */
-    /**
-     * `setPhysicsShapeMaterial`'s static-friction parameter defaults to the
-     * dynamic one.
-     *
-     * The emitted setter resolves an absent static friction to the dynamic
-     * one, which is the pin's behaviour only because that is the parameter
-     * default -- and the aggregate, the reached caller that passes four
-     * arguments, is what makes one friction reach both channels. A pin that
-     * gave the static channel a default of its own would keep the array
-     * shape above and change the simulation, so the DEFAULT is what has to
-     * be read.
-     */
-    private assertStaticFrictionDefault(): void {
+    private assertShapeMaterialWrite(): void {
         const declaration = this.pinnedDeclaration("setPhysicsShapeMaterial");
-        const parameter = declaration.parameters.find(
-            (candidate) =>
-                ts.isIdentifier(candidate.name) &&
-                candidate.name.text === "staticFriction",
+        this.context.assertStatementShapes(
+            declaration,
+            declaration.body!.statements,
+            `
+            const combines = world._hknp.MaterialCombine;
+            const material = [staticFriction, friction, restitution, combines.MINIMUM, combines.MAXIMUM];
+            world._hknp.HP_Shape_SetMaterial(shape._hkShape, material);
+        `,
+            "shape material write",
         );
+        const parameter = declaration.parameters[4];
         if (
             !parameter?.initializer ||
             !this.context.expressionMatchesShape(
                 parameter.initializer,
                 "friction",
             )
-        ) {
+        )
             this.context.contractError(
                 parameter ?? declaration,
-                "Expected setPhysicsShapeMaterial's staticFriction to " +
-                    "default to friction. The generated setter resolves an " +
-                    "absent one that way, which is what puts a single " +
-                    "friction into both material channels at the pin's own " +
-                    "four-argument call sites.",
+                "Expected setPhysicsShapeMaterial's staticFriction to default to friction.",
             );
-        }
     }
 
     /**
@@ -1425,18 +946,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 "expression statement",
                 // return body;
                 "return statement",
-            ],
-        ],
-        [
-            "setPhysicsShapeMaterial",
-            "the emitted set_physics_shape_material restates the material write",
-            [
-                // const combines = world._hknp.MaterialCombine;
-                "variable statement",
-                // the five-term material array
-                "variable statement",
-                // world._hknp.HP_Shape_SetMaterial(shape._hkShape, material);
-                "expression statement",
             ],
         ],
         [
@@ -1606,8 +1115,12 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             "PhysicsPrestepType",
             motionTypesModule,
         );
-        const shapeParams = this.lowerShapeParams();
+        const shapeParams = lowerPhysicsShapeParams(this.context, shapeTypes);
         const primitiveHandle = this.lowerPrimitiveShapeHandle();
+        const aggregateShapeCode = pinnedErrorCode(
+            this.context,
+            this.pinnedDeclaration("createPhysicsAggregate"),
+        );
         const floatingOriginUnsupportedCode = pinnedErrorCodeOf(
             this.context,
             "${a0} is not supported on a floating-origin physics world.",
@@ -2297,11 +1810,6 @@ PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
     return *world;
 }
 
-// ${this.context.provenance(
-            havokModule,
-            buildShapeParams,
-            "typed-array reads specialized onto MeshLocalBounds",
-        )}
 ${shapeParams}
 
 // ${this.context.provenance(havokModule, primitiveShapeHandle)}
@@ -3128,24 +2636,7 @@ ${regionGuard}            for (const pal::PhysicsTriggerEvent& event :
 
 `
         : ""
-}/**
- * The three terms a capsule and a cylinder share, each taking the
- * aggregate's own override through the pin's \`??\`.
- *
- * Both pinned cases state the same three assignments over a segment their
- * own arm derived, so the derivation stays two functions -- the pin's two
- * cases -- and what they do with the result is one.
- */
-void apply_segment_params(
-    PhysicsShapeParameters& params,
-    const PhysicsAggregateOptions& options,
-    const PinnedSegmentShape& segment) {
-    params.radius = options.radius ? *options.radius : segment.radius;
-    params.point_a = options.point_a ? *options.point_a : segment.point_a;
-    params.point_b = options.point_b ? *options.point_b : segment.point_b;
-}
-
-PhysicsAggregate create_physics_aggregate(
+}PhysicsAggregate create_physics_aggregate(
     PhysicsWorldHandle handle,
     MeshHandle mesh,
     PhysicsShapeType type,
@@ -3153,7 +2644,6 @@ PhysicsAggregate create_physics_aggregate(
     PhysicsWorld& world = physics_world_record(handle);
     Engine& engine = *world.engine;
     const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
 ${
     thin
         ? `    if (world.thin_enabled) thin_validate(world, physics_node(mesh));
@@ -3161,52 +2651,14 @@ ${
         : ""
 }
 
-    // \`_buildShapeParams\` then the primitive factory, which is the pin's
-    // own pair: the bounds-derived parameters take each explicit override
-    // through the same \`??\`, and the factory settles what is still absent.
     PhysicsShape shape{options.shape};
     if (shape.handle.value == 0) {
-      const PinnedShapeBounds sized =
-          pinned_shape_bounds(bounds, record.scaling${thin ? ", !(world.thin_enabled && world.thin_advanced && record.thin_instances)" : ""});
-      PhysicsShapeParameters params{};
-      // \`if (options.center) params.center = options.center;\` sits BEFORE
-      // the switch upstream, so a capsule or a cylinder carries an explicit
-      // centre too even though neither case states one; the two cases that
-      // do state one then take it through their own \`??\`.
-      if (options.center) {
-          params.center = *options.center;
-      }
-      switch (type) {
-        case PhysicsShapeType::SPHERE:
-            params.radius =
-                options.radius ? *options.radius : sphere_radius(sized);
-            if (!params.center) {
-                params.center = bounding_center(sized);
-            }
-            break;
-        case PhysicsShapeType::BOX:
-            params.extents = options.extents
-                ? *options.extents
-                : box_extents(sized);
-            if (!params.center) {
-                params.center = bounding_center(sized);
-            }
-            break;
-        case PhysicsShapeType::CAPSULE:
-            apply_segment_params(params, options, capsule_shape(sized));
-            break;
-        case PhysicsShapeType::CYLINDER:
-            apply_segment_params(params, options, cylinder_shape(sized));
-            break;
-          default:
-              break;
-      }
+      const PhysicsShapeParameters params = build_shape_params(
+          mesh_local_bounds(engine, record), record.scaling, type, options, ${thin ? "!(world.thin_enabled && world.thin_advanced && record.thin_instances)" : "true"});
       const std::optional<pal::PhysicsShapeHandle> primitive =
           primitive_physics_shape_handle(type, params);
       if (!primitive) {
-          throw std::runtime_error(
-              "createPhysicsAggregate supports only primitive physics "
-              "shapes.");
+          throw std::runtime_error("#${aggregateShapeCode}");
       }
       shape.handle = *primitive;
     }
@@ -3255,43 +2707,11 @@ ${
 }  // namespace bbl::upstream
 `;
 
-        this.assertShapeParameterLanesRead(source);
         return {
             header,
             source,
             modulePath: havokModule,
             symbolName: "createHavokWorld",
         };
-    }
-
-    /**
-     * Every geometry lane the options bag carries is read by the body that
-     * consumes it.
-     *
-     * `SHAPE_PARAMETERS` keeps the struct and the intrinsic in step, which is
-     * a claim about LAYOUT. Nothing kept the readers in step, and that is
-     * exactly the defect this table was introduced to fix: `radius` reached
-     * `PhysicsAggregateOptions`, travelled into the struct, and both segment
-     * arms ignored it -- accepted and dropped rather than refused. The
-     * sibling check `assertShapeParameterMembers` already asks the pin's
-     * interface the same question from the other side; this one asks the
-     * emitted text.
-     */
-    private assertShapeParameterLanesRead(source: string): void {
-        const unread = SHAPE_PARAMETERS.filter(
-            ([, field]) => !source.includes(`options.${field}`),
-        ).map(([pinned]) => pinned);
-        if (unread.length > 0) {
-            this.context.contractError(
-                this.context.functionDeclaration(
-                    havokModule,
-                    "createPhysicsAggregate",
-                ).declaration,
-                `The emitted aggregate factory never reads [${unread.join(", ")}], ` +
-                    "so a scene passing one would have it accepted and dropped. " +
-                    "Every lane SHAPE_PARAMETERS lays into PhysicsAggregateOptions " +
-                    "has to be taken through the pin's own `??` by an arm here.",
-            );
-        }
     }
 }
