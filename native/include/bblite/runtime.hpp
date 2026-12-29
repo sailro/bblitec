@@ -1136,6 +1136,9 @@ public:
     [[nodiscard]] double operator[](std::size_t lane) const {
         return program_ ? program_->read(lane) : lanes_[lane];
     }
+    [[nodiscard]] std::array<double, 3> lanes() const {
+        return {(*this)[0], (*this)[1], (*this)[2]};
+    }
     void set(std::size_t lane, double value) {
         if (program_)
             program_->write(lane, value);
