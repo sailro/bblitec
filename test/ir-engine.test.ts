@@ -15146,6 +15146,16 @@ main().catch(console.error);
     assert.match(cpp, /\.alpha_to_coverage = true\b/);
 });
 
+test("caches a shader material's uniform slots where the program asks for it", () => {
+    const { cpp } = compileIrSource(
+        engineProgram("    enableShaderMaterialUniformCaching();", {
+            imports: ["enableShaderMaterialUniformCaching"],
+        }),
+        { fileName: "uniform-caching.ts" },
+    );
+    assert.match(cpp, /bbl::enable_shader_uniform_caching\(\);/);
+});
+
 test("stores a material colour a call returns as a tuple, the call run once", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";

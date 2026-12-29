@@ -10376,11 +10376,10 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     enableShaderMaterialUniformCaching: {
-        inert: true,
         features: [],
         parameters: [],
         required: 0,
-        spellNoEngine: () => "",
+        spellNoEngine: () => "bbl::enable_shader_uniform_caching()",
         synchronous: true,
     },
     /** Browser WebGPU pipeline warm-up hint: native builds pipelines ahead of time, so this resolves immediately. */

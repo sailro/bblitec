@@ -1,6 +1,7 @@
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { renderTaskShaderPacketOwnersCpp } from "../src/lowering/render-task-mesh-refresh.js";
+import { lowerShaderUniformSnapshot } from "../src/lowering/shader-uniforms.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -81,5 +82,58 @@ int main() {
             timeoutMs: 10000,
             expectedOutput: "",
         },
+    );
+});
+
+test("cached uniform writes upload only the slots whose version moved", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native compiler unavailable");
+        return;
+    }
+    runGeneratedProgram(
+        tools,
+        "shader-uniform-caching",
+        `#include <bblite/runtime.hpp>
+#include <bblite/shader_uniforms.hpp>
+#include <cassert>
+#include <cstring>
+namespace bbl {
+${lowerShaderUniformSnapshot(new LoweringContext())}
+}
+int main() {
+    using namespace bbl;
+    MaterialRecord material;
+    material.shader_uniforms = std::make_shared<ShaderUniformState>();
+    material.shader_uniform_values.resize(2);
+    auto& state = *material.shader_uniforms;
+    state.slots.resize(2);
+    for (std::uint32_t index = 0; index < 2; ++index) {
+        state.slots[index].offset = index;
+        state.slots[index].value = js::F32Array(1);
+    }
+    const auto set = [&](std::size_t index, float value) {
+        state.slots[index].value.data()[0] = value;
+        ++*state.slots[index].version;
+        ++state.version;
+    };
+    using Values = std::vector<float>;
+    set(0, 1);
+    set(1, 2);
+    assert(shader_uniform_render_values(material) == (Values{1, 2}));
+    // The default writer copies every slot once one moved the version.
+    state.slots[0].value.data()[0] = 3;
+    set(1, 4);
+    assert(shader_uniform_render_values(material) == (Values{3, 4}));
+    // The cached one keeps the slot whose own version did not move.
+    enable_shader_uniform_caching();
+    set(0, 3);
+    set(1, 4);
+    assert(shader_uniform_render_values(material) == (Values{3, 4}));
+    state.slots[0].value.data()[0] = 5;
+    set(1, 6);
+    assert(shader_uniform_render_values(material) == (Values{3, 6}));
+}
+`,
     );
 });
