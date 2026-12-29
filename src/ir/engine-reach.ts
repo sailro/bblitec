@@ -31,11 +31,7 @@ import {
     STORE_SPELLING_KIND,
     type StoreSpelling,
 } from "./engine-dispatch.js";
-import {
-    containerLiteralEntity,
-    passedKnown,
-    sceneNodeKinds,
-} from "./engine-reach-members.js";
+import { passedKnown, sceneNodeKinds } from "./engine-reach-members.js";
 import { executedUrlLocal } from "./engine-reach-ops-scene.js";
 import {
     absorbedFunctions,
@@ -110,7 +106,7 @@ export type {
     StoreSpelling,
     TaskTarget,
 };
-export { containerLiteralEntity, spellPrepared };
+export { spellPrepared };
 
 /**
  * What the engine reach records of a program. A function it follows per

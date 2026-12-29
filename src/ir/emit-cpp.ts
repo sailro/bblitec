@@ -206,11 +206,7 @@ import {
     leavesOut,
     isNullishConstant,
 } from "./model.js";
-import {
-    containerLiteralEntity,
-    type EngineReach,
-    type KeyedStore,
-} from "./engine-reach.js";
+import { type EngineReach, type KeyedStore } from "./engine-reach.js";
 import { type ShaderViewDerivation } from "./engine-reach-state.js";
 import { spellShaderViewDerivationCpp } from "./shader-material-views.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
@@ -223,6 +219,7 @@ import {
 } from "./refusal.js";
 import {
     callbackFunctions,
+    containerLiteralEntity,
     engineCallName,
     generationValue,
     nativeTypeof,

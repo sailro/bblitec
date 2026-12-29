@@ -7149,6 +7149,62 @@ const CUSTOM_EVENT_DISPATCH: PinnedCallFoldRule = {
     },
 };
 
+/**
+ * The clone the pin's container of one entity holds,
+ * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
+ * places as a container): the native runtime holds it as the clone's asset
+ * container (`bbl::cloned_asset_container`). Undefined for another expression.
+ */
+export function containerLiteralEntity(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const literal = unview(expression);
+    if (
+        literal.kind !== "object" ||
+        literal.layout.fields.length !== 1 ||
+        literal.layout.fields[0]!.name !== "entities"
+    )
+        return undefined;
+    const list = literal.fields[0] && unview(literal.fields[0]);
+    const [entity] = list?.kind === "array" ? list.elements : [];
+    return list?.kind === "array" &&
+        list.elements.length === 1 &&
+        entity &&
+        !entity.spread &&
+        engineCallName(unview(entity.value)) === "cloneTransformNode"
+        ? entity.value
+        : undefined;
+}
+
+/**
+ * The `entities` of a container the program makes itself, by its type or by
+ * the literal a local holds: the field's own value where the container is a
+ * literal of nothing else, else a read of it. Undefined for a loaded asset
+ * and for the one-clone literal the native runtime holds as one.
+ */
+function programEntities(
+    container: IrExpression,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (containerLiteralEntity(container)) return undefined;
+    const held = heldValue(container);
+    // A local typed as the pin's container reads as the literal it holds.
+    const { type } = held.kind === "object" ? held : container;
+    const field = checker.getPropertyOfType(type, "entities");
+    if (!field || engineHandleKind(type) === "asset") return undefined;
+    const literal = unview(container);
+    return literal.kind === "object" && literal.layout.fields.length === 1
+        ? literal.fields[0]
+        : {
+              node: container.node,
+              type: checker.getTypeOfSymbol(field),
+              kind: "property",
+              object: { ...container, type },
+              name: "entities",
+              optional: false,
+          };
+}
+
 const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
     // ---- statement phase (before argument hoisting) -------------------------
     // `scene.lights.push(light)` -> `addToScene(scene, light)`
@@ -7279,32 +7335,23 @@ const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
         optional: "any",
         rewriteReceiver: true,
     },
-    // `getContainerMeshes({ entities: [...] })` (single clone stays for `containerLiteralEntity`)
+    // `getContainerMeshes(container)` of an object the program makes, no loaded
+    // asset: the walk of its `entities` (a one-clone literal is the clone's
+    // asset, `containerLiteralEntity`)
     {
         kind: "call-fold",
         operation: "getContainerMeshes",
         arity: 1,
-        match: (call) => {
-            const literal = unview(call.arguments[0]!.value);
-            const entities =
-                literal.kind === "object" &&
-                literal.layout.fields.length === 1 &&
-                literal.layout.fields[0]!.name === "entities"
-                    ? literal.fields[0]
-                    : undefined;
-            const list = entities && unview(entities);
-            return list?.kind === "array" &&
-                !(
-                    list.elements.length === 1 &&
-                    engineCallName(unview(list.elements[0]!.value)) ===
-                        "cloneTransformNode"
-                )
+        match: (call, checker) => {
+            const container = call.arguments[0]!.value;
+            const entities = programEntities(container, checker);
+            return entities
                 ? {
                       ...call,
                       callee: pinnedOperationCallee(
                           "getContainerMeshes({ entities })",
                       ),
-                      arguments: [{ value: entities!, spread: false }],
+                      arguments: [{ value: entities, spread: false }],
                   }
                 : undefined;
         },

@@ -21755,6 +21755,52 @@ test("refuses a property the native runtime cannot answer with the reason its ro
         );
 });
 
+test("getContainerMeshes walks the entities of any container the program makes", () => {
+    const walked = (body: string): string =>
+        compileIrSource(
+            engineProgram(
+                `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 2);
+    addToScene(scene, first);
+    addToScene(scene, second);
+${body}`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "createBox",
+                        "getContainerMeshes",
+                        "type AssetContainer",
+                    ],
+                },
+            ),
+            { fileName: "program-container.ts" },
+        ).cpp.match(/bbl::container_meshes\([^;]*;/)?.[0] ?? "";
+    // A literal of nothing else is its list, no object made.
+    assert.doesNotMatch(
+        walked(
+            "for (const mesh of getContainerMeshes({ entities: [first, second] })) mesh.visible = false;",
+        ),
+        /native_/,
+    );
+    for (const container of [
+        "{ entities: [first, second], animationGroups: [] }",
+        "stored",
+        "annotated",
+        "make()",
+    ])
+        assert.match(
+            walked(`    const stored = { entities: [first] };
+    stored.entities.push(second);
+    const annotated: AssetContainer = { entities: [first, second] };
+    const make = () => ({ entities: [first, second] });
+    for (const mesh of getContainerMeshes(${container})) mesh.visible = false;`),
+            /->f0_entities/,
+            container,
+        );
+});
+
 test("a program's own thin-instance upload is ordinary code: the pool's fields and the device queue's writeBuffer", () => {
     const program = (body: string) =>
         `import { addToScene, createBox, createEngine, createSceneContext, registerScene, setThinInstances, startEngine, type Mesh } from "babylon-lite";

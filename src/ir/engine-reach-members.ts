@@ -169,6 +169,7 @@ import {
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
     constructorField,
+    containerLiteralEntity,
     engineCallName,
     engineConstantName,
     generationValue,
@@ -221,33 +222,6 @@ import {
     presentEngineHandleKind,
 } from "./storage.js";
 import { walker, walkFunction } from "./walk.js";
-
-/**
- * The clone the pin's container of one entity holds,
- * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
- * places as a container): the native runtime holds it as the clone's asset
- * container (`bbl::cloned_asset_container`). Undefined for another expression.
- */
-export function containerLiteralEntity(
-    expression: IrExpression,
-): IrExpression | undefined {
-    const literal = unview(expression);
-    if (
-        literal.kind !== "object" ||
-        literal.layout.fields.length !== 1 ||
-        literal.layout.fields[0]!.name !== "entities"
-    )
-        return undefined;
-    const list = literal.fields[0] && unview(literal.fields[0]);
-    const [entity] = list?.kind === "array" ? list.elements : [];
-    return list?.kind === "array" &&
-        list.elements.length === 1 &&
-        entity &&
-        !entity.spread &&
-        engineCallName(unview(entity.value)) === "cloneTransformNode"
-        ? entity.value
-        : undefined;
-}
 
 /**
  * Whether an expression writes through a value typed as a camera: a store,
