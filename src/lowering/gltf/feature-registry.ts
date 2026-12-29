@@ -10,16 +10,18 @@ interface GltfRegistryRow {
     readonly module: string;
 }
 
-/** `gltf-feature-registry.ts#_features`: every optional glTF capability. */
-export function gltfFeatureRegistry(context: LoweringContext): {
+export interface GltfFeatureRegistry {
     readonly module: string;
     readonly file: ts.SourceFile;
     /** The module's string constants, which its triggers name. */
     readonly constants: Map<string, string>;
     readonly rows: readonly GltfRegistryRow[];
-} {
-    const module = "src/loader-gltf/gltf-feature-registry.ts";
-    const file = context.sourceFile(module);
+}
+
+/** The strings a module's own variables hold, by name. */
+export function moduleStringConstants(
+    file: ts.SourceFile,
+): Map<string, string> {
     const constants = new Map<string, string>();
     for (const statement of file.statements)
         if (ts.isVariableStatement(statement))
@@ -33,6 +35,16 @@ export function gltfFeatureRegistry(context: LoweringContext): {
                         variable.name.text,
                         variable.initializer.text,
                     );
+    return constants;
+}
+
+/** `gltf-feature-registry.ts#_features`: every optional glTF capability. */
+export function gltfFeatureRegistry(
+    context: LoweringContext,
+): GltfFeatureRegistry {
+    const module = "src/loader-gltf/gltf-feature-registry.ts";
+    const file = context.sourceFile(module);
+    const constants = moduleStringConstants(file);
     const table = context.findNodes(
         file,
         (node): node is ts.VariableDeclaration =>

@@ -12,10 +12,7 @@ import { lowerComputeAabb, positionsView } from "./pinned-compute-aabb.js";
 import { lowerAccessorNormalizationCpp } from "./gltf/accessor-normalization.js";
 import { lowerGltfAccessorShape } from "./gltf/accessor-shape.js";
 import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
-import {
-    gltfFeatureRegistry,
-    gltfTriggerExtension,
-} from "./gltf/feature-registry.js";
+import { gltfTriggerExtension } from "./gltf/feature-registry.js";
 import { lowerGltfHierarchy } from "./gltf/hierarchy.js";
 import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
 import { lowerGltfMaterialAssembly } from "./gltf/material-assembly.js";
@@ -99,10 +96,15 @@ const refusedPredicates: ReadonlyMap<
 /** The checks a document fails when it reaches a capability this loader lacks. */
 function lowerRuntimeGltfRefusals(
     context: LoweringContext,
-    features: ReturnType<typeof lowerGltfMaterialProperties>["features"],
+    {
+        features,
+        registry: { file, constants, rows },
+    }: Pick<
+        ReturnType<typeof lowerGltfMaterialProperties>,
+        "features" | "registry"
+    >,
     options: GltfRuntimeLoaderOptions,
 ): string {
-    const { constants, rows } = gltfFeatureRegistry(context);
     const checks: string[] = [];
     const refuse = (condition: string, names: string): void => {
         checks.push(
@@ -153,7 +155,7 @@ function lowerRuntimeGltfRefusals(
     }
     if (unread.size > 0)
         context.contractError(
-            context.sourceFile(registryPath("gltf-feature-registry")),
+            file,
             `The glTF feature registry no longer loads ${[...unread].join(", ")}.`,
         );
     if (options.cameras)
@@ -309,7 +311,7 @@ ${gltfBitmapDecodeCpp}
 
 ${gltfMaterialStagingCpp(false)}
 
-${lowerRuntimeGltfRefusals(context, materialProperties.features, options)}
+${lowerRuntimeGltfRefusals(context, materialProperties, options)}
 
 ${positionsView({
     name: "GltfPositionsView",

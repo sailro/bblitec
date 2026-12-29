@@ -191,20 +191,6 @@ ${body}
 
 /** Complete descriptor lookup and formulas use the shared material object lowerer. */
 export function lowerGltfSamplers(context: LoweringContext): string {
-    const lower = (module: string, name: string, cpp: string) =>
-        lowerGltfMaterialObjectFunction(
-            context,
-            {
-                module,
-                name,
-                cpp,
-                ...gltfMaterialBody(
-                    context,
-                    context.functionDeclaration(module, name).declaration,
-                ),
-            },
-            () => undefined,
-        );
     const descriptor = context.functionDeclaration(
         module,
         "gltfTexSamplerDesc",
@@ -240,7 +226,17 @@ export function lowerGltfSamplers(context: LoweringContext): string {
                 `    if (const auto value = descriptor.get(${JSON.stringify(property)}); !value.nullish()) result.${field} = value.${kind}();`,
         )
         .join("\n");
-    return `${lower(module, "gltfTexSamplerDesc", "gltf_source_sampler_desc")}
+    const source = lowerGltfMaterialObjectFunction(
+        context,
+        {
+            module,
+            name: "gltfTexSamplerDesc",
+            cpp: "gltf_source_sampler_desc",
+            ...gltfMaterialBody(context, descriptor),
+        },
+        () => undefined,
+    );
+    return `${source}
 ${lowerSamplerKey(context)}
 TextureSamplerState gltf_project_sampler(const GltfPbrValue& descriptor) {
     GpuSamplerDescriptor result;

@@ -475,6 +475,7 @@ ${body}
         const accessorNormalization =
             lowerAccessorNormalizationCpp(quantization);
         const accessorShape = lowerGltfAccessorShape(this.context);
+        const materialProperties = lowerGltfMaterialProperties(this.context);
         const factorBake = lowerGltfFactorBake(
             this.context.sourceFile("src/math/color.ts"),
         );
@@ -558,9 +559,7 @@ ${body}
                     animationBindings: gltfAnimationBindingsCpp(),
                     materialAssembly: lowerGltfMaterialAssembly(this.context),
                     materialTextures: lowerGltfMaterialTextures(this.context),
-                    materialProperties: lowerGltfMaterialProperties(
-                        this.context,
-                    ).source,
+                    materialProperties: materialProperties.source,
                     iblLoading: gltfIblLoadingCpp(),
                     assetSceneSetup: lowerGltfAssetSceneSetup(this.context),
                     gaussianSplatSetup: options.gaussianSplats
@@ -570,6 +569,7 @@ ${body}
                         this.context,
                         options.gaussianSplats === true,
                         options.interactivity === true,
+                        materialProperties.registry,
                     ),
                     factorBake,
                     matrixLocal,
