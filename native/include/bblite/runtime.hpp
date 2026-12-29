@@ -1532,7 +1532,7 @@ struct RenderTextureRef {
     bool depth_only = false;
     /**
      * Set for a Texture2D record over the target's colour view
-     * (`render_target_color_view`): the record's own sampler, and that
+     * (`render_target_attachment_view`): the record's own sampler, and that
      * `GpuSampler`'s object. Unset for the target's own facade, which samples
      * through the target's sampler.
      */
@@ -7167,8 +7167,8 @@ inline void release_render_target_record(Engine& engine, RenderTargetHandle hand
     if (!found || found->swapchain || !render_target_allocated(*found))
         return;
     found->released = true;
-    found->color_view = false;
-    found->color_texture = {};
+    found->built = false;
+    found->color_texture = found->depth_texture = {};
     ++engine.render_targets_version;
 }
 
