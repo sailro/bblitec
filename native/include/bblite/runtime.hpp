@@ -2616,6 +2616,9 @@ struct TextureUvTransform {
  * and everything downstream reads the result: no consumer re-derives the
  * formula, which is what kept three spellings of it in the tree.
  */
+/** The texel a draw samples where a material's slot holds no texture. */
+inline constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
+
 struct SolidTexture {
     Color4 color{};
     std::array<std::uint8_t, 4> texel{};
@@ -2633,13 +2636,11 @@ struct SolidTexture {
 // constant nothing checks.
 // A field the emitter forgets is then a compile warning, not a silent value.
 struct PbrMaterialOptions {
-    SolidTexture base_color;
     Color4 base_color_factor;
     bool has_base_color_texture;
     std::shared_ptr<js::NumberStorage> source_base_color_factor;
-    SolidTexture orm;
-    float metallic_factor;
-    float roughness_factor;
+    double metallic_factor;
+    double roughness_factor;
     float direct_intensity;
     float environment_intensity;
     float alpha;
@@ -4448,8 +4449,8 @@ struct MaterialRecord {
     // The PBR lanes below carry no initializers: every PBR record is seeded
     // from the pin's own writer defaults (`pbrMaterialRecordSeedCpp`), then
     // takes its creation options or its loader's props.
-    float metallic_factor{};
-    float roughness_factor{};
+    double metallic_factor{};
+    double roughness_factor{};
     float direct_intensity{};
     float environment_intensity{};
     float reflectance{};
@@ -4722,8 +4723,9 @@ struct MaterialRecord {
     std::uint64_t occlusion_texture_generation = 0;
     // Texture-less base color baked to the pinned 8-bit sRGB texel
     // (uploadBaseColorFactorTexture); the hardware decode of these
-    // bytes is the browser's effective base color.
-    std::array<std::uint8_t, 4> base_color_fallback{255, 255, 255, 255};
+    // bytes is the browser's effective base color. None where the slot
+    // holds no texture: a draw then samples `white_texel`.
+    std::optional<std::array<std::uint8_t, 4>> base_color_fallback;
     // The format of the texture `base_color_fallback` stands for when the
     // slot holds no image (an image carries its own, TextureData::srgb): the
     // glTF texture-less factor bake writes an sRGB texel
@@ -4735,7 +4737,8 @@ struct MaterialRecord {
     // uniform factors left at one. Keeping the factor in the texel rather than
     // the uniform is what makes an animated factor behave: the pointer writer
     // multiplies the uniform against this texel, so a baked zero stays zero.
-    std::array<std::uint8_t, 4> orm_fallback{255, 255, 255, 255};
+    // None where the slot holds no texture, as for the base color.
+    std::optional<std::array<std::uint8_t, 4>> orm_fallback;
     RenderTextureRef emissive_render_texture{};
     RenderTextureRef diffuse_render_texture{};
     // The material's own texture slots, in the order the family's variant
@@ -8785,8 +8788,8 @@ material_source_texture(const Engine& engine, MaterialHandle material, MaterialT
         texture.data = record.base_color_texture;
         if (slot == MaterialTextureSlot::base_color && record.has_public_base_color_texture &&
             !texture.data.has_image()) {
-            texture.data.bytes.assign(record.base_color_fallback.begin(),
-                                      record.base_color_fallback.end());
+            const auto texel = record.base_color_fallback.value_or(white_texel);
+            texture.data.bytes.assign(texel.begin(), texel.end());
             texture.data.rgba_width = 1;
             texture.data.rgba_height = 1;
             texture.data.srgb = record.base_color_srgb;

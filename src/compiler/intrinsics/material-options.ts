@@ -34,7 +34,7 @@ import {
     pinnedDefaultFloatCpp,
     pinnedDefaultNumber,
 } from "../../lowering/pinned-material-defaults.js";
-import { floatLiteral } from "../../cpp-literals.js";
+import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
 
 interface MaterialOptionContext
     extends
@@ -114,20 +114,8 @@ export interface PbrSlotTextures {
 }
 
 /**
- * The 1x1 white rgba8unorm texel createPbrMaterial's fallback resolver
- * samples for an absent base colour or ORM texture, carried as the exact
- * quantized texel.
- */
-export const PBR_WHITE_FALLBACK_CPP =
-    "bbl::SolidTexture{" +
-    "bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}, " +
-    "std::array<std::uint8_t, 4>{255u, 255u, 255u, 255u}}";
-
-/**
- * `bbl::create_pbr_material`'s options struct for decided options, the
- * base colour and ORM creation textures given: a slot without one (its
- * texture attaches after creation) takes the neutral white the pinned
- * fragment samples.
+ * `bbl::create_pbr_material`'s options struct for decided options. Its
+ * textures attach after creation (`pbrMaterialSettings`).
  *
  * Designated rather than positional: the option list is long enough that a
  * member emitted at the wrong index would compile and shade wrong. C++20
@@ -136,17 +124,12 @@ export const PBR_WHITE_FALLBACK_CPP =
  */
 export function pbrMaterialOptionsCpp(
     options: DecidedPbrMaterialOptions,
-    baseColor: string | undefined,
-    orm: string | undefined,
 ): string {
-    const white = "bbl::SolidTexture{bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}}";
     return (
         `bbl::PbrMaterialOptions{` +
-        `.base_color = ${baseColor ?? white}, ` +
         `.base_color_factor = ${options.baseColorFactor}, ` +
         `.has_base_color_texture = ${options.hasBaseColorTexture}, ` +
         `.source_base_color_factor = ${options.sourceBaseColorFactor}, ` +
-        `.orm = ${orm ?? white}, ` +
         `.metallic_factor = ${options.metallicFactor}, ` +
         `.roughness_factor = ${options.roughnessFactor}, ` +
         `.direct_intensity = ${options.directIntensity}, ` +
@@ -270,15 +253,17 @@ export function decidePbrMaterialOptions(
     const uniform = (
         option: PbrNumberOption | undefined,
         fallback: number,
-    ): PbrNumberOption =>
-        option ?? { cpp: floatLiteral(fallback), value: fallback };
+        literal = floatLiteral,
+    ): PbrNumberOption => option ?? { cpp: literal(fallback), value: fallback };
     const metallicOption = uniform(
         values.metallicFactor,
         pinnedDefaultNumber("pbrMetallicFactor"),
+        doubleLiteral,
     );
     const roughnessOption = uniform(
         values.roughnessFactor,
         pinnedDefaultNumber("pbrRoughnessFactor"),
+        doubleLiteral,
     );
     const directOption = uniform(
         values.directIntensity,

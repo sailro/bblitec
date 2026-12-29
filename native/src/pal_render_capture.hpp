@@ -704,13 +704,13 @@ inline void write_material(JsonWriter& json, std::size_t index, const MaterialRe
 
     json.key("baseColorFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.base_color_fallback) {
+    for (const std::uint8_t channel : material.base_color_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();
     json.key("ormFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.orm_fallback) {
+    for (const std::uint8_t channel : material.orm_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();

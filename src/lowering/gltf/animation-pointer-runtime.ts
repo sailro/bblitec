@@ -79,7 +79,7 @@ export function gltfAnimationPointerRuntimeCpp(): string {
                 slot,
                 index,
             ) => `        if (gltf_pointer_number_changed(source[${index}], observed_source[${index}]) && source[${index}])
-            material.${slot.field} = static_cast<float>(*source[${index}]);`,
+            material.${slot.field} = static_cast<decltype(material.${slot.field})>(*source[${index}]);`,
         )
         .join("\n");
     const refractionIndex = slots.findIndex(

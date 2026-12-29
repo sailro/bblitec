@@ -51,11 +51,9 @@ bbl::MaterialHandle material(bbl::Engine& engine, const json& from) {
             record.bump_texture = texture(from.at("bumpTexture"));
     } else {
         bbl::PbrMaterialOptions options{};
-        options.base_color.texel = {255, 255, 255, 255};
         options.base_color_factor = {1, 1, 1, 1};
-        options.orm.texel = {255, 255, 255, 255};
-        options.metallic_factor = read(from, "metallicFactor", 1.0f);
-        options.roughness_factor = read(from, "roughnessFactor", 1.0f);
+        options.metallic_factor = read(from, "metallicFactor", 1.0);
+        options.roughness_factor = read(from, "roughnessFactor", 1.0);
         options.alpha = 1;
         options.reflectance = read(from, "reflectance", 0.04f);
         options.index_of_refraction = 1.5f;
@@ -73,8 +71,13 @@ bbl::MaterialHandle material(bbl::Engine& engine, const json& from) {
         if (read(from, "clearCoat", false))
             bbl::set_pbr_clearcoat(engine, handle, true, 1, 0, 1.5f, 1);
         bbl::MaterialRecord& record = engine.materials.at(handle.value);
-        if (from.contains("ormTexture"))
-            record.metallic_roughness_texture = texture(from.at("ormTexture"));
+        if (from.contains("ormTexture")) {
+            const bbl::TextureData orm = texture(from.at("ormTexture"));
+            if (read(from.at("ormTexture"), "baked", false))
+                record.orm_fallback = {orm.bytes[0], orm.bytes[1], orm.bytes[2], orm.bytes[3]};
+            else
+                record.metallic_roughness_texture = orm;
+        }
         if (from.contains("normalTexture"))
             record.normal_texture = texture(from.at("normalTexture"));
     }

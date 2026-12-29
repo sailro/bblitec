@@ -286,7 +286,7 @@ struct GltfMaterialTexture {
 };
 using GltfMaterialImage = std::shared_ptr<int>;
 ${gltfMaterialValueRuntime}
-${["void gltf_pbr_number(", "void gltf_pbr_color(", "void gltf_pbr_transform("].map((signature) => cppFunction(projection, signature)).join("\n")}
+${["template <std::floating_point Field> void gltf_pbr_number(", "void gltf_pbr_color(", "void gltf_pbr_transform("].map((signature) => cppFunction(projection, signature)).join("\n")}
 ${cppFunction(new GltfLowerer(context).lowerLoaderAdapter().source, "ts::JsonValue required(")}
 ${gltfAnimationPointerOwnersCpp}
 ${lowered.source}
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
     Engine engine; engine.materials.resize(2); engine.lights.resize(1);
     auto& material = engine.materials[0];
     material.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{.1, .2, .3, .4});
-    material.roughness_factor = static_cast<float>(.123456789012345);
+    material.roughness_factor = .123456789012345;
     material.emissive_factor = Color3{.11f, .22f, .33f};
     material.index_of_refraction = 1.5f; material.source_refraction_intensity = 0.0;
     auto props = GltfPbrValue::object(), texture = GltfPbrValue{GltfMaterialTexture{}}, refraction = GltfPbrValue::object(), subsurface = GltfPbrValue::object();
@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
     assert(material.source_base_color_factor == publicArray && (*publicArray)[2] == .75);
     assert(props.get("baseColorFactor").at(1).number() == .5);
     assert(props.get("roughnessFactor").number() == .123456789012345);
-    assert(material.roughness_factor == static_cast<float>(.123456789012345));
+    assert(material.roughness_factor == .123456789012345);
     material.emissive_factor.g = .875f; material.roughness_factor = .625f; (*publicArray)[0] = .125;
     auto transmission = gltf_bind_animation_pointer(runtime, cases.as_object().at("transmission"));
     transmission(std::vector<float>{.375f}, 0.0);

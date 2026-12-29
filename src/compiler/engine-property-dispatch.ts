@@ -185,7 +185,9 @@ function materialRecordFieldProperties(): DynamicPropertyEntry[] {
             keys: [name],
             get: `Value(${field})`,
             set: [
-                `${field} = static_cast<float>(to_number(value));`,
+                found.precision === "float"
+                    ? `${field} = static_cast<float>(to_number(value));`
+                    : `${field} = to_number(value);`,
                 "++rec.ubo_version;",
             ],
             has: "always",

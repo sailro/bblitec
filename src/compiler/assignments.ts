@@ -397,6 +397,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "metallic_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         kind: "material",
@@ -405,6 +406,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "roughness_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         // The pin's `uvScale: [number, number]`, which

@@ -720,14 +720,13 @@ std::optional<TextureSlotTransform> slot_transform_of(const TextureTransform& t)
 }
 /**
  * A PBR slot's texture: its image, or the 1x1 texel a solid or factor-baked
- * texture left in the slot's fallback. A white texel is also what an empty
- * slot holds, and both leave the factors as they are.
+ * texture left in the slot's fallback.
  */
-TextureData pbr_slot_texture(const TextureData& image, const std::array<std::uint8_t, 4>& texel, bool srgb) {
-    if (image.has_image() || texel == std::array<std::uint8_t, 4>{255, 255, 255, 255})
+TextureData pbr_slot_texture(const TextureData& image, const std::optional<std::array<std::uint8_t, 4>>& texel, bool srgb) {
+    if (image.has_image() || !texel)
         return image;
     TextureData solid;
-    solid.bytes.assign(texel.begin(), texel.end());
+    solid.bytes.assign(texel->begin(), texel->end());
     solid.rgba_width = solid.rgba_height = 1;
     solid.srgb = srgb;
     return solid;
@@ -1001,10 +1000,14 @@ void export_pbr_material(MaterialSlots& slots, const MaterialRecord& mat, json& 
     const bool exports_orm = !mat.spec_gloss_texture.has_image();
     // A 1x1 ORM folds into the factors unless occlusion reads its R channel,
     // which no glTF factor can express.
-    const bool occlusion_reads_orm = mat.occlusion_strength != 0.0f && !mat.occlusion_texture.has_image();
+    const bool occlusion_reads_orm =
+        mat.occlusion_strength != 0.0f && !mat.occlusion_texture.has_image() && !mat.has_occlusion_transform;
     const auto orm_texel = exports_orm ? one_by_one_texel(orm) : std::nullopt;
-    const bool folds_orm = orm_texel && !(occlusion_reads_orm && !mat.has_occlusion_transform && (*orm_texel)[0] != 255);
+    const bool folds_orm = orm_texel && !(occlusion_reads_orm && (*orm_texel)[0] != 255);
     if (folds_orm) {
+        // The pin captures the image slots before it reads the texel, and a
+        // slot the fold cancels still counts as one sampling UV0.
+        slots.uses_uv0 = slots.uses_uv0 || occlusion_reads_orm;
         const auto decode = [&](std::uint8_t byte) -> double {
             return orm.srgb ? srgb_byte_to_linear(byte) : static_cast<double>(byte) / 255.0;
         };

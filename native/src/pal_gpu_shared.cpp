@@ -868,7 +868,6 @@ bool material_slot_srgb(const TextureData* texture, upstream::MaterialTextureFal
 std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFallback rule,
                                                    const MaterialRecord* material,
                                                    bool standard_material) {
-    constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
     constexpr std::array<std::uint8_t, 4> black_texel{0, 0, 0, 255};
     // A flat tangent-space normal, so a material with no map reads
     // (0, 0, 1) out of the sample and keeps its interpolated normal.
@@ -883,12 +882,14 @@ std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFall
     case upstream::MaterialTextureFallback::white_or_flat_normal:
         return standard_material ? white_texel : flat_normal_texel;
     case upstream::MaterialTextureFallback::base_color_record:
-        return !standard_material && material ? material->base_color_fallback : white_texel;
+        return !standard_material && material ? material->base_color_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::orm_record:
         // The pinned ORM factor texel, so an animated metallic or
         // roughness factor multiplies the authored value rather than
         // white. Standard materials never carry one.
-        return !standard_material && material ? material->orm_fallback : white_texel;
+        return !standard_material && material ? material->orm_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::white_or_emissive_factor: {
         if (standard_material)
             return white_texel;
