@@ -155,7 +155,7 @@ export function closedRunContext(
         checker,
         fail: (node, message) => refuse(node, message),
         foldEnclosing: () => undefined,
-        writtenThrough: (name) => constantWritten(name, checker),
+        writtenThrough: constantWritten,
         ...(sourceFiles ? { sourceFiles } : {}),
     };
 }

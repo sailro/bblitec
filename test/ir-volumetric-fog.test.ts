@@ -132,6 +132,15 @@ test("a store under a computed key leaves the shaders it cannot reach", () => {
         ),
         ["0.8"],
     );
+    // Any key, of a value the property may hold, on an object of its own.
+    assert.deepEqual(
+        keyedStores(
+            `const texts: Record<string, string> = JSON.parse("{}");
+            for (const name of names) texts[name] = String(Math.random());
+            console.log(texts);`,
+        ),
+        ["0.8"],
+    );
 });
 
 test("a store under a computed key that may reach a shader refuses it", () => {
@@ -139,10 +148,9 @@ test("a store under a computed key that may reach a shader refuses it", () => {
         // The key's type names the property.
         `for (const name of ["shader", "other"] as const)
             (made.densitySource as { shader: string; other?: string })[name] = String(Math.random());`,
-        // Any key, of a value the property may hold.
-        `const texts: Record<string, string> = JSON.parse("{}");
-        for (const name of names) texts[name] = String(Math.random());
-        console.log(texts);`,
+        // Any key, through an alias of another type.
+        `const texts = made.densitySource as unknown as Record<string, string>;
+        for (const name of names) texts[name] = String(Math.random());`,
     ])
         assert.throws(
             () => keyedStores(stores),

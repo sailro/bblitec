@@ -125,12 +125,26 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
         ["const defs = { N: 4 };\n", "", n, "4.0"],
         ["", 'const defs = ["1.0"]; defs.push("2.0");', joined, "1.0+2.0"],
         ["", "let at = 4; at = 8;", "at.toFixed(1)", "8.0"],
+        // A closure that reads a local leaves its value.
+        [
+            "",
+            "let at = 4; at = 8; const text = (shift: number) => (at + shift).toFixed(1);",
+            "text(1)",
+            "9.0",
+        ],
         // Another list changes; no read of this one does.
         [
             'const defs = [{ N: "4.0" }]; const others = [{ M: 1 }]; others.push({ M: 2 });\n',
             "",
             'defs.map((each) => each.N).join("")',
             "4.0",
+        ],
+        // Stores of the same names and kinds, in objects of their own.
+        [
+            "function put(list: unknown[], at: number): void { list[at] = 8; }\nfunction rename(o: { N: number }): void { o.N = 8; }\n",
+            "const defs = { a: [4], N: 4 }; const held = new WeakMap<object, object>(); held.set(defs, { defs }); const other = [1]; put(other, 0); const named = { N: 1 }; rename(named); console.log(held.has(defs), other[0], named.N);",
+            "[defs.a[0]!.toFixed(1), defs.N.toFixed(1)].join('+')",
+            "4.0+4.0",
         ],
         [
             "",
@@ -170,6 +184,26 @@ test("a shader source reads a literal as the program leaves it, or is refused", 
             'const defs = { a: ["1.0"] }; defs.a.push("2.0");',
             'defs.a.join("+")',
         ],
+        // Each flow that hands the literal to the store.
+        ...[
+            "const kept = new Map([[1, defs]]); kept.get(1)!.N = 8;",
+            "const kept = new WeakMap<object, { of: { N: number } }>(); kept.set(defs, { of: defs }); kept.get(defs)!.of.N = 8;",
+            "const kept = new Set([defs]); for (const each of kept) each.N = 8;",
+            "const kept: { N: number }[] = []; kept.push(defs); kept.forEach((each) => { each.N = 8; });",
+            "const [first] = [defs]; first!.N = 8;",
+            "const copy = { ...{ held: defs } }; copy.held.N = 8;",
+            "for (const [, each] of Object.entries({ defs })) each.N = 8;",
+            "for (const each of Object.values({ defs })) each.N = 8;",
+            "const pick = () => defs; pick().N = 8;",
+            "const call = (run: (o: { N: number }) => void) => { run(defs); }; call((o) => { o.N = 8; });",
+            "class Holder { constructor(readonly of: { N: number }) {} raise() { this.of.N = 8; } } new Holder(defs).raise();",
+            "const key = String.fromCharCode(78); (defs as unknown as Record<string, number>)[key] = 8;",
+            "const sorted = [defs].slice().sort(() => 0); sorted[0]!.N = 8;",
+            "function* each() { yield defs; } for (const one of each()) one.N = 8;",
+            "const box = { set value(o: { N: number }) { o.N = 8; } }; box.value = defs;",
+            "const other = Math.random() > 2 ? { N: 1 } : defs; other.N = 8;",
+            "void Promise.resolve(defs).then((o) => { o.N = 8; });",
+        ].map((stores) => [`const defs = { N: 4 }; ${stores}`, n] as const),
     ];
     for (const [program, mark] of changed) {
         // Declared beside the function creating the material, and in it.

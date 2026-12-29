@@ -39,6 +39,7 @@ import {
     closedRunContext,
     liftShaderSourceBuilders,
 } from "./shader-builders.js";
+import { literalAliases, type LiteralAliases } from "./literal-aliases.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -89,10 +90,6 @@ import {
     canvasSizeAxis,
     NATIVE_FUNCTION_GLOBALS,
 } from "../compiler/canvas.js";
-import {
-    BIGINT_ARRAY_KINDS,
-    TYPED_ARRAY_KINDS,
-} from "../compiler/data-types/typed-arrays.js";
 import { numberFormatOf } from "../compiler/number-intrinsics.js";
 import {
     foldBinary,
@@ -111,10 +108,6 @@ import {
     admitsUndefined,
     holdsOnly,
     presentMembers,
-    recordObjectType,
-    valueKindOf,
-    valueKinds,
-    type ValueKind,
 } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
@@ -973,8 +966,6 @@ export function leavesObjects(
 interface LiteralStore {
     readonly object: IrExpression;
     readonly name: string | undefined;
-    /** The type of the key of an indexed store. */
-    readonly key?: ts.Type;
 }
 
 export function literalStores(program: IrProgram): readonly LiteralStore[] {
@@ -1276,159 +1267,10 @@ let wholeLiterals = new WeakSet<IrLocal>();
  */
 let changedLiterals = new WeakSet<IrLocal>();
 
-/**
- * What the program's stores (`LiteralStore`) may change of a literal,
- * whichever alias they go through.
- */
-interface LiteralWrites {
-    /** The property names they write; undefined where one may write any. */
-    readonly names: ReadonlySet<string> | undefined;
-    /** The kinds of the values they write under a key only the run knows, of objects that are no arrays. */
-    readonly keyed: ReadonlySet<ValueKind>;
-    /** Those of `keyed` written other than through the local that holds the object's own literal. */
-    readonly aliased: ReadonlySet<ValueKind>;
-    /** The locals whose own literal such a store changes: every read of it goes through them. */
-    readonly keyedLocals: ReadonlySet<IrLocal>;
-    /** The declared types of the property `name` of a type's members; undefined where one does not declare it. */
-    readonly declared: (
-        types: readonly ts.Type[],
-        name: string,
-    ) => readonly ts.Type[] | undefined;
-    /** The kinds of the elements of the arrays they change. */
-    readonly elements: ReadonlySet<ValueKind>;
-}
-let literalWrites: LiteralWrites = {
-    names: undefined,
-    keyed: new Set(["unknown"]),
-    aliased: new Set(["unknown"]),
-    keyedLocals: new Set(),
-    declared: () => undefined,
-    elements: new Set(["unknown"]),
+/** The program's literals and the stores that reach them, read when first asked for (`recordLocalInitializers`). */
+let literalWrites: () => LiteralAliases = () => {
+    throw new Error("Missing literal alias analysis.");
 };
-
-function literalWritesOf(
-    names: ReadonlySet<string> | undefined,
-    stores: readonly LiteralStore[],
-    checker: ts.TypeChecker,
-): LiteralWrites {
-    const elements = new Set<ValueKind>();
-    const keyed = new Set<ValueKind>();
-    const aliased = new Set<ValueKind>();
-    const keyedLocals = new Set<IrLocal>();
-    const written = names && new Set(names);
-    for (const { object, name, key } of stores)
-        for (const member of presentMembers(object.type)) {
-            const library = libraryName(member) ?? "";
-            if (
-                TYPED_ARRAY_KINDS.has(library) ||
-                BIGINT_ARRAY_KINDS.has(library)
-            )
-                continue;
-            const element = member.getNumberIndexType();
-            const kind = valueKindOf(member);
-            if (element && !member.getStringIndexType())
-                for (const each of valueKinds(element)) elements.add(each);
-            else if (kind === "unknown") elements.add(kind);
-            const values = member.getStringIndexType();
-            if (name !== undefined || (element && !values)) continue;
-            const keys = key && literalKeys(key);
-            if (keys) {
-                for (const each of keys) written?.add(each);
-                continue;
-            }
-            const target = unview(object);
-            const owner =
-                target.kind === "local" &&
-                heldValue(target).kind === "object" &&
-                target.local;
-            if (owner) keyedLocals.add(owner);
-            const kinds = values
-                ? valueKinds(values)
-                : new Set<ValueKind>(["unknown"]);
-            for (const each of kinds) {
-                keyed.add(each);
-                if (!owner) aliased.add(each);
-            }
-        }
-    const declared: LiteralWrites["declared"] = (types, name) => {
-        const properties = types
-            .flatMap((type) => presentMembers(type))
-            .map((member) => checker.getPropertyOfType(member, name));
-        return properties.every((property) => property !== undefined)
-            ? properties.map((property) => checker.getTypeOfSymbol(property))
-            : undefined;
-    };
-    return { names: written, keyed, aliased, keyedLocals, elements, declared };
-}
-
-/** The names a key's type allows, where it is a literal type or a union of them. */
-function literalKeys(type: ts.Type): readonly string[] | undefined {
-    const members = type.isUnion() ? type.types : [type];
-    return members.every(
-        (member) => member.isStringLiteral() || member.isNumberLiteral(),
-    )
-        ? members.map((member) => String(member.value))
-        : undefined;
-}
-
-/** Whether no store of the program can reach an object or array generation read off a literal (`literalWrites`), at any depth. */
-function unwrittenValue(value: GenerationValue): boolean {
-    if (typeof value !== "object" || value === null) return true;
-    const { names, keyed, elements } = literalWrites;
-    if (isGenerationList(value))
-        return (
-            (elements.size === 0 ||
-                (value.length > 0 &&
-                    !elements.has("unknown") &&
-                    value.every(
-                        (each) =>
-                            !elements.has(
-                                each === null
-                                    ? "null"
-                                    : (typeof each as ValueKind),
-                            ),
-                    ))) &&
-            value.every(unwrittenValue)
-        );
-    return (
-        names !== undefined &&
-        keyed.size === 0 &&
-        Object.entries(value).every(
-            ([name, each]) => !names.has(name) && unwrittenValue(each),
-        )
-    );
-}
-
-/**
- * Whether no store of the program can change what `path` reads of a literal
- * of `type` (`literalWrites`): `value`, through the records its other names
- * hold. A store under a key only the run knows reaches the properties
- * declared to hold a kind it writes: an optional one holds `undefined`.
- */
-function unwrittenPath(
-    type: ts.Type,
-    path: readonly string[],
-    value: GenerationValue,
-): boolean {
-    const { names, aliased, declared } = literalWrites;
-    if (!unwrittenValue(value)) return false;
-    if (!path.every((name) => names?.has(name) === false)) return false;
-    if (aliased.size === 0) return true;
-    if (aliased.has("unknown")) return false;
-    let types: readonly ts.Type[] = [type];
-    for (const name of path) {
-        const next = declared(types, name);
-        const kinds = next?.flatMap((each) => [...valueKinds(each)]);
-        if (
-            !next ||
-            !kinds?.length ||
-            kinds.some((kind) => kind === "unknown" || aliased.has(kind))
-        )
-            return false;
-        types = next;
-    }
-    return true;
-}
 
 /**
  * Whether the run reads of the literal a local holds from its start what
@@ -1436,7 +1278,7 @@ function unwrittenPath(
  * of it. A primitive, a decoded document (which no run reads, so none
  * changes), a literal of primitives, or of records of them, no read of the
  * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the
- * program can reach (`unwrittenPath`).
+ * program can reach (`LiteralAliases`).
  */
 export function readsAsDeclared(
     local: IrLocal,
@@ -1457,10 +1299,7 @@ export function readsAsDeclared(
             : path.length === 1 && !nested)
     )
         return true;
-    return (
-        !literalWrites.keyedLocals.has(local) &&
-        unwrittenPath(local.type, path, value)
-    );
+    return !literalWrites().changes(local, value, path);
 }
 
 /** Whether a value generation knows is a primitive, or an array or a record of primitives. */
@@ -1491,15 +1330,10 @@ function writesElements(local: IrLocal): boolean {
 
 /** Whether the array literal a local holds from its start keeps its elements: `readsAsDeclared` of a list whose elements only the run knows. */
 export function keepsDeclaredElements(local: IrLocal): boolean {
-    const element = local.type.getNumberIndexType();
     return (
         wholeLiterals.has(local) ||
         readOnlyLiterals.has(local) ||
-        (element !== undefined &&
-            !literalWrites.elements.has("unknown") &&
-            [...valueKinds(element)].every(
-                (kind) => !literalWrites.elements.has(kind),
-            ))
+        !literalWrites().changesOwn(local)
     );
 }
 
@@ -1522,13 +1356,10 @@ const declaredLocals = new WeakMap<ts.Node, IrLocal>();
 /**
  * Whether a store of the program may change the array or record the constant
  * `name` declares holds from its start: one `readsAsDeclared` answers for
- * where generation knows the whole, else one whose type holds what a store
- * writes (`literalWrites`), at any depth.
+ * where generation knows the whole, else one a store reaches at any depth
+ * (`LiteralAliases`).
  */
-export function constantWritten(
-    name: ts.Node,
-    checker: ts.TypeChecker,
-): boolean {
+export function constantWritten(name: ts.Node): boolean {
     const local = declaredLocals.get(name);
     const initializer = local && localInitializer(local);
     if (
@@ -1540,51 +1371,8 @@ export function constantWritten(
         return false;
     const value = generationValue(initializer);
     return value === UNKNOWN_AT_GENERATION
-        ? typeWritten(local.type, checker, new Set())
+        ? literalWrites().changesAny(local)
         : !readsAsDeclared(local, value);
-}
-
-/** Whether a store of the program writes what an array or a plain record of a type holds (`literalWrites`), at any depth. */
-function typeWritten(
-    type: ts.Type,
-    checker: ts.TypeChecker,
-    seen: Set<ts.Type>,
-): boolean {
-    const { names, elements } = literalWrites;
-    return presentMembers(type).some((member) => {
-        if (seen.has(member) || valueKindOf(member) !== "object") return false;
-        seen.add(member);
-        const keyed = member.getStringIndexType();
-        const element = keyed ?? member.getNumberIndexType();
-        if (element)
-            return (
-                (keyed
-                    ? names === undefined ||
-                      names.size > 0 ||
-                      literalWrites.keyed.size > 0
-                    : elements.has("unknown") ||
-                      [...valueKinds(element)].some((kind) =>
-                          elements.has(kind),
-                      )) || typeWritten(element, checker, seen)
-            );
-        // A class of the library changes through its methods, no store.
-        return (
-            recordObjectType(checker, member) &&
-            libraryName(member) === undefined &&
-            member
-                .getProperties()
-                .some(
-                    (property) =>
-                        names === undefined ||
-                        names.has(property.name) ||
-                        typeWritten(
-                            checker.getTypeOfSymbol(property),
-                            checker,
-                            seen,
-                        ),
-                )
-        );
-    });
 }
 
 /** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
@@ -2552,6 +2340,13 @@ export function storedInputTypes(
     return storedTypes.get(local) ?? [];
 }
 
+/** The locals the program reassigns in the function declaring them alone (`recordLocalInitializers`). */
+let ownReassigned = new WeakSet<IrLocal>();
+/** Whether a function other than the one declaring a local may reassign it: a call may change its value. */
+export function reassignedByClosure(local: IrLocal): boolean {
+    return local.reassigned && local.captured && !ownReassigned.has(local);
+}
+
 function recordLocalInitializers(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -2588,12 +2383,11 @@ function recordLocalInitializers(
     // a local, at any depth, changes its literal.
     const stores: LiteralStore[] = [];
     const stored = new Set<IrLocal>();
-    const storeThrough = (
-        value: IrExpression,
-        name?: string,
-        key?: ts.Type,
-    ): void => {
-        stores.push({ object: value, name, ...(key && { key }) });
+    // The locals each function assigns, and those one not declaring them does.
+    const assigned = new Set<IrLocal>();
+    const assignedElsewhere = new Set<IrLocal>();
+    const storeThrough = (value: IrExpression, name?: string): void => {
+        stores.push({ object: value, name });
         let object = unview(value);
         for (;;) {
             const found = iterationElementTaker(object, "find");
@@ -2645,6 +2439,11 @@ function recordLocalInitializers(
                     expression.kind === "delete"
                         ? expression.target
                         : undefined;
+                if (writeTarget?.kind === "local") {
+                    const { local } = writeTarget;
+                    assigned.add(local);
+                    if (local.function !== fn) assignedElsewhere.add(local);
+                }
                 if (writeTarget?.kind === "property")
                     storeMember(writeTarget.object, writeTarget.name);
                 if (
@@ -2655,9 +2454,6 @@ function recordLocalInitializers(
                         writeTarget.object,
                         writeTarget.kind === "property"
                             ? writeTarget.name
-                            : undefined,
-                        writeTarget.kind === "element"
-                            ? writeTarget.index.type
                             : undefined,
                     );
                 if (
@@ -2929,13 +2725,17 @@ function recordLocalInitializers(
                 }
             },
         );
+    ownReassigned = new WeakSet(
+        [...assigned].filter((local) => !assignedElsewhere.has(local)),
+    );
     readOnlyLiterals = new WeakSet();
     wholeLiterals = new WeakSet();
-    literalWrites = literalWritesOf(
-        assignsAny ? undefined : writtenFields,
-        stores,
-        checker,
-    );
+    let aliases: LiteralAliases | undefined;
+    literalWrites = () =>
+        (aliases ??= literalAliases(program, checker, {
+            isScalar: isPresentScalar,
+            isPartial: isPartialRecord,
+        }));
     for (const { local, value } of typeAssigns) {
         let types = storedTypes.get(local);
         if (!types) storedTypes.set(local, (types = []));

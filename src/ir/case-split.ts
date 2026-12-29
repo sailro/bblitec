@@ -48,6 +48,7 @@ import {
     pathMember,
     leavesObjects,
     readsAsDeclared,
+    reassignedByClosure,
     rewriteBlocks,
     settledTest,
     unview,
@@ -3552,8 +3553,7 @@ function walkedLocals(
         for (const [local, value] of [...values])
             if (
                 local !== kept &&
-                ((local.reassigned && local.captured) ||
-                    !readsAsDeclared(local, value))
+                (reassignedByClosure(local) || !readsAsDeclared(local, value))
             )
                 drop(local);
     };
