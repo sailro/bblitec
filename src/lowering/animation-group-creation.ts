@@ -11,6 +11,7 @@ import {
     type PinnedBinding,
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
+import { answered, bound, lowerPinnedArms } from "./pinned-statement-arms.js";
 
 const PROPERTY_MODULE = "src/animation/property-animation.ts";
 const FADE_MODULE = "src/animation/animation-weight-fade.ts";
@@ -62,6 +63,77 @@ export const removeFade =
         args.length === 2 && args[1] === "1.0"
             ? `${receiver}.erase(${receiver}.begin() + static_cast<std::ptrdiff_t>(${args[0]}))`
             : context.contractError(site, "Expected a fade removed alone.");
+
+/**
+ * `runManagerWeightFades` and `installWeightFadeHook`. The record's
+ * `pre_update` is the manager's `_preUpdate`, and its
+ * `prior_weight_fade_pre_update` and `weight_fades` hold what the pin's weak
+ * maps name by manager; a list with no fade updates none, as an absent one.
+ */
+export function lowerWeightFadeHook(context: LoweringContext): string {
+    const run = context.functionDeclaration(
+        FADE_MODULE,
+        "runManagerWeightFades",
+    ).declaration;
+    const install = context.functionDeclaration(
+        FADE_MODULE,
+        "installWeightFadeHook",
+    ).declaration;
+    return `// ${context.provenance(FADE_MODULE, "runManagerWeightFades")}
+void run_manager_weight_fades(Engine& engine, PropertyAnimationManagerRecord& manager, double delta_ms) {
+${lowerPinnedArms(context, run, run.body!.statements, {
+    bindings: [["deltaMs", scalar("delta_ms")]],
+    calls: [
+        [
+            "updateFades",
+            ([, delta]) =>
+                `update_animation_weight_fades(engine, manager, ${delta})`,
+        ],
+    ],
+    settled: { fades: true },
+    arms: [
+        answered(
+            "priorPreUpdateByManager?.get(manager)?.(manager, deltaMs);",
+            "if (manager.prior_weight_fade_pre_update) manager.prior_weight_fade_pre_update(engine, manager, delta_ms);",
+        ),
+        bound("const fades = fadesByManager?.get(manager);", [
+            ["fades", { cpp: "manager.weight_fades", type: "opaque" }],
+        ]),
+    ],
+})}
+}
+
+// ${context.provenance(FADE_MODULE, "installWeightFadeHook")}
+void install_weight_fade_hook(PropertyAnimationManagerRecord& manager) {
+${lowerPinnedArms(context, install, install.body!.statements, {
+    bindings: [
+        [
+            "manager._preUpdate",
+            {
+                cpp: "manager.pre_update",
+                type: "opaque",
+                absentCpp: "!manager.pre_update",
+            },
+        ],
+        [
+            "runManagerWeightFades",
+            { cpp: "&run_manager_weight_fades", type: "opaque" },
+        ],
+    ],
+    expressions: {
+        "manager._preUpdate === runManagerWeightFades":
+            "manager.pre_update == &run_manager_weight_fades",
+    },
+    arms: [
+        answered(
+            "(priorPreUpdateByManager ??= new WeakMap()).set(manager, manager._preUpdate);",
+            "manager.prior_weight_fade_pre_update = manager.pre_update;",
+        ),
+    ],
+})}
+}
+`;
+}
 
 /** `fadeAnimationWeight` and `crossFadeAnimationGroups`. */
 export function lowerWeightFades(context: LoweringContext): {

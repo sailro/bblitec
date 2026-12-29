@@ -225,8 +225,7 @@ enum class AnimationCategoryHandler {
 };
 
 struct Engine;
-using AnimationManagerPreUpdate =
-    std::function<void(Engine&, PropertyAnimationManagerRecord&, double)>;
+using AnimationManagerPreUpdate = void (*)(Engine&, PropertyAnimationManagerRecord&, double);
 
 struct PropertyAnimationManagerRecord {
     /** The engine inferred from the first attached group or scene. */
@@ -240,8 +239,8 @@ struct PropertyAnimationManagerRecord {
     /** Scheduled by crossFadeAnimationGroups, advanced before the mixer. */
     std::vector<PropertyAnimationWeightFade> weight_fades;
     /** The pin's one stable pre-update slot and the hook it preserves. */
-    AnimationManagerPreUpdate pre_update;
-    AnimationManagerPreUpdate prior_weight_fade_pre_update;
+    AnimationManagerPreUpdate pre_update = nullptr;
+    AnimationManagerPreUpdate prior_weight_fade_pre_update = nullptr;
     /**
      * The glTF groups `addAnimationGroups` attached, in attach order.
      * Upstream keeps them in the manager's own `_animationGroups` list and

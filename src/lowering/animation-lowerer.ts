@@ -13,6 +13,7 @@ import {
     lowerPropertyClip,
     lowerPropertyGroup,
     lowerSetAnimationWeight,
+    lowerWeightFadeHook,
     lowerWeightFades,
     removeFade,
 } from "./animation-group-creation.js";
@@ -992,62 +993,6 @@ void enable_animation_blending(
         } = options;
         const propertyModule = "src/animation/property-animation.ts";
         const clock = lowerAnimationManagerClock(this.context);
-        const fadeModule = "src/animation/animation-weight-fade.ts";
-        if (weightFades) {
-            const { declaration: installFadeHook } =
-                this.context.functionDeclaration(
-                    fadeModule,
-                    "installWeightFadeHook",
-                );
-            this.expectOneShape(
-                installFadeHook,
-                "manager._preUpdate === runManagerWeightFades",
-                "idempotent weight-fade hook guard",
-            );
-            this.context.expectShapeCount(
-                installFadeHook,
-                "(priorPreUpdateByManager ??= new WeakMap()).set(manager, manager._preUpdate)",
-                "prior pre-update hook preservation",
-            );
-            this.expectOneShape(
-                installFadeHook,
-                "manager._preUpdate = runManagerWeightFades",
-                "stable weight-fade hook installation",
-            );
-
-            const { declaration: runFades } = this.context.functionDeclaration(
-                fadeModule,
-                "runManagerWeightFades",
-            );
-            const priorHookRuns = this.context.findNodes(
-                runFades,
-                (node): node is ts.Expression =>
-                    ts.isExpression(node) &&
-                    this.context.expressionMatchesShape(
-                        node,
-                        "priorPreUpdateByManager?.get(manager)?.(manager, deltaMs)",
-                    ),
-            );
-            const fadeUpdates = this.context.findNodes(
-                runFades,
-                (node): node is ts.Expression =>
-                    ts.isExpression(node) &&
-                    this.context.expressionMatchesShape(
-                        node,
-                        "updateFades(fades, deltaMs)",
-                    ),
-            );
-            if (
-                priorHookRuns.length !== 1 ||
-                fadeUpdates.length !== 1 ||
-                priorHookRuns[0]!.getStart() >= fadeUpdates[0]!.getStart()
-            ) {
-                this.context.contractError(
-                    runFades,
-                    "Expected the preserved pre-update hook to run once before weight fades.",
-                );
-            }
-        }
         // `evaluateSampler` with `findKeyframe`, `quatSlerp` and
         // `normalizeQuat4`, translated whole -- the translation the glTF
         // loader carries in its own unit -- so a property track samples in
@@ -1106,10 +1051,6 @@ void enable_property_animation_blending(
 `
             : "";
         const fades = weightFades ? lowerWeightFades(this.context) : undefined;
-        // The fade updater occupies the pin's one stable pre-update slot.
-        // Installation compares the stored function target, preserves a
-        // prior callback separately, and never wraps an already-installed
-        // updater, so repeated scheduling cannot grow a wrapper chain.
         const weightFadeSource = fades
             ? `
 bool same_animation_weight_fade_target(
@@ -1141,33 +1082,7 @@ double& animation_weight_fade_target_weight(
 
 ${this.lowerWeightFadeUpdate()}
 
-void run_manager_weight_fades(
-    Engine& engine,
-    PropertyAnimationManagerRecord& manager,
-    double delta_ms) {
-    if (manager.prior_weight_fade_pre_update) {
-        manager.prior_weight_fade_pre_update(
-            engine, manager, delta_ms);
-    }
-    update_animation_weight_fades(engine, manager, delta_ms);
-}
-
-void install_weight_fade_hook(
-    PropertyAnimationManagerRecord& manager) {
-    using PreUpdateFunction = void (*)(
-        Engine&, PropertyAnimationManagerRecord&, double);
-    const PreUpdateFunction* installed =
-        manager.pre_update.target<PreUpdateFunction>();
-    if (installed && *installed == &run_manager_weight_fades) {
-        return;
-    }
-    if (manager.pre_update) {
-        manager.prior_weight_fade_pre_update =
-            std::move(manager.pre_update);
-    }
-    manager.pre_update = &run_manager_weight_fades;
-}
-
+${lowerWeightFadeHook(this.context)}
 ${fades.schedule}`
             : "";
         const weightFadeEntryPoints = fades?.crossFade ?? "";
