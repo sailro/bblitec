@@ -7,6 +7,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 
+import { physicsEnumBindings } from "./physics-floating-origin-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 
 const module = "src/physics/havok.ts";
@@ -168,20 +169,8 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
     const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
     const bindings = () =>
         new Map<string, PinnedBinding>([
-            ...typeMembers.map(
-                ([name, value]) =>
-                    [
-                        `PhysicsConstraintType.${name}`,
-                        { ...scalar(`${value}.0`), staticNumber: value },
-                    ] as const,
-            ),
-            ...axisMembers.map(
-                ([name, value]) =>
-                    [
-                        `PhysicsConstraintAxis.${name}`,
-                        { ...scalar(`${value}.0`), staticNumber: value },
-                    ] as const,
-            ),
+            ...physicsEnumBindings("PhysicsConstraintType", typeMembers),
+            ...physicsEnumBindings("PhysicsConstraintAxis", axisMembers),
             ...axisNames.map(
                 (name, index) =>
                     [`axis.${name}`, scalar(`${index}.0`)] as const,

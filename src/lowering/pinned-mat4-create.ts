@@ -2,8 +2,10 @@ import type { LoweringContext } from "./context.js";
 import ts from "typescript";
 import type { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
 import {
-    MAT4_BUFFER_ANNOTATION,
+    TRS_OPERANDS,
+    lowerMat4ComposeWriterCpp,
     lowerPinnedFunction,
+    numberParameters,
 } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 
@@ -30,31 +32,11 @@ export function pinnedMat4CreateHeader(context: LoweringContext): string {
         "return new F32(16);",
         "Default matrix storage",
     );
-    const names = ["tx", "ty", "tz", "qx", "qy", "qz", "qw", "sx", "sy", "sz"];
-    const numeric = (parameters: readonly string[]) =>
-        parameters.map((pinned) => ({
-            pinned,
-            cpp: pinned,
-            kind: "number" as const,
-        }));
-    const writer = lowerPinnedFunction(
-        context,
-        "src/math/compose-mat4-into-buffer.ts",
-        "composeMat4IntoBuffer",
-        [
-            {
-                pinned: "dst",
-                cpp: "dst",
-                kind: "mat4",
-                annotation: MAT4_BUFFER_ANNOTATION,
-                cppType: "js::F32Array",
-                mutableRecord: true,
-            },
-            { pinned: "off", cpp: "off", kind: "number" },
-            ...numeric(names),
-        ],
-        { cppName: "compose_mat4_into_buffer", returns: "void", inline: true },
-    );
+    const writer = lowerMat4ComposeWriterCpp(context, {
+        cppName: "compose_mat4_into_buffer",
+        inline: true,
+        container: "js::F32Array",
+    });
     const returned = (name: string) => ({
         type: "js::F32Array",
         value: (
@@ -97,7 +79,7 @@ export function pinnedMat4CreateHeader(context: LoweringContext): string {
         context,
         "src/math/compose-mat4.ts",
         "composeMat4",
-        numeric(names),
+        TRS_OPERANDS,
         {
             cppName: "compose_mat4",
             inline: true,
@@ -122,7 +104,7 @@ export function pinnedMat4CreateHeader(context: LoweringContext): string {
         context,
         "src/math/create-translation-mat4.ts",
         "createTranslationMat4",
-        numeric(["x", "y", "z"]),
+        numberParameters(["x", "y", "z"]),
         {
             cppName: "create_translation_mat4",
             inline: true,

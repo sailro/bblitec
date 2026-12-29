@@ -2,6 +2,7 @@ import ts from "typescript";
 import type { LoweringContext } from "../context.js";
 import {
     lowerPinnedFunction,
+    numberParameters,
     lowerTupleComponents,
     type PinnedFunctionParameter,
 } from "../pinned-function-lowerer.js";
@@ -23,9 +24,6 @@ const quaternionCalls = new Map(
         (args: readonly string[]) => `${cpp}(${args.join(", ")})`,
     ]),
 );
-
-const numbers = (names: readonly string[]): PinnedFunctionParameter[] =>
-    names.map((name) => ({ pinned: name, cpp: name, kind: "number" }));
 
 const numberArray = (name: string, size: string): PinnedFunctionParameter => ({
     pinned: name,
@@ -65,7 +63,6 @@ function vertexCopies(context: LoweringContext): string[] {
             ],
             {
                 cppName,
-                calls: new Map(),
                 localStorage: [
                     {
                         pinned: "out",
@@ -167,12 +164,17 @@ export function lowerExportLeaves(context: LoweringContext): string {
         cppName: string,
         parameter: string,
     ): string =>
-        lowerPinnedFunction(context, modulePath, symbol, numbers([parameter]), {
-            cppName,
-            calls: new Map(),
-            returns: "double",
-        });
-    const xyzw = numbers(["x", "y", "z", "w"]);
+        lowerPinnedFunction(
+            context,
+            modulePath,
+            symbol,
+            numberParameters([parameter]),
+            {
+                cppName,
+                returns: "double",
+            },
+        );
+    const xyzw = numberParameters(["x", "y", "z", "w"]);
     return [
         lowerPinnedFunction(
             context,
@@ -191,12 +193,7 @@ export function lowerExportLeaves(context: LoweringContext): string {
             {
                 cppName: "nearly_equal",
                 templateParameters: ["std::size_t N"],
-                calls: new Map(),
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        lowerer.expression(expression!),
-                },
+                returns: "bool",
             },
         ),
         quaternionLeaf("canonicalizeQuat", "canonicalize_quat", xyzw),
@@ -218,7 +215,7 @@ export function lowerExportLeaves(context: LoweringContext): string {
         quaternionLeaf(
             "rotationToDirection",
             "rotation_to_direction",
-            numbers(["dx", "dy", "dz"]),
+            numberParameters(["dx", "dy", "dz"]),
         ),
         lowerPinnedFunction(
             context,
@@ -235,7 +232,6 @@ export function lowerExportLeaves(context: LoweringContext): string {
             ],
             {
                 cppName: "is_identity_rotation",
-                calls: new Map(),
                 expression: (node, lowerer) => {
                     if (
                         !ts.isCallExpression(node) ||
@@ -245,11 +241,7 @@ export function lowerExportLeaves(context: LoweringContext): string {
                     const [value, identity, epsilon] = node.arguments;
                     return `nearly_equal(${lowerer.expression(value!)}, ${tuple(4)(lowerer, identity)}, ${lowerer.expression(epsilon!)})`;
                 },
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        lowerer.expression(expression!),
-                },
+                returns: "bool",
             },
         ),
         lowerPinnedFunction(
@@ -259,7 +251,6 @@ export function lowerExportLeaves(context: LoweringContext): string {
             [numberArray("m", "16")],
             {
                 cppName: "convert_matrix",
-                calls: new Map(),
                 localStorage: [
                     {
                         pinned: "out",
@@ -296,18 +287,13 @@ export function lowerExportLeaves(context: LoweringContext): string {
             ],
             {
                 cppName: "needs_winding_flip",
-                calls: new Map(),
                 // A record always holds its sign: 1 where the pin sets none.
                 expression: (node) =>
                     ts.isBinaryExpression(node) &&
                     context.expressionMatchesShape(node, "authoredSign ?? 1")
                         ? "authored_sign"
                         : undefined,
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        lowerer.expression(expression!),
-                },
+                returns: "bool",
             },
         ),
         ...vertexCopies(context),

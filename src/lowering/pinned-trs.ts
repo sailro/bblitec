@@ -1,33 +1,20 @@
 import type { LoweringContext } from "./context.js";
-import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
+import {
+    lowerMat4ComposeWriterCpp,
+    lowerPinnedFunction,
+} from "./pinned-function-lowerer.js";
 
 /**
  * The pin's TRS composition at the JavaScript-number width it runs at:
  * `composeMat4IntoBuffer` and `composeTrsLocalMatrixIntoBuffer` over it.
  */
 export function pinnedTrsComposition(context: LoweringContext): string {
-    const compose = lowerPinnedFunction(
-        context,
-        "src/math/compose-mat4-into-buffer.ts",
-        "composeMat4IntoBuffer",
-        [
-            {
-                pinned: "dst",
-                cpp: "dst",
-                kind: "mat4F64",
-                annotation: "Float32Array | Float64Array",
-            },
-            { pinned: "off", cpp: "off", kind: "index" },
-            ...["tx", "ty", "tz", "qx", "qy", "qz", "qw", "sx", "sy", "sz"].map(
-                (name) => ({
-                    pinned: name,
-                    cpp: name,
-                    kind: "number" as const,
-                }),
-            ),
-        ],
-        { cppName: "compose_mat4_into_buffer", returns: "void", inline: true },
-    );
+    const compose = lowerMat4ComposeWriterCpp(context, {
+        cppName: "compose_mat4_into_buffer",
+        inline: true,
+        kind: "mat4F64",
+        offset: "index",
+    });
     const local = lowerPinnedFunction(
         context,
         "src/scene/world-matrix-state.ts",

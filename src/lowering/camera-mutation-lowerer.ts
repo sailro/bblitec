@@ -6,7 +6,7 @@ import {
     cameraVectorComponentWrite,
 } from "../compiler/camera-setters.js";
 import { snakeCase } from "../cpp-literals.js";
-import { LoweringContext } from "./context.js";
+import { soleDeclaration, type LoweringContext } from "./context.js";
 import {
     absentBinding,
     PinnedNumericLowerer,
@@ -767,11 +767,8 @@ ${this.touchBody("pinchDistance")}
 function singleDeclaration(
     statement: ts.Statement,
 ): { name: string; initializer: ts.Expression } | undefined {
-    if (!ts.isVariableStatement(statement)) return undefined;
-    const [declaration, ...others] = statement.declarationList.declarations;
-    return declaration?.initializer &&
-        ts.isIdentifier(declaration.name) &&
-        others.length === 0
+    const declaration = soleDeclaration(statement);
+    return declaration?.initializer && ts.isIdentifier(declaration.name)
         ? { name: declaration.name.text, initializer: declaration.initializer }
         : undefined;
 }

@@ -8,12 +8,13 @@
 import type { LoweringContext } from "./context.js";
 import {
     type CallAdapter,
+    ownRecord,
     PinnedRecordModel,
     type RecordSpec,
 } from "./pinned-record-lowerer.js";
 import {
+    descriptor,
     matrixValues,
-    members,
     optionalOf,
     reads,
     recordOf,
@@ -32,18 +33,15 @@ const view = (
     pinned: string,
     cpp: string,
     entries: readonly (readonly [string, RecordShape, string])[],
-): RecordSpec => ({
-    pinned: [pinned],
-    cpp,
-    reference: false,
-    native: true,
-    members: members(
+): RecordSpec =>
+    descriptor(
+        pinned,
+        cpp,
         entries.map(([name, shape, read]) => [
             name,
             reads(shape, (owner) => `${owner}.${read}`),
         ]),
-    ),
-});
+    );
 
 const VIEWS: readonly RecordSpec[] = [
     view("Mesh", "VatMeshView", [
@@ -67,15 +65,11 @@ const VIEWS: readonly RecordSpec[] = [
 
 /** The records emitted from the pin's own declarations, in emission order. */
 const RECORDS: readonly RecordSpec[] = [
-    { pinned: ["VatClip"], cpp: "PreparedVatClip", reference: false },
-    { pinned: ["VatBakeOptions"], cpp: "VatBakeOptions", reference: false },
-    { pinned: ["VatBakeTarget"], cpp: "VatBakeTarget", reference: false },
-    {
-        pinned: ["PreparedVatBakeResult"],
-        cpp: "PreparedVatBake",
-        reference: true,
-    },
-    { pinned: ["VatBakeState"], cpp: "VatBakeState", reference: true },
+    ownRecord("VatClip", false, { cpp: "PreparedVatClip" }),
+    ownRecord("VatBakeOptions", false),
+    ownRecord("VatBakeTarget", false),
+    ownRecord("PreparedVatBakeResult", true, { cpp: "PreparedVatBake" }),
+    ownRecord("VatBakeState", true),
 ];
 
 /** `bakeVat`, and the CPU preparation it uploads. */

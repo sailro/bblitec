@@ -21,6 +21,7 @@ import type { LoweredSource, LoweringContext } from "./context.js";
 import { PinnedShaderBuilders } from "./pinned-shader-builders.js";
 import {
     type CallAdapter,
+    ownRecord,
     PinnedRecordModel,
     type RecordSpec,
 } from "./pinned-record-lowerer.js";
@@ -127,12 +128,10 @@ const LINE_VIEWS: readonly RecordSpec[] = [
 
 /** The records emitted from the pin's own declarations. */
 const LINE_RECORDS: readonly RecordSpec[] = [
-    {
-        pinned: ["LineSystemDataOptions", "LineSystemUpdateOptions"],
-        cpp: "LineSystemDataOptions",
-        reference: false,
-    },
-    { pinned: ["LineSystemData"], cpp: "LineSystemData", reference: false },
+    ownRecord("LineSystemDataOptions", false, {
+        views: ["LineSystemUpdateOptions"],
+    }),
+    ownRecord("LineSystemData", false),
 ];
 
 /** The permutation a `createLineMaterial` call settles at generation. */

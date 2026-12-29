@@ -6400,10 +6400,11 @@ const sceneInputs: readonly SceneInput[] = [
  */
 function withDerivedPaths(scene: SceneInput): SceneDefinition {
     const { parity, output, buildDirectory, ...rest } = scene;
+    const tree = sceneTree(scene.id);
     const resolved: SceneDefinition = {
         ...rest,
-        output: output ?? `generated/${scene.id}`,
-        buildDirectory: buildDirectory ?? `native/build-${scene.id}-release`,
+        output: output ?? tree.output,
+        buildDirectory: buildDirectory ?? tree.buildDirectory,
     };
     if (!parity) {
         return resolved;
@@ -6623,6 +6624,7 @@ export function resolveScene(idOrSource: string): SceneDefinition {
         );
     }
     const name = defaultSceneName(id);
+    const { output, buildDirectory } = sceneTree(id);
     return {
         id,
         name,
@@ -6634,9 +6636,9 @@ export function resolveScene(idOrSource: string): SceneDefinition {
         ...(publicDir !== undefined
             ? { publicDir: repositoryPath(resolve(publicDir)) }
             : {}),
-        output: `generated/${id}`,
+        output,
         title: `Babylon Lite Native - ${name}`,
-        buildDirectory: `native/build-${id}-release`,
+        buildDirectory,
         parity: {
             reference: {
                 kind: "source",
@@ -6655,6 +6657,7 @@ export function resolveScene(idOrSource: string): SceneDefinition {
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { CompileOptions, HostPageProgram } from "./compiler/types.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
+import { sceneTree } from "./scene-trees.js";
 import { sideEffectImportSpecifier } from "./typescript-module-specifiers.js";
 import { readBabylonLiteCorpus, type CorpusScene } from "./upstream-corpus.js";
 import {

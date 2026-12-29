@@ -28,7 +28,11 @@ import { PinnedRecordModel, type MemberSpec } from "./pinned-record-lowerer.js";
  *    input generation already read.
  */
 import ts from "typescript";
-import type { LoweredSource, LoweringContext } from "./context.js";
+import {
+    soleDeclaration,
+    type LoweredSource,
+    type LoweringContext,
+} from "./context.js";
 import {
     clusteredAddLightToClusters,
     clusteredCalls,
@@ -209,20 +213,10 @@ const SPOT_SUPPORT_PRESENT = "captured.spotSupport";
 
 /** The name a variable statement declares, when it declares exactly one. */
 function declaredName(statement: ts.Statement): string | undefined {
-    if (!ts.isVariableStatement(statement)) return undefined;
-    const [declaration, ...rest] = statement.declarationList.declarations;
-    return declaration && rest.length === 0 && ts.isIdentifier(declaration.name)
+    const declaration = soleDeclaration(statement);
+    return declaration && ts.isIdentifier(declaration.name)
         ? declaration.name.text
         : undefined;
-}
-
-/** The single declaration a variable statement makes. */
-function onlyDeclaration(
-    statement: ts.Statement,
-): ts.VariableDeclaration | undefined {
-    if (!ts.isVariableStatement(statement)) return undefined;
-    const [declaration, ...rest] = statement.declarationList.declarations;
-    return rest.length === 0 ? declaration : undefined;
 }
 
 function scalar(cpp: string): PinnedBinding {
@@ -720,7 +714,7 @@ function refreshState(
     visit(refresh);
     const fields = new Map<string, StateField>();
     for (const statement of build.body!.statements) {
-        const declaration = onlyDeclaration(statement);
+        const declaration = soleDeclaration(statement);
         const name =
             declaration && ts.isIdentifier(declaration.name)
                 ? declaration.name.text
@@ -1110,7 +1104,7 @@ ${body}
 function snapshotDeclaration(context: LoweringContext): ts.VariableDeclaration {
     const { create, statements } = spotCreate(context);
     const found = statements
-        .map(onlyDeclaration)
+        .map(soleDeclaration)
         .find(
             (declaration) =>
                 declaration !== undefined &&
@@ -1309,7 +1303,7 @@ function lowerBuild(
         lowerer,
         indent,
     ) => {
-        const local = onlyDeclaration(node);
+        const local = soleDeclaration(node);
         const name = declaredName(node);
         const initializer = local?.initializer
             ? context.unwrapExpression(local.initializer)
@@ -1556,7 +1550,7 @@ function spotSupportCreation(
     lowerer: PinnedNumericLowerer,
     indent: string,
 ): string[] {
-    const local = onlyDeclaration(node);
+    const local = soleDeclaration(node);
     const call = local ? spotSupportCall(context, local) : undefined;
     if (!call) {
         return context.contractError(
@@ -1570,7 +1564,7 @@ function spotSupportCreation(
         (statement) => declaredName(statement) === "support",
     );
     const supportDeclaration = statements[support]
-        ? onlyDeclaration(statements[support])
+        ? soleDeclaration(statements[support])
         : undefined;
     const object = supportDeclaration?.initializer
         ? context.unwrapExpression(supportDeclaration.initializer)
@@ -1622,7 +1616,7 @@ function spotSupportCreation(
             calls: new Map(),
             methods: sharedScope(context).methods,
             statement: (inner, nested, innerIndent) => {
-                if (onlyDeclaration(inner) !== snapshot) return undefined;
+                if (soleDeclaration(inner) !== snapshot) return undefined;
                 const allocation = snapshot.initializer
                     ? context.unwrapExpression(snapshot.initializer)
                     : undefined;
@@ -1695,7 +1689,7 @@ function lowerRefresh(
     }
     const shared = sharedScope(context);
     const paramsBuffer = declaration
-        .body!.statements.map(onlyDeclaration)
+        .body!.statements.map(soleDeclaration)
         .find(
             (local): local is ts.VariableDeclaration =>
                 local !== undefined &&
@@ -1984,7 +1978,7 @@ function spotSupportEnabler(context: LoweringContext): string {
         );
     }
     const support = file.statements
-        .map(onlyDeclaration)
+        .map(soleDeclaration)
         .find(
             (local) =>
                 local !== undefined &&
@@ -2045,7 +2039,7 @@ function containerAdder(context: LoweringContext): string {
         indent,
     ) => {
         if (registersPbrExtension(context, file, node)) return [];
-        const local = onlyDeclaration(node);
+        const local = soleDeclaration(node);
         const initializer = local?.initializer
             ? context.unwrapExpression(local.initializer)
             : undefined;

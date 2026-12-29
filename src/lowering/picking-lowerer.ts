@@ -900,11 +900,7 @@ ${billboardPick ? this.lowerBillboardWrapper() : ""}
                     PICK_INFO_RAY,
                     ...tupleMembers("ray.direction", "info.ray->direction"),
                 ]),
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        lowerer.expression(expression!),
-                },
+                returns: "bool",
             },
         );
         const populate = lowerPinnedFunction(

@@ -7,11 +7,9 @@
  * read those declarations (`shaderPrelude` in `shader-ir.ts`) and re-home
  * their groups, bindings and vertex locations.
  */
+import type { CompiledShaderSampler } from "../compiler/types.js";
 import type { ShaderMaterialProgramSource } from "../shader-material-programs.js";
-import {
-    shaderSamplerDeclarations,
-    shaderUniformDeclaration,
-} from "../shader-material-programs.js";
+import { shaderUniformDeclaration } from "../shader-material-programs.js";
 import { pinnedModuleFunction } from "./pinned-shader-builders.js";
 
 export const shaderPipelineModule = "src/material/shader/shader-pipeline.ts";
@@ -61,9 +59,13 @@ function pinnedPreludeBuilders(): PinnedPreludeBuilders {
     return builders;
 }
 
-/** The prelude text the pin compiles ahead of a program's two stages. */
+/**
+ * The prelude text the pin compiles ahead of a program's two stages.
+ * `samplers` are the program's normalized pairs (`shaderSamplerDeclarations`).
+ */
 export function pinnedShaderPreludeText(
     program: ShaderMaterialProgramSource,
+    samplers: readonly CompiledShaderSampler[],
 ): string {
     const { prelude, uboLayout, instanceInputs } = pinnedPreludeBuilders();
     const uniforms = program.uniforms.map(shaderUniformDeclaration);
@@ -76,9 +78,7 @@ export function pinnedShaderPreludeText(
     const customFields = fields(false);
     const text = prelude(
         {
-            samplerDecls: shaderSamplerDeclarations(program).filter(
-                ({ external }) => !external,
-            ),
+            samplerDecls: samplers.filter(({ external }) => !external),
             _externalTextureDecls: program.externalTextures ?? [],
             storageBufferDecls: program.storageBuffers ?? [],
             defines: program.defines ?? [],

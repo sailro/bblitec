@@ -7,7 +7,10 @@
 // row per unit, so neither states a condition of its own.
 import type { ActivationPlan } from "./asset-feature-join.js";
 import type { Feature } from "./compiler/types.js";
-import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
+import {
+    composedMaterialCapabilities,
+    PBR_MAP_BINDINGS,
+} from "./composed-material-capabilities.js";
 import type { FeatureActivationConsumer } from "./feature-activation.js";
 import {
     nodeGeometryVariants,
@@ -67,51 +70,82 @@ function capability(unit: {
     };
 }
 
-/** A define over other defines: on where any of them is above zero. */
-function anyComposed(defines: readonly string[]): string {
-    return `(${defines.map((define) => `${define} > 0`).join(" || ")})`;
+/** A composed material family and the define counting its variants. */
+interface ComposedFamily {
+    name: string;
+    define: string;
+    variants: readonly unknown[];
 }
 
-/** The composed families that switch a derived define on, as its reason. */
-function families(
+/** A define over the families' own: on where any of them composes a variant. */
+function anyComposed(
     use: string,
-    composed: Readonly<Record<string, readonly unknown[]>>,
-): readonly Reason[] {
-    const names = Object.entries(composed)
-        .filter(([, variants]) => variants.length > 0)
-        .map(([name]) => name);
-    return [
-        [
-            names.length > 0,
-            `derived: a composed family (${names.join(", ")}) ${use}`,
+    families: readonly ComposedFamily[],
+): { value: string; reasons: readonly Reason[] } {
+    const names = families
+        .filter(({ variants }) => variants.length > 0)
+        .map(({ name }) => name);
+    return {
+        value: `(${families.map(({ define }) => `${define} > 0`).join(" || ")})`,
+        reasons: [
+            [
+                names.length > 0,
+                `derived: a composed family (${names.join(", ")}) ${use}`,
+            ],
         ],
-    ];
+    };
+}
+
+/** What a program's composed variants decide, for the header and the emitters. */
+interface ComposedRenderInputs {
+    readonly composed: ReturnType<typeof composedMaterialCapabilities>;
+    readonly nodeGeometryViews: ReturnType<typeof nodeGeometryVariants>;
+    readonly rectAreaLightings: ReturnType<typeof reachedRectAreaLightings>;
+    readonly shadows: Parameters<typeof shadowCapabilities>[0] &
+        ReturnType<typeof nodeShadowInputs>;
+}
+
+export function composedRenderInputs(
+    features: readonly string[],
+    options: UpstreamEmitOptions,
+): ComposedRenderInputs {
+    const pbrVariants = options.pinnedVariants ?? [];
+    const standardVariants = options.pinnedStandardVariants ?? [];
+    const nodeVariants = options.nodeVariants ?? [];
+    return {
+        composed: composedMaterialCapabilities(pbrVariants, standardVariants),
+        nodeGeometryViews: nodeGeometryVariants(nodeVariants),
+        rectAreaLightings: reachedRectAreaLightings(features),
+        shadows: {
+            features,
+            standardVariants: standardVariants.length,
+            pbrVariants: pbrVariants.length,
+            ...nodeShadowInputs(nodeVariants),
+        },
+    };
 }
 
 /** The capabilities a program compiles with, in header order. */
 export function renderCapabilities(
     features: readonly string[],
     options: UpstreamEmitOptions,
+    inputs = composedRenderInputs(features, options),
 ): readonly RenderCapability[] {
     const has = (feature: Feature): boolean => features.includes(feature);
     const picking = options.pickingShaders;
     const pbrVariants = options.pinnedVariants ?? [];
     const standardVariants = options.pinnedStandardVariants ?? [];
     const nodeVariants = options.nodeVariants ?? [];
-    const nodeGeometryViews = nodeGeometryVariants(nodeVariants);
-    const rectAreaLightings = reachedRectAreaLightings(features);
-    const composed = composedMaterialCapabilities(
-        pbrVariants,
-        standardVariants,
-    );
-    const pbrBinds = (binding: string): boolean =>
-        composed.pbrBindingNames.has(binding);
-    const shadows = shadowCapabilities({
-        features,
-        standardVariants: standardVariants.length,
-        pbrVariants: pbrVariants.length,
-        ...nodeShadowInputs(nodeVariants),
-    });
+    const { composed, nodeGeometryViews, rectAreaLightings } = inputs;
+    const shadows = shadowCapabilities(inputs.shadows);
+    const materialFamilies: readonly ComposedFamily[] = [
+        { name: "PBR", define: "BBLITE_PBR_VARIANTS", variants: pbrVariants },
+        {
+            name: "Standard",
+            define: "BBLITE_STANDARD_VARIANTS",
+            variants: standardVariants,
+        },
+    ];
     const splatShDegree = options.splatSh?.degree ?? 0;
     const splatShTextures = options.splatSh?.textureCount ?? 0;
     const composedArm = (fragment: string): string =>
@@ -121,13 +155,14 @@ export function renderCapabilities(
     // thickness map without the scene-colour grab.
     const pbrTextureMap = (
         define: string,
-        binding: string,
+        map: keyof typeof PBR_MAP_BINDINGS,
         fragments: readonly string[],
-    ): RenderCapability =>
-        capability({
+    ): RenderCapability => {
+        const binding = PBR_MAP_BINDINGS[map];
+        return capability({
             define,
             reasons: [
-                [pbrBinds(binding), `a composed PBR variant binds ${binding}`],
+                [composed[map], `a composed PBR variant binds ${binding}`],
             ],
             inactive: `no composed PBR variant binds ${binding}`,
             provenance: `${fragments
@@ -140,6 +175,7 @@ export function renderCapabilities(
                 )}; the pinned glTF extension mapper and feature detection select this texture arm`,
             readers: ["material_texture_slots.hpp", "variant table"],
         });
+    };
     return [
         capability({
             define: "BBLITE_RENDERER_TRANSMISSION",
@@ -395,7 +431,7 @@ export function renderCapabilities(
 `,
             reasons: [
                 [
-                    pbrBinds("lmTexture"),
+                    composed.pbrBindingNames.has("lmTexture"),
                     "a composed PBR variant binds lmTexture",
                 ],
                 [
@@ -424,12 +460,10 @@ export function renderCapabilities(
                 "with bentNormalTexture and an occlusion texture",
             readers: ["material_texture_slots.hpp", "variant table"],
         }),
-        pbrTextureMap(
-            "BBLITE_MATERIAL_TRANSMISSION_MAP",
-            "refractionMapTexture",
-            ["refraction-rtt"],
-        ),
-        pbrTextureMap("BBLITE_MATERIAL_THICKNESS_MAP", "thicknessTexture_", [
+        pbrTextureMap("BBLITE_MATERIAL_TRANSMISSION_MAP", "transmissionMap", [
+            "refraction-rtt",
+        ]),
+        pbrTextureMap("BBLITE_MATERIAL_THICKNESS_MAP", "thicknessMap", [
             "refraction-rtt",
             "subsurface",
         ]),
@@ -463,17 +497,17 @@ export function renderCapabilities(
                 "reflectanceMap pair",
             readers: ["material_texture_slots.hpp", "variant table"],
         }),
-        pbrTextureMap("BBLITE_MATERIAL_ANISOTROPY_MAP", "anisotropyTexture_", [
+        pbrTextureMap("BBLITE_MATERIAL_ANISOTROPY_MAP", "anisotropyMap", [
             "anisotropy",
         ]),
         pbrTextureMap(
             "BBLITE_MATERIAL_TRANSLUCENCY_COLOR_MAP",
-            "translucencyColorTexture_",
+            "translucencyColorMap",
             ["subsurface"],
         ),
         pbrTextureMap(
             "BBLITE_MATERIAL_TRANSLUCENCY_INTENSITY_MAP",
-            "translucencyIntensityTexture_",
+            "translucencyIntensityMap",
             ["subsurface"],
         ),
         capability({
@@ -995,16 +1029,14 @@ export function renderCapabilities(
 // three composed families share that frame state, so the code building it
 // is reached by their disjunction rather than by any one of them.
 `,
-            value: anyComposed([
-                "BBLITE_PBR_VARIANTS",
-                "BBLITE_STANDARD_VARIANTS",
-                "BBLITE_NODE_VARIANTS",
+            ...anyComposed("draws through the pin's own group scheme", [
+                ...materialFamilies,
+                {
+                    name: "node",
+                    define: "BBLITE_NODE_VARIANTS",
+                    variants: nodeVariants,
+                },
             ]),
-            reasons: families("draws through the pin's own group scheme", {
-                PBR: pbrVariants,
-                Standard: standardVariants,
-                node: nodeVariants,
-            }),
             inactive: "no composed family reaches the pinned group scheme",
             provenance:
                 "native-architecture: the derived define " +
@@ -1021,13 +1053,9 @@ export function renderCapabilities(
 // the two are separate questions and a reader can tell which one an #if is
 // asking.
 `,
-            value: anyComposed([
-                "BBLITE_PBR_VARIANTS",
-                "BBLITE_STANDARD_VARIANTS",
-            ]),
-            reasons: families(
+            ...anyComposed(
                 "reaches the thin-instance arm and the geometry contract",
-                { PBR: pbrVariants, Standard: standardVariants },
+                materialFamilies,
             ),
             inactive: "no material family composes variants",
             provenance:
@@ -1044,16 +1072,14 @@ export function renderCapabilities(
 // pass's shared frame state -- the task's view-projection and the gpUniforms
 // block built from it -- is reached by their disjunction.
 `,
-            value: anyComposed([
-                "BBLITE_PBR_VARIANTS",
-                "BBLITE_STANDARD_VARIANTS",
-                "BBLITE_NODE_GEOMETRY_VARIANTS",
+            ...anyComposed("can draw into a geometry-output task", [
+                ...materialFamilies,
+                {
+                    name: "node",
+                    define: "BBLITE_NODE_GEOMETRY_VARIANTS",
+                    variants: nodeGeometryViews,
+                },
             ]),
-            reasons: families("can draw into a geometry-output task", {
-                PBR: pbrVariants,
-                Standard: standardVariants,
-                node: nodeGeometryViews,
-            }),
             inactive: "no family composes a geometry-output arm",
             provenance:
                 "native-architecture: the derived define " +

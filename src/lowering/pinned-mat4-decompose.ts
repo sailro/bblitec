@@ -19,6 +19,7 @@ import type { LoweringContext } from "./context.js";
 import {
     lowerObjectComponents,
     lowerPinnedFunction,
+    numberParameters,
 } from "./pinned-function-lowerer.js";
 import {
     type PinnedBinding,
@@ -324,11 +325,7 @@ export function lowerQuatFromRotationBasis(
         QUAT_BASIS_MODULE,
         "_quatFromRotationBasis",
         [
-            ...names.map((pinned) => ({
-                pinned,
-                kind: "number" as const,
-                cpp: pinned,
-            })),
+            ...numberParameters(names),
             {
                 pinned: "out",
                 kind: "record",

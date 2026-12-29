@@ -948,7 +948,7 @@ struct SsaoGpuParameters {
 
 ${lowerPackMat4IntoF32FastPathCpp(context)}
 
-${lowerInvertMat4ToRefOrIdentityCpp(context, SSAO_CALLS)}
+${lowerInvertMat4ToRefOrIdentityCpp(context, { calls: SSAO_CALLS })}
 
 ${lowerMat4Determinant3(context, SSAO_CALLS)}
 

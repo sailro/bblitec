@@ -201,8 +201,8 @@ export function gltfAssetSceneSetupOrder(
     context: LoweringContext,
     gaussianSplats: boolean,
     interactivity: boolean,
+    { file, rows } = gltfFeatureRegistry(context),
 ): string[] {
-    const { file, rows } = gltfFeatureRegistry(context);
     context.assertFunctionBodyShape(
         context.functionDeclaration(registryModule, "loadGltfFeatures")
             .declaration,

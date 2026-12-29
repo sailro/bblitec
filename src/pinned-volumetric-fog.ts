@@ -108,6 +108,32 @@ function identityMatrix16(): Float64Array {
     return m;
 }
 
+/** A color or emission field's options; its uniforms, where it has any, are zero. */
+const fieldOptions = (term: {
+    readonly shader: string;
+    readonly uniformFloatCount: number;
+}): Record<string, unknown> => ({
+    shader: term.shader,
+    uniformFloatCount: term.uniformFloatCount,
+    ...(term.uniformFloatCount > 0
+        ? {
+              writeUniforms: (data: Float32Array) => {
+                  data.fill(0);
+              },
+          }
+        : {}),
+});
+
+/** The camera a recording outside the fog's own scene poses. */
+const recordingCamera = (): Record<string, unknown> => ({
+    nearPlane: 0.1,
+    farPlane: 1000,
+    fov: 0.8,
+    worldMatrix: identityMatrix16(),
+    ortho: null,
+    viewport: null,
+});
+
 interface FogRecordingScaffold extends ReturnType<
     typeof createFogRecordingDevice
 > {
@@ -564,29 +590,15 @@ export async function composeVolumetricFogProgram(
                 intensity: 1,
             });
         } else if (term.key === "fog-color-field") {
-            colorFieldMod.enableVolumetricFogColorField(fog, {
-                shader: term.shader,
-                uniformFloatCount: term.uniformFloatCount,
-                ...(term.uniformFloatCount > 0
-                    ? {
-                          writeUniforms: (data: Float32Array) => {
-                              data.fill(0);
-                          },
-                      }
-                    : {}),
-            });
+            colorFieldMod.enableVolumetricFogColorField(
+                fog,
+                fieldOptions(term),
+            );
         } else if (term.key === "fog-emission-field") {
-            emissionMod.enableVolumetricFogEmissionField(fog, {
-                shader: term.shader,
-                uniformFloatCount: term.uniformFloatCount,
-                ...(term.uniformFloatCount > 0
-                    ? {
-                          writeUniforms: (data: Float32Array) => {
-                              data.fill(0);
-                          },
-                      }
-                    : {}),
-            });
+            emissionMod.enableVolumetricFogEmissionField(
+                fog,
+                fieldOptions(term),
+            );
         } else {
             throw new Error(
                 `Unsupported volumetric fog medium term '${term.key}'.`,
@@ -689,18 +701,7 @@ export async function composeLightCookieBlitShader(): Promise<string> {
     const lightCookieMod = await importPinnedModule<{
         enableLightCookie: EnableLightCookie;
     }>("light/light-cookie.js");
-    const scaffold = createFogRecordingScaffold(
-        1,
-        {
-            nearPlane: 0.1,
-            farPlane: 1000,
-            fov: 0.8,
-            worldMatrix: identityMatrix16(),
-            ortho: null,
-            viewport: null,
-        },
-        "cookie",
-    );
+    const scaffold = createFogRecordingScaffold(1, recordingCamera(), "cookie");
     enableSunCookie(lightCookieMod.enableLightCookie, scaffold);
     const { engine, scene, shaderCode } = scaffold;
     engine._currentEncoder = scaffold.encoder;
@@ -794,18 +795,7 @@ export async function pinnedVolumetricFogPbrTaskExtensions(options: {
         ),
     ]);
 
-    const scaffold = createFogRecordingScaffold(
-        1,
-        {
-            nearPlane: 0.1,
-            farPlane: 1000,
-            fov: 0.8,
-            worldMatrix: identityMatrix16(),
-            ortho: null,
-            viewport: null,
-        },
-        "ss",
-    );
+    const scaffold = createFogRecordingScaffold(1, recordingCamera(), "ss");
     const { engine, sun, scene } = scaffold;
 
     if (options.lightCookies) {

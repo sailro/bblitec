@@ -14,7 +14,7 @@ import {
     buildTreeOwnership,
     ownedGeneratedDirectories,
 } from "./scene-trees.js";
-import { vcpkgInstallDirectory } from "./vcpkg-install.js";
+import { vcpkgManifestHash } from "./vcpkg-install.js";
 
 /**
  * `scene -- clean`: disk hygiene over what this checkout owns.
@@ -60,19 +60,23 @@ function isLink(path: string): boolean {
     }
 }
 
-/** Bytes under a directory, never following links; a file that vanished
- *  mid-walk counts nothing. */
-function directorySize(path: string): number {
-    let total = 0;
-    for (const file of listFiles(path, { skipUnreadable: true })) {
+/** The files under a directory with their bytes, never following links; one
+ *  that vanished mid-walk is left out. */
+function fileSizes(path: string): { file: string; bytes: number }[] {
+    return listFiles(path, { skipUnreadable: true }).flatMap((file) => {
         try {
-            total += statSync(file).size;
+            return [{ file, bytes: statSync(file).size }];
         } catch {
             // Deleted by another process between the walk and the stat.
+            return [];
         }
-    }
-    return total;
+    });
 }
+
+const totalBytes = (files: readonly { bytes: number }[]): number =>
+    files.reduce((sum, { bytes }) => sum + bytes, 0);
+
+const directorySize = (path: string): number => totalBytes(fileSizes(path));
 
 /** Files under a directory whose name matches `test`, never following links. */
 function findFiles(path: string, test: (name: string) => boolean): string[] {
@@ -250,9 +254,7 @@ export function runClean(options: CleanOptions): void {
     const strayDists = strayDistDirectories();
     const vcpkgInstalledRoot = resolve(artifactDirectory("vcpkg-installed"));
     const activeVcpkgHash = existsSync(resolve("native", "vcpkg.json"))
-        ? basename(vcpkgInstallDirectory(vcpkgInstalledRoot, "active")).slice(
-              "active-".length,
-          )
+        ? vcpkgManifestHash()
         : undefined;
     const supersededVcpkg =
         activeVcpkgHash !== undefined
@@ -265,50 +267,41 @@ export function runClean(options: CleanOptions): void {
             options.cacheDays,
         );
         const trees = buildTreesUnder(nativeRoot);
+        const orphans: { tree: string; bytes: number }[] = [];
+        const pch: { bytes: number }[] = [];
+        const dlls: { bytes: number }[] = [];
         let owned = 0;
-        let orphan = 0;
-        let pchBytes = 0;
-        let pchFiles = 0;
-        let dllBytes = 0;
-        let dllFiles = 0;
         for (const tree of trees) {
-            const size = directorySize(tree);
-            if (ownsBuildTree(tree)) owned += size;
-            else orphan += size;
-            for (const file of findFiles(tree, isPchFile)) {
-                pchFiles += 1;
-                pchBytes += statSync(file).size;
-            }
-            for (const file of findFiles(tree, isDllFile)) {
-                dllFiles += 1;
-                dllBytes += statSync(file).size;
-            }
+            const files = fileSizes(tree);
+            const bytes = totalBytes(files);
+            if (ownsBuildTree(tree)) owned += bytes;
+            else orphans.push({ tree, bytes });
+            pch.push(...files.filter(({ file }) => isPchFile(basename(file))));
+            dlls.push(...files.filter(({ file }) => isDllFile(basename(file))));
         }
+        const orphan = totalBytes(orphans);
         console.log(`clean --report (${resolve(".")})`);
         console.log(
-            `  native-cache support inputs: ${oldCache.length} expired entries, ${gigabytes(oldCache.reduce((sum, entry) => sum + entry.bytes, 0))} (unused for ${options.cacheDays} days; --orphans/--all/--artifacts)`,
+            `  native-cache support inputs: ${oldCache.length} expired entries, ${gigabytes(totalBytes(oldCache))} (unused for ${options.cacheDays} days; --orphans/--all/--artifacts)`,
         );
         for (const root of resultCacheRoots) {
             const old = oldResultCacheEntries(root, options.cacheDays);
             console.log(
-                `  ${relative(".", root)}: ${old.length} expired entries, ${gigabytes(old.reduce((sum, entry) => sum + entry.bytes, 0))} (unused for ${options.cacheDays} days; --orphans/--all/--artifacts)`,
+                `  ${relative(".", root)}: ${old.length} expired entries, ${gigabytes(totalBytes(old))} (unused for ${options.cacheDays} days; --orphans/--all/--artifacts)`,
             );
         }
         console.log(
             `  native/build-*: ${trees.length} tree(s), ${gigabytes(owned + orphan)} ` +
-                `(owned ${gigabytes(owned)}, orphan ${gigabytes(orphan)} in ${trees.filter((tree) => !ownsBuildTree(tree)).length})`,
+                `(owned ${gigabytes(owned)}, orphan ${gigabytes(orphan)} in ${orphans.length})`,
         );
         console.log(
-            `    precompiled headers: ${pchFiles} file(s), ${gigabytes(pchBytes)} (--pch)`,
+            `    precompiled headers: ${pch.length} file(s), ${gigabytes(totalBytes(pch))} (--pch)`,
         );
         console.log(
-            `    DLL copies: ${dllFiles} file(s), ${gigabytes(dllBytes)} (--dlls)`,
+            `    DLL copies: ${dlls.length} file(s), ${gigabytes(totalBytes(dlls))} (--dlls)`,
         );
-        for (const tree of trees.filter((tree) => !ownsBuildTree(tree))) {
-            console.log(
-                `    orphan: ${tree} (${gigabytes(directorySize(tree))})`,
-            );
-        }
+        for (const { tree, bytes } of orphans)
+            console.log(`    orphan: ${tree} (${gigabytes(bytes)})`);
         const strays = existsSync(generatedRoot)
             ? readdirSync(generatedRoot, { withFileTypes: true })
                   .map((entry) => resolve(generatedRoot, entry.name))
@@ -411,7 +404,7 @@ export function runClean(options: CleanOptions): void {
         removed += pruned.length;
         if (pruned.length > 0)
             console.log(
-                `clean: pruned ${pruned.length} old native support inputs (${gigabytes(pruned.reduce((sum, entry) => sum + entry.bytes, 0))}); process --cold restores them.`,
+                `clean: pruned ${pruned.length} old native support inputs (${gigabytes(totalBytes(pruned))}); process --cold restores them.`,
             );
         for (const root of resultCacheRoots) {
             const results = pruneResultCache(root, options.cacheDays);

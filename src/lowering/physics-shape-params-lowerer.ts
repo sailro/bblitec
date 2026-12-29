@@ -1,5 +1,6 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
+import { physicsEnumBindings } from "./physics-floating-origin-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     recordLiteralCpp,
@@ -57,12 +58,7 @@ export function lowerPhysicsShapeParams(
         {
             bindings: new Map<string, PinnedBinding>([
                 ["type", scalar("static_cast<double>(type)")],
-                ...[...shapeTypes].map(
-                    ([member, value]): [string, PinnedBinding] => [
-                        `PhysicsShapeType.${member}`,
-                        { ...scalar(`${value}.0`), staticNumber: value },
-                    ],
-                ),
+                ...physicsEnumBindings("PhysicsShapeType", shapeTypes),
                 ...[0, 1, 2].flatMap((axis): [string, PinnedBinding][] => [
                     [`min[${axis}]`, scalar(`minimum[${axis}]`)],
                     [`max[${axis}]`, scalar(`maximum[${axis}]`)],

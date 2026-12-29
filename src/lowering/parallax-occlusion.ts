@@ -295,7 +295,7 @@ function lowerStandardHeightTexture(context: LoweringContext): string {
             "_lightmapTexture",
             "_opacityTexture",
         ].map((property) => {
-            const source = standardFeatureRecordSources[property];
+            const source = standardFeatureRecordSources[property]?.cpp;
             if (!source)
                 context.contractError(
                     context.sourceFile(MODULE),

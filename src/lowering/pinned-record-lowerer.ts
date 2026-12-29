@@ -1912,13 +1912,28 @@ export class PinnedRecordModel {
     }
 
     /** Whether a record is a generic declaration, emitted only per instance. */
-    public isGenericRecord(name: string): boolean {
+    private isGenericRecord(name: string): boolean {
         return this.genericParameters(this.record(name).spec) !== undefined;
     }
 
-    /** The instantiated generic records the lowered bodies reached, for `structs`. */
-    public instantiatedRecords(): string[] {
-        return [...this.instances.keys()];
+    /**
+     * The records `structs` emits for `names` and the lowered bodies: each
+     * generic one as the instances reached, and none the runtime declares.
+     */
+    public emittedRecords(names: readonly string[]): string[] {
+        // Every struct's members, so the generic instances they name exist.
+        for (const name of names)
+            if (!this.isGenericRecord(name)) this.record(name).members();
+        return [
+            ...new Set([
+                ...names,
+                ...this.instances.keys(),
+                ...this.literalRecords(),
+            ]),
+        ].filter(
+            (name) =>
+                !this.record(name).spec.native && !this.isGenericRecord(name),
+        );
     }
 
     private resolveRecord(spec: RecordSpec): ResolvedRecord {
@@ -7604,41 +7619,38 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (kind === ts.SyntaxKind.InKeyword) return this.memberTest(node);
         // An ordering over a BigInt: exact, against a BigInt or a number.
         const ordering = PINNED_RELATIONAL_OPERATORS.get(kind);
-        if (
-            ordering &&
-            [node.left, node.right].some(
-                (side) => this.shapeAt(side).kind === "bigint",
-            )
-        )
-            return this.sequenced(
-                node,
-                [node.left, node.right],
-                () =>
-                    `(${this.value(node.left)} ${ordering} ${this.value(node.right)})`,
-            );
-        // Two strings order by UTF-16 code units, as JavaScript compares them.
-        if (
-            ordering &&
-            [node.left, node.right].some(
-                (side) => stripOptional(this.shapeAt(side)).kind === "string",
-            )
-        ) {
+        if (ordering) {
+            const sides = [node.left, node.right];
+            const shapes: RecordShape[] = [];
+            for (const side of sides) {
+                const shape = this.shapeAt(side);
+                if (shape.kind === "bigint")
+                    return this.sequenced(
+                        node,
+                        sides,
+                        () =>
+                            `(${this.value(node.left)} ${ordering} ${this.value(node.right)})`,
+                    );
+                shapes.push(shape);
+            }
+            // Two strings order by UTF-16 code units, as JavaScript compares them.
             if (
-                [node.left, node.right].some(
-                    (side) => this.shapeAt(side).kind !== "string",
-                )
-            )
-                return this.refuse(
+                shapes.some((shape) => stripOptional(shape).kind === "string")
+            ) {
+                if (shapes.some((shape) => shape.kind !== "string"))
+                    return this.refuse(
+                        node,
+                        "Pinned ordering of a string against another value.",
+                    );
+                const units = (side: ts.Expression): string =>
+                    `bbl::js::string_code_units(${this.convert(side, { kind: "string" })})`;
+                return this.sequenced(
                     node,
-                    "Pinned ordering of a string against another value.",
+                    sides,
+                    () =>
+                        `(${units(node.left)} ${ordering} ${units(node.right)})`,
                 );
-            const units = (side: ts.Expression): string =>
-                `bbl::js::string_code_units(${this.convert(side, { kind: "string" })})`;
-            return this.sequenced(
-                node,
-                [node.left, node.right],
-                () => `(${units(node.left)} ${ordering} ${units(node.right)})`,
-            );
+            }
         }
         if (
             kind === ts.SyntaxKind.PlusToken &&
@@ -9675,6 +9687,17 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             produced.kind === "tuple"
                 ? `bbl::pinned::array_tuple<${produced.elements.length}>(${array})`
                 : array;
+        const finishValues = (values: string, items: RecordShape): string =>
+            finish(
+                mapper
+                    ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
+                    : this.coerce(
+                          values,
+                          { kind: "array", element: items },
+                          { kind: "array", element },
+                          node,
+                      ),
+            );
         const unwrapped = unwrapTypePreserving(source);
         if (ts.isObjectLiteralExpression(unwrapped)) {
             const [length] = unwrapped.properties;
@@ -9726,16 +9749,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                               `[](const auto& entry) { return entry.${view === "keys" ? "first" : "second"}; }`,
                           )
                         : jsArrayFromIterable(this.cpp(items), collection);
-                return finish(
-                    mapper
-                        ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
-                        : this.coerce(
-                              values,
-                              { kind: "array", element: items },
-                              { kind: "array", element },
-                              node,
-                          ),
-                );
+                return finishValues(values, items);
             }
         }
         const shape = stripOptional(this.shapeAt(unwrapped));
@@ -9763,16 +9777,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         this.cpp(items),
                         this.presentValue(unwrapped),
                     );
-        return finish(
-            mapper
-                ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
-                : this.coerce(
-                      values,
-                      { kind: "array", element: items },
-                      { kind: "array", element },
-                      node,
-                  ),
-        );
+        return finishValues(values, items);
     }
 
     /**

@@ -253,10 +253,10 @@ import type {
     SpriteCustomShaderManifest,
 } from "./compiler/types.js";
 import {
+    composedRenderInputs,
     renderCapabilities,
     renderCapabilitiesHeader,
 } from "./render-capabilities.js";
-import { nodeShadowInputs } from "./shadow-capabilities.js";
 import {
     refusalReachedFrom,
     refuseGeneration,
@@ -294,7 +294,6 @@ import type { RuntimeGltfPbrProfile } from "./runtime-gltf-pbr-profiles.js";
 import { lowerExportGltf } from "./lowering/export-gltf.js";
 import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
 import { pinnedMorphWeightsHeader } from "./lowering/pinned-morph-weights.js";
-import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
     pinnedNodeVariantsHeader,
@@ -1059,21 +1058,15 @@ class GeneratedSourceWriter {
         // map -- is exactly the condition under which the record's texture
         // needs a mesh slot, so each is read off the composed set rather
         // than being a separate reach signal.
-        const composedMaterials = composedMaterialCapabilities(
-            options.pinnedVariants ?? [],
-            options.pinnedStandardVariants ?? [],
-        );
+        const renderInputs = composedRenderInputs(features, options);
+        const {
+            composed: composedMaterials,
+            nodeGeometryViews: nodeGeometryViewList,
+            rectAreaLightings,
+            shadows: shadowInputs,
+        } = renderInputs;
         const pbrBindingNames = composedMaterials.pbrBindingNames;
-        const rectAreaLightings = reachedRectAreaLightings(features);
-        // The shadow family's five defines, derived once: they are not
-        // independent, and every `#if` nesting decision in both PALs rests
-        // on the containment between them.
         const nodeVariantList = options.nodeVariants ?? [];
-        // Computed ONCE: the same list decides the capability define, the
-        // render plan's node arm, the emitted table and the deployed
-        // modules, and four derivations of it are four places to
-        // desynchronise.
-        const nodeGeometryViewList = nodeGeometryVariants(nodeVariantList);
         // A graph can contain MorphTargetsBlock even when no currently
         // attached mesh carries targets. The pin still binds its lazily
         // created zero-target pair, so the PAL buffer lifetime must compile
@@ -1081,12 +1074,6 @@ class GeneratedSourceWriter {
         const gpuMorphStorage =
             options.morphStorage ||
             nodeVariantsUseMorphStorage(nodeVariantList);
-        const shadowInputs = {
-            features,
-            standardVariants: (options.pinnedStandardVariants ?? []).length,
-            pbrVariants: (options.pinnedVariants ?? []).length,
-            ...nodeShadowInputs(nodeVariantList),
-        };
         // Every combination of reached units generation refuses, in one
         // table; each row names the unit to drop and the site reaching it.
         refuseUnsupportedCombinations(
@@ -1099,7 +1086,7 @@ class GeneratedSourceWriter {
         );
         const nodeEsmCasters = shadowInputs.nodeEsmCasters > 0;
         const nodePcfCasters = (shadowInputs.nodePcfCasters ?? 0) > 0;
-        this.emitRenderCapabilities(features, options);
+        this.emitRenderCapabilities(features, options, renderInputs);
         // The pin's own depth convention, read from its declaration rather
         // than typed here. Emitted for every scene: a sprite-only scene
         // registers no SceneContext and so has no render plan, but its
@@ -2502,6 +2489,7 @@ ${lowerThinInstanceSync(context)}
     private emitRenderCapabilities(
         features: readonly string[],
         options: UpstreamEmitOptions,
+        inputs: ReturnType<typeof composedRenderInputs>,
     ): void {
         // Every PAL names light kinds (selection, capture), so the table's
         // spelling is emitted for every scene, lit or not.
@@ -2511,7 +2499,9 @@ ${lowerThinInstanceSync(context)}
         );
         this.tree.write(
             "upstream/include/bblite/upstream/render_capabilities.hpp",
-            renderCapabilitiesHeader(renderCapabilities(features, options)),
+            renderCapabilitiesHeader(
+                renderCapabilities(features, options, inputs),
+            ),
         );
     }
 

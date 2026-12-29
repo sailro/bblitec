@@ -37,7 +37,11 @@ import {
     resolveScene,
     type SceneDefinition,
 } from "./scene-registry.js";
-import { AD_HOC_SOURCE_FLAGS, runCli } from "./tooling/flags.js";
+import {
+    AD_HOC_SOURCE_FLAGS,
+    adHocSceneOptionsFrom,
+    runCli,
+} from "./tooling/flags.js";
 import { writeJsonRecord } from "./tooling/records.js";
 import { writeReport } from "./tooling/reports.js";
 
@@ -418,16 +422,12 @@ runCli(
         summary:
             "the child process of `scene -- survey`: collects the programs' refusals into --result",
     },
-    ({ positionals, values }) => {
-        const result = values.get("--result");
+    (parsed) => {
+        const { positionals } = parsed;
+        const result = parsed.values.get("--result");
         if (result === undefined || positionals.length === 0)
             throw new Error("refusal-survey: name programs and --result.");
-        const siteRootFlag = values.get("--site-root");
-        const publicDir = values.get("--public-dir");
-        configureAdHocScenes({
-            ...(siteRootFlag === undefined ? {} : { siteRoot: siteRootFlag }),
-            ...(publicDir === undefined ? {} : { publicDir }),
-        });
+        configureAdHocScenes(adHocSceneOptionsFrom(parsed));
         const programs = positionals.map(collectProgram);
         writeJsonRecord(result, {
             peakRssMiB: process.resourceUsage().maxRSS / 1024,

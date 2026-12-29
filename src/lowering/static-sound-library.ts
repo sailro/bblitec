@@ -845,19 +845,7 @@ export function staticSoundLibraryHeader(
     );
     const parts = partsOf(roots);
     const records = familyRecords(parts);
-    // Every struct's members, so the generic instances they name exist.
-    for (const name of records)
-        if (!model.isGenericRecord(name)) model.record(name).members();
-    const emitted = [
-        ...records,
-        ...model.instantiatedRecords(),
-        ...model.literalRecords(),
-    ].filter(
-        (name, index, names) =>
-            names.indexOf(name) === index &&
-            !model.record(name).spec.native &&
-            !model.isGenericRecord(name),
-    );
+    const emitted = model.emittedRecords(records);
     const includes = new Set([
         "bblite/pinned_records.hpp",
         "bblite/audio_types.hpp",

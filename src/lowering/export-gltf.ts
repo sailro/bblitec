@@ -255,18 +255,14 @@ export function lowerExportGltf(
             "src/export-gltf/export-glb.ts",
         ].join(", "),
     );
-    const constant = (modulePath: string, name: string): number => {
-        const file = context.sourceFile(modulePath);
-        return context.numericValue(
-            context.variableInitializer(file, name),
-            file,
-        );
-    };
     const infiniteFar = context.doubleLiteral(
-        constant("src/export-gltf/export-cameras.ts", "INFINITE_FAR"),
+        context.pinnedNumber(
+            "src/export-gltf/export-cameras.ts",
+            "INFINITE_FAR",
+        ),
     );
     const minimumCone = context.doubleLiteral(
-        constant(
+        context.pinnedNumber(
             "src/export-gltf/ext/export-ext-lights-punctual.ts",
             "MIN_OUTER_CONE",
         ),
@@ -388,8 +384,8 @@ namespace bbl {
 namespace {
 
 constexpr bool kRightHanded = ${rightHanded};
-constexpr double kOmitEpsilon = ${constant("src/export-gltf/export-handedness.ts", "OMIT_EPSILON")};
-constexpr double kExportEpsilon = ${constant("src/export-gltf/export-handedness.ts", "EXPORT_EPSILON")};
+constexpr double kOmitEpsilon = ${context.pinnedNumber("src/export-gltf/export-handedness.ts", "OMIT_EPSILON")};
+constexpr double kExportEpsilon = ${context.pinnedNumber("src/export-gltf/export-handedness.ts", "EXPORT_EPSILON")};
 constexpr std::uint32_t kArrayBuffer = 34962u;
 constexpr std::uint32_t kElementArrayBuffer = 34963u;
 constexpr std::uint32_t kComponentUnsignedShort = 5123u;

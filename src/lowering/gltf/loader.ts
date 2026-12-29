@@ -2,6 +2,7 @@ import ts from "typescript";
 import { LoweredSource, LoweringContext } from "../context.js";
 import { gltfLoaderCpp } from "../templates/gltf-loader-cpp.js";
 import { lowerGltfAccessorShape } from "./accessor-shape.js";
+import { gltfFeatureRegistry } from "./feature-registry.js";
 import { lowerGltfHierarchy } from "./hierarchy.js";
 import { lowerGltfParserJson } from "./parser-json.js";
 import { lowerGltfMaterialAssembly } from "./material-assembly.js";
@@ -475,6 +476,7 @@ ${body}
         const accessorNormalization =
             lowerAccessorNormalizationCpp(quantization);
         const accessorShape = lowerGltfAccessorShape(this.context);
+        const featureRegistry = gltfFeatureRegistry(this.context);
         const factorBake = lowerGltfFactorBake(
             this.context.sourceFile("src/math/color.ts"),
         );
@@ -560,6 +562,7 @@ ${body}
                     materialTextures: lowerGltfMaterialTextures(this.context),
                     materialProperties: lowerGltfMaterialProperties(
                         this.context,
+                        featureRegistry,
                     ).source,
                     iblLoading: gltfIblLoadingCpp(),
                     assetSceneSetup: lowerGltfAssetSceneSetup(this.context),
@@ -570,6 +573,7 @@ ${body}
                         this.context,
                         options.gaussianSplats === true,
                         options.interactivity === true,
+                        featureRegistry,
                     ),
                     factorBake,
                     matrixLocal,

@@ -1145,10 +1145,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             [{ pinned: "value", cpp: "value", kind: "number" }],
             {
                 cppName: "physics_is_finite_f32",
-                returns: {
-                    type: "bool",
-                    value: (numeric, expr) => numeric.expression(expr!),
-                },
+                returns: "bool",
             },
         );
         const unitQuatDecl = this.context.functionDeclaration(

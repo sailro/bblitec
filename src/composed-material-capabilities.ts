@@ -89,6 +89,17 @@ function bindingNames(variants: readonly ComposedStages[]): Set<string> {
     );
 }
 
+/** The optional PBR maps each composed fragment binds by one name. */
+export const PBR_MAP_BINDINGS = {
+    transmissionMap: "refractionMapTexture",
+    thicknessMap: "thicknessTexture_",
+    anisotropyMap: "anisotropyTexture_",
+    translucencyColorMap: "translucencyColorTexture_",
+    translucencyIntensityMap: "translucencyIntensityTexture_",
+} as const satisfies Partial<
+    Record<keyof ComposedMaterialCapabilities, string>
+>;
+
 /** Whether the pin spliced the named fragment into some variant. */
 function composesFragment(
     variants: readonly ComposedStages[],
@@ -117,12 +128,14 @@ export function composedMaterialCapabilities(
         bentNormal: pbrBindingNames.has("bentNormalTexture_"),
         metallicReflectanceMap: pbrBindingNames.has("metallicReflectanceMap"),
         reflectanceMap: pbrBindingNames.has("reflectanceMap"),
-        transmissionMap: pbrBindingNames.has("refractionMapTexture"),
-        thicknessMap: pbrBindingNames.has("thicknessTexture_"),
-        anisotropyMap: pbrBindingNames.has("anisotropyTexture_"),
-        translucencyColorMap: pbrBindingNames.has("translucencyColorTexture_"),
+        transmissionMap: pbrBindingNames.has(PBR_MAP_BINDINGS.transmissionMap),
+        thicknessMap: pbrBindingNames.has(PBR_MAP_BINDINGS.thicknessMap),
+        anisotropyMap: pbrBindingNames.has(PBR_MAP_BINDINGS.anisotropyMap),
+        translucencyColorMap: pbrBindingNames.has(
+            PBR_MAP_BINDINGS.translucencyColorMap,
+        ),
         translucencyIntensityMap: pbrBindingNames.has(
-            "translucencyIntensityTexture_",
+            PBR_MAP_BINDINGS.translucencyIntensityMap,
         ),
         standardBump: standardBindingNames.has("bT"),
         standardReflection: standardBindingNames.has("rT"),

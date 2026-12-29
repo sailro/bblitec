@@ -7,6 +7,7 @@ import {
 } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
+    type PinnedCallSpelling,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
 
@@ -568,7 +569,9 @@ function lowerCsmMatrixHelpers(context: LoweringContext): string {
                 returns: "void",
             },
         ),
-        lowerInvertMat4ToRefOrIdentityCpp(context, numericScope().calls),
+        lowerInvertMat4ToRefOrIdentityCpp(context, {
+            calls: numericScope().calls,
+        }),
         lowerPinnedFunction(
             context,
             modulePath,
@@ -844,6 +847,32 @@ ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statemen
 }`;
 }
 
+/** The pinned calls that unproject a camera slice's corners, by native name. */
+const SLICE_CORNER_CALLS = [
+    ["invertMat4ToRefOrIdentity", "mat4_invert_to_ref_or_identity"],
+    ["_csmSliceCornersInto", "csm_slice_corners_into"],
+] as const;
+
+/** Pinned calls taking the pin's own arguments, each under its native name. */
+const spelledCalls = (
+    names: readonly (readonly [pinned: string, cpp: string])[],
+): Map<string, PinnedCallSpelling> =>
+    new Map(
+        names.map(([pinned, cpp]) => [
+            pinned,
+            (args) => `${cpp}(${args.join(", ")})`,
+        ]),
+    );
+
+/** The camera's view-projection, which each cascade function takes as `project`. */
+const CAMERA_PROJECTION: ConstructorParameters<typeof CsmNumericAdapter>[3] =
+    new Map([
+        [
+            "getViewProjectionMatrix",
+            { shape: f64, cpp: (args) => `project(${args.join(", ")})` },
+        ],
+    ]);
+
 /**
  * `cascadesLeavingCoverage`: the cascades whose published map no longer
  * covers the camera's current slice, or nothing when every one still does.
@@ -858,32 +887,12 @@ export function lowerCascadesLeavingCoverage(context: LoweringContext): string {
         "cascadesLeavingCoverage",
     );
     const scope = numericScope();
-    scope.calls = new Map([
-        [
-            "invertMat4ToRefOrIdentity",
-            (args: readonly string[]) =>
-                `mat4_invert_to_ref_or_identity(${args.join(", ")})`,
-        ],
-        [
-            "_csmSliceCornersInto",
-            (args: readonly string[]) =>
-                `csm_slice_corners_into(${args.join(", ")})`,
-        ],
-    ]);
+    scope.calls = spelledCalls(SLICE_CORNER_CALLS);
     const lowerer = new CsmNumericAdapter(
         context,
         file,
         scope,
-        new Map([
-            [
-                "getViewProjectionMatrix",
-                {
-                    shape: f64,
-                    cpp: (args: readonly string[]) =>
-                        `project(${args.join(", ")})`,
-                },
-            ],
-        ]),
+        CAMERA_PROJECTION,
     );
     bindParameters(context, lowerer, declaration, [
         {
@@ -954,7 +963,13 @@ function lowerCascades(context: LoweringContext): string {
         "_computeCsmCascades",
     );
     const scope = numericScope();
-    const calls = new Map(scope.calls);
+    const calls = spelledCalls([
+        ...SLICE_CORNER_CALLS,
+        ["_castersWorldAabbInto", "csm_casters_world_aabb_into"],
+        ["transformCoordInto", "csm_transform_coord_into"],
+        ["buildLightViewMatrixInto", "build_light_view_matrix_into"],
+        ["orthoViewInto", "ortho_view_into"],
+    ]);
     calls.set("csmCameraAspect", (args) => {
         if (args.length !== 2)
             context.contractError(
@@ -963,31 +978,12 @@ function lowerCascades(context: LoweringContext): string {
             );
         return args[0]!;
     });
-    for (const [pinned, cpp] of [
-        ["_castersWorldAabbInto", "csm_casters_world_aabb_into"],
-        ["transformCoordInto", "csm_transform_coord_into"],
-        ["_csmSliceCornersInto", "csm_slice_corners_into"],
-        ["buildLightViewMatrixInto", "build_light_view_matrix_into"],
-        ["invertMat4ToRefOrIdentity", "mat4_invert_to_ref_or_identity"],
-        ["orthoViewInto", "ortho_view_into"],
-    ] as const) {
-        calls.set(pinned, (args) => `${cpp}(${args.join(", ")})`);
-    }
     scope.calls = calls;
     const lowerer = new CsmNumericAdapter(
         context,
         file,
         scope,
-        new Map([
-            [
-                "getViewProjectionMatrix",
-                {
-                    shape: f64,
-                    cpp: (args: readonly string[]) =>
-                        `project(${args.join(", ")})`,
-                },
-            ],
-        ]),
+        CAMERA_PROJECTION,
     );
     bindParameters(context, lowerer, declaration, [
         {

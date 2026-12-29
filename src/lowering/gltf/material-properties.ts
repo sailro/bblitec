@@ -10,6 +10,7 @@ import {
 import {
     gltfFeatureRegistry,
     gltfTriggerExtension,
+    moduleStringConstants,
 } from "./feature-registry.js";
 import { gltfMaterialValueRuntime } from "./material-value-runtime.js";
 import { gltfCoreMaterialFields } from "./material-assembly.js";
@@ -92,7 +93,10 @@ function extensionMembership(context: LoweringContext, module: string) {
 }
 
 /** Property builders and extension setters share one object/array lowering. */
-export function lowerGltfMaterialProperties(context: LoweringContext): {
+export function lowerGltfMaterialProperties(
+    context: LoweringContext,
+    registry = gltfFeatureRegistry(context),
+): {
     source: string;
     functions: readonly GltfMaterialFunction[];
     features: readonly {
@@ -130,26 +134,14 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
                 "Expected a material texture context.",
             );
         const cpp = `gltf_pbr_${moduleCppStem(module)}_${name}`;
-        const moduleConstants = new Map<string, string>();
-        for (const statement of context.sourceFile(module).statements)
-            if (ts.isVariableStatement(statement))
-                for (const variable of statement.declarationList.declarations)
-                    if (
-                        ts.isIdentifier(variable.name) &&
-                        variable.initializer &&
-                        ts.isStringLiteralLike(variable.initializer)
-                    )
-                        moduleConstants.set(
-                            variable.name.text,
-                            variable.initializer.text,
-                        );
+        const constants = moduleStringConstants(context.sourceFile(module));
         functions.push({
             module,
             name,
             cpp,
             ...gltfMaterialBody(context, declaration),
             ...(contextName ? { contextParameter: contextName.text } : {}),
-            ...(moduleConstants.size ? { constants: moduleConstants } : {}),
+            ...(constants.size ? { constants } : {}),
         });
     };
     for (const [file, name] of setters)
@@ -238,12 +230,7 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         target.parameters = [...target.parameters, { name: "pointerContext" }];
         target.contextParameter = "pointerContext";
     }
-    const {
-        module: registryModule,
-        file: registry,
-        constants,
-        rows,
-    } = gltfFeatureRegistry(context);
+    const { module: registryModule, constants, rows } = registry;
     const features: {
         handler: GltfMaterialFunction;
         trigger: GltfMaterialFunction;
@@ -261,17 +248,17 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         );
         if (!handler && !textureWrap) continue;
         // A row names a lowered predicate, spells one, or names an extension.
-        let trigger = functions.find((target) => {
-            const declared = ts.isIdentifier(expression)
-                ? context.declarationOf(expression)
+        const declared = ts.isIdentifier(expression)
+            ? context.declarationOf(expression)
+            : undefined;
+        let trigger =
+            declared && ts.isFunctionDeclaration(declared)
+                ? functions.find(
+                      (target) =>
+                          target.name === declared.name?.text &&
+                          target.module === declared.getSourceFile().fileName,
+                  )
                 : undefined;
-            return (
-                declared !== undefined &&
-                ts.isFunctionDeclaration(declared) &&
-                target.name === declared.name?.text &&
-                target.module === declared.getSourceFile().fileName
-            );
-        });
         if (!trigger) {
             const extension = gltfTriggerExtension(
                 context,
@@ -312,7 +299,7 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         functions.filter((target) => target.name === "applyMaterial").length
     )
         context.contractError(
-            registry,
+            registry.file,
             "A lowered material handler is missing from the feature registry.",
         );
     add(registryModule, "runGltfMaterialFeatures");

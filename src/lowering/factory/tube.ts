@@ -164,11 +164,11 @@ export class TubeLowerer {
         };
     }
 
-    /** The tube's own Rodrigues rotation. */
-    private lowerRodrigues(): string {
+    /** The Rodrigues rotation `modulePath` declares for its own sweep. */
+    private lowerRodrigues(modulePath: string, cppName: string): string {
         return lowerPinnedFunction(
             this.context,
-            TUBE_MODULE,
+            modulePath,
             "rodrigues",
             [
                 vec3Parameter("v"),
@@ -176,8 +176,8 @@ export class TubeLowerer {
                 { pinned: "angle", kind: "number", cpp: "angle" },
             ],
             {
-                cppName: "tube_rodrigues",
-                returns: this.returnsVec3(TUBE_MODULE, "rodrigues"),
+                cppName,
+                returns: this.returnsVec3(modulePath, "rodrigues"),
                 calls: this.vectorCalls,
                 memberBindings: vec3Members("v", "k"),
             },
@@ -203,16 +203,7 @@ export class TubeLowerer {
             ],
             {
                 cppName: "tube_within_epsilon",
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        expression
-                            ? lowerer.expression(expression)
-                            : this.context.contractError(
-                                  this.context.sourceFile(PATH_MODULE),
-                                  "Expected withinEpsilon to return a test.",
-                              ),
-                },
+                returns: "bool",
                 calls: this.vectorCalls,
             },
         );
@@ -680,26 +671,6 @@ ${body}
         );
     }
 
-    /** create-extrude.ts declares its own `rodrigues`, which its sweep calls. */
-    private lowerExtrudeRodrigues(): string {
-        return lowerPinnedFunction(
-            this.context,
-            EXTRUDE_MODULE,
-            "rodrigues",
-            [
-                vec3Parameter("v"),
-                vec3Parameter("k"),
-                { pinned: "angle", kind: "number", cpp: "angle" },
-            ],
-            {
-                cppName: "extrude_rodrigues",
-                returns: this.returnsVec3(EXTRUDE_MODULE, "rodrigues"),
-                calls: this.vectorCalls,
-                memberBindings: vec3Members("v", "k"),
-            },
-        );
-    }
-
     private lowerExtrudeData(): string {
         return this.lowerSweep(
             EXTRUDE_MODULE,
@@ -747,12 +718,12 @@ ${pinnedVec3Include}
 namespace bbl {
 namespace {
 
-${this.lowerRodrigues()}
+${this.lowerRodrigues(TUBE_MODULE, "tube_rodrigues")}
 
 ${this.lowerPathFrames()}
 
 ${this.lowerTubeData()}
-${extrudeShapes ? `\n${this.lowerExtrudeRodrigues()}\n\n${this.lowerExtrudeData()}\n` : ""}
+${extrudeShapes ? `\n${this.lowerRodrigues(EXTRUDE_MODULE, "extrude_rodrigues")}\n\n${this.lowerExtrudeData()}\n` : ""}
 } // namespace
 
 MeshHandle create_tube(

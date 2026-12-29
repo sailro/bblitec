@@ -1,5 +1,5 @@
 import ts from "typescript";
-import type { LoweringContext } from "../context.js";
+import { soleDeclaration, type LoweringContext } from "../context.js";
 import { jsToInt32Call } from "../pinned-operators.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -60,33 +60,28 @@ export function lowerGltfTopologicalOrder(
                     `${indent}order.at(static_cast<std::size_t>(${lowerer.expression((assignment.left as ts.ElementAccessExpression).argumentExpression)})) = ${jsToInt32Call(lowerer.expression(assignment.right))};`,
                 ];
             }
+            const variable = soleDeclaration(statement);
             if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
+                variable?.initializer &&
+                ts.isIdentifier(variable.name) &&
+                ts.isNewExpression(variable.initializer)
             ) {
-                const variable = statement.declarationList.declarations[0]!;
+                const name = variable.name.text,
+                    value = variable.initializer;
                 if (
-                    ts.isIdentifier(variable.name) &&
-                    variable.initializer &&
-                    ts.isNewExpression(variable.initializer)
-                ) {
-                    const name = variable.name.text,
-                        value = variable.initializer;
-                    if (
-                        !["order", "visited"].includes(name) ||
-                        !ts.isIdentifier(value.expression) ||
-                        value.expression.text !==
-                            (name === "order" ? "I32" : "U8") ||
-                        value.arguments?.length !== 1
-                    )
-                        context.contractError(
-                            variable,
-                            "Changed topological scratch allocation.",
-                        );
-                    return [
-                        `${indent}std::vector<${name === "order" ? "double" : "std::uint8_t"}> ${name}(static_cast<std::size_t>(${lowerer.expression(value.arguments[0]!)}));`,
-                    ];
-                }
+                    !["order", "visited"].includes(name) ||
+                    !ts.isIdentifier(value.expression) ||
+                    value.expression.text !==
+                        (name === "order" ? "I32" : "U8") ||
+                    value.arguments?.length !== 1
+                )
+                    context.contractError(
+                        variable,
+                        "Changed topological scratch allocation.",
+                    );
+                return [
+                    `${indent}std::vector<${name === "order" ? "double" : "std::uint8_t"}> ${name}(static_cast<std::size_t>(${lowerer.expression(value.arguments[0]!)}));`,
+                ];
             }
             if (ts.isFunctionDeclaration(statement)) {
                 if (

@@ -183,7 +183,7 @@ function lowered(source: string): string {
 #include <bblite/pinned_records.hpp>
 ${[...model.includes].map((header) => `#include <${header}>`).join("\n")}
 namespace bbl {
-${model.structs(["Voice", "Track", ...model.instantiatedRecords(), ...model.literalRecords()])}
+${model.structs(model.emittedRecords(["Voice", "Track"]))}
 ${declarations}
 ${definitions}
 } // namespace bbl

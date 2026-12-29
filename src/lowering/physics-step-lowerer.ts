@@ -1,5 +1,5 @@
 import ts from "typescript";
-import type { LoweringContext } from "./context.js";
+import { soleDeclaration, type LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     absentBinding,
@@ -27,16 +27,6 @@ const fixedDelta: readonly [string, PinnedBinding] = [
     { cpp: "world.fixed_delta_ms", type: "scalar" },
 ];
 
-/** The one declaration of a single-declaration `const` statement. */
-function soleLocal(
-    statement: ts.Statement,
-): ts.VariableDeclaration | undefined {
-    return ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1
-        ? statement.declarationList.declarations[0]
-        : undefined;
-}
-
 /**
  * `worldStepSeconds`: the world's own step, then the scene's, then the
  * engine's last delta, under the gate and the clamp the step itself applies.
@@ -62,7 +52,7 @@ export function lowerPhysicsStepSeconds(context: LoweringContext): string {
         calls: new Map(),
         // `const scene = world._scene`: read where a member of it is.
         statement: (statement) => {
-            const local = soleLocal(statement);
+            const local = soleDeclaration(statement);
             return local?.initializer &&
                 sameSource(local.name, "scene") &&
                 context.expressionMatchesShape(
@@ -171,7 +161,7 @@ export function lowerPhysicsPrestepSubmission(
             bindings: bindings(),
             calls,
             statement: (statement, lowerer, indent) => {
-                const local = soleLocal(statement);
+                const local = soleDeclaration(statement);
                 if (local?.initializer && ts.isIdentifier(local.name)) {
                     // The body's own record keeps what the pin's WeakSet does.
                     if (
@@ -282,7 +272,7 @@ export function lowerPhysicsWorldStep(
             ],
         ]),
         statement: (statement, lowerer, indent) => {
-            const local = soleLocal(statement);
+            const local = soleDeclaration(statement);
             if (local?.initializer && ts.isObjectBindingPattern(local.name)) {
                 context.assertStatementShapes(
                     declaration,

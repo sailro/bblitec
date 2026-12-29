@@ -26,6 +26,7 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import {
     lowerPinnedFunction,
+    numberParameters,
     lowerTupleComponents,
 } from "./pinned-function-lowerer.js";
 import {
@@ -1668,11 +1669,7 @@ ${body}
             this.context,
             BAKE_MODULE,
             "quatMultiply",
-            ["ax", "ay", "az", "aw", "bx", "by", "bz", "bw"].map((pinned) => ({
-                pinned,
-                kind: "number" as const,
-                cpp: pinned,
-            })),
+            numberParameters(["ax", "ay", "az", "aw", "bx", "by", "bz", "bw"]),
             {
                 cppName: "pinned_quat_multiply",
                 returns: {

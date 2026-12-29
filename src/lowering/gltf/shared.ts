@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { unwrappedIdentifier } from "../../compiler/syntax.js";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
     findNodes,
@@ -187,11 +188,6 @@ export function gltfJsonPath(
         : undefined;
 }
 
-function identifierText(expression: ts.Expression): string | undefined {
-    const node = unwrapExpression(expression);
-    return ts.isIdentifier(node) ? node.text : undefined;
-}
-
 /**
  * The pin's glTF root conversion (`gltf-parser.ts#GLTF_ROOT`) as the build
  * folds it: the single sixteen-entry F32 literal, verified diagonal with at
@@ -222,7 +218,7 @@ export function pinnedRootFlip(file: ts.SourceFile):
             const value = unwrapExpression(declaration.initializer);
             if (
                 !ts.isNewExpression(value) ||
-                identifierText(value.expression) !== "F32" ||
+                unwrappedIdentifier(value.expression)?.text !== "F32" ||
                 value.arguments?.length !== 1
             ) {
                 continue;
@@ -270,7 +266,7 @@ export function pinnedRootFlip(file: ts.SourceFile):
             compute,
             (node): node is ts.ConditionalExpression =>
                 ts.isConditionalExpression(node) &&
-                identifierText(node.whenFalse) === root.name,
+                unwrappedIdentifier(node.whenFalse)?.text === root.name,
         ).length > 0;
     if (!usedAsRoot) {
         refuseNode(

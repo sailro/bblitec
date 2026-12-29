@@ -5,6 +5,7 @@ import {
     lowerObjectComponents,
     lowerPinnedFunction,
     lowerTupleComponents,
+    numberParameters,
     type PinnedFunctionParameter,
 } from "./pinned-function-lowerer.js";
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
@@ -144,9 +145,7 @@ export function pinnedVec3Header(context: LoweringContext): string {
         normalizeTupleModule,
         "normalizeVec3TupleOrUp",
         [
-            { pinned: "x", kind: "number", cpp: "x" },
-            { pinned: "y", kind: "number", cpp: "y" },
-            { pinned: "z", kind: "number", cpp: "z" },
+            ...numberParameters(["x", "y", "z"]),
             {
                 pinned: "epsilon",
                 kind: "number",
@@ -157,7 +156,6 @@ export function pinnedVec3Header(context: LoweringContext): string {
         {
             cppName: "normalize_vec3",
             inline: true,
-            calls: new Map(),
             returns: {
                 // `std::array<double, 3>`, not `js::Tuple<3>`: the pinned
                 // bodies that call this bind its result as a fixed tuple

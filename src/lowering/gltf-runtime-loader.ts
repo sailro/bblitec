@@ -15,6 +15,7 @@ import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
 import {
     gltfFeatureRegistry,
     gltfTriggerExtension,
+    type GltfFeatureRegistry,
 } from "./gltf/feature-registry.js";
 import { lowerGltfHierarchy } from "./gltf/hierarchy.js";
 import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
@@ -100,9 +101,9 @@ const refusedPredicates: ReadonlyMap<
 function lowerRuntimeGltfRefusals(
     context: LoweringContext,
     features: ReturnType<typeof lowerGltfMaterialProperties>["features"],
+    { file, constants, rows }: GltfFeatureRegistry,
     options: GltfRuntimeLoaderOptions,
 ): string {
-    const { constants, rows } = gltfFeatureRegistry(context);
     const checks: string[] = [];
     const refuse = (condition: string, names: string): void => {
         checks.push(
@@ -153,7 +154,7 @@ function lowerRuntimeGltfRefusals(
     }
     if (unread.size > 0)
         context.contractError(
-            context.sourceFile(registryPath("gltf-feature-registry")),
+            file,
             `The glTF feature registry no longer loads ${[...unread].join(", ")}.`,
         );
     if (options.cameras)
@@ -223,7 +224,8 @@ export function lowerGltfRuntimeLoader(
 ): LoweredSource {
     const parserFile = context.sourceFile("src/loader-gltf/gltf-parser.ts");
     const rootScaling = pinnedRootScaling(parserFile);
-    const materialProperties = lowerGltfMaterialProperties(context);
+    const registry = gltfFeatureRegistry(context);
+    const materialProperties = lowerGltfMaterialProperties(context, registry);
     const lowered: GltfDocumentLoweredSegments = {
         parserJson: lowerGltfParserJson(context),
         accessorNormalization: lowerAccessorNormalizationCpp(
@@ -309,7 +311,7 @@ ${gltfBitmapDecodeCpp}
 
 ${gltfMaterialStagingCpp(false)}
 
-${lowerRuntimeGltfRefusals(context, materialProperties.features, options)}
+${lowerRuntimeGltfRefusals(context, materialProperties.features, registry, options)}
 
 ${positionsView({
     name: "GltfPositionsView",

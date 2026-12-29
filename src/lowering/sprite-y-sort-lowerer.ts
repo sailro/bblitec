@@ -364,19 +364,11 @@ export function ySortCoreCpp(context: LoweringContext): string {
         plain("keyAt", [LAYER, constState, number("index")], "double"),
         plain("ensureStorage", [LAYER, STATE], "void"),
         plain("syncCount", [LAYER, STATE], "void"),
-        plain("comesBefore", [constState, number("left"), number("right")], {
-            type: "bool",
-            value: (lowerer, expression) =>
-                expression
-                    ? lowerer.expression(expression)
-                    : context.contractError(
-                          context.functionDeclaration(
-                              ySortModule,
-                              "comesBefore",
-                          ).declaration,
-                          "Expected pinned comesBefore to return an order.",
-                      ),
-        }),
+        plain(
+            "comesBefore",
+            [constState, number("left"), number("right")],
+            "bool",
+        ),
         plain("ensureSorted", [LAYER, STATE], "void"),
         plain("markPackedDirty", [STATE, number("drawIndex")], "void"),
         plain("observeDirty", [LAYER, number("lo"), number("hi")], "void"),
