@@ -1166,6 +1166,35 @@ inline void initialize_shader_uniform(Engine& engine, MaterialHandle material,
     bbl::initialize_shader_uniform(engine, material, name, std::move(given));
 }
 
+/** The callbacks of a fog's WGSL source, each read of the program's object as the fog calls it. */
+[[nodiscard]] inline FogSourceCallbacks fog_source_callbacks(const Value& source) {
+    if (is_nullish(source))
+        return {};
+    const auto run = [source](std::string_view name, Array<Value> arguments) {
+        const Value member = get(source, name);
+        return is_nullish(member) ? Value() : call(member, source, std::move(arguments));
+    };
+    return {
+        .write_uniforms =
+            [run](float* out, std::size_t count) {
+                // The array the fog passes holds NaN where the program writes nothing.
+                const js::TypedArray<float> values(count, std::numeric_limits<float>::quiet_NaN());
+                static_cast<void>(run("writeUniforms", {typed_value(values)}));
+                std::copy_n(values.data(), count, out);
+            },
+        .validate = [run] { static_cast<void>(run("validate", {})); },
+        .is_empty = [run] { return truthy(run("isEmpty", {})); },
+    };
+}
+
+/** The `radianceScale` of a fog's selected light or clustered lights, read at each frame. */
+[[nodiscard]] inline std::function<double()> fog_radiance_scale(const Value& options) {
+    return [options] {
+        const Value scale = is_nullish(options) ? Value() : get(options, "radianceScale");
+        return is_nullish(scale) ? 1.0 : to_number(scale);
+    };
+}
+
 /** `material._uniformValues`: each declared uniform's slot, whose `value` is the material's own array. */
 [[nodiscard]] inline Value shader_uniform_slots_value(Engine& engine, MaterialHandle material) {
     const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);

@@ -16,6 +16,7 @@
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/has_ui.hpp>
 #include <bblite/features/mesh_opacity.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/shadow_morph_bounds.hpp>
 #include <bblite/features/shadow_skeleton_bounds.hpp>
 #include <bblite/features/shadows_csm.hpp>
@@ -47,6 +48,9 @@
 #include "pal_gpu_shader_passes.hpp"
 #if BBLITE_HAS_SSR
 #include "pal_gpu_ssr.hpp"
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+#include "pal_gpu_volumetric_fog.hpp"
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER
@@ -2898,6 +2902,25 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
 #endif
 
 } // namespace bbl::pal
+
+// ---------------------------------------------------------------------------
+// Volumetric fog (pal_gpu_volumetric_fog.hpp)
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+namespace bbl {
+void validate_volumetric_fog_part(Engine& engine, const VolumetricFogRecord& fog,
+                                  VolumetricFogPart part) {
+    ensure_canvas_box(engine);
+    RenderTargetRecord surface;
+    if (const std::shared_ptr<SceneState> scene = fog.scene.lock())
+        surface.surface_canvas = scene->surface_canvas;
+    const auto [width, height] = pal::surface_target_extent(
+        engine, surface, static_cast<std::uint32_t>(engine.options.width),
+        static_cast<std::uint32_t>(engine.options.height));
+    pal::check_volumetric_fog_part(engine, fog, part, width, height);
+}
+} // namespace bbl
+#endif
 
 // ---------------------------------------------------------------------------
 // Screen-space reflections (pal_gpu_ssr.hpp)

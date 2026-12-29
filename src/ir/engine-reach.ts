@@ -55,6 +55,7 @@ import {
     RUNTIME_KIND_CHILD_PUSH_REFUSAL,
     spellPrepared,
     type TaskTarget,
+    type FogDensityChoice,
     type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
@@ -883,17 +884,16 @@ function reachOnce(
             rayDistanceSampling: boolean,
             temporalReprojection: boolean,
             sunShadowType: "none" | "esm" | "pcf" | "csm",
-            densityShader: string | null,
-            densityUniformFloatCount: number,
+            density: FogDensityChoice,
             volumes: VolumetricFogReachBuilder["volumes"],
         ): number => {
             const key = JSON.stringify({
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -911,9 +911,9 @@ function reachOnce(
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -937,12 +937,7 @@ function reachOnce(
         const shadowChoices = builder.sunShadowChoices ?? [
             builder.sunShadowType,
         ];
-        const densityChoices = builder.densityChoices ?? [
-            {
-                shader: builder.densityShader,
-                uniformFloatCount: builder.densityUniformFloatCount,
-            },
-        ];
+        const densityChoices = builder.densityChoices ?? [builder.density];
         const isMatrix =
             rayChoices.length > 1 ||
             temporalChoices.length > 1 ||
@@ -953,8 +948,7 @@ function reachOnce(
                 builder.rayDistanceSampling,
                 builder.temporalReprojection,
                 builder.sunShadowType,
-                builder.densityShader,
-                builder.densityUniformFloatCount,
+                builder.density,
                 builder.volumes,
             );
         } else {
@@ -974,8 +968,7 @@ function reachOnce(
                                 ray,
                                 temporal,
                                 shadow,
-                                d.shader,
-                                d.uniformFloatCount,
+                                d,
                                 null,
                             );
                             variants.push({
@@ -991,8 +984,7 @@ function reachOnce(
                                     ray,
                                     temporal,
                                     shadow,
-                                    null,
-                                    0,
+                                    d,
                                     builder.volumes,
                                 );
                                 variants.push({

@@ -941,14 +941,21 @@ export function ssrSettingField(
     return undefined;
 }
 
+/** One density source an `enableVolumetricFog` call may pass; `shader` null for none. */
+export interface FogDensityChoice {
+    readonly shader: string | null;
+    readonly uniformFloatCount: number;
+    readonly sampleExpression: string | null;
+    /** The run calls the source: it has a `writeUniforms`, `validate` or `isEmpty`. */
+    readonly called: boolean;
+}
+
 export interface VolumetricFogReachBuilder {
     programId: number;
     depthMapping: VolumetricFogDepthMapping;
     rayDistanceSampling: boolean;
     temporalReprojection: boolean;
-    densityShader: string | null;
-    densityUniformFloatCount: number;
-    densitySampleExpression: string | null;
+    density: FogDensityChoice;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
     sunIdentity?: ObjectFacts["lightIdentity"];
     /** Set where the run chooses the sun: any light the scene has. */
@@ -986,10 +993,7 @@ export interface VolumetricFogReachBuilder {
     rayDistanceChoices?: readonly boolean[];
     temporalChoices?: readonly boolean[];
     sunShadowChoices?: readonly ("none" | "esm" | "pcf" | "csm")[];
-    densityChoices?: readonly {
-        readonly shader: string | null;
-        readonly uniformFloatCount: number;
-    }[];
+    densityChoices?: readonly FogDensityChoice[];
     /** Populated during finalization when multiple fog programs are generated for this builder. */
     variantPrograms?: {
         readonly ray: boolean;

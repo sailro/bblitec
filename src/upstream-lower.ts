@@ -62,6 +62,7 @@ import {
     audioLibraryRoots,
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
+import { fogFrameHeader } from "./lowering/fog-frame-lowerer.js";
 import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
 import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
 import {
@@ -1202,6 +1203,10 @@ class GeneratedSourceWriter {
             this.tree.write(
                 "upstream/include/bblite/upstream/fog_volume.hpp",
                 fogVolumeHeader(context),
+            );
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_frame.hpp",
+                fogFrameHeader(context),
             );
         }
         if (features.includes("picking:ray")) {

@@ -4,19 +4,14 @@
  * frames, and what it packs of those volumes.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { sharedPinnedContext } from "../src/lowering/context.js";
-import { fogVolumeHeader } from "../src/lowering/fog-volume-lowerer.js";
-import { LightLowerer } from "../src/lowering/light-lowerer.js";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
-import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { createRecordingDevice } from "../src/recording-device.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { CAMERA, fogSource, IDENTITY } from "./volumetric-fog-fixture.js";
 
 const nativeTools = optionalNativeFixtureTools(false);
 
@@ -115,7 +110,7 @@ const STEPS: readonly Step[] = [
         pin: ({ fog }) => {
             fog.albedo[1] = 0.5;
         },
-        native: "fog.albedo.g = 0.5f;",
+        native: "fog.albedo.g = 0.5;",
     },
     {
         name: "cookie moved",
@@ -272,72 +267,6 @@ async function pinFrames(
     });
 }
 
-/** The world of the tests' camera at the origin, looking along +z. */
-const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-const headerBody = (header: string): string =>
-    header
-        .replace("#pragma once", "")
-        .replace(/#include <bblite\/(?:upstream|features)\/.*\n/g, "");
-/** The pinned and PAL code every fog program holds, as `fogSource` places it. */
-const lowerFogHeaders = () => {
-    const context = sharedPinnedContext();
-    return {
-        transforms: `${headerBody(pinnedMatrixHeader(context))}
-${headerBody(pinnedWorldTransformHeader(context))}`,
-        fog: `${headerBody(new LightLowerer(context).lowerMatrix().source)}
-${headerBody(fogVolumeHeader(context))}
-${headerBody(readFileSync("native/src/pal_gpu_volumetric_fog.hpp", "utf8"))}`,
-    };
-};
-let fogHeaders: ReturnType<typeof lowerFogHeaders> | undefined;
-const fogSource = (projection: Iterable<number> = IDENTITY): string => {
-    fogHeaders ??= lowerFogHeaders();
-    return `#include <bblite/runtime.hpp>
-#include <cstdio>
-#include <span>
-${fogHeaders.transforms}
-static double camera_x = 0.0;
-namespace bbl::upstream {
-using Matrix = std::array<float, 16>;
-inline Matrix identity() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
-inline Matrix camera_world_matrix(const CameraRecord&) {
-    Matrix world = identity();
-    world[12] = static_cast<float>(camera_x);
-    return world;
-}
-inline Matrix build_camera_view_matrix(const CameraRecord&) {
-    Matrix view = identity();
-    view[12] = -static_cast<float>(camera_x);
-    return view;
-}
-inline Matrix build_scene_projection(const CameraRecord&, double) {
-    return {${Array.from(projection, (lane) => `static_cast<float>(${lane})`).join(", ")}};
-}
-inline double effective_aspect_ratio(const CameraRecord&, double width, double height) { return width / height; }
-}
-${fogHeaders.fog}
-using namespace bbl;
-using namespace bbl::pal;
-const char* flag(bool value) { return value ? "1" : "0"; }
-VolumetricFogFramePrep frame(VolumetricFogCpuState& cpu, const VolumetricFogRecord& fog, const Engine& engine,
-                             const Scene& scene, const VolumetricFogFrameInputs& inputs) {
-    const CameraRecord camera{};
-    const VolumetricFogGrid grid = make_volumetric_fog_grid(fog, camera, 64u, 64u);
-    const VolumetricFogFramePrep prep =
-        prepare_volumetric_fog_frame(cpu, fog, engine, scene, camera, grid, inputs,
-                                     [](std::size_t, const PixelsTexture&) {});
-    if (prep.run_volume) {
-        cpu.uploaded_params = cpu.params_data;
-        cpu.params_initialized = true;
-    }
-    return prep;
-}
-`;
-};
-const macros = `#define BBLITE_LIGHT_COOKIES 0
-#define BBLITE_SHADOW_RECEIVERS 0
-`;
-
 test(
     "the fog's lights change and restart the history on the frames the pin's do",
     { skip: !nativeTools },
@@ -347,18 +276,15 @@ test(
             const output = runGeneratedProgram(
                 nativeTools,
                 `volumetric-fog-lights-${kinds.join("-")}`,
-                `${macros}${fogSource()}
+                `${fogSource()}
 int main() {
-    Engine engine;
-    Scene scene; scene.engine = &engine;
+    Rig rig;
+    auto& [engine, scene] = rig;
     engine.shadow_generators.emplace_back();
-    VolumetricFogRecord options{};
-    options.enabled = true;
+    VolumetricFogOptions options{};
     options.density = 0.1;
     options.anisotropy = 0.5;
-    options.max_density = 1.0;
-    options.ambient_radiance = {0.0f, 0.0f, 0.0f};
-    options.temporal_reprojection = false;
+    options.ambient_radiance = {0.0, 0.0, 0.0};
     std::vector<VolumetricFogLightEntry> lights;
 ${kinds
     .map(
@@ -369,15 +295,14 @@ ${kinds
         light.direction = {0.0f, -1.0f, 0.0f};
         light.angle = 1.0;
         light.exponent = 2.0;
-        engine.lights.push_back(light);
-        lights.push_back({LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1u)}});
+        lights.push_back({.light = rig.light(light)});
     }`,
     )
     .join("\n")}
     engine.lights.back().shadow_generator = ShadowGeneratorHandle{0};
-    engine.volumetric_fogs.push_back(options);
+    scene.state->light_cookies_enabled = true;
+    VolumetricFogRecord& fog = rig.fog(options);
     enable_volumetric_fog_lights(engine, VolumetricFogHandle{0}, lights);
-    VolumetricFogRecord& fog = engine.volumetric_fogs[0];
     std::array<std::uint64_t, 1> revisions{};
     VolumetricFogFrameInputs inputs{revisions};
     VolumetricFogCpuState cpu{};
@@ -408,70 +333,84 @@ test(
         const output = runGeneratedProgram(
             nativeTools,
             "volumetric-fog-reuse",
-            `${macros}${fogSource()}
+            `${fogSource()}
 int main() {
-    Engine engine;
-    Scene scene; scene.engine = &engine;
-    engine.shadow_generators.emplace_back();
-    LightRecord sun{};
-    sun.kind = LightKind::directional;
-    sun.direction = {0.0f, -1.0f, 0.0f};
-    sun.shadow_generator = ShadowGeneratorHandle{0};
-    engine.lights.push_back(sun);
-    VolumetricFogRecord fog{};
-    fog.enabled = true;
-    fog.density = 0.1;
-    fog.max_density = 1.0;
-    fog.temporal_reprojection = false;
-    fog.sun = LightHandle{0};
     std::array<std::uint64_t, 1> revisions{1u};
     const VolumetricFogFrameInputs inputs{revisions};
-    const auto run = [&](const char* name, VolumetricFogCpuState& cpu) {
-        const VolumetricFogFramePrep prep = frame(cpu, fog, engine, scene, inputs);
-        std::printf("%s: %s %s\\n", name, flag(prep.run_volume), flag(prep.reset));
+    const auto lit = [](Rig& rig) -> VolumetricFogRecord& {
+        rig.engine.shadow_generators.emplace_back();
+        LightRecord sun{};
+        sun.kind = LightKind::directional;
+        sun.direction = {0.0f, -1.0f, 0.0f};
+        sun.shadow_generator = ShadowGeneratorHandle{0};
+        VolumetricFogOptions options{};
+        options.density = 0.1;
+        options.sun = rig.light(sun);
+        return rig.fog(options);
     };
-    VolumetricFogCpuState cpu{};
-    run("first", cpu);
-    run("still", cpu);
-    ++revisions[0];
-    run("sun map redrawn", cpu);
-    run("still", cpu);
-    fog.self_shadow_enabled = true;
-    run("self shadow", cpu);
-    run("still", cpu);
-    fog.self_shadow_strength = 0.5;
-    run("self shadow strength", cpu);
-    run("still", cpu);
-
-    engine.clustered_light_containers.emplace_back();
-    ClusteredLightContainer& clusters = engine.clustered_light_containers.back();
-    ClusteredLight lamp{};
-    lamp.range = 4.0;
-    lamp.intensity = 1.0;
-    clusters.point_lights.push_back(lamp);
-    clusters.version = 1.0;
-    scene.clustered_lights = ClusteredLightContainerHandle{0};
-    fog.self_shadow_enabled = false;
-    fog.clustered_lights_enabled = true;
-    VolumetricFogCpuState lit{};
-    run("clusters", lit);
-    run("still", lit);
-    clusters.version = 2.0;
-    run("marked dirty, unchanged", lit);
-    clusters.point_lights[0].intensity = 2.0;
-    clusters.version = 3.0;
-    run("cluster lamp brighter", lit);
-    run("still", lit);
-    fog.clustered_radiance_scale = 2.0;
-    run("cluster scale", lit);
-
-    fog.clustered_lights_enabled = false;
-    fog.shadow_controls_enabled = true;
-    VolumetricFogCpuState styled{};
-    run("styled", styled);
-    run("still", styled);
-    ++revisions[0];
-    run("styled map redrawn", styled);
+    const auto run = [&](const char* name, VolumetricFogCpuState& cpu, const Rig& rig) {
+        const VolumetricFogFramePrep prep =
+            frame(cpu, rig.engine.volumetric_fogs[0], rig.engine, rig.scene, inputs);
+        std::printf("%s: %s %s\\n", name, flag(!prep.passes.empty()), flag(prep.reset));
+    };
+    constexpr VolumetricFogHandle handle{0};
+    {
+        Rig rig;
+        lit(rig);
+        VolumetricFogCpuState cpu{};
+        run("first", cpu, rig);
+        run("still", cpu, rig);
+        ++revisions[0];
+        run("sun map redrawn", cpu, rig);
+        run("still", cpu, rig);
+    }
+    {
+        Rig rig;
+        VolumetricFogRecord& fog = lit(rig);
+        enable_volumetric_fog_self_shadowing(rig.engine, handle, 64.0, 40.0, 1.0, false);
+        VolumetricFogCpuState cpu{};
+        run("self shadow", cpu, rig);
+        run("still", cpu, rig);
+        fog.self_shadow_strength = 0.5;
+        run("self shadow strength", cpu, rig);
+        run("still", cpu, rig);
+    }
+    {
+        Rig rig;
+        VolumetricFogRecord& fog = lit(rig);
+        rig.engine.clustered_light_containers.emplace_back();
+        ClusteredLightContainer& clusters = rig.engine.clustered_light_containers.back();
+        ClusteredLight lamp{};
+        lamp.range = 4.0;
+        lamp.intensity = 1.0;
+        clusters.point_lights.push_back(lamp);
+        clusters.version = 1.0;
+        rig.scene.clustered_lights = ClusteredLightContainerHandle{0};
+        static double scale = 1.0;
+        enable_volumetric_fog_clustered_lights(rig.engine, handle, ClusteredLightContainerHandle{0}, [] { return scale; }, false);
+        static_cast<void>(fog);
+        VolumetricFogCpuState cpu{};
+        run("clusters", cpu, rig);
+        run("still", cpu, rig);
+        clusters.version = 2.0;
+        run("marked dirty, unchanged", cpu, rig);
+        clusters.point_lights[0].intensity = 2.0;
+        clusters.version = 3.0;
+        run("cluster lamp brighter", cpu, rig);
+        run("still", cpu, rig);
+        scale = 2.0;
+        run("cluster scale", cpu, rig);
+    }
+    {
+        Rig rig;
+        lit(rig);
+        enable_volumetric_fog_shadow_controls(rig.engine, handle, 0.5, 0.5, 1.0);
+        VolumetricFogCpuState cpu{};
+        run("styled", cpu, rig);
+        run("still", cpu, rig);
+        ++revisions[0];
+        run("styled map redrawn", cpu, rig);
+    }
 }
 `,
         );
@@ -480,7 +419,7 @@ int main() {
             "still: 0 0",
             "sun map redrawn: 1 0",
             "still: 0 0",
-            "self shadow: 1 0",
+            "self shadow: 1 1",
             "still: 0 0",
             "self shadow strength: 1 0",
             "still: 0 0",
@@ -666,7 +605,6 @@ const VOLUME_STEPS: readonly VolumeStep[] = [
         native: "fog.max_density = 4.0; global.density = -1.0;",
     },
 ];
-const VOLUME_CAMERA = { nearPlane: 1, farPlane: 50, fov: 1 };
 
 /** The pin's projection of the camera, and each step's restart, emptiness and packed block, or its refusal. */
 async function pinVolumeFrames(): Promise<{
@@ -721,7 +659,7 @@ async function pinVolumeFrames(): Promise<{
         _viewCache: new Float32Array(16),
         _projCache: new Float32Array(16),
         _vpCache: new Float32Array(16),
-        ...VOLUME_CAMERA,
+        ...CAMERA,
     };
     const { getProjectionMatrix } = await importPinnedModule<{
         getProjectionMatrix(
@@ -797,9 +735,10 @@ test(
         const output = runGeneratedProgram(
             nativeTools,
             "volumetric-fog-volumes",
-            `${macros}${fogSource(pinned.projection)}
+            `${fogSource(pinned.projection)}
 int main() {
-    Engine engine;
+    Rig rig;
+    Engine& engine = rig.engine;
     static std::array<float, 4> uniforms{1.0f, 0.0f, 0.0f, 0.0f};
     FogVolumeOptions options{};
     options.size = {2.0f, 2.0f, 2.0f};
@@ -814,7 +753,7 @@ int main() {
     options.albedo = {1.0f, 0.5f, 0.25f};
     options.density_source_name = "cloud";
     options.density_uniform_float_count = 4;
-    options.density_write_uniforms = [](float* data, std::size_t count) {
+    options.density_callbacks.write_uniforms = [](float* data, std::size_t count) {
         std::copy_n(uniforms.begin(), count, data);
     };
     handles.push_back(create_fog_volume(engine, options));
@@ -830,31 +769,27 @@ int main() {
     box.position.z = 6.0;
     ellipsoid.position.z = 8.0;
     global.position.z = 10.0;
-    engine.volumetric_fogs.emplace_back();
-    VolumetricFogRecord& fog = engine.volumetric_fogs[0];
-    fog.enabled = true;
-    fog.density = 0.0;
-    fog.albedo = {1.0f, 1.0f, 1.0f};
-    fog.max_density = 4.0;
-    fog.max_distance = 100.0;
-    fog.tile_size = 8.0;
-    fog.depth_slices = 16.0;
-    fog.depth_mapping_kind = VolumetricFogDepthMappingKind::power;
-    fog.depth_mapping_exponent = 2.0;
-    fog.anisotropy = 0.0;
+    VolumetricFogOptions medium{};
+    medium.max_density = 4.0;
+    medium.tile_size = 8.0;
+    medium.depth_slices = 16.0;
+    VolumetricFogRecord& fog = rig.fog(medium);
     enable_volumetric_fog_volumes(engine, VolumetricFogHandle{0}, handles);
-    CameraRecord first{};
-    first.near_plane = ${VOLUME_CAMERA.nearPlane}.0;
-    first.far_plane = ${VOLUME_CAMERA.farPlane}.0;
-    CameraRecord other = first;
+    const CameraRecord& first = engine.cameras[0];
+    const CameraRecord other = first;
     const CameraRecord* camera = &first;
     VolumetricFogCpuState cpu{};
+    const auto advance = [&] {
+        cpu.frame.temporal_reset = false;
+        upstream::FogFrame frame(engine, *rig.scene.state, fog, *camera, 64.0, 64.0);
+        frame.prepared = true;
+        return fog_transfer_mode(cpu, frame, fog_view_grid(frame, make_volumetric_fog_grid(
+            engine, fog, fog.tile_size, fog.depth_slices, 64u, 64u)));
+    };
     const auto run = [&](const char* name) {
-        cpu.temporal_reset = false;
         try {
-            const VolumetricFogGrid grid = make_volumetric_fog_grid(fog, *camera, 64u, 64u);
-            const FogTransferMode mode = advance_fog_volumes(cpu, fog, engine, *camera, grid);
-            std::printf("%s: %s %s ", name, flag(cpu.temporal_reset), flag(mode != FogTransferMode::medium));
+            const FogTransferMode mode = advance();
+            std::printf("%s: %s %s ", name, flag(cpu.frame.temporal_reset), flag(mode != FogTransferMode::medium));
             for (const std::byte value : std::as_bytes(std::span{cpu.volumes_data}))
                 std::printf("%02x", static_cast<unsigned>(value));
             std::printf("\\n");
@@ -863,7 +798,7 @@ int main() {
         }
     };
     // The pin packs the volumes a first time where they are selected.
-    static_cast<void>(advance_fog_volumes(cpu, fog, engine, first, make_volumetric_fog_grid(fog, first, 64u, 64u)));
+    static_cast<void>(advance());
     ${VOLUME_STEPS.map(
         ({ name, native }) => `${native ?? ""}
     run("${name}");`,
@@ -937,36 +872,37 @@ test(
         const output = runGeneratedProgram(
             nativeTools,
             "volumetric-fog-radiance",
-            `${macros}${fogSource()}
+            `${fogSource()}
 int main() {
-    Engine engine;
-    Scene scene; scene.engine = &engine;
+    Rig rig;
+    auto& [engine, scene] = rig;
+    engine.cameras[0].far_plane = 101.0;
     LightRecord sun{};
     sun.kind = LightKind::directional;
     sun.diffuse_color = {1.0f, 0.5f, 0.25f};
-    engine.lights.push_back(sun);
+    sun.direction = {0.0f, -1.0f, 0.0f};
+    rig.light(sun);
     const auto options = [] {
         VolumetricFogRecord fog{};
         fog.enabled = true;
         fog.density = 0.1;
-        fog.albedo = {1.0f, 0.5f, 0.75f};
-        fog.ambient_radiance = {0.25f, 0.5f, 0.125f};
+        fog.albedo = {1.0, 0.5, 0.75};
+        fog.ambient_radiance = {0.25, 0.5, 0.125};
         fog.anisotropy = 0.5;
-        fog.temporal_reprojection = false;
+        fog.max_distance = 101.0;
         fog.sun = LightHandle{0};
         return fog;
     };
     const auto radiance = [&](const char* name, double max_density, double intensity, bool phase_free, bool radial) {
         VolumetricFogRecord fog = options();
         fog.max_density = max_density;
-        fog.temporal_reprojection = phase_free;
-        fog.ray_distance_sampling = radial;
+        fog.temporal_reprojection = fog.installed_temporal_reprojection = phase_free;
+        fog.ray_distance_sampling = fog.installed_ray_distance_sampling = radial;
         engine.lights[0].intensity = intensity;
-        VolumetricFogGrid grid{};
-        grid.near_depth = 1.0;
-        grid.far_depth = 101.0;
+        upstream::FogFrameState state{};
         try {
-            std::printf("%s: %.17g\\n", name, compute_volumetric_fog_radiance_scale(fog, engine, scene, grid));
+            upstream::assert_fog_ready({engine, *scene.state, fog, engine.cameras[0], 64.0, 64.0}, state);
+            std::printf("%s: %.17g\\n", name, state.radiance_scale);
         } catch (const js::NamedError& error) {
             std::printf("%s: %s: %s\\n", name, error.name.c_str(), error.what());
         }
@@ -982,7 +918,7 @@ int main() {
         fog.max_density = 0.5;
         VolumetricFogCpuState cpu{};
         static_cast<void>(frame(cpu, fog, engine, scene, {}));
-        std::printf("%.9g %.9g %.9g\\n", cpu.params_data[36], cpu.params_data[37], cpu.params_data[38]);
+        std::printf("%.9g %.9g %.9g\\n", cpu.params.data[36], cpu.params.data[37], cpu.params.data[38]);
     };
     ${directions
         .map(
@@ -1043,7 +979,7 @@ test(
         const output = runGeneratedProgram(
             nativeTools,
             "volumetric-fog-release",
-            `${macros}${fogSource()}
+            `${fogSource()}
 struct FogResources {
     std::uint32_t program_id = invalid_handle;
     std::shared_ptr<int> texture{};

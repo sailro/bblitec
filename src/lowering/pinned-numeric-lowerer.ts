@@ -851,7 +851,7 @@ const JS_BUILTIN_CALLS: ReadonlyMap<
             spell: (args: readonly string[]) => jsSameValue(args[0]!, args[1]!),
         },
     ],
-    ...["isFinite", "isInteger"].map(
+    ...["isFinite", "isInteger", "isNaN", "isSafeInteger"].map(
         (
             predicate,
         ): [
@@ -3432,8 +3432,8 @@ export class PinnedNumericLowerer {
     }
 
     /**
-     * A string the pin composes: a literal, a bound string, a template or a
-     * `+` over strings, or `join` over a string array. Numeric operands use
+     * A string the pin composes: a literal, a bound string, a template, a
+     * `+` or a choice over strings, or `join` over a string array. Numeric operands use
      * JavaScript's number formatting after their arithmetic is evaluated.
      */
     public stringExpression(expression: ts.Expression): string {
@@ -3494,6 +3494,8 @@ export class PinnedNumericLowerer {
             if (held?.type === "string" && held.nullish !== undefined)
                 return `(${held.nullish} ? ${this.stringExpression(node.right)} : ${held.cpp})`;
         }
+        if (ts.isConditionalExpression(node))
+            return `(${this.condition(node.condition)} ? ${this.stringExpression(node.whenTrue)} : ${this.stringExpression(node.whenFalse)})`;
         return this.fail(node, "string expression");
     }
 

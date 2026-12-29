@@ -618,6 +618,20 @@ struct DepthPyramidHandle {
     [[nodiscard]] bool operator==(const DepthPyramidHandle&) const = default;
 };
 
+enum class LightKind {
+    directional,
+    hemispheric,
+    point,
+    spot,
+    // src/light/rect-area-light.ts: a single-sided rectangle emitting along
+    // its local -Z.
+    rect_area,
+};
+
+struct ShadowGeneratorHandle {
+    std::uint32_t value = invalid_handle;
+};
+
 struct VolumetricFogHandle {
     std::uint32_t value = invalid_handle;
     [[nodiscard]] bool operator==(const VolumetricFogHandle&) const = default;
@@ -634,14 +648,23 @@ enum class VolumetricFogDepthMappingKind : std::uint8_t {
     power = 2,
 };
 
+/** The callbacks of a fog's WGSL source (a density, a colour or emission field), none where it names none. */
+struct FogSourceCallbacks {
+    /** Fills the source's uniforms, which hold NaN before. */
+    std::function<void(float*, std::size_t)> write_uniforms{};
+    std::function<void()> validate{};
+    /** Prepares the view's density and answers whether it has none. */
+    std::function<bool()> is_empty{};
+};
+
 struct VolumetricFogOptions {
     std::uint32_t program_id = 0;
     double density = 0.0;
     double height = 0.0;
     double height_falloff = 0.0;
     double max_density = 1.0;
-    Color3 albedo{1.0f, 1.0f, 1.0f};
-    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    Color3d albedo{1.0, 1.0, 1.0};
+    Color3d ambient_radiance{0.1, 0.1, 0.1};
     std::optional<LightHandle> sun{};
     double sun_radiance_scale = 1.0;
     bool shadows_enabled = true;
@@ -656,19 +679,27 @@ struct VolumetricFogOptions {
     bool temporal_reprojection = false;
     double temporal_history_weight = 0.9;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
 };
 
 struct FogVolumeHandle {
     std::uint32_t value = invalid_handle;
 };
 
+struct SceneState;
+
 struct VolumetricFogLightEntry {
     LightHandle light{};
-    double radiance_scale = 1.0;
+    /** The program's multiplier as it is now, 1 where it gives none. */
+    std::function<double()> radiance_scale{};
+    /** The fog's own sun, scaled by `sun_radiance_scale`. */
+    bool follows_sun = false;
     bool has_explicit_shadows = false;
     bool shadows = false;
     bool falloff_physical = false;
+    /** What the light was when the fog took it. */
+    LightKind kind = LightKind::directional;
+    ShadowGeneratorHandle shadow{};
 };
 
 enum class VolumetricFogMediumTermKind {
@@ -679,14 +710,15 @@ enum class VolumetricFogMediumTermKind {
 
 struct VolumetricFogRecord {
     std::uint32_t program_id = 0;
+    std::weak_ptr<SceneState> scene{};
     bool enabled = true;
     bool disposed = false;
     double density = 0.0;
     double height = 0.0;
     double height_falloff = 0.0;
     double max_density = 1.0;
-    Color3 albedo{1.0f, 1.0f, 1.0f};
-    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    Color3d albedo{1.0, 1.0, 1.0};
+    Color3d ambient_radiance{0.1, 0.1, 0.1};
     std::optional<LightHandle> sun{};
     double sun_radiance_scale = 1.0;
     bool shadows_enabled = true;
@@ -699,26 +731,30 @@ struct VolumetricFogRecord {
     double depth_mapping_offset = 0.0;
     bool ray_distance_sampling = false;
     bool temporal_reprojection = false;
+    /** The two above as the fog was made with, which its programs hold. */
+    bool installed_ray_distance_sampling = false;
+    bool installed_temporal_reprojection = false;
     double temporal_history_weight = 0.9;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
     bool color_field_enabled = false;
     std::uint32_t color_field_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> color_field_write_uniforms{};
+    FogSourceCallbacks color_field_callbacks{};
     bool emission_field_enabled = false;
     std::uint32_t emission_field_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> emission_field_write_uniforms{};
+    FogSourceCallbacks emission_field_callbacks{};
     bool shadow_controls_enabled = false;
     double shadow_darkening = 0.0;
     double shadow_hardness = 0.0;
     double shadowed_ray_intensity = 1.0;
+    ShadowGeneratorHandle shadow_controls_generator{};
     bool environment_ambient_enabled = false;
     double environment_ambient_intensity = 1.0;
     bool far_field_enabled = false;
     double far_field_max_opacity = 1.0;
     double far_field_sky_distance = std::numeric_limits<double>::infinity();
     bool self_shadow_enabled = false;
-    std::uint32_t self_shadow_resolution = 64;
+    double self_shadow_resolution = 64.0;
     double self_shadow_extent = 40.0;
     double self_shadow_strength = 1.0;
     bool self_shadow_surfaces = false;
@@ -726,40 +762,43 @@ struct VolumetricFogRecord {
     std::vector<FogVolumeHandle> volumes;
     std::uint32_t volume_uniform_vectors = 0;
     std::uint32_t volume_mask_count = 0;
-    bool selected_lights_enabled = false;
+    /** The injection reads `selected_lights`: the program's selection, or the fog's sun an extension took. */
+    bool lighting_installed = false;
     std::vector<VolumetricFogLightEntry> selected_lights;
-    /** The selection is one directional light, which then is the fog's sun. */
-    bool selected_sun_alone = false;
+    /** The installed light is stored without its phase, applied at integration. */
+    bool lighting_phase_free = false;
     bool clustered_lights_enabled = false;
-    double clustered_radiance_scale = 1.0;
+    /** The program's multiplier as it is now, 1 where it gives none. */
+    std::function<double()> clustered_radiance_scale{};
     bool clustered_falloff_standard = false;
+    std::size_t clustered_point_count = 0;
+    std::size_t clustered_spot_count = 0;
     bool transparency_enabled = false;
     std::uint32_t pre_render_frames = 0;
     std::vector<VolumetricFogMediumTermKind> medium_term_order;
 
     void record_medium_term(VolumetricFogMediumTermKind kind) {
-        if (std::find(medium_term_order.begin(), medium_term_order.end(), kind) ==
-            medium_term_order.end()) {
-            medium_term_order.push_back(kind);
-        }
+        if (std::ranges::find(medium_term_order, kind) != medium_term_order.end())
+            throw std::runtime_error("#1161");
+        medium_term_order.push_back(kind);
     }
 
     [[nodiscard]] bool has_medium_terms() const noexcept {
         return color_field_enabled || emission_field_enabled || environment_ambient_enabled;
     }
 
-    [[nodiscard]] bool uses_selected_lights() const noexcept {
-        return has_medium_terms() || volumes_enabled || selected_lights_enabled ||
-               clustered_lights_enabled || shadow_controls_enabled;
+    /** The installed lighting is one directional light, which is the fog's sun. */
+    [[nodiscard]] bool sole_sun() const noexcept {
+        return selected_lights.size() == 1 && selected_lights[0].kind == LightKind::directional;
     }
 
-    /** Whether the volume holds light without its phase, applied at integration: its lights are a sun alone. */
+    /** Whether the volume holds light without its phase, applied at integration. */
     [[nodiscard]] bool phase_free() const noexcept {
-        if (!uses_selected_lights())
-            return temporal_reprojection;
-        if (volumes_enabled || clustered_lights_enabled)
-            return false;
-        return selected_lights_enabled ? selected_sun_alone : sun.has_value();
+        return lighting_installed ? lighting_phase_free : temporal_reprojection;
+    }
+
+    [[nodiscard]] double cluster_scale() const {
+        return clustered_radiance_scale ? clustered_radiance_scale() : 1.0;
     }
 };
 
@@ -968,10 +1007,6 @@ struct SplatMeshHandle {
     std::uint32_t value = invalid_handle;
 
     [[nodiscard]] bool operator==(const SplatMeshHandle&) const = default;
-};
-
-struct ShadowGeneratorHandle {
-    std::uint32_t value = invalid_handle;
 };
 
 struct ClusteredLightContainerHandle {
@@ -1249,16 +1284,6 @@ enum class CameraKind {
     // free camera's -- the pin's own `position` -- rather than composed from
     // alpha/beta/radius the way an ArcRotate's is.
     geospatial,
-};
-
-enum class LightKind {
-    directional,
-    hemispheric,
-    point,
-    spot,
-    // src/light/rect-area-light.ts: a single-sided rectangle emitting along
-    // its local -Z.
-    rect_area,
 };
 
 /**
@@ -3317,7 +3342,7 @@ struct FogVolumeOptions {
     Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
     std::string density_source_name;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
 };
 
 struct FogVolumeRecord {
@@ -3346,7 +3371,7 @@ struct FogVolumeRecord {
     std::uint32_t density_source_id = 0;
     std::uint32_t density_uniform_offset = 0;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
     std::uint32_t mask_slot = 0;
     // SceneNode TRS lanes
     Vec3d position{0.0, 0.0, 0.0};
@@ -11123,6 +11148,64 @@ inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task)
     return camera ? (std::min)(camera->far_plane, 100.0) : 100.0;
 }
 
+/** What a call adds to a fog, each with its own checks. */
+enum class VolumetricFogPart : std::uint8_t {
+    fog,
+    lights,
+    clustered_lights,
+    shadow_controls,
+    color_field,
+    emission_field,
+    environment_ambient,
+    far_field,
+    self_shadowing,
+    volumes,
+};
+
+/** Refuses what the pin refuses as `part` is added, `fog` holding it. */
+void validate_volumetric_fog_part(Engine& engine, const VolumetricFogRecord& fog,
+                                  VolumetricFogPart part);
+
+/** Adds `part` to a fog as `add` writes it; a refused one leaves the fog as it was. */
+template <class Add>
+void add_volumetric_fog_part(Engine& engine, VolumetricFogHandle fog, VolumetricFogPart part,
+                             Add&& add) {
+    VolumetricFogRecord next = handle_at(engine.volumetric_fogs, fog);
+    add(next);
+    validate_volumetric_fog_part(engine, next, part);
+    handle_at(engine.volumetric_fogs, fog) = std::move(next);
+}
+
+/** The pin's `_enableVolumetricFogLightSet`; `clustered` lights beside them weight the volume by phase. */
+inline void install_volumetric_fog_lights(const Engine& engine, VolumetricFogRecord& fog,
+                                          std::vector<VolumetricFogLightEntry> entries,
+                                          bool clustered = false) {
+    for (VolumetricFogLightEntry& entry : entries) {
+        const LightRecord& light = handle_at(engine.lights, entry.light);
+        entry.kind = light.kind;
+        if (!entry.has_explicit_shadows)
+            entry.shadows = light.shadow_generator.value != invalid_handle;
+        if (entry.shadows)
+            entry.shadow = light.shadow_generator;
+    }
+    fog.lighting_installed = true;
+    fog.selected_lights = std::move(entries);
+    fog.lighting_phase_free = !clustered && fog.sole_sun();
+    if (fog.sole_sun())
+        fog.sun = fog.selected_lights[0].light;
+}
+
+/** The lights an extension reads: those installed, else the fog's sun. */
+inline void install_volumetric_fog_sun(const Engine& engine, VolumetricFogRecord& fog,
+                                       bool clustered = false) {
+    if (fog.lighting_installed)
+        return;
+    std::vector<VolumetricFogLightEntry> entries;
+    if (fog.sun)
+        entries.push_back({.light = *fog.sun, .follows_sun = true});
+    install_volumetric_fog_lights(engine, fog, std::move(entries), clustered);
+}
+
 inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
                                                  const VolumetricFogOptions& options) {
     VolumetricFogRecord record{};
@@ -11149,7 +11232,11 @@ inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
     record.temporal_reprojection = options.temporal_reprojection;
     record.temporal_history_weight = options.temporal_history_weight;
     record.density_uniform_float_count = options.density_uniform_float_count;
-    record.density_write_uniforms = options.density_write_uniforms;
+    record.density_callbacks = options.density_callbacks;
+    record.scene = scene.state;
+    record.installed_ray_distance_sampling = options.ray_distance_sampling;
+    record.installed_temporal_reprojection = options.temporal_reprojection;
+    validate_volumetric_fog_part(engine, record, VolumetricFogPart::fog);
     const VolumetricFogHandle handle{static_cast<std::uint32_t>(engine.volumetric_fogs.size())};
     engine.volumetric_fogs.push_back(std::move(record));
     scene.volumetric_fog = handle;
@@ -11238,26 +11325,30 @@ inline void dispose_volumetric_fog(Engine& engine, VolumetricFogHandle fog) {
     handle_at(engine.volumetric_fogs, fog).disposed = true;
 }
 
-inline void
-enable_volumetric_fog_color_field(Engine& engine, VolumetricFogHandle fog,
-                                  std::uint32_t uniform_float_count,
-                                  std::function<void(float*, std::size_t)> write_uniforms = {}) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.color_field_enabled = true;
-    record.color_field_uniform_float_count = uniform_float_count;
-    record.color_field_write_uniforms = std::move(write_uniforms);
-    record.record_medium_term(VolumetricFogMediumTermKind::color_field);
+inline void enable_volumetric_fog_color_field(Engine& engine, VolumetricFogHandle fog,
+                                              std::uint32_t uniform_float_count,
+                                              FogSourceCallbacks callbacks = {}) {
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::color_field,
+                            [&](VolumetricFogRecord& record) {
+                                record.record_medium_term(VolumetricFogMediumTermKind::color_field);
+                                install_volumetric_fog_sun(engine, record);
+                                record.color_field_enabled = true;
+                                record.color_field_uniform_float_count = uniform_float_count;
+                                record.color_field_callbacks = std::move(callbacks);
+                            });
 }
 
-inline void
-enable_volumetric_fog_emission_field(Engine& engine, VolumetricFogHandle fog,
-                                     std::uint32_t uniform_float_count,
-                                     std::function<void(float*, std::size_t)> write_uniforms = {}) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.emission_field_enabled = true;
-    record.emission_field_uniform_float_count = uniform_float_count;
-    record.emission_field_write_uniforms = std::move(write_uniforms);
-    record.record_medium_term(VolumetricFogMediumTermKind::emission_field);
+inline void enable_volumetric_fog_emission_field(Engine& engine, VolumetricFogHandle fog,
+                                                 std::uint32_t uniform_float_count,
+                                                 FogSourceCallbacks callbacks = {}) {
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::emission_field, [&](VolumetricFogRecord& record) {
+            record.record_medium_term(VolumetricFogMediumTermKind::emission_field);
+            install_volumetric_fog_sun(engine, record);
+            record.emission_field_enabled = true;
+            record.emission_field_uniform_float_count = uniform_float_count;
+            record.emission_field_callbacks = std::move(callbacks);
+        });
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_shadow_controls(Engine& engine,
@@ -11265,45 +11356,69 @@ inline VolumetricFogHandle enable_volumetric_fog_shadow_controls(Engine& engine,
                                                                  double shadow_darkening,
                                                                  double shadow_hardness,
                                                                  double shadowed_ray_intensity) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.shadow_controls_enabled = true;
-    record.shadow_darkening = shadow_darkening;
-    record.shadow_hardness = shadow_hardness;
-    record.shadowed_ray_intensity = shadowed_ray_intensity;
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::shadow_controls, [&](VolumetricFogRecord& record) {
+            const LightRecord* const sun =
+                record.sun ? handle_find(engine.lights, *record.sun) : nullptr;
+            if (record.lighting_installed || record.self_shadow_enabled)
+                throw std::runtime_error("#1169");
+            if (!sun || sun->kind != LightKind::directional ||
+                sun->shadow_generator.value == invalid_handle)
+                throw std::runtime_error("#1170");
+            // The controls sample the sun's map themselves over unshadowed lighting.
+            install_volumetric_fog_lights(
+                engine, record,
+                {{.light = *record.sun, .follows_sun = true, .has_explicit_shadows = true}});
+            record.shadow_controls_generator = sun->shadow_generator;
+            record.shadow_controls_enabled = true;
+            record.shadow_darkening = shadow_darkening;
+            record.shadow_hardness = shadow_hardness;
+            record.shadowed_ray_intensity = shadowed_ray_intensity;
+        });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_environment_ambient(Engine& engine,
                                                                      VolumetricFogHandle fog,
                                                                      double intensity) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.environment_ambient_enabled = true;
-    record.environment_ambient_intensity = intensity;
-    record.record_medium_term(VolumetricFogMediumTermKind::environment_ambient);
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::environment_ambient, [&](VolumetricFogRecord& record) {
+            record.record_medium_term(VolumetricFogMediumTermKind::environment_ambient);
+            install_volumetric_fog_sun(engine, record);
+            record.environment_ambient_enabled = true;
+            record.environment_ambient_intensity = intensity;
+        });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_far_field(Engine& engine, VolumetricFogHandle fog,
                                                            double max_opacity,
                                                            double sky_distance) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.far_field_enabled = true;
-    record.far_field_max_opacity = max_opacity;
-    record.far_field_sky_distance = sky_distance;
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::far_field,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.far_field_enabled)
+                                    throw std::runtime_error("#1147");
+                                record.far_field_enabled = true;
+                                record.far_field_max_opacity = max_opacity;
+                                record.far_field_sky_distance = sky_distance;
+                            });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_self_shadowing(Engine& engine,
                                                                 VolumetricFogHandle fog,
-                                                                std::uint32_t resolution,
-                                                                double extent, double strength,
-                                                                bool surfaces) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.self_shadow_enabled = true;
-    record.self_shadow_resolution = resolution;
-    record.self_shadow_extent = extent;
-    record.self_shadow_strength = strength;
-    record.self_shadow_surfaces = surfaces;
+                                                                double resolution, double extent,
+                                                                double strength, bool surfaces) {
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::self_shadowing,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.self_shadow_enabled)
+                                    throw std::runtime_error("#1165");
+                                record.self_shadow_enabled = true;
+                                record.self_shadow_resolution = resolution;
+                                record.self_shadow_extent = extent;
+                                record.self_shadow_strength = strength;
+                                record.self_shadow_surfaces = surfaces;
+                            });
     return fog;
 }
 
@@ -11555,7 +11670,7 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
     rec.density_mask_offset = options.density_mask_offset;
     rec.density_source_name = options.density_source_name;
     rec.density_uniform_float_count = options.density_uniform_float_count;
-    rec.density_write_uniforms = options.density_write_uniforms;
+    rec.density_callbacks = options.density_callbacks;
     const FogVolumeHandle handle{static_cast<std::uint32_t>(engine.fog_volumes.size())};
     engine.fog_volumes.push_back(std::move(rec));
     return handle;
@@ -11563,9 +11678,6 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
 
 inline void enable_volumetric_fog_volumes(Engine& engine, VolumetricFogHandle fog,
                                           const std::vector<FogVolumeHandle>& volumes) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.volumes_enabled = true;
-    record.volumes = volumes;
     std::vector<std::uint64_t> mask_ids;
     std::vector<std::string> source_names;
     std::uint32_t vectors = 1u + static_cast<std::uint32_t>(volumes.size()) * 12u;
@@ -11598,36 +11710,50 @@ inline void enable_volumetric_fog_volumes(Engine& engine, VolumetricFogHandle fo
             v.mask_slot = 0;
         }
     }
-    record.volume_uniform_vectors = vectors;
-    record.volume_mask_count = static_cast<std::uint32_t>(mask_ids.size());
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::volumes, [&](VolumetricFogRecord& record) {
+            record.volumes_enabled = true;
+            record.volumes = volumes;
+            record.volume_uniform_vectors = vectors;
+            record.volume_mask_count = static_cast<std::uint32_t>(mask_ids.size());
+            install_volumetric_fog_sun(engine, record);
+            // Each volume tints the light it scatters: the injection weights it by phase.
+            record.lighting_phase_free = false;
+        });
 }
 
 inline void enable_volumetric_fog_lights(Engine& engine, VolumetricFogHandle fog,
                                          std::vector<VolumetricFogLightEntry> entries) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    for (auto& entry : entries) {
-        if (!entry.has_explicit_shadows && entry.light.value < engine.lights.size()) {
-            entry.shadows =
-                engine.lights[entry.light.value].shadow_generator.value != invalid_handle;
-        }
-    }
-    record.selected_lights_enabled = true;
-    record.selected_lights = std::move(entries);
-    if (record.selected_lights.size() == 1 &&
-        record.selected_lights[0].light.value < engine.lights.size() &&
-        engine.lights[record.selected_lights[0].light.value].kind == LightKind::directional) {
-        record.selected_sun_alone = true;
-        record.sun = record.selected_lights[0].light;
-    }
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::lights,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.lighting_installed)
+                                    throw std::runtime_error("#1148");
+                                install_volumetric_fog_lights(engine, record, std::move(entries));
+                            });
 }
 
 inline void enable_volumetric_fog_clustered_lights(Engine& engine, VolumetricFogHandle fog,
-                                                   ClusteredLightContainerHandle /*container*/,
-                                                   double radiance_scale, bool falloff_standard) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.clustered_lights_enabled = true;
-    record.clustered_radiance_scale = radiance_scale;
-    record.clustered_falloff_standard = falloff_standard;
+                                                   ClusteredLightContainerHandle container,
+                                                   std::function<double()> radiance_scale,
+                                                   bool falloff_standard) {
+    const ClusteredLightContainer& clusters =
+        handle_at(engine.clustered_light_containers, container);
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::clustered_lights,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.self_shadow_enabled)
+                                    throw std::runtime_error("#1134");
+                                if (record.shadow_controls_enabled)
+                                    throw std::runtime_error("#1176");
+                                if (record.clustered_lights_enabled)
+                                    throw std::runtime_error("#1159");
+                                install_volumetric_fog_sun(engine, record, true);
+                                record.lighting_phase_free = false;
+                                record.clustered_lights_enabled = true;
+                                record.clustered_radiance_scale = std::move(radiance_scale);
+                                record.clustered_falloff_standard = falloff_standard;
+                                record.clustered_point_count = clusters.point_lights.size();
+                                record.clustered_spot_count = clusters.spot_lights.size();
+                            });
 }
 
 inline void enable_volumetric_fog_transparency(Engine& engine, VolumetricFogHandle fog) {

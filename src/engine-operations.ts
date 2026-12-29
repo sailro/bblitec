@@ -4329,13 +4329,21 @@ export function runtimeColor3Lanes(
     color: SpelledField,
     fail: () => never,
 ): string[] {
+    return runtimeColor3dLanes(color, fail).map(
+        (lane) => `static_cast<float>(${lane})`,
+    );
+}
+
+/** A run-time colour's three lanes as doubles. */
+export function runtimeColor3dLanes(
+    color: SpelledField,
+    fail: () => never,
+): string[] {
     const elements = color.elements?.();
-    const lanes = elements
-        ? elements.length === 3
-            ? elements.map((lane) => lane.number?.() ?? fail())
-            : fail()
-        : (color.lanes?.(3) ?? fail());
-    return lanes.map((lane) => `static_cast<float>(${lane})`);
+    if (!elements) return [...(color.lanes?.(3) ?? fail())];
+    return elements.length === 3
+        ? elements.map((lane) => lane.number?.() ?? fail())
+        : fail();
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
