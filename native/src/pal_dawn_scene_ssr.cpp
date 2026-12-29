@@ -599,8 +599,7 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
 
     const std::uint32_t width = (std::max)(1u, source_width);
     const std::uint32_t height = (std::max)(1u, source_height);
-    const SsrEnvironment environment =
-        ssr_environment(opts, state.environment_cube_view != nullptr);
+    const SsrEnvironment environment = ssr_environment(task);
     const std::uint32_t source_mips = source_tex ? wgpuTextureGetMipLevelCount(source_tex) : 1u;
     const upstream::SsrFrame frame =
         ssr_frame(engine, task, width, height, source_mips, environment);
@@ -628,7 +627,7 @@ void record_ssr_task(DawnState& state, Engine& engine, TaskHandle handle,
     if (environment == SsrEnvironment::cube)
         env_view = ensure_dawn_cube_texture(state, ssr, engine, opts.environment_cube).cube_view;
     else if (environment == SsrEnvironment::scene)
-        env_view = state.environment_cube_view;
+        env_view = state.environments.of(*task.source_scene).cube_view;
     else
         env_view = ensure_empty_cube_view(ssr);
 
@@ -836,8 +835,7 @@ void record_ssr_composite_task(DawnState& state, Engine& engine, TaskHandle hand
     }
     const auto uniforms = pack_ssr_composite_uniforms(
         opts, ssr_task.ssr,
-        ssr_frame(engine, ssr_task, width, height, 1u,
-                  ssr_environment(ssr_task.ssr, state.environment_cube_view != nullptr)));
+        ssr_frame(engine, ssr_task, width, height, 1u, ssr_environment(ssr_task)));
     const WGPUBuffer uniform =
         ssr_task_entry(ssr, handle, sizeof(uniforms), "SSR composite uniform").uniform;
     DawnGpuDevice{ssr.queue}.write_buffer(uniform, 0, uniforms.data(), sizeof(uniforms));

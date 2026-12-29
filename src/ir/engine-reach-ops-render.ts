@@ -6206,6 +6206,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadHdrEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const urlArg = argument(call, 1);
             const { value, url } =
                 args[1]?.kind === "fetched-url" && urlArg
@@ -6238,6 +6239,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadDdsEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const { value, url } = knownString(state, call, 1, name);
             const load = ddsEnvironmentLoad(
                 state.assetRegistry,
@@ -6252,6 +6254,7 @@ export function reachRenderOperation(
         // The options a value at run time, their brdf a URL generation
         // knows and packages.
         case "loadProceduralSkyEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const options = argument(call, 1);
             const brdf = options && finalObjectField(options, "brdfUrl");
             const url = brdf && generationValue(brdf);
@@ -6281,6 +6284,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const urlArg = argument(call, 1);
             let knownUrl:
                 GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined;

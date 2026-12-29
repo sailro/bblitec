@@ -739,7 +739,7 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
             GpuSsrState& ssr = ensure_ssr_state(state);
             const auto [traced_w, traced_h] = ssr_traced_extent(opts, sw, sh);
             ensure_ssr_targets(ssr, entry_at(ssr.tasks, task_idx), opts, traced_w, traced_h);
-            const SsrEnvironment environment = ssr_environment(opts, state.environment != nullptr);
+            const SsrEnvironment environment = ssr_environment(task);
             if (environment == SsrEnvironment::cube)
                 static_cast<void>(ensure_cube_texture(ssr, engine, opts.environment_cube));
             else if (environment == SsrEnvironment::none)
@@ -928,7 +928,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
 
     const std::uint32_t width = (std::max)(1u, source_width);
     const std::uint32_t height = (std::max)(1u, source_height);
-    const SsrEnvironment environment = ssr_environment(opts, state.environment != nullptr);
+    const SsrEnvironment environment = ssr_environment(task);
     const upstream::SsrFrame frame =
         ssr_frame(engine, task, width, height, source_mips, environment);
     const std::uint32_t traced_w = frame.traced_width;
@@ -940,7 +940,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
     if (environment == SsrEnvironment::cube)
         env_tex = ensure_cube_texture(ssr, engine, opts.environment_cube).texture.get();
     else if (environment == SsrEnvironment::scene)
-        env_tex = state.environment;
+        env_tex = state.environments.of(*task.source_scene).cube;
     else
         env_tex = ensure_empty_cube(ssr);
 
@@ -1168,8 +1168,7 @@ void record_ssr_composite_task(GpuState& state, Engine& engine, TaskHandle handl
     const SdlSsrProgram& composite = ensure_ssr_program(ssr, ssr_composite_program);
     const auto uniforms = pack_ssr_composite_uniforms(
         opts, ssr_task.ssr,
-        ssr_frame(engine, ssr_task, width, height, 1u,
-                  ssr_environment(ssr_task.ssr, state.environment != nullptr)));
+        ssr_frame(engine, ssr_task, width, height, 1u, ssr_environment(ssr_task)));
     SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                    static_cast<Uint32>(uniforms.size() * sizeof(float)));
     const GpuRenderTarget& output = pal::resolve_gpu_target(

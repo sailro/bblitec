@@ -1,7 +1,12 @@
-// The billboards, depth-hosted sprite layers and text of a scene pass on
-// Dawn: a scene's own pass and every render task mirroring its scene update
-// and draw them through the same two entry points.
+// The backgrounds, billboards, depth-hosted sprite layers, text and clouds of
+// a scene pass on Dawn: a scene's own pass and every render task mirroring its
+// scene update and draw them through the same two entry points.
 #pragma once
+
+#include <bblite/features/has_billboards.hpp>
+#include <bblite/features/has_splats.hpp>
+#include <bblite/features/has_sprite_renderer.hpp>
+#include <bblite/features/has_text_renderable.hpp>
 
 #include "pal_dawn_scene.hpp"
 #include "pal_scene_renderables.hpp"
@@ -9,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace bbl::pal {
@@ -127,18 +133,14 @@ prepare_dawn_scene_billboards(DawnState& state, const Engine& engine,
     for (const std::shared_ptr<Scene>& scene : scenes) {
         if (!scene || scene->state->billboard_renderables.empty())
             continue;
-        std::vector<DawnPassTarget> targets;
-        for_each_renderable_target(
+        std::vector<DawnPassTarget> targets = renderable_targets(
             engine, *scene, frame_pass_target(state),
             [&](const FrameTaskRecord& task) { return task_pass_target(state, engine, task); },
-            [&](const FrameTaskRecord& task) { return frame_task_executes(task); },
-            [&](const DawnPassTarget& target) {
-                // Only an allocated target with depth binds a billboard.
-                if (target.color != WGPUTextureFormat_Undefined &&
-                    target.depth != WGPUTextureFormat_Undefined &&
-                    std::find(targets.begin(), targets.end(), target) == targets.end())
-                    targets.push_back(target);
-            });
+            [&](const FrameTaskRecord& task) { return frame_task_executes(task); });
+        // Only a target with depth binds a billboard.
+        std::erase_if(targets, [](const DawnPassTarget& target) {
+            return target.depth == WGPUTextureFormat_Undefined;
+        });
         auto build = sync_dawn_billboard_passes(state, engine, *scene, std::move(targets), native);
         while (build.advance())
             co_yield false;
@@ -204,14 +206,20 @@ inline void update_pass_renderables(DawnState& state, Engine& engine,
 
 /**
  * One pass's draws of the renderables bound for it, by the bucket each takes:
- * the depth-writing ones after the opaque meshes, transparent billboards in
- * the transparent bucket's order, text and depth-tested sprite layers after it.
+ * the skyboxes first, the depth-writing ones after the opaque meshes,
+ * transparent billboards in the transparent bucket's order, then text,
+ * depth-tested sprite layers, clouds and the ground.
  */
 class DawnRenderableDraws {
 public:
-    DawnRenderableDraws([[maybe_unused]] DawnState& state, Engine& engine,
-                        const DawnRenderablePass& pass)
-        : engine_(engine), target_(pass.target) {
+    DawnRenderableDraws(DawnState& state, Engine& engine, const DawnRenderablePass& pass)
+        : state_(state), engine_(engine), target_(pass.target) {
+#if BBLITE_PINNED_BACKGROUNDS
+        backgrounds_ = &state.environments.of(pass.scene).backgrounds;
+#endif
+#if BBLITE_HAS_SPLATS
+        splats_ = state.splats.scene(pass.scene).bound();
+#endif
 #if BBLITE_HAS_BILLBOARDS
         billboards_ = &state.billboards.scene(pass.scene).records;
         pass_key_ = billboard_pass_key(pass.task);
@@ -235,37 +243,87 @@ public:
     }
 #endif
 
+#if BBLITE_PINNED_BACKGROUNDS
+    /** Group 0 over the pass's own scene block, which each background binds. */
+    void background_group(WGPUBindGroup group) { background_group_ = group; }
+#endif
+
+    /** The skyboxes, which open the pass. Each entry point says whether it drew. */
+    bool skybox(WGPURenderPassEncoder pass) const { return backgrounds(pass, /*ground=*/false); }
+
     /** The depth-writing sprite layers and billboards, which every later draw tests against. */
-    void opaque([[maybe_unused]] WGPURenderPassEncoder pass) const {
+    bool opaque([[maybe_unused]] WGPURenderPassEncoder pass) const {
+        bool drawn = false;
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (sprites_)
+        if (sprites_) {
             record_dawn_scene_sprite_pass(pass, engine_, *sprites_, target_,
                                           Sprite2DDepthMode::test_write);
+            drawn = true;
+        }
 #endif
 #if BBLITE_HAS_BILLBOARDS
         for (std::size_t index = 0; index < billboards_->size(); ++index)
             if (handle_at(engine_.billboard_systems, (*billboards_)[index].system).depth_mode ==
-                BillboardDepthMode::cutout)
+                BillboardDepthMode::cutout) {
                 billboard(pass, index);
+                drawn = true;
+            }
 #endif
+        return drawn;
     }
 
     /** What draws over the transparent bucket. */
-    void closing([[maybe_unused]] WGPURenderPassEncoder pass) const {
+    bool closing([[maybe_unused]] WGPURenderPassEncoder pass) const {
+        bool drawn = false;
 #if BBLITE_HAS_TEXT_RENDERABLE
-        if (!text_pass_->bindings.empty())
+        if (!text_pass_->bindings.empty()) {
             text_pass_->draw(text_->borrow_pass(pass), bbl::text_surface(engine_));
+            drawn = true;
+        }
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (sprites_)
+        if (sprites_) {
             record_dawn_scene_sprite_pass(pass, engine_, *sprites_, target_,
                                           Sprite2DDepthMode::test);
+            drawn = true;
+        }
+#endif
+#if BBLITE_HAS_SPLATS
+        // A cloud is transparent, but carries no single depth to sort by: it
+        // sorts its own splats, and draws after the bucket.
+        if (!splats_.empty()) {
+            record_dawn_splat_passes(state_.device, pass, state_.splat_programs, target_, splats_);
+            drawn = true;
+        }
+#endif
+        return drawn;
+    }
+
+    /** The ground, which closes the pass. */
+    bool ground(WGPURenderPassEncoder pass) const { return backgrounds(pass, /*ground=*/true); }
+
+private:
+    bool backgrounds([[maybe_unused]] WGPURenderPassEncoder pass,
+                     [[maybe_unused]] bool ground) const {
+#if BBLITE_PINNED_BACKGROUNDS
+        return draw_backgrounds(*backgrounds_, ground, [&](DawnBackgroundArm& arm) {
+            draw_dawn_background_arm(state_, pass, arm, target_, background_group_);
+        });
+#else
+        return false;
 #endif
     }
 
-private:
+    [[maybe_unused]] DawnState& state_;
     [[maybe_unused]] Engine& engine_;
     [[maybe_unused]] DawnPassTarget target_;
+#if BBLITE_PINNED_BACKGROUNDS
+    SceneBackgrounds<DawnBackgroundArm>* backgrounds_ = nullptr;
+    WGPUBindGroup background_group_ = nullptr;
+#endif
+#if BBLITE_HAS_SPLATS
+    std::span<const DawnSplatPass> splats_;
+#endif
 #if BBLITE_HAS_BILLBOARDS
     const std::vector<DawnBillboardPass>* billboards_ = nullptr;
     std::uint32_t pass_key_ = billboard_scene_pass;

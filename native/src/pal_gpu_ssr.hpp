@@ -14,6 +14,7 @@
 #include <bblite/runtime.hpp>
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_targets.hpp"
+#include "pal_gpu_textures.hpp"
 
 #if BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 #include <bblite/upstream/prefilter_cube_params.hpp>
@@ -105,11 +106,13 @@ inline bool ssr_blurs(const SsrTaskOptions& opts) {
 /** The environment a task reads where it finds no hit. */
 enum class SsrEnvironment : std::uint8_t { none, cube, scene };
 
-inline SsrEnvironment ssr_environment(const SsrTaskOptions& opts, bool scene_environment) {
-    if (opts.environment_cube.value != invalid_handle)
+inline SsrEnvironment ssr_environment(const FrameTaskRecord& task) {
+    if (task.ssr.environment_cube.value != invalid_handle)
         return SsrEnvironment::cube;
-    return opts.use_scene_environment && scene_environment ? SsrEnvironment::scene
-                                                           : SsrEnvironment::none;
+    return task.ssr.use_scene_environment &&
+                   environment_cube_present(task.source_scene->environment)
+               ? SsrEnvironment::scene
+               : SsrEnvironment::none;
 }
 
 /** What `task`, an SSR task, reads this frame of a `width` x `height` source. */

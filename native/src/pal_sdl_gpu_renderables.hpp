@@ -1,7 +1,12 @@
-// The billboards, depth-hosted sprite layers and text of a scene pass on
-// SDL_GPU: a scene's own pass and every render task mirroring its scene
-// update and draw them through the same two entry points.
+// The backgrounds, billboards, depth-hosted sprite layers, text and clouds of
+// a scene pass on SDL_GPU: a scene's own pass and every render task mirroring
+// its scene update and draw them through the same two entry points.
 #pragma once
+
+#include <bblite/features/has_billboards.hpp>
+#include <bblite/features/has_splats.hpp>
+#include <bblite/features/has_sprite_renderer.hpp>
+#include <bblite/features/has_text_renderable.hpp>
 
 #include "pal_scene_renderables.hpp"
 #include "pal_sdl_gpu_scene.hpp"
@@ -9,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace bbl::pal {
@@ -118,14 +124,20 @@ update_pass_renderables(GpuState& state, Engine& engine, const SdlRenderablePass
 
 /**
  * One pass's draws of the renderables bound for it, by the bucket each takes:
- * the depth-writing ones after the opaque meshes, transparent billboards in
- * the transparent bucket's order, text and depth-tested sprite layers after it.
+ * the skyboxes first, the depth-writing ones after the opaque meshes,
+ * transparent billboards in the transparent bucket's order, then text,
+ * depth-tested sprite layers, clouds and the ground.
  */
 class SdlRenderableDraws {
 public:
-    SdlRenderableDraws([[maybe_unused]] GpuState& state, Engine& engine,
-                       const SdlRenderablePass& pass)
-        : engine_(engine), target_(pass.target) {
+    SdlRenderableDraws(GpuState& state, Engine& engine, const SdlRenderablePass& pass)
+        : state_(state), engine_(engine), target_(pass.target) {
+#if BBLITE_PINNED_BACKGROUNDS
+        backgrounds_ = &state.environments.of(pass.scene).backgrounds;
+#endif
+#if BBLITE_HAS_SPLATS
+        splats_ = state.splats.scene(pass.scene).bound();
+#endif
 #if BBLITE_HAS_BILLBOARDS
         billboards_ = &state.billboards.scene(pass.scene).records;
 #endif
@@ -152,39 +164,96 @@ public:
     }
 #endif
 
+#if BBLITE_PINNED_BACKGROUNDS
+    [[nodiscard]] bool has_backgrounds() const { return !backgrounds_->empty(); }
+
+    /** The pass's scene block (`write_pass_scene_block`), which each background binds. */
+    void background_block(const upstream::SceneUniforms& block) { background_block_ = block; }
+#endif
+
+    /** The skyboxes, which open the pass. Each entry point says whether it drew. */
+    bool skybox(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass) const {
+        return backgrounds(command, pass, /*ground=*/false);
+    }
+
     /** The depth-writing sprite layers and billboards, which every later draw tests against. */
-    void opaque([[maybe_unused]] SDL_GPUCommandBuffer* command,
+    bool opaque([[maybe_unused]] SDL_GPUCommandBuffer* command,
                 [[maybe_unused]] SDL_GPURenderPass* pass) const {
+        bool drawn = false;
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (sprites_)
+        if (sprites_) {
             record_scene_sprite_pass(command, pass, engine_, *sprites_, target_,
                                      Sprite2DDepthMode::test_write);
+            drawn = true;
+        }
 #endif
 #if BBLITE_HAS_BILLBOARDS
         for (std::size_t index = 0; index < billboards_->size(); ++index)
             if (handle_at(engine_.billboard_systems, (*billboards_)[index].system).depth_mode ==
-                BillboardDepthMode::cutout)
+                BillboardDepthMode::cutout) {
                 billboard(command, pass, index);
+                drawn = true;
+            }
 #endif
+        return drawn;
     }
 
     /** What draws over the transparent bucket. */
-    void closing([[maybe_unused]] SDL_GPUCommandBuffer* command,
+    bool closing([[maybe_unused]] SDL_GPUCommandBuffer* command,
                  [[maybe_unused]] SDL_GPURenderPass* pass) const {
+        bool drawn = false;
 #if BBLITE_HAS_TEXT_RENDERABLE
-        if (!text_pass_->bindings.empty())
+        if (!text_pass_->bindings.empty()) {
             text_pass_->draw(text_->borrow_pass(command, pass), bbl::text_surface(engine_));
+            drawn = true;
+        }
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (sprites_)
+        if (sprites_) {
             record_scene_sprite_pass(command, pass, engine_, *sprites_, target_,
                                      Sprite2DDepthMode::test);
+            drawn = true;
+        }
 #endif
+#if BBLITE_HAS_SPLATS
+        // A cloud is transparent, but carries no single depth to sort by: it
+        // sorts its own splats, and draws after the bucket.
+        if (!splats_.empty()) {
+            record_splat_passes(state_.device, command, pass, state_.splat_pipelines, target_,
+                                splats_);
+            drawn = true;
+        }
+#endif
+        return drawn;
+    }
+
+    /** The ground, which closes the pass. */
+    bool ground(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass) const {
+        return backgrounds(command, pass, /*ground=*/true);
     }
 
 private:
+    bool backgrounds([[maybe_unused]] SDL_GPUCommandBuffer* command,
+                     [[maybe_unused]] SDL_GPURenderPass* pass, [[maybe_unused]] bool ground) const {
+#if BBLITE_PINNED_BACKGROUNDS
+        return draw_backgrounds(*backgrounds_, ground, [&](GpuBackgroundArm& arm) {
+            draw_background_arm(state_.device, command, pass, arm, target_, background_block_);
+        });
+#else
+        return false;
+#endif
+    }
+
+    [[maybe_unused]] GpuState& state_;
     [[maybe_unused]] Engine& engine_;
     [[maybe_unused]] SdlPassTarget target_;
+#if BBLITE_PINNED_BACKGROUNDS
+    SceneBackgrounds<GpuBackgroundArm>* backgrounds_ = nullptr;
+    upstream::SceneUniforms background_block_{};
+#endif
+#if BBLITE_HAS_SPLATS
+    std::span<const SplatPass> splats_;
+#endif
 #if BBLITE_HAS_BILLBOARDS
     const std::vector<BillboardPass>* billboards_ = nullptr;
     upstream::SceneUniforms scene_block_{};

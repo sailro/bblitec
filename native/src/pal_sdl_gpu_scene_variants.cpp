@@ -337,12 +337,13 @@ const GpuState::EsmBlur* esm_caster_params_for(const GpuState& state, const Engi
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_MATERIALS
-PinnedResource state_resource_for(const GpuState& state, upstream::MaterialTextureSource source) {
+PinnedResource state_resource_for(const GpuState& state, const Scene& scene,
+                                  upstream::MaterialTextureSource source) {
     switch (source) {
     case upstream::MaterialTextureSource::environment_cube:
-        return {state.environment, state.sampler};
+        return {state.environments.of(scene).cube, state.sampler};
     case upstream::MaterialTextureSource::brdf_lut:
-        return {state.brdf_lut, state.background_sampler};
+        return {state.environments.of(scene).brdf_lut.get(), state.background_sampler};
     case upstream::MaterialTextureSource::scene_color:
 #if BBLITE_RENDERER_TRANSMISSION
         // The pin's transmission grab: the 1024x1024 mip-chained scene
@@ -776,7 +777,7 @@ pinned_resource_for(GpuState& state, [[maybe_unused]] const Scene& scene, const 
                 return {mesh.*resolved.mesh_members.texture, mesh.*resolved.mesh_members.sampler};
             }
         } else {
-            const PinnedResource resource = state_resource_for(state, slot->source);
+            const PinnedResource resource = state_resource_for(state, scene, slot->source);
             if (resource.texture != nullptr)
                 return resource;
             if (slot->source == upstream::MaterialTextureSource::scene_color) {
@@ -1859,7 +1860,7 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
         }
 #endif
         const PinnedResource resource =
-            state_resource_for(state, upstream::node_binding_source(name));
+            state_resource_for(state, scene, upstream::node_binding_source(name));
         if (resource.texture == nullptr) {
             gpu_error(("node variant declares an unmapped resource '" + name + "'.").c_str());
         }
@@ -2010,7 +2011,7 @@ void ensure_standard_slots(GpuState& state, std::size_t variant) {
 #endif
 }
 
-PinnedResource standard_resource_for(GpuState& state, const GpuMesh& mesh,
+PinnedResource standard_resource_for(GpuState& state, const Scene& scene, const GpuMesh& mesh,
                                      const MaterialRecord* material,
                                      const StandardRenderTextures& render_textures,
                                      const std::string& name, [[maybe_unused]] std::size_t variant,
@@ -2048,7 +2049,7 @@ PinnedResource standard_resource_for(GpuState& state, const GpuMesh& mesh,
         }
         // A scene-owned row (the area LTC pairs and emission array), resolved
         // the way the PBR family's are.
-        if (const PinnedResource scene_owned = state_resource_for(state, row.source);
+        if (const PinnedResource scene_owned = state_resource_for(state, scene, row.source);
             scene_owned.texture != nullptr) {
             return scene_owned;
         }
@@ -2278,7 +2279,7 @@ void draw_standard_variant(
             return *velocity;
 #endif
         const PinnedResource resource = standard_resource_for(
-            state, mesh, material, render_textures, name, variant, fragment, slot);
+            state, scene, mesh, material, render_textures, name, variant, fragment, slot);
         return SDL_GPUTextureSamplerBinding{resource.texture, resource.sampler};
     };
     const auto fragment_storage = [&](const std::string& name,

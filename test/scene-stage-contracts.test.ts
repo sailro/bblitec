@@ -42,7 +42,19 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
     writeFileSync(
         join(output, "renderables.hpp"),
         [
-            cppFunction(renderables, "inline bool has_pass_renderables("),
+            cppFunction(
+                readFileSync("native/src/pal_gpu_pipeline.hpp", "utf8"),
+                "inline bool is_ground_arm(",
+            ),
+            cppFunction(
+                readFileSync("native/src/pal_scene_environments.hpp", "utf8"),
+                "template <class Arm, class Draw>\nbool draw_backgrounds(",
+            ),
+            cppFunction(renderables, "inline bool has_updated_renderables("),
+            cppFunction(
+                renderables,
+                "template <class State>\nbool has_pass_renderables(",
+            ),
             cppFunction(renderables, "inline bool task_mirrors_scene("),
             cppRecord(
                 renderables,
@@ -112,20 +124,17 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 encode.indexOf("draw_opaque_bucket(draw_lists.opaque"),
             );
             // Through what draws over the transparent bucket.
-            const closing = "draws.closing(into, pass);";
+            const closing = "draws.ground(into, pass)";
             const meshEnd =
                 encode.indexOf("});", encode.indexOf(closing, meshStart)) + 3;
-            const skybox = encode.indexOf(
-                "draw_task_background(",
-                encode.indexOf("SdlRenderPass task_pass"),
-            );
-            const graphStart = encode.lastIndexOf(
-                "if (task.render.scene_stages)",
-                skybox,
+            const passStart = encode.indexOf("SdlRenderPass task_pass");
+            const graphStart = encode.indexOf(
+                "const auto after_opaque_fog =",
+                passStart,
             );
             const graphEnd = encode.indexOf(
                 "task_pass.end();",
-                encode.indexOf("draw_scene(", skybox),
+                encode.indexOf("draw_scene(", graphStart),
             );
             // The lists the pass draws: the task's, or their opaque half.
             const listsStart = encode.lastIndexOf(
@@ -154,7 +163,7 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             );
             const graphEnd = encode.indexOf(
                 "wgpuRenderPassEncoderEnd(task_pass);",
-                encode.indexOf("renderables->closing(task_pass);", graphStart),
+                encode.indexOf("renderables->ground(task_pass);", graphStart),
             );
             assert.ok(graphStart >= 0 && graphEnd > graphStart);
             writeFileSync(
@@ -198,6 +207,7 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
     runNativeFixtureCompiler(tools, [
         "/DBBLITE_HAS_SPRITE_RENDERER=1",
         "/DBBLITE_HAS_BILLBOARDS=1",
+        "/DBBLITE_PINNED_BACKGROUNDS=1",
         "/O2",
         "/DSDL_STATIC_LIB",
         `/Fo:${output}/`,

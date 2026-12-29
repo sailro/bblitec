@@ -580,23 +580,7 @@ void release(GpuState& state) {
         SDL_ReleaseGPUBuffer(state.device, state.empty_morph_weights);
     }
 #endif
-#if BBLITE_PINNED_BACKGROUNDS
-    for (GpuBackgroundArm& arm : state.background_arms) {
-        if (arm.pipeline)
-            SDL_ReleaseGPUGraphicsPipeline(state.device, arm.pipeline);
-        for (SDL_GPUBuffer* buffer : arm.vertex_buffers)
-            SDL_ReleaseGPUBuffer(state.device, buffer);
-        if (arm.indices)
-            SDL_ReleaseGPUBuffer(state.device, arm.indices);
-        if (arm.texture && arm.owns_texture)
-            SDL_ReleaseGPUTexture(state.device, arm.texture);
-    }
-    state.background_arms.clear();
-#endif
-    if (state.environment && !state.environment_gpu)
-        SDL_ReleaseGPUTexture(state.device, state.environment);
-    if (state.brdf_lut)
-        SDL_ReleaseGPUTexture(state.device, state.brdf_lut);
+    state.environments = {};
 #if BBLITE_RECT_AREA_LIGHTS
     for (SDL_GPUTexture*& table : state.area_light_ltc) {
         if (table)
@@ -3158,13 +3142,6 @@ public:
         color_target.blend_state = blend_state_from(transparent_blend);
         pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
         pipeline_info.depth_stencil_state.enable_depth_write = false;
-#if BBLITE_PINNED_BACKGROUNDS
-        // The background arms build over the pass state every scene
-        // pipeline shares; their own buffers and textures upload beside the
-        // material pipelines below.
-        const SDL_GPUGraphicsPipelineCreateInfo background_base = pipeline_info;
-        const SDL_GPUColorTargetDescription background_target = color_target;
-#endif
 
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
         image_processing_vertex.shader.reset();
@@ -3265,50 +3242,56 @@ public:
             // Environment and reflection-cube decoding and uploads read these
             // snapshots and write backend state only. Mesh uploads bind the
             // reflection cubes, so this job finishes before them.
-            const EnvironmentState environment = scene.environment;
+            std::vector<EnvironmentState> environments;
+            for (const std::shared_ptr<Scene>& composited : active_registered_scenes) {
+                environments.push_back(composited->environment);
+                state.environments.add(*composited);
+            }
             const auto reflection_cubes = use_standard_material
                                               ? engine.reflection_cubes
                                               : std::vector<std::array<TextureData, 6>>{};
-            std::vector<DecodedRgbdFace> predecoded_env_faces;
+            std::vector<std::vector<DecodedRgbdFace>> predecoded_faces(environments.size());
 #if BBLITE_WORKERS
-            const bool has_gpu_environment =
+            std::vector<std::function<void()>> decode_jobs;
+            for (std::size_t index = 0; index < environments.size(); ++index) {
+                const EnvironmentState& environment = environments[index];
+                if (environment.specular_rgba16f || !environment_cube_present(environment))
+                    continue;
 #if BBLITE_COMPUTE_TEXTURES
-                environment.specular_gpu != nullptr;
-#else
-                false;
+                if (environment.specular_gpu)
+                    continue;
 #endif
-            if (!has_gpu_environment && environment_cube_present(environment) &&
-                !environment.specular_rgba16f) {
-                const std::uint32_t env_width = environment.specular_width;
-                const std::uint32_t env_mips = environment.specular_mip_count;
-                const std::size_t total_faces = static_cast<std::size_t>(env_mips) * 6u;
-                if (total_faces > 1u) {
-                    predecoded_env_faces.resize(total_faces);
-                    std::vector<std::function<void()>> decode_jobs;
-                    decode_jobs.reserve(total_faces);
-                    for (std::size_t idx = 0; idx < total_faces; ++idx) {
-                        decode_jobs.emplace_back([&, idx, env_width] {
-                            const std::uint32_t mip = static_cast<std::uint32_t>(idx / 6u);
-                            int face_width = static_cast<int>(std::max(env_width >> mip, 1u));
-                            int face_height = face_width;
-                            predecoded_env_faces[idx].half_pixels = decode_rgbd_cube_face(
-                                environment.specular_faces[idx], face_width, face_height);
-                            predecoded_env_faces[idx].width = face_width;
-                            predecoded_env_faces[idx].height = face_height;
-                        });
-                    }
-                    auto decode_prep = run_native_preparation(std::move(decode_jobs), true, true);
-                    while (decode_prep.advance())
-                        co_yield false;
+                std::vector<DecodedRgbdFace>& faces = predecoded_faces[index];
+                faces.resize(static_cast<std::size_t>(environment.specular_mip_count) * 6u);
+                for (std::size_t face = 0; face < faces.size(); ++face) {
+                    decode_jobs.emplace_back([&environment, &decoded = faces[face], face] {
+                        const auto mip = static_cast<std::uint32_t>(face / 6u);
+                        decoded.width =
+                            static_cast<int>(std::max(environment.specular_width >> mip, 1u));
+                        decoded.height = decoded.width;
+                        decoded.half_pixels = decode_rgbd_cube_face(
+                            environment.specular_faces[face], decoded.width, decoded.height);
+                    });
                 }
+            }
+            if (!decode_jobs.empty()) {
+                auto decode_prep = run_native_preparation(std::move(decode_jobs), true, true);
+                while (decode_prep.advance())
+                    co_yield false;
             }
 #endif
             std::vector<std::function<void()>> environment_jobs;
             environment_jobs.emplace_back([&] {
-                state.environment =
-                    upload_environment(state.device, environment, 6, false, &state.environment_gpu,
-                                       predecoded_env_faces);
-                state.brdf_lut = upload_brdf_lut(state.device, environment);
+                for (std::size_t index = 0; index < environments.size(); ++index) {
+                    SdlSceneEnvironment& uploaded =
+                        state.environments.of(*active_registered_scenes[index]);
+                    uploaded.cube = upload_environment(state.device, environments[index], 6, false,
+                                                       &uploaded.cube_gpu, predecoded_faces[index]);
+                    if (!uploaded.cube_gpu)
+                        uploaded.owned_cube = OwnedSdlTexture{uploaded.cube, {state.device}};
+                    uploaded.brdf_lut = OwnedSdlTexture{
+                        upload_brdf_lut(state.device, environments[index]), {state.device}};
+                }
 #if BBLITE_RECT_AREA_LIGHTS
                 // The startup scene's area resources, read and uploaded
                 // here rather than on its first pass.
@@ -3426,17 +3409,25 @@ public:
             std::vector<std::function<void()>> extra_pipeline_jobs;
             collect_extra_pipeline_jobs(extra_pipeline_jobs, /*include_disabled=*/true);
 #if BBLITE_PINNED_BACKGROUNDS
-            // The background arms read the environment uploaded above and write
-            // only `background_arms`.
-            const EnvironmentState environment = scene.environment;
-            state.background_draws = pal::select_pinned_backgrounds(frame_options, environment);
-            auto background_arms =
-                pal::pinned_background_arm_buffers(state.background_draws, scene);
-            if (!background_arms.empty())
-                background_jobs.emplace_back([&] {
-                    create_background_arms(state, environment, std::move(background_arms),
-                                           background_base, background_target);
-                });
+            // Each scene's background arms read its environment uploaded above
+            // and write only its record.
+            for (const std::shared_ptr<Scene>& composited : active_registered_scenes) {
+                auto arms = pal::pinned_background_arm_buffers(frame_options, *composited);
+                if (arms.empty())
+                    continue;
+                background_jobs.emplace_back(
+                    [&state, &record = state.environments.of(*composited),
+                     environment = composited->environment, arms = std::move(arms),
+                     targets = renderable_targets(
+                         engine, *composited, frame_pass_target(state),
+                         [&](const FrameTaskRecord& task) {
+                             return task_pass_target(state, engine, task);
+                         },
+                         [](const FrameTaskRecord&) { return true; })]() mutable {
+                        create_background_arms(state, record, environment, std::move(arms),
+                                               targets);
+                    });
+            }
 #endif
             PipelinePrewarmDedup prewarm_dedup;
             std::vector<std::uint32_t> shader_variants_to_load;
@@ -4010,7 +4001,7 @@ public:
             // view in one submit.
             GpuState& state = rows.state;
             const Scene& scene = run.data_.scene;
-            if (has_pass_renderables(scene))
+            if (has_updated_renderables(scene))
                 update_pass_renderables(
                     state, run.data_.engine, {scene, std::nullopt, frame_pass_target(state)},
                     {outcome.pass, static_cast<double>(outcome.surface_extent.width),
@@ -4420,34 +4411,6 @@ public:
                                                                   pal::frame_pass_target_user);
                         return source_texture(source);
                     };
-#endif
-                    // The compiler-owned default render task replaces the
-                    // ordinary scene pass when another feature (notably a
-                    // shadow generator) materializes the frame graph. Its
-                    // auto-mirrored mesh lists are only the opaque/transparent
-                    // stages, so retain the background stages explicitly around
-                    // those lists. Arbitrary user render tasks keep their own
-                    // render-list-only contract (`scene_stages == false`).
-#if BBLITE_PINNED_BACKGROUNDS
-                    // A compiler-owned scene-stage task draws the background
-                    // arms around its mirrored lists, each over the task's
-                    // own scene block -- which a camera-less task keeps as it
-                    // was. The mesh paths read slot zero as the task matrix,
-                    // so it is restored after.
-                    const auto draw_task_background =
-                        [&](SDL_GPURenderPass* task_pass, TaskHandle task_handle,
-                            const std::array<float, 16>& task_matrix,
-                            const CameraRecord* task_camera,
-                            std::optional<upstream::PinnedBackgroundArmKind> kind) {
-                            if (!kind)
-                                return;
-                            draw_background_arm(
-                                command, task_pass, state.background_arm(*kind),
-                                write_pass_scene_block(pass_blocks.task(task_handle), graph_scene,
-                                                       engine, task_camera, task_matrix));
-                            SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, task_matrix.data(),
-                                                                     sizeof(task_matrix));
-                        };
 #endif
                     const auto draw_scene = [&](const Scene& draw_context,
                                                 std::vector<GpuMesh>& draw_meshes,
@@ -4925,19 +4888,8 @@ public:
 #endif
                         };
 #endif
-                        {
-#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                            const SdlThinCullScope thin_cull_scope(draw_meshes, thin_cull);
-#endif
-#if BBLITE_EXTERNAL_RENDERABLES
-                            draw_opaque_bucket(draw_lists.opaque, externals, draw_opaque_list,
-                                               draw_external);
-#else
-                        draw_opaque_list(draw_lists.opaque);
-#endif
-                        }
                         std::optional<SdlRenderableDraws> renderables;
-                        if (mirrored && has_pass_renderables(draw_context)) {
+                        if (mirrored && has_pass_renderables(state, draw_context)) {
                             renderables.emplace(
                                 state, engine,
                                 SdlRenderablePass{draw_context, pass_task, mirrored->target});
@@ -4945,6 +4897,12 @@ public:
                             renderables->scene_block(write_billboard_scene_block(
                                 pass_blocks.pass(draw_context, pass_task), draw_context, engine,
                                 draw_camera, draw_matrix, *draw_pass_matrices.view));
+#endif
+#if BBLITE_PINNED_BACKGROUNDS
+                            if (renderables->has_backgrounds())
+                                renderables->background_block(write_pass_scene_block(
+                                    pass_blocks.pass(draw_context, pass_task), draw_context, engine,
+                                    draw_camera, draw_matrix));
 #endif
                         }
                         // What a renderable's draw binds, the next mesh binds again.
@@ -4965,18 +4923,37 @@ public:
 #if BBLITE_HAS_BILLBOARDS
                                         kept.scene_block(retained_scene_block(*deferred_scene));
 #endif
+#if BBLITE_PINNED_BACKGROUNDS
+                                        kept.background_block(
+                                            retained_scene_block(*deferred_scene));
+#endif
                                         draw(kept, queued, pass);
                                     }});
                                 return;
                             }
 #endif
-                            draw(*renderables, command, task_pass);
-                            after_renderable();
+                            if (draw(*renderables, command, task_pass))
+                                after_renderable();
                         };
                         if (renderables && mirrored->opaque)
                             draw_renderables(
                                 [](const SdlRenderableDraws& draws, SDL_GPUCommandBuffer* into,
-                                   SDL_GPURenderPass* pass) { draws.opaque(into, pass); });
+                                   SDL_GPURenderPass* pass) { return draws.skybox(into, pass); });
+                        {
+#if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
+                            const SdlThinCullScope thin_cull_scope(draw_meshes, thin_cull);
+#endif
+#if BBLITE_EXTERNAL_RENDERABLES
+                            draw_opaque_bucket(draw_lists.opaque, externals, draw_opaque_list,
+                                               draw_external);
+#else
+                        draw_opaque_list(draw_lists.opaque);
+#endif
+                        }
+                        if (renderables && mirrored->opaque)
+                            draw_renderables(
+                                [](const SdlRenderableDraws& draws, SDL_GPUCommandBuffer* into,
+                                   SDL_GPURenderPass* pass) { return draws.opaque(into, pass); });
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                         if (after_opaque) {
                             task_pass = (*after_opaque)();
@@ -5029,6 +5006,7 @@ public:
                                                              SDL_GPUCommandBuffer* into,
                                                              SDL_GPURenderPass* pass) {
                                         draws.billboard(into, pass, index);
+                                        return true;
                                     });
 #endif
                                 },
@@ -5037,9 +5015,12 @@ public:
 #endif
                             draw_transparent_list(draw_lists.transparent);
                         if (renderables && mirrored->transparent)
-                            draw_renderables(
-                                [](const SdlRenderableDraws& draws, SDL_GPUCommandBuffer* into,
-                                   SDL_GPURenderPass* pass) { draws.closing(into, pass); });
+                            draw_renderables([](const SdlRenderableDraws& draws,
+                                                SDL_GPUCommandBuffer* into,
+                                                SDL_GPURenderPass* pass) {
+                                const bool closed = draws.closing(into, pass);
+                                return draws.ground(into, pass) || closed;
+                            });
                     };
 
 #if BBLITE_HAS_TAA
@@ -5809,21 +5790,6 @@ public:
                                 upstream::sort_transparent_draws(
                                     handle_at(task_draw_lists, handle).transparent, engine,
                                     task_camera);
-                            if (task.render.scene_stages) {
-                                if (!task_depth_pointer ||
-                                    target.color_format != state.frame_color_format ||
-                                    target.depth_format != state.depth_format ||
-                                    target_sample_count(state, target_record) != state.sample_count)
-                                    throw std::runtime_error(
-                                        "Compiler-owned scene stages require the frame attachment formats and sample count.");
-#if BBLITE_PINNED_BACKGROUNDS
-                                for (const SkyboxLayer layer : skybox_stage_order) {
-                                    draw_task_background(task_pass, handle, task_matrix,
-                                                         task_camera,
-                                                         state.background_draws.skybox(layer));
-                                }
-#endif
-                            }
                             const auto after_opaque_fog = [&]() -> SDL_GPURenderPass* {
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                                 if (will_run_volumetric_fog) {
@@ -5861,27 +5827,11 @@ public:
 #endif
                                 ,
                                 transparent_bindings_synced);
-                            const bool closing_scene_stages =
-                                task.render.scene_stages && !task.render.split_linear_opaque;
 #if BBLITE_HAS_SPLATS
-                            // A task mirroring its scene draws the scene's clouds
-                            // where the scene's own pass does.
-                            if (task.render.auto_mirror) {
-                                if (task.render.split_linear_opaque)
-                                    refuse_splats(task.render, graph_scene,
-                                                  "a split linear scene pass");
-                                record_splat_passes(state.device, command, task_pass,
-                                                    state.splat_pipelines, pass_target,
-                                                    state.splats.scene(graph_scene).bound());
-                                state.pass_uniforms.reset();
-                            }
+                            if (task.render.split_linear_opaque)
+                                refuse_splats(task.render, graph_scene,
+                                              "a split linear scene pass");
 #endif
-                            if (closing_scene_stages) {
-#if BBLITE_PINNED_BACKGROUNDS
-                                draw_task_background(task_pass, handle, task_matrix, task_camera,
-                                                     state.background_draws.ground);
-#endif
-                            }
                             task_pass.end();
                             // The utility layer below is its own rendering
                             // context in the source, outside this task.
@@ -6515,7 +6465,7 @@ public:
                                     handle_at(engine.frame_tasks, stage->owner);
                                 const auto& opaque_lists = handle_at(task_draw_lists, stage->owner);
                                 const bool mirrored = task_mirrors_scene(opaque_rec) &&
-                                                      has_pass_renderables(graph_scene);
+                                                      has_pass_renderables(state, graph_scene);
                                 if (!opaque_lists.transparent.commands.empty() || mirrored) {
                                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
                                         engine, stage->color, target_user);
@@ -7230,27 +7180,11 @@ public:
                                         active_shader_pass, camera ? &frame_view : nullptr, npos,
                                         draw_render_one);
             };
-#if BBLITE_PINNED_BACKGROUNDS
-            // One background arm over the pass's scene block. Without a
-            // camera the arm projects through the unwritten zero block and
-            // reaches no fragment. The arm's blocks take slot zero, which
-            // the mesh paths read as the scene matrix.
-            const auto draw_background =
-                [&](std::optional<upstream::PinnedBackgroundArmKind> kind) {
-                    if (!kind)
-                        return;
-                    draw_background_arm(command, pass, state.background_arm(*kind),
-                                        pass_scene_block);
-                    pass_drawn = true;
-                    state.pass_uniforms.reset();
-                    scene_matrix_bound = false;
-                };
-#endif
             // A billboard system or sprite layer draws in the slot its depth
             // mode gives it: among the opaque meshes when it writes depth,
             // which everything after has to see, else with the transparent ones.
             std::optional<SdlRenderableDraws> renderables;
-            if (has_pass_renderables(scene)) {
+            if (has_pass_renderables(state, scene)) {
                 renderables.emplace(
                     state, engine,
                     SdlRenderablePass{scene, std::nullopt, frame_pass_target(state)});
@@ -7258,8 +7192,15 @@ public:
                 renderables->scene_block(write_billboard_scene_block(
                     pass_blocks.scene(scene), scene, engine, camera, matrix, frame_view));
 #endif
+#if BBLITE_PINNED_BACKGROUNDS
+                // Without a camera an arm projects through the unwritten zero
+                // block and reaches no fragment.
+                renderables->background_block(pass_scene_block);
+#endif
             }
-            const auto after_renderable = [&] {
+            const auto after_renderable = [&](bool drawn) {
+                if (!drawn)
+                    return;
                 pass_drawn = true;
                 bound_pipeline = nullptr;
                 state.pass_uniforms.reset();
@@ -7270,12 +7211,8 @@ public:
                 state.pass_uniforms.reset();
                 switch (stage) {
                 case upstream::RenderStage::skybox:
-                    // The sub-order comes from the shared
-                    // `skybox_stage_order`.
-#if BBLITE_PINNED_BACKGROUNDS
-                    for (const SkyboxLayer layer : skybox_stage_order)
-                        draw_background(state.background_draws.skybox(layer));
-#endif
+                    if (renderables)
+                        after_renderable(renderables->skybox(command, pass));
                     break;
                 case upstream::RenderStage::opaque: {
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
@@ -7288,10 +7225,8 @@ public:
                     draw_render_opaque_list(render_plan.draw_lists.opaque);
 #endif
                 }
-                    if (renderables) {
-                        renderables->opaque(command, pass);
-                        after_renderable();
-                    }
+                    if (renderables)
+                        after_renderable(renderables->opaque(command, pass));
                     break;
                 case upstream::RenderStage::transparent:
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -7320,7 +7255,7 @@ public:
                             [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_HAS_BILLBOARDS
                                 renderables->billboard(command, pass, index);
-                                after_renderable();
+                                after_renderable(true);
 #endif
                             },
                             draw_external);
@@ -7328,24 +7263,12 @@ public:
 #else
                     draw_render_list(render_plan.draw_lists.transparent);
 #endif
-                    if (renderables) {
-                        renderables->closing(command, pass);
-                        after_renderable();
-                    }
-#if BBLITE_HAS_SPLATS
-                    // `isTransparent: true` on the pinned renderable, so
-                    // a cloud belongs to this bucket. The Dawn sibling
-                    // states the ordering caveat.
-                    record_splat_passes(state.device, command, pass, state.splat_pipelines,
-                                        frame_pass_target(state),
-                                        state.splats.scene(scene).bound());
-                    state.pass_uniforms.reset();
-#endif
+                    if (renderables)
+                        after_renderable(renderables->closing(command, pass));
                     break;
                 case upstream::RenderStage::ground:
-#if BBLITE_PINNED_BACKGROUNDS
-                    draw_background(state.background_draws.ground);
-#endif
+                    if (renderables)
+                        after_renderable(renderables->ground(command, pass));
                     break;
                 }
             }
@@ -7558,12 +7481,14 @@ public:
 #if BBLITE_DEVICE_RECOVERY
         if (engine.device_recovery) {
             auto& recovery = *engine.device_recovery;
-            recovery.environments[scene.state.get()] = {
-                engine.device_generation, reinterpret_cast<std::uintptr_t>(state.environment),
-                nullptr};
+            for (const std::shared_ptr<Scene>& composited : data_.active_registered_scenes)
+                recovery.environments[composited->state.get()] = {
+                    engine.device_generation,
+                    reinterpret_cast<std::uintptr_t>(state.environments.of(*composited).cube),
+                    nullptr};
             std::size_t renderable_count = state.meshes.size();
 #if BBLITE_PINNED_BACKGROUNDS
-            renderable_count += state.background_arms.size();
+            renderable_count += state.environments.of(scene).backgrounds.size();
 #endif
             recovery.renderable_counts[scene.state.get()] = renderable_count;
 #if BBLITE_SHADOW_RECEIVERS

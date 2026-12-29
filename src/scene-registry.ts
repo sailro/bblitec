@@ -5386,11 +5386,37 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-layered-environments",
+        name: "Regression - Environments in Layered Scenes",
+        source: "examples/regression-layered-environments.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Environments in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         id: "regression-layered-renderables",
         name: "Regression - Billboards, Sprites and Text in Layered Scenes",
         source: "examples/regression-layered-renderables.ts",
         sourceOrigin: "bblitec-regression",
         title: "Babylon Lite Native - Billboards, Sprites and Text in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-mirrored-renderables",
+        name: "Regression - Backgrounds, Billboards and Sprites in a Mirroring Task",
+        source: "examples/regression-mirrored-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Backgrounds, Billboards and Sprites in a Mirroring Task",
         parity: {
             maxFullMad: 0.001,
             maxForegroundMad: 0.001,

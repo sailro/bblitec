@@ -3273,6 +3273,31 @@ main().catch(console.error);
     ]);
 });
 
+test("composes with and without an environment once a registered scene loads none", () => {
+    const optional = (loads: string): boolean | undefined =>
+        compileIrSource(
+            `import { createEngine, createOverlayScene, createSceneContext, loadEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const root = createSceneContext(engine);
+    const { rt, rst } = root.defaultRenderTask!.config;
+    const layer = createOverlayScene(root, { rt, rst });
+    const options = { skipSkybox: true, skipGround: true, brdfUrl: "/brdf-lut.png" };
+    ${loads}
+    await registerScene(root);
+    await registerScene(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "layered-environments.ts" },
+        ).manifest.optionalEnvironment;
+    const load = (scene: string): string =>
+        `await loadEnvironment(${scene}, "https://assets.babylonjs.com/environments/environmentSpecular.env", options);`;
+    assert.equal(optional(load("root")), true);
+    assert.equal(optional(load("root") + load("layer")), undefined);
+});
+
 test("registers a device recovery's option callbacks, each called with what the runtime passes it", () => {
     const source = (options: string) =>
         `import { createEngine, createSceneContext, enableDeviceLostSceneRecovery, forceWebGpuDeviceLossForTesting, registerScene, startEngine } from "babylon-lite";

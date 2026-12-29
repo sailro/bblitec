@@ -1,15 +1,17 @@
-// The renderables a scene draws beside its meshes, clouds and external
-// renderables -- billboard systems, depth-hosted sprite layers and text -- as
-// the passes of its scene bind them, shared by both scene backends.
+// The renderables a scene draws beside its meshes and external renderables --
+// skyboxes and ground, billboard systems, depth-hosted sprite layers, text and
+// clouds -- as the passes of its scene bind them, shared by both scene backends.
 #pragma once
 
 #include <bblite/features/has_billboards.hpp>
+#include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprites.hpp>
 #include <bblite/features/has_text_renderable.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -17,19 +19,21 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "pal_gpu_scene_blocks.hpp"
 #include "pal_gpu_target_lifetimes.hpp"
 #include "pal_pass_camera.hpp"
 #include "pal_pass_target.hpp"
+#include "pal_scene_environments.hpp"
 #if BBLITE_HAS_TEXT_RENDERABLE
 #include "pal_text_scene.hpp"
 #endif
 
 namespace bbl::pal {
 
-/** Whether `scene` draws one of these renderables. */
-inline bool has_pass_renderables([[maybe_unused]] const Scene& scene) {
+/** Whether `scene` draws renderables a pass updates: billboards, sprite layers or text. */
+inline bool has_updated_renderables([[maybe_unused]] const Scene& scene) {
     bool any = false;
 #if BBLITE_HAS_BILLBOARDS
     any = any || !scene.state->billboard_renderables.empty();
@@ -39,6 +43,19 @@ inline bool has_pass_renderables([[maybe_unused]] const Scene& scene) {
 #endif
 #if BBLITE_HAS_TEXT_RENDERABLE
     any = any || !scene.state->text_renderables.empty();
+#endif
+    return any;
+}
+
+/** Whether `scene` draws one of these renderables: an updated one, a background or a cloud. */
+template <class State>
+bool has_pass_renderables([[maybe_unused]] State& state, const Scene& scene) {
+    bool any = has_updated_renderables(scene);
+#if BBLITE_PINNED_BACKGROUNDS
+    any = any || !state.environments.of(scene).backgrounds.empty();
+#endif
+#if BBLITE_HAS_SPLATS
+    any = any || !state.splats.scene(scene).bound().empty();
 #endif
     return any;
 }
@@ -107,6 +124,21 @@ void for_each_renderable_target(const Engine& engine, const Scene& scene, const 
     }
 }
 
+/** The distinct allocated targets of `for_each_renderable_target`. */
+template <class Target, class TaskTarget, class Applies>
+std::vector<Target> renderable_targets(const Engine& engine, const Scene& scene,
+                                       const Target& frame, TaskTarget&& task_target,
+                                       Applies&& applies) {
+    std::vector<Target> targets;
+    for_each_renderable_target(
+        engine, scene, frame, task_target, applies, [&](const Target& target) {
+            if (target.color != Target{}.color &&
+                std::find(targets.begin(), targets.end(), target) == targets.end())
+                targets.push_back(target);
+        });
+    return targets;
+}
+
 /** What a pass updates its renderables with (`DrawUpdateContext`). */
 struct RenderableUpdate {
     /** The pass camera over the update extent. */
@@ -123,7 +155,7 @@ struct RenderableUpdate {
 template <class State, class TaskTarget, class Update>
 void update_task_renderables(const State& state, Engine& engine, const Scene& scene,
                              TaskTarget&& task_target, Update&& update) {
-    if (!has_pass_renderables(scene))
+    if (!has_updated_renderables(scene))
         return;
     for (const TaskHandle handle : scene.frame_passes()) {
         const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);

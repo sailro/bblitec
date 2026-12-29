@@ -637,24 +637,40 @@ void bind_mesh_vertex_buffers(SDL_GPURenderPass* pass, const GpuMesh& mesh,
 
 #if BBLITE_PINNED_BACKGROUNDS
 /**
- * One of the pin's background arms on SDL_GPU: a pipeline over the pin's
- * two stages built from its row in `pinned_background_arms`, the buffers the
- * lowered builders filled, and the texture its group 1 samples.
+ * One of the pin's background arms on SDL_GPU: a pipeline per target over the
+ * pin's two stages, built from its row in `pinned_background_arms`, the buffers
+ * the lowered builders filled, and the texture its group 1 samples.
  */
 struct GpuBackgroundArm {
     const upstream::PinnedBackgroundArm* arm = nullptr;
-    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    TargetPipelines<SdlPassTarget, OwnedSdlPipeline> pipelines;
     PinnedStageSlots vertex_slots;
     PinnedStageSlots fragment_slots;
-    std::vector<SDL_GPUBuffer*> vertex_buffers;
-    SDL_GPUBuffer* indices = nullptr;
+    std::vector<OwnedSdlBuffer> vertex_buffers;
+    OwnedSdlBuffer indices;
     std::uint32_t index_count = 0;
     std::vector<std::uint8_t> mesh_block;
+    /** The arm's own texture; none for an arm sampling its scene's environment. */
+    OwnedSdlTexture owned_texture;
     SDL_GPUTexture* texture = nullptr;
-    bool owns_texture = false;
     SDL_GPUSampler* sampler = nullptr;
 };
 #endif
+
+/**
+ * One composited scene's environment on SDL_GPU. A scene that loads none has
+ * the one-texel stand-ins its materials' slots take.
+ */
+struct SdlSceneEnvironment {
+    /** The cube a compute texture owns, else `owned_cube`. */
+    std::shared_ptr<ComputeTextureAllocation> cube_gpu;
+    OwnedSdlTexture owned_cube;
+    SDL_GPUTexture* cube = nullptr;
+    OwnedSdlTexture brdf_lut;
+#if BBLITE_PINNED_BACKGROUNDS
+    SceneBackgrounds<GpuBackgroundArm> backgrounds;
+#endif
+};
 
 using SdlVariantPipelineKey = std::tuple<std::size_t, SDL_GPUSampleCount, SDL_GPUTextureFormat,
                                          SDL_GPUTextureFormat, SDL_GPUCompareOp>;
@@ -1360,9 +1376,7 @@ struct GpuState : SdlGpuDevice {
     SDL_GPUBuffer* empty_morph_weights = nullptr;
 #endif
     SDL_GPUSampler* depth_sampler = nullptr;
-    SDL_GPUTexture* environment = nullptr;
-    std::shared_ptr<ComputeTextureAllocation> environment_gpu;
-    SDL_GPUTexture* brdf_lut = nullptr;
+    SceneEnvironments<SdlSceneEnvironment> environments;
 #if BBLITE_RECT_AREA_LIGHTS
     // area-light-ltc.ts's per-device allocation: the LTC1 and LTC2 tables,
     // uploaded from Engine::area_light_ltc the first time an area-lit scene
@@ -1888,20 +1902,6 @@ struct GpuState : SdlGpuDevice {
     std::unique_ptr<GpuThinCullState, void (*)(GpuThinCullState*)> thin_cull{
         nullptr, &release_sdl_thin_cull_state};
 #endif
-#if BBLITE_PINNED_BACKGROUNDS
-    // The arms this run draws (`select_pinned_backgrounds`), one each.
-    pal::PinnedBackgroundDraws background_draws;
-    std::vector<GpuBackgroundArm> background_arms;
-
-    [[nodiscard]] const GpuBackgroundArm&
-    background_arm(upstream::PinnedBackgroundArmKind kind) const {
-        for (const GpuBackgroundArm& candidate : background_arms) {
-            if (candidate.arm->kind == kind)
-                return candidate;
-        }
-        throw std::runtime_error("A selected background arm was not built.");
-    }
-#endif
 };
 
 /** Pre-loads `.slots` sidecars for `variants` (in parallel when `BBLITE_WORKERS` is enabled). */
@@ -2205,7 +2205,7 @@ const GpuState::EsmBlur* esm_caster_params_for(const GpuState& state, const Engi
  * node alike -- wants the same answer, so the pairing is stated once here
  * rather than per family.
  */
-[[maybe_unused]] PinnedResource state_resource_for(const GpuState& state,
+[[maybe_unused]] PinnedResource state_resource_for(const GpuState& state, const Scene& scene,
                                                    upstream::MaterialTextureSource source);
 #endif
 
@@ -2584,7 +2584,7 @@ void ensure_standard_slots(GpuState& state, std::size_t variant);
  * resources outside the material slot table.
  */
 
-PinnedResource standard_resource_for(GpuState& state, const GpuMesh& mesh,
+PinnedResource standard_resource_for(GpuState& state, const Scene& scene, const GpuMesh& mesh,
                                      const MaterialRecord* material,
                                      const StandardRenderTextures& render_textures,
                                      const std::string& name, [[maybe_unused]] std::size_t variant,
@@ -2737,27 +2737,27 @@ SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState&
 SDL_GPUVertexElementFormat pinned_vertex_format(upstream::PinnedVertexFormat format);
 
 /**
- * Build every background arm the run draws: its pipeline over `base` (the
- * pass's formats, sample count and depth test) with the arm's own vertex
- * layouts, rasterizer, depth write and blend, and `arms`, the drawn arms with
- * the buffers the lowered builders filled (`pinned_background_arm_buffers`).
+ * Builds the background arms `scene` draws into its environment record, over
+ * `arms`, the drawn arms with the buffers the lowered builders filled
+ * (`pinned_background_arm_buffers`), and each arm's pipeline for `targets`.
  * The texture an arm samples is the one its factory binds: the ground's own
  * image, the DDS skybox's cube, the environment's specular cube for the .env
  * arm, and the image skybox's six faces.
  */
-void create_background_arms(GpuState& state, const EnvironmentState& environment,
+void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
+                            const EnvironmentState& environment,
                             std::vector<PinnedBackgroundArmBuffers> arms,
-                            const SDL_GPUGraphicsPipelineCreateInfo& base,
-                            const SDL_GPUColorTargetDescription& base_target);
+                            const std::vector<SdlPassTarget>& targets);
 
 /**
- * Draw one arm the way the pin's renderable does: its pipeline, the pass's
- * scene block and its own mesh block at the uniform slots each stage kept,
- * one buffer per vertex slot, the index buffer at the pin's width, and the
- * whole index range once.
+ * Draw one arm the way the pin's renderable does: its pipeline for `target`,
+ * the pass's scene block and its own mesh block at the uniform slots each
+ * stage kept, one buffer per vertex slot, the index buffer at the pin's width,
+ * and the whole index range once.
  */
-void draw_background_arm(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                         const GpuBackgroundArm& arm, const upstream::SceneUniforms& scene_block);
+void draw_background_arm(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
+                         SDL_GPURenderPass* pass, GpuBackgroundArm& arm,
+                         const SdlPassTarget& target, const upstream::SceneUniforms& scene_block);
 #endif
 
 void release_sized_texture(GpuState& state, SDL_GPUTexture*& texture, std::uint32_t& width,

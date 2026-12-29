@@ -297,7 +297,8 @@ export interface CompileManifest {
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
     /** True when `environment:ibl` is reached conditionally or in a multi-mode
-     *  program so scenes can draw both with and without an environment. */
+     *  program, or when one of several registered scenes loads no environment
+     *  generation knows, so scenes can draw both with and without one. */
     optionalEnvironment?: boolean;
     /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
     volumetricFogPrograms?: VolumetricFogProgramManifest[];
@@ -1767,6 +1768,8 @@ interface SceneTopologyState {
         readonly identity: LightIdentity;
         readonly kind: LightKind;
     }>;
+    /** An environment loader the program calls takes the scene. */
+    readonly loadsEnvironment?: true;
 }
 
 /** What generation knows of a material, a mesh, a light or a scene; written in place only through `writable()`. */

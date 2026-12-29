@@ -1940,16 +1940,16 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     // capture pairs against the browser's by size.
     FrameOptions every_background;
     every_background.background_flag = "1";
-    select_pinned_backgrounds(every_background, scene.environment)
-        .for_each([&](upstream::PinnedBackgroundArmKind kind) {
-            const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-            const std::vector<std::uint8_t> block =
-                upstream::pinned_background_buffers(arm, scene).mesh_block;
-            std::vector<float> floats(block.size() / sizeof(float));
-            std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
-            write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
-                              floats.data(), floats.size());
-        });
+    for (const upstream::PinnedBackgroundArmKind kind :
+         select_pinned_backgrounds(every_background, scene.environment)) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
+        const std::vector<std::uint8_t> block =
+            upstream::pinned_background_buffers(arm, scene).mesh_block;
+        std::vector<float> floats(block.size() / sizeof(float));
+        std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
+        write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
+                          floats.data(), floats.size());
+    }
 #endif
     json.end_array();
 
