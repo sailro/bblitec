@@ -16304,6 +16304,40 @@ test("refuses a geometry task's texture it was not asked for and its depth sampl
         /bbl::ir::box_engine\(bbl::geometry_task_depth_texture\(/,
     );
 });
+test("a slot naming the textures it takes compares a render target with them as it does a task's texture", () => {
+    const program = (depth: string) =>
+        geometryTaskProgram()
+            .replace("createBox,", "createBox, createSsaoTask,")
+            .replace(
+                "const geometry =",
+                'const shared = createRenderTarget({ lbl: "shared", dFormat: "depth32float", samples: 1, size: { width: 256, height: 256 } });\n    const geometry =',
+            )
+            .replace(
+                "addTask(scene, coc);",
+                `addTask(scene, coc);\n    addTask(scene, createSsaoTask({ depthTexture: ${depth}, camera, radius: 0.6 }, engine, scene));`,
+            );
+    const compile = (source: string) =>
+        compileIrSource(source, { fileName: "slot-sources.ts" });
+    assert.match(
+        compile(program("geometry.geometryDepthTexture")).cpp,
+        /create_ssao_task_0\(/,
+    );
+    assert.throws(
+        () => compile(program("shared")),
+        /createSsaoTask depthTexture accepts geometry-depth textures, received a render-target one\./,
+    );
+    // A render task's depth is either.
+    assert.match(
+        compile(
+            program("geometry.geometryDepthTexture").replace(
+                "depth: geometry.geometryDepthTexture,",
+                "depth: shared,",
+            ),
+        ).cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*\w+_shared/,
+    );
+});
+
 
 test("makes a host page's markup on the engine once it is created and presents into the page's canvas", () => {
     const page = (source: string) =>

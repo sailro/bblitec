@@ -40,7 +40,7 @@ import {
     effectWrapperRecord,
 } from "../compiler/intrinsics/effect.js";
 import {
-    checkTaskTextureSlot,
+    checkRenderTextureSlot,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import {
@@ -2478,8 +2478,8 @@ export function ssaoGeometryInput(
 }
 
 /**
- * A render-texture slot's value (`describe`): a render target, or a texture
- * a task publishes that the slot takes (`checkTaskTextureSlot`).
+ * A render-texture slot's value (`describe`): a render target or a texture
+ * a task publishes, of those the slot takes (`checkRenderTextureSlot`).
  */
 export function renderTextureSlot(
     state: ReachState,
@@ -2498,10 +2498,12 @@ export function renderTextureSlot(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
         );
-    if (texture)
-        checkTaskTextureSlot(texture.facts, describe, slot, (message) =>
-            refuse(value.node, message),
-        );
+    checkRenderTextureSlot(
+        texture?.facts ?? { renderTextureSource: "render-target" },
+        describe,
+        slot,
+        (message) => refuse(value.node, message),
+    );
 }
 
 /** A slot taking a render target (`describe`): a texture a task publishes is none. */

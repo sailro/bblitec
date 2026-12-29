@@ -14,25 +14,31 @@ export function renderTargetDimensionCpp(number: string): string {
     return `bbl::render_target_dimension(${number})`;
 }
 
-/** Which task textures a slot accepts (`checkTaskTextureSlot`). */
+/** Who owns the texture filling a slot: a task publishing it, or a render target of the program's own. */
+type RenderTextureSlotSource =
+    TaskTextureFacts["renderTextureSource"] | "render-target";
+
+/** Which textures a slot accepts (`checkRenderTextureSlot`). */
 export interface RenderTextureSlot {
     readonly sampling?: "color" | "any";
-    readonly sources?: readonly TaskTextureFacts["renderTextureSource"][];
+    readonly sources?: readonly RenderTextureSlotSource[];
 }
 
 /**
- * The one place a slot says which textures a task publishes may fill it.
+ * The one place a slot says which textures may fill it.
  *
  * Two axes decide, and both are compile-time constants: the ASPECT
  * (`sampling`) is what a bound view gives the shader, and the SOURCE
  * (`sources`) is who owns the texture -- a geometry task's MRT attachment,
- * its packed output, or its own depth.
+ * its packed output, its own depth, or a render target.
  * A slot naming its accepted set gets a refusal with a source location;
  * leaving it out lets a backend fail a binding at run time instead, which
  * is a PAL adjudicating what Babylon a slot accepts.
  */
-export function checkTaskTextureSlot(
-    texture: TaskTextureFacts,
+export function checkRenderTextureSlot(
+    texture: Pick<TaskTextureFacts, "isDepthTexture"> & {
+        readonly renderTextureSource: RenderTextureSlotSource;
+    },
     describe: string,
     slot: RenderTextureSlot,
     fail: (message: string) => never,

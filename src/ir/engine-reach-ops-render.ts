@@ -247,7 +247,6 @@ import {
     spelledTaskDescriptor,
     ssaoGeometryInput,
     storedTexture,
-    taskTexture,
     texture2DSettings,
     texturedSkybox,
     textureSlotWrite,
@@ -6648,14 +6647,6 @@ export function reachRenderOperation(
             const depth =
                 objectField(options, "depthTexture") ??
                 refuse(options.node, "createSsaoTask requires a depthTexture.");
-            if (
-                pinnedHandleKind(depth.type) === "render-target" &&
-                !taskTexture(state, depth)
-            )
-                refuse(
-                    depth.node,
-                    "createSsaoTask depthTexture as a scene render target is not lowered; pass a geometry renderer task's geometryDepthTexture.",
-                );
             renderTextureSlot(state, depth, "createSsaoTask depthTexture", {
                 sources: ["geometry-depth"],
             });
@@ -6868,7 +6859,7 @@ export function reachRenderOperation(
             const depth = options && objectField(options, "depth");
             if (depth)
                 renderTextureSlot(state, depth, "Render task depth", {
-                    sources: ["geometry-depth"],
+                    sources: ["geometry-depth", "render-target"],
                 });
             const resolve = options && objectField(options, "rst");
             if (resolve)
