@@ -544,10 +544,7 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
     if (!clouds.empty()) {
         const auto uniform_block = [&](std::uint64_t size, WGPUBindGroupLayout layout) {
             DawnSplatBlock block{create_dawn_splat_uniforms(state.device, size), {}};
-            WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-            entry.binding = 0;
-            entry.buffer = block.buffer;
-            entry.size = size;
+            const WGPUBindGroupEntry entry = dawn_buffer_entry(0, block.buffer, size);
             WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             descriptor.layout = layout;
             descriptor.entryCount = 1;

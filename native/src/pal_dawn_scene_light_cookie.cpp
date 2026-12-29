@@ -206,13 +206,8 @@ void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& 
             DawnGpuDevice{state.queue}.write_buffer(cookies.blit_params, offset, params.data(),
                                                     sizeof(params));
 
-            WGPUBindGroupEntry e0 = WGPU_BIND_GROUP_ENTRY_INIT;
-            e0.binding = 0;
-            e0.buffer = cookies.blit_params;
-            e0.offset = offset;
-            e0.size = sizeof(params);
             const std::array<WGPUBindGroupEntry, 3> entries{
-                e0,
+                dawn_buffer_entry(0, cookies.blit_params, sizeof(params), offset),
                 dawn_texture_view_entry(1, dawn_cookie_layer_view(state, layer)),
                 dawn_sampler_entry(2, lcs.blit_sampler),
             };
