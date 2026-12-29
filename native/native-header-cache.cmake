@@ -176,6 +176,8 @@ function(bblite_cached_headers output)
         string(APPEND identity "${header}:${digest}\n")
     endforeach()
     string(SHA256 key "${identity}")
+    # Ninja opens a header through the build folder: 260 characters at most on Windows.
+    string(SUBSTRING "${key}" 0 16 key)
     get_filename_component(cache_root "${BBLITE_NATIVE_CACHE_DIR}/headers" ABSOLUTE)
     set(directory "${cache_root}/${key}")
     file(MAKE_DIRECTORY "${cache_root}")

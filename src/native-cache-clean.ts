@@ -71,7 +71,7 @@ export function oldNativeCacheEntries(
             // Lock files stay: removing one can split CMake's lock identity.
             const managed =
                 family === "headers"
-                    ? entry.isDirectory() && /^[0-9a-f]{64}$/.test(entry.name)
+                    ? entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name)
                     : entry.isFile() &&
                       (family === "sources"
                           ? /-[0-9a-f]{16}\.[^.]+(?:\.partial)?$/.test(
