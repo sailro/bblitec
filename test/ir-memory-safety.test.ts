@@ -9,6 +9,7 @@ import {
     runGeneratedProgram,
     runHeaderFixture,
 } from "./native-fixture.js";
+import { nodeSettled } from "./language-construct-programs.js";
 
 test("IR memory safety fixture covers realm isolation, weak collections, weak engine, bounded shapes, slot recycling, coroutines and Value teardown", (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -84,6 +85,26 @@ console.log(b);
             "initial-value-longer-than-sso-buffer\nelement-zero-longer-than-sso-buffer\n",
         flags: [...OBSERVE_CONSOLE_FLAGS],
     });
+});
+
+test("a closure keeps its captures while a call it makes replaces what holds it, under AddressSanitizer", async (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    const fileName = resolve(
+        "test/fixtures/memory-programs/replaced-closures.ts",
+    );
+    const source = readFileSync(fileName, "utf8");
+    const { stdout, uncaught } = await nodeSettled(source);
+    assert.equal(uncaught, undefined);
+    runGeneratedProgram(
+        tools,
+        "ir-memory-safety/replaced-closures",
+        compileIrSource(source, { fileName }).cpp,
+        { flags: OBSERVE_CONSOLE_FLAGS, expectedOutput: stdout, asan: true },
+    );
 });
 
 test("a terminated realm unwinds its program without running finally blocks or closing iterators", (t) => {

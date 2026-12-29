@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { runCaptured } from "../src/tooling/logged-process.js";
 import {
+    ASAN_FLAGS,
+    asanRuntimeDirectory,
+    fixtureRunEnvironment,
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runNativeFixtureCompiler,
@@ -15,15 +17,6 @@ if (asan && !tools)
     throw new Error(
         "BBLITE_GC_ASAN requires the Windows clang-cl fixture compiler.",
     );
-const runtimeDirectory =
-    asan && tools
-        ? runCaptured(
-              tools.compiler,
-              ["--print-runtime-dir"],
-              "Find clang-cl's ASan runtime",
-          ).trim()
-        : undefined;
-
 for (const [name, fixture, expected] of [
     [
         "WeakMap traces values only through reachable keys and owners",
@@ -65,21 +58,15 @@ for (const [name, fixture, expected] of [
         mkdirSync(directory, { recursive: true });
         const executable = join(directory, "check.exe");
         runNativeFixtureCompiler(tools, [
-            ...(asan ? ["-fsanitize=address"] : []),
+            ...(asan ? ASAN_FLAGS : []),
             `/Fo${directory}\\`,
             `/Fe${executable}`,
             resolve("test", "fixtures", `${fixture}.cpp`),
         ]);
         assert.equal(
             runFixtureExecutable(executable, {
-                ...(runtimeDirectory && {
-                    env: {
-                        ...process.env,
-                        PATH:
-                            runtimeDirectory +
-                            delimiter +
-                            (process.env.PATH ?? ""),
-                    },
+                ...(asan && {
+                    env: fixtureRunEnvironment(asanRuntimeDirectory(tools)),
                 }),
                 timeoutMs: 10000,
             }).trim(),
