@@ -252,7 +252,7 @@ inline void preload_geometry_deformation_velocity(const Engine& engine, std::spa
             if (mesh.value >= engine.meshes.size())
                 return false;
             const MeshRecord& record = handle_at(engine.meshes, mesh);
-            return !record.thin_instances && !record.has_vat &&
+            return !record.thin_instances && !record.vat &&
                    (record.skeleton_attached || record.morph_targets_attached || record.scene_morph_targets);
         })) {
         geometry_deformation_velocity_loaded = true;

@@ -866,13 +866,16 @@ struct VatBake {
 /**
  * The playback handle `attachVat` returns.
  *
- * Upstream it is a closure bundle over the mesh's own `VatData`; here it
- * names that mesh, so `play`/`update`/`setInstances` are writers over the
- * one record rather than three captured lambdas.
+ * Upstream it is a closure bundle over the `VatData` it attached; here it
+ * holds that data, so `play`/`update`/`setInstances` are writers over the
+ * one object rather than three captured lambdas.
  */
+struct VatData;
 struct VatHandle {
-    /** The mesh `attachVat` baked; a kept handle refuses once a later mesh takes its slot. */
+    /** The mesh `attachVat` baked. */
     MeshHandle mesh{};
+    /** The playback state it attached, which clones of the mesh share. */
+    std::shared_ptr<VatData> vat;
 };
 
 /**
@@ -3967,12 +3970,12 @@ struct MeshRecord {
     MorphTargets morph_targets;
     bool has_vertex_alpha = false;
     /**
-     * `mesh.vat`. Set by `attachVat`, which also drops the live skeleton --
-     * so a record carrying this one deforms from the baked texture and its
-     * `bone_matrices` are no longer written or read.
+     * `mesh.vat`, one object with every clone of the mesh. Set by
+     * `attachVat`, which also drops the live skeleton -- so a record carrying
+     * this one deforms from the baked texture and its `bone_matrices` are no
+     * longer written or read.
      */
-    bool has_vat = false;
-    VatData vat;
+    std::shared_ptr<VatData> vat;
     /**
      * The front-face state of the geometry as stored by its factory/loader.
      * Runtime parent transforms XOR their live determinant against this

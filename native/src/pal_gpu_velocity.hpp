@@ -272,7 +272,7 @@ inline std::span<const float> velocity_pose(PinnedVelocityHistory::Renderable& r
  */
 inline void make_velocity_deformation(PinnedVelocityHistory::Renderable& renderable,
                                       const MeshRecord& record, std::span<const float> bones) {
-    if (!record.thin_instances && !record.has_vat &&
+    if (!record.thin_instances && !record.vat &&
         (!bones.empty() || !renderable.morph_weights.empty()))
         renderable.deformation =
             upstream::create_geometry_deformation_velocity(bones, renderable.morph_weights);

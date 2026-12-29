@@ -260,7 +260,7 @@ ${cameraRefresh}
             MeshRecord* found=current_mesh_record(engine,binding.mesh);
             if(!found||found->retired)return;
             auto& mesh=*found;
-${options.vat ? `            if(mesh.has_vat)return;` : ""}
+${options.vat ? `            if(mesh.vat)return;` : ""}
             publish_gltf_deformation(mesh,${nodeTransforms ? "" : "gltf_rooted_world(animation_runtime->nodes.at(binding.node).world),\n                "}binding.initial_joint_matrices,binding.skin<animation_runtime->skins.size(),binding.morph_default_weights);
         };
         animation_runtime->publish_pose=[animation_runtime=animation_runtime.get(),${nodeTransforms ? "" : "refresh_live_worlds,"}publish_mesh]() {
@@ -441,7 +441,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
 ${
     options.vat
         ? `        const auto skeleton_binding=[animation_runtime,&engine](MeshHandle mesh)->std::pair<GltfAnimationPoseSkeleton*,AnimatedMeshBinding*> {
-            if(${recordAt("engine.meshes", "mesh")}.has_vat)return {};
+            if(${recordAt("engine.meshes", "mesh")}.vat)return {};
             for(const auto& skeleton:animation_runtime->source_skeletons.entries)
                 for(const auto index:skeleton->meshes) {
                     auto& binding=animation_runtime->meshes.at(index);

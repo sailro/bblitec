@@ -8423,7 +8423,7 @@ test("a mesh's skeleton and vat are tested for presence, their other members ref
 `),
         { fileName: "attach-records.ts" },
     );
-    assert.match(cpp, /\.has_vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
+    assert.match(cpp, /\.vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
     buildIrNative(
         t,
         "ir-engine-native/attach-records",

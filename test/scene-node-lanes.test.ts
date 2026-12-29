@@ -124,12 +124,16 @@ const SCENE_NODE_FEATURES = [
 ] as const;
 
 /** Runs the scripts over the scene core a scene of these features generates. */
-function runScripts(name: string, statements: string): void {
+function runScripts(
+    name: string,
+    statements: string,
+    features: Parameters<typeof runSceneCoreFixture>[2] = [],
+): void {
     assert.match(
         runSceneCoreFixture(
             tools!,
             "scene-node-lanes-check",
-            SCENE_NODE_FEATURES,
+            [...SCENE_NODE_FEATURES, ...features],
             {
                 variant: name,
                 flags: ["/O2"],
@@ -350,6 +354,127 @@ test(
     std::string refusal;
     try { static_cast<void>(clone_scene_node(engine, body)); } catch (const std::runtime_error& error) { refusal = error.what(); }
     same_name(refusal, "Mesh \\"gone\\" cannot be cloned: it was disposed when it left its last scene.");`,
+        );
+    },
+);
+
+test(
+    "a clone reads the baked animation its source drives, as the pin's shared mesh.vat does",
+    { skip: !tools },
+    async () => {
+        const pin = await pinnedGraph();
+        const vat = await importPinnedModule<{
+            attachVat(
+                this: void,
+                engine: object,
+                mesh: Node,
+                baked: object,
+            ): { play(clip: string): void; update(seconds: number): void };
+            setVatTime(
+                this: void,
+                engine: object,
+                mesh: Node,
+                seconds: number,
+            ): void;
+        }>("vat/vat-baker.js");
+        // The pin's own settings buffers, written through a device that keeps their bytes.
+        const buffers = new Map<object, Uint8Array>();
+        const engine = {
+            _device: {
+                createBuffer: ({ size }: { size: number }): object => {
+                    const buffer = { destroy() {} };
+                    buffers.set(buffer, new Uint8Array(size));
+                    return buffer;
+                },
+                queue: {
+                    writeBuffer(
+                        buffer: object,
+                        at: number,
+                        data: ArrayBuffer | Float32Array,
+                        offset = 0,
+                        size = data.byteLength,
+                    ): void {
+                        const bytes =
+                            data instanceof ArrayBuffer
+                                ? new Uint8Array(data, offset, size)
+                                : new Uint8Array(
+                                      data.buffer,
+                                      data.byteOffset,
+                                      size,
+                                  );
+                        buffers.get(buffer)!.set(bytes, at);
+                    },
+                },
+            },
+        };
+        const source = Object.assign(
+            pin.mesh("source", 0, 0, 0, 0, 0, 0, 1, 1, 1),
+            {
+                skeleton: {
+                    _skinBuffers: {},
+                    boneTexture: { destroy() {} },
+                    jointsBuffer: { destroy() {} },
+                    weightsBuffer: { destroy() {} },
+                },
+            },
+        );
+        const usage = globalThis as { GPUBufferUsage?: object };
+        usage.GPUBufferUsage ??= { UNIFORM: 64, COPY_DST: 8 };
+        const handle = vat.attachVat(engine, source, {
+            boneCount: 1,
+            frameCount: 8,
+            clips: {
+                walk: { fromRow: 3, frameCount: 5, fps: 30 },
+                run: { fromRow: 1, frameCount: 2, fps: 24 },
+            },
+            _textureResource: {},
+        });
+        const clone = pin.cloneTransformNode(source) as Node & {
+            vat: { settingsBuffer: object };
+        };
+        const settings = (): string =>
+            Array.from(
+                new Float32Array(
+                    buffers.get(clone.vat.settingsBuffer)!.slice().buffer,
+                ),
+                floatLiteral,
+            ).join(", ");
+        const states: string[] = [settings()];
+        handle.play("run");
+        states.push(settings());
+        handle.update(0.25);
+        states.push(settings());
+        vat.setVatTime(engine, source, 2.5);
+        states.push(settings());
+        runScripts(
+            "shared-vat",
+            `    Engine engine;
+    VatBakeRecord bake;
+    bake.bone_count = 1;
+    bake.frame_count = 8;
+    bake.clips = {{"walk", 3, 5, 30}, {"run", 1, 2, 24}};
+    engine.vat_bakes.push_back(std::move(bake));
+    const MeshHandle source = std::get<MeshHandle>(make_mesh(engine));
+    handle_at(engine.meshes, source).geometry = store_geometry_record(engine, ModelGeometry{});
+    handle_at(engine.meshes, source).skinned = true;
+    const VatHandle handle = attach_vat(engine, source, VatBake{0}, js::Nullable<std::string>{std::string("walk")});
+    const MeshHandle clone = std::get<MeshHandle>(clone_scene_node(engine, source));
+    const auto settings = [&](std::array<float, 8> expected, const char* what) {
+        for (std::size_t lane = 0; lane < expected.size(); ++lane)
+            near(handle_at(engine.meshes, clone).vat->settings[lane], expected[lane], what);
+    };
+    settings({${states[0]!}}, "attached");
+    vat_play(engine, handle, "run", {}, {});
+    settings({${states[1]!}}, "played");
+    vat_update(engine, handle, 0.25);
+    settings({${states[2]!}}, "updated");
+    set_vat_time(engine, source, 2.5);
+    settings({${states[3]!}}, "timed");
+    handle_at(engine.meshes, source).retired = true;
+    handle_at(engine.meshes, source).vat.reset();
+    vat_play(engine, handle, "walk", {}, {});
+    near(handle_at(engine.meshes, clone).vat->settings[0], 3, "driven after its source is gone");`,
+            ["mesh:vat", "mesh:vat-time"],
         );
     },
 );

@@ -1261,7 +1261,7 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         // MSH_HAS_SKELETON for a baked mesh -- attachVat dropped the live
         // skeleton -- so this is a swap on the static row rather than an
         // OR beside it. Generation composed the swapped row.
-        if (record.has_vat) {
+        if (record.vat) {
             key.mesh_features &= ~static_cast<std::size_t>(upstream::pinned_msh_has_skeleton);
             key.mesh_features |= static_cast<std::size_t>(upstream::pinned_msh_vat);
         }
@@ -2075,7 +2075,7 @@ PickReadback decode_pick_readback(const std::uint8_t* staging, [[maybe_unused]] 
 int pick_mesh_projection(const Engine& engine, const MeshRecord& mesh) {
 #if BBLITE_VAT
     // The pin deliberately declines VAT before inspecting skeleton or morph.
-    if (mesh.has_vat)
+    if (mesh.vat)
         return -1;
 #endif
     const bool skeleton = mesh.skinned;
@@ -2101,12 +2101,12 @@ int pick_mesh_projection(const Engine& engine, const MeshRecord& mesh) {
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING && BBLITE_VAT_PICKING
 int pick_vat_projection(const MeshRecord& mesh, bool thin) {
-    if (!mesh.has_vat)
+    if (!mesh.vat)
         return -1;
     // A thin candidate reads its clip params from the published storage,
     // else from the instance texture; with neither the pin draws it affine.
-    const bool instance_storage = mesh.vat.instance_storage.has_value();
-    if (thin && !instance_storage && mesh.vat.instance_texels == 0)
+    const bool instance_storage = mesh.vat->instance_storage.has_value();
+    if (thin && !instance_storage && mesh.vat->instance_texels == 0)
         return -1;
     for (std::size_t index = 0; index < upstream::pick_vat_variants.size(); ++index) {
         const auto& variant = upstream::pick_vat_variants[index];

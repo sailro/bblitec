@@ -435,7 +435,7 @@ void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
             return {&candidate.uniforms, sizeof(candidate.uniforms)};
 #if BBLITE_VAT_PICKING
         if (candidate.vat >= 0 && name == "vat")
-            return {record.vat.settings.data(), record.vat.settings.size() * sizeof(float)};
+            return {record.vat->settings.data(), record.vat->settings.size() * sizeof(float)};
 #endif
         return {};
     };
@@ -475,9 +475,9 @@ void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
             return gpu.instances;
 #endif
 #if BBLITE_VAT_PICKING
-        if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat.instance_storage) {
+        if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat->instance_storage) {
             return bound_storage_buffer(engine, state.storage_buffers,
-                                        *record.vat.instance_storage);
+                                        *record.vat->instance_storage);
         }
 #endif
         return rule_buffer(name, slot);

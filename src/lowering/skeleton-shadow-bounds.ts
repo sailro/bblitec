@@ -476,7 +476,7 @@ inline const SkinnedBoneBounds& skinned_bone_bounds(
 inline void expand_skeleton_caster_bounds(
     const ModelGeometry& geometry, const MeshRecord& mesh, bool composed,
     std::array<float, 3>& bounds_min, std::array<float, 3>& bounds_max) {
-    if (mesh.bone_matrices.empty() || mesh.has_vat) return;
+    if (mesh.bone_matrices.empty() || mesh.vat) return;
     const SkinnedBoneBounds& cache = skinned_bone_bounds(geometry, mesh.bone_matrices.size());
     std::array<float, 24> composed_corners{};
     if (composed) {

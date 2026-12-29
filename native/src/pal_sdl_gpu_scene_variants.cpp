@@ -1332,8 +1332,8 @@ void draw_pinned_variant(
             return {pinned_material.data(), pinned_material.size(), material_cached};
 #if BBLITE_VAT
         case K::vat:
-            return {pinned_record.vat.settings.data(),
-                    pinned_record.vat.settings.size() * sizeof(float)};
+            return {pinned_record.vat->settings.data(),
+                    pinned_record.vat->settings.size() * sizeof(float)};
 #endif
         case K::gp:
             if (!geometry_params) {

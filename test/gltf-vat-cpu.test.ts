@@ -340,7 +340,7 @@ Json run(const Json& scenarios) {
         const auto mesh_index=scenario.value("clone",false)?1u:0u;
         auto& mesh=engine.meshes.at(mesh_index);mesh.name="target";
         mesh.skinned=!scenario.value("absent",false)&&!scenario.value("attached",false);
-        mesh.has_vat=scenario.value("attached",false);
+        if(scenario.value("attached",false))mesh.vat=std::make_shared<VatData>();
         std::array<std::vector<std::array<float,16>>,3> palettes;
         for(std::size_t resource=0;resource<palettes.size();++resource) {
             palettes[resource].resize(scenario.value("mismatched",false)?2u:1u);

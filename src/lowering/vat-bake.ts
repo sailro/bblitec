@@ -165,7 +165,7 @@ struct VatMeshView {
     [[nodiscard]] const MeshRecord& record() const { return handle_at(engine->meshes, mesh); }
     [[nodiscard]] js::Nullable<VatSkeletonView> skeleton() const {
         const MeshRecord& target = record();
-        if (!target.skinned || target.has_vat) return {};
+        if (!target.skinned || target.vat) return {};
         return VatSkeletonView{static_cast<double>(target.bone_matrices.size())};
     }
 };

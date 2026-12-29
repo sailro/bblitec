@@ -670,9 +670,9 @@ template <class Mesh, class Bake, class Settings, class Instances, class UploadI
 void sync_pinned_vat(Mesh& mesh, const MeshRecord& record, const Engine& engine, Bake&& upload_bake,
                      Settings&& upload_settings, [[maybe_unused]] Instances&& recreate_instances,
                      [[maybe_unused]] UploadInstances&& upload_instances) {
-    if (!record.has_vat || record.vat.bake >= engine.vat_bakes.size())
+    if (!record.vat || record.vat->bake >= engine.vat_bakes.size())
         return;
-    const auto& bake = engine.vat_bakes[record.vat.bake];
+    const auto& bake = engine.vat_bakes[record.vat->bake];
     if (bake.bone_count == 0 || bake.frame_count == 0)
         return;
     if (mesh.pinned_vat_bones != bake.bone_count || mesh.pinned_vat_frames != bake.frame_count) {
@@ -680,9 +680,9 @@ void sync_pinned_vat(Mesh& mesh, const MeshRecord& record, const Engine& engine,
         mesh.pinned_vat_bones = bake.bone_count;
         mesh.pinned_vat_frames = bake.frame_count;
     }
-    upload_settings(record.vat);
+    upload_settings(*record.vat);
 #if BBLITE_VAT_INSTANCES
-    const auto& vat = record.vat;
+    const auto& vat = *record.vat;
     if (vat.instance_texels == 0)
         return;
     if (mesh.pinned_vat_instance_texels != vat.instance_texels) {
