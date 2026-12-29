@@ -9,7 +9,6 @@ import {
 } from "./material-object-lowerer.js";
 import {
     gltfFeatureRegistry,
-    type GltfFeatureRegistry,
     gltfTriggerExtension,
     moduleStringConstants,
 } from "./feature-registry.js";
@@ -94,7 +93,10 @@ function extensionMembership(context: LoweringContext, module: string) {
 }
 
 /** Property builders and extension setters share one object/array lowering. */
-export function lowerGltfMaterialProperties(context: LoweringContext): {
+export function lowerGltfMaterialProperties(
+    context: LoweringContext,
+    registry = gltfFeatureRegistry(context),
+): {
     source: string;
     functions: readonly GltfMaterialFunction[];
     features: readonly {
@@ -102,7 +104,6 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         trigger: GltfMaterialFunction;
     }[];
     textureWrapTriggers: readonly GltfMaterialFunction[];
-    registry: GltfFeatureRegistry;
 } {
     const functions: GltfMaterialFunction[] = [];
     const add = (module: string, name: string, method = false) => {
@@ -229,7 +230,6 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         target.parameters = [...target.parameters, { name: "pointerContext" }];
         target.contextParameter = "pointerContext";
     }
-    const registry = gltfFeatureRegistry(context);
     const { module: registryModule, constants, rows } = registry;
     const features: {
         handler: GltfMaterialFunction;
@@ -409,7 +409,6 @@ export function lowerGltfMaterialProperties(context: LoweringContext): {
         functions: [...functions, ...setup.functions],
         features,
         textureWrapTriggers,
-        registry,
         source: `${lowerPbrSceneHookRegistry(context)}
 ${gltfMaterialValueRuntime}
 struct GltfPbrContext {

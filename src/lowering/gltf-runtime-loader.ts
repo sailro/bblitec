@@ -12,7 +12,11 @@ import { lowerComputeAabb, positionsView } from "./pinned-compute-aabb.js";
 import { lowerAccessorNormalizationCpp } from "./gltf/accessor-normalization.js";
 import { lowerGltfAccessorShape } from "./gltf/accessor-shape.js";
 import { lowerGltfFactorBake } from "./gltf/factor-bake.js";
-import { gltfTriggerExtension } from "./gltf/feature-registry.js";
+import {
+    gltfFeatureRegistry,
+    gltfTriggerExtension,
+    type GltfFeatureRegistry,
+} from "./gltf/feature-registry.js";
 import { lowerGltfHierarchy } from "./gltf/hierarchy.js";
 import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
 import { lowerGltfMaterialAssembly } from "./gltf/material-assembly.js";
@@ -96,13 +100,8 @@ const refusedPredicates: ReadonlyMap<
 /** The checks a document fails when it reaches a capability this loader lacks. */
 function lowerRuntimeGltfRefusals(
     context: LoweringContext,
-    {
-        features,
-        registry: { file, constants, rows },
-    }: Pick<
-        ReturnType<typeof lowerGltfMaterialProperties>,
-        "features" | "registry"
-    >,
+    features: ReturnType<typeof lowerGltfMaterialProperties>["features"],
+    { file, constants, rows }: GltfFeatureRegistry,
     options: GltfRuntimeLoaderOptions,
 ): string {
     const checks: string[] = [];
@@ -225,7 +224,8 @@ export function lowerGltfRuntimeLoader(
 ): LoweredSource {
     const parserFile = context.sourceFile("src/loader-gltf/gltf-parser.ts");
     const rootScaling = pinnedRootScaling(parserFile);
-    const materialProperties = lowerGltfMaterialProperties(context);
+    const registry = gltfFeatureRegistry(context);
+    const materialProperties = lowerGltfMaterialProperties(context, registry);
     const lowered: GltfDocumentLoweredSegments = {
         parserJson: lowerGltfParserJson(context),
         accessorNormalization: lowerAccessorNormalizationCpp(
@@ -311,7 +311,7 @@ ${gltfBitmapDecodeCpp}
 
 ${gltfMaterialStagingCpp(false)}
 
-${lowerRuntimeGltfRefusals(context, materialProperties, options)}
+${lowerRuntimeGltfRefusals(context, materialProperties.features, registry, options)}
 
 ${positionsView({
     name: "GltfPositionsView",
