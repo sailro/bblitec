@@ -5590,12 +5590,13 @@ template <typename T> std::vector<T> sorted_items(js::Array<T>& values) {
     std::size_t undefined = 0;
     const std::size_t size = values.size();
     for (std::size_t index = 0; index < size; ++index) {
-        if (values.slot(index) == js::Slot::element)
+        const js::Slot slot = values.slot(index);
+        if (slot == js::Slot::element)
             items.push_back(values[index]);
-        undefined += values.slot(index) == js::Slot::undefined ? 1u : 0u;
+        undefined += slot == js::Slot::undefined ? 1u : 0u;
     }
     values.clear();
-    values.append_range(js::Array<T>(items.begin(), items.end()));
+    values.insert(values.end(), items.begin(), items.end());
     if constexpr (std::default_initializable<T>) {
         values.grow_empty(items.size() + undefined, js::Slot::undefined);
         values.grow_empty(size);
@@ -8274,13 +8275,12 @@ void native_typed_set(js::TypedArray<T> target, const Value& given, double offse
 
 template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed);
 
-/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+namespace detail {
+/** `map` of the typed array `values`, which the callback receives as `source`. Its callers hold every argument. */
 template <typename T>
-[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T> values,
-                                                 const Value callback,
-                                                 const Value receiver = Value()) {
+[[nodiscard]] js::TypedArray<T> map_typed(const js::TypedArray<T>& values, const Value& source,
+                                          const Value& callback, const Value& receiver) {
     js::TypedArray<T> out(values.size());
-    const Value source = typed_value(values);
     for (std::size_t index = 0; index < values.size(); ++index) {
         const Value mapped = call(callback, receiver,
                                   Args{Value(static_cast<double>(values.load(index))),
@@ -8288,6 +8288,15 @@ template <typename T>
         js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
     }
     return out;
+}
+} // namespace detail
+
+/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T> values,
+                                                 const Value callback,
+                                                 const Value receiver = Value()) {
+    return detail::map_typed(values, typed_value(values), callback, receiver);
 }
 
 /** A native typed array's `values[index]` as a value: undefined out of range. */
@@ -8732,15 +8741,8 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
     const auto& reference = typed_object(typed);
     return std::visit(
         [&](const auto& values) {
-            using Element = typename std::decay_t<decltype(values)>::value_type;
-            js::TypedArray<Element> out(values.size());
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                const Value mapped = call(callback, receiver,
-                                          Args{Value(static_cast<double>(values.load(index))),
-                                               Value(static_cast<double>(index)), typed});
-                js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
-            }
-            return detail::make_typed_object(*reference->shape->owner(), std::move(out));
+            return detail::make_typed_object(*reference->shape->owner(),
+                                             detail::map_typed(values, typed, callback, receiver));
         },
         typed_numbers(typed, "map"));
 }
@@ -8892,11 +8894,7 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
         return -1.0;
     return std::visit(
         [&](const auto& values) {
-            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
-                 ++index)
-                if (static_cast<double>(values.load(index)) == *number)
-                    return static_cast<double>(index);
-            return -1.0;
+            return js::array_index_of(js::typed_array_numbers(values), *number, from);
         },
         typed_numbers(typed, "indexOf"));
 }
@@ -8909,13 +8907,7 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
         return false;
     return std::visit(
         [&](const auto& values) {
-            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
-                 ++index) {
-                const double element = static_cast<double>(values.load(index));
-                if (element == *number || (std::isnan(element) && std::isnan(*number)))
-                    return true;
-            }
-            return false;
+            return js::array_includes(js::typed_array_numbers(values), *number, from);
         },
         typed_numbers(typed, "includes"));
 }
@@ -10180,6 +10172,13 @@ template <typename Visit> void each_element(const ListView& values, Visit&& visi
 
 /** An array itself, or a copy without its holes where it has some; another value itself. */
 [[nodiscard]] inline Value without_holes(Value given) {
+    // An array of its own elements with none a hole is not copied to find that out.
+    if (const auto* own = given.get_if<Array<Value>>(); own && !own->retained_storage()->mirror) {
+        const auto& elements = own->elements();
+        if (std::none_of(elements.begin(), elements.end(),
+                         [](const Value& element) { return element.is<Hole>(); }))
+            return given;
+    }
     const auto values = ListView::of(given);
     if (!values)
         return given;
@@ -10262,10 +10261,8 @@ inline void array_for_each(const Value array, const Value callback) {
     array_for_each(array, detail::called_in(array, callback));
 }
 
-[[nodiscard]] inline double array_index_of(const Value& array, const Value& search) {
-    return js::array_index_of(detail::readable_array_of(array), search);
-}
-[[nodiscard]] inline double array_index_of(const Value& array, const Value& search, double from) {
+[[nodiscard]] inline double array_index_of(const Value& array, const Value& search,
+                                           double from = 0.0) {
     return js::array_index_of(detail::readable_array_of(array), search, from);
 }
 
@@ -13852,8 +13849,7 @@ inline Value typed_sort(const Value receiver, const Value compare_fn) {
                 js::typed_array_sort(typed);
                 return;
             }
-            const auto list = js::typed_array_number_list(typed);
-            std::vector<double> numbers(list.begin(), list.end());
+            auto numbers = js::typed_array_number_list(typed);
             js::merge_sort(numbers, [&](double left, double right) {
                 const std::array<Value, 2> packed{Value(left), Value(right)};
                 return to_number(call(compare_fn, Value(), packed)) < 0.0;

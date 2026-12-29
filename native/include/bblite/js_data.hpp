@@ -6200,40 +6200,10 @@ template <typename Values> inline Values typed_array_reverse(Values values) {
 // body's std::vector, a constant std::array, a typed array's numbers). The
 // needle takes the container's element type, so a literal argument converts
 // to it instead of deducing a second, conflicting type.
+// The search starts at the relative index `from`.
 template <typename Values>
-[[nodiscard]] inline double array_index_of(const Values& values,
-                                           const typename Values::value_type& value) {
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        if (values[index] == value && slot_holds(values, index)) {
-            return static_cast<double>(index);
-        }
-    }
-    return -1.0;
-}
-
-/** `includes`: SameValueZero, so a NaN needle finds a NaN element. */
-template <typename Values>
-[[nodiscard]] inline bool array_includes(const Values& values,
-                                         const typename Values::value_type& value) {
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        if (detail::same_value_zero(static_cast<typename Values::value_type>(values[index]),
-                                    value) &&
-            slot_holds(values, index))
-            return true;
-    }
-    return false;
-}
-
-template <typename Values, typename T>
-    requires std::is_enum_v<T>
-[[nodiscard]] inline double array_index_of(const Values& values, const Nullable<T>& value) {
-    return value ? array_index_of(values, *value) : -1.0;
-}
-
-/** `indexOf(value, fromIndex)`: the search starts at the relative index. */
-template <typename Values>
-[[nodiscard]] inline double array_index_of(const Values& values,
-                                           const typename Values::value_type& value, double from) {
+[[nodiscard]] inline double
+array_index_of(const Values& values, const typename Values::value_type& value, double from = 0.0) {
     for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
         if (values[index] == value && slot_holds(values, index))
             return static_cast<double>(index);
@@ -6241,10 +6211,10 @@ template <typename Values>
     return -1.0;
 }
 
-/** `includes(value, fromIndex)`: SameValueZero from the relative index. */
+/** `includes(value, fromIndex)`: SameValueZero, so a NaN needle finds a NaN element. */
 template <typename Values>
-[[nodiscard]] inline bool array_includes(const Values& values,
-                                         const typename Values::value_type& value, double from) {
+[[nodiscard]] inline bool
+array_includes(const Values& values, const typename Values::value_type& value, double from = 0.0) {
     for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
         if (detail::same_value_zero(static_cast<typename Values::value_type>(values[index]),
                                     value) &&
@@ -6257,7 +6227,7 @@ template <typename Values>
 template <typename Values, typename T>
     requires std::is_enum_v<T>
 [[nodiscard]] inline double array_index_of(const Values& values, const Nullable<T>& value,
-                                           double from) {
+                                           double from = 0.0) {
     return value ? array_index_of(values, *value, from) : -1.0;
 }
 
@@ -7473,8 +7443,12 @@ template <typename Values>
 
 /** The elements as an owned list of numbers: the list a comparator sort orders. */
 template <typename Values>
-[[nodiscard]] inline Array<double> typed_array_number_list(const Values& values) {
-    return array_from_iterable<double>(typed_array_numbers(values));
+[[nodiscard]] inline std::vector<double> typed_array_number_list(const Values& values) {
+    std::vector<double> numbers;
+    numbers.reserve(values.size());
+    for (const double number : typed_array_numbers(values))
+        numbers.push_back(number);
+    return numbers;
 }
 
 /** Writes back a list read from the same array, so every number converts exactly. */
