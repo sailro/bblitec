@@ -2582,7 +2582,11 @@ ${lowerThinInstanceSync(context)}
         );
         this.emitReached(
             "upstream/src/geospatial_controls.cpp",
-            () => lowerGeospatialControls(context),
+            () =>
+                lowerGeospatialControls(context, {
+                    controls: features.includes("camera:geospatial-controls"),
+                    fly: features.includes("camera:geospatial-fly"),
+                }),
             generated,
             "upstream/include/bblite/upstream/geospatial_controls.hpp",
         );

@@ -453,6 +453,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             " + src/camera/geospatial-movement.ts",
         consumers: CMAKE,
     },
+    "camera:geospatial-fly": {
+        provenance:
+            "src/camera/geospatial-camera-fly.ts#flyGeospatialCameraToAsync",
+        consumers: CMAKE,
+    },
     "camera:orthographic": {
         provenance: "src/camera/orthographic.ts",
         consumers: CMAKE,

@@ -17146,6 +17146,53 @@ attachGeospatialControls(createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z
     );
 });
 
+test("flies a geospatial camera, with its controls or alone", (t) => {
+    const program = (controls: boolean) =>
+        compileIrSource(
+            `import { ${controls ? "attachGeospatialControls, " : ""}createEngine, createGeospatialCamera, createSceneContext, flyGeospatialCameraToAsync, registerScene, startEngine } from "babylon-lite";
+import type { GeospatialCamera, SceneContext } from "babylon-lite";
+async function visit(camera: GeospatialCamera, scene: SceneContext, height: number): Promise<void> {
+    await flyGeospatialCameraToAsync(camera, scene, { yaw: 1, pitch: 0.4, radius: height, center: { x: height, y: 0, z: 0 }, durationMs: 500, centerHopScale: 0.2, ease: (g) => g * g });
+    await flyGeospatialCameraToAsync(camera, scene, { radius: 2 * height });
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const cam = createGeospatialCamera({ planetRadius: 6378137 });
+    scene.camera = cam;
+    ${controls ? "attachGeospatialControls(cam, canvas, scene);" : ""}
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+    await visit(cam, scene, 8000000 + Math.random());
+    console.log("landed");
+}
+void main().catch(console.error);
+`,
+            { fileName: "geospatial-flight.ts" },
+        );
+    for (const controls of [false, true]) {
+        const { cpp, manifest } = program(controls);
+        assert.equal(
+            cpp.match(/bbl::fly_geospatial_camera_to_async\(/g)?.length,
+            2,
+        );
+        assert.ok(manifest.features.includes("camera:geospatial-fly"));
+        assert.equal(
+            manifest.features.includes("camera:geospatial-controls"),
+            controls,
+        );
+        buildIrNative(
+            t,
+            `ir-engine-native/geospatial-flight-${controls ? "controls" : "alone"}`,
+            cpp,
+            manifest.features,
+            { flags: HEADLESS_REALM_FLAGS },
+        );
+    }
+});
+
 test("binds the run-time props of each arm of a split creation", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";

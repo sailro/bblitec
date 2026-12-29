@@ -8220,6 +8220,56 @@ export const ENGINE_OPERATIONS = operations({
         detach: true,
         synchronous: true,
     },
+    /**
+     * Its camera a geospatial one, which the engine reach checks: the promise
+     * of the flight's end, the target's record copied where it starts.
+     */
+    flyGeospatialCameraToAsync: {
+        features: ["camera:geospatial-fly"],
+        parameters: [
+            handle("camera"),
+            handle("scene"),
+            {
+                kind: "typed-bag",
+                struct: "bbl::GeospatialFlyOptions",
+                nonNull: true,
+                fields: [
+                    { ts: "yaw", cpp: "yaw", kind: "number" },
+                    { ts: "pitch", cpp: "pitch", kind: "number" },
+                    { ts: "radius", cpp: "radius", kind: "number" },
+                    {
+                        ts: "center",
+                        cpp: "center",
+                        kind: {
+                            kind: "custom",
+                            assign: (value, target) =>
+                                `${target} = bbl::js::make_gc_shared<bbl::Vec3d>(bbl::ir::vec3_point<bbl::Vec3d>(${value}));`,
+                        },
+                    },
+                    { ts: "durationMs", cpp: "duration_ms", kind: "number" },
+                    {
+                        ts: "centerHopScale",
+                        cpp: "center_hop_scale",
+                        kind: "number",
+                    },
+                    {
+                        ts: "ease",
+                        cpp: "ease",
+                        kind: {
+                            kind: "custom",
+                            assign: (value, target) =>
+                                `${target} = bbl::ir::easing_callback(${value});`,
+                        },
+                    },
+                ],
+            },
+        ],
+        required: 3,
+        spell: (engine, [camera, scene, options]) =>
+            `bbl::ir::promise_void(bbl::fly_geospatial_camera_to_async(${engine}, ${camera}, ${scene}, ${options}))`,
+        value: true,
+        synchronous: false,
+    },
     createGpuPicker: {
         features: [GPU_PICKING.feature],
         parameters: [handle("scene")],

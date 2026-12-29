@@ -1311,11 +1311,16 @@ export function reachRenderOperation(
             return camera;
         }
         case "setGeospatialOrientation":
-        case "attachGeospatialControls": {
+        case "attachGeospatialControls":
+        case "flyGeospatialCameraToAsync": {
+            // The camera the reach follows, else one its type names.
             const [camera] = args;
+            const typed = argument(call, 0)?.type;
             if (
-                camera?.kind !== "camera" ||
-                camera.factory !== "createGeospatialCamera"
+                camera
+                    ? camera.kind !== "camera" ||
+                      camera.factory !== "createGeospatialCamera"
+                    : !typed || !isPinnedType(typed, ["GeospatialCamera"])
             )
                 return refuse(
                     call.node,

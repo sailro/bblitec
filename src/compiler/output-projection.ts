@@ -86,6 +86,7 @@ export const featureSources: Record<Feature, string[]> = {
     "camera:configurable-free": [],
     "camera:geospatial": [],
     "camera:geospatial-controls": [],
+    "camera:geospatial-fly": [],
     "camera:orthographic": [],
     "camera:world-matrix-version": [],
     "camera:view-projection": [],
@@ -600,6 +601,7 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
         "math:mat4-create",
         "picking:ray",
     ],
+    "camera:geospatial-fly": ["camera:geospatial"],
     "mesh:update-geometry": ["mesh:resize-geometry"],
     "compute:task-execution": [
         "compute:task",
@@ -910,7 +912,8 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     // recompute both reach live in their own generated translation unit.
     const cameraGeospatialInclude = features.includes("camera:geospatial")
         ? "#include <bblite/upstream/camera_geospatial.hpp>\n" +
-          (features.includes("camera:geospatial-controls")
+          (features.includes("camera:geospatial-controls") ||
+          features.includes("camera:geospatial-fly")
               ? "#include <bblite/upstream/geospatial_controls.hpp>\n"
               : "")
         : "";

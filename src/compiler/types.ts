@@ -1887,6 +1887,7 @@ export type Feature =
     | "camera:configurable-free"
     | "camera:geospatial"
     | "camera:geospatial-controls"
+    | "camera:geospatial-fly"
     | "camera:orthographic"
     | "camera:world-matrix-version"
     | "camera:view-projection"

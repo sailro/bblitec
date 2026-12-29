@@ -1,7 +1,8 @@
 /**
  * `attachGeospatialControls`, lowered whole from
- * `src/camera/geospatial-camera-controls.ts` with the fly-to its double click
- * starts and the pure movement and zoom helpers it calls.
+ * `src/camera/geospatial-camera-controls.ts` with the pure movement and zoom
+ * helpers it calls, and `flyGeospatialCameraToAsync`, which its double click
+ * starts and a program may call.
  *
  * The camera is its native record, the vectors the pin shares by identity
  * the record's own `Vec3d`s, and the pin's listener table the runtime's DOM
@@ -322,13 +323,55 @@ const ADAPTERS: ReadonlyMap<string, CallAdapter> = new Map<string, CallAdapter>(
     ],
 );
 
-/** The options the application passes, a record of the header. */
-const OPTIONS = "GeospatialControlOptions";
+/** A function the application calls. */
+interface Entry {
+    readonly module: string;
+    readonly symbol: string;
+    /** Its options, a record of the header. */
+    readonly options: string;
+    readonly signature: string;
+    readonly body: string;
+    /** The generated headers its whole module reads. */
+    readonly includes: readonly string[];
+}
 
+const ATTACH: Entry = {
+    module: CONTROLS,
+    symbol: "attachGeospatialControls",
+    options: "GeospatialControlOptions",
+    signature: `js::Callback<void()> attach_geospatial_controls(
+    Engine& engine, CameraHandle camera, DomEventTargetValue canvas, const Scene& scene,
+    js::Nullable<GeospatialControlOptions> options)`,
+    body: `    const ${GLUE}::AttachingDocument document(dom_target_owner(canvas));
+    return attach_geospatial_controls(${GLUE}::Camera{&engine, camera}, std::move(canvas),
+                                      ${GLUE}::Scene{scene.state}, std::move(options));`,
+    includes: [
+        "bblite/upstream/picking_ray.hpp",
+        "bblite/upstream/pinned_mat4_create.hpp",
+        "bblite/upstream/renderer_plan.hpp",
+    ],
+};
+
+const FLY_TO: Entry = {
+    module: FLY,
+    symbol: "flyGeospatialCameraToAsync",
+    options: "GeospatialFlyOptions",
+    signature: `js::Promise<js::PromiseVoid> fly_geospatial_camera_to_async(
+    Engine& engine, CameraHandle camera, const Scene& scene, GeospatialFlyOptions options)`,
+    body: `    return fly_geospatial_camera_to_async(${GLUE}::Camera{&engine, camera},
+                                          ${GLUE}::Scene{scene.state}, std::move(options));`,
+    includes: [],
+};
+
+/** The geospatial camera functions the application reaches. */
 export function lowerGeospatialControls(
     context: LoweringContext,
+    reached: { readonly controls: boolean; readonly fly: boolean },
 ): LoweredSource {
-    const symbolName = "attachGeospatialControls";
+    const entries = [
+        ...(reached.controls ? [ATTACH] : []),
+        ...(reached.fly ? [FLY_TO] : []),
+    ];
     const model = new PinnedRecordModel(
         context,
         context.store.program.modules([...MODULES]),
@@ -345,42 +388,56 @@ export function lowerGeospatialControls(
                     },
                 ],
             ]),
-            exported: new Set([`${CONTROLS}#${symbolName}`]),
+            exported: new Set(
+                entries.map(({ module, symbol }) => `${module}#${symbol}`),
+            ),
         },
     );
-    const { declarations, definitions } = model.lower([
-        model.functionDeclaration(CONTROLS, symbolName),
-    ]);
+    const { declarations, definitions } = model.lower(
+        entries.map(({ module, symbol }) =>
+            model.functionDeclaration(module, symbol),
+        ),
+    );
+    const published = entries.map(({ options }) => options);
     const records = [
-        "PickResult",
-        "GeospatialFlyOptions",
+        ...(reached.controls ? ["PickResult", FLY_TO.options] : []),
         ...model.literalRecords(),
     ].filter(
         (name, index, names) =>
-            names.indexOf(name) === index && !model.record(name).spec.native,
+            names.indexOf(name) === index &&
+            !published.includes(name) &&
+            !model.record(name).spec.native,
     );
-    const attach = `js::Callback<void()> attach_geospatial_controls(
-    Engine& engine, CameraHandle camera, DomEventTargetValue canvas, const Scene& scene,
-    js::Nullable<GeospatialControlOptions> options)`;
+    const symbolName = entries.map(({ symbol }) => symbol).join(",");
     return {
-        modulePath: CONTROLS,
+        modulePath: entries[0]!.module,
         symbolName,
         header: pinnedHeader(
-            ["<bblite/js_data.hpp>", "<bblite/runtime.hpp>"],
-            `${model.structs([OPTIONS])}
-// ${context.provenance(CONTROLS, symbolName)}
-${attach};`,
+            [
+                "<bblite/js_data.hpp>",
+                ...(reached.fly ? ["<bblite/js_promise.hpp>"] : []),
+                "<bblite/runtime.hpp>",
+            ],
+            `${model.structs(published)}
+${entries
+    .map(
+        ({
+            module,
+            symbol,
+            signature,
+        }) => `// ${context.provenance(module, symbol)}
+${signature};`,
+    )
+    .join("\n")}`,
             { namespace: "bbl" },
         ),
-        source: `// ${context.provenance(CONTROLS, symbolName, `${FLY}#flyGeospatialCameraToAsync`)}
+        source: `// ${context.provenance(CONTROLS, ATTACH.symbol, `${FLY}#${FLY_TO.symbol}`)}
 #include <bblite/upstream/geospatial_controls.hpp>
 ${[
     "bblite/geospatial_controls.hpp",
     "bblite/pinned_records.hpp",
     "bblite/upstream/camera_geospatial.hpp",
-    "bblite/upstream/picking_ray.hpp",
-    "bblite/upstream/pinned_mat4_create.hpp",
-    "bblite/upstream/renderer_plan.hpp",
+    ...entries.flatMap(({ includes }) => includes),
     ...model.includes,
 ]
     .map((header) => `#include <${header}>`)
@@ -396,12 +453,14 @@ ${declarations}
 ${definitions}
 } // namespace
 
-${attach} {
-    const ${GLUE}::AttachingDocument document(dom_target_owner(canvas));
-    return attach_geospatial_controls(${GLUE}::Camera{&engine, camera}, std::move(canvas),
-                                      ${GLUE}::Scene{scene.state}, std::move(options));
+${entries
+    .map(
+        ({ signature, body }) => `${signature} {
+${body}
 }
-
+`,
+    )
+    .join("\n")}
 } // namespace bbl
 `,
     };
