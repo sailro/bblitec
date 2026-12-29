@@ -3521,6 +3521,11 @@ export function reachRenderOperation(
                     u.name,
                     u.lifted,
                 ]);
+                reachFeature(
+                    state,
+                    "material:shader-uniform-creation-lanes",
+                    call.node,
+                );
                 const postCreate = (
                     engine: string,
                     target: string,
@@ -3534,11 +3539,6 @@ export function reachRenderOperation(
                     const entries = uniforms?.elements?.();
                     const spreadBindings = new Map<number, string>();
                     const spreadDecls: string[] = [];
-                reachFeature(
-                    state,
-                    "material:shader-uniform-creation-lanes",
-                    call.node,
-                );
                     const writes = runtimeDefaults.map((uniform) => {
                         if (uniform.spreadIndex !== undefined) {
                             let spreadVar = spreadBindings.get(uniform.index);
