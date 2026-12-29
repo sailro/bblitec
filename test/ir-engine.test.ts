@@ -12057,7 +12057,7 @@ main().catch(console.error);
         // The chosen array bound once, read channel by channel.
         /const auto (pbr_props_\d+_baseColorFactor_value) = \[&\]\(const bbl::js::Array<double>& t\d+\) \{[^}]+\}\(\(l\d+_tinted \? bbl::js::Array<double>\{[^}]+\} : bbl::js::Array<double>\{[^}]+\}\)\); const double pbr_props_\d+_baseColorFactor_0 = \1\[0\];/,
         // A metallic factor the run chooses, bound from its field.
-        /const double (pbr_props_\d+_metallicFactor) = [^;]*;[^\n]*static_cast<float>\(\1\)/,
+        /const double (pbr_props_\d+_metallicFactor) = [^;]*;[^\n]*\.metallic_factor = \1,/,
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("light:hierarchy"));
