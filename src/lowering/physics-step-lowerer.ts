@@ -85,8 +85,7 @@ export function consoleWarnCpp(
 
 /**
  * `submitPrestep` and `settleAnimatedPrestep`: a node pose submitted as a
- * teleport or as an ACTION target. The PAL's setters report no failure, so
- * the solver's own rejection is the pose check in front of them.
+ * teleport or as an ACTION target.
  */
 export function lowerPhysicsPrestepSubmission(
     context: LoweringContext,
@@ -149,7 +148,7 @@ export function lowerPhysicsPrestepSubmission(
             ([handle, pose]) =>
                 `pal::physics_body_set_target_transform(${handle}, ${pose})`,
         ],
-        ["nativeSucceeded", ([, submitted]) => `(${submitted}, true)`],
+        ["nativeSucceeded", ([, submitted]) => submitted!],
         ["warned.has", () => "body.action_rejected_warned"],
     ]);
     const lower = (symbol: string): string => {

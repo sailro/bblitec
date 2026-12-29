@@ -1152,7 +1152,8 @@ PhysicsWorldHandle physics_world_create() {
 }
 
 void physics_world_set_gravity(PhysicsWorldHandle world, std::array<double, 3> gravity) {
-    world_at(world).world->setGravity(to_bt(gravity));
+    if (native_accepts(gravity))
+        world_at(world).world->setGravity(to_bt(gravity));
 }
 
 #if BBLITE_HAS_PHYSICS_FLOATING_ORIGIN

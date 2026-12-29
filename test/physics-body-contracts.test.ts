@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import test from "node:test";
 import { jsonArray, jsonNumbers, jsonObject } from "./json.js";
-import type { HP_BodyId, Vector3 } from "@babylonjs/havok";
+import type {
+    HP_BodyId,
+    MassProperties,
+    QTransform,
+    Vector3,
+} from "@babylonjs/havok";
 import {
     optionalNativeFixtureTools,
     runBulletFixture,
@@ -10,6 +15,73 @@ import {
 import { loadPinnedHavok } from "./pinned-havok.js";
 
 const tools = optionalNativeFixtureTools();
+
+/** What the solver answers, and the body keeps, through writes it refuses. */
+function havokRefusedWrites(
+    hp: Awaited<ReturnType<typeof loadPinnedHavok>>,
+): number[] {
+    const body = hp.HP_Body_Create()[1];
+    const shape = hp.HP_Shape_CreateSphere([0, 0, 0], 0.5)[1];
+    const accepted = (result: unknown): number =>
+        Number(result === hp.Result.RESULT_OK);
+    const pose = (): number[] => hp.HP_Body_GetQTransform(body)[1].flat();
+    try {
+        hp.HP_Body_SetShape(body, shape);
+        hp.HP_Body_SetMotionType(body, hp.MotionType.DYNAMIC);
+        const mass: MassProperties = [[0, 0, 0], 1, [1, 1, 1], [0, 0, 0, 1]];
+        hp.HP_Body_SetMassProperties(body, mass);
+        hp.HP_Body_SetQTransform(body, [
+            [1, 2, 3],
+            [0, 0, 0, 1],
+        ]);
+        hp.HP_Body_SetLinearVelocity(body, [4, 5, 6]);
+        hp.HP_Body_SetAngularVelocity(body, [1, 2, 3]);
+        const values: number[] = [];
+        for (const refused of [
+            [
+                [NaN, 0, 0],
+                [0, 0, 0, 1],
+            ],
+            [
+                [1e39, 0, 0],
+                [0, 0, 0, 1],
+            ],
+            [
+                [0, 0, 0],
+                [0, NaN, 0, 1],
+            ],
+        ] satisfies QTransform[])
+            values.push(
+                accepted(hp.HP_Body_SetQTransform(body, refused)),
+                accepted(hp.HP_Body_SetTargetQTransform(body, refused)),
+                ...pose(),
+            );
+        hp.HP_Body_SetLinearVelocity(body, [NaN, 0, 0]);
+        hp.HP_Body_SetAngularVelocity(body, [0, 1e39, 0]);
+        hp.HP_Body_ApplyImpulse(body, [0, 0, 0], [NaN, 0, 0]);
+        hp.HP_Body_ApplyImpulse(body, [NaN, 0, 0], [1, 0, 0]);
+        hp.HP_Body_SetMassProperties(body, [mass[0], NaN, mass[2], mass[3]]);
+        values.push(
+            ...hp.HP_Body_GetLinearVelocity(body)[1],
+            ...hp.HP_Body_GetAngularVelocity(body)[1],
+            hp.HP_Body_GetMassProperties(body)[1][1],
+        );
+        for (const w of [0, 0.9, 0.9994, 1.0006, 0.9996])
+            values.push(
+                accepted(
+                    hp.HP_Body_SetQTransform(body, [
+                        [7, 8, 9],
+                        [0, 0, 0, w],
+                    ]),
+                ),
+                ...hp.HP_Body_GetQTransform(body)[1][0],
+            );
+        return [...values, 0];
+    } finally {
+        hp.HP_Body_Release(body);
+        hp.HP_Shape_Release(shape);
+    }
+}
 
 test(
     "Bullet preserves Havok speed limits and damping, convex mass frames, filters and contact activation",
@@ -34,6 +106,11 @@ test(
             hullBounds: jsonArray(captured.hullBounds).map(jsonNumbers),
         };
         const hp = await loadPinnedHavok();
+        assert.deepEqual(
+            jsonNumbers(captured.refused),
+            havokRefusedWrites(hp),
+            "writes with a lane that is not finite as float32",
+        );
         const boxes = [
             [0.02, 0.04, 0.06],
             [0.04, 0.06, 0.08],

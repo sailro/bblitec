@@ -143,7 +143,7 @@ void check_pinned_transforms() {
     }
     // A write-back allocates its view of the matrices and nothing per instance.
     const auto before = allocation_count;
-    assert(u::thin_from(fixture.world(), body));
+    assert(u::thin_sync(fixture.world(), body));
     assert(allocation_count <= before + 1);
     check_matrices(fixture.matrices, pinned_thin::synced);
     const auto target = pose_at(pinned_thin::teleport, 0);

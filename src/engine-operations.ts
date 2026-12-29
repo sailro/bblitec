@@ -8420,7 +8420,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * Its handler takes each `PhysicsTriggerInfo` (`PHYSICS_EVENT_INFO`);
-     * the disposer the pin returns is not reached.
+     * its result is the pin's disposer.
      */
     onPhysicsTrigger: {
         features: ["physics:trigger"],
@@ -8438,7 +8438,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spellNoEngine: ([world, callback]) =>
-            `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
+            detachFunctionCpp(
+                `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     onPhysicsAfterStep: {

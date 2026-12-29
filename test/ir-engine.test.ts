@@ -8800,9 +8800,10 @@ async function main(): Promise<void> {
     onPhysicsCollision(world, (info) => {
         console.log(info.type, info.impulse);
     });
-    onPhysicsTrigger(world, (info) => {
+    const detach = onPhysicsTrigger(world, (info) => {
         if (info.type === "ENTERED") console.log("entered");
     });
+    canvas.addEventListener("click", () => detach());
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -8817,7 +8818,7 @@ main().catch(console.error);
     // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsTriggerInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type"\}\); return shape; \}\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+        /bbl::ir::callback_value\(bbl::upstream::on_physics_trigger\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsTriggerInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type"\}\); return shape; \}\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
     );
     assert.ok(manifest.features.includes("physics:trigger"));
 });

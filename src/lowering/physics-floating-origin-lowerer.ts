@@ -176,7 +176,10 @@ export function floatingOriginStructs(context: LoweringContext): string {
  * member read goes through `physics_region`, which refuses a missing region
  * the way the pin's own read of `undefined.origin` throws.
  */
-function regionMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
+export function regionMembers(
+    pinned: string,
+    cpp: string,
+): [string, PinnedBinding][] {
     const record = `physics_region(${cpp})`;
     return [
         [pinned, { cpp, type: "opaque", absentCpp: `${cpp} == nullptr` }],
@@ -812,7 +815,10 @@ function declaration(
         ts.isCallExpression(initializer) &&
         solverCall(initializer)?.name === "HP_Body_SetQTransform"
     ) {
-        return [`${indent}${lowerer.expression(initializer)};`];
+        bind([[name, { cpp: name, type: "bool" }]]);
+        return [
+            `${indent}const bool ${name} = ${lowerer.expression(initializer)};`,
+        ];
     }
     // `const linVel = linearVelocity ?? hknp.HP_Body_GetLinearVelocity(handle)[1];`
     if (
@@ -1315,14 +1321,8 @@ export function floatingOriginFunctionsCpp(
                 },
             ],
             {
-                type: "void",
-                value: (lowerer, expression) => {
-                    if (!expression) return "";
-                    const returned = context.unwrapExpression(expression);
-                    return sameSource(returned, "result")
-                        ? ""
-                        : lowerer.expression(returned);
-                },
+                type: "bool",
+                value: (lowerer, expression) => lowerer.expression(expression!),
             },
             "*world.engine",
             {

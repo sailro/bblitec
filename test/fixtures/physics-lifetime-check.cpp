@@ -28,7 +28,7 @@ int main() {
             native_world = world->handle.ownership;
             auto capture = std::make_shared<int>(0);
             callback_capture = capture;
-            on_physics_after_step(retained_world, [capture](float) { ++*capture; });
+            on_physics_after_step(retained_world, [capture](double) { ++*capture; });
             retained_scene.before_render.front()(20);
             assert(*capture == 1);
             enable_havok_floating_origin(retained_world, 100);

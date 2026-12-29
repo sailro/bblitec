@@ -1,9 +1,8 @@
 import ts from "typescript";
-import { sameSource, sameSyntax } from "../compiler/syntax.js";
+import { sameSource } from "../compiler/syntax.js";
 import { recordAt } from "../compiler/record-access.js";
 import { stringLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
-import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     bodyMembers,
     physicsTypeBindings,
@@ -14,19 +13,13 @@ import type {
     PinnedCallSpelling,
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
+import {
+    erased,
+    lowerPinnedArms,
+    type StatementArm,
+} from "./pinned-statement-arms.js";
 
 const modulePath = "src/physics/havok-thin-instances.ts";
-
-/** Pinned statements the platform answers, each with the C++ it emits. */
-type StatementArms = readonly (readonly [
-    pinned: string,
-    emit: (
-        lowerer: PinnedNumericLowerer,
-        statement: ts.Statement,
-    ) => readonly string[],
-])[];
-
-const none = (): readonly string[] => [];
 
 /**
  * The thin-instance pose transaction: `prepareCarrier`, `prepareInstancePoses`,
@@ -36,8 +29,7 @@ const none = (): readonly string[] => [];
  * The adapter is storage. `ThinPhysicsState` holds the pin's state and scratch
  * tuples; the carrier matrix stands for its own version and is always float32;
  * `ThinPoseSource` names which of the three arrays `source` is; an absent
- * `PoseRejection` is zero. The PAL's setters report no status, so
- * `nativeSucceeded` over one is true.
+ * `PoseRejection` is zero; the PAL's setters answer `nativeSucceeded`.
  */
 export function lowerPhysicsThinPoses(
     context: LoweringContext,
@@ -100,58 +92,19 @@ export function lowerPhysicsThinPoses(
     const lower = (
         body: ts.Block,
         ports: readonly (readonly [string, PinnedBinding])[],
-        arms: StatementArms,
+        arms: readonly StatementArm[],
         hooks: {
             readonly calls?: readonly (readonly [string, PinnedCallSpelling])[];
             readonly expressions?: Readonly<Record<string, string>>;
             readonly returns?: Readonly<Record<string, string>>;
         } = {},
-    ): string => {
-        const expected = arms.map(
-            ([pinned]) =>
-                ts.createSourceFile(
-                    "thin-pose-statement.ts",
-                    pinned,
-                    ts.ScriptTarget.Latest,
-                    true,
-                ).statements[0]!,
-        );
-        const reached = new Set<number>();
-        const spelled = (
-            table: Readonly<Record<string, string>> | undefined,
-            expression: ts.Expression,
-        ): string | undefined =>
-            Object.entries(table ?? {}).find(([pinned]) =>
-                context.expressionMatchesShape(expression, pinned),
-            )?.[1];
-        const lowered = lowerPinnedBody(file, body.statements, {
-            bindings: new Map([...sharedPorts, ...ports]),
-            calls: new Map([...areaCalls, ...(hooks.calls ?? [])]),
-            expression: (expression) => spelled(hooks.expressions, expression),
-            returnValue: (expression, lowerer) =>
-                expression === undefined
-                    ? ""
-                    : (spelled(hooks.returns, expression) ??
-                      lowerer.expression(expression)),
-            statement: (statement, lowerer, indent) => {
-                const arm = expected.findIndex((shape) =>
-                    sameSyntax(statement, shape),
-                );
-                if (arm < 0) return undefined;
-                reached.add(arm);
-                return arms[arm]![1](lowerer, statement).map(
-                    (line) => indent + line,
-                );
-            },
+    ): string =>
+        lowerPinnedArms(context, body, body.statements, {
+            ...hooks,
+            bindings: [...sharedPorts, ...ports],
+            calls: [...areaCalls, ...(hooks.calls ?? [])],
+            arms,
         });
-        for (const [index, [pinned]] of arms.entries())
-            if (!reached.has(index))
-                context.contractError(
-                    body,
-                    `Expected the thin-instance pose statement '${pinned}'.`,
-                );
-        return lowered;
-    };
     const bodyOf = (name: string): ts.Block =>
         context.functionDeclaration(modulePath, name).declaration.body!;
     /** The loop index an adapted statement reads, in the emitted loop's spelling. */
@@ -170,7 +123,7 @@ export function lowerPhysicsThinPoses(
     };
     const rejectIfAccepted = (
         name: "INVALID_PREFLIGHT" | "NATIVE_REJECTION",
-    ): StatementArms[number] => [
+    ): StatementArm => [
         `rejection ??= ${name};`,
         () => [
             `if (rejection == 0.0) rejection = ${context.doubleLiteral(context.pinnedNumber(file, name))};`,
@@ -192,13 +145,12 @@ export function lowerPhysicsThinPoses(
                     "const auto carrier = mesh_world_matrix(*world.engine, mesh_record);",
                 ],
             ],
-            ["const version = mesh.worldMatrixVersion;", none],
-            [
+            erased("const version = mesh.worldMatrixVersion;"),
+            erased(
                 "const float32 = usesFloat32Basis(carrier, mesh.thinInstances!.matrices);",
-                none,
-            ],
+            ),
             ["state[1] = version;", () => ["state.carrier = carrier;"]],
-            ["state[2] = float32;", none],
+            erased("state[2] = float32;"),
         ],
         {
             expressions: {
@@ -218,7 +170,7 @@ export function lowerPhysicsThinPoses(
             ["scratch", { cpp: "state.scratch", type: "f64-buffer" }],
         ],
         [
-            ["const cache = poses[4];", none],
+            erased("const cache = poses[4];"),
             [
                 "const carrier = prepareCarrier(mesh, cache);",
                 () => [
@@ -237,7 +189,7 @@ export function lowerPhysicsThinPoses(
                     "const auto matrices = thin_matrices(world, physics_node(mesh));",
                 ],
             ],
-            ["const scratch = poses[3];", none],
+            erased("const scratch = poses[3];"),
             [
                 "const source = action ? carrier : cache[3] ? matrices : scratch;",
                 () => [
@@ -303,8 +255,7 @@ export function lowerPhysicsThinPoses(
             [
                 "const accepted = source && nativeSucceeded(raw, raw[submit](handle, target || writeThinPose(source, i, poses, poses[2])));",
                 (lowerer, statement) => [
-                    "const bool accepted = source.kind != ThinPoseSourceKind::none;",
-                    `if (accepted) submit(handle, target ? *target : thin_write_source_pose(state, source, ${loopIndex(lowerer, statement)}, &state.scales));`,
+                    `const bool accepted = source.kind != ThinPoseSourceKind::none && submit(handle, target ? *target : thin_write_source_pose(state, source, ${loopIndex(lowerer, statement)}, &state.scales));`,
                 ],
             ],
             rejectIfAccepted("NATIVE_REJECTION"),
@@ -320,10 +271,10 @@ export function lowerPhysicsThinPoses(
                 "const mesh = state[0].node as Mesh;",
                 () => [meshOf("state.body")],
             ],
-            ["const matrices = mesh.thinInstances!.matrices;", none],
-            ["const handles = state[1];", none],
-            ["const poses = state[3];", none],
-            ["const scratch = poses[3];", none],
+            erased("const matrices = mesh.thinInstances!.matrices;"),
+            erased("const handles = state[1];"),
+            erased("const poses = state[3];"),
+            erased("const scratch = poses[3];"),
             [
                 "stageInstanceMatrix(poses, i, transform ?? readNativePose(raw, handles[i]));",
                 (lowerer, statement) => {
@@ -429,8 +380,8 @@ export function lowerPhysicsThinPoses(
             ["state[5] = undefined;", () => ["state->rejected_prestep = 0.0;"]],
             rejectIfAccepted("INVALID_PREFLIGHT"),
             ["const mesh = body.node as Mesh;", () => [meshOf("body")]],
-            ["const handles = state[1];", none],
-            ["const poses = state[3];", none],
+            erased("const handles = state[1];"),
+            erased("const poses = state[3];"),
             [
                 "const source = prepareInstancePoses(mesh, handles.length, poses, prestep);",
                 () => [

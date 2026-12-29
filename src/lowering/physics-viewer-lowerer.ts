@@ -98,7 +98,8 @@ ${
         : ""
 }    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     record.position = position;
-    record.rotation_quaternion = transform_rotation(transform);
+    const auto& rotation = transform.rotation;
+    record.rotation_quaternion = Vec4{static_cast<float>(rotation[0]), static_cast<float>(rotation[1]), static_cast<float>(rotation[2]), static_cast<float>(rotation[3])};
     record.has_rotation_quaternion = true;
     node_trs_written(engine, mesh);
 }

@@ -65,7 +65,9 @@ void wear_shared_shape(PhysicsBodyState& entry) {
     entry.mass_frame_shape.reset();
 }
 
-void update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& transform) {
+bool update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& transform) {
+    if (!native_accepts(transform))
+        return false;
     entry.requested = transform;
     entry.contact_quiet_seconds = 0.0;
     write_world_transform(entry, transform);
@@ -73,6 +75,7 @@ void update_body_transform(PhysicsBodyState& entry, const PhysicsTransform& tran
     // active would keep every pair it touches in collision detection.
     if (!entry.body->isStaticObject())
         entry.body->activate(true);
+    return true;
 }
 
 /**
@@ -281,23 +284,29 @@ PhysicsTransform physics_body_get_transform(PhysicsBodyHandle body) {
     return read_node_transform(body_at(body));
 }
 
-void physics_body_set_transform(PhysicsBodyHandle body, const PhysicsTransform& transform) {
+bool physics_body_set_transform(PhysicsBodyHandle body, const PhysicsTransform& transform) {
     auto& entry = body_at(body);
-    update_body_transform(entry, transform);
+    if (!update_body_transform(entry, transform))
+        return false;
     // HP_Body_SetQTransform teleports: the next kinematic step must not
     // derive a velocity from the position preceding this write.
     entry.body->setInterpolationWorldTransform(entry.body->getWorldTransform());
+    return true;
 }
 
-void physics_body_set_target_transform(PhysicsBodyHandle body, const PhysicsTransform& transform) {
+bool physics_body_set_target_transform(PhysicsBodyHandle body, const PhysicsTransform& transform) {
     // ACTION preserves Bullet's swept-pose path. Its immediate pose write
     // and substep velocity differ from Havok's deferred target integration;
     // the measured boundary is recorded in docs/fidelity.md.
-    update_body_transform(body_at(body), transform);
+    return update_body_transform(body_at(body), transform);
 }
 
 void physics_body_set_mass_properties(PhysicsBodyHandle body,
                                       const PhysicsMassProperties& properties) {
+    if (!native_accepts(properties.center_of_mass) ||
+        !native_accepts(std::array{properties.mass}) || !native_accepts(properties.inertia) ||
+        !native_accepts(properties.inertia_orientation))
+        return;
     PhysicsBodyState& entry = body_at(body);
     apply_body_mass_frame(entry, properties);
     entry.body->setMassProps(static_cast<btScalar>(properties.mass),
@@ -327,6 +336,8 @@ PhysicsMassProperties physics_body_get_mass_properties(PhysicsBodyHandle body) {
 
 void physics_body_apply_impulse(PhysicsBodyHandle body, std::array<double, 3> location,
                                 std::array<double, 3> impulse) {
+    if (!native_accepts(location) || !native_accepts(impulse))
+        return;
     PhysicsBodyState& entry = body_at(body);
     const btVector3 relative = to_bt(location) - entry.body->getCenterOfMassPosition();
     entry.body->applyImpulse(to_bt(impulse), relative);
@@ -358,6 +369,8 @@ std::array<double, 3> physics_body_get_angular_velocity(PhysicsBodyHandle body) 
 }
 
 void physics_body_set_linear_velocity(PhysicsBodyHandle body, std::array<double, 3> velocity) {
+    if (!native_accepts(velocity))
+        return;
     PhysicsBodyState& entry = body_at(body);
     entry.body->setLinearVelocity(to_bt(velocity));
     // The same ceiling an impulse write is subject to: Havok applies its
@@ -366,6 +379,8 @@ void physics_body_set_linear_velocity(PhysicsBodyHandle body, std::array<double,
 }
 
 void physics_body_set_angular_velocity(PhysicsBodyHandle body, std::array<double, 3> velocity) {
+    if (!native_accepts(velocity))
+        return;
     PhysicsBodyState& entry = body_at(body);
     entry.body->setAngularVelocity(to_bt(velocity));
     clamp_body_velocity(entry);

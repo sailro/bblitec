@@ -508,6 +508,24 @@ inline btQuaternion to_bt(std::array<double, 4> v) {
                         static_cast<btScalar>(v[2]), static_cast<btScalar>(v[3]));
 }
 
+/**
+ * Whether Havok accepts these lanes. It stores float32 and answers
+ * `RESULT_INVALIDARGS` to a value that is not finite there, leaving what the
+ * call would have written as it was.
+ */
+template <std::size_t Lanes> bool native_accepts(const std::array<double, Lanes>& lanes) {
+    return std::ranges::all_of(lanes,
+                               [](double lane) { return std::isfinite(static_cast<float>(lane)); });
+}
+
+/** Whether `HP_Body_SetQTransform` accepts a pose: its rotation is a unit quaternion too. */
+inline bool native_accepts(const PhysicsTransform& pose) {
+    double length_squared = 0.0;
+    for (const double lane : pose.rotation)
+        length_squared += lane * lane;
+    return native_accepts(pose.position) && std::abs(length_squared - 1.0) <= 1e-3;
+}
+
 inline btScalar combine(PhysicsMaterialCombine mode, btScalar left, btScalar right) {
     switch (mode) {
     case PhysicsMaterialCombine::geometric_mean:
