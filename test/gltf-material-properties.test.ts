@@ -19,7 +19,6 @@ import {
     gltfCoreMaterialFields,
     lowerGltfMaterialAssembly,
 } from "../src/lowering/gltf/material-assembly.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
 import { lowerGltfMaterialTextures } from "../src/lowering/gltf/material-textures.js";
 import { lowerGltfFactorBake } from "../src/lowering/gltf/factor-bake.js";
@@ -750,9 +749,6 @@ for (const [variant, context] of [
             executable = join(directory, "check.exe");
         const named = (name: string) =>
             lowered.functions.find((target) => target.name === name)!.cpp;
-        const loader = new GltfLowerer(context).lowerLoaderAdapter({
-            animationPointerMaterials: true,
-        }).source;
         writeFileSync(
             source,
             `#include <bblite/ts_runtime.hpp>
@@ -772,7 +768,6 @@ for (const [variant, context] of [
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
             using namespace gltf_detail;
-            ${[].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${lowerGltfParserJson(context)}
             ${lowerGltfMaterialAssembly(context)}
             ${lowerGltfFactorBake(context.sourceFile("src/math/color.ts"))}

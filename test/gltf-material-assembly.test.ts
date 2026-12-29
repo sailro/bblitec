@@ -531,9 +531,6 @@ test(
             JSON.stringify({ input, rows }),
         );
         const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
-        const helpers = []
-            .map((signature) => cppFunction(loader, signature))
-            .join("\n");
         const file = join(output, "check.cpp"),
             executable = join(output, "check.exe");
         writeFileSync(
@@ -548,7 +545,6 @@ test(
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
             using namespace gltf_detail;
-            ${helpers}
             ${lowerGltfParserJson(base)}
             TextureData image_data(const ts::ArrayBuffer&, const upstream::ParsedGlbContainer&,
                 const std::vector<BufferViewInfo>&, const JsonArray&, std::size_t index) {
@@ -564,9 +560,6 @@ test(
                 ${lowerGltfMaterialAssembly(context)}
                 ${lowerGltfMaterialTextures(context)}
                 ${lowerGltfMaterialProperties(context).source}
-                ${[]
-                    .map((signature) => cppFunction(loader, signature))
-                    .join("\n")}
                 ${cppFunction(loader, "MaterialRecord build_gltf_material(")}
             }`,
                 )
