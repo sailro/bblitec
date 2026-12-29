@@ -10,7 +10,11 @@ import { stringLiteral } from "../cpp-literals.js";
 import { jsNamedError } from "../compiler/js-cpp-spelling.js";
 import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
-import type { LoweredSource, LoweringContext } from "./context.js";
+import {
+    soleDeclaration,
+    type LoweredSource,
+    type LoweringContext,
+} from "./context.js";
 import { pinnedErrorCode, pinnedErrorMessage } from "./pinned-error.js";
 import {
     lowerPinnedFunction,
@@ -280,10 +284,8 @@ function cookieCheck(context: LoweringContext): string {
             ]),
             statement: (node, lowerer, indent) => {
                 if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1 &&
                     sameSource(
-                        node.declarationList.declarations[0]!.initializer,
+                        soleDeclaration(node)?.initializer,
                         "cookie.texture?.texture",
                     )
                 )

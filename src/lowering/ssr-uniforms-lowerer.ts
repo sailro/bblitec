@@ -5,7 +5,8 @@
  */
 import ts from "typescript";
 import { sameSource } from "../compiler/syntax.js";
-import type { LoweringContext } from "./context.js";
+import { snakeCase } from "../cpp-literals.js";
+import { soleDeclaration, type LoweringContext } from "./context.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
@@ -52,9 +53,8 @@ function uploadStatement(
 ): NonNullable<PinnedNumericScope["statement"]> {
     return (node) => {
         const dropped = ts.isVariableStatement(node)
-            ? node.declarationList.declarations.length === 1 &&
-              sameSource(
-                  node.declarationList.declarations[0],
+            ? sameSource(
+                  soleDeclaration(node),
                   `camera = ${cameraOwner}.camera`,
               )
             : ts.isExpressionStatement(node) &&
@@ -102,21 +102,21 @@ function reflectionWriter(context: LoweringContext): string {
             ["task.environment", bool("frame.has_environment")],
             ...(
                 [
-                    ["maxDistance", "max_distance"],
-                    ["maxSteps", "max_steps"],
-                    ["thickness", "thickness"],
-                    ["bias", "bias"],
-                    ["edgeFade", "edge_fade"],
-                    ["maxRoughness", "max_roughness"],
-                    ["roughnessFadeStart", "roughness_fade_start"],
-                    ["roughnessBlur", "roughness_blur"],
-                    ["environmentIntensity", "environment_intensity"],
-                    ["environmentRotationY", "environment_rotation_y"],
-                    ["minReflectance", "min_reflectance"],
+                    "maxDistance",
+                    "maxSteps",
+                    "thickness",
+                    "bias",
+                    "edgeFade",
+                    "maxRoughness",
+                    "roughnessFadeStart",
+                    "roughnessBlur",
+                    "environmentIntensity",
+                    "environmentRotationY",
+                    "minReflectance",
                 ] as const
-            ).map(([pinned, cpp]): [string, PinnedBinding] => [
+            ).map((pinned): [string, PinnedBinding] => [
                 `task.${pinned}`,
-                scalar(`task.${cpp}`),
+                scalar(`task.${snakeCase(pinned)}`),
             ]),
         ]),
     });
@@ -257,15 +257,13 @@ export function prefilterCubeParamsHeader(context: LoweringContext): string {
                 ? "(!gamma_space)"
                 : undefined,
     });
+    const variables = context.findNodes(declaration, ts.isVariableStatement);
     const locals = ["gamma", "samples", "mipSize", "alpha"].flatMap((name) => {
-        const statements = context.findNodes(
-            declaration,
-            (node): node is ts.VariableStatement =>
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.some(
-                    (local) =>
-                        ts.isIdentifier(local.name) && local.name.text === name,
-                ),
+        const statements = variables.filter((node) =>
+            node.declarationList.declarations.some(
+                (local) =>
+                    ts.isIdentifier(local.name) && local.name.text === name,
+            ),
         );
         if (statements.length !== 1)
             context.contractError(

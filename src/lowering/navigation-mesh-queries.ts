@@ -15,6 +15,7 @@ import { propertyPath } from "../compiler/syntax.js";
 import { contractError } from "../source-location.js";
 import {
     propertyName,
+    soleDeclaration,
     unwrapExpression,
     type LoweringContext,
 } from "./context.js";
@@ -453,15 +454,6 @@ function queryCall(
     return [
         `${indent}const auto ${local} = ${method.callee}(${["plugin", ...args].join(", ")});`,
     ];
-}
-
-function soleDeclaration(
-    node: ts.Statement,
-): ts.VariableDeclaration | undefined {
-    return ts.isVariableStatement(node) &&
-        node.declarationList.declarations.length === 1
-        ? node.declarationList.declarations[0]
-        : undefined;
 }
 
 /** The glue arrays a wrapper body reads elements of, by their `get`. */
