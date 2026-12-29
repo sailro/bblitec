@@ -132,6 +132,7 @@ import {
 } from "./scene-diagnosis.js";
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
+import { emissionReport } from "./emission-report.js";
 import { verifyStatus } from "./verify-status.js";
 import {
     canonicalCompiledBackend,
@@ -1671,6 +1672,14 @@ const COMMANDS: readonly CommandSpec[] = [
         lock: true,
     },
     {
+        name: "emission",
+        argument: "<generated>",
+        flags: { value: ["--previous"] },
+        summary:
+            "constructs the generated C++ of a program holds more or less often than --previous <generated>, an earlier generation of it",
+        lock: false,
+    },
+    {
         name: "survey",
         argument: "<id|source.ts|page.html|all>",
         flags: { value: ["--previous", ...AD_HOC_SOURCE_FLAGS] },
@@ -1872,6 +1881,13 @@ async function main(args: readonly string[]): Promise<void> {
         case "neutrality":
             if (!runNeutralityReport(id!).neutral) process.exitCode = 1;
             return;
+        case "emission": {
+            const previous = parsed.values.get("--previous");
+            if (previous === undefined)
+                throw new Error("emission requires --previous <generated>.");
+            for (const line of emissionReport(previous, id!)) console.log(line);
+            return;
+        }
         case "survey":
             await runSurvey(id!, parsed);
             return;

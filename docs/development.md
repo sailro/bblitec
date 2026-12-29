@@ -238,6 +238,13 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
       --out generated/cottagecore --width 1280 --height 720
   ```
 
+  Compare its C++ with a generation of the same sources by `main`, and explain each construct that grows. A copy, a test
+  or a lambda added at hundreds of sites costs frames that no image shows:
+
+  ```powershell
+  node dist/src/scene-command.js emission generated/cottagecore --previous <main's generated/cottagecore>
+  ```
+
 - Simplify covers the full diff. Write the record (`npm run simplify:record`, content-hashed in `artifacts/reviews/`)
   after applying findings; source changes invalidate it.
 - `npm run status:verify` checks published values, registry names and canvas-only pairs against saved reports.
