@@ -6655,6 +6655,56 @@ console.log(add("ab", 2) + add("c", 1), made);`;
     return expectNodeOutput(t, "string-operands", cpp, source);
 });
 
+test("spells no lambda for an expression whose operands need no order, and keeps the order of the others, as Node does", (t) => {
+    const inOrder = `interface Entity { kind: string; step: number }
+const kinds = new Set(["door", "lift"]);
+const byKind = new Map<string, Entity>();
+function known(kind: string): string {
+    if (byKind.get(kind)) return "known";
+    return "unknown";
+}
+function walk(values: readonly number[]): number {
+    let at = 0;
+    let sum = 0;
+    while (at < values.length) sum += values[at++]!;
+    let left = values.length;
+    while (left-- > 0) sum -= left;
+    const last = --at;
+    const scaled = (sum *= 2);
+    return last + scaled + at;
+}
+function later(entity: Entity): () => boolean {
+    const read = (): boolean => kinds.has(entity.kind) && count > 0;
+    let count = entity.step;
+    count += 1;
+    return read;
+}
+const entities: Entity[] = [{ kind: "door", step: 1 }, { kind: "lamp", step: 2 }];
+console.log(walk([4, 5, 6]), later(entities[0]!)(), later(entities[1]!)());
+byKind.set("door", entities[0]!);
+console.log(known("door"), known("none"));`;
+    const ordered = `
+const slots = [0, 0, 0, 0, 0, 0];
+const three = (a: number, b: number, c: number): string => a + "," + b + "," + c;
+function mixed(from: number): void {
+    let i = from;
+    slots[i++] = i + i++;
+    console.log(i, slots.join());
+    console.log(i++ + i++, i-- - --i, i + (i += 2), (i *= 2) - i);
+    console.log(three(i, i++, i), three(i--, i, --i));
+    i = i++ + 1;
+    i += i++ + ++i;
+    console.log(i, i * 2 + i++, (i -= 3) * i);
+}
+mixed(1);`;
+    const compiled = (source: string): string =>
+        compileIrSource(source, { fileName: "unordered-operands.ts" }).cpp;
+    const [functions] = compiled(inOrder).split("void entry() {");
+    assert.doesNotMatch(functions!, /\[&\]/);
+    const source = inOrder + ordered;
+    return expectNodeOutput(t, "unordered-operands", compiled(source), source);
+});
+
 test("defines a literal's shape only where an object literal is made of it", (t) => {
     const source = `interface Point { x: number; y: number }
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];

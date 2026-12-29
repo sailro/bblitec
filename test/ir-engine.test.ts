@@ -14082,7 +14082,7 @@ console.log(new Grid().sum());
     assert.match(cpp, /return f\d+_Grid_at\(l\d+_this, l\d+_x, l\d+_y\);/);
     assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     // The closure's definition, its captured receiver passed.
-    assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);
+    assert.match(cpp, /\bf\d+_read\(l\d+_this, l\d+_x, l\d+_y\)/);
     assert.doesNotMatch(cpp, /bbl::ir::call\(l\d+_read/);
 });
 
@@ -21724,6 +21724,52 @@ test("refuses a property the native runtime cannot answer with the reason its ro
                     fileName: "refused-property.ts",
                 }),
             reason,
+        );
+});
+
+test("getContainerMeshes walks the entities of any container the program makes", () => {
+    const walked = (body: string): string =>
+        compileIrSource(
+            engineProgram(
+                `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 2);
+    addToScene(scene, first);
+    addToScene(scene, second);
+${body}`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "createBox",
+                        "getContainerMeshes",
+                        "type AssetContainer",
+                    ],
+                },
+            ),
+            { fileName: "program-container.ts" },
+        ).cpp.match(/bbl::container_meshes\([^;]*;/)?.[0] ?? "";
+    // A literal of nothing else is its list, no object made.
+    assert.doesNotMatch(
+        walked(
+            "for (const mesh of getContainerMeshes({ entities: [first, second] })) mesh.visible = false;",
+        ),
+        /native_/,
+    );
+    for (const container of [
+        "{ entities: [first, second], animationGroups: [] }",
+        "stored",
+        "annotated",
+        "make()",
+    ])
+        assert.match(
+            walked(`    const stored = { entities: [first] };
+    stored.entities.push(second);
+    const annotated: AssetContainer = { entities: [first, second] };
+    const make = () => ({ entities: [first, second] });
+    for (const mesh of getContainerMeshes(${container})) mesh.visible = false;`),
+            /->f0_entities/,
+            container,
         );
 });
 

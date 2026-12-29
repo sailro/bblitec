@@ -3363,52 +3363,10 @@ export function generationValue(
         }
         case "call":
             return generationCall(expression);
-        case "array": {
-            const elements: GenerationValue[] = [];
-            for (const element of expression.elements) {
-                if (element.spread) {
-                    const spread = generationValue(element.value);
-                    if (!isGenerationList(spread)) return UNKNOWN_AT_GENERATION;
-                    elements.push(...spread);
-                } else {
-                    const value = generationValue(element.value);
-                    if (value === UNKNOWN_AT_GENERATION) return value;
-                    elements.push(value);
-                }
-            }
-            return elements;
-        }
-        case "object": {
-            const fields: Record<string, GenerationValue> = {};
-            for (const [index, field] of expression.layout.fields.entries()) {
-                const part = expression.fields[index];
-                const value = part
-                    ? generationValue(part)
-                    : UNKNOWN_AT_GENERATION;
-                if (value === UNKNOWN_AT_GENERATION) return value;
-                fields[field.name] = value;
-            }
-            return fields;
-        }
-        case "object-members": {
-            const fields: Record<string, GenerationValue> = {};
-            for (const member of expression.members) {
-                if (member.kind === "field") {
-                    const value = generationValue(member.value);
-                    if (value === UNKNOWN_AT_GENERATION) return value;
-                    fields[expression.layout.fields[member.field]!.name] =
-                        value;
-                } else if (member.kind === "spread") {
-                    const spread = generationValue(member.value);
-                    if (!isGenerationRecord(spread))
-                        return UNKNOWN_AT_GENERATION;
-                    Object.assign(fields, spread);
-                } else {
-                    return UNKNOWN_AT_GENERATION;
-                }
-            }
-            return fields;
-        }
+        case "array":
+        case "object":
+        case "object-members":
+            return foldLiteral(expression, generationValue);
         default:
             return UNKNOWN_AT_GENERATION;
     }
@@ -3576,6 +3534,46 @@ export function isGenerationList(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): value is readonly GenerationValue[] {
     return Array.isArray(value);
+}
+
+/** An array or object literal of the values `evaluate` answers for its parts, where it knows each. */
+export function foldLiteral(
+    literal: IrExpression & { kind: "array" | "object" | "object-members" },
+    evaluate: (
+        part: IrExpression,
+    ) => GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (literal.kind === "array") {
+        const elements: GenerationValue[] = [];
+        for (const element of literal.elements) {
+            const value = evaluate(element.value);
+            if (value === UNKNOWN_AT_GENERATION) return value;
+            if (!element.spread) elements.push(value);
+            else if (isGenerationList(value)) elements.push(...value);
+            else return UNKNOWN_AT_GENERATION;
+        }
+        return elements;
+    }
+    const fields: Record<string, GenerationValue> = {};
+    const members =
+        literal.kind === "object"
+            ? literal.layout.fields.map((_, field) => ({
+                  kind: "field" as const,
+                  field,
+                  value: literal.fields[field]!,
+              }))
+            : literal.members;
+    for (const member of members) {
+        if (member.kind !== "field" && member.kind !== "spread")
+            return UNKNOWN_AT_GENERATION;
+        const value = evaluate(member.value);
+        if (value === UNKNOWN_AT_GENERATION) return value;
+        if (member.kind === "field")
+            fields[literal.layout.fields[member.field]!.name] = value;
+        else if (isGenerationRecord(value)) Object.assign(fields, value);
+        else return UNKNOWN_AT_GENERATION;
+    }
+    return fields;
 }
 
 /**
@@ -3825,70 +3823,93 @@ function returnedValue(
     }
     evaluatingFunctions.add(fn);
     try {
-        const value = bodyValue(fn.body.statements, bound, callbacks);
-        return value === FELL_THROUGH ? undefined : value;
+        return bodyValue(fn.body, bound, callbacks);
     } finally {
         evaluatingFunctions.delete(fn);
     }
 }
 
-/** A body that ran to its end without a `return` (`bodyValue`). */
-const FELL_THROUGH = Symbol("fell through");
+export type PureCalleeResult<T> =
+    | { readonly returned: true; readonly value: T }
+    | { readonly returned: false }
+    | undefined;
 
 /**
- * The value a body returns where generation knows it, run statement by
- * statement: a `const` declaration binds its local (one generation does not
- * know, and whose evaluation changes nothing, is read through its
- * initializer), an `if` whose test generation
- * settles runs the branch it takes, a block runs its statements, a
- * `return` returns. Any other statement, a reassigned local or a test
- * generation does not settle makes it unknown.
+ * Evaluates a pure, branch-settled function block (`return` / `if` / `block` /
+ * non-reassigned `declare`) under `bound`.
+ */
+export function evalPureCallee<T>(
+    block: IrBlock,
+    bound: Map<IrLocal, GenerationValue>,
+    ops: {
+        readonly onReturn: (value: IrExpression | undefined) => T;
+        readonly evalTest: (test: IrExpression) => boolean | undefined;
+        readonly evalDeclare: (
+            local: IrLocal,
+            initializer: IrExpression | undefined,
+        ) => boolean;
+    },
+): PureCalleeResult<T> {
+    for (const stmt of block.statements) {
+        if (stmt.kind === "return") {
+            return { returned: true, value: ops.onReturn(stmt.value) };
+        }
+        if (stmt.kind === "if") {
+            const taken = ops.evalTest(stmt.test);
+            if (taken === undefined) return undefined;
+            const branch = taken ? stmt.then : stmt.otherwise;
+            if (branch) {
+                const res = evalPureCallee(branch, bound, ops);
+                if (!res || res.returned) return res;
+            }
+            continue;
+        }
+        if (stmt.kind === "block") {
+            const res = evalPureCallee(stmt.body, bound, ops);
+            if (!res || res.returned) return res;
+            continue;
+        }
+        if (stmt.kind === "declare" && !stmt.local.reassigned) {
+            if (!ops.evalDeclare(stmt.local, stmt.initializer))
+                return undefined;
+            continue;
+        }
+        return undefined;
+    }
+    return { returned: false };
+}
+
+/**
+ * The value a function returns where generation knows it (`evalPureCallee`),
+ * its `const` locals bound to theirs: one generation does not know, and
+ * whose evaluation changes nothing, is read through its initializer.
  */
 function bodyValue(
-    statements: readonly IrStatement[],
+    body: IrBlock,
     bound: Map<IrLocal, GenerationValue>,
     callbacks: ReadonlyMap<IrLocal, IrExpression>,
-): GenerationValue | typeof UNKNOWN_AT_GENERATION | typeof FELL_THROUGH {
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const known = (expression: IrExpression) =>
         withPathValues(bound, () => generationValue(expression), callbacks);
-    for (const statement of statements) {
-        switch (statement.kind) {
-            case "declare": {
-                if (!statement.initializer || statement.local.reassigned)
-                    return UNKNOWN_AT_GENERATION;
-                const value = known(statement.initializer);
-                if (value !== UNKNOWN_AT_GENERATION)
-                    bound.set(statement.local, value);
-                else if (hasEffects(statement.initializer, accessorReads))
-                    return UNKNOWN_AT_GENERATION;
-                break;
-            }
-            case "if": {
-                const test = known(statement.test);
-                if (test === UNKNOWN_AT_GENERATION) return test;
-                const branch = test ? statement.then : statement.otherwise;
-                const value = branch
-                    ? bodyValue(branch.statements, bound, callbacks)
-                    : FELL_THROUGH;
-                if (value !== FELL_THROUGH) return value;
-                break;
-            }
-            case "block": {
-                const value = bodyValue(
-                    statement.body.statements,
-                    bound,
-                    callbacks,
-                );
-                if (value !== FELL_THROUGH) return value;
-                break;
-            }
-            case "return":
-                return statement.value ? known(statement.value) : undefined;
-            default:
-                return UNKNOWN_AT_GENERATION;
-        }
-    }
-    return FELL_THROUGH;
+    const result = evalPureCallee(body, bound, {
+        onReturn: (value) => (value ? known(value) : undefined),
+        evalTest: (test) => {
+            const value = known(test);
+            return value === UNKNOWN_AT_GENERATION
+                ? undefined
+                : generationTruthy(value);
+        },
+        evalDeclare: (local, initializer) => {
+            if (!initializer) return false;
+            const value = known(initializer);
+            if (value === UNKNOWN_AT_GENERATION)
+                return !hasEffects(initializer, accessorReads);
+            bound.set(local, value);
+            return true;
+        },
+    });
+    if (!result) return UNKNOWN_AT_GENERATION;
+    return result.returned ? result.value : undefined;
 }
 
 /**
@@ -7149,6 +7170,62 @@ const CUSTOM_EVENT_DISPATCH: PinnedCallFoldRule = {
     },
 };
 
+/**
+ * The clone the pin's container of one entity holds,
+ * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
+ * places as a container): the native runtime holds it as the clone's asset
+ * container (`bbl::cloned_asset_container`). Undefined for another expression.
+ */
+export function containerLiteralEntity(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const literal = unview(expression);
+    if (
+        literal.kind !== "object" ||
+        literal.layout.fields.length !== 1 ||
+        literal.layout.fields[0]!.name !== "entities"
+    )
+        return undefined;
+    const list = literal.fields[0] && unview(literal.fields[0]);
+    const [entity] = list?.kind === "array" ? list.elements : [];
+    return list?.kind === "array" &&
+        list.elements.length === 1 &&
+        entity &&
+        !entity.spread &&
+        engineCallName(unview(entity.value)) === "cloneTransformNode"
+        ? entity.value
+        : undefined;
+}
+
+/**
+ * The `entities` of a container the program makes itself, by its type or by
+ * the literal a local holds: the field's own value where the container is a
+ * literal of nothing else, else a read of it. Undefined for a loaded asset
+ * and for the one-clone literal the native runtime holds as one.
+ */
+function programEntities(
+    container: IrExpression,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (containerLiteralEntity(container)) return undefined;
+    const held = heldValue(container);
+    // A local typed as the pin's container reads as the literal it holds.
+    const { type } = held.kind === "object" ? held : container;
+    const field = checker.getPropertyOfType(type, "entities");
+    if (!field || engineHandleKind(type) === "asset") return undefined;
+    const literal = unview(container);
+    return literal.kind === "object" && literal.layout.fields.length === 1
+        ? literal.fields[0]
+        : {
+              node: container.node,
+              type: checker.getTypeOfSymbol(field),
+              kind: "property",
+              object: { ...container, type },
+              name: "entities",
+              optional: false,
+          };
+}
+
 const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
     // ---- statement phase (before argument hoisting) -------------------------
     // `scene.lights.push(light)` -> `addToScene(scene, light)`
@@ -7279,32 +7356,23 @@ const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
         optional: "any",
         rewriteReceiver: true,
     },
-    // `getContainerMeshes({ entities: [...] })` (single clone stays for `containerLiteralEntity`)
+    // `getContainerMeshes(container)` of an object the program makes, no loaded
+    // asset: the walk of its `entities` (a one-clone literal is the clone's
+    // asset, `containerLiteralEntity`)
     {
         kind: "call-fold",
         operation: "getContainerMeshes",
         arity: 1,
-        match: (call) => {
-            const literal = unview(call.arguments[0]!.value);
-            const entities =
-                literal.kind === "object" &&
-                literal.layout.fields.length === 1 &&
-                literal.layout.fields[0]!.name === "entities"
-                    ? literal.fields[0]
-                    : undefined;
-            const list = entities && unview(entities);
-            return list?.kind === "array" &&
-                !(
-                    list.elements.length === 1 &&
-                    engineCallName(unview(list.elements[0]!.value)) ===
-                        "cloneTransformNode"
-                )
+        match: (call, checker) => {
+            const container = call.arguments[0]!.value;
+            const entities = programEntities(container, checker);
+            return entities
                 ? {
                       ...call,
                       callee: pinnedOperationCallee(
                           "getContainerMeshes({ entities })",
                       ),
-                      arguments: [{ value: entities!, spread: false }],
+                      arguments: [{ value: entities, spread: false }],
                   }
                 : undefined;
         },

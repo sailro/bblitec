@@ -2965,7 +2965,7 @@ template <typename T>
     return std::move(*value);
 }
 
-/** Whether a primitive that may be absent is truthy: present, and its value truthy. */
+/** Whether a value that may be absent is truthy: present, and its value truthy. */
 template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>& value) {
     if (!value)
         return false;
@@ -2975,6 +2975,8 @@ template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>&
         return *value != 0.0 && *value == *value;
     else if constexpr (std::is_same_v<T, std::string>)
         return !value->empty();
+    else if constexpr (std::is_constructible_v<bool, const T&>)
+        return static_cast<bool>(*value);
     else
         return truthy(box(*value));
 }

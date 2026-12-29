@@ -51,6 +51,8 @@ import {
     readsAsDeclared,
     heldValue,
     isChangedLiteral,
+    evalPureCallee,
+    foldLiteral,
     isGenerationList,
     isGenerationRecord,
     isPartialRecord,
@@ -72,7 +74,6 @@ import {
 } from "./engine.js";
 import type {
     IrArgument,
-    IrBlock,
     IrExpression,
     IrFunction,
     IrLocal,
@@ -452,57 +453,7 @@ export function bindCallArguments(
     return bound;
 }
 
-export type PureCalleeResult<T> =
-    | { readonly returned: true; readonly value: T }
-    | { readonly returned: false }
-    | undefined;
-
-/**
- * Evaluates a pure, branch-settled function block (`return` / `if` / `block` /
- * non-reassigned `declare`) under `bound`.
- */
-export function evalPureCallee<T>(
-    block: IrBlock,
-    bound: Map<IrLocal, GenerationValue>,
-    ops: {
-        readonly onReturn: (value: IrExpression | undefined) => T;
-        readonly evalTest: (test: IrExpression) => boolean | undefined;
-        readonly evalDeclare: (
-            local: IrLocal,
-            initializer: IrExpression | undefined,
-        ) => boolean;
-    },
-): PureCalleeResult<T> {
-    for (const stmt of block.statements) {
-        if (stmt.kind === "return") {
-            return { returned: true, value: ops.onReturn(stmt.value) };
-        }
-        if (stmt.kind === "if") {
-            const taken = ops.evalTest(stmt.test);
-            if (taken === undefined) return undefined;
-            const branch = taken ? stmt.then : stmt.otherwise;
-            if (branch) {
-                const res = evalPureCallee(branch, bound, ops);
-                if (!res || res.returned) return res;
-            }
-            continue;
-        }
-        if (stmt.kind === "block") {
-            const res = evalPureCallee(stmt.body, bound, ops);
-            if (!res || res.returned) return res;
-            continue;
-        }
-        if (stmt.kind === "declare" && !stmt.local.reassigned) {
-            if (!ops.evalDeclare(stmt.local, stmt.initializer))
-                return undefined;
-            continue;
-        }
-        return undefined;
-    }
-    return { returned: false };
-}
-
-function closedEvalTest(
+export function closedEvalTest(
     test: IrExpression,
     checker: ts.TypeChecker,
 ): boolean | undefined {
@@ -963,46 +914,14 @@ export function closedGenerationValue(
             ? UNKNOWN_AT_GENERATION
             : closedGenerationValue(test ? read.then : read.otherwise, checker);
     }
-    if (read.kind === "array") {
-        const out: GenerationValue[] = [];
-        for (const element of read.elements) {
-            const val = closedGenerationValue(element.value, checker);
-            if (element.spread) {
-                if (!isGenerationList(val)) return UNKNOWN_AT_GENERATION;
-                out.push(...val);
-            } else {
-                if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
-                out.push(val);
-            }
-        }
-        return out;
-    }
-    if (read.kind === "object") {
-        const out: Record<string, GenerationValue> = {};
-        for (const [index, field] of read.layout.fields.entries()) {
-            const val = closedGenerationValue(read.fields[index]!, checker);
-            if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
-            out[field.name] = val;
-        }
-        return out;
-    }
-    if (read.kind === "object-members") {
-        const out: Record<string, GenerationValue> = {};
-        for (const member of read.members) {
-            if (member.kind === "field") {
-                const val = closedGenerationValue(member.value, checker);
-                if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
-                out[read.layout.fields[member.field]!.name] = val;
-            } else if (member.kind === "spread") {
-                const val = closedGenerationValue(member.value, checker);
-                if (!isGenerationRecord(val)) return UNKNOWN_AT_GENERATION;
-                Object.assign(out, val);
-            } else {
-                return UNKNOWN_AT_GENERATION;
-            }
-        }
-        return out;
-    }
+    if (
+        read.kind === "array" ||
+        read.kind === "object" ||
+        read.kind === "object-members"
+    )
+        return foldLiteral(read, (value) =>
+            closedGenerationValue(value, checker),
+        );
     const frozen = frozenArgument(read);
     if (frozen) return closedGenerationValue(frozen, checker);
     if (
