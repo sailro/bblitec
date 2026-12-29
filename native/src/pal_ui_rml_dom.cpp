@@ -859,7 +859,7 @@ void ui_set_inner_rml(Engine& engine, UiElementHandle element, std::string marku
 
 void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view html) {
     const auto& host = ui_element(engine, element);
-    const auto nodes =
+    auto nodes =
         pal::HtmlFragmentParser::parse(html, host.tag, host.svg_namespace || host.tag == "svg");
     {
         UiElementRecord& record = ui_element(engine, element);
@@ -875,27 +875,23 @@ void ui_set_inner_html(Engine& engine, UiElementHandle element, std::string_view
         if (node.comments)
             ui_element(engine, parent).omits_comments = true;
         for (const std::size_t index : node.children) {
-            const pal::HtmlNode& source = nodes[index];
+            pal::HtmlNode& source = nodes[index];
             if (source.tag.empty()) {
-                ui_append_text(engine, parent, source.text);
+                ui_append_text(engine, parent, std::move(source.text));
                 continue;
             }
-            UiElementRef child;
-            if (source.svg && is_retained_svg_tag(source.tag)) {
 #if !BBLITE_UI_INLINE_SVG
+            if (source.svg && is_retained_svg_tag(source.tag))
                 throw std::runtime_error(
                     "innerHTML holds SVG no markup text of the program writes.");
 #endif
-                child = ui_create_svg_element(engine, source.tag);
-            } else {
-                child = ui_create_element(engine, source.tag);
-                ui_element(engine, child).svg_namespace = source.svg;
-            }
+            const UiElementRef child = ui_create_element(engine, source.tag);
+            ui_element(engine, child).svg_namespace = source.svg;
             // The scripts of parsed markup never run.
             if (source.tag == "script")
                 ui_element(engine, child).script_started = true;
-            for (const auto& [name, value] : source.attributes)
-                ui_set_attribute(engine, child, name, value);
+            for (auto& [name, value] : source.attributes)
+                ui_set_attribute(engine, child, std::move(name), std::move(value));
             static_cast<void>(ui_append_child(engine, parent, child));
             self(self, child, source);
         }
