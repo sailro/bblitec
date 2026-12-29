@@ -734,14 +734,14 @@ ${this.lower(havokModule, "setPhysicsBodyPrestepType", {
     bindings: [...this.body("live"), ["type", opaque("type")]],
     arms: [
         answered("body._prestepType = type;", "live.prestep_type = type;"),
-        // Every native body submits through \`submit_prestep\`, region check
+        // Every native body submits through `submit_prestep`, region check
         // included.
         erased(
             "if (type === PhysicsPrestepType.ACTION) { body._submitPrestep = submitPrestep; if (checkedRegionTeleport && body._region) { body._teleportRegion = checkedRegionTeleport; } }",
         ),
     ],
 })}
-}`.replaceAll("\\`", "`");
+}`;
     }
 
     private aggregate(): string {

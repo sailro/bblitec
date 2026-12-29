@@ -162,7 +162,7 @@ ${addToScene(context, "transform-node", { walksChildren: true, join: [] })}
 `;
 }
 
-/** The removal's own list edits, over \`js::array_index_of\` and one splice. */
+/** The removal's own list edits, over `js::array_index_of` and one splice. */
 const SPLICED: readonly (readonly [string, PinnedCallSpelling])[] = [
     [
         "scene.meshes.indexOf",
@@ -554,7 +554,7 @@ ${lowerPinnedArms(context, nodes, nodes.body!.statements, {
         ...sourceLanes("src", node),
         ...nodeChildren.bindings,
     ],
-    // The node keeps the copy \`slice\` takes in storage of its own.
+    // The node keeps the copy `slice` takes in storage of its own.
     methods: new Map([["slice", (receiver: string) => receiver]]),
     calls: [
         ...nodeChildren.calls,
