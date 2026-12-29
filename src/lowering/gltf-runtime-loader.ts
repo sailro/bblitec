@@ -18,7 +18,6 @@ import {
     type GltfFeatureRegistry,
 } from "./gltf/feature-registry.js";
 import { lowerGltfHierarchy } from "./gltf/hierarchy.js";
-import { gltfMatrixReaderCpp } from "./gltf/local-matrix.js";
 import { lowerGltfMaterialAssembly } from "./gltf/material-assembly.js";
 import { lowerGltfMaterialProperties } from "./gltf/material-properties.js";
 import { lowerGltfMaterialTextures } from "./gltf/material-textures.js";
@@ -27,15 +26,11 @@ import { lowerGltfParserJson } from "./gltf/parser-json.js";
 import { pinnedRootScaling } from "./gltf/shared.js";
 import {
     gltfAccessorReadersCpp,
-    gltfAccessorTypesCpp,
-    gltfBitmapDecodeCpp,
     type GltfDocumentLoweredSegments,
     gltfImageDataCpp,
-    gltfJsonReadersCpp,
     gltfMaterialStagesCpp,
     gltfMaterialStagingCpp,
     gltfPrimitiveDecodeCpp,
-    gltfTablesCpp,
 } from "./templates/gltf-document-cpp.js";
 
 interface GltfRuntimeLoaderOptions {
@@ -159,34 +154,7 @@ function lowerRuntimeGltfRefusals(
         );
     if (options.cameras)
         refuse('gltf_has_entries(document, "cameras")', "imported cameras");
-    return `[[noreturn]] void refuse_runtime_gltf(const std::string& what) {
-    throw std::runtime_error("loadGltf from bytes does not support " + what + ".");
-}
-
-bool gltf_has_entries(const ts::JsonValue& document, std::string_view key) {
-    return !gltf_array_or_empty(document, key).empty();
-}
-
-template <typename Predicate>
-bool gltf_array_any(const ts::JsonValue& owner, std::string_view key, const Predicate& predicate) {
-    const JsonArray entries = gltf_array_or_empty(owner, key);
-    return std::any_of(entries.begin(), entries.end(), predicate);
-}
-
-template <typename Predicate>
-bool gltf_primitive_any(const ts::JsonValue& document, const Predicate& predicate) {
-    return gltf_array_any(document, "meshes", [&](const ts::JsonValue& mesh) {
-        return gltf_array_any(mesh, "primitives", predicate);
-    });
-}
-
-bool gltf_document_uses(const ts::JsonValue& document, std::string_view extension) {
-    return gltf_array_any(document, "extensionsUsed", [&](const ts::JsonValue& used) {
-        return used.as_string_view() == extension;
-    });
-}
-
-/** Every capability of the pin's feature table this loader lacks, then its own limits. */
+    return `/** Every capability of the pin's feature table this loader lacks, then its own limits. */
 void refuse_unsupported_runtime_gltf(const ts::JsonValue& document) {
 ${checks.join("\n")}
     if (gltf_primitive_any(document, [](const ts::JsonValue& primitive) {
@@ -258,6 +226,10 @@ export function lowerGltfRuntimeLoader(
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_document.hpp>
+#include <bblite/units/gltf_loader.hpp>
+#include <bblite/units/gltf_materials.hpp>
+#include <bblite/units/gltf_runtime_loader.hpp>
 #include <bblite/upstream/gltf_glb_parser.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_morph_weights.hpp>
@@ -285,15 +257,13 @@ export function lowerGltfRuntimeLoader(
 #include <vector>
 
 namespace bbl {
+using namespace gltf_runtime_loader_detail;
+using namespace gltf_detail;
 namespace {
 
-${gltfJsonReadersCpp(lowered.parserJson)}
-
-${gltfAccessorTypesCpp}
+${lowered.parserJson}
 
 ${gltfAccessorReadersCpp(lowered)}
-
-${gltfMatrixReaderCpp()}
 
 ${lowerRootedWorldCpp(parserFile)}
 
@@ -303,11 +273,7 @@ ${gltfImageDataCpp(false)}
 
 ${gltfMaterialStagesCpp(lowered, false)}
 
-${gltfTablesCpp}
-
 ${gltfPrimitiveDecodeCpp(false)}
-
-${gltfBitmapDecodeCpp}
 
 ${gltfMaterialStagingCpp(false)}
 
@@ -326,79 +292,6 @@ ${lowerComputeAabb(context, {
     cppName: "gltf_compute_aabb",
     positionsType: "GltfPositionsView",
 })}
-
-template <std::size_t Lanes>
-std::array<double, Lanes> gltf_lanes(const ts::JsonValue& node, std::string_view key, std::array<double, Lanes> lanes) {
-    const auto value = optional(node, key);
-    if (!value) return lanes;
-    if (value->array_size() != Lanes) throw std::runtime_error("Invalid glTF node transform.");
-    for (std::size_t lane = 0; lane < Lanes; ++lane) lanes[lane] = value->array_at(lane).as_number();
-    return lanes;
-}
-
-GltfPrimitiveStreams runtime_primitive_streams(
-    const std::vector<AccessorInfo>& accessors,
-    const ts::JsonValue& primitive) {
-    const ts::JsonValue attributes = required(primitive, "attributes");
-    const auto stream = [&](const ts::JsonValue& owner, const char* name) -> const AccessorInfo* {
-        const auto index = optional(owner, name);
-        return index ? &accessors.at(unsigned_value(*index)) : nullptr;
-    };
-    GltfPrimitiveStreams streams;
-    streams.positions = &accessors.at(unsigned_value(required(attributes, "POSITION")));
-    streams.normals = &accessors.at(unsigned_value(required(attributes, "NORMAL")));
-    streams.tangents = stream(attributes, "TANGENT");
-    streams.texcoords = stream(attributes, "TEXCOORD_0");
-    streams.texcoords1 = stream(attributes, "TEXCOORD_1");
-    streams.colors = stream(attributes, "COLOR_0");
-    streams.indices = stream(primitive, "indices");
-    for (const ts::JsonValue& target : gltf_array_or_empty(primitive, "targets")) {
-        streams.morph_positions.push_back(stream(target, "POSITION"));
-        streams.morph_normals.push_back(stream(target, "NORMAL"));
-    }
-    return streams;
-}
-
-/** The one runtime record per material the primitives name, as the pin's material cache keeps it. */
-class RuntimeGltfMaterials {
-    std::map<std::size_t, std::size_t> slots_;
-    GltfMaterialSelection selection_;
-    std::vector<MaterialHandle> handles_;
-
-    static std::size_t source(const ts::JsonValue& primitive) {
-        return unsigned_or(primitive, "material", std::numeric_limits<std::size_t>::max());
-    }
-
-public:
-    void select(const ts::JsonValue& primitive) {
-        if (!slots_.try_emplace(source(primitive), selection_.cores.size()).second) return;
-        selection_.materials.push_back(selection_.cores.size());
-        selection_.cores.push_back(source(primitive));
-    }
-    void build(Engine& engine, const ts::ArrayBuffer& buffer, const upstream::ParsedGlbContainer& container,
-        const std::vector<BufferViewInfo>& views) {
-        const ts::JsonValue& document = container.json;
-        GltfPreparedMaterials prepared;
-        stage_gltf_materials(prepared, buffer, container, views, gltf_array_or_empty(document, "images"),
-            gltf_array_or_empty(document, "textures"), gltf_array_or_empty(document, "samplers"),
-            gltf_array_or_empty(document, "materials"), selection_);
-        for (auto& staged : prepared.staged_materials) {
-            MaterialRecord material = staged.take().record;
-            material.runtime_gltf_material = true;
-            // The composed rows sample occlusion through its own transform and
-            // scale an emissive texture by the emissive colour, which the pin
-            // leaves out where the file declares neither.
-            if (!material.has_occlusion_transform) material.occlusion_transform = material.orm_transform;
-            if (!material.has_emissive_color && material.emissive_texture.has_image())
-                material.emissive_factor = Color3{1.0f, 1.0f, 1.0f};
-            handles_.push_back(store_material_record(engine, std::move(material)));
-        }
-        if (!prepared.scene_hooks.empty()) refuse_runtime_gltf("a material that installs a scene hook");
-    }
-    MaterialHandle of(const ts::JsonValue& primitive) const {
-        return handles_.at(slots_.at(source(primitive)));
-    }
-};
 
 } // namespace
 
@@ -480,7 +373,11 @@ AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes)
         }
     };
     each_primitive([&](std::size_t, const ts::JsonValue&, const ts::JsonValue& primitive) { materials.select(primitive); });
-    materials.build(engine, buffer, container, tables.views);
+    GltfPreparedMaterials prepared;
+    stage_gltf_materials(prepared, buffer, container, tables.views, gltf_array_or_empty(document, "images"),
+        gltf_array_or_empty(document, "textures"), gltf_array_or_empty(document, "samplers"),
+        gltf_array_or_empty(document, "materials"), materials.selection());
+    materials.store(engine, prepared);
     each_primitive([&](std::size_t index, const ts::JsonValue& definition, const ts::JsonValue& primitive) {
         const GltfPrimitiveStreams streams = runtime_primitive_streams(tables.accessors, primitive);
         ModelGeometry geometry = decode_gltf_primitive(buffer, container, tables.views, streams, "triangle-list");

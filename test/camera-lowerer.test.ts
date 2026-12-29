@@ -13,10 +13,10 @@ import {
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 
 test("a scene with only a free camera links without the arc-rotate factory", (t) => {
     // 1. Reachability table narrows camera_arc_rotate.cpp to arc-rotate/default only.
@@ -85,10 +85,6 @@ test("a scene with only a free camera links without the arc-rotate factory", (t)
     mkdirSync(headers, { recursive: true });
     writeFileSync(join(headers, "camera_math.hpp"), math.header);
     writeFileSync(join(headers, "camera_controls.hpp"), controls.header);
-    writeFileSync(
-        join(headers, "pinned_matrix.hpp"),
-        pinnedMatrixHeader(context),
-    );
 
     const output = runGeneratedProgram(
         native,
@@ -111,7 +107,7 @@ int main() {
     return 0;
 }
 `,
-        { flags: [`/I${dir}`] },
+        { flags: [`/I${dir}`, pinnedTransformHeadersFlag()] },
     );
     assert.equal(output.trim(), "2,3,4,2");
 });

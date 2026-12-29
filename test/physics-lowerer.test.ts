@@ -7,6 +7,7 @@ import {
     havokThinInstancePhysicsCpp,
 } from "../src/compiler/intrinsics/physics.js";
 import { pinnedError } from "./pinned-errors.js";
+import { unitNativeSources } from "./unit-native-sources.js";
 
 /**
  * The focused test `docs/fidelity.md` requires for a high-risk adaptation.
@@ -315,7 +316,10 @@ test("a body's integrated pose writes the two fields the pin writes", () => {
     assert.equal(rotation.match(/static_cast<float>/g)?.length, 4);
     // Both fields land on the record, and the transform version the
     // renderer re-reads is bumped with them.
-    const writer = emittedBody("void write_node_pose(");
+    const writer = emittedBody(
+        "void write_node_pose(",
+        unitNativeSources(lowered.source),
+    );
     assert.match(writer, /mesh\.position = position;/);
     assert.match(writer, /mesh\.rotation_quaternion = rotation;/);
     assert.match(writer, /node_trs_written\(engine, handle\);/);
@@ -328,13 +332,14 @@ test("a body follows either kind of pinned scene node", () => {
     // the body holds whichever handle it follows and both syncs read the
     // same two properties off either.
     assert.match(
-        lowered.header,
+        unitNativeSources(lowered.header),
         /using PhysicsNodeRef = std::variant<MeshHandle, TransformNodeHandle>;/,
     );
     assert.match(lowered.header, /PhysicsNodeRef node\{\};/);
+    const nodePose = unitNativeSources(lowered.source);
     for (const record of ["TransformNodeRecord", "MeshRecord"]) {
         assert.ok(
-            lowered.source.includes(`const ${record}&`),
+            nodePose.includes(`const ${record}&`),
             `expected physics_node_pose to read a ${record}`,
         );
     }
@@ -376,16 +381,16 @@ test("the trigger stream carries the pin's own two event names", () => {
     // compares against those strings, so the generated name function is
     // what a comparison reads and it must spell them the pin's way.
     assert.match(
-        reachingModules.header,
+        unitNativeSources(reachingModules.header),
         /enum class PhysicsTriggerType \{\n {4}ENTERED,\n {4}EXITED,\n\};/,
     );
     assert.match(
-        reachingModules.source,
-        /case PhysicsTriggerType::ENTERED: return "ENTERED";/,
+        unitNativeSources(reachingModules.source),
+        /case PhysicsTriggerType::ENTERED:\s+return "ENTERED";/,
     );
     assert.match(
-        reachingModules.source,
-        /case PhysicsTriggerType::EXITED: return "EXITED";/,
+        unitNativeSources(reachingModules.source),
+        /case PhysicsTriggerType::EXITED:\s+return "EXITED";/,
     );
     // `registerTriggerDrain` drains through the post-step hook rather than
     // through a channel of its own, which is what orders a trigger event
@@ -554,7 +559,7 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
         'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
     );
     assert.match(
-        thinLowered.header,
+        unitNativeSources(thinLowered.header),
         /void enable_havok_thin_instance_physics\(PhysicsWorldHandle world, bool enable_teleport = true\);/,
     );
     assert.ok(

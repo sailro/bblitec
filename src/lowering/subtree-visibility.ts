@@ -1,5 +1,4 @@
 import type { LoweringContext } from "./context.js";
-import { recordAt } from "../compiler/record-access.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     collectionBinding,
@@ -62,16 +61,11 @@ export function subtreeVisibilityHeader(context: LoweringContext): string {
     };
     return `#pragma once
 #include <bblite/runtime.hpp>
+#include <bblite/units/subtree_visibility.hpp>
 #include <variant>
 #include <vector>
 
 namespace bbl::upstream {
-
-inline const MeshHandle* visibility_mesh(const MeshHandle& node) { return &node; }
-template <class... Kinds>
-const MeshHandle* visibility_mesh(const std::variant<Kinds...>& node) {
-    return std::get_if<MeshHandle>(&node);
-}
 
 // ${context.provenance(module, "cascade")}
 template <class Graph>
@@ -87,14 +81,6 @@ template <class Graph>
 void set_subtree_visible(Graph&& graph, const typename std::decay_t<Graph>::Node& node, bool v) {
 ${lower("setSubtreeVisible")}
 }
-
-// A mesh's children are meshes.
-struct MeshVisibilityGraph {
-    using Node = MeshHandle;
-    Engine& engine;
-    MeshVisibility& visible(MeshHandle mesh) { return ${recordAt("engine.meshes", "mesh")}.visible; }
-    const std::vector<MeshHandle>& children(MeshHandle mesh) { return ${recordAt("engine.meshes", "mesh")}.children; }
-};
 
 } // namespace bbl::upstream
 `;

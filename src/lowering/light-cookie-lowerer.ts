@@ -450,6 +450,7 @@ export function lowerLightCookies(
     const header = pinnedHeader(
         [
             "<bblite/runtime.hpp>",
+            "<bblite/units/light_cookie.hpp>",
             "",
             "<algorithm>",
             "<array>",
@@ -475,16 +476,6 @@ ${rangeWriter(context)}
 ${vectorCheck(context)}
 
 ${unitCoordinate(context)}
-
-/** Whether a stored texture is one of the 2D colour kinds a cookie may sample. */
-inline bool light_cookie_color_texture(const StoredTexture& texture) {
-    if (const auto* render = std::get_if<RenderTexture>(&texture))
-        return render->source != nullptr &&
-               render->source->reference.source == RenderTextureSource::render_target;
-    return std::holds_alternative<FileTexture>(texture) ||
-           std::holds_alternative<PixelsTexture>(texture) ||
-           std::holds_alternative<SolidTexture>(texture);
-}
 
 ${cookieCheck(context)}
 `,

@@ -2,19 +2,10 @@ import { recordAt } from "../../compiler/record-access.js";
 
 /** Native storage for source-constructed cameras; live pose scheduling is separate. */
 export function gltfCamerasCpp(): {
-    parentWriter: string;
     loading: string;
     poseRefresh: string;
 } {
     return {
-        parentWriter: `
-void set_gltf_camera_parent_world(CameraRecord& camera, const Matrix& parent_world) {
-    if (camera.has_parent_world && camera.parent_world == parent_world) return;
-    camera.parent_world = parent_world;
-    camera.has_parent_world = true;
-    dirty_camera_transform(camera);
-}
-`,
         loading: `
     if (load_cameras) {
         std::vector<CameraHandle> loaded_cameras;

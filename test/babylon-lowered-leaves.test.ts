@@ -14,6 +14,7 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 const BAKE_MODULE = "src/loader-babylon/bake-local-matrix.ts";
@@ -74,15 +75,15 @@ test("native Babylon pivot baking matches pinned positions, normals and degenera
         executable = join(directory, "check.exe");
     writeFileSync(
         source,
-        `#include <nlohmann/json.hpp>
+        `#include <bblite/units/babylon_loader.hpp>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cassert>
 #include <fstream>
-using Json=nlohmann::json;
+using namespace bbl::babylon_detail;
 ${cppFunction(loader, "void bake_local_matrix(")}
-${cppFunction(loader, "std::array<double, 16> babylon_local_matrix(")}
 ${cppFunction(new BabylonLowerer(changed).lowerLoaderAdapter().source, "void bake_local_matrix(").replace("bake_local_matrix(", "changed_bake(")}
 int main() {
     Json inputs,expected;
@@ -104,6 +105,7 @@ int main() {
 }`,
     );
     runNativeFixtureCompiler(native, [
+        pinnedTransformHeadersFlag(),
         "/O2",
         `/Fo:${directory}/`,
         `/Fe:${executable}`,

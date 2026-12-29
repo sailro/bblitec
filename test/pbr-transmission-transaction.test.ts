@@ -150,10 +150,12 @@ test("transmission transactions match source rebuild success, failure, disposal 
         `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
+#include <bblite/units/gltf_materials.hpp>
 #include <cassert>
 #include <fstream>
 #include <iostream>
 namespace bbl {
+using namespace gltf_detail;
 std::vector<std::string> events;
 std::string mode;
 std::string flag(bool value) { return value ? "true" : "false"; }

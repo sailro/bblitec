@@ -20,9 +20,11 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const module = "src/particle/particle-billboard.ts";
 type Props = {
@@ -169,6 +171,7 @@ std::vector<BillboardSpriteProps> recorded;
 void clear_billboard_sprites(Engine&, BillboardSystemHandle) { recorded.clear(); }
 double add_billboard_sprite_index(Engine&, BillboardSystemHandle, BillboardSpriteProps props) { recorded.push_back(props); return static_cast<double>(recorded.size() - 1); }
 ${particleRenderColumnsDeclaration()}
+${cppFunction(nativeUnitSource("units/node_particles.hpp"), "template <class Cells> double particle_sprite_cell(")}
 ${particleBillboardPresentation(context)}
 ${programs.join("\n")}
 void same(double actual, double expected) { assert(actual == expected); if (actual == 0.0) assert(std::signbit(actual) == std::signbit(expected)); }

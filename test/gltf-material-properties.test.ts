@@ -31,7 +31,6 @@ import {
 } from "../src/typescript-transpile.js";
 import {
     cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runNativeFixtureCompiler,
@@ -761,6 +760,7 @@ for (const [variant, context] of [
         #include <bblite/js_data.hpp>
         #include <bblite/pal_image_canvas.hpp>
         #include <bblite/runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <array>
         #include <cassert>
         #include <fstream>
@@ -771,23 +771,8 @@ for (const [variant, context] of [
         #include <type_traits>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonArray = ts::JsonValue::Array;
-            namespace upstream { struct ParsedGlbContainer {}; }
-            ${cppRecord(loader, "struct BufferViewInfo {")}
-            ${[
-                "ts::JsonValue required(",
-                "std::optional<ts::JsonValue> optional(",
-                "std::size_t unsigned_value(",
-                "std::string string_or(",
-                "std::vector<double> double_array(",
-                "std::optional<ts::JsonValue> texture_transform_value(",
-                "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-                "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-                "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
-                "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
-            ]
-                .map((signature) => cppFunction(loader, signature))
-                .join("\n")}
+            using namespace gltf_detail;
+            ${[].map((signature) => cppFunction(loader, signature)).join("\n")}
             ${lowerGltfParserJson(context)}
             ${lowerGltfMaterialAssembly(context)}
             ${lowerGltfFactorBake(context.sourceFile("src/math/color.ts"))}

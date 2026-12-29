@@ -198,82 +198,6 @@ const QUERY_METHODS: Readonly<Record<string, QueryMethod>> = {
     },
 };
 
-/** The native functions over the raw calls, whose bodies `QUERY_METHODS` asserts. */
-const QUERY_CALLS = `
-/** One \`NavMeshQuery\` call: its raw outputs, and whether Detour reported success. */
-struct NavQueryResult : bbl::pal::NavQueryScratch {
-    bool success = false;
-};
-struct NavPathResult {
-    std::vector<std::uint32_t> polys;
-    bool success = false;
-};
-struct NavStraightPathResult {
-    std::vector<float> points;
-    double count = 0;
-    bool success = false;
-};
-static std::array<double, 3> query_lanes(Vec3d value) { return {value.x, value.y, value.z}; }
-static Vec3d query_point(const NavQueryResult& result) {
-    return Vec3d{result.point.x, result.point.y, result.point.z};
-}
-static NavQueryResult query_nearest_poly(
-    bbl::pal::NavigationHandle plugin, Vec3d position, Vec3d half_extents) {
-    NavQueryResult result;
-    result.position = query_lanes(position);
-    result.extents = query_lanes(half_extents);
-    result.success = bbl::pal::navigation_status_succeed(
-        bbl::pal::navigation_raw_nearest_poly(plugin, result));
-    return result;
-}
-static NavQueryResult query_closest_point(
-    bbl::pal::NavigationHandle plugin, Vec3d position, Vec3d half_extents) {
-    NavQueryResult result;
-    result.position = query_lanes(position);
-    result.extents = query_lanes(half_extents);
-    result.success = bbl::pal::navigation_status_succeed(
-        bbl::pal::navigation_raw_closest_point(plugin, result));
-    return result;
-}
-static NavQueryResult query_closest_point_on_poly(
-    bbl::pal::NavigationHandle plugin, double poly_ref, Vec3d position) {
-    NavQueryResult result;
-    result.poly_ref = poly_ref;
-    result.position = query_lanes(position);
-    result.success = bbl::pal::navigation_status_succeed(
-        bbl::pal::navigation_raw_closest_point_on_poly(plugin, result));
-    return result;
-}
-static NavQueryResult query_raycast(
-    bbl::pal::NavigationHandle plugin, double start_ref, Vec3d start, Vec3d end) {
-    NavQueryResult result;
-    result.poly_ref = start_ref;
-    result.position = query_lanes(start);
-    result.end = query_lanes(end);
-    result.success = bbl::pal::navigation_status_succeed(
-        bbl::pal::navigation_raw_raycast(plugin, result));
-    return result;
-}
-static NavPathResult query_find_path(
-    bbl::pal::NavigationHandle plugin, double start_ref, double end_ref,
-    Vec3d start, Vec3d end, double max_polys) {
-    NavPathResult result;
-    result.success = bbl::pal::navigation_status_succeed(bbl::pal::navigation_raw_find_path(
-        plugin, start_ref, end_ref, query_lanes(start), query_lanes(end), max_polys,
-        result.polys));
-    return result;
-}
-static NavStraightPathResult query_find_straight_path(
-    bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end,
-    const std::vector<std::uint32_t>& polys, double max_points, double options) {
-    NavStraightPathResult result;
-    result.success = bbl::pal::navigation_status_succeed(bbl::pal::navigation_raw_straight_path(
-        plugin, query_lanes(start), query_lanes(end), polys, max_points, options,
-        result.points, result.count));
-    return result;
-}
-`;
-
 /** The value of `name` in an object literal a lowered body returns or passes. */
 function literalMember(
     literal: ts.ObjectLiteralExpression,
@@ -618,10 +542,6 @@ function wrapperComputePath(context: LoweringContext): string {
         },
     );
     return `// ${provenance("core", `${QUERY_CLASS}.computePath`)}
-struct NavComputedPath {
-    std::vector<Vec3d> path;
-    bool success = false;
-};
 static NavComputedPath query_compute_path(
     bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end) {
 ${body}
@@ -826,34 +746,13 @@ export function navigationSearchBoxes(context: LoweringContext): string {
     ].join("\n");
 }
 
-export const navigationMeshQueryDeclarations = `struct NavRaycastResult {
-    bool hit = false;
-    Vec3d hit_point{};
-};
-NavRaycastResult nav_raycast(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end);
-Vec3d nav_closest_point(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position);
-std::vector<Vec3d> nav_compute_path(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end);
-void agent_goto(
-    bbl::pal::NavCrowdHandle crowd,
-    double index,
-    Vec3d destination);`;
-
 /** The definitions, after `assert_navigation_ready`. */
 export function navigationMeshQueryDefinitions(
     context: LoweringContext,
 ): string {
     const lowered = (api: string): string =>
         `// ${context.provenance(NAVIGATION_MODULE, api)}`;
-    return `${QUERY_CALLS}
-${wrapperComputePath(context)}
+    return `${wrapperComputePath(context)}
 ${lowered("raycast")}
 NavRaycastResult nav_raycast(bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end) {
 ${pinnedQuery(context, "raycast", ["start", "end"], raycastResult)}

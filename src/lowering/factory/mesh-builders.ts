@@ -511,6 +511,7 @@ ${this.pinnedFactoryMeshCpp("createPolyhedron")}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/pal_mesh_attributes.hpp>
+#include <bblite/units/mesh_factories.hpp>
 ${features.includes("mesh:update-geometry") ? "#include <bblite/pal_mesh_geometry.hpp>\n" : ""}\
 #include <bblite/mesh_vertex_packing.hpp>
 #include <bblite/upstream/pinned_morph_weights.hpp>
@@ -534,6 +535,7 @@ ${
 namespace bbl {
 
 ${this.boxFactorySource(boxDataFactory)}${this.groundFactorySource(groundBuilderBody, heightMapGround, heightmapBody)}${this.planeAndSphereFactorySource(planeData, sphereBuilderBody)}${this.morphAndBuilderSource(morphBounds, reachedTorus, torusBuilderBody, computeNormals, discFactory, cylinderFactory, capsuleFactory, polyhedronFactory, ribbonFactory, torusKnotFactory, computeAabb)}${this.meshDataFactorySource(features.includes("mesh:update-attributes"))}${invalidation ? lowerRenderBundleInvalidation(this.context) : ""}${features.includes("mesh:resize-geometry") ? lowerMeshGeometryResize(this.context, invalidation) : ""}${features.includes("mesh:update-geometry") ? lowerMeshGeometryUpdates(this.context) : ""}} // namespace bbl
+#include <bblite/detail/mesh_factories_impl.inl>
 `,
         };
     }
@@ -1653,23 +1655,7 @@ ${body}
      * computeAabb's fold over those positions.
      */
     private boxFactorySource(boxDataFactory: string): string {
-        return `// The common return shape of the pinned typed-array builders. Their
-// bodies below are translated from the pinned AST by PinnedNumericLowerer;
-// this record is only the native carrier handed to create_mesh_from_data.
-using PinnedMeshData = MeshData;
-
-// A literal-sized pinned allocation lowers to std::array; a dynamic one
-// lowers to std::vector. Both return the same owned mesh-data buffer.
-template <typename T>
-static std::vector<T> mesh_data_buffer(std::vector<T>& values) {
-    return std::move(values);
-}
-template <typename T, std::size_t N>
-static std::vector<T> mesh_data_buffer(const std::array<T, N>& values) {
-    return {values.begin(), values.end()};
-}
-
-${boxDataFactory}
+        return `${boxDataFactory}
 MeshHandle create_box(Engine& engine, BoxOptions options) {
     const MeshData data =
         create_box_data(options.width, options.height, options.depth);
@@ -1858,42 +1844,6 @@ ${
     record.scene_morph_targets = true;
     upstream::store_morph_target_weights(record, targets.size(), weights);
     ++record.transform_version;
-}
-
-void attach_morph_target(
-    Engine& engine,
-    MeshHandle mesh,
-    const std::vector<float>& positions,
-    const std::vector<float>& normals,
-    double vertex_count,
-    float weight) {
-    attach_morph_targets_data(
-        engine,
-        mesh,
-        std::vector<MorphTargetEntry>{{positions, normals}},
-        vertex_count,
-        std::vector<float>{weight});
-}
-
-void set_morph_target_weights(
-    Engine& engine,
-    MeshHandle mesh,
-    const std::vector<float>& weights) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error(
-            "Invalid direct morph target mesh.");
-    }
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    if (!record.gpu_deformation && !record.morph_targets_attached) {
-        throw std::runtime_error(
-            "Morph target weights require an attached morph target.");
-    }
-    const std::size_t target_count =
-        record.geometry < engine.geometries.size() &&
-                !engine.geometries[record.geometry].morph_positions.empty()
-            ? engine.geometries[record.geometry].morph_positions.size()
-            : std::max<std::size_t>(weights.size(), 1u);
-    upstream::store_morph_target_weights(record, target_count, weights);
 }
 
 ${

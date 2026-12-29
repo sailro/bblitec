@@ -107,6 +107,8 @@ function cameraFiles(arcRotate: boolean): Record<string, string> {
         files["bblite/upstream/camera_math.hpp"] = camera.header;
         files["bblite/upstream/pinned_matrix.hpp"] =
             pinnedMatrixHeader(context);
+        files["bblite/upstream/pinned_world_transform.hpp"] =
+            pinnedWorldTransformHeader(context);
         files["arc.cpp"] = camera.source;
     }
     return files;

@@ -282,26 +282,7 @@ function refreshedOverridesCpp(
             return undefined;
         },
     });
-    return `// ${context.provenance(refreshModule, "enableRenderTaskMeshRefresh", `${taskModule}#queueMesh`)}
-static void order_render_task_generation(FrameTaskRecord& task) {
-    std::stable_partition(task.render_meshes.begin(), task.render_meshes.end(),
-                          [](const RenderTaskMesh& entry) { return !entry.follows_material; });
-}
-
-static void insert_render_task_mesh(FrameTaskRecord& task, RenderTaskMesh entry) {
-    if (task.record_state == FrameTaskRecordState::recorded) {
-        order_render_task_generation(task);
-        task.render_meshes.push_back(std::move(entry));
-        return;
-    }
-    const auto queue = entry.follows_material
-        ? std::find_if(task.render_meshes.begin(), task.render_meshes.end(),
-                       [](const RenderTaskMesh& candidate) { return !candidate.follows_material; })
-        : task.render_meshes.end();
-    task.render_meshes.insert(queue, std::move(entry));
-}
-
-static void rebind_queued_render_task_mesh(Engine& engine, FrameTaskRecord& record,
+    return `static void rebind_queued_render_task_mesh(Engine& engine, FrameTaskRecord& record,
                                            const RenderTaskMesh& entry) {
     initialize_render_task_shader_material(engine, record, entry);
     initialize_refreshed_render_task_shader_materials(engine, record);

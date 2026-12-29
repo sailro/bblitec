@@ -19,6 +19,7 @@ Source pin: [upstream/babylon-lite.json](../upstream/babylon-lite.json). `upstre
 | Pinned execution | `pinned-*.ts`, `executed-module-assets.ts` | Source producers and recording adapters |
 | Lowerers | `src/lowering/` | Pinned AST translation |
 | Runtime | `native/include/bblite/` | Handles, JS identities, scene state, scheduling |
+| Unit support | `native/include/bblite/{units,detail}/` | The program-independent C++ of generated units: inline helpers and types in `units/<unit>.hpp`, external definitions in `detail/<unit>_impl.inl`, included by the unit that reaches them |
 | Shared PAL | `native/src/pal*.{hpp,cpp}` | Platform services and transport |
 | GPU PALs | `pal_sdl_gpu*`, `pal_dawn*` | [Backends](backends.md) |
 | Subsystem PALs | `pal_ui_rml*`, `pal_audio_labsound*`, `pal_physics_bullet*`, navigation | Library adaptation |

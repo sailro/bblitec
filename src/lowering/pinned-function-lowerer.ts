@@ -677,13 +677,12 @@ export const PINNED_FLOAT_ARRAY_METHODS: NonNullable<
 
 /**
  * `packMat4IntoF32`'s fast path: one sixteen-element matrix at source
- * offset zero, which the pin's own `view.set(src, offsetFloats)` copies.
- * The slab walk behind the guard is asserted present and not translated,
- * so a caller reaching it is a pin change this lowering refuses.
+ * offset zero, which the pin's own `view.set(src, offsetFloats)` copies
+ * (`bblite/units/pack_mat4.hpp`). The slab walk behind the guard is asserted
+ * present and not translated, so a caller reaching it is a pin change this
+ * lowering refuses.
  */
-export function lowerPackMat4IntoF32FastPathCpp(
-    context: LoweringContext,
-): string {
+export function assertPackMat4IntoF32FastPath(context: LoweringContext): void {
     const module = "src/math/pack-mat4-into-f32.ts";
     const { declaration } = context.functionDeclaration(
         module,
@@ -708,17 +707,6 @@ export function lowerPackMat4IntoF32FastPathCpp(
                 "at source offset zero through view.set.",
         );
     }
-    return `// ${context.provenance(module, "packMat4IntoF32")}
-// The fast path: one matrix, source offset zero, \`view.set(src, offset)\`.
-void pack_mat4_into_f32(
-    float* view,
-    const std::array<float, 16>& mat,
-    double offset_floats) {
-    std::copy_n(
-        mat.data(),
-        16,
-        view + static_cast<std::size_t>(offset_floats));
-}`;
 }
 
 /** A pinned function of scalars (and at most a Mat4Storage target), as C++. */

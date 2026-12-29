@@ -565,6 +565,7 @@ ${payloads.map((field) => `        &record.${field}_rgba,`).join("\n")}
             header: `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/splat_geometry.hpp>
 
 #include <array>
 #include <cstddef>
@@ -574,49 +575,14 @@ ${payloads.map((field) => `        &record.${field}_rgba,`).join("\n")}
 
 namespace bbl::upstream {
 
-/** The texel grid the four splat data textures share. */
-struct SplatTextureSize {
-    double width;
-    double height;
-};
-
-/** ${symbolName}'s result: four RGBA32F texture payloads plus the centres
- *  the sort reads and the bounds the camera frames. */
-struct SplatGeometry {
-    double vertexCount = 0.0;
-    double textureWidth = 0.0;
-    double textureHeight = 0.0;
-    double boundMin[3]{};
-    double boundMax[3]{};
-    std::vector<float> positions;
-    std::vector<float> centersRGBA;
-    std::vector<float> covARGBA;
-    std::vector<float> covBRGBA;
-    std::vector<float> colorsRGBA;
-};
-
 /** Bytes per splat in the packaged row buffer. */
 inline constexpr std::size_t splat_row_length = ${rowLength}u;
 
 ${gpuConstants}
 
-SplatGeometry build_splat_geometry(std::span<const std::uint8_t> rows);
-
 } // namespace bbl::upstream
 
 namespace bbl {
-
-/**
- * Moves one geometry build onto a cloud's record.
- *
- * Two callers fill exactly these fields -- the loader once, and the
- * transform bake again from rewritten rows -- so the assignment has one
- * home rather than two that must agree. It writes only port records, which
- * is why it is not in \`upstream\`.
- */
-void apply_splat_geometry(
-    SplatMeshRecord& record,
-    upstream::SplatGeometry& geometry);
 
 } // namespace bbl
 `,
@@ -1033,16 +999,7 @@ inline bool splat_update_returns(const CameraRecord* camera) {
             ]),
             calls: new Map(),
         });
-        return `// ${this.context.provenance(SORT_MODULE_MESH, "createGaussianSplattingMesh.updateData")}
-js::ArrayBuffer splat_data(const Engine& engine, SplatMeshHandle splat) {
-    const auto& retained = ${recordAt("engine.splat_meshes", "splat")}.splats_data;
-    if (!retained) {
-        throw std::runtime_error("The splat source buffer was not retained by this scene.");
-    }
-    return *retained;
-}
-
-void update_splat_data(
+        return `void update_splat_data(
     Engine& engine,
     SplatMeshHandle splat,
     const js::ArrayBuffer& buffer) {
@@ -1192,31 +1149,6 @@ ${harmonicsInclude}
 
 namespace bbl {
 
-// The record fields one geometry build fills, in one place: the loader
-// builds them once and the transform bake rebuilds them from rewritten
-// rows, and a field only one of the two carried would be the drift.
-void apply_splat_geometry(
-    SplatMeshRecord& record,
-    upstream::SplatGeometry& geometry) {
-    record.vertex_count =
-        static_cast<std::uint32_t>(geometry.vertexCount);
-    record.texture_width =
-        static_cast<std::uint32_t>(geometry.textureWidth);
-    record.texture_height =
-        static_cast<std::uint32_t>(geometry.textureHeight);
-    for (std::size_t axis = 0; axis < 3u; ++axis) {
-        record.bound_min[axis] =
-            static_cast<float>(geometry.boundMin[axis]);
-        record.bound_max[axis] =
-            static_cast<float>(geometry.boundMax[axis]);
-    }
-    record.positions = std::move(geometry.positions);
-    record.centers_rgba = std::move(geometry.centersRGBA);
-    record.cov_a_rgba = std::move(geometry.covARGBA);
-    record.cov_b_rgba = std::move(geometry.covBRGBA);
-    record.colors_rgba = std::move(geometry.colorsRGBA);
-}
-
 ${options.retainRows ? this.lowerDataLifecycle() : ""}
 
 // createGaussianSplattingMesh: the engine half of attachParsedSplat, which
@@ -1242,12 +1174,6 @@ ${retention}    engine.splat_meshes.push_back(std::move(record));
         static_cast<std::uint32_t>(engine.splat_meshes.size() - 1)};
 }
 
-// attachGaussianSplattingMesh: the scene half, which pushes the renderable
-// onto the scene's own list.
-void attach_gaussian_splatting_mesh(Scene& scene, SplatMeshHandle splat) {
-    scene.splat_meshes.push_back(splat);
-}
-
 SplatMeshHandle load_splat(Scene& scene, const std::string& path) {
     if (!scene.engine) {
         throw std::runtime_error("loadSplat requires a scene engine.");
@@ -1263,6 +1189,7 @@ ${harmonics}    attach_gaussian_splatting_mesh(scene, handle);
 }
 ${containerLoaders}
 } // namespace bbl
+#include <bblite/detail/splat_loader_impl.inl>
 `,
         };
     }
@@ -1473,6 +1400,7 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_harmonics.hpp>",
                     "<bblite/upstream/render_capabilities.hpp>",
                     "",
                     "<cstddef>",
@@ -1483,27 +1411,6 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
 /** The spherical-harmonic degree this scene's packaged cloud parsed to. */
 inline constexpr std::uint32_t splat_sh_degree = ${this.shDegree}u;
 
-/**
- * The rgba32uint payloads that degree binds, from the pin's own
- * \`SH_TEXTURE_COUNT\` table by way of the generated capability define. The
- * packer below folds the pin's OTHER statement of the same quantity
- * (\`Math.ceil(shCoefficientCount / 16)\`) and refuses if the two disagree,
- * which is the only way this port can tell that one of them moved.
- */
-inline constexpr std::size_t splat_sh_texture_count =
-    static_cast<std::size_t>(BBLITE_SPLAT_SH_TEXTURES);
-
-/**
- * One cloud's packed SH payloads, one per texture, in binding order.
- *
- * Each is width * height * 16 bytes, zero where the grid runs past the
- * splats, which is what the pin's own zero-initialized \`new U8\` gives it.
- */
-std::vector<std::vector<std::uint8_t>> build_splat_sh_textures(
-    const std::vector<std::uint8_t>& sh_flat,
-    double texture_width,
-    double texture_height,
-    double splat_count);
 `,
             ),
             source: `// ${this.context.provenance(
@@ -1952,29 +1859,18 @@ ${writes.join("\n")}
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_bake.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
                     "<vector>",
                 ],
                 `
-/**
- * Rewrites every splat row so the cloud renders identically under an
- * identity transform.
- *
- * The caller supplies the pin's fresh buffer copy, then hands that copy to
- * \`update_splat_data\` after this numeric body has rewritten its rows.
- */
-void bake_splat_transform(
-    std::vector<std::uint8_t>& rows,
-    const std::array<float, 16>& transform);
-
-/** The TRS \`bakeCurrentTransformIntoVertices\` leaves behind. */
-void reset_splat_transform(SplatMeshRecord& mesh);
 `,
             ),
             source: `// ${this.context.provenance(BAKE_MODULE, symbolName)}
 #include <bblite/js_data.hpp>
+#include <bblite/units/mat4_decompose.hpp>
 #include <bblite/upstream/splat_bake.hpp>
 #include <bblite/upstream/splat_geometry.hpp>
 #include <bblite/upstream/splat_sort.hpp>
@@ -2002,25 +1898,7 @@ ${body}
 ${reset}
 
 } // namespace bbl::upstream
-
-namespace bbl {
-
-void bake_current_transform_into_vertices(
-    Engine& engine,
-    SplatMeshHandle splat) {
-    SplatMeshRecord& mesh = ${recordAt("engine.splat_meshes", "splat")};
-    const js::ArrayBuffer original = splat_data(engine, splat);
-    // \`mesh.worldMatrix\` — the same composition every other consumer of a
-    // cloud's world reads, re-derived rather than cached.
-    const std::array<float, 16> world = upstream::build_splat_world(mesh);
-    std::vector<std::uint8_t> rows(
-        original.data(), original.data() + original.byte_length());
-    upstream::bake_splat_transform(rows, world);
-    update_splat_data(engine, splat, js::ArrayBuffer(std::move(rows)));
-    upstream::reset_splat_transform(mesh);
-}
-
-} // namespace bbl
+#include <bblite/detail/splat_bake_impl.inl>
 `,
         };
     }
@@ -2091,6 +1969,7 @@ void bake_current_transform_into_vertices(
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_sort.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
@@ -2098,28 +1977,6 @@ void bake_current_transform_into_vertices(
                 ],
                 `
 ${updateGuard}
-
-/** Per-cloud scratch reused across sorts, sized once per upload. */
-struct SplatSortScratch {
-    std::vector<float> depths;
-    std::vector<std::uint32_t> counts;
-};
-
-/** Sort-key bit width for a cloud. */
-double splat_sort_bucket_bits(double vertex_count);
-
-SplatSortScratch create_splat_sort_scratch(double vertex_count);
-
-/**
- * A cloud's world matrix, composed from its own TRS.
- *
- * A GaussianSplattingMesh is a SceneNode upstream and takes its world
- * matrix from composeTrsLocalMatrix like every other node, so this is the
- * shared \`trs_matrix\` over a record carrying the same lanes. The two
- * consumers below both re-derive it per frame rather than reading a cache,
- * which is why nothing here invalidates one.
- */
-std::array<float, 16> build_splat_world(const SplatMeshRecord& mesh);
 
 /** The pin's own splat UBO: three matrices then viewport/focal/dataSize${
                     this.shDegree > 0
@@ -2144,25 +2001,6 @@ void write_splat_uniforms(
     double texture_width,
     double texture_height${eyeParameterDeclaration});
 
-/**
- * Whether the view-depth kernel drifted far enough to re-sort, updating
- * depth_transform to the new one when it did.
- *
- * The pin's postSplatSortIfDirty minus its worker queueing; the lowerer
- * states that boundary and refuses if it moves.
- */
-bool splat_sort_dirty(
-    const std::array<float, 16>& world,
-    const std::array<float, 16>& view,
-    std::array<float, 4>& depth_transform);
-
-/** Writes the back-to-front splat order into order[0..vertex_count). */
-void sort_splats_back_to_front(
-    const std::vector<float>& positions,
-    double vertex_count,
-    const std::array<float, 4>& depth_transform,
-    std::vector<std::uint32_t>& order,
-    SplatSortScratch& scratch);
 `,
             ),
             source: `// ${this.context.provenance(SORT_MODULE, symbolName)}

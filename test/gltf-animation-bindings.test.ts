@@ -12,13 +12,9 @@ import {
 import { readAnimationBindings } from "../src/gltf-animation-bindings.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import { gltfAnimationBindingsCpp } from "../src/lowering/gltf/animation-bindings.js";
-import { gltfAnimationPoseStorageCpp } from "../src/lowering/gltf/animation-pose-storage.js";
 import { doctoredContext } from "./doctored-store.js";
 import { gltfMeshPlan, readPackedGltfAttribute } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
-    cppRecord,
     cppSection,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -381,22 +377,14 @@ test("native binding transport keeps source targets, exclusions and matrix bits"
     );
     writeFileSync(
         file,
-        `#include <bblite/ts_runtime.hpp>
+        `#include <bblite/units/gltf_animation.hpp>
 #include <array>
 #include <bit>
 #include <cassert>
 #include <fstream>
 #include <memory>
-#include <bblite/js_callback.hpp>
-namespace ts = bbl::ts;
-namespace js = bbl::js;
-using Matrix = std::array<float, 16>;
-// The binding's mesh identity, as bblite/runtime.hpp declares it.
-struct MeshHandle { std::uint32_t value = 0; std::uint32_t generation = 0; };
-${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
-${gltfAnimationBindingsCpp()}
-${gltfAnimationPoseStorageCpp().split("template<class ReadFloats,class BindPointer>")[0]}
-${cppRecord(loader, "struct AnimatedMeshBinding {")}
+using namespace bbl;
+using namespace bbl::gltf_detail;
 void check(const nlohmann::json& input) {
     const auto document = ts::JsonValue::from_native(input.at("plan"));
     auto read_matrices = [&](std::size_t index, std::size_t count) {

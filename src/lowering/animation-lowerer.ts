@@ -107,20 +107,11 @@ export class AnimationLowerer {
         options: {
             /** The scene reached `setAnimationAdditive`. */
             additive?: boolean;
-            /** The scene writes `group.currentTime` directly. */
-            groupTime?: boolean;
             /** The scene writes `group.speedRatio` directly. */
             groupSpeed?: boolean;
-            /** The scene assigns `group.mask`. */
-            groupMask?: boolean;
         } = {},
     ): LoweredSource {
-        const {
-            additive = false,
-            groupTime = false,
-            groupSpeed = false,
-            groupMask = false,
-        } = options;
+        const { additive = false, groupSpeed = false } = options;
         const groupModule = "src/animation/animation-group.ts";
         const writers: Record<string, (value: string) => string> = {
             isPlaying: (value) =>
@@ -281,44 +272,6 @@ export class AnimationLowerer {
             groupFile,
             "DEFAULT_FRAME_RATE",
         );
-        const loopWriter = `void set_animation_loop(
-    Engine& engine,
-    AnimationGroupHandle group,
-    bool loop) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_loop) {
-        asset.set_clip_loop(record.clip, loop);
-    }
-}`;
-        const seekWriter = `void go_to_frame(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double frame,
-    bool with_engine) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.animation_go_to_frame) {
-        asset.animation_go_to_frame(record.clip, frame, with_engine);
-    }
-}`;
-        // `group.currentTime` is a public mutable field upstream, so the
-        // direct write is the whole operation — the same writer route the
-        // operations above and `loopAnimation` take. Whoever drives the
-        // group applies the pose on its next tick, exactly as upstream.
-        const timeWriter = `void set_animation_current_time(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double time) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_time) {
-        asset.set_clip_time(record.clip, time);
-    }
-}`;
         // `syncControllerFromGroup` is the whole of what a speed ratio
         // does upstream: it pushes the group's field onto the controller,
         // whose tick advances `time += (deltaMs / 1000) * speedRatio`. The
@@ -355,26 +308,10 @@ export class AnimationLowerer {
                 "glTF group speed ratio",
             );
         }
-        const speedWriter = `void set_animation_speed_ratio(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double speed_ratio) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_speed_ratio) {
-        asset.set_clip_speed_ratio(record.clip, speed_ratio);
-    }
-}`;
         const operations = [
             operation("playAnimation", "play_animation"),
             operation("pauseAnimation", "pause_animation"),
             operation("stopAnimation", "stop_animation"),
-            loopWriter,
-            seekWriter,
-            ...(groupTime ? [timeWriter] : []),
-            ...(groupSpeed ? [speedWriter] : []),
-            ...(groupMask ? [this.lowerSetAnimationMask()] : []),
             ...(additive
                 ? [this.lowerSetAnimationAdditive(defaultFrameRate)]
                 : []),
@@ -389,35 +326,17 @@ export class AnimationLowerer {
                 "playAnimation,pauseAnimation,stopAnimation,goToFrame",
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/animation_group.hpp>
 ${additive ? "\n#include <cmath>" : ""}
 #include <stdexcept>
 
 namespace bbl {
-namespace {
-
-const AnimationGroupRecord& group_record(
-    Engine& engine,
-    AnimationGroupHandle group) {
-    if (group.value >= engine.animation_groups.size()) {
-        throw std::runtime_error("Invalid animation group handle.");
-    }
-    return ${recordAt("engine.animation_groups", "group")};
-}
-
-AssetRecord& group_asset(
-    Engine& engine,
-    const AnimationGroupRecord& record) {
-    if (record.asset >= engine.assets.size()) {
-        throw std::runtime_error("Invalid asset handle.");
-    }
-    return engine.assets[record.asset];
-}
-
-}  // namespace
+using namespace animation_group_detail;
 
 ${operations}
 
 } // namespace bbl
+#include <bblite/detail/animation_group_impl.inl>
 `,
         };
     }
@@ -563,40 +482,7 @@ ${operations}
                 "glTF clips now carry their own frameRate; the additive frame conversion must read it instead of the default.",
             );
         }
-        return `/**
- * ${this.context.provenance(mixerModule, "setAnimationAdditive")}
- */
-void set_animation_additive(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double reference_time) {
-    // The pinned guard; generation has already refused a
-    // non-static or negative reference, so this is the runtime mirror.
-    if (
-        !std::isfinite(reference_time) ||
-        reference_time < 0.0) {
-        throw std::runtime_error(
-            "Additive animation reference time must be a finite "
-            "non-negative number.");
-    }
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_additive) {
-        asset.set_clip_additive(record.clip, reference_time);
-    }
-    // getAnimationGroupOwner + enableAnimationBlending: the manager
-    // addAnimationGroups attached, when there is one, gains the glTF
-    // mixer as its category handler. setAnimationTaskCategoryHandler
-    // keeps ONE handler per manager, so this replaces rather than
-    // composes.
-    if (const auto manager = record.animation_owner.lock()) {
-        manager->category_handler =
-            AnimationCategoryHandler::gltf_mixer;
-    }
-}
-
-void set_animation_additive_from_frame(
+        return `void set_animation_additive_from_frame(
     Engine& engine,
     AnimationGroupHandle group,
     double reference_frame) {
@@ -606,26 +492,6 @@ void set_animation_additive_from_frame(
         engine,
         group,
         reference_frame / ${this.context.doubleLiteral(defaultFrameRate)});
-}`;
-    }
-
-    /**
-     * `group.mask = createAnimationGroupMask(names, mode)`: the names and
-     * mode the loader's own mask lowering stores on the clip
-     * (`gltf/animation-mask.ts`).
-     */
-    private lowerSetAnimationMask(): string {
-        return `void set_animation_mask(
-    Engine& engine,
-    AnimationGroupHandle group,
-    const std::vector<std::string>& names,
-    bool include) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_mask) {
-        asset.set_clip_mask(record.clip, names, include);
-    }
 }`;
     }
 
@@ -960,13 +826,6 @@ void set_animation_weight(
     store_animation_weight(${recordAt("engine.animation_groups", "group")}.weight, weight);
 }
 
-void enable_animation_blending(
-    PropertyAnimationManager manager) {
-    // setAnimationTaskCategoryHandler keeps ONE handler per manager, so
-    // the second opt-in replaces the first rather than composing.
-    require_manager(manager).category_handler =
-        AnimationCategoryHandler::gltf_mixer;
-}
 `;
     }
 
@@ -1043,43 +902,11 @@ void set_animation_weight(
     store_animation_weight(group->weight, weight);
 }
 
-void enable_property_animation_blending(
-    PropertyAnimationManager manager) {
-    require_manager(manager).category_handler =
-        AnimationCategoryHandler::property_mixer;
-}
 `
             : "";
         const fades = weightFades ? lowerWeightFades(this.context) : undefined;
         const weightFadeSource = fades
             ? `
-bool same_animation_weight_fade_target(
-    const AnimationWeightFadeTarget& left,
-    const AnimationWeightFadeTarget& right) {
-    if (left.kind != right.kind) return false;
-    if (left.kind == AnimationWeightFadeTargetKind::property) {
-        return left.property_group == right.property_group;
-    }
-    return left.gltf_group.value == right.gltf_group.value;
-}
-
-double& animation_weight_fade_target_weight(
-    Engine& engine,
-    const AnimationWeightFadeTarget& target) {
-    if (target.kind == AnimationWeightFadeTargetKind::property) {
-        if (!target.property_group) {
-            throw std::runtime_error(
-                "Property animation group is null.");
-        }
-        return target.property_group->weight;
-    }
-    if (target.gltf_group.value >= engine.animation_groups.size()) {
-        throw std::runtime_error(
-            "Invalid animation group handle.");
-    }
-    return ${recordAt("engine.animation_groups", "target.gltf_group")}.weight;
-}
-
 ${this.lowerWeightFadeUpdate()}
 
 ${lowerWeightFadeHook(this.context)}
@@ -1120,36 +947,6 @@ ${fades.schedule}`
                 : "";
         const weightHelpers = `${weightValidationHelper}
 
-PropertyAnimationManagerRecord& require_manager(
-    const PropertyAnimationManager& manager) {
-    if (!manager) {
-        throw std::runtime_error(
-            "Property animation manager is null.");
-    }
-    return *manager;
-}
-
-PropertyAnimationManagerRecord& bind_manager_engine(
-    const PropertyAnimationManager& manager,
-    Engine& engine) {
-    PropertyAnimationManagerRecord& owner =
-        require_manager(manager);
-    if (owner.engine && owner.engine != &engine) {
-        throw std::runtime_error(
-            "Animation manager and group/scene belong to different engines.");
-    }
-    if (!owner.engine) {
-        owner.engine = &engine;
-        engine.animation_managers.push_back(manager);
-    }
-    return owner;
-}
-
-double animation_group_order(Engine& engine, const AnimationGroupReference& reference) {
-    if (reference.kind == AnimationWeightFadeTargetKind::property)
-        return reference.property_group->animation_order.order;
-    return ${recordAt("engine.animation_groups", "reference.gltf_group")}.animation_order.order;
-}
 ${lowerAnimationGroupRegistration(this.context)}
 ${lowerPropertyAnimationPlayback(this.context)}
 ${lowerAnimationManagerDispatch(this.context)}
@@ -1175,6 +972,7 @@ ${lowerAnimationManagerDispatch(this.context)}
             )}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/animation_property.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1192,31 +990,9 @@ ${evaluator}
 } // namespace bbl::upstream
 
 namespace bbl {
+using namespace animation_property_detail;
 namespace {
 ${trackArity}
-// ${this.context.provenance(propertyModule, "createSampler")}
-// A track's keys as the pinned sampler's Float32Array \`input\` (one time
-// per key) and \`output\` (\`stride\` lanes per key), read in place.
-struct PropertyTrackTimes {
-    std::span<const PropertyAnimationKey> keys;
-    std::size_t size() const { return keys.size(); }
-    float operator[](std::size_t index) const { return keys[index].time; }
-};
-
-struct PropertyTrackLanes {
-    std::span<const PropertyAnimationKey> keys;
-    std::size_t stride = 1;
-    float operator[](std::size_t index) const {
-        return keys[index / stride].value[index % stride];
-    }
-};
-
-struct PropertyTrackSampler {
-    PropertyTrackTimes input;
-    PropertyTrackLanes output;
-    double interpolation = 0.0;
-};
-
 // evaluateSampler over one track, on the track's own rotation flag, which
 // the clip derived from its path -- so a path naming one component of a
 // quaternion lerps that number, as it does upstream.
@@ -1420,25 +1196,6 @@ void tick_animation_group_reference(
         owner && owner->source_engine_present);
 }
 
-PropertyAnimationManager create_animation_manager(
-    PropertyAnimationManagerOptions options) {
-    auto manager = js::make_gc_shared<PropertyAnimationManagerRecord>();
-    manager->fixed_delta_ms = options.fixed_delta_ms;
-    manager->on_update = std::move(options.on_update);
-    manager->source_engine_present = options.source_engine_present.value_or(false);
-    return manager;
-}
-
-PropertyAnimationManager create_animation_manager(
-    Engine& engine,
-    PropertyAnimationManagerOptions options) {
-    const bool source_engine_present = options.source_engine_present.value_or(true);
-    auto manager = create_animation_manager(std::move(options));
-    manager->source_engine_present = source_engine_present;
-    bind_manager_engine(manager, engine);
-    return manager;
-}
-
 void update_animation_manager(
     PropertyAnimationManager manager,
     Engine& engine,
@@ -1547,6 +1304,7 @@ void go_to_frame(
 }
 
 } // namespace bbl
+#include <bblite/detail/animation_property_impl.inl>
 `,
         };
     }

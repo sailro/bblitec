@@ -545,11 +545,7 @@ function lowerWeightedMask(context: LoweringContext): string {
         },
         returnValue: (expression, lowerer) => lowerer.expression(expression!),
     });
-    return `double weighted_mask_name_index(const std::vector<std::string>& names, const std::string& name) {
-    const auto found = std::find(names.begin(), names.end(), name);
-    return found == names.end() ? -1.0 : static_cast<double>(found - names.begin());
-}
-// ${context.provenance(module, "channelMaskedOut")}
+    return `// ${context.provenance(module, "channelMaskedOut")}
 template<class Group> bool gltf_weighted_channel_masked_out(const Group& group, double channel_index, double node_index) {
 ${body}
 }`;

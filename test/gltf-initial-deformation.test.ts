@@ -366,6 +366,7 @@ test("native initial deformation carries the source palette and static morph wei
         `#define BBLITE_GPU_MORPH_STORAGE 1
 #include <bblite/runtime.hpp>
 #include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_loader.hpp>
 #include "pinned_matrix.hpp"
 #include "pinned_morph_weights.hpp"
 #include "pinned_world_transform.hpp"
@@ -374,9 +375,8 @@ test("native initial deformation carries the source palette and static morph wei
 #include <cstring>
 #include <fstream>
 namespace bbl {
-using Matrix = std::array<float, 16>;
-${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,", "std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
-${cppFunction(loader, "struct PreparedGltfMeshMeta {")};
+using namespace gltf_detail;
+${cppFunction(loader, "void publish_gltf_deformation(")}
 void check(const nlohmann::json& input) {
     const auto planned = ts::JsonValue::from_native(input.at("mesh"));
     const auto planned_skin = optional(planned, "skin"); const auto planned_morph = optional(planned, "morph");

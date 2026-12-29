@@ -883,6 +883,7 @@ ${body}
 // ${this.context.provenance(pipelineModule, "billboard vertex layout")}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/billboard_types.hpp>
 #include <bblite/features/has_picking.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 
@@ -893,18 +894,6 @@ ${body}
 #include <vector>
 
 namespace bbl::upstream {
-
-/**
- * The per-instance vertex attributes at the pin's own byte offsets, and the
- * stride billboard-sprite.ts derives from its floats-per-sprite. Both render
- * backends translate these rows into their API's descriptors, so the numbers
- * exist once, here.
- */
-struct BillboardInstanceAttribute {
-    std::uint32_t shader_location;
-    std::uint32_t byte_offset;
-    std::uint32_t float_count;
-};
 
 ${vertexAttributeTableCpp("BillboardInstanceAttribute", "billboard_instance_attributes", rows)}
 
@@ -935,11 +924,6 @@ ${blendFactoriesCpp(blends, "billboard", "billboard-blend.ts")}
 } // namespace bbl
 
 namespace bbl::upstream {
-
-/** The quad, expanded in the vertex stage; six indices, one draw. */
-inline constexpr std::array<std::uint16_t, 6> billboard_index_data{
-    {0u, 1u, 2u, 0u, 2u, 3u}};
-
 
 /**
  * The per-system block: the opacity multiplier, the lock axis (the facing
@@ -1072,6 +1056,7 @@ inline void billboard_upload_instances(
             source: `// ${provenance}
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/billboard_system.hpp>
+#include <bblite/units/billboard_system.hpp>
 // resolveSpriteFrame is the shared atlas module's, lowered once beside the
 // 2D layer's own layout.
 #include <bblite/upstream/sprite_layer.hpp>
@@ -1193,72 +1178,8 @@ void clear_billboard_sprites(Engine& engine, BillboardSystemHandle system) {
     clear_billboard_sprites(billboard_system_view(engine, system));
 }
 
-// setBillboardShaderParams: the fx UBO the pipeline binds reads these four
-// floats each frame. A system without a custom shader has no fx block to
-// read them, which is the pin's own "no visual effect unless".
-void set_billboard_shader_params(
-    Engine& engine,
-    BillboardSystemHandle system,
-    Vec4 params) {
-    if (system.value >= engine.billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    ${recordAt("engine.billboard_systems", "system")}.shader_params = params;
-}
-
-// render/alpha-to-coverage.ts setAlphaToCoverage: membership of the enabled
-// set, a flag on the record because the record IS the target. The pin reads
-// it when a scene binds the system's renderable (render-task-base.ts
-// _buildBindings -> billboard-pipeline.ts getOrCreateBillboardPipeline), and
-// only for a cutout system on a multisampled target; a native pass resolves
-// it the same way when it is built. A registered scene rebinds a renderable
-// it already draws only when a later scene mutation bumps its renderable
-// version, which the native passes do not track, so the one change that
-// binding would observe refuses; every other change is the pin's no-op or
-// is read when the renderable binds.
-void set_billboard_alpha_to_coverage(
-    Engine& engine,
-    BillboardSystemHandle system,
-    bool enabled) {
-    if (system.value >= engine.billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    BillboardSystemRecord& record = ${recordAt("engine.billboard_systems", "system")};
-    if (record.alpha_to_coverage == enabled) return;
-    const bool observable = record.depth_mode == BillboardDepthMode::cutout &&
-        upstream::preferred_sample_count(engine.options.msaa_samples) > 1u;
-    if (observable)
-        for (const auto& registered : engine.scenes()) {
-            if (!registered) continue;
-            const auto& drawn = registered->state->billboard_renderables;
-            if (std::any_of(drawn.begin(), drawn.end(),
-                            [&](BillboardSystemHandle member) { return member.value == system.value; })) {
-                throw std::runtime_error(
-                    "setAlphaToCoverage: alpha-to-coverage is immutable WebGPU pipeline state, so call "
-                    "this before registerScene; a cutout billboard system a registered multisampled "
-                    "scene draws takes the change only when that scene rebinds its renderables, which "
-                    "is not represented.");
-            }
-        }
-    record.alpha_to_coverage = enabled;
-}
-
-// A new member becomes pickable immediately and drawable at the next build.
-void add_billboard_system(
-    Scene& scene,
-    BillboardSystemHandle system) {
-    if (!scene.engine) {
-        throw std::runtime_error("Scene has no engine.");
-    }
-    if (system.value >= scene.engine->billboard_systems.size()) {
-        throw std::runtime_error("Invalid billboard system handle.");
-    }
-    if (add_scene_renderable(scene, scene.state->billboard_members, system.value, [system](SceneState& state) {
-        state.billboard_renderables.push_back(system);
-    })) scene.billboard_systems.push_back(system);
-}
-
 } // namespace bbl
+#include <bblite/detail/billboard_system_impl.inl>
 `,
         };
     }

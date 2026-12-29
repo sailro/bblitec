@@ -22,6 +22,7 @@ import {
 import { inlineCpp } from "./generated-cpp.js";
 import {
     cppFunction,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runGeneratedProgram,
     runNativeFixture,
@@ -188,6 +189,7 @@ test("a scene binds each node material's own input slots, which outlive their en
             "lifecycle.hpp": `#include <bblite/js_aggregate_error.hpp>
 namespace bbl {
 ${[
+    meshMaterialSceneOwners(),
     lowerMeshMaterialSetter(context),
     cppFunction(solid, "SolidTexture create_solid_texture("),
     ...[

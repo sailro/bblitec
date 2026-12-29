@@ -1153,47 +1153,7 @@ ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statemen
 export function pinnedCsmFunctions(context: LoweringContext): string {
     assertStorageContracts(context);
     const ndc = constant(context, "FRUSTUM_NDC");
-    return `struct CsmConfig {
-    double _numCascades = 0.0;
-    double _lambda = 0.0;
-    double _cascadeBlendPercentage = 0.0;
-    bool _stabilizeCascades = false;
-    std::optional<double> _shadowMaxZ;
-    double _bias = 0.0;
-    std::optional<double> _worldSpaceBias;
-    double _darkness = 0.0;
-    double _frustumEdgeFalloff = 0.0;
-    double _mapSize = 0.0;
-    bool _forceRefreshEveryFrame = false;
-};
-
-struct CsmCascades {
-    std::span<std::array<float, 16>> _transforms;
-    std::span<std::array<float, 16>> _views;
-    std::span<double> _near;
-    std::span<double> _far;
-    std::span<double> _viewFrustumZ;
-    std::span<double> _frustumLengths;
-};
-
-struct CsmCascadeScratch {
-    std::array<std::array<float, 16>, csm_max_cascades> transforms{}, views{};
-    std::array<double, csm_max_cascades> near_planes{}, far_planes{}, split_z{}, lengths{};
-    CsmCascades _cascades{};
-    std::array<float, 16> _view{}, _invViewProj{};
-    std::array<std::array<double, 3>, 8> _corners{};
-    std::array<double, 6> _aabb{};
-    explicit CsmCascadeScratch(std::size_t count) {
-        if (count > csm_max_cascades) throw std::runtime_error("CSM cascade storage exceeded.");
-        _cascades = {{transforms.data(), count}, {views.data(), count},
-            {near_planes.data(), count}, {far_planes.data(), count},
-            {split_z.data(), count}, {lengths.data(), count}};
-    }
-    CsmCascadeScratch(const CsmCascadeScratch&) = delete;
-    CsmCascadeScratch& operator=(const CsmCascadeScratch&) = delete;
-};
-
-// ${context.provenance(modulePath, "FRUSTUM_NDC")}
+    return `// ${context.provenance(modulePath, "FRUSTUM_NDC")}
 inline constexpr std::array<std::array<double, 3>, 8> csm_frustum_ndc{{
 ${ndc.values.map((row) => `    {{${row.map((lane) => context.doubleLiteral(lane)).join(", ")}}},`).join("\n")}
 }};

@@ -476,42 +476,7 @@ function materialTexture(field: string): string {
 export function gltfMaterialProjection(
     animationPointerMaterials: boolean,
 ): string {
-    return `void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field) {
-    const auto value = object.get(key, true);
-    if (!value.nullish()) field = static_cast<float>(value.number());
-}
-void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field) {
-    const auto value = object.get(key, true);
-    if (value.nullish()) return;
-    if (!value.is_array() || value.size() != 3) throw std::runtime_error("Invalid glTF material color width.");
-    field = Color3{static_cast<float>(value.at(0).number()), static_cast<float>(value.at(1).number()), static_cast<float>(value.at(2).number())};
-}
-// A key the material's layer omits reads the pin's own absent arm. A layer
-// the material does not have is never read upstream, so its fields keep
-// the pinned defaults the record was seeded with.
-void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field, float absent) {
-    if (object.nullish()) return;
-    field = absent;
-    gltf_pbr_number(object, key, field);
-}
-void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field, Color3 absent) {
-    if (object.nullish()) return;
-    field = absent;
-    gltf_pbr_color(object, key, field);
-}
-void gltf_pbr_transform(TextureTransform& transform, const GltfPbrValue& texture) {
-    gltf_pbr_number(texture, "uScale", transform.u_scale);
-    gltf_pbr_number(texture, "vScale", transform.v_scale);
-    gltf_pbr_number(texture, "uOffset", transform.u_offset);
-    gltf_pbr_number(texture, "vOffset", transform.v_offset);
-    gltf_pbr_number(texture, "uAng", transform.rotation);
-}
-/** A material's reference to document image \`index\`, which load_gltf resolves lazily. */
-GltfMaterialImage gltf_document_image(const JsonArray& images, std::size_t index) {
-    if (index >= images.size()) throw std::runtime_error("Invalid glTF material image index.");
-    return std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{index});
-}
-/**
+    return `/**
  * The metallic-roughness and occlusion image pairs gltf-ext-orm.ts composites:
  * a material's two images when they differ. Every document material is a
  * candidate; one that fails to assemble composes nothing ahead.
@@ -541,28 +506,6 @@ std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
     }
     return pairs;
 }
-/** One staged glTF material settled off the realm, ready for store_material_record. */
-struct GltfPreparedMaterial {
-    MaterialRecord record;
-    std::size_t source_material_index = 0;
-    GltfPbrValue source_properties;
-};
-/** The material inputs prepare_gltf settled off the realm, for load_gltf to consume. */
-struct GltfPreparedMaterials {
-    /** Each document image's embedded bytes; read non-destructively so shared images share COW storage without recopying. */
-    std::vector<GltfLoadPromise<TextureData>> images;
-    /** compositeOrm bitmaps by metallic-roughness and occlusion image index. */
-    std::map<std::pair<std::size_t, std::size_t>, GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>> orm_composites;
-    /** Staged planned materials, in mesh_plan.materials order. */
-    std::vector<GltfLoadPromise<GltfPreparedMaterial>> staged_materials;
-    /** Settled header validation for KHR_materials_variants scheduling metadata. */
-    GltfLoadPromise<bool> variant_plan_check;
-    /** Staged variant materials, in variant_plan.materials order. */
-    std::vector<GltfLoadPromise<MaterialRecord>> staged_variant_materials;
-    /** PBR scene hooks registered while staging materials off the realm, replayed in load_gltf. */
-    std::vector<PbrSceneHook> scene_hooks;
-    bool materials_staged = false;
-};
 MaterialRecord build_gltf_material(
     const GltfCoreMaterial& core,
     const ts::ArrayBuffer& buffer,

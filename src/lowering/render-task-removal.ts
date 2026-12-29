@@ -303,7 +303,7 @@ ${body}
  * task has not recorded yet (`_pendingMeshes`), then the shared
  * `_removeMeshFromRenderTask` (`render_task_removal.hpp`).
  */
-export function lowerRenderTaskMeshRemoval(context: LoweringContext): string {
+export function assertRenderTaskMeshRemoval(context: LoweringContext): void {
     const single = context.functionDeclaration(
         taskModule,
         "removeMeshFromTask",
@@ -337,13 +337,4 @@ export function lowerRenderTaskMeshRemoval(context: LoweringContext): string {
     `,
         "Render-task mesh removal",
     );
-    return `// ${context.provenance(taskModule, "removeMeshFromTask")}
-void remove_render_task_mesh(Engine& engine, TaskHandle handle, MeshHandle mesh) {
-    FrameTaskRecord& task = task_record(engine, handle);
-    // The queued requests a task has not recorded yet.
-    if (task.kind == FrameTaskKind::render && task.record_state != FrameTaskRecordState::recorded)
-        std::erase_if(task.render_meshes, [mesh](const RenderTaskMesh& entry) { return entry.mesh == mesh; });
-    remove_mesh_from_render_task(engine, task, mesh);
-}
-`;
 }

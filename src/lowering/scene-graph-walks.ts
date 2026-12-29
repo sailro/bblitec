@@ -126,9 +126,6 @@ export function lowerAddMeshToScene(
         options.parenting
             ? `namespace {
 void add_scene_node(Scene& scene, MeshHandle node);
-void set_scene_child_parent(Engine& engine, MeshHandle child, MeshHandle parent) {
-    set_mesh_transform_parent(engine, child, parent);
-}
 `
             : "namespace {\n"
     }// ${context.provenance(CORE, "addToScene")}
@@ -149,10 +146,6 @@ export function lowerAddTransformNodeToScene(context: LoweringContext): string {
 void add_scene_node(Scene& scene, const TransformNodeHandle& node);
 void add_scene_node(Scene& scene, const TransformNodeChild& node) {
     std::visit([&](const auto& concrete) { add_scene_node(scene, concrete); }, node);
-}
-void set_scene_child_parent(Engine& engine, const TransformNodeChild& child, const TransformNodeHandle& parent) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&child)) set_mesh_transform_parent(engine, *mesh, parent);
-    else set_transform_node_parent(engine, std::get<TransformNodeHandle>(child), parent);
 }
 // ${context.provenance(CORE, "addToScene")}
 void add_scene_node(Scene& scene, const TransformNodeHandle& node) {
@@ -511,23 +504,6 @@ MeshHandle clone_child_node(Engine& engine, MeshHandle child, SceneNodeCopies& c
 TransformNodeChild clone_child_node(Engine& engine, const TransformNodeChild& child, SceneNodeCopies& copies) {
     if (const auto* mesh = std::get_if<MeshHandle>(&child)) return clone_mesh_node(engine, *mesh, copies);
     return clone_transform_node(engine, std::get<TransformNodeHandle>(child), copies);
-}
-void link_cloned_child(Engine& engine, MeshHandle child, MeshHandle parent) {
-    link_mesh_parent(engine, child, parent);
-}
-void link_cloned_child(Engine& engine, const TransformNodeChild& child, const TransformNodeHandle& parent) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&child)) link_mesh_parent(engine, *mesh, parent);
-    else set_transform_node_parent(engine, std::get<TransformNodeHandle>(child), parent);
-}
-// \`createSceneNodeFromMatrix\`: the raw matrix is the node's local, locked
-// where the node is made of it alone.
-TransformNodeHandle transform_node_from_matrix(
-    Engine& engine, std::string name, js::F32Array matrix, bool locked, Vec3d position, Vec4 rotation, Vec3 scaling) {
-    const TransformNodeHandle node = create_transform_node(engine, std::move(name), position, rotation, scaling);
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    record.local_matrix.emplace(matrix.begin(), matrix.end());
-    record.local_matrix_locked = locked;
-    return node;
 }
 // ${context.provenance(TRANSFORM_NODE, "cloneTransformNode")}
 TransformNodeHandle clone_transform_node(Engine& engine, const TransformNodeHandle& source, SceneNodeCopies& copies) {

@@ -2286,6 +2286,7 @@ export function lowerClusteredLights(context: LoweringContext): LoweredSource {
 
 #include "bblite/js_data.hpp"
 #include "bblite/runtime.hpp"
+#include <bblite/units/clustered_light_api.hpp>
 
 namespace bbl {
 
@@ -2310,16 +2311,6 @@ ${clusteredAddLightToClusters(context)}
 
 ${activeLightStruct(context)}
 
-/** A store through the pin's \`F32\` view of the params \`ArrayBuffer\`: the
- *  lane holds that float's bytes. */
-inline void store_clustered_f32_lane(
-    std::array<std::uint32_t, 8>& params,
-    double index,
-    double value) {
-    const float lane = static_cast<float>(value);
-    std::memcpy(&params[static_cast<std::size_t>(index)], &lane, sizeof lane);
-}
-
 }  // namespace bbl::upstream
 
 namespace bbl {
@@ -2330,29 +2321,10 @@ ${refreshStateStruct(context, fields)}
 
 namespace bbl::upstream {
 
-/** \`buildClusteredLightGpuState\`, once when the container is added: the
- *  record takes the extents, the zeroed payloads and the seeded params the
- *  backend creates its GPU objects from, the first refresh runs, and the
- *  refresh state comes back for the scene's updater. */
-std::shared_ptr<ClusteredRefreshState> build_clustered_light_gpu_state(
-    Engine& engine,
-    Scene& scene,
-    ClusteredLightContainerHandle containerHandle);
-
 /** The pin's \`refresh\`: its dirty key over the camera, the target and the
  *  lights, then the re-bin and payload writes the key found due. The
  *  camera arrives by its handle, the identity the dirty key compares. */
 ${refreshSignature};
-
-/** The container a handle names, for the backend that binds it. Const
- *  because a backend resolving a uniform block holds the engine that way,
- *  and mutable because the frame's re-bin writes through it. */
-const ClusteredLightContainer* clustered_container(
-    const Engine& engine,
-    ClusteredLightContainerHandle handle);
-ClusteredLightContainer* clustered_container(
-    Engine& engine,
-    ClusteredLightContainerHandle handle);
 
 }  // namespace bbl::upstream
 
@@ -2373,15 +2345,6 @@ ClusteredLightHandle create_clustered_spot_light(
     Engine& engine,
     ClusteredLightContainerHandle container,
     const ${SPOT_OPTIONS}& options);
-
-ClusteredLight& clustered_light(Engine& engine, ClusteredLightHandle light);
-void mark_clustered_light_container_dirty(
-    Engine& engine, ClusteredLightContainerHandle container);
-
-void add_clustered_light_container(
-    Engine& engine,
-    Scene& scene,
-    ClusteredLightContainerHandle container);
 
 }  // namespace bbl
 `;
@@ -2434,21 +2397,6 @@ ${refreshSignature} {
 ${refresh.body}
 }
 
-const ClusteredLightContainer* clustered_container(
-    const Engine& engine,
-    ClusteredLightContainerHandle handle) {
-    return handle.value < engine.clustered_light_containers.size()
-        ? &${recordAt("engine.clustered_light_containers", "handle")}
-        : nullptr;
-}
-
-ClusteredLightContainer* clustered_container(
-    Engine& engine,
-    ClusteredLightContainerHandle handle) {
-    return const_cast<ClusteredLightContainer*>(clustered_container(
-        static_cast<const Engine&>(engine), handle));
-}
-
 }  // namespace bbl::upstream
 
 namespace bbl {
@@ -2480,11 +2428,6 @@ ClusteredLightHandle create_clustered_spot_light(
     return {static_cast<std::uint32_t>(record.spot_lights.size() - 1), container, true};
 }
 
-ClusteredLight& clustered_light(Engine& engine, ClusteredLightHandle light) {
-    auto& container = ${recordAt("engine.clustered_light_containers", "light.container")};
-    return ${recordAt("light.spot ? container.spot_lights : container.point_lights", "light")};
-}
-
 void mark_clustered_light_container_dirty(
     Engine& engine, ClusteredLightContainerHandle container) {
     upstream::mark_clustered_light_container_dirty_record(
@@ -2494,6 +2437,7 @@ void mark_clustered_light_container_dirty(
 ${containerAdder(context)}
 
 }  // namespace bbl
+#include <bblite/detail/clustered_light_impl.inl>
 `;
     return {
         header,

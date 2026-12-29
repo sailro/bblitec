@@ -24,7 +24,7 @@ export function taskDisposedCpp(record: string, taskDisposal: boolean): string {
  * through `dispose_render_target`. A refreshed task's override (`tracked`,
  * `dirty`) clears the same list.
  */
-export function lowerRenderTaskDisposal(context: LoweringContext): string {
+export function assertRenderTaskDisposal(context: LoweringContext): void {
     const dispose = context.propertyFunction(
         baseModule,
         "_createAutomaticRenderTask",
@@ -114,31 +114,6 @@ export function lowerRenderTaskDisposal(context: LoweringContext): string {
     `,
         "Refreshed task disposal",
     );
-    return `// ${context.provenance(baseModule, "_createAutomaticRenderTask dispose", `${refreshModule}#enableRenderTaskMeshRefresh`)}
-void dispose_render_task(Engine& engine, TaskHandle handle) {
-    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
-    if (task.kind != FrameTaskKind::render) throw std::runtime_error("RenderTask.dispose requires a render task.");
-    if (task.disposed) return;
-    task.disposed = true;
-    task.render_meshes.clear();
-    ++engine.draw_list_epoch;
-    // \`_ownsTargets\`.
-    if (!task.render.shared_target) {
-        dispose_render_target(engine, task.render.target);
-        dispose_render_target(engine, task.render.resolve_target);
-    }
-    // \`drawBindingLifecycle\`, which \`enablePbrSsao\` installs, retires the
-    // task's draw bindings and the texture leases they hold; a backend's
-    // groups belong to its mesh draw states and lease nothing.
-    // Geometry depth is eager; a task-owned depth target (an overlay's) is not.
-    if (task.render.depth.target.value != invalid_handle)
-        dispose_render_target(engine, task.render.depth.target);
-    // No native target signature installs the
-    // \`_batchState\` collector. A backend keeps the task's pass block
-    // (\`_sceneUBO\`) until teardown, since task handles are never reused,
-    // and refuses to execute the disposed task.
-}
-`;
 }
 
 /**
@@ -266,7 +241,7 @@ const OWNED_TARGETS: readonly {
  * sized from. The other kinds make no target of their own: what a backend
  * built for one is the backend's to release.
  */
-export function lowerFrameTaskDisposal(context: LoweringContext): string {
+export function assertFrameTaskDisposal(context: LoweringContext): void {
     for (const { module, factory, releases, shared } of OWNED_TARGETS) {
         const dispose = context.propertyFunction(module, factory, "dispose", {
             unique: true,
@@ -281,28 +256,4 @@ export function lowerFrameTaskDisposal(context: LoweringContext): string {
                 "Frame task target disposal",
             );
     }
-    return `// ${context.provenance("src/frame-graph/frame-graph.ts", "createFrameGraph dispose", OWNED_TARGETS.map(({ module, factory }) => `${module}#${factory}`).join(", "))}
-void dispose_frame_task(Engine& engine, TaskHandle handle) {
-    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
-    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);
-    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);
-    if (task.disposed) return;
-    task.disposed = true;
-    if (task.copy.owns_target) dispose_render_target(engine, task.copy.target);
-    // A pass its caller gave no target draws into its own.
-    for (const PostProcessPassOptions& pass : task.post_process.passes)
-        if (pass.target.value == invalid_handle) dispose_render_target(engine, pass.output_target);
-    for (const RenderTargetHandle target : task.post_process.intermediates)
-        dispose_render_target(engine, target);
-    for (const RenderTargetHandle target : task.screen_space.intermediates)
-        dispose_render_target(engine, target);
-    dispose_render_target(engine, task.screen_space.stable);
-    dispose_render_target(engine, task.screen_space.history);
-    dispose_render_target(engine, task.msaa_resolve.output_target);
-    dispose_render_target(engine, task.msaa_resolve.depth_target);
-    dispose_render_target(engine, task.ssr.output_target);
-    dispose_render_target(engine, task.ssr_composite.output_target);
-}
-
-`;
 }

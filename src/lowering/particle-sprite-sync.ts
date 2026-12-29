@@ -36,11 +36,7 @@ export function particleRenderColumnsDeclaration(): string {
 ${particleRenderColumns.map(([, native]) => `    std::span<const float> ${native};`).join("\n")}
 };
 
-template<class Cells>
-double particle_sprite_cell(const Cells& cells, std::size_t index) {
-    if (index >= cells.size()) throw std::runtime_error("Particle sprite-sheet cell index is undefined.");
-    return static_cast<double>(cells[index]);
-}`;
+`;
 }
 
 /** The full pinned billboard sync; only sprite-props storage is adapted. */

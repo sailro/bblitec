@@ -5,7 +5,6 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { GLTF_SOURCE_ALBEDO_IDENTITIES } from "../src/gltf-document.js";
 import { recordAt } from "../src/compiler/record-access.js";
-import { gltfJsonReadersCpp } from "../src/lowering/templates/gltf-document-cpp.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
@@ -48,13 +47,6 @@ test(
             ) +
             ";";
         assert(!hydrate.includes("${"));
-        const helpers = [
-            "ts::JsonValue required(",
-            "std::optional<ts::JsonValue> optional(",
-            "std::size_t unsigned_value(",
-        ]
-            .map((signature) => cppFunction(gltfJsonReadersCpp(""), signature))
-            .join("\n");
         const directory = resolve("artifacts/test-gltf-albedo-hydration");
         mkdirSync(directory, { recursive: true });
         const source = join(directory, "check.cpp"),
@@ -62,12 +54,11 @@ test(
         writeFileSync(
             source,
             `#include <bblite/runtime.hpp>
-#include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_document.hpp>
 #include <cassert>
 #include <cstdio>
 namespace bbl {
-using JsonArray = ts::JsonValue::Array;
-${helpers}
+using namespace gltf_detail;
 void hydrate_albedo(Engine& engine, const ts::JsonValue& document, const std::vector<MaterialHandle>& materials) {
     const JsonArray material_json(materials.size() - 1);
 ${hydrate}

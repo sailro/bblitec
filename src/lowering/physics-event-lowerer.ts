@@ -201,10 +201,6 @@ export function lowerPhysicsEvents(
         "Event map identity-checked removal",
     );
     return `
-std::optional<PhysicsBodyInstance> physics_event_lookup(const PhysicsEventState& events, double native_id) {
-    const auto found = events.bodies_by_native_id.find(static_cast<std::uint32_t>(native_id));
-    return found == events.bodies_by_native_id.end() ? std::nullopt : std::optional<PhysicsBodyInstance>{found->second};
-}
 template <typename Callback>
 void physics_events_for_each([[maybe_unused]] PhysicsWorld& world, const PhysicsBody& body, Callback callback) {
 ${lowerStatements(closure("forEachInstance"))}

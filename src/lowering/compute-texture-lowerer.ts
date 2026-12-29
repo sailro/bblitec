@@ -521,19 +521,7 @@ function registrationCpp(context: LoweringContext): string {
             return node ? lowerer.expression(node) : "";
         },
     });
-    return `// Native representation of the pin's per-engine WeakMap<Engine, Set<Resource>>.
-static void register_compute_resource(const std::shared_ptr<Engine>& engine, const std::shared_ptr<ComputeStorageTexture>& resource) {
-    auto registry = engine->compute_storage_textures.lock();
-    if (!registry) {
-        registry = std::make_shared<ComputeStorageTextureRegistry>();
-        registry->engine = engine;
-        engine->compute_storage_textures = registry;
-        engine->native_resource_owners.push_back(registry);
-    }
-    resource->registry = registry;
-    registry->resources.insert(resource);
-}
-// ${context.provenance(path, "_createComputeStorageTexture")}
+    return `// ${context.provenance(path, "_createComputeStorageTexture")}
 static std::shared_ptr<ComputeStorageTexture> register_compute_storage_texture(const std::shared_ptr<Engine>& engine, ComputeStorageTextureOptions options, std::shared_ptr<pal::ComputeTextureAllocation> gpu) {
     auto resource = std::make_shared<ComputeStorageTexture>();
     resource->run = engine->offscreen_run;
@@ -701,6 +689,7 @@ export function lowerComputeTexture(context: LoweringContext): LoweredSource {
         symbolName: "disposeComputeStorageTextureInternal",
         header: "",
         source: `#include <bblite/pal_compute_storage_texture.hpp>
+#include <bblite/units/compute_texture.hpp>
 #include <bblite/upstream/compute_texture_sampling.hpp>
 #include <bblite/upstream/texture_ownership.hpp>
 namespace bbl {

@@ -356,10 +356,6 @@ ${defaultValues}
 ${normalization}
 }
 
-static ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state, std::string_view name) {
-    return state.find_by_name(name);
-}
-
 [[maybe_unused]] static double shader_material_alpha_cutoff(const MaterialRecord& material) {
     const auto* slot = find_shader_uniform(*material.shader_uniforms, "alphaCutoff");
 ${alphaBody}
@@ -475,20 +471,6 @@ export function lowerShaderUniformSnapshot(context: LoweringContext): string {
         "            ",
     );
     return `// ${context.provenance(renderModule, "updateCustomUbo")}
-// ${context.provenance(cachedModule, "writeCachedCustomUniforms")}
-static void copy_shader_uniform_slot(const MaterialRecord& material, const ShaderUniformSlot& slot) {
-    const std::size_t lane_count = slot.value.size();
-    if (slot.offset + lane_count > material.shader_uniform_values.size())
-        throw std::out_of_range("Shader uniform snapshot offset exceeds buffer.");
-    if (slot.value.owns_elements()) {
-        std::memcpy(material.shader_uniform_values.data() + slot.offset, slot.value.data(),
-                    lane_count * sizeof(float));
-    } else {
-        for (std::size_t lane = 0; lane < lane_count; ++lane)
-            material.shader_uniform_values[slot.offset + lane] = static_cast<float>(slot.value.load(lane));
-    }
-}
-
 static void update_shader_uniform_snapshot(const MaterialRecord& material) {
     if (!material.shader_uniforms) throw std::runtime_error("Shader uniform ownership is absent.");
     const auto& state = *material.shader_uniforms;

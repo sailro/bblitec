@@ -539,53 +539,14 @@ export function lowerLightHierarchy(context: LoweringContext): LoweredSource {
 // ${context.provenance("src/scene/world-matrix-state.ts", "createWorldMatrixState")}
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
+#include <bblite/units/light_hierarchy.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <variant>
 namespace bbl {
-
-namespace {
-// The invalidation registry of the node a light is parented to.
-std::vector<LightHandle>* light_parent_registry(Engine& engine, const SceneNodeHandle& node) {
-    if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
-        return mesh->value == invalid_handle ? nullptr
-                                             : &${recordAt("engine.meshes", "*mesh")}.parented_lights;
-    }
-    if (const TransformNodeHandle* transform = std::get_if<TransformNodeHandle>(&node)) {
-        return transform->value == invalid_handle
-                   ? nullptr
-                   : &${recordAt("engine.transform_nodes", "*transform")}.parented_lights;
-    }
-    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
-        return asset->value == invalid_handle ? nullptr
-                                              : &${recordAt("engine.assets", "*asset")}.parented_lights;
-    }
-    return nullptr;
-}
-
-// The node's world, read live the way light_world_matrix reads every parent.
-std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
-                                                         const SceneNodeHandle& node) {
-    if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
-        return [&engine, parent = *mesh] {
-            return upstream::mesh_world_matrix(engine, ${recordAt("engine.meshes", "parent")});
-        };
-    }
-    if (const TransformNodeHandle* transform = std::get_if<TransformNodeHandle>(&node)) {
-        return [&engine, parent = *transform] {
-            return upstream::transform_node_world(engine, parent);
-        };
-    }
-    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
-        return [&engine, parent = *asset] {
-            return asset_root_world_matrix(engine, parent);
-        };
-    }
-    throw std::runtime_error("Parenting a light to another light is not supported.");
-}
-} // namespace
+using namespace light_hierarchy_detail;
 
 // \`light.parent = node\`: a mesh, a transform node, an imported root, or
 // none (an invalid handle). The node registers the light, so the node's own

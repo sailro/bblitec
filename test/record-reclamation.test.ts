@@ -11,6 +11,7 @@ import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { lowerLightHierarchy } from "../src/lowering/light-lowerer.js";
 import {
     cppFunction,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -149,6 +150,7 @@ test(
 #include <cassert>
 #include <cstdio>
 namespace bbl { ${lowerThinInstanceOwnership(new LoweringContext())}
+${meshMaterialSceneOwners()}
 ${lowerMeshMaterialSetter(new LoweringContext())}
 ${cppFunction(renderTaskRemovalHeader(new LoweringContext()), "inline void remove_mesh_from_render_task(")}
 ${functions.map((signature) => cppFunction(core, signature)).join("\n")} }

@@ -196,12 +196,7 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
         },
         returnValue: (node, lowerer) => lowerer.expression(node!),
     });
-    return `struct GltfTextureCache {
-    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> linear;
-    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> srgb;
-    std::size_t size() const { return linear.size() + srgb.size(); }
-};
-// ${context.provenance(module, "uploadMeshes")}
+    return `// ${context.provenance(module, "uploadMeshes")}
 template<class Upload> GltfMaterialTexture gltf_cached_texture(
     GltfTextureCache& texture_cache, GltfMaterialImage bitmap, bool srgb, Upload upload) {
 ${body}
@@ -568,10 +563,7 @@ export function lowerGltfExtendedTexturePicker(
             },
         },
     );
-    return `using GltfSamplerTextures = bbl::js::Map<double, GltfMaterialTexture>;
-using GltfLocalTextureCache = bbl::js::Map<GltfMaterialSampler, GltfSamplerTextures>;
-using GltfTextureImageIds = bbl::js::Map<GltfMaterialImage, double>;
-// ${context.provenance(module, "buildDefaultPbrTexturesExt")}
+    return `// ${context.provenance(module, "buildDefaultPbrTexturesExt")}
 template<class Cached, class Upload> auto gltf_extended_texture_picker(
     std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> sampler_for, Cached cached_texture, Upload upload) {
 ${initial}

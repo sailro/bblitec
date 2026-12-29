@@ -243,11 +243,6 @@ export function lowerPhysicsMesh(context: LoweringContext): {
     return {
         helpers: `
 ${lowerMat4InvertCpp(context)}
-std::array<float, 16> physics_matrix_product(const std::array<float, 16>& a, const std::array<float, 16>& b) {
-    std::array<float, 16> result{};
-    mat4_multiply_into(result, 0, a, 0, b, 0);
-    return result;
-}
 std::array<float, 16> physics_root_scale(double x, double y, double z) {
     std::array<float, 16> out{};
 ${scaleBody}
@@ -305,10 +300,6 @@ void append_physics_mesh_geometry(
 }
 `,
         source: `
-std::array<float, 16> physics_node_world(const Engine& engine, PhysicsNodeRef node) {
-    if (const auto* mesh = std::get_if<MeshHandle>(&node)) return mesh_world_matrix(engine, ${recordAt("engine.meshes", "*mesh")});
-    return transform_node_world(engine, std::get<TransformNodeHandle>(node));
-}
 PhysicsShape create_physics_mesh_shape(
     PhysicsWorldHandle handle, PhysicsShapeType type, PhysicsNodeRef root, bool include_child_meshes) {
     const bool collect_indices = type == PhysicsShapeType::MESH;

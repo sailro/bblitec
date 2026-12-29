@@ -13,10 +13,7 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { lowerRebuildTransaction } from "./pbr-transmission-transaction.js";
 
-import {
-    lowerMaterialPublication,
-    materialPublicationTransport,
-} from "./material-publication.js";
+import { lowerMaterialPublication } from "./material-publication.js";
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
 import {
@@ -491,31 +488,8 @@ export function lowerPbrMaterialGroups(
     );
     return `${gltfSceneHooks ? "" : lowerRebuildTransaction(context, "run_pbr_rebuild_transaction")}
 ${lowerMaterialPublication(context, thinBindings)}
-${materialPublicationTransport()}
 // ${context.provenance(sceneModule, "joinMaterialGroup")}
 void process_pbr_material_swaps(Scene& scene);
-bool pbr_mesh_list_contains(const std::vector<MeshHandle>& meshes, MeshHandle mesh) {
-    return std::any_of(meshes.begin(), meshes.end(), [mesh](MeshHandle value) { return value == mesh; });
-}
-const MaterialRecord* pbr_mesh_material(const Scene& scene, MeshHandle mesh) {
-    const auto material = ${recordAt("scene.engine->meshes", "mesh")}.material;
-    return material.value < scene.engine->materials.size() ? &${recordAt("scene.engine->materials", "material")} : nullptr;
-}
-std::uint64_t source_material_group_key(const MaterialRecord& material) {
-    return material.source_pbr_group_builder ? 1 : material.source_group_builder;
-}
-std::shared_ptr<SourceMaterialGroupState> material_group_map_get(const SourceMaterialGroups& groups, std::uint64_t builder) {
-    const auto found = groups.get(builder);
-    return found ? *found : nullptr;
-}
-std::shared_ptr<SourceMaterialGroupState> scene_material_group(const Scene& scene, std::uint64_t builder) {
-    return scene.state->source_material_groups ? material_group_map_get(*scene.state->source_material_groups, builder) : nullptr;
-}
-void store_scene_material_group(Scene& scene, std::uint64_t builder, const std::shared_ptr<SourceMaterialGroupState>& group) {
-    if (!scene.state->source_material_groups) scene.state->source_material_groups = std::make_shared<SourceMaterialGroups>();
-    scene.state->source_material_groups->set(builder, group);
-    if (builder == 1) scene.state->pbr_material_group = group;
-}
 void complete_scene_material_group(Scene& scene, MaterialHandle material) {
     const auto group = scene_material_group(scene, source_material_group_key(${recordAt("scene.engine->materials", "material")}));
     if (group) {
@@ -965,17 +939,6 @@ function lowerPbrLazyCaps(
     const capsMissCpp = applies.expression(predicate.left);
     const missesBody = lowerMissesLightPath(context, widening.declaration);
     return `${needs}
-${
-    pbrMaterials
-        ? `
-// The mesh's \`_gpu.tangentBuffer\` port; a mesh with no geometry has none.
-bool pbr_mesh_has_tangents(const Scene& scene, MeshHandle mesh) {
-    const auto geometry = ${recordAt("scene.engine->meshes", "mesh")}.geometry;
-    return geometry != invalid_handle && scene.engine->geometries.at(geometry).has_tangents;
-}
-`
-        : ""
-}
 // ${context.provenance(module, "_lazyPbrCaps")}
 double pbr_lazy_caps(const Scene& scene, MeshHandle mesh) {
 ${read}
@@ -1523,7 +1486,6 @@ ${lowerPbrGroupRebuildBody(context)}
     if (reconcile && !rearmed && !aborted) scene.state->material_group_rebuild_pending = false;
 }
 
-struct PbrPendingGroupBuild { MeshHandle mesh; std::optional<MaterialHandle> material; };
 ${lowerPbrRuntimeDispatch(context)}
 void process_pbr_material_swaps(Scene& scene) {
     std::vector<PbrPendingGroupBuild> first_builds, runtime_builds;
@@ -2260,15 +2222,7 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
             },
         },
     );
-    return `struct SourceRuntimeGroupBuild { MeshHandle mesh; std::uint64_t builder; bool full; };
-bool runtime_full_rebuild_pending(const std::vector<SourceRuntimeGroupBuild>& pending) {
-    return std::any_of(pending.begin(), pending.end(), [](const SourceRuntimeGroupBuild& build) {return build.full;});
-}
-double source_group_mesh_index(const std::vector<MeshHandle>& meshes, MeshHandle mesh) {
-    const auto found = std::find_if(meshes.begin(), meshes.end(), [mesh](MeshHandle candidate) {return candidate == mesh;});
-    return found == meshes.end() ? -1.0 : static_cast<double>(found - meshes.begin());
-}
-std::shared_ptr<SourceMaterialGroupState> move_runtime_mesh_to_group(Scene& scene, std::uint64_t builder, MeshHandle mesh) {
+    return `std::shared_ptr<SourceMaterialGroupState> move_runtime_mesh_to_group(Scene& scene, std::uint64_t builder, MeshHandle mesh) {
 ${lower(move.file, moveBody)}
     return target;
 }

@@ -21,6 +21,7 @@ import { pinnedDeclaration } from "./pinned-source.js";
 import {
     cppFunction,
     cppRecord,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -674,6 +675,7 @@ test("deferred scene registration observes snapshot order, identity guards, fail
     const cpp = `#include <bblite/upstream_text_renderable.hpp>
 #include <bblite/js_aggregate_error.hpp>
 namespace bbl {
+${meshMaterialSceneOwners()}
 ${lowerMeshMaterialSetter(context)}
 ${bodies}
 }
@@ -822,6 +824,7 @@ test("the text scene pass rebinds when a registration publishes text and does no
 #include <bblite/text_gpu.hpp>
 #include <bblite/js_aggregate_error.hpp>
 namespace bbl {
+${meshMaterialSceneOwners()}
 ${lowerMeshMaterialSetter(context)}
 ${bodies}
 }

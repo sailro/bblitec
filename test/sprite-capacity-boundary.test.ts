@@ -13,6 +13,7 @@ import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 test("Sprite2D storage checks numeric boundaries before allocation or mutation", (t) => {
     const tools = optionalNativeFixtureTools();
@@ -71,6 +72,7 @@ ${lowerer.lowerFrameResolver()}
 }
 namespace bbl {
 ${constants.join("\n")}
+${cppFunction(nativeUnitSource("units/sprite_2d.hpp"), "inline std::size_t checked_sprite_floats(")}
 ${handles.declarations}
 ${lowerSpriteCapacity(context)}
 ${lowerSpriteInstances(context)}

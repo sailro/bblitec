@@ -209,15 +209,8 @@ export function lowerGltfAnimationPointerWriters(context: LoweringContext): {
         );
     return {
         writers,
-        source: `struct GltfAnimationPointerEffects {
-    std::function<GltfPbrValue(GltfPbrValue, GltfPbrValue)> set_visibility;
-    std::function<GltfPbrValue(GltfPbrValue, GltfPbrValue)> lookup_light;
-    std::function<GltfPbrValue(GltfPbrValue)> bump_light_version;
-    std::function<GltfPbrValue(GltfPbrValue)> invoke_closure;
-};
-${helperBodies.join("\n")}
+        source: `${helperBodies.join("\n")}
 ${bodies.join("\n")}
-using GltfAnimationPointerFunction = GltfPbrValue (*)(const GltfAnimationPointerEffects&, const GltfPbrValue&, GltfPbrValue, GltfPbrValue);
 GltfAnimationPointerFunction gltf_animation_pointer_function(const std::string& site) {
 ${writers
     .map(

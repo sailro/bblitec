@@ -63,9 +63,3 @@ export function meshCompositionRowsCpp(table: MeshProfileTable): string {
     engine.mesh_composition_rows.row_count = ${table.rowCount}u;
 `;
 }
-
-/** The profile announcement a runtime creation site makes before its factory stores the mesh. */
-export const meshProfileBeginCpp = `void begin_scene_mesh_profile(Engine& engine, std::uint32_t profile) {
-    store_next_mesh_with_profile(engine, profile);
-}
-`;

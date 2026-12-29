@@ -827,19 +827,9 @@ ${lowered.join("\n")}
             header: `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/camera_geospatial.hpp>
 
 namespace bbl::upstream {
-
-// The pinned orientation recompute (createGeospatialCamera's
-// applyOrientation), driven by the factory, the orientation setter and the
-// control surface alike -- the pin's own single entry point for every
-// change to yaw, pitch, radius or centre.
-void geospatial_apply_orientation(
-    CameraRecord& camera,
-    double yaw,
-    double pitch,
-    double radius,
-    const Vec3d& newCenter);
 
 // An angle's normalization, the tangent frame at a point on the globe and
 // the effective pitch ceiling at a radius: pinned exports the control
@@ -857,16 +847,6 @@ double ${CPP_NAMES.getEffectivePitchMax}(
 } // namespace bbl::upstream
 
 namespace bbl {
-
-CameraHandle create_geospatial_camera(Engine& engine, double planetRadius);
-void set_geospatial_orientation(
-    Engine& engine,
-    CameraHandle handle,
-    std::uint32_t present_mask,
-    double yaw,
-    double pitch,
-    double radius,
-    const Vec3d& center);
 
 } // namespace bbl
 `,

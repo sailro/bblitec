@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
-import { lowerPhysicsQueries } from "../src/lowering/physics-query-lowerer.js";
+import { assertPhysicsQueries } from "../src/lowering/physics-query-lowerer.js";
 import { lowerRotationPointerDrag } from "../src/lowering/rotation-pointer-drag-lowerer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 
@@ -70,21 +70,14 @@ test("query contracts reject tuple, result, collector and no-hit drift", () => {
     ])
         assert.throws(
             () =>
-                lowerPhysicsQueries(
+                assertPhysicsQueries(
                     new ChangedContext(queries, before!, after!),
                 ),
             /changed|exactly/,
             before,
         );
-    assert.deepEqual(
-        lowerPhysicsQueries(
-            new ChangedContext(
-                queries,
-                "const collector",
-                "const    collector",
-            ),
-        ),
-        lowerPhysicsQueries(new LoweringContext(store)),
+    assertPhysicsQueries(
+        new ChangedContext(queries, "const collector", "const    collector"),
     );
 });
 

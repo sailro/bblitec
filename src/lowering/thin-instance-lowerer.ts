@@ -610,31 +610,11 @@ export function lowerThinInstanceApi(
             "enableThinInstanceGpuCulling",
             "void enable_thin_instance_gpu_culling(Engine& engine, MeshHandle mesh, bool enabled)",
         ]);
-    return (
-        methods
-            .map(([name, signature, returns]) =>
-                lowerFunction(context, cpuModule, name, signature, returns),
-            )
-            .join("\n") +
-        `
-ThinInstanceMatrices thin_instance_matrices(Engine& engine, MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    if (!record.thin_instances) throw js::NamedError("TypeError", "Thin-instance matrix storage is absent.");
-    return record.thin_instances->matrices;
-}
-ThinInstanceMatrices thin_instance_matrices(const std::shared_ptr<ThinInstancePoolData>& pool) {
-    return thin_instance_data(pool).matrices;
-}
-double thin_instance_count(const std::shared_ptr<ThinInstancePoolData>& pool) {
-    return thin_instance_data(pool).count;
-}
-double thin_instance_count(const Engine& engine, MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    if (!record.thin_instances) throw js::NamedError("TypeError", "Thin-instance pool is absent.");
-    return record.thin_instances->count;
-}
-`
-    );
+    return methods
+        .map(([name, signature, returns]) =>
+            lowerFunction(context, cpuModule, name, signature, returns),
+        )
+        .join("\n");
 }
 
 /** GPU allocation, active upload ranges, acknowledgment and argument promotion all come from the pin. */

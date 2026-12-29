@@ -10,7 +10,6 @@ import { lowerGltfMaterialTextures } from "./material-textures.js";
 import { lowerGltfMaterialProperties } from "./material-properties.js";
 import { lowerGltfInverseBindMatrices } from "./skin-data.js";
 import { lowerGltfAnimationNodeRest } from "./animation-node-rest.js";
-import { gltfAnimationPoseStorageCpp } from "./animation-pose-storage.js";
 import { lowerGltfAnimationPlayback } from "./animation-playback.js";
 import {
     lowerGltfAnimationPose,
@@ -31,7 +30,6 @@ import { gltfAnimationPointerOwnersCpp } from "./animation-pointer-owners.js";
 import { LightLowerer } from "../light-lowerer.js";
 import { lowerGltfVatPlayback } from "./vat-playback.js";
 import { gltfDeformationStateCpp } from "./deformation-state.js";
-import { gltfAnimationBindingsCpp } from "./animation-bindings.js";
 import { lowerAccessorNormalizationCpp } from "./accessor-normalization.js";
 
 import { lowerGltfFactorBake } from "./factor-bake.js";
@@ -43,7 +41,6 @@ import {
 import { lowerGltfGaussianSplatSetup } from "./gaussian-splat-setup.js";
 import { lowerRootedWorldCpp } from "./matrix-leaves.js";
 import { pinnedRootScaling } from "./shared.js";
-import { gltfMatrixReaderCpp } from "./local-matrix.js";
 import { gltfAnimatedLightCpp } from "./animation-runtime.js";
 import { lowerBoneControl } from "./bone-control.js";
 import { gltfCamerasCpp } from "./cameras.js";
@@ -258,14 +255,8 @@ export class GltfLowerer {
             modulePath,
             symbolName,
             header: pinnedHeader(
-                ["<bblite/ts_runtime.hpp>", "", "<cstddef>"],
+                ["<bblite/units/gltf_container.hpp>"],
                 `
-struct ParsedGlbContainer {
-    ts::JsonValue json;
-    std::size_t bin_offset = 0;
-    std::size_t bin_length = 0;
-};
-
 ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer);
 `,
             ),
@@ -483,13 +474,12 @@ ${body}
         const parserFile = this.context.sourceFile(
             "src/loader-gltf/gltf-parser.ts",
         );
-        const matrixLocal = gltfMatrixReaderCpp();
         const rootedWorld = lowerRootedWorldCpp(parserFile);
         // The edit starts at the root the pin folds (`AssetRecord::root_scaling`).
         const rootEditStart = `\n    asset.root_scaling = Vec3d{${pinnedRootScaling(parserFile).join(", ")}};`;
         const gltfCameras = options.gltfCameras
             ? gltfCamerasCpp()
-            : { parentWriter: "", loading: "", poseRefresh: "" };
+            : { loading: "", poseRefresh: "" };
         const boneControl = options.boneControl
             ? lowerBoneControl(this.context)
             : { loading: "", entryPoints: "" };
@@ -500,7 +490,6 @@ ${body}
             source: gltfLoaderCpp(
                 this.context.provenance(modulePath, symbolName),
                 {
-                    animationStorage: gltfAnimationPoseStorageCpp(),
                     animationMask: options.animationMask
                         ? lowerGltfAnimationMask(this.context)
                         : "",
@@ -557,7 +546,6 @@ ${body}
                     ),
                     animationNodeRest: lowerGltfAnimationNodeRest(this.context),
                     deformationState: gltfDeformationStateCpp(options),
-                    animationBindings: gltfAnimationBindingsCpp(),
                     materialAssembly: lowerGltfMaterialAssembly(this.context),
                     materialTextures: lowerGltfMaterialTextures(this.context),
                     materialProperties: lowerGltfMaterialProperties(
@@ -576,10 +564,8 @@ ${body}
                         featureRegistry,
                     ),
                     factorBake,
-                    matrixLocal,
                     rootedWorld,
                     rootEditStart,
-                    gltfCameraParentWriter: gltfCameras.parentWriter,
                     gltfCameraLoading: gltfCameras.loading,
                     gltfCameraPoseRefresh: gltfCameras.poseRefresh,
                     boneControlLoading: boneControl.loading,

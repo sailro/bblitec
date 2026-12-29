@@ -12,7 +12,6 @@ import {
     gltfTriggerExtension,
     moduleStringConstants,
 } from "./feature-registry.js";
-import { gltfMaterialValueRuntime } from "./material-value-runtime.js";
 import { gltfCoreMaterialFields } from "./material-assembly.js";
 import { lowerGltfMaterialSetup } from "./material-setup.js";
 import { lowerGltfSamplers } from "./sampler-resolver.js";
@@ -410,18 +409,6 @@ export function lowerGltfMaterialProperties(
         features,
         textureWrapTriggers,
         source: `${lowerPbrSceneHookRegistry(context)}
-${gltfMaterialValueRuntime}
-struct GltfPbrContext {
-    bool base_color_module = false;
-    bool base_color_definition = false;
-    std::function<GltfPbrValue(const GltfPbrValue&, bool)> texture;
-    std::function<GltfPbrValue(const GltfPbrValue&, bool, const GltfPbrValue&)> upload_image;
-    /** compositeOrm's bitmap of a material's metallic-roughness and occlusion images. */
-    std::function<std::shared_ptr<const pal::DecodedImage>(const GltfMaterialImage&, const GltfMaterialImage&)> composite_orm;
-    std::function<GltfPbrValue(const GltfPbrValue&, const GltfPbrValue&)> default_textures;
-    std::function<GltfPbrValue(const GltfPbrValue&, const GltfPbrValue&)> sampled_textures;
-    std::function<GltfPbrValue(const GltfPbrValue&, const GltfPbrValue&)> extended_textures;
-};
 ${lowerGltfOrmComposition(context)}
 /** compositeOrm over the two images \`decode\` turns into bitmaps, in the pin's order. */
 template <typename Decode, typename Image>
@@ -431,10 +418,6 @@ std::shared_ptr<const pal::DecodedImage> gltf_orm_composite(const Decode& decode
     return [](const std::array<pal::DecodedImage, 2>& images) {
         return std::make_shared<const pal::DecodedImage>(gltf_composite_orm(images[0], images[1]));
     }({decode(mr), decode(occ)});
-}
-GltfPbrValue gltf_pbr_composite_orm(const GltfPbrContext& context, const GltfPbrValue& mr, const GltfPbrValue& occ) {
-    if (!context.composite_orm) throw std::runtime_error("Missing glTF bitmap decoder.");
-    return GltfPbrValue{std::make_shared<GltfMaterialImageSource>(context.composite_orm(mr.image(), occ.image()))};
 }
 [[maybe_unused]] GltfPbrValue gltf_pbr_repack_spec_gloss_occlusion(GltfPbrValue, const GltfPbrContext&, GltfPbrValue) {
     throw std::runtime_error(${JSON.stringify(SPEC_GLOSS_AO_OCCLUSION_UNSUPPORTED)});

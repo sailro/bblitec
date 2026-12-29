@@ -223,24 +223,7 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
             return undefined;
         },
     });
-    return `struct GltfNodeRest {
-    double parentIdx = -1;
-    std::optional<ts::JsonValue> matrix;
-    double tx = 0, ty = 0, tz = 0, rx = 0, ry = 0, rz = 0, rw = 0, sx = 0, sy = 0, sz = 0;
-};
-template<std::size_t N>
-struct GltfRestNumbers {
-    std::optional<ts::JsonValue> source;
-    std::array<double, N> fallback;
-    double at(std::size_t index) const { return source ? source->array_at(index).as_number() : fallback.at(index); }
-};
-template<std::size_t N, class Fallback>
-GltfRestNumbers<N> gltf_rest_numbers(std::optional<ts::JsonValue> source, Fallback fallback) {
-    if (!source || source->is_null()) return GltfRestNumbers<N>{std::nullopt, fallback()};
-    if (!source->is_array()) throw std::runtime_error("Expected JSON array.");
-    return GltfRestNumbers<N>{std::move(source), {}};
-}
-// ${context.provenance(module, "parseAnimationData")}
+    return `// ${context.provenance(module, "parseAnimationData")}
 template<class FindParent>
 std::vector<GltfNodeRest> gltf_animation_node_rest(const JsonArray& gltf_nodes, FindParent find_parent) {
 ${body}

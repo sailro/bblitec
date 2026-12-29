@@ -14,6 +14,7 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 import { babylonLoaderCpp } from "../src/lowering/templates/babylon-loader-cpp.js";
 import { CUBE_FACE_SUFFIXES } from "../src/cube-face-suffixes.js";
@@ -290,13 +291,14 @@ test("Babylon texture slots preserve pinned defaults, guards, assignments and fa
     writeFileSync(
         source,
         `#include <bblite/runtime.hpp>
+#include <bblite/units/babylon_loader.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <nlohmann/json.hpp>
 #include <cassert>
 #include <fstream>
 #include <cstdio>
 namespace bbl {
-using Json = nlohmann::json;
+using namespace babylon_detail;
 namespace pal {
 std::vector<std::string> loaded;
 bool fail_read=false;
@@ -367,6 +369,7 @@ int main() {
 }`,
     );
     runNativeFixtureCompiler(native, [
+        pinnedTransformHeadersFlag(),
         "/O2",
         `/Fo:${directory}/`,
         `/Fe:${executable}`,

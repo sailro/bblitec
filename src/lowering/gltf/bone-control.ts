@@ -97,13 +97,6 @@ function boneByNameCpp(context: LoweringContext): string {
         returnValue: (expression, lowerer) => lowerer.expression(expression!),
     });
     return `
-static BoneHandle gltf_bone_named(
-    const std::unordered_map<std::string, BoneHandle>& bones,
-    const std::string& name) {
-    const auto found = bones.find(name);
-    return found == bones.end() ? BoneHandle{} : found->second;
-}
-
 // ${context.provenance(module, "getBoneByName")}
 BoneHandle get_bone_by_name(
     Engine& engine,

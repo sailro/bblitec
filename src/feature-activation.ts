@@ -274,7 +274,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "currentTime is a public mutable field; the direct write " +
             "takes the loader's set_clip_time writer route, and whoever " +
             "drives the group applies the pose on its next tick)",
-        consumers: GENERATOR,
+        consumers: INVENTORY,
     },
     "animation:gltf-group-speed": {
         provenance:

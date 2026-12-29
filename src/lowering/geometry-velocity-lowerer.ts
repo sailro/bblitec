@@ -104,9 +104,11 @@ export class GeometryVelocityLowerer {
      * decides between them.
      */
     public header(preload = false): string {
+        this.assertDeformation();
         return pinnedHeader(
             [
                 "<bblite/runtime.hpp>",
+                "<bblite/units/geometry_velocity.hpp>",
                 "<bblite/upstream/pinned_matrix.hpp>",
                 "",
                 "<algorithm>",
@@ -120,11 +122,9 @@ export class GeometryVelocityLowerer {
                 "<vector>",
             ],
             [
-                ...(preload ? [this.loadedFeature()] : []),
                 this.enabler(preload),
                 this.invert(),
                 this.velocity(),
-                this.deformation(),
                 ...(preload ? [this.preload()] : []),
             ].join("\n\n"),
         );
@@ -259,29 +259,6 @@ inline void preload_geometry_deformation_velocity(const Engine& engine, std::spa
     }
 }
 
-/** \`resolveMaterialFamily\`, one bit per family a geometry task bridges. */
-inline constexpr std::uint32_t geometry_family_standard = 1u;
-inline constexpr std::uint32_t geometry_family_pbr = 2u;
-inline constexpr std::uint32_t geometry_family_node = 4u;
-
-/** The families the task's mesh list draws. */
-inline std::uint32_t geometry_task_families(const Engine& engine, std::span<const MeshHandle> meshes) {
-    std::uint32_t families = 0;
-    for (const MeshHandle mesh : meshes) {
-        if (mesh.value >= engine.meshes.size())
-            continue;
-        const MaterialHandle material = handle_at(engine.meshes, mesh).material;
-        if (material.value >= engine.materials.size())
-            continue;
-        const std::string_view family = material_family_name(handle_at(engine.materials, material));
-        families |= family == "standard" ? geometry_family_standard
-                    : family == "pbr"    ? geometry_family_pbr
-                    : family == "node"   ? geometry_family_node
-                                         : 0u;
-    }
-    return families;
-}
-
 // ${context.provenance(GEOMETRY_RENDERER_TASK_MODULE, "createGeometryRendererTask", "its _preload")}
 // Returns the families it bridged.
 inline std::uint32_t preload_geometry_task(const Engine& engine, const Scene& scene, const GeometryTaskOptions& task) {
@@ -316,12 +293,6 @@ inline void require_standard_deformation_velocity(bool morphed) {
      * generation's (`intrinsics/geometry-velocity.ts`); the camera check runs
      * where the task validates its camera, every executed frame.
      */
-    /** The pin's module state `_feature`, program-wide as the module is. */
-    private loadedFeature(): string {
-        return `// ${this.context.provenance(GEOMETRY_DEFORMATION_HOOKS_MODULE, "_feature")}
-inline bool geometry_deformation_velocity_loaded = false;`;
-    }
-
     private enabler(preload: boolean): string {
         const context = this.context;
         const { declaration } = context.functionDeclaration(
@@ -382,11 +353,6 @@ inline void enable_geometry_velocity(Engine& engine, TaskHandle task, bool previ
     geometry_deformation_velocity_loaded = true;`
             : ""
     }
-}
-
-/** The previous-depth lane \`task._paramsData[18]\`. */
-inline float geometry_velocity_previous_depth_lane(const GeometryTaskOptions& task) {
-    return task.velocity_previous_depth.value_or(false) ? 1.0f : 0.0f;
 }
 
 /** The \`_validateCamera\` the enabler installs under previous depth. */
@@ -562,25 +528,7 @@ inline void validate_geometry_velocity_camera(const GeometryTaskOptions& task, c
             scope,
         );
         const updateBody = lowerPinnedBody(file, update.body.statements, scope);
-        return `/** \`createPbrGeometryVelocity\`'s closure state; \`data\` is the \`gm\` block. */
-struct PbrGeometryVelocity {
-    std::array<float, 16> inverse_world{};
-    bool singular_world = false;
-    std::array<float, 16> previous_world{};
-    std::array<float, 20> data{};
-    bool ready = false;
-    bool previous_motion = false;
-};
-
-/** \`multiplyMat4IntoBuffer(data, 0, a, 0, b, 0)\` over the block's matrix lanes. */
-template <typename MatA, typename MatB>
-inline void pbr_geometry_velocity_product(std::array<float, 20>& data, const MatA& a, const MatB& b) {
-    std::array<float, 16> product{};
-    mat4_multiply_into(product, 0, a, 0, b, 0);
-    std::copy(product.begin(), product.end(), data.begin());
-}
-
-// ${context.provenance(PBR_GEOMETRY_VELOCITY_MODULE, "createPbrGeometryVelocity", "its construction")}
+        return `// ${context.provenance(PBR_GEOMETRY_VELOCITY_MODULE, "createPbrGeometryVelocity", "its construction")}
 // \`current_world\` is the packed world the renderable's mesh block holds.
 inline PbrGeometryVelocity create_pbr_geometry_velocity(const std::array<float, 16>& current_world, bool tracked) {
     PbrGeometryVelocity state;
@@ -603,7 +551,7 @@ ${updateBody}
      * disposed pose and a replaced skeleton or morph set; no native mesh
      * disposes or replaces either, so both are asserted and hold.
      */
-    private deformation(): string {
+    private assertDeformation(): void {
         const context = this.context;
         const { declaration } = context.functionDeclaration(
             GEOMETRY_DEFORMATION_VELOCITY_MODULE,
@@ -651,37 +599,5 @@ ${updateBody}
                 `Geometry deformation '${name}'`,
             );
         }
-        return `/**
- * \`createGeometryDeformationVelocity\`'s snapshots, made from the pose at
- * the renderable's build; empty for an absent skeleton or morph set.
- */
-struct GeometryDeformationVelocity {
-    std::vector<float> bones;
-    std::vector<float> morph;
-};
-
-inline GeometryDeformationVelocity create_geometry_deformation_velocity(std::span<const float> bones, std::span<const float> weights) {
-    return {{bones.begin(), bones.end()}, {weights.begin(), weights.end()}};
-}
-
-// ${context.provenance(GEOMETRY_DEFORMATION_VELOCITY_MODULE, "createGeometryDeformationVelocity", "its _update")}
-// \`bones\`/\`weights\` are the live pose; \`write_bones\`/\`write_morph\` upload a snapshot.
-template <typename WriteBones, typename WriteMorph>
-void update_geometry_deformation_velocity(GeometryDeformationVelocity& state, bool neutral, std::span<const float> bones, std::span<const float> weights, WriteBones&& write_bones, WriteMorph&& write_morph) {
-    if (!bones.empty()) {
-        if (neutral) {
-            state.bones.assign(bones.begin(), bones.end());
-        }
-        write_bones(std::span<const float>(state.bones));
-        state.bones.assign(bones.begin(), bones.end());
-    }
-    if (!weights.empty()) {
-        if (neutral) {
-            state.morph.assign(weights.begin(), weights.end());
-        }
-        write_morph(std::span<const float>(state.morph));
-        state.morph.assign(weights.begin(), weights.end());
-    }
-}`;
     }
 }

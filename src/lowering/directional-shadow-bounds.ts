@@ -193,17 +193,7 @@ export function lowerShadowCasterBounds(context: LoweringContext): string {
         },
         "        ",
     );
-    return `// ${context.provenance(modulePath, "getShadowCasterWorldBounds")}
-struct ShadowBoundsCache {
-    MeshHandle owner{};
-    bool valid = false;
-    double version{}, world_version{}, count{};
-    js::NumericArrayView matrices;
-    std::array<double, 6> local_bounds{};
-    std::array<double, 3> min{}, max{};
-};
-
-inline bool fit_shadow_caster_world_bounds(ShadowCaster& caster, const ThinInstancePoolData* pool,
+    return `inline bool fit_shadow_caster_world_bounds(ShadowCaster& caster, const ThinInstancePoolData* pool,
                                            double world_version, ShadowBoundsCache& cache) {
     const double version = pool ? pool->version : 0.0;
     const auto update = [&](const auto& matrices) {

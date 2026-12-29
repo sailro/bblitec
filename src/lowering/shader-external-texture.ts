@@ -210,6 +210,7 @@ export function lowerShaderExternalTextures(
 // ${context.provenance(bindingModule, "setShaderExternalTexture")}
 #include <bblite/runtime.hpp>
 #include <bblite/pal.hpp>
+#include <bblite/units/material_shader_external.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <stdexcept>
@@ -218,12 +219,9 @@ export function lowerShaderExternalTextures(
 #include <vector>
 
 namespace bbl {
+using namespace material_shader_external_detail;
 
 namespace {
-
-// The pin installs its external-texture resolvers, once per realm, on the
-// first binding API call; setShaderExternalTexture is the reached one.
-bool external_texture_resolvers_installed = false;
 
 // getExternalTextureSampler: \`device.createSampler({})\`, WebGPU's default
 // descriptor -- nearest filtering, clamped to the edge, one level. Only an
@@ -267,42 +265,6 @@ VideoHandle create_baked_video(
     return video;
 }
 
-ExternalTextureHandle create_external_texture(VideoHandle video) {
-    return std::make_shared<const ExternalTexture>(ExternalTexture{std::move(video)});
-}
-
-bool is_external_texture_ready(const ExternalTextureHandle& texture) {
-    const VideoElement& video = *texture->video;
-    return video.ready_state >= video_have_current_data;
-}
-
-void set_shader_external_texture(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t slot,
-    ExternalTextureHandle texture) {
-    MaterialRecord& record = shader_material(engine, material);
-    // \`getMaterialSource\`: a view binds its source's slot.
-    if (record.shader_view_slots) {
-        const auto owner = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
-        set_shader_external_texture(engine, record.source_material, owner.slot, std::move(texture));
-        return;
-    }
-    external_texture_resolvers_installed = true;
-    if (record.shader_external_textures.size() <= slot) {
-        record.shader_external_textures.resize(slot + 1);
-    }
-    if (record.shader_external_textures[slot] == texture) {
-        return;
-    }
-    record.shader_external_textures[slot] = texture;
-    // The slot binds the video's frame as any sampler slot binds its texture.
-    if (texture && !texture->video->frame.rgba.empty())
-        set_shader_pixels_texture(engine, material, slot, texture->video->frame);
-    else
-        set_shader_texture(engine, material, slot, FileTexture{});
-}
-
 namespace upstream {
 
 void require_shader_external_textures(const Engine& engine, const RenderPlan& plan) {
@@ -341,6 +303,7 @@ void require_shader_external_textures(const Engine& engine, const RenderPlan& pl
 } // namespace upstream
 
 } // namespace bbl
+#include <bblite/detail/material_shader_external_impl.inl>
 `,
     };
 }

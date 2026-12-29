@@ -5,13 +5,14 @@
 #include <bblite/upstream/pinned_matrix.hpp>
 
 #include "camera_change_key.hpp"
-#include "gltf_camera_parent.hpp"
+#include <bblite/units/gltf_loader.hpp>
 
 #include <cassert>
 #include <utility>
 
 int main() {
     using namespace bbl;
+    using namespace bbl::gltf_detail;
     Engine engine;
     engine.cameras.emplace_back();
     CameraRecord& camera = engine.cameras[0];

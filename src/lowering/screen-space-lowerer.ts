@@ -30,7 +30,7 @@ import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     lowerMat4InvertCpp,
     lowerObjectComponents,
-    lowerPackMat4IntoF32FastPathCpp,
+    assertPackMat4IntoF32FastPath,
     lowerPinnedFunction,
     PINNED_CAMERA_CALLS,
     PINNED_FLOAT_ARRAY_METHODS,
@@ -297,31 +297,11 @@ export class ScreenSpaceLowerer {
         return `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/screen_space_frame.hpp>
 
 #include <cstdint>
 
 namespace bbl::upstream {
-
-/** The pin's \`computeScreenSpaceScaledSize\`: an owned target's extent. */
-struct ScreenSpaceScaledSize {
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-};
-
-ScreenSpaceScaledSize screen_space_scaled_size(
-    double width,
-    double height,
-    double scale);
-
-/**
- * One frame of one task, lowered from the pin's own \`execute\`: samples the
- * live settings, advances the temporal state and fills every uniform block.
- * The backend encodes what it decided.
- */
-ScreenSpaceFrameDecision screen_space_frame(
-    Engine& engine,
-    TaskHandle handle,
-    const ScreenSpaceFrameInputs& inputs);
 
 } // namespace bbl::upstream
 
@@ -346,7 +326,11 @@ ${factories}
             ].join(", "),
         );
         this.recordContract();
+        this.assertSharedFactory();
+        assertPackMat4IntoF32FastPath(this.context);
         return `// ${provenance}
+#include <bblite/units/frame_graph_screen_space.hpp>
+#include <bblite/units/pack_mat4.hpp>
 #include <bblite/upstream/frame_graph_screen_space.hpp>
 
 #include <bblite/js_data.hpp>
@@ -362,6 +346,7 @@ ${factories}
 #include <utility>
 
 namespace bbl::upstream {
+using namespace frame_graph_screen_space_detail;
 
 ${this.uniformSizeContract()}
 
@@ -369,14 +354,11 @@ namespace {
 
 ${lowerMat4InvertCpp(this.context)}
 
-${lowerPackMat4IntoF32FastPathCpp(this.context)}
-
 ${this.clampHelper()}
 
 ${this.temporalHelpers()}
 
 ${this.resetDecision()}
-${effects.some((effect) => effect.readsLightDirection) ? `\n${this.lightDirection()}\n` : ""}
 ${this.refreshComposite()}
 ${effects.map((effect) => this.frameFunction(effect)).join("\n")}
 } // namespace
@@ -429,8 +411,6 @@ ${effects
 } // namespace bbl::upstream
 
 namespace bbl {
-
-${this.sharedFactory()}
 
 ${this.tasks.map((task) => this.taskFactory(task)).join("\n\n")}
 
@@ -858,33 +838,7 @@ double screen_space_clamp(double ${names.join(", double ")}) {
 ${members.map(([, cpp]) => `    bool ${cpp} = false;`).join("\n")}
 };
 
-struct ScreenSpaceResetDecision {
-    bool invalidate_history = false;
-    bool restart_phase = false;
-};
-
 ${body}`;
-    }
-
-    /**
-     * The contact producer's light direction: the pin keeps the object the
-     * scene passed and reads it every frame. A scene that passed a light's
-     * own `direction` reads that record; one that passed a literal keeps it.
-     */
-    private lightDirection(): string {
-        return `Vec3d screen_space_light_direction(
-    const Engine& engine,
-    const ScreenSpaceTaskOptions& task) {
-    if (task.light_direction.light.value == invalid_handle) {
-        return task.light_direction.value;
-    }
-    const Vec3& direction =
-        ${recordAt("engine.lights", "task.light_direction.light")}.direction;
-    return Vec3d{
-        static_cast<double>(direction.x),
-        static_cast<double>(direction.y),
-        static_cast<double>(direction.z)};
-}`;
     }
 
     /**
@@ -1327,7 +1281,7 @@ ${
      * own rounding rule. Each task's own factory below supplies the
      * settings and table rows generation settled for it.
      */
-    private sharedFactory(): string {
+    private assertSharedFactory(): void {
         for (const effect of this.effects()) {
             const { declaration } = this.factoryOf(effect.intrinsic);
             for (const shape of [
@@ -1361,101 +1315,6 @@ ${
                 );
             }
         }
-        return `/** What one task's own factory settled beyond its settings. */
-struct ScreenSpaceTaskPlan {
-    /** The targets it owns between its passes, by intermediate index. */
-    std::vector<TextureFormatClass> intermediate_formats;
-    TextureFormatClass stable_format{};
-    PostProcessPassOptions history_copy;
-    std::optional<PostProcessPassOptions> composite;
-};
-
-TaskHandle create_screen_space_task(
-    Engine& engine,
-    ScreenSpaceTaskOptions options,
-    ScreenSpaceTaskPlan plan) {
-    if (options.source.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Screen-space source is invalid.");
-    }
-    // config.depthTexture ?? source
-    if (options.depth.value == invalid_handle) {
-        options.depth = options.source;
-    }
-    if (options.depth.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Screen-space depth source is invalid.");
-    }
-    const RenderTargetRecord& source =
-        ${recordAt("engine.render_targets", "options.source")};
-    RenderTargetRecord& depth = ${recordAt("engine.render_targets", "options.depth")};
-    if (source.samples != 1) {
-        throw std::runtime_error(
-            options.name + ": sourceTexture must be single-sample.");
-    }
-    if (depth.samples != 1) {
-        throw std::runtime_error(
-            options.name + ": depthTexture must be single-sample.");
-    }
-    if (!depth.has_depth) {
-        throw std::runtime_error(
-            options.name + ": depth source has no depth attachment.");
-    }
-    if (
-        options.target.value != invalid_handle &&
-        options.target.value == options.source.value) {
-        throw std::runtime_error(
-            options.name + ": targetTexture must differ from sourceTexture.");
-    }
-    // The dedicated passes bind the depth attachment through a depth-only
-    // view.
-    depth.sampled_depth = true;
-    // The targets the factory owns between its passes and the temporal
-    // owner's stable/history pair, sized from the depth source at the
-    // pin's own rounding. Creating one can grow the record table, so
-    // nothing above is read past here.
-    const auto owned = [&](TextureFormatClass format) {
-        RenderTargetOptions target;
-        target.samples = 1u;
-        target.has_color = true;
-        target.has_depth = false;
-        target.scale_source = options.depth;
-        target.width_ratio = options.resolution_scale;
-        target.height_ratio = options.resolution_scale;
-        target.format = format;
-        target.has_format = true;
-        target.scale_rounding = ScaleRounding::round;
-        return create_render_target(engine, target);
-    };
-    for (const TextureFormatClass format : plan.intermediate_formats) {
-        options.intermediates.push_back(owned(format));
-    }
-    options.stable = owned(plan.stable_format);
-    options.history = owned(plan.stable_format);
-    PostProcessTaskOptions passes;
-    passes.name = options.name;
-    plan.history_copy.name = options.name + "-history-copy";
-    plan.history_copy.source = render_target_texture(options.stable);
-    plan.history_copy.target = options.history;
-    resolve_post_process_pass_output(engine, plan.history_copy);
-    passes.passes.push_back(std::move(plan.history_copy));
-    if (plan.composite) {
-        PostProcessPassOptions& composite = *plan.composite;
-        composite.name = options.name + "-composite";
-        composite.source = render_target_texture(options.source);
-        composite.target = options.target;
-        composite.extra_textures.push_back(
-            render_target_texture(options.stable));
-        resolve_post_process_pass_output(engine, composite);
-        passes.passes.push_back(std::move(composite));
-        options.output_target = passes.passes.back().output_target;
-    } else {
-        options.output_target = options.stable;
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::screen_space;
-    task.post_process = std::move(passes);
-    task.screen_space = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}`;
     }
 
     /** One task's own factory: the settings the pin clamped at creation. */
@@ -2710,6 +2569,7 @@ export function screenSpaceShadersHeader(
 #pragma once
 
 #include <bblite/pinned_layout.hpp>
+#include <bblite/units/screen_space_plan_types.hpp>
 #include <bblite/runtime.hpp>
 
 #include <array>
@@ -2718,51 +2578,6 @@ export function screenSpaceShadersHeader(
 #include <span>
 
 namespace bbl::upstream {
-
-/** Which frame-graph texture a pass binds or draws into. */
-enum class ScreenSpaceTextureRole {
-    none,
-    depth,
-    source_color,
-    /** One of the targets the factory owns between its passes. */
-    intermediate,
-    history,
-    stable,
-};
-
-struct ScreenSpaceTextureRef {
-    ScreenSpaceTextureRole role;
-    /** For an intermediate, its index in \`ScreenSpaceTaskOptions::intermediates\`. */
-    std::uint32_t index;
-};
-
-/** One deployed dedicated stage: a producer, a blur, the resolve. */
-struct ScreenSpaceShaderInfo {
-    const char* stem{};
-    const char* vertex_entry{};
-    const char* fragment_entry{};
-    std::uint32_t uniform_bytes{};
-    TextureFormatClass target_format{};
-    /** The pin's own group-0 layout, each entry under the identifier the SDL_GPU sidecar names. */
-    std::span<const PinnedLayoutEntry> bindings;
-};
-
-/** One dedicated pass of a task's frame, in the pin's encoding order. */
-struct ScreenSpacePassInfo {
-    /** Its row in \`screen_space_shader_infos\`. */
-    std::uint32_t stage;
-    /** What it clears and draws into: an intermediate or the stable target. */
-    ScreenSpaceTextureRef target;
-    /** What each of the stage's bindings reads, in its binding order. */
-    const ScreenSpaceTextureRef* textures;
-};
-
-/** One task's frame: its dedicated passes, the resolve last. */
-struct ScreenSpacePlanInfo {
-    const ScreenSpacePassInfo* passes;
-    std::size_t pass_count;
-    std::size_t intermediate_count;
-};
 
 ${cpp.privateCode(`${bindingTables}\n${planTables}`)}
 

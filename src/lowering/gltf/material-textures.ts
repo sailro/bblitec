@@ -508,37 +508,12 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
         );
     }
     return `${gltfSamplerDeclarations}
-struct GltfPbrObject;
-struct GltfTextureIdentity { std::weak_ptr<GltfPbrObject> value; };
-struct GltfMaterialTexture {
-    GltfMaterialImage image;
-    bool srgb = false;
-    std::optional<std::array<std::uint8_t, 4>> fallback;
-    std::optional<ts::JsonValue> info;
-    GltfMaterialSampler sampler = nullptr;
-    std::shared_ptr<GltfTextureIdentity> identity = image || fallback ? std::make_shared<GltfTextureIdentity>() : nullptr;
-    explicit operator bool() const { return image || fallback.has_value(); }
-    GltfMaterialTexture clone() const {
-        auto result = *this;
-        if (result) result.identity = std::make_shared<GltfTextureIdentity>();
-        return result;
-    }
-};
 struct GltfPbrTextures {
 ${textureFields.map((name) => `    GltfMaterialTexture ${name};`).join("\n")}
 };
 ${lowerGltfTextureCache(context)}
 ${lowerGltfSampledTexture(context)}
 ${lowerGltfExtendedTexturePicker(context)}
-/** One upload of a bitmap, as the texture value its material slots name. */
-GltfMaterialTexture gltf_uploaded_texture(GltfMaterialImage image, bool srgb, GltfMaterialSampler sampler) {
-    return GltfMaterialTexture{std::move(image), srgb, std::nullopt, std::nullopt, std::move(sampler)};
-}
-/** The context's per-texture sampler lookup; empty where the material path has none. */
-std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> gltf_context_sampler_for(GltfSamplerContext* context) {
-    if (!context) return {};
-    return [context](const std::optional<ts::JsonValue>& info) { return context->resolve(info); };
-}
 GltfMaterialTexture gltf_cached_material_texture(GltfTextureCache& cache, GltfMaterialImage image, bool srgb, GltfMaterialSampler sampler = nullptr) {
     return gltf_cached_texture(cache, std::move(image), srgb, [&](GltfMaterialImage bitmap, bool encoded) {
         return gltf_uploaded_texture(std::move(bitmap), encoded, sampler);
@@ -550,10 +525,6 @@ GltfMaterialTexture gltf_sampled_material_texture(GltfTextureCache& cache, GltfM
         [&](GltfMaterialImage bitmap, bool encoded) { return gltf_cached_material_texture(cache, std::move(bitmap), encoded, context.default_sampler); },
         [](const GltfMaterialTexture&, const GltfMaterialTexture&) {});
     texture.info = info;
-    return texture;
-}
-GltfMaterialTexture gltf_wrap_material_texture(GltfMaterialTexture texture, std::optional<ts::JsonValue> info) {
-    texture.info = std::move(info);
     return texture;
 }
 ${functions.join("\n")}`;

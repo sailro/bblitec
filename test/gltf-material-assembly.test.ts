@@ -16,7 +16,6 @@ import {
 } from "../src/typescript-transpile.js";
 import {
     cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -168,7 +167,6 @@ test(
         const output = resolve("artifacts/gltf-material-assembly");
         mkdirSync(output, { recursive: true });
         writeFileSync(join(output, "cases.json"), JSON.stringify(rows));
-        const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
         const file = join(output, "check.cpp"),
             executable = join(output, "check.exe");
         const fields = [
@@ -193,14 +191,13 @@ test(
             file,
             `#include <bblite/ts_runtime.hpp>
         #include <bblite/pal_image_canvas.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <cassert>
         #include <fstream>
         #include <memory>
         #include <unordered_map>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            ${cppFunction(loader, "std::optional<ts::JsonValue> optional(")}
-            ${cppFunction(loader, "std::vector<double> double_array(")}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(base)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfMaterialAssembly(context)} }`).join("\n")}
         }
@@ -534,18 +531,7 @@ test(
             JSON.stringify({ input, rows }),
         );
         const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
-        const helpers = [
-            "ts::JsonValue required(",
-            "std::optional<ts::JsonValue> optional(",
-            "std::size_t unsigned_value(",
-            "std::string string_or(",
-            "std::vector<double> double_array(",
-            "std::optional<ts::JsonValue> texture_transform_value(",
-            "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-            "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-            "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
-            "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
-        ]
+        const helpers = []
             .map((signature) => cppFunction(loader, signature))
             .join("\n");
         const file = join(output, "check.cpp"),
@@ -556,13 +542,12 @@ test(
         #include <bblite/js_data.hpp>
         #include <bblite/pal_image_canvas.hpp>
         #include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <cassert>
         #include <fstream>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonArray = ts::JsonValue::Array;
-            namespace upstream { struct ParsedGlbContainer {}; }
-            ${cppRecord(loader, "struct BufferViewInfo {")}
+            using namespace gltf_detail;
             ${helpers}
             ${lowerGltfParserJson(base)}
             TextureData image_data(const ts::ArrayBuffer&, const upstream::ParsedGlbContainer&,
@@ -579,17 +564,9 @@ test(
                 ${lowerGltfMaterialAssembly(context)}
                 ${lowerGltfMaterialTextures(context)}
                 ${lowerGltfMaterialProperties(context).source}
-                ${[
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field)",
-                    "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field)",
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field, float absent)",
-                    "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field, Color3 absent)",
-                    "void gltf_pbr_transform(",
-                ]
+                ${[]
                     .map((signature) => cppFunction(loader, signature))
                     .join("\n")}
-                ${cppRecord(loader, "struct GltfPreparedMaterial {")}
-                ${cppRecord(loader, "struct GltfPreparedMaterials {")}
                 ${cppFunction(loader, "MaterialRecord build_gltf_material(")}
             }`,
                 )

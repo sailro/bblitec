@@ -12,6 +12,7 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
 import { lowerDeformedVertex } from "../src/lowering/deformed-vertex.js";
 import { GPU_VERTEX_ATTRIBUTES } from "../src/gpu-vertex-attributes.js";
+import { unitNativeSources } from "./unit-native-sources.js";
 
 const program = (attributes: string[]) =>
     lowerWgslShaderProgram({
@@ -119,7 +120,8 @@ test("the vertex layouts carry eight integer skinning influences", () => {
 
 test("the loader decodes and the deformed vertex skins all eight influences, with no bone cap", () => {
     const context = new LoweringContext();
-    const loaderSource = new GltfLowerer(context).lowerLoaderAdapter().source;
+    const loader = new GltfLowerer(context).lowerLoaderAdapter().source;
+    const loaderSource = loader + unitNativeSources(loader);
     assert.match(loaderSource, /optional\(skin_object,\s*"joints1"\)/);
     assert.match(loaderSource, /optional\(skin_object,\s*"weights1"\)/);
     assert.match(loaderSource, /vertex\.joints1\b/);

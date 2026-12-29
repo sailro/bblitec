@@ -118,34 +118,11 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
         returnValue: (value, lowerer) => lowerer.expression(value!),
     });
     return `// ${context.provenance(module, "buildParentMap")}
-void set_gltf_parent(std::vector<int>& parents, double child, double parent) {
-    if (!std::isfinite(child) || child < 0 || std::floor(child) != child || child >= double(parents.size()) ||
-        !std::isfinite(parent) || parent < 0 || std::floor(parent) != parent || parent >= double(parents.size()) || parent > double(std::numeric_limits<int>::max()))
-        throw std::runtime_error("Invalid glTF parent index.");
-    parents.at(static_cast<std::size_t>(child)) = static_cast<int>(parent);
-}
 std::vector<int> build_gltf_parents(const JsonArray& nodes) {
 ${mapBody}
 }
 double find_gltf_parent(const std::vector<int>& parents, double child_index) {
 ${findBody}
-}
-void validate_gltf_parents(const std::vector<int>& parents) {
-    std::vector<std::uint8_t> states(parents.size());
-    for (std::size_t start = 0; start < parents.size(); ++start) {
-        auto node = static_cast<int>(start);
-        while (node >= 0 && states.at(static_cast<std::size_t>(node)) == 0) {
-            states.at(static_cast<std::size_t>(node)) = 1;
-            node = parents.at(static_cast<std::size_t>(node));
-        }
-        if (node >= 0 && states.at(static_cast<std::size_t>(node)) == 1)
-            throw std::runtime_error("glTF node hierarchy contains a cycle.");
-        node = static_cast<int>(start);
-        while (node >= 0 && states.at(static_cast<std::size_t>(node)) == 1) {
-            states.at(static_cast<std::size_t>(node)) = 2;
-            node = parents.at(static_cast<std::size_t>(node));
-        }
-    }
 }
 `;
 }

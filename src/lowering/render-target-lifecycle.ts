@@ -362,16 +362,6 @@ export function lowerRenderTargetLifecycle(context: LoweringContext): string {
     if (!subscription.body) return fail(subscription);
     return `// ${context.provenance(modulePath, "installSurfaceResizeSync", "onRenderTargetTextureResize")}
 namespace {
-struct SurfaceResizeObserver { std::function<void()> callback; bool pending; };
-struct SurfaceResizeState {
-    js::Set<std::shared_ptr<SurfaceResizeObserver>> callbacks;
-    bool notification_pending = false;
-    bool notifying = false;
-    bool disposed = false;
-    bool surface = false;
-    pal::GpuRetirementBatch retired = std::make_shared<std::vector<pal::GpuRetirement>>();
-    std::shared_ptr<pal::GpuRetirementState> engine;
-};
 ${functions}
 class SourceRenderTargetLifecycle final : public RenderTargetLifecycle {
     std::shared_ptr<SurfaceResizeState> backing = std::make_shared<SurfaceResizeState>();

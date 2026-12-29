@@ -139,29 +139,12 @@ export function navigationMeshMergeDefinition(
         },
     );
     return `
-static MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine, MeshHandle handle) {
-    const auto& mesh = ${recordAt("engine.meshes", "handle")};
-    const auto* geometry = mesh.geometry < engine.geometries.size() ? &engine.geometries[mesh.geometry] : nullptr;
-    return MeshCpuStreamsView(mesh, geometry);
-}
 // ${context.provenance(modulePath, "_mergeMeshes")}
 static bbl::pal::NavMeshGeometry merge_nav_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
 ${body}
 }
 `;
 }
-
-export const navigationSourceQueryDeclarations = `
-struct NavMeshSource {
-    bbl::js::NumericArrayView positions;
-    bbl::js::NumericArrayView indices;
-};
-bbl::pal::NavMeshGeometry merge_nav_mesh_sources(const std::vector<NavMeshSource>& sources, bool doNotReverseIndices);
-void create_nav_mesh_from_sources(bbl::pal::NavigationHandle plugin, const std::vector<NavMeshSource>& sources, const bbl::pal::NavMeshBuildParams& params, bool doNotReverseIndices);
-bool nav_closest_point_within_into(bbl::pal::NavigationHandle plugin, Vec3d position, Vec3d halfExtents, Vec3d& out);
-bool nav_ray_blocked_fast(bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end);
-void dispose_navigation_plugin(bbl::pal::NavigationHandle plugin);
-`;
 
 /** `_assertReady`, which every query calls first, over the adapted status test. */
 export function navigationReadyDefinition(context: LoweringContext): string {

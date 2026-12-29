@@ -509,28 +509,19 @@ export class LineLowerer {
                 `createLineSystemData, createLineSystem${options.update ? ", updateLineSystem" : ""}`,
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/mesh_lines.hpp>
 ${[...(options.update ? ["bblite/pal_mesh_attributes.hpp"] : []), "bblite/pinned_records.hpp", ...model.includes].map((path) => `#include <${path}>\n`).join("")}
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace bbl {
+using namespace mesh_lines_detail;
 namespace {
 
-${options.update ? LINE_MESH_VIEW : ""}
 ${structs}
 ${declarations}
 ${definitions}
-
-template <class T> js::Array<js::Array<T>> line_rows(const std::vector<std::vector<T>>& rows) {
-    js::Array<js::Array<T>> result;
-    for (const std::vector<T>& row : rows) {
-        js::Array<T> values;
-        for (const T& value : row) values.push_back(value);
-        result.push_back(std::move(values));
-    }
-    return result;
-}
 
 LineSystemDataOptions line_options(
     const std::vector<std::vector<Vec3>>& lines,
@@ -682,43 +673,6 @@ void update_line_system(
         }
     }
 }
-
-/** The line mesh `updateLineSystem` reads and writes, over its native record. */
-const LINE_MESH_VIEW = `struct LineMeshView {
-    Engine* engine = nullptr;
-    MeshHandle mesh{};
-    [[nodiscard]] MeshRecord& record() const { return ${recordAt("engine->meshes", "mesh")}; }
-    [[nodiscard]] ModelGeometry& geometry() const {
-        return engine->geometries.at(record().geometry);
-    }
-    [[nodiscard]] bool has_colors() const {
-        return static_cast<bool>(
-            pal::MeshAttributeBuffer{&geometry(), pal::MeshAttribute::Color});
-    }
-    void store_bound(Vec3 ModelGeometry::* bound, const js::Tuple<3>& value) const {
-        geometry().*bound = Vec3{
-            static_cast<float>(value[0]),
-            static_cast<float>(value[1]),
-            static_cast<float>(value[2])};
-    }
-    /** \`mesh._cpuPositions\`: the geometry's own vertices. */
-    void store_positions(const js::F32Array& values) const {
-        std::size_t lane = 0;
-        for (ModelVertex& vertex : geometry().vertices) {
-            vertex.position = Vec3{values.load(lane), values.load(lane + 1u), values.load(lane + 2u)};
-            lane += 3u;
-        }
-    }
-    void store_colors(const js::F32Array& values) const {
-        std::size_t lane = 0;
-        for (ModelVertex& vertex : geometry().vertices) {
-            vertex.color = Vec4{values.load(lane), values.load(lane + 1u),
-                values.load(lane + 2u), values.load(lane + 3u)};
-            lane += 4u;
-        }
-    }
-};
-`;
 
 /**
  * A variant's identity is its permutation, because the pin names every line

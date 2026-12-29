@@ -12,7 +12,6 @@ import { navigationBuildPlanDeclarations } from "../src/lowering/navigation-buil
 import { navigationLibraryHeader } from "../src/lowering/navigation-library.js";
 import { navigationQueryNodesDeclaration } from "../src/lowering/navigation-lowerer.js";
 import {
-    navigationMeshQueryDeclarations,
     navigationMeshQueryDefinitions,
     navigationSearchBoxes,
 } from "../src/lowering/navigation-mesh-queries.js";
@@ -27,6 +26,8 @@ const INCLUDES = [
     "<bblite/pal_navigation.hpp>",
     "<bblite/pinned_records.hpp>",
     "<bblite/runtime.hpp>",
+    "<bblite/units/navigation.hpp>",
+    "<bblite/units/navigation_api.hpp>",
     "",
     "<cmath>",
     "<cstdint>",
@@ -51,7 +52,6 @@ function runNavigationFixture(
                 navigationQueryNodesDeclaration(),
                 navigationSearchBoxes(context),
                 navigationBuildPlanDeclarations(["solo", "tileCache"]),
-                navigationMeshQueryDeclarations,
                 navigationReadyDefinition(context),
                 navigationMeshQueryDefinitions(context),
             ].join("\n"),

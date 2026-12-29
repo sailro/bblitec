@@ -156,23 +156,9 @@ export class SpriteAnimationLowerer {
 // ${this.context.provenance(animationModule, "updateSpriteAnimationManager")}
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/sprite_animation_api.hpp>
 
 namespace bbl::upstream {
-
-SpriteAnimationManagerHandle create_sprite_animation_manager(Engine& engine);
-void play_sprite_frame_animation(
-    Engine& engine,
-    SpriteAnimationManagerHandle manager,
-    SpriteAnimationTarget target,
-    double from,
-    double to,
-    bool loop,
-    double delay_ms,
-    bool remove_when_finished);
-void update_sprite_animation_manager(
-    Engine& engine,
-    SpriteAnimationManagerHandle manager,
-    double delta_ms);
 
 } // namespace bbl::upstream
 `,

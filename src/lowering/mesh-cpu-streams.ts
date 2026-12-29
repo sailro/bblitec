@@ -202,14 +202,6 @@ ${writes.join("\n")}
             .join("\n") +
         `
 ${lowerFactoryRecoveryCapture(context)}
-template <typename T>
-js::TypedArray<T> retained_upload_stream(const js::TypedArray<T>& source) {
-    // Only the upload needs contiguous elements. CPU streams retain the original view.
-    return source.owns_elements() ? source : source.copy_range(0, source.size());
-}
-js::F32Array retained_upload_stream(const std::optional<js::F32Array>& source) {
-    return source ? retained_upload_stream(*source) : js::F32Array{};
-}
 MeshHandle create_retained_mesh_from_data(Engine& engine, const std::string& name, ${meshCpuStreamParameters}) {
     const auto mesh = create_mesh_from_data(engine, name, ${meshUploadedStreamArguments});
     handle_at(engine.meshes, mesh).cpu_streams = factory_cpu_streams(${meshCpuStreamArguments});

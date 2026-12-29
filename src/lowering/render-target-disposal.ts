@@ -114,9 +114,5 @@ ${
 }
 }
 
-// ${context.provenance(rttModule, "disposeRenderTargetTexture")}
-void dispose_render_target_texture(Engine& engine, RenderTargetTexture result) {
-    dispose_render_target(engine, result.rt);
-}
 `;
 }

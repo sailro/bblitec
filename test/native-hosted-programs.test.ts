@@ -9,6 +9,7 @@ import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     cppFunction,
     irRuntimeMacroFlags,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runNativeFixture,
     sharedGpuSource,
@@ -625,7 +626,8 @@ test(
                     files: {
                         "bblite/upstream/renderer_plan.hpp":
                             "namespace bbl::upstream { inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {} }",
-                        "mesh-material-setter.hpp": `namespace bbl { ${lowerMeshMaterialSetter(new LoweringContext())} }`,
+                        "mesh-material-setter.hpp": `namespace bbl { ${meshMaterialSceneOwners()}
+${lowerMeshMaterialSetter(new LoweringContext())} }`,
                     },
                 },
             ),

@@ -436,17 +436,6 @@ bool thin_prepare_carrier(PhysicsWorld& world, ThinPhysicsState& state, MeshHand
     const auto& mesh_record = ${recordAt("world.engine->meshes", "mesh")};
 ${prepareCarrier}
 }
-/** Which array holds the staged matrices; \`none\` when preparation refused them. */
-enum class ThinPoseSourceKind { none, carrier, matrices, scratch };
-struct ThinPoseSource {
-    ThinPoseSourceKind kind = ThinPoseSourceKind::none;
-    js::NumericArrayView matrices{};
-};
-double thin_pose_value(const ThinPhysicsState& state, const ThinPoseSource& source, double index) {
-    const auto element = static_cast<std::size_t>(index);
-    if (source.kind == ThinPoseSourceKind::carrier) return static_cast<double>((*state.carrier)[element]);
-    return source.kind == ThinPoseSourceKind::matrices ? js::number_at(source.matrices, index) : state.scratch[element];
-}
 pal::PhysicsTransform& thin_write_source_pose(ThinPhysicsState& state, const ThinPoseSource& source, double index, std::vector<double>* scales = nullptr) {
     if (source.kind == ThinPoseSourceKind::carrier) return thin_write_pose(*state.carrier, index, state, scales);
     return source.kind == ThinPoseSourceKind::matrices ? thin_write_pose(source.matrices, index, state, scales)

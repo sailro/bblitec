@@ -18,7 +18,6 @@ import {
     collectionBinding,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
-import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
 import { stringLiteral } from "../cpp-literals.js";
 
@@ -902,24 +901,6 @@ ${writeThinPoseBody}
     };
 
     return {
-        state: `using ThinScaledShapes = std::map<std::array<double, 3>, pal::PhysicsShapeHandle>;
-struct ThinPhysicsState {
-    ThinScaledShapes scaled_shapes;
-    PhysicsBody body;
-    std::vector<pal::PhysicsBodyHandle> handles;
-    pal::PhysicsTransform transform{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}};
-    std::array<double, 4> rotation{0.0, 0.0, 0.0, 1.0};
-    std::vector<double> scales;
-    std::vector<double> scratch;
-    std::vector<double> inverse;
-    /** The world matrix \`inverse\` and \`carrier_identity\` were derived from. */
-    std::optional<std::array<float, 16>> carrier;
-    bool carrier_identity = false;
-    bool warned = false;
-    /** The pin's \`PoseRejection\`; zero when there is none. */
-    double rejected_prestep = 0.0;
-    std::vector<std::uint8_t> pending_actions;
-};`,
         helpers: `${basisCofactor}
 ${powerOfTwoScale}
 ${tryInvertBasis}
@@ -932,25 +913,6 @@ ${compose}
 ${composeDouble}
 ${writeThinPose}
 ${stageOne}
-MeshRecord* thin_mesh(PhysicsWorld& world, PhysicsNodeRef node) {
-    const auto* handle = std::get_if<MeshHandle>(&node);
-    if (!handle) return nullptr;
-    auto& mesh = ${recordAt("world.engine->meshes", "*handle")};
-    return mesh.thin_instances ? &mesh : nullptr;
-}
-js::NumericArrayView thin_matrices(PhysicsWorld& world, PhysicsNodeRef node) {
-    auto* mesh = thin_mesh(world, node);
-    if (!mesh) throw std::runtime_error("Thin-instance matrix storage is absent.");
-    return thin_instance_matrix_values(*mesh->thin_instances);
-}
-bool thin_matrices_are_f32(PhysicsWorld& world, PhysicsNodeRef node) {
-    auto* mesh = thin_mesh(world, node);
-    return mesh && std::holds_alternative<js::F32Array>(mesh->thin_instances->matrices);
-}
-ThinPhysicsState* thin_state(PhysicsWorld& world, pal::PhysicsBodyHandle handle) {
-    const auto found = world.thin_states.find(handle.value);
-    return found == world.thin_states.end() ? nullptr : &found->second;
-}
 ${lowerPhysicsThinPoses(context, calls)}
 template <typename Operation>
 void thin_for_each(PhysicsWorld& world, pal::PhysicsBodyHandle handle, Operation operation) {

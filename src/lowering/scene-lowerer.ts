@@ -37,7 +37,7 @@ import {
     lowerFrameGraphTaskBuild,
     lowerTaskExecutionCheck,
 } from "./frame-graph-task-build.js";
-import { lowerFrameTaskDisposal } from "./frame-graph-task-disposal.js";
+import { assertFrameTaskDisposal } from "./frame-graph-task-disposal.js";
 import { lowerTaskRemoval } from "./frame-graph-task-removal.js";
 import { lowerDeformedVertex } from "./deformed-vertex.js";
 import { sameSource } from "../compiler/syntax.js";
@@ -500,7 +500,6 @@ export class SceneLowerer {
         const meshDirtySource = this.meshDirtySource(
             options.lightChildren === true,
         );
-        const visibilitySource = this.visibilitySource(options);
         // src/scene/transform-node.ts createTransformNode and the
         // ObservableVec3/ObservableQuat setters a scene writes on the node
         // it made. Each setter is the field write plus the version bump a
@@ -514,11 +513,8 @@ export class SceneLowerer {
         // here -- a scene that never opts in composes no winding
         // resolution at all -- so what remains at run time is the flag the
         // per-frame watcher reads.
-        const mirroredSource = this.mirroredSource(options);
         const parentingSource = this.parentingSource(options);
         const geometryAccessSource = this.geometryAccessSource(options);
-        const fogSource = this.fogSource(options);
-        const clipPlaneSource = this.clipPlaneSource(options);
         // A manager created with this engine owns animation time for the
         // groups attached to it, and a scene it drives has no other way to
         // reach them: the measured seek walks the scene's seekers, so a
@@ -533,6 +529,23 @@ export class SceneLowerer {
         const vatSeek = this.vatSeek(options);
         const managerSeek = this.managerSeek(options);
         assertOverlayComposition(this.context);
+        // The bodies no program changes, by the feature that reaches them.
+        const nativeBodies = [
+            "scene_core",
+            ...(options.transformNodes ? ["transform_nodes"] : []),
+            ...(options.parenting ? ["mesh_parenting"] : []),
+            ...(options.visibility ? ["scene_visibility"] : []),
+            ...(options.visibility && options.sceneNodeTransforms
+                ? ["scene_node_visibility"]
+                : []),
+            ...(options.mirroredMeshes ? ["mirrored_meshes"] : []),
+            ...(options.parenting && options.worldMatrixProviders
+                ? ["mesh_world_matrix_provider"]
+                : []),
+            ...(options.geometryAccess ? ["scene_geometry_access"] : []),
+            ...(options.sceneNodeTransforms ? ["scene_node_views"] : []),
+            ...(options.taskMethodSlots ? ["frame_task_disposal"] : []),
+        ];
         return {
             modulePath,
             symbolName: `${createName},${addName},cloneTransformNode,removeFromScene,${beforeName},${disposeName},${registerName}${options.fog ? `,${fogName}` : ""}${options.clipPlane ? `,${clipPlaneName}` : ""}`,
@@ -569,6 +582,13 @@ ${
 #include <bblite/upstream/renderer_plan.hpp>`
         : ""
 }
+${options.parenting ? "#include <bblite/units/mat4_decompose.hpp>\n#include <bblite/units/mesh_hierarchy.hpp>\n" : ""}\
+${options.pbrSceneHooks ? "#include <bblite/units/pbr_material_groups.hpp>\n" : ""}\
+#include <bblite/units/scene_core.hpp>
+${options.sceneNodeTransforms ? "#include <bblite/units/scene_node_clones.hpp>\n" : ""}\
+${options.parenting ? "#include <bblite/units/scene_node_parenting.hpp>\n" : ""}\
+${options.transformNodes ? "#include <bblite/units/transform_node_hierarchy.hpp>\n" : ""}\
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -578,45 +598,17 @@ ${
 #include <utility>
 
 namespace bbl {
-namespace {
-
-void require_scene_engine(const Scene& scene) {
-    if (!scene.engine) throw std::runtime_error("Scene is not associated with an engine.");
-}
-
-std::uint32_t material_family_bit(
-    const Engine& engine,
-    MeshHandle mesh) {
-    if (mesh.value >= engine.meshes.size()) return 0;
-    const MaterialHandle material = ${recordAt("engine.meshes", "mesh")}.material;
-    if (material.value >= engine.materials.size()) return 0;
-    const MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    return bbl::material_family_bit(record);
-}
-
-std::uint32_t scene_material_families(const Scene& scene) {
-    std::uint32_t result = 0;
-    if (scene.state->source_material_publication) {
-        for (const auto& output : scene.state->material_outputs) result |= bbl::material_family_bit(${recordAt("scene.engine->materials", "output->material")});
-        return result;
-    }
-    for (const MeshHandle mesh : scene.meshes) {
-        result |= material_family_bit(*scene.engine, mesh);
-    }
-    return result;
-}
-
-} // namespace
+using namespace scene_detail;
 
 ${lowerMeshMaterialSetter(this.context, options.meshOpacity === true)}
-${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetRecordSource()}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
+${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
     require_scene_engine(scene);
 ${options.sceneTransmission ? this.rejectSharedTransmissionRetarget() : ""}    scene.transmission_enabled = true;
 }
-${fogSource}${clipPlaneSource}${meshDirtySource}${visibilitySource}${transformNodeSource}${mirroredSource}${parentingSource}${geometryAccessSource}
+${meshDirtySource}${transformNodeSource}${parentingSource}${geometryAccessSource}
 ${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) + lowerSceneNodeClones(this.context) : ""}
 } // namespace bbl
-`,
+${nativeBodies.map((name) => `#include <bblite/detail/${name}_impl.inl>\n`).join("")}`,
         };
     }
 
@@ -693,23 +685,6 @@ void mark_transform_node_dirty(
     }${lightChildren ? "\n    mark_parented_lights_dirty(engine, record.parented_lights);" : ""}
 }
 
-// scene-node.ts onWmDirty, which every TRS lane write runs: the write hands
-// a raw local matrix back to the TRS lanes.
-void node_trs_written(Engine& engine, MeshHandle mesh) {
-    ${recordAt("engine.meshes", "mesh")}.local_matrix.reset();
-    mark_mesh_dirty(engine, mesh);
-}
-
-// Over a transform node, unless it is locked, as a loaded glTF \`matrix\`
-// node is until setParent releases it: the write then changes nothing the
-// node composes.
-void node_trs_written(Engine& engine, TransformNodeHandle node) {
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    if (record.local_matrix_locked) return;
-    record.local_matrix.reset();
-    mark_transform_node_dirty(engine, node);
-}
-
 ${(
     [
         ["MeshHandle", "meshes"],
@@ -733,248 +708,9 @@ Vec4d node_rotation_quaternion(const Engine& engine, ${handle} node) {
 `;
     }
 
-    private visibilitySource(options: SceneCoreOptions): string {
-        return options.visibility
-            ? `
-// setSubtreeVisible (subtree_visibility.hpp) over the scene's node graphs.
-void set_mesh_visible(
-    Engine& engine,
-    MeshHandle mesh,
-    bool visible) {
-    upstream::set_subtree_visible(upstream::MeshVisibilityGraph{engine}, mesh, visible);
-}
-${
-    options.sceneNodeTransforms
-        ? `
-namespace {
-// Any retained scene node: a mesh, a transform node or an asset root.
-struct SceneNodeVisibilityGraph {
-    using Node = SceneNodeHandle;
-    Engine& engine;
-    MeshVisibility& visible(const SceneNodeHandle& node) { return scene_node_visibility(engine, node); }
-    SceneNodeChildrenView children(const SceneNodeHandle& node) { return scene_node_children(engine, node); }
-};
-} // namespace
-
-void set_scene_node_visible(
-    Engine& engine,
-    const SceneNodeHandle& node,
-    bool visible) {
-    upstream::set_subtree_visible(SceneNodeVisibilityGraph{engine}, node, visible);
-}
-`
-        : ""
-}`
-            : "";
-    }
-
     private transformNodeSource(options: SceneCoreOptions): string {
         return options.transformNodes
             ? `
-// ${this.context.provenance("src/scene/transform-node.ts", "createTransformNode")}
-TransformNodeHandle create_transform_node(
-    Engine& engine,
-    std::string name,
-    Vec3d position,
-    Vec4 rotation_quaternion,
-    Vec3 scaling) {
-    TransformNodeRecord node;
-    node.name = std::move(name);
-    node.position = position;
-    node.rotation_quaternion = rotation_quaternion;
-    node.has_rotation_quaternion = true;
-    node.scaling = scaling;
-    // A node lives as long as a handle to it (\`TransformNodeLease\`); the
-    // records of those whose last handle went take the next nodes.
-    reclaim_transform_nodes(engine);
-    std::uint32_t slot = 0;
-    if (!engine.free_transform_node_slots.empty()) {
-        slot = engine.free_transform_node_slots.back();
-        engine.free_transform_node_slots.pop_back();
-        node.generation = engine.transform_nodes[slot].generation + 1;
-        engine.transform_nodes[slot] = std::move(node);
-    } else {
-        slot = static_cast<std::uint32_t>(engine.transform_nodes.size());
-        engine.transform_nodes.push_back(std::move(node));
-    }
-    const std::uint32_t generation = engine.transform_nodes[slot].generation;
-    return TransformNodeHandle{
-        slot, generation, js::make_gc_shared<TransformNodeLease>(engine, slot, generation)};
-}
-
-void set_transform_node_position(
-    Engine& engine,
-    TransformNodeHandle node,
-    Vec3d position) {
-    ${recordAt("engine.transform_nodes", "node")}.position = position;
-    node_trs_written(engine, node);
-}
-
-void set_transform_node_scaling(
-    Engine& engine,
-    TransformNodeHandle node,
-    Vec3 scaling) {
-    ${recordAt("engine.transform_nodes", "node")}.scaling = scaling;
-    node_trs_written(engine, node);
-}
-
-void set_transform_node_rotation(
-    Engine& engine,
-    TransformNodeHandle node,
-    Vec3 rotation) {
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    record.rotation = rotation;
-    record.has_rotation_quaternion = false;
-    node_trs_written(engine, node);
-}
-
-void set_transform_node_rotation_quaternion(
-    Engine& engine,
-    TransformNodeHandle node,
-    Vec4 rotation) {
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    record.rotation_quaternion = rotation;
-    record.has_rotation_quaternion = true;
-    node_trs_written(engine, node);
-}
-
-// The parent SETTER is the pin's own _addChild trigger: it registers the
-// child for invalidation, where the children array is only the traversal
-// list. Registering here rather than at that array's push is what makes a
-// scene which writes the link and never pushes still follow its parent.
-void set_mesh_transform_parent(
-    Engine& engine,
-    MeshHandle mesh,
-    TransformNodeHandle parent) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh child handle.");
-    }
-    if (parent.value != invalid_handle && parent.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node parent handle " + std::to_string(parent.value) +
-            " for mesh " + std::to_string(mesh.value) + " (" + ${recordAt("engine.meshes", "mesh")}.name + ").");
-    }
-    link_mesh_parent(engine, mesh, parent);
-    if (parent.value == invalid_handle)
-        ${recordAt("engine.meshes", "mesh")}.parent_world.reset();
-}
-
-// The same trigger one level up. mark_transform_node_dirty already
-// recurses into parented_nodes, and transform_node_world already
-// composes record.parent; this is the write that links the two, so a
-// node hung under another follows it exactly as a mesh does.
-namespace {
-void require_acyclic_transform_node_parent(
-    const Engine& engine,
-    TransformNodeHandle node,
-    TransformNodeHandle parent) {
-    if (node.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node child handle.");
-    }
-    if (parent.value != invalid_handle && parent.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node parent handle " + std::to_string(parent.value) +
-            " for node " + std::to_string(node.value) + " (" + ${recordAt("engine.transform_nodes", "node")}.name + ").");
-    }
-    TransformNodeHandle cursor = parent;
-    std::size_t depth = 0;
-    while (cursor.value < engine.transform_nodes.size()) {
-        if (
-            cursor.value == node.value ||
-            depth++ >= engine.transform_nodes.size()) {
-            throw std::runtime_error(
-                "Transform-node parent cycle detected.");
-        }
-        cursor = ${recordAt("engine.transform_nodes", "cursor")}.parent;
-    }
-    if (cursor.value != invalid_handle) {
-        throw std::runtime_error(
-            "Invalid transform-node handle in parent chain.");
-    }
-}
-} // namespace
-
-void set_transform_node_parent(
-    Engine& engine,
-    TransformNodeHandle node,
-    TransformNodeHandle parent) {
-    require_acyclic_transform_node_parent(engine, node, parent);
-    TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    if (record.parent.value == parent.value) return;
-    if (record.parent.value < engine.transform_nodes.size()) {
-        std::vector<TransformNodeHandle>& old_children =
-            ${recordAt("engine.transform_nodes", "record.parent")}.parented_nodes;
-        old_children.erase(
-            std::remove(old_children.begin(), old_children.end(), node),
-            old_children.end());
-    }
-    record.parent = parent;
-    mark_transform_node_dirty(engine, node, false);
-    if (parent.value < engine.transform_nodes.size()) {
-        std::vector<TransformNodeHandle>& new_children =
-            ${recordAt("engine.transform_nodes", "parent")}.parented_nodes;
-        if (std::find(new_children.begin(), new_children.end(), node) ==
-            new_children.end()) {
-            new_children.push_back(node);
-        }
-    }
-}
-
-void push_transform_node_child(
-    Engine& engine,
-    TransformNodeHandle node,
-    MeshHandle child) {
-    if (node.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node handle.");
-    }
-    if (child.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh child handle.");
-    }
-    ${recordAt("engine.transform_nodes", "node")}.children.emplace_back(child);
-}
-
-void push_transform_node_child(
-    Engine& engine,
-    TransformNodeHandle node,
-    TransformNodeHandle child) {
-    if (node.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node handle.");
-    }
-    if (child.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node child handle.");
-    }
-    ${recordAt("engine.transform_nodes", "node")}.children.emplace_back(child);
-}
-
-namespace {
-void validate_transform_node_traversal(
-    const Engine& engine,
-    TransformNodeHandle node,
-    std::vector<bool>& active) {
-    if (node.value >= engine.transform_nodes.size()) {
-        throw std::runtime_error("Invalid transform-node handle.");
-    }
-    if (active[node.value]) {
-        throw std::runtime_error(
-            "Transform-node traversal cycle detected.");
-    }
-    active[node.value] = true;
-    const TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "node")};
-    for (const TransformNodeChild& entry : record.children) {
-        if (const auto* mesh = std::get_if<MeshHandle>(&entry)) {
-            if (mesh->value >= engine.meshes.size()) {
-                throw std::runtime_error(
-                    "Invalid mesh handle in transform-node traversal.");
-            }
-            continue;
-        }
-        validate_transform_node_traversal(
-            engine,
-            std::get<TransformNodeHandle>(entry),
-            active);
-    }
-    active[node.value] = false;
-}
-
-} // namespace
 ${lowerAddTransformNodeToScene(this.context)}
 void add_to_scene(Scene& scene, TransformNodeHandle node) {
     require_scene_engine(scene);
@@ -986,150 +722,15 @@ void add_to_scene(Scene& scene, TransformNodeHandle node) {
             : "";
     }
 
-    private mirroredSource(options: SceneCoreOptions): string {
-        return options.mirroredMeshes
-            ? `
-// ${this.context.provenance("src/mesh/enable-mirrored-meshes.ts", "enableMirroredMeshes")}
-void enable_mirrored_meshes(Scene& scene) {
-    require_scene_engine(scene);
-    scene.mirrored_meshes = true;
-    // installMirroredMeshSupport seeds every mesh present now -- the signs
-    // their renderables are about to be built with, since registerScene
-    // follows this call -- and then APPENDS its watcher to the scene's own
-    // before-render list, so it observes the transforms this frame's
-    // callbacks produced. Both halves are the pin's, and pushing the
-    // watcher here rather than calling it from a frame loop is what keeps
-    // the frame position the pin's rather than a comment's.
-    Engine& engine = *scene.engine;
-    static_cast<void>(
-        upstream::refresh_mirrored_meshes(scene, engine));
-    std::weak_ptr<SceneState> watched_state = scene.state;
-    scene.before_render.push_back([watched_state](double) {
-        std::shared_ptr<SceneState> retained = watched_state.lock();
-        if (!retained) return;
-        Scene watched = Scene::from_state(std::move(retained));
-        Engine& owner = *watched.engine;
-        if (upstream::refresh_mirrored_meshes(watched, owner)) {
-            // frontFace is baked into the pipeline object, so a flip goes
-            // through a rebuild. The pin raises enqueueMaterialSwap for
-            // it; here the render plan is where a pipeline is
-            // chosen, and its membership version is what rebuilds it.
-            ++watched.render_topology_version;
-        }
-    });
-}
-`
-            : "";
-    }
-
-    /**
-     * world-matrix-state.ts's parent setter over an IWorldMatrixProvider: the
-     * object is no node of either table, so the record keeps the program's
-     * reads of its two properties and the frame polls the version
-     * (`refresh_world_matrix_providers`), as the pin polls a foreign parent.
-     */
-    private worldMatrixProviderSource(): string {
-        return `
-// ${this.context.provenance("src/scene/world-matrix-state.ts", "createWorldMatrixState")}
-void set_mesh_world_matrix_provider(
-    Engine& engine,
-    MeshHandle mesh,
-    const void* identity,
-    std::function<std::array<float, 16>()> world,
-    std::function<double()> version) {
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    // The pin's setter returns on an unchanged parent before anything else.
-    if (record.provider_world && record.provider_identity == identity) return;
-    unregister_from_parents(engine, record, mesh);
-    record.parent = MeshHandle{};
-    record.transform_parent = TransformNodeHandle{};
-    record.parent_world.reset();
-    record.provider_world = std::move(world);
-    record.provider_version = std::move(version);
-    record.provider_identity = identity;
-    record.provider_object.reset();
-    record.provider_seen_version.reset();
-    record.provider_world_snapshot.reset();
-    mark_mesh_dirty(engine, mesh);
-    if (std::find(engine.provider_meshes.begin(), engine.provider_meshes.end(), mesh) ==
-        engine.provider_meshes.end()) {
-        engine.provider_meshes.push_back(mesh);
-    }
-}
-`;
-    }
-
     private parentingSource(options: SceneCoreOptions): string {
         return options.parenting
             ? `
 namespace {
 
-void require_acyclic_mesh_parent(
-    const Engine& engine,
-    MeshHandle child,
-    MeshHandle parent) {
-    MeshHandle cursor = parent;
-    std::size_t depth = 0;
-    while (cursor.value < engine.meshes.size()) {
-        if (
-            cursor.value == child.value ||
-            depth++ >= engine.meshes.size()) {
-            throw std::runtime_error("Mesh parent cycle detected.");
-        }
-        cursor = ${recordAt("engine.meshes", "cursor")}.parent;
-    }
-}
-
-${setParentHelpersCpp(this.context, { transformNodes: options.transformNodes === true })}
+${setParentHelpersCpp(this.context)}
 
 } // namespace
 
-// The bare \`child.parent = mesh\` write, for the parent lane a MESH holds.
-// Its transform-node twin is \`set_mesh_transform_parent\` beside the
-// transform-node factories, under that feature's own gate; the pin has one
-// nullable \`parent\` field and this port has two handle tables, so the two
-// entry points are what one field becomes. Like that twin this registers
-// the child for invalidation and leaves \`children\` alone -- upstream the
-// traversal list is filled by its own push -- and unlike \`set_mesh_parent\`
-// below it does not preserve the child's world, because the field write
-// upstream runs none of setParent's decomposition.
-void set_mesh_transform_parent(
-    Engine& engine,
-    MeshHandle mesh,
-    MeshHandle parent) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh child handle.");
-    }
-    if (parent.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh parent handle.");
-    }
-    require_acyclic_mesh_parent(engine, mesh, parent);
-    link_mesh_parent(engine, mesh, parent);
-}
-
-// \`mesh.children.push(child)\`: the traversal half, the twin of
-// \`push_transform_node_child\`. MeshRecord::children is the list the
-// visibility cascade walks, and upstream a bare parent write never fills
-// it, so a scene that wants both performs both.
-void push_mesh_child(
-    Engine& engine,
-    MeshHandle mesh,
-    MeshHandle child) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh handle.");
-    }
-    if (child.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid mesh child handle.");
-    }
-    ${recordAt("engine.meshes", "mesh")}.children.emplace_back(child);
-}
-${options.worldMatrixProviders ? this.worldMatrixProviderSource() : ""}
-void set_mesh_parent(Engine& engine, MeshHandle child, MeshHandle parent) {
-    set_scene_node_parent(engine, child, parent);
-}
-void set_mesh_parent(Engine& engine, MeshHandle child, TransformNodeHandle parent) {
-    set_scene_node_parent(engine, child, parent);
-}
 ${
     options.transformNodes
         ? `void reparent_transform_node(
@@ -1175,26 +776,6 @@ ${
 
 namespace {
 
-HierarchyInstancePoolRecord& hierarchy_instance_pool(
-    Engine& engine,
-    HierarchyInstancePoolHandle handle) {
-    if (handle.value >= engine.hierarchy_instance_pools.size()) {
-        throw std::runtime_error("Invalid hierarchy instance pool handle.");
-    }
-    return ${recordAt("engine.hierarchy_instance_pools", "handle")};
-}
-
-std::array<float, 16> hierarchy_instance_matrix(
-    const std::vector<float>& matrix) {
-    if (matrix.size() < 16) {
-        throw std::runtime_error(
-            "Hierarchy instance matrix requires sixteen values.");
-    }
-    std::array<float, 16> result{};
-    std::copy_n(matrix.data(), 16, result.data());
-    return result;
-}
-
 ${lowerHierarchyInstanceOperations(this.context)}
 ${lowerCollectMeshes(this.context, { parenting: options.parenting === true, nodeHierarchy: options.sceneNodeTransforms === true && options.transformNodes === true })}
 ${lowerHierarchyInstancePoolFactory(this.context)}
@@ -1238,42 +819,6 @@ void remove_hierarchy_instance(Engine& engine, HierarchyInstancePoolHandle handl
         return options.geometryAccess
             ? `
 ${lowerMeshGeometryAccess(this.context)}
-// src/mesh/mesh.ts retained CPU arrays. The native geometry record retains
-// every lane the pin exposes, and these copies preserve typed-array value
-// semantics for scene code that only reads them.
-std::vector<float> mesh_cpu_positions(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    return MeshCpuStreamsView(record, record.cpu_streams ? nullptr : &engine.geometries.at(record.geometry)).positions.copy();
-}
-
-std::vector<float> mesh_cpu_normals(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    return MeshCpuStreamsView(record, record.cpu_streams ? nullptr : &engine.geometries.at(record.geometry)).normals.copy();
-}
-
-std::vector<float> mesh_cpu_uvs(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    return MeshCpuStreamsView(record, record.cpu_streams ? nullptr : &engine.geometries.at(record.geometry)).uvs.copy();
-}
-
-std::vector<std::uint32_t> mesh_cpu_indices(
-    const Engine& engine,
-    MeshHandle mesh) {
-    const auto& record = ${recordAt("engine.meshes", "mesh")};
-    return MeshCpuStreamsView(record, record.cpu_streams ? nullptr : &engine.geometries.at(record.geometry)).indices.copy();
-}
-
-js::Array<double> asset_root_world_matrix_array(Engine& engine, AssetHandle asset) {
-    const auto world = asset_root_world_matrix(engine, asset);
-    return js::Array<double>(world.begin(), world.end());
-}
-
 js::Array<double> mesh_world_matrix_array(
     const Engine& engine,
     MeshHandle mesh) {
@@ -1305,72 +850,6 @@ js::F32Array transform_node_world_matrix_view(
     return upstream::transform_node_world_view(engine, node);
 }
 
-// SceneNode is the public union of these concrete nodes. NumericArrayView
-// retains the getter's container, including a transform node's lazy matrix owner.
-js::NumericArrayView scene_node_world_matrix_view(Engine& engine, const SceneNodeHandle& node) {
-    return std::visit([&engine](const auto& concrete) -> js::NumericArrayView {
-        using Handle = std::decay_t<decltype(concrete)>;
-        if constexpr (std::is_same_v<Handle, MeshHandle>) {
-            return js::NumericArrayView(mesh_world_matrix_array(engine, concrete));
-        } else if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
-            return js::NumericArrayView(transform_node_world_matrix_view(engine, concrete));
-        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
-            return js::NumericArrayView(asset_root_world_matrix_array(engine, concrete));
-        } else {
-            throw std::runtime_error("Light SceneNode has no world matrix view.");
-        }
-    }, node);
-}
-
-js::Nullable<js::Array<double>> mesh_bound_min_array(const Engine& engine, MeshHandle mesh) {
-    const auto bound = mesh_local_bounds(engine, ${recordAt("engine.meshes", "mesh")}).minimum;
-    if (!bound) return {};
-    return js::Array<double>{bound->x, bound->y, bound->z};
-}
-
-js::Nullable<js::Array<double>> mesh_bound_max_array(const Engine& engine, MeshHandle mesh) {
-    const auto bound = mesh_local_bounds(engine, ${recordAt("engine.meshes", "mesh")}).maximum;
-    if (!bound) return {};
-    return js::Array<double>{bound->x, bound->y, bound->z};
-}
-`
-            : "";
-    }
-
-    private fogSource(options: SceneCoreOptions): string {
-        return options.fog
-            ? `
-// ${this.context.provenance(fogModulePath, `${fogName}, writeFogUbo`)}
-void set_scene_fog(
-    Scene& scene,
-    float mode,
-    float density,
-    float start,
-    float end,
-    Color3 color) {
-    require_scene_engine(scene);
-    scene.state->fog_identity = next_scene_uniform_object_identity();
-    scene.fog_mode = mode;
-    scene.fog_density = density;
-    scene.fog_start = start;
-    scene.fog_end = end;
-    scene.fog_color = color;
-}
-`
-            : "";
-    }
-
-    private clipPlaneSource(options: SceneCoreOptions): string {
-        return options.clipPlane
-            ? `
-// ${this.context.provenance(
-                  clipPlaneModulePath,
-                  `${clipPlaneName}, writeClipPlaneUbo`,
-              )}
-void set_scene_clip_plane(Scene& scene, Vec4 plane) {
-    require_scene_engine(scene);
-    scene.clip_plane = plane;
-}
 `
             : "";
     }
@@ -1438,7 +917,8 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
                 "Scene frame-graph disposal",
             );
         }
-        return `${options.taskMethodSlots ? lowerFrameTaskDisposal(this.context) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
+        if (options.taskMethodSlots) assertFrameTaskDisposal(this.context);
+        return `double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
     return ${callbackDelta};
 }
 
@@ -1489,12 +969,6 @@ Surface create_surface(Engine& engine, const UiElementRef& canvas) {
     return surface;
 }
 
-void dispose_surface(Surface& surface) {
-    if (surface.disposed) {
-        *surface.disposed = true;
-    }
-}
-
 Scene create_scene_context(Surface& surface) {
     if (!surface.engine || !surface.disposed || *surface.disposed) {
         throw std::runtime_error(
@@ -1523,37 +997,7 @@ Scene create_scene_context(Surface& surface) {
                 : []),
         ];
         return `${lowerAddMeshToScene(this.context, { parenting: options.parenting === true, join })}
-// The Euler proxy's setter and the observable quaternion's: the lane written
-// becomes the record's rotation, which \`rotation_quaternion_of\` and
-// \`rotation_of\` read as either form.
-void set_mesh_rotation(
-    Engine& engine,
-    MeshHandle mesh,
-    Vec3 rotation) {
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    record.rotation = rotation;
-    record.has_rotation_quaternion = false;
-    node_trs_written(engine, mesh);
-}
-
-void set_mesh_rotation_quaternion(
-    Engine& engine,
-    MeshHandle mesh,
-    Vec4 quaternion) {
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    record.rotation_quaternion = quaternion;
-    record.has_rotation_quaternion = true;
-    node_trs_written(engine, mesh);
-}
-
 namespace {
-// \`list.splice(list.indexOf(mesh), 1)\`: the first entry only, as the pin
-// removes it.
-void erase_first_mesh(std::vector<MeshHandle>& list, MeshHandle mesh) {
-    const auto found = std::find(list.begin(), list.end(), mesh);
-    if (found != list.end()) list.erase(found);
-}
-
 // \`mesh.parent = null\`, the pin's parent setter: the old parent's
 // invalidation registry lets the mesh go (\`_removeChild\`); the parent's
 // traversal \`children\` list keeps its entry.
@@ -1583,24 +1027,6 @@ void clear_mesh_parent(Engine& engine, MeshHandle mesh) {
 // apart from the slot's next occupant. The material-family mask stays
 // monotonic: it gates which pipelines the backend created, and a removal
 // never invalidates one.
-namespace {
-/** Every scene task's share of removeMeshFromScene; whether a non-render entry went. */
-bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandle mesh) {
-    bool task_mesh_removed = false;
-    for (const TaskHandle task_handle : scene.frame_passes()) {
-        FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "task_handle")};
-        if (task.kind != FrameTaskKind::render || task.render.shadow_generator.value != invalid_handle) {
-            task_mesh_removed |= std::erase_if(task.render_meshes, [mesh](const RenderTaskMesh& entry) {
-                return entry.mesh == mesh;
-            }) != 0;
-            continue;
-        }
-        remove_mesh_from_render_task(engine, task, mesh);
-    }
-    return task_mesh_removed;
-}
-} // namespace
-
 ${lowerRemoveMeshFromScene(this.context, { nodeMaterials: options.nodeMaterials === true, thinBindings: options.thinBindings === true })}
 ${options.meshGpuDisposal ? lowerMeshGpuDisposal(this.context, options.thinBindings ?? false) : ""}
 
@@ -1646,20 +1072,6 @@ void add_to_scene(Scene& scene, LightHandle light) {
     scene.lights.push_back(light);
     ++scene.render_topology_version;
 }
-
-namespace {
-
-`;
-    }
-
-    private assetRecordSource(): string {
-        return `AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {
-    if (asset >= engine.assets.size()) {
-        throw std::runtime_error("Invalid asset handle.");
-    }
-    return engine.assets[asset];
-}
-}  // namespace
 
 `;
     }
@@ -1760,22 +1172,7 @@ void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
     }
 
     private eventRegistrationSource(): string {
-        return `${lowerSceneBeforeRenderDispatch(this.context)}
-void on_before_render(
-    Scene& scene,
-    js::Callback<void(double)> callback) {
-    scene.before_render.insert(
-        scene.before_render.begin(),
-        std::move(callback));
-}
-
-void on_scene_dispose(
-    Scene& scene,
-    js::Callback<void()> callback) {
-    scene.disposables.push_back(std::move(callback));
-}
-
-`;
+        return lowerSceneBeforeRenderDispatch(this.context);
     }
 
     /** A task added to a registered scene waits for its record. */
@@ -1883,26 +1280,7 @@ ${options.meshOpacity ? "        resolve_render_task_mesh_extras(*scene.engine, 
                 buildScene,
                 "Expected one renderable-version bump when the scene builds.",
             );
-        return `void drain_scene_deferred_builders(Scene& scene) {
-    while (!scene.deferred_builders.empty()) {
-        auto builders = std::move(scene.deferred_builders);
-        scene.deferred_builders.clear();
-        // Array.map stops on a synchronous throw. Async wrappers instead
-        // reject, allowing every callback in this batch to run first.
-        std::exception_ptr failure;
-        for (const auto& builder : builders) {
-            try {
-                builder();
-            } catch (...) {
-                if (builder.failure_mode == SceneDeferredFailure::synchronous_throw) throw;
-                if (!failure) failure = std::current_exception();
-            }
-        }
-        if (failure) std::rethrow_exception(failure);
-    }
-}
-
-void register_scene(Scene& scene) {
+        return `void register_scene(Scene& scene) {
     require_scene_engine(scene);
     const auto found = std::find_if(
         scene.engine->scenes().begin(),
@@ -1988,14 +1366,6 @@ ${
     scene.engine->rendering_contexts.push_back(${renderingContextKind(this.context, "src/scene/scene-core.ts")},
         std::make_shared<Scene>(scene));
 ${options.overlayScenes ? "    move_swapchain_overlays_after_base(scene);\n" : ""}\
-}
-
-void unregister_scene(Scene& scene) {
-    require_scene_engine(scene);
-    scene.engine->rendering_contexts.erase_if<std::shared_ptr<Scene>>(
-        [&scene](const std::shared_ptr<Scene>& registered) {
-            return registered && registered->shares_identity(scene);
-        });
 }
 
 #if BBLITE_HAS_SHADOWS

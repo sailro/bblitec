@@ -43,7 +43,7 @@ import {
 
 import { pinnedOptionFallback } from "./pinned-option-defaults.js";
 import { lowerPhysicsShapeParams } from "./physics-shape-params-lowerer.js";
-import { lowerPhysicsQueries } from "./physics-query-lowerer.js";
+import { assertPhysicsQueries } from "./physics-query-lowerer.js";
 import { lowerPhysicsContainer } from "./physics-container-lowerer.js";
 import {
     lowerPhysicsMesh,
@@ -69,12 +69,10 @@ import {
     SHAPE_PARAMETERS,
     shapeParameterStorage,
 } from "../physics-shape-parameters.js";
-import { recordAt } from "../compiler/record-access.js";
 import {
     enableFloatingOriginCpp,
     floatingOriginForwardDeclaration,
     floatingOriginFunctionsCpp,
-    floatingOriginNodeSettersCpp,
     floatingOriginStructs,
     havokFloatingOriginModule,
 } from "./physics-floating-origin-lowerer.js";
@@ -106,7 +104,6 @@ const nativePoseModule = "src/physics/havok-native-pose.ts";
  * exports are what this port mirrors: the shape flag, and the post-step
  * drain that turns the back end's event stream into `{ type }`.
  */
-const havokTriggerModule = "src/physics/havok-trigger.ts";
 
 /**
  * The physics sub-features a tree reached, each named after the runtime
@@ -682,9 +679,7 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
             floatingOrigin,
         });
         const afterStep = lowerPhysicsAfterStep(this.context);
-        const queries = options.queries
-            ? lowerPhysicsQueries(this.context)
-            : undefined;
+        if (options.queries) assertPhysicsQueries(this.context);
         const mesh = lowerPhysicsMesh(this.context);
         const container = options.container
             ? lowerPhysicsContainer(this.context)
@@ -871,6 +866,7 @@ ${physicsUnitQuat}
 #include "bblite/pal_physics.hpp"
 #include "bblite/runtime.hpp"
 #include "bblite/mesh_cpu_streams.hpp"
+#include <bblite/units/physics_api.hpp>
 
 namespace bbl::upstream {
 
@@ -944,21 +940,6 @@ ${shapeParameterLanes("options")}
 };
 
 /**
- * ${havokModule} \`PhysicsMassProperties\`, reached slice.
- *
- * Each member overrides one term of what the shape derives, so an absent
- * lane keeps the derived one -- the pin's own \`if (properties.x)\` arms.
- *
- * Inertia overrides are per unit mass in the pin and converted to the
- * PAL's absolute tensor. An absent mass uses the solver's default density.
- */
-struct PhysicsMassPropertyOverrides {
-    js::Nullable<Vec3d> center_of_mass{};
-    js::Nullable<double> mass{};
-    js::Nullable<Vec3d> inertia{};
-};
-
-/**
  * ${havokModule} \`PhysicsShapeParameters\`, reached slice.
  *
  * The bag \`createPrimitivePhysicsShapeHandle\` reads. Every member is
@@ -970,55 +951,11 @@ ${shapeParameterLanes("params")}
 };
 
 /**
- * ${havokModule} \`PhysicsShape\`. The pin's \`_type\` is dropped: it is read
- * only by the mesh-shape arms, which refuse at generation.
- */
-struct PhysicsShape {
-    pal::PhysicsShapeHandle handle{};
-    bool operator==(const PhysicsShape& other) const { return handle.ownership == other.handle.ownership; }
-};
-
-/**
- * The node a body follows, which is the pin's \`SceneNode\` -- a mesh or a
- * plain transform node.
- *
- * Upstream has one node type and reads \`node.position\` /
- * \`node.rotationQuaternion\` off it. This port keeps meshes and transform
- * nodes in separate arenas, so a body records which arena its handle
- * addresses; \`sync_node_to_body\` and \`sync_body_to_node\` then read and
- * write the same two properties on either. A trigger volume is the reached
- * case: scene 101 hangs one off a bare \`createTransformNode\`.
- */
-using PhysicsNodeRef = std::variant<MeshHandle, TransformNodeHandle>;
-
-[[nodiscard]] std::array<float, 16> physics_node_world(const Engine& engine, PhysicsNodeRef node);
-
-[[nodiscard]] inline PhysicsNodeRef physics_node(MeshHandle mesh) {
-    return mesh;
-}
-
-[[nodiscard]] inline PhysicsNodeRef physics_node(TransformNodeHandle node) {
-    return node;
-}
-
-/**
- * The body's name for the mesh it follows. The pin keeps syncing a body
- * with a mesh \`removeFromScene\` disposed, both ways, so the body names it
- * (\`name_mesh\`) and the mesh keeps its record while the body exists. A
- * transform node's handle already carries its node's lease.
- */
-[[nodiscard]] inline MeshName physics_node_name(Engine& engine, const PhysicsNodeRef& node) {
-    const auto* mesh = std::get_if<MeshHandle>(&node);
-    return mesh ? name_mesh(engine, *mesh) : MeshName{};
-}
-
-/**
  * ${havokModule} \`PhysicsBody\`, trimmed to the reached slice the way
  * \`PhysicsAggregateOptions\` above it is. The pin's \`_shape\` is held only
  * so \`setPhysicsBodyMass\` can branch on it, and that branch runs while the
  * aggregate is still building, so it is a local there rather than a field.
  */
-struct PhysicsWorld;
 ${floatingOrigin ? floatingOriginForwardDeclaration : ""}
 struct PhysicsBody {
     pal::PhysicsBodyHandle handle{};
@@ -1049,87 +986,20 @@ ${
         : ""
 }};
 
-${thin?.state ?? ""}
-/** ${havokModule} \`PhysicsAggregate\`. */
-struct PhysicsAggregate {
-    PhysicsBody body{};
-    PhysicsShape shape{};
-};
-
-enum class PhysicsCollisionType {
-    STARTED,
-    CONTINUED,
-    FINISHED,
-};
-
-struct PhysicsCollisionInfo {
-    PhysicsCollisionType type = PhysicsCollisionType::FINISHED;
-    Vec3d point{};
-    Vec3d normal{};
-    double impulse = 0.0;
-    PhysicsBody collider{};
-    double collider_index = 0.0;
-    PhysicsBody collided_against{};
-    double collided_against_index = 0.0;
-    double distance = 0.0;
-};
-
-[[nodiscard]] const char* physics_collision_type_name(
-    PhysicsCollisionType type);
-
-${
-    trigger
-        ? `/** ${havokTriggerModule} \`PhysicsTriggerInfo["type"]\`. */
-enum class PhysicsTriggerType {
-    ENTERED,
-    EXITED,
-};
-
-/**
- * ${havokTriggerModule} \`PhysicsTriggerInfo\`.
- *
- * One member, because the pin's own interface has one. Its
- * \`PhysicsTriggerBodyInfo\` extension resolves the two participating
- * bodies from the back end's event, and \`onPhysicsTriggerBodies\` -- the
- * only thing that reads them -- is not reached.
- */
-struct PhysicsTriggerInfo {
-    PhysicsTriggerType type = PhysicsTriggerType::ENTERED;
-};
-
-[[nodiscard]] const char* physics_trigger_type_name(
-    PhysicsTriggerType type);
-
-`
-        : ""
-}struct PhysicsRaycastResult {
-    bool has_hit = false;
-    Vec3d hit_point{};
-    Vec3d hit_normal{};
-    double hit_distance = 0.0;
-    double triangle_index = -1.0;
-    js::Nullable<PhysicsBody> body{};
-    double body_index = -1.0;
-};
-
 ${
     floatingOrigin
         ? `${floatingOriginStructs(this.context)}
 `
         : ""
-}/**
+}} // namespace bbl::upstream
+#include <bblite/units/physics_events.hpp>
+namespace bbl::upstream {
+
+/**
  * ${havokModule} \`PhysicsWorld\`. The pin keeps \`_hknp\` beside
  * \`_hkWorld\`; here the module is the PAL and only the world handle
  * travels.
  */
-struct PhysicsBodyInstance { PhysicsBody body; pal::PhysicsBodyHandle handle; double index{}; };
-struct PhysicsEventState {
-    bool draining = false;
-    std::optional<std::vector<PhysicsBody>> removed;
-    std::unordered_map<std::uint32_t, PhysicsBodyInstance> bodies_by_native_id;
-};
-/** One \`_afterStep\` hook, taking the step in seconds; its identity is what a disposer removes. */
-using PhysicsAfterStep = std::shared_ptr<std::function<void(double)>>;
 struct PhysicsWorld : std::enable_shared_from_this<PhysicsWorld> {
     ~PhysicsWorld();
     pal::PhysicsWorldHandle handle{};
@@ -1190,199 +1060,17 @@ ${
         : ""
 }};
 
-/**
- * A world is engine-owned state addressed by a typed handle, like every
- * other record here. The scene binds what \`createHavokWorld\` returned with
- * \`auto\`, so a reference would be copied at the binding and the bodies a
- * later \`createPhysicsAggregate\` appends would land on the copy while the
- * step closure kept stepping the original -- a world that simulates and
- * never moves a mesh.
- */
-struct PhysicsWorldHandle {
-    std::uint32_t value = 0;
-    std::weak_ptr<PhysicsWorld> ownership;
-    bool operator==(const PhysicsWorldHandle& other) const { return value == other.value; }
-};
-
-struct PhysicsNativeBody {
-    PhysicsWorldHandle world;
-    pal::PhysicsBodyHandle handle;
-    bool instance = false;
-    explicit operator bool() const { return handle.value != 0; }
-    bool operator==(const PhysicsNativeBody& other) const { return world == other.world && handle.value == other.handle.value && instance == other.instance; }
-};
-using PhysicsNativeTransform = js::Product<js::Array<double>, js::Array<double>>;
-PhysicsNativeBody physics_native_body(PhysicsBody body);
-PhysicsWorldHandle physics_body_world(PhysicsBody body);
-SceneNodeHandle physics_body_node(PhysicsBody body);
-std::optional<double> physics_thin_count(PhysicsWorldHandle world, PhysicsBody body);
-std::optional<PhysicsNativeBody> physics_thin_instance(PhysicsWorldHandle world, PhysicsBody body, double index);
-js::Product<double, PhysicsNativeTransform> physics_native_get_transform(PhysicsNativeBody body);
-js::Product<double, js::Array<double>> physics_native_get_linear_velocity(PhysicsNativeBody body);
-double physics_native_set_transform(PhysicsNativeBody body, const PhysicsNativeTransform& transform);
-double physics_native_set_linear_velocity(PhysicsNativeBody body, const js::Array<double>& velocity);
-double physics_native_set_angular_velocity(PhysicsNativeBody body, const js::Array<double>& velocity);
-double physics_native_set_active(PhysicsNativeBody body, bool active);
-void set_physics_body_velocity(PhysicsWorldHandle world, PhysicsBody body, Vec3d velocity, bool angular);
-void set_physics_body_transform(PhysicsWorldHandle world, PhysicsBody body, Vec3d position, Vec4d rotation);
-void release_physics_shape(PhysicsWorldHandle world, PhysicsShape shape);
-double physics_native_apply_impulse(PhysicsNativeBody body, const js::Array<double>& location, const js::Array<double>& impulse);
-
-[[nodiscard]] PhysicsWorldHandle create_havok_world(
-    Scene& scene,
-    Vec3d gravity);
-${
-    thin
-        ? `
-std::optional<PhysicsBodyInstance> resolve_physics_thin_instance(PhysicsWorldHandle world, double native_id);
-std::optional<Vec3d> physics_thin_center(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body, const std::array<double, 3>& local_center);
-std::optional<std::vector<float>> physics_thin_world_matrix(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body);
-void enable_havok_thin_instance_physics(PhysicsWorldHandle world, bool enable_teleport = true);
-void enable_havok_thin_instance_advanced_physics(PhysicsWorldHandle world);
-`
-        : ""
-}double get_physics_body_instance_count(PhysicsBody body);
-${
-    floatingOrigin
-        ? `void enable_havok_floating_origin(
-    PhysicsWorldHandle world,
-    double floating_origin_world_radius);
-`
-        : ""
-}void on_physics_after_step(
-    PhysicsWorldHandle world,
-    std::function<void(double)> callback);
-void set_physics_timestep_ms(
-    PhysicsWorldHandle world,
-    double fixed_delta_ms);
-PhysicsShape create_physics_mesh_shape(
-    PhysicsWorldHandle world,
-    PhysicsShapeType type,
-    PhysicsNodeRef mesh,
-    bool include_child_meshes);
-[[nodiscard]] PhysicsShape create_physics_primitive_shape(
-    PhysicsWorldHandle world,
-    PhysicsShapeType type,
-    const PhysicsShapeParameters& parameters);
-${container?.header ?? ""}${
-            trigger
-                ? `void set_physics_shape_is_trigger(
-    PhysicsWorldHandle world,
-    PhysicsShape shape,
-    bool is_trigger);
-`
-                : ""
-        }[[nodiscard]] PhysicsBody create_physics_body(
-    PhysicsWorldHandle world,
-    PhysicsNodeRef node,
-    PhysicsMotionType motion_type,
-    bool starts_asleep);
-void set_physics_body_shape(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    PhysicsShape shape);
-${
-    trigger
-        ? `/** Answers the disposer that stops the reports. */
-js::Callback<void()> on_physics_trigger(
-    PhysicsWorldHandle world,
-    std::function<void(const PhysicsTriggerInfo&)> callback);
-`
-        : ""
-}PhysicsAggregate create_physics_aggregate(
-    PhysicsWorldHandle world,
-    MeshHandle mesh,
-    PhysicsShapeType type,
-    const PhysicsAggregateOptions& options);
-void set_physics_body_motion_type(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    PhysicsMotionType motion_type);
-void set_physics_body_mass(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    double mass);
-void set_physics_body_mass_properties(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    const PhysicsMassPropertyOverrides& properties);
-[[nodiscard]] PhysicsWorld& physics_world_state(const PhysicsWorldHandle& world);
-[[nodiscard]] PhysicsBody& owning_body_record(const PhysicsBody& body);
-[[nodiscard]] double physics_world_step_seconds(PhysicsWorldHandle world);
-[[nodiscard]] std::string physics_body_node_name(PhysicsBody body);
-void remove_physics_body(PhysicsWorldHandle world, PhysicsBody body);
-void set_physics_shape_material(
-    PhysicsWorldHandle world,
-    PhysicsShape shape,
-    double friction,
-    double restitution,
-    js::Nullable<double> static_friction);
-void set_physics_body_pre_step(
-    PhysicsBody body,
-    bool enabled);
-void set_physics_body_prestep_type(
-    PhysicsBody body,
-    PhysicsPrestepType type);
-void apply_physics_impulse(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    Vec3d impulse,
-    std::optional<Vec3d> point);
-void set_physics_shape_filter_membership_mask(
-    PhysicsWorldHandle world,
-    PhysicsShape shape,
-    std::uint32_t membership_mask);
-void set_physics_shape_filter_collide_mask(
-    PhysicsWorldHandle world,
-    PhysicsShape shape,
-    std::uint32_t collide_mask);
-[[nodiscard]] Vec3d get_physics_body_linear_velocity(
-    PhysicsWorldHandle world,
-    PhysicsBody body);
-[[nodiscard]] Vec3d get_physics_body_angular_velocity(
-    PhysicsWorldHandle world,
-    PhysicsBody body);
-void apply_physics_body_force(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    Vec3d force,
-    Vec3d location);
-void set_physics_body_collision_events_enabled(
-    PhysicsWorldHandle world,
-    PhysicsBody body,
-    bool enabled);
-void on_physics_collision(
-    PhysicsWorldHandle world,
-    std::function<void(const PhysicsCollisionInfo&)> callback);
-[[nodiscard]] PhysicsRaycastResult physics_raycast(
-    PhysicsWorldHandle world,
-    Vec3d from,
-    Vec3d to,
-    std::uint32_t membership,
-    std::uint32_t collide_with,
-    bool should_hit_triggers);
-
-${queries?.header ?? ""}
-${viewer?.header ?? ""}
-${constraints?.header ?? ""}
-${heightfield?.header ?? ""}
-${gravitySetter.header}
 }  // namespace bbl::upstream
 
 namespace bbl::js {
-template <>
-struct ValueHash<upstream::PhysicsBody> {
-    [[nodiscard]] std::size_t operator()(const upstream::PhysicsBody& body) const noexcept {
-        return std::hash<std::uint32_t>{}(body.handle.value);
-    }
-};
 } // namespace bbl::js
-`;
+${viewer ? "\n#include <bblite/units/physics_viewer.hpp>\n" : ""}`;
 
         const source = `// ${this.context.provenance(havokModule, "_stepWorld")}
 #include "bblite/upstream/physics.hpp"
 #include "bblite/upstream/renderer_plan.hpp"
-#include <bblite/upstream/pinned_matrix.hpp>
+#include <bblite/units/physics.hpp>
+${floatingOrigin ? "#include <bblite/units/physics_floating_origin.hpp>\n" : ""}${thin ? "#include <bblite/units/physics_thin_instances.hpp>\n" : ""}${container ? "#include <bblite/units/mat4_decompose.hpp>\n" : ""}#include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 ${thin ? "#include <bblite/pinned_records.hpp>" : ""}
 ${viewer ? "#include <bblite/pal_physics_debug.hpp>" : ""}
@@ -1401,75 +1089,10 @@ namespace {
 ${mesh.helpers}
 ${container?.helpers ?? ""}
 
-PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
-    const auto world = handle.ownership.lock();
-    if (!world || world->handle.value != handle.value) {
-        throw std::runtime_error("Physics world has no live engine owner.");
-    }
-    return *world;
-}
-
 ${shapeParams}
 
 // ${this.context.provenance(havokModule, primitiveShapeHandle)}
 ${primitiveHandle}
-
-/**
- * \`node.position\` and \`node.rotationQuaternion\`, on whichever arena the
- * body's node lives in. Both records carry the same two properties, so the
- * pin's one node type is one accessor here as well.
- */
-struct PhysicsNodePose {
-    Vec3d position{};
-    Vec4 rotation{0.0f, 0.0f, 0.0f, 1.0f};
-};
-
-[[nodiscard]] PhysicsNodePose physics_node_pose(
-    const Engine& engine,
-    PhysicsNodeRef node) {
-    if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
-        const TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "*transform_node")};
-        return PhysicsNodePose{record.position, upstream::rotation_quaternion_lane_of(record)};
-    }
-    const MeshRecord& mesh = ${recordAt("engine.meshes", "std::get<MeshHandle>(node)")};
-    return PhysicsNodePose{mesh.position, upstream::rotation_quaternion_lane_of(mesh)};
-}
-
-[[nodiscard]] const std::string& physics_node_label(
-    const Engine& engine,
-    const PhysicsNodeRef& node) {
-    if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
-        return ${recordAt("engine.transform_nodes", "*transform_node")}.name;
-    }
-    return ${recordAt("engine.meshes", "std::get<MeshHandle>(node)")}.name;
-}
-
-/**
- * The pin's \`node.position.set(...)\` / \`node.rotationQuaternion.set(...)\`
- * pair, on whichever arena the body's node lives in.
- *
- * One write reports the node changed once for both properties.
- */
-void write_node_pose(
-    Engine& engine,
-    PhysicsNodeRef node,
-    Vec3d position,
-    Vec4 rotation) {
-    if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
-        TransformNodeRecord& record = ${recordAt("engine.transform_nodes", "*transform_node")};
-        record.position = position;
-        record.rotation_quaternion = rotation;
-        record.has_rotation_quaternion = true;
-        node_trs_written(engine, *transform_node);
-        return;
-    }
-    const MeshHandle handle = std::get<MeshHandle>(node);
-    MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-    mesh.position = position;
-    mesh.rotation_quaternion = rotation;
-    mesh.has_rotation_quaternion = true;
-    node_trs_written(engine, handle);
-}
 
 ${physicsNativePose}
 
@@ -1485,9 +1108,7 @@ ${bodies.sync}
 
 ${
     floatingOrigin
-        ? `${floatingOriginNodeSettersCpp}
-
-${floatingOriginFunctionsCpp(this.context, motionTypes, prestepTypes)}
+        ? `${floatingOriginFunctionsCpp(this.context, motionTypes, prestepTypes)}
 
 `
         : ""
@@ -1582,33 +1203,6 @@ ${container?.source ?? ""}PhysicsShape create_physics_primitive_shape(
     return PhysicsShape{*primitive};
 }
 
-PhysicsBody& physics_body_record(
-    PhysicsWorld& world,
-    const PhysicsBody& body) {
-    const auto found = std::find_if(
-        world.bodies.begin(),
-        world.bodies.end(),
-        [value = body.handle.value](const PhysicsBody& candidate) {
-            return candidate.handle.value == value;
-        });
-    if (found == world.bodies.end()) {
-        throw std::runtime_error(
-            "Physics body is not part of this world.");
-    }
-    return *found;
-}
-
-PhysicsWorldHandle physics_body_world(PhysicsBody body) {
-    const auto owner = body.owner.lock();
-    if (!owner) throw std::runtime_error("Physics body owner expired.");
-    return {owner->handle.value, owner};
-}
-SceneNodeHandle physics_body_node(PhysicsBody body) {
-    return std::visit([](const auto& node) { return SceneNodeHandle{node}; }, body.node);
-}
-PhysicsNativeBody physics_native_body(PhysicsBody body) {
-    return {physics_body_world(body), body.handle, false};
-}
 std::optional<double> physics_thin_count([[maybe_unused]] PhysicsWorldHandle handle, [[maybe_unused]] PhysicsBody body) {
 ${thin ? `    if (auto* state = thin_state(physics_world_record(handle), body.handle)) return static_cast<double>(state->handles.size());` : ""}
     return std::nullopt;
@@ -1627,21 +1221,6 @@ template <typename Operation>
 void physics_native_each(PhysicsNativeBody body, Operation operation) {
 ${thin ? `    if (!body.instance) { thin_for_each(physics_world_record(body.world), body.handle, operation); return; }` : ""}
     operation(body.handle);
-}
-template <std::size_t N>
-std::array<double, N> physics_native_lanes(const js::Array<double>& values) {
-    if (values.size() != N) throw std::runtime_error("Physics PAL vector has an invalid lane count.");
-    std::array<double, N> result{};
-    std::copy(values.begin(), values.end(), result.begin());
-    return result;
-}
-js::Product<double, PhysicsNativeTransform> physics_native_get_transform(PhysicsNativeBody body) {
-    const auto transform = pal::physics_body_get_transform(body.handle);
-    return {0.0, PhysicsNativeTransform{js::Array<double>{transform.position.begin(), transform.position.end()}, js::Array<double>{transform.rotation.begin(), transform.rotation.end()}}};
-}
-js::Product<double, js::Array<double>> physics_native_get_linear_velocity(PhysicsNativeBody body) {
-    const auto velocity = pal::physics_body_get_linear_velocity(body.handle);
-    return {0.0, js::Array<double>{velocity.begin(), velocity.end()}};
 }
 double physics_native_set_transform(PhysicsNativeBody body, const PhysicsNativeTransform& transform) {
     const pal::PhysicsTransform native{physics_native_lanes<3>(transform.get<0>()), physics_native_lanes<4>(transform.get<1>())};
@@ -1675,35 +1254,11 @@ double physics_native_apply_impulse(PhysicsNativeBody body, const js::Array<doub
     physics_native_each(body, [&](auto handle) { pal::physics_body_apply_impulse(handle, point, force); }); return 0.0;
 }
 
-/**
- * The live record for a body whose world the caller was not handed.
- *
- * The two pre-step setters take \`(body, ...)\` and no world, because the
- * pin reaches it through \`body._world\`. The value a scene holds here is a
- * copy, so the owning world is the one holding a record with the same PAL
- * handle -- the same identity \`physics_body_record\` matches on.
- */
-PhysicsBody& owning_body_record(const PhysicsBody& body) {
-    if (const auto world = body.owner.lock()) {
-        return physics_body_record(*world, body);
-    }
-    throw std::runtime_error("Physics body has no live engine owner.");
-}
-
-PhysicsWorld& physics_world_state(const PhysicsWorldHandle& handle) { return physics_world_record(handle); }
 ${
     thin
         ? `std::optional<PhysicsBodyInstance> resolve_physics_thin_instance(PhysicsWorldHandle world, double native_id) { return thin_resolve(physics_world_record(world), native_id); }
 std::optional<Vec3d> physics_thin_center(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body, const std::array<double, 3>& local_center) { return thin_com(physics_world_record(world), body, native_body, local_center); }
 std::optional<std::vector<float>> physics_thin_world_matrix(PhysicsWorldHandle world, PhysicsBody body, pal::PhysicsBodyHandle native_body) { return thin_matrix(physics_world_record(world), body, native_body); }
-void enable_havok_thin_instance_physics(PhysicsWorldHandle handle, bool enable_teleport) {
-    auto& world = physics_world_record(handle);
-    if (!world.thin_enabled) {
-        world.thin_enabled = true;
-        world.thin_teleport = enable_teleport;
-    }
-}
-void enable_havok_thin_instance_advanced_physics(PhysicsWorldHandle handle) { physics_world_record(handle).thin_advanced = true; }
 `
         : ""
 }double get_physics_body_instance_count(PhysicsBody body) {
@@ -1717,28 +1272,6 @@ ${
 }    return 1.0;
 }
 double physics_world_step_seconds(PhysicsWorldHandle handle) { return world_step_seconds(physics_world_record(handle)); }
-std::string physics_body_node_name(PhysicsBody body) {
-    const auto& live = owning_body_record(body);
-    return physics_node_label(*live.owner.lock()->engine, live.node);
-}
-void set_physics_shape_filter_membership_mask(
-    PhysicsWorldHandle handle,
-    PhysicsShape shape,
-    std::uint32_t membership_mask) {
-    (void)physics_world_record(handle);
-    pal::physics_shape_set_filter_membership_mask(
-        shape.handle, membership_mask);
-}
-
-void set_physics_shape_filter_collide_mask(
-    PhysicsWorldHandle handle,
-    PhysicsShape shape,
-    std::uint32_t collide_mask) {
-    (void)physics_world_record(handle);
-    pal::physics_shape_set_filter_collide_mask(
-        shape.handle, collide_mask);
-}
-
 void set_physics_body_collision_events_enabled(
     PhysicsWorldHandle handle,
     PhysicsBody body,
@@ -1754,23 +1287,13 @@ ${
 }
 }
 
-const char* physics_collision_type_name(PhysicsCollisionType type) {
-    switch (type) {
-        case PhysicsCollisionType::STARTED: return "STARTED";
-        case PhysicsCollisionType::CONTINUED: return "CONTINUED";
-        case PhysicsCollisionType::FINISHED: return "FINISHED";
-    }
-    return "FINISHED";
-}
-
 ${bodies.operations}
 
 ${eventStreams}
-${queries?.source ?? ""}
-${viewer?.source ?? ""}
-${constraints?.source ?? ""}
-${heightfield?.source ?? ""}
-${gravitySetter.source}
+${viewer ?? ""}
+${constraints ?? ""}
+${heightfield ?? ""}
+${gravitySetter}
 PhysicsRaycastResult physics_raycast(
     PhysicsWorldHandle handle,
     Vec3d from,
@@ -1823,20 +1346,9 @@ ${
     };
 }
 
-${
-    trigger
-        ? `const char* physics_trigger_type_name(PhysicsTriggerType type) {
-    switch (type) {
-        case PhysicsTriggerType::ENTERED: return "ENTERED";
-        case PhysicsTriggerType::EXITED: return "EXITED";
-    }
-    return "EXITED";
-}
-
-`
-        : ""
-}}  // namespace bbl::upstream
-`;
+}  // namespace bbl::upstream
+#include <bblite/detail/physics_impl.inl>
+${thin ? "#include <bblite/detail/physics_thin_instances_impl.inl>\n" : ""}${options.queries ? "#include <bblite/detail/physics_query_impl.inl>\n" : ""}${viewer ? "#include <bblite/detail/physics_viewer_impl.inl>\n" : ""}`;
 
         return {
             header,

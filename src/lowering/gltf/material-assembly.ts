@@ -6,7 +6,6 @@ import type {
     PinnedBinding,
     PinnedNumericLowerer,
 } from "../pinned-numeric-lowerer.js";
-import { gltfLoadPromise } from "./load-promise.js";
 
 export const gltfCoreMaterialFields = new Map([
     ["_baseColorFactor", "std::vector<double>"],
@@ -418,40 +417,9 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
         },
         returnValue: (expression, lowerer) => lowerer.expression(expression!),
     });
-    return `${gltfLoadPromise}
-struct GltfMaterialImageSource {
-    std::size_t index;
-    std::shared_ptr<const pal::DecodedImage> decoded;
-    explicit GltfMaterialImageSource(std::size_t value) : index(value) {}
-    explicit GltfMaterialImageSource(std::shared_ptr<const pal::DecodedImage> value)
-        : index(std::numeric_limits<std::size_t>::max()), decoded(std::move(value)) {}
-    explicit GltfMaterialImageSource(pal::DecodedImage value)
-        : GltfMaterialImageSource(std::make_shared<const pal::DecodedImage>(std::move(value))) {}
-};
-using GltfMaterialImage = std::shared_ptr<const GltfMaterialImageSource>;
-using GltfMaterialImagePromise = GltfLoadPromise<GltfMaterialImage>;
-using GltfMaterialImageCache = std::unordered_map<std::size_t, GltfMaterialImagePromise>;
-struct GltfCoreMaterial {
+    return `struct GltfCoreMaterial {
 ${[...fields].map(([name, type]) => `    ${type} ${name}{};`).join("\n")}
 };
-std::optional<ts::JsonValue> gltf_material_at(const JsonArray& materials, std::size_t index) {
-    if (index >= materials.size() || materials[index].is_null()) return std::nullopt;
-    return materials[index];
-}
-ts::JsonValue gltf_material_object(const std::optional<ts::JsonValue>& value) {
-    if (!value || value->is_null()) return ts::JsonValue(ts::JsonValue::Storage{ts::JsonValue::Object{}});
-    if (!value->is_object()) throw std::runtime_error("Expected JSON object.");
-    return *value;
-}
-bool gltf_material_truthy(const std::optional<ts::JsonValue>& value) {
-    return value && value->truthy();
-}
-template <typename ResolveImage>
-GltfMaterialImagePromise gltf_cached_material_image(GltfMaterialImageCache& cache, std::size_t index, ResolveImage& resolve_image) {
-    auto& image = cache[index];
-    if (!image) image = GltfMaterialImagePromise::settle([&] { return resolve_image(index); });
-    return image;
-}
 // ${context.provenance(module, "makeImageFetcher")}
 template <typename ResolveImage>
 auto make_gltf_image_fetcher(const JsonArray& textures, GltfMaterialImageCache& image_cache, ResolveImage& resolve_image) {

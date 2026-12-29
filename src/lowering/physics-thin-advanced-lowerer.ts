@@ -203,10 +203,6 @@ export function lowerPhysicsThinAdvanced(context: LoweringContext): string {
         },
     });
     return `
-pal::PhysicsShapeHandle thin_find_scaled_shape(const ThinScaledShapes& shapes, const std::array<double, 3>& key) {
-    const auto found = shapes.find(key);
-    return found == shapes.end() ? pal::PhysicsShapeHandle{} : found->second;
-}
 double thin_set_shapes(ThinPhysicsState& state, pal::PhysicsShapeHandle shape) {
 ${setShapes}
 }

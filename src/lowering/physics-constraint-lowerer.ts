@@ -103,10 +103,7 @@ function lowerConstraintConstruction(
 }
 
 /** Babylon selects axes and anchor defaults; the PAL supplies the joint solver. */
-export function lowerPhysicsConstraints(context: LoweringContext): {
-    header: string;
-    source: string;
-} {
+export function lowerPhysicsConstraints(context: LoweringContext): string {
     const factory = context.functionDeclaration(
         module,
         "createPhysicsConstraint",
@@ -406,22 +403,6 @@ export function lowerPhysicsConstraints(context: LoweringContext): {
         },
     );
     const construction = lowerConstraintConstruction(context, factory);
-    const header = `
-struct PhysicsConstraint {
-    pal::PhysicsConstraintHandle handle;
-    std::shared_ptr<bool> disposed = std::make_shared<bool>(false);
-    bool operator==(const PhysicsConstraint& other) const { return disposed == other.disposed; }
-};
-struct PhysicsConstraintOptions {
-    js::Nullable<Vec3d> pivot_a{}, pivot_b{}, axis_a{}, axis_b{}, perp_axis_a{}, perp_axis_b{};
-    js::Nullable<double> max_distance{};
-    bool collision = false;
-};
-struct PhysicsConstraintLimit { double axis, minimum, maximum; };
-pal::PhysicsConstraintAxes physics_constraint_axes(double type, const PhysicsConstraintOptions& options, const std::vector<PhysicsConstraintLimit>& limits);
-PhysicsConstraint create_physics_constraint(PhysicsWorldHandle world, PhysicsBody body_a, PhysicsBody body_b, double type, const PhysicsConstraintOptions& options = {}, const std::vector<PhysicsConstraintLimit>& limits = {});
-void release_physics_constraint(PhysicsWorldHandle world, PhysicsConstraint constraint);
-`;
     const release = context.functionDeclaration(
         module,
         "releasePhysicsConstraint",
@@ -482,19 +463,11 @@ void release_physics_constraint(PhysicsWorldHandle world, PhysicsConstraint cons
             ]),
         },
     );
-    const source = `
+    return `
 void release_physics_constraint([[maybe_unused]] PhysicsWorldHandle world, PhysicsConstraint constraint) {
 ${releaseBody}
 }
 namespace {
-/** The joint \`HP_Constraint_Create\` returns, as the pin's setters fill it before it is enabled. */
-struct ConstraintJoint {
-    pal::PhysicsBodyHandle parent, child;
-    pal::PhysicsConstraintAnchor parent_anchor, child_anchor;
-    pal::PhysicsConstraintAxes axes;
-    bool collisions = false;
-    pal::PhysicsConstraintHandle handle;
-};
 ${normalFunctions}
 std::array<double, 3> constraint_vec3_array(Vec3d v) {
 ${vectorArrayBody}
@@ -511,5 +484,4 @@ PhysicsConstraint create_physics_constraint(PhysicsWorldHandle world, PhysicsBod
 ${construction}
 }
 `;
-    return { header, source };
 }

@@ -200,11 +200,6 @@ export function lowerHierarchyInstanceOperations(
     );
     return `// ${context.provenance(modulePath, "writeBindingMatrix,markMatrixDirty,assertActiveIndex,setHierarchyInstanceCount,addHierarchyInstance,setHierarchyInstanceMatrix,removeHierarchyInstance")}
 ${multiply}
-// A typed-array handle copy retains its view identity, including for const or temporary receivers.
-static js::F32Array copy_hierarchy_binding_matrices(js::F32Array matrices, double target, double start, double end) {
-    js::array_copy_within(matrices, target, start, end);
-    return matrices;
-}
 void write_hierarchy_binding_matrix(HierarchyInstancePoolRecord& pool, HierarchyInstancePoolBinding binding, double index, const std::array<float, 16>& root_matrix) {
 ${body("writeBindingMatrix")}
 }

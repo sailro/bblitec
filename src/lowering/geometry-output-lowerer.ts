@@ -4,10 +4,9 @@ import { pinnedHeader } from "./pinned-header.js";
 import ts from "typescript";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { renderTaskMeshRefreshCpp } from "./render-task-mesh-refresh.js";
-import { lowerRenderTaskMeshRemoval } from "./render-task-removal.js";
-import { lowerRenderTaskDisposal } from "./frame-graph-task-disposal.js";
+import { assertRenderTaskMeshRemoval } from "./render-task-removal.js";
+import { assertRenderTaskDisposal } from "./frame-graph-task-disposal.js";
 import { assertGeometryTaskSync } from "./geometry-task-sync.js";
-import { recordAt } from "../compiler/record-access.js";
 import { shaderUniformPublication } from "./shader-uniforms.js";
 import { pinnedErrorCode } from "./pinned-error.js";
 
@@ -246,6 +245,8 @@ export class GeometryOutputLowerer {
             );
         }
 
+        if (meshRemoval) assertRenderTaskMeshRemoval(this.context);
+        if (taskDisposal) assertRenderTaskDisposal(this.context);
         return {
             modulePath: geometryModule,
             symbolName:
@@ -264,6 +265,7 @@ PixelViewport resolve_copy_viewport(
                 "createGeometryRendererTask",
                 `${renderModule}#createRenderTask,RenderTask.addMesh, ${copyModule}#createCopyToTextureTask, and ${actionsModule}#addTask,addTaskAtStart,addTaskAfter`,
             )}
+#include <bblite/units/frame_graph_geometry.hpp>
 #include <bblite/upstream/frame_graph_geometry.hpp>
 ${meshRemoval ? "#include <bblite/upstream/render_task_removal.hpp>\n" : ""}#include <bblite/js_data.hpp>
 
@@ -288,17 +290,7 @@ ${pixelViewportResolverCpp(this.context, {
 } // namespace bbl::upstream
 
 namespace bbl {
-
-namespace {
-
-FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
-    if (handle.value >= engine.frame_tasks.size()) {
-        throw std::runtime_error("Invalid frame task handle.");
-    }
-    return ${recordAt("engine.frame_tasks", "handle")};
-}
-
-} // namespace
+using namespace frame_graph_geometry_detail;
 
 static void initialize_render_task_shader_material(Engine& engine, FrameTaskRecord& task,
                                                    const RenderTaskMesh& entry) {
@@ -319,108 +311,6 @@ static void initialize_refreshed_render_task_shader_materials(Engine& engine, Fr
 }
 
 ${renderTaskMeshRefreshCpp(this.context, { overrides: refreshedOverrides, thinBindings, taskDisposal })}
-
-TaskHandle create_render_task(
-    Engine& engine,
-    Scene& scene,
-    RenderTaskOptions options) {
-    if (options.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Render task target is invalid.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::render;
-    task.render = std::move(options);
-    task.source_scene = scene.state;
-    return append_frame_task(engine, std::move(task));
-}
-
-TaskHandle create_geometry_renderer_task(
-    Engine& engine,
-    Scene&,
-    GeometryTaskOptions options) {
-    if (options.attachments.empty() || options.attachments.size() > 8) {
-        throw std::runtime_error(
-            "Geometry task requires between one and eight attachments.");
-    }
-    for (std::size_t index = 0; index < options.attachments.size(); ++index) {
-        if (std::find_if(
-                options.attachments.begin(),
-                options.attachments.begin() +
-                    static_cast<std::ptrdiff_t>(index),
-                [&](const GeometryTextureDescription& description) {
-                    return description.type == options.attachments[index].type;
-                }) != options.attachments.begin() +
-                    static_cast<std::ptrdiff_t>(index)) {
-            throw std::runtime_error(
-                "Geometry task attachment types must be unique.");
-        }
-    }
-    if (
-        options.target.value != invalid_handle &&
-        options.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Geometry task target is invalid.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::geometry;
-    task.geometry = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-TaskHandle create_copy_to_texture_task(
-    Engine& engine,
-    Scene&,
-    CopyTaskOptions options) {
-    if (
-        options.target.value == invalid_handle &&
-        options.resolve_target.value == invalid_handle) {
-        throw std::runtime_error(
-            "Copy task requires a target or resolve target.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::copy;
-    task.copy = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-RenderTextureRef geometry_task_texture(
-    TaskHandle task,
-    GeometryTextureType type) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry;
-    result.task = task;
-    result.geometry_type = type;
-    return result;
-}
-
-RenderTextureRef geometry_task_depth_texture(TaskHandle task) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry_depth;
-    result.task = task;
-    return result;
-}
-
-RenderTextureRef geometry_task_output_texture(TaskHandle task) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry_output;
-    result.task = task;
-    return result;
-}
-
-void add_task(Scene& scene, TaskHandle task) {
-    if (!scene.engine) {
-        throw std::runtime_error("Scene is not associated with an engine.");
-    }
-    task_record(*scene.engine, task);
-    scene.tasks.push_back(task);
-}
-
-void add_task_at_start(Scene& scene, TaskHandle task) {
-    if (!scene.engine) {
-        throw std::runtime_error("Scene is not associated with an engine.");
-    }
-    task_record(*scene.engine, task);
-    scene.tasks.insert(scene.tasks.begin(), task);
-}
 
 ${lowerFrameGraphTaskActions(this.context)}
 
@@ -452,9 +342,9 @@ ${meshOpacity ? "        if (recorded) resolve_render_task_mesh_extras(engine, r
         if (recorded) ++engine.draw_list_epoch;
     }
 }
-${meshRemoval ? lowerRenderTaskMeshRemoval(this.context) : ""}${taskDisposal ? lowerRenderTaskDisposal(this.context) : ""}
 } // namespace bbl
-`,
+#include <bblite/detail/frame_graph_geometry_impl.inl>
+${meshRemoval ? "#include <bblite/detail/render_task_removal_impl.inl>\n" : ""}${taskDisposal ? "#include <bblite/detail/render_task_disposal_impl.inl>\n" : ""}`,
         };
     }
 }

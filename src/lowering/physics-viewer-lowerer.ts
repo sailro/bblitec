@@ -7,10 +7,7 @@ const physicsViewerModule = "src/physics/physics-viewer.ts";
 export function lowerPhysicsViewer(
     context: LoweringContext,
     floatingOrigin = false,
-): {
-    header: string;
-    source: string;
-} {
+): string {
     const factory = context.functionDeclaration(
         physicsViewerModule,
         "createPhysicsViewer",
@@ -60,26 +57,7 @@ export function lowerPhysicsViewer(
             `${name} body viewer lifecycle`,
         );
     }
-    const header = `
-struct PhysicsViewer {
-    Scene scene;
-    PhysicsWorldHandle world;
-    std::uint32_t material_variant;
-    std::vector<PhysicsBody> bodies;
-    std::vector<MeshHandle> meshes;
-    js::Callback<void(double)> update;
-    bool registered = false;
-    PhysicsViewer(Scene source_scene, PhysicsWorldHandle source_world, std::uint32_t variant)
-        : scene(std::move(source_scene)), world(source_world), material_variant(variant) {}
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(scene); visitor(update); }
-};
-using PhysicsViewerHandle = std::shared_ptr<PhysicsViewer>;
-PhysicsViewerHandle create_physics_viewer(Scene scene, PhysicsWorldHandle world, std::uint32_t material_variant);
-std::optional<MeshHandle> show_physics_body(const PhysicsViewerHandle& viewer, PhysicsBody body, std::uint32_t mesh_profile);
-bool hide_physics_body(const PhysicsViewerHandle& viewer, PhysicsBody body);
-void dispose_physics_viewer(const PhysicsViewerHandle& viewer);
-`;
-    const source = `
+    return `
 namespace {
 void copy_physics_body_debug_transform(PhysicsWorld& world, PhysicsBody body, Engine& engine, MeshHandle mesh) {
     if (world.disposed) return;
@@ -102,18 +80,6 @@ ${
     record.rotation_quaternion = Vec4{static_cast<float>(rotation[0]), static_cast<float>(rotation[1]), static_cast<float>(rotation[2]), static_cast<float>(rotation[3])};
     record.has_rotation_quaternion = true;
     node_trs_written(engine, mesh);
-}
-void unregister_physics_viewer_update(PhysicsViewer& viewer) {
-    if (!viewer.registered) return;
-    auto& hooks = viewer.scene.before_render;
-    const auto found = std::find(hooks.begin(), hooks.end(), viewer.update);
-    if (found != hooks.end()) hooks.erase(found, found + 1);
-    viewer.registered = false;
-}
-void register_physics_viewer_update(PhysicsViewer& viewer) {
-    if (viewer.registered) return;
-    viewer.scene.before_render.push_back(viewer.update);
-    viewer.registered = true;
 }
 } // namespace
 
@@ -166,29 +132,7 @@ std::optional<MeshHandle> show_physics_body(const PhysicsViewerHandle& viewer, P
     return mesh;
 }
 
-bool hide_physics_body(const PhysicsViewerHandle& viewer, PhysicsBody body) {
-    const auto found = std::find_if(viewer->bodies.begin(), viewer->bodies.end(),
-        [body](const PhysicsBody& shown) { return shown.handle.value == body.handle.value; });
-    if (found == viewer->bodies.end()) return false;
-    const auto index = static_cast<std::size_t>(found - viewer->bodies.begin());
-    const MeshHandle mesh = viewer->meshes[index];
-    viewer->bodies.erase(found);
-    viewer->meshes.erase(viewer->meshes.begin() + static_cast<std::ptrdiff_t>(index));
-    remove_from_scene(viewer->scene, mesh);
-    if (viewer->bodies.empty()) unregister_physics_viewer_update(*viewer);
-    return true;
-}
-
-// Every bookkeeping list empties before the meshes leave the scene; with
-// onSceneChange unadmitted, batchSceneChanges is the plain mutation.
-void dispose_physics_viewer(const PhysicsViewerHandle& viewer) {
-    const std::vector<MeshHandle> meshes = std::exchange(viewer->meshes, {});
-    viewer->bodies.clear();
-    unregister_physics_viewer_update(*viewer);
-    for (const MeshHandle mesh : meshes) remove_from_scene(viewer->scene, mesh);
-}
 `;
-    return { header, source };
 }
 
 const bodyContracts: readonly (readonly [string, string])[] = [

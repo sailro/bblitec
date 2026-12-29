@@ -9,13 +9,13 @@ import test from "node:test";
 import { sharedPinnedContext } from "../src/lowering/context.js";
 import { fogVolumeHeader } from "../src/lowering/fog-volume-lowerer.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
-import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
+
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { createRecordingDevice } from "../src/recording-device.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 const nativeTools = optionalNativeFixtureTools(false);
@@ -282,8 +282,6 @@ const headerBody = (header: string): string =>
 const lowerFogHeaders = () => {
     const context = sharedPinnedContext();
     return {
-        transforms: `${headerBody(pinnedMatrixHeader(context))}
-${headerBody(pinnedWorldTransformHeader(context))}`,
         fog: `${headerBody(new LightLowerer(context).lowerMatrix().source)}
 ${headerBody(fogVolumeHeader(context))}
 ${headerBody(readFileSync("native/src/pal_gpu_volumetric_fog.hpp", "utf8"))}`,
@@ -295,7 +293,8 @@ const fogSource = (projection: Iterable<number> = IDENTITY): string => {
     return `#include <bblite/runtime.hpp>
 #include <cstdio>
 #include <span>
-${fogHeaders.transforms}
+#include <bblite/upstream/pinned_matrix.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 static double camera_x = 0.0;
 namespace bbl::upstream {
 using Matrix = std::array<float, 16>;
@@ -390,6 +389,7 @@ ${kinds
     ).join("\n    ")}
 }
 `,
+                { flags: [pinnedTransformHeadersFlag()] },
             );
             assert.deepEqual(
                 output.trim().split(/\r?\n/),
@@ -474,6 +474,7 @@ int main() {
     run("styled map redrawn", styled);
 }
 `,
+            { flags: [pinnedTransformHeadersFlag()] },
         );
         assert.deepEqual(output.trim().split(/\r?\n/), [
             "first: 1 1",
@@ -870,6 +871,7 @@ int main() {
     ).join("\n    ")}
 }
 `,
+            { flags: [pinnedTransformHeadersFlag()] },
         );
         assert.deepEqual(output.trim().split(/\r?\n/), pinned.steps);
         // The steps cover both answers of the restart and of the emptiness.
@@ -992,6 +994,7 @@ int main() {
         .join("\n    ")}
 }
 `,
+            { flags: [pinnedTransformHeadersFlag()] },
         );
         const lines = output.trim().split(/\r?\n/);
         assert.deepEqual(
@@ -1089,6 +1092,7 @@ int main() {
     }
 }
 `,
+            { flags: [pinnedTransformHeadersFlag()] },
         );
         assert.deepEqual(output.trim().split(/\r?\n/), [
             "live: 6",

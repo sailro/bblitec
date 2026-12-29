@@ -334,28 +334,6 @@ export function lowerBabylonHierarchy(context: LoweringContext): string {
         },
     });
     return `// ${context.provenance(module, "loadBabylon")}
-struct BabylonHierarchyNode {
-    std::string id;
-    std::size_t parent = invalid_handle;
-    std::vector<std::size_t> children;
-    upstream::TrsLanes transform;
-    MeshHandle mesh;
-};
-struct BabylonNodeMap {
-    std::vector<std::pair<std::string, std::size_t>> entries;
-    std::unordered_map<std::string, std::size_t> indices;
-    auto begin() const { return entries.begin(); }
-    auto end() const { return entries.end(); }
-};
-std::size_t find_babylon_node(const BabylonNodeMap& nodes, const std::string& id) {
-    const auto found = nodes.indices.find(id);
-    return found != nodes.indices.end() ? nodes.entries.at(found->second).second : invalid_handle;
-}
-void set_babylon_node(BabylonNodeMap& nodes, const std::string& id, std::size_t node) {
-    const auto [found, inserted] = nodes.indices.try_emplace(id, nodes.entries.size());
-    if (inserted) nodes.entries.emplace_back(id, node);
-    else nodes.entries.at(found->second).second = node;
-}
 std::vector<std::size_t> wire_babylon_hierarchy(const Json& mesh_sources,
     std::vector<BabylonHierarchyNode>& nodes, const BabylonNodeMap& node_map,
     const std::unordered_map<std::string, std::vector<std::size_t>>& meshes_by_id,

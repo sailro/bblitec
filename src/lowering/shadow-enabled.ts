@@ -249,12 +249,6 @@ inline void set_shadow_generator_enabled(Engine& engine, ShadowGeneratorHandle h
 ${setter}
 }
 
-struct ShadowEnabledUploadState {
-    std::optional<bool> uploaded_enabled;
-    std::optional<std::uint64_t> uploaded_ubo;
-    std::array<float, 1> upload_data{};
-};
-
 /** Source synchronization protocol; the PAL supplies allocation and callback transport. */
 template<class ReceiverData, class ReceiverCallbacks, class Upload>
 inline bool synchronize_shadow_enabled(ShadowGeneratorRecord& generator, ShadowEnabledUploadState& state,

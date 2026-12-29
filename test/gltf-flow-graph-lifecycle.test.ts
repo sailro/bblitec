@@ -17,9 +17,11 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 import { sceneContextSource, type PinnedScene } from "./pinned-scene.js";
 import { pinnedDeclaration } from "./pinned-source.js";
 
@@ -242,6 +244,9 @@ struct Scene {
     explicit Scene(std::shared_ptr<SceneState> shared) : state(shared), engine(shared->engine), before_render(shared->before_render), disposables(shared->disposables) {}
     static Scene from_state(std::shared_ptr<SceneState> shared) { return Scene(shared); }
 };
+using FlowGraphFactory = std::shared_ptr<FlowGraphRuntime> (*)(Engine&, AssetHandle);
+using FlowGraphRuntimes = std::vector<std::shared_ptr<FlowGraphRuntime>>;
+${cppRecord(nativeUnitSource("units/flow_graph.hpp"), "struct FlowGraphAttachmentState {")}
 std::shared_ptr<FlowGraphRuntime> make_runtime(Engine&, AssetHandle) {
     const auto runtime = std::make_shared<FlowGraphRuntime>(FlowGraphRuntime{next_id++});
     events.push_back("c" + std::to_string(runtime->id)); return runtime;

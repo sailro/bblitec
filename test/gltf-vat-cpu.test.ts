@@ -311,6 +311,7 @@ test("VAT source CPU seeking preserves binding validation order and uploaded pal
 #include <bblite/js_json.hpp>
 #include <bblite/pinned_records.hpp>
 #include <bblite/pinned_values.hpp>
+#include <bblite/units/vat.hpp>
 #include <fstream>
 #include <iostream>
 using Json = nlohmann::json;

@@ -135,7 +135,7 @@ test("single-map directional fit follows the pin across thin-pool mutations", as
         header.indexOf(
             "inline constexpr std::array<float, 3> shadow_caster_bounds_fallback_min",
         ),
-        header.indexOf("struct ShadowBoundsCache {"),
+        header.indexOf("inline bool fit_shadow_caster_world_bounds("),
     );
     const result = runGeneratedProgram(
         tools,
