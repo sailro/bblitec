@@ -449,6 +449,50 @@ GltfTables gltf_tables(
     return GltfTables{std::move(views), std::move(accessors)};
 }`;
 
+/** The two joint/weight sets a primitive carries. */
+const skinSets = [0, 1] as const;
+type SkinSet = (typeof skinSets)[number];
+
+/** The packed streams of one joint/weight set, absent where the set is. */
+const skinStreamPointers = (set: SkinSet): string => {
+    const suffix = set || "";
+    return `    const std::uint8_t* j${set}_u8_ptr = (joints${suffix} && weights${suffix}) ? fast_packed_joints_stream(buffer, container, views, *joints${suffix}, 1, vertex_count) : nullptr;
+    const std::uint8_t* j${set}_u16_ptr = (joints${suffix} && weights${suffix} && !j${set}_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints${suffix}, 2, vertex_count) : nullptr;
+    const std::uint8_t* w${set}_ptr = (joints${suffix} && weights${suffix}) ? fast_packed_float_stream(buffer, container, views, *weights${suffix}, 4, vertex_count) : nullptr;`;
+};
+
+/** One vertex's joints and weights of a set, from its packed streams or by component. */
+const skinStreamDecode = (set: SkinSet): string => {
+    const suffix = set || "";
+    return `        if (joints${suffix} && weights${suffix}) {
+            if (j${set}_u8_ptr) {
+                vertex.joints${suffix} = read_packed_joints_u8(j${set}_u8_ptr, index);
+            } else if (j${set}_u16_ptr) {
+                vertex.joints${suffix} = read_packed_joints_u16(j${set}_u16_ptr, index);
+            } else {
+                for (std::size_t component = 0; component < 4; ++component) {
+                    vertex.joints${suffix}[component] =
+                        static_cast<std::uint16_t>(
+                            read_component(
+                                buffer,
+                                container,
+                                views,
+                                *joints${suffix},
+                                index,
+                                component));
+                }
+            }
+            vertex.weights${suffix} = w${set}_ptr
+                ? read_packed_vec4(w${set}_ptr, index)
+                : Vec4{
+                    read_component(buffer, container, views, *weights${suffix}, index, 0),
+                    read_component(buffer, container, views, *weights${suffix}, index, 1),
+                    read_component(buffer, container, views, *weights${suffix}, index, 2),
+                    read_component(buffer, container, views, *weights${suffix}, index, 3),
+                };
+        }`;
+};
+
 export function gltfPrimitiveDecodeCpp(nonTrianglePrimitives: boolean): string {
     return `const std::uint8_t* fast_packed_joints_stream(
     const ts::ArrayBuffer& buffer,
@@ -578,12 +622,7 @@ ModelGeometry decode_gltf_primitive(
     const std::uint8_t* uv_ptr = texcoords ? fast_packed_float_stream(buffer, container, views, *texcoords, 2, vertex_count) : nullptr;
     const std::uint8_t* uv2_ptr = texcoords1 ? fast_packed_float_stream(buffer, container, views, *texcoords1, 2, vertex_count) : nullptr;
     const std::uint8_t* col_ptr = colors ? fast_packed_float_stream(buffer, container, views, *colors, 4, vertex_count) : nullptr;
-    const std::uint8_t* j0_u8_ptr = (joints && weights) ? fast_packed_joints_stream(buffer, container, views, *joints, 1, vertex_count) : nullptr;
-    const std::uint8_t* j0_u16_ptr = (joints && weights && !j0_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints, 2, vertex_count) : nullptr;
-    const std::uint8_t* w0_ptr = (joints && weights) ? fast_packed_float_stream(buffer, container, views, *weights, 4, vertex_count) : nullptr;
-    const std::uint8_t* j1_u8_ptr = (joints1 && weights1) ? fast_packed_joints_stream(buffer, container, views, *joints1, 1, vertex_count) : nullptr;
-    const std::uint8_t* j1_u16_ptr = (joints1 && weights1 && !j1_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints1, 2, vertex_count) : nullptr;
-    const std::uint8_t* w1_ptr = (joints1 && weights1) ? fast_packed_float_stream(buffer, container, views, *weights1, 4, vertex_count) : nullptr;
+${skinSets.map(skinStreamPointers).join("\n")}
     for (std::size_t index = 0; index < vertex_count; ++index) {
         ModelVertex& vertex = geometry.vertices[index];
         vertex.position = pos_ptr
@@ -636,60 +675,7 @@ ModelGeometry decode_gltf_primitive(
                     opaque_colors ? 1.0f : read_component(buffer, container, views, *colors, index, 3),
                 };
         }
-        if (joints && weights) {
-            if (j0_u8_ptr) {
-                vertex.joints = read_packed_joints_u8(j0_u8_ptr, index);
-            } else if (j0_u16_ptr) {
-                vertex.joints = read_packed_joints_u16(j0_u16_ptr, index);
-            } else {
-                for (std::size_t component = 0; component < 4; ++component) {
-                    vertex.joints[component] =
-                        static_cast<std::uint16_t>(
-                            read_component(
-                                buffer,
-                                container,
-                                views,
-                                *joints,
-                                index,
-                                component));
-                }
-            }
-            vertex.weights = w0_ptr
-                ? read_packed_vec4(w0_ptr, index)
-                : Vec4{
-                    read_component(buffer, container, views, *weights, index, 0),
-                    read_component(buffer, container, views, *weights, index, 1),
-                    read_component(buffer, container, views, *weights, index, 2),
-                    read_component(buffer, container, views, *weights, index, 3),
-                };
-        }
-        if (joints1 && weights1) {
-            if (j1_u8_ptr) {
-                vertex.joints1 = read_packed_joints_u8(j1_u8_ptr, index);
-            } else if (j1_u16_ptr) {
-                vertex.joints1 = read_packed_joints_u16(j1_u16_ptr, index);
-            } else {
-                for (std::size_t component = 0; component < 4; ++component) {
-                    vertex.joints1[component] =
-                        static_cast<std::uint16_t>(
-                            read_component(
-                                buffer,
-                                container,
-                                views,
-                                *joints1,
-                                index,
-                                component));
-                }
-            }
-            vertex.weights1 = w1_ptr
-                ? read_packed_vec4(w1_ptr, index)
-                : Vec4{
-                    read_component(buffer, container, views, *weights1, index, 0),
-                    read_component(buffer, container, views, *weights1, index, 1),
-                    read_component(buffer, container, views, *weights1, index, 2),
-                    read_component(buffer, container, views, *weights1, index, 3),
-                };
-        }
+${skinSets.map(skinStreamDecode).join("\n")}
     }
     for (std::size_t target = 0; target < morph_positions.size(); ++target) {
         auto& position_deltas = geometry.morph_positions.emplace_back(vertex_count);
