@@ -15146,6 +15146,44 @@ main().catch(console.error);
     assert.match(cpp, /\.alpha_to_coverage = true\b/);
 });
 
+test("sets alpha-to-coverage on a material of either family", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createShaderMaterial, createStandardMaterial, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const shader = createShaderMaterial({
+        name: "leaf",
+        vertexSource: \`struct Out { @builtin(position) position: vec4<f32> };
+@vertex fn mainVertex(input: VertexInput) -> Out { var o: Out; o.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0); return o; }\`,
+        fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 0.5); }",
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+    const standard = createStandardMaterial();
+    setAlphaToCoverage(Math.random() > 0.5 ? shader : standard, true);
+    for (const material of [shader, standard]) {
+        const plane = createPlane(engine, { width: 1, height: 1 });
+        plane.material = material;
+        addToScene(scene, plane);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "alpha-to-coverage-either.ts" },
+    );
+    assert.match(cpp, /\.alpha_to_coverage = true\b/);
+    buildIrNative(
+        t,
+        "ir-engine-native/alpha-to-coverage-either",
+        cpp,
+        manifest.features,
+    );
+});
+
 test("caches a shader material's uniform slots where the program asks for it", () => {
     const { cpp } = compileIrSource(
         engineProgram("    enableShaderMaterialUniformCaching();", {

@@ -2273,37 +2273,47 @@ export function reachRenderOperation(
                 target = alphaToCoverageTarget(material.value, (message) =>
                     refuse(call.node, message),
                 );
-                if (material.value.shaderVariant)
+                const programs = shaderVariantsOf(material.value);
+                for (const program of programs ??
+                    [material.value.shaderVariant].filter(
+                        (each) => each !== undefined,
+                    ))
                     state.sceneManifest.reachedShaderProgram(
-                        material.value.shaderVariant,
+                        program,
                         call.node,
                     );
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "ShaderMaterial",
-                ])
-            ) {
-                target = "shader";
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "PbrMaterialProps",
-                    "StandardMaterialProps",
-                ])
-            ) {
-                target = "record";
-            } else
-                return refuse(
-                    call.node,
-                    "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                if (target === "shader")
+                    state.sceneManifest.coverShaderPrograms(programs);
+            } else {
+                // One of several materials: the membership is the record's
+                // flag whatever its family.
+                const members = object
+                    ? unionMembers(
+                          state.checker.getNonNullableType(object.type),
+                      )
+                    : [];
+                const shader = members.filter((member) =>
+                    isPinnedType(member, ["ShaderMaterial"]),
                 );
-            if (target === "shader")
-                state.sceneManifest.coverShaderPrograms(
-                    material?.kind === "material"
-                        ? shaderVariantsOf(material.value)
-                        : undefined,
-                );
+                if (
+                    members.length === 0 ||
+                    !members.every(
+                        (member) =>
+                            shader.includes(member) ||
+                            isPinnedType(member, [
+                                "PbrMaterialProps",
+                                "StandardMaterialProps",
+                            ]),
+                    )
+                )
+                    return refuse(
+                        call.node,
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                    );
+                target = shader.length === members.length ? "shader" : "record";
+                if (shader.length > 0)
+                    state.sceneManifest.coverShaderPrograms(undefined);
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(

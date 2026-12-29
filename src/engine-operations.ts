@@ -14818,6 +14818,7 @@ export function alphaToCoverageTarget(
     material: Pick<
         ObjectFacts,
         | "shaderVariant"
+        | "possibleSceneShaderVariants"
         | "nodeMaterialIndex"
         | "standardMaterial"
         | "scenePbrMaterialIndex"
@@ -14825,7 +14826,8 @@ export function alphaToCoverageTarget(
     >,
     fail: (message: string) => never,
 ): "shader" | "record" {
-    if (material.shaderVariant) return "shader";
+    if (material.shaderVariant || material.possibleSceneShaderVariants?.length)
+        return "shader";
     if (material.nodeMaterialIndex !== undefined)
         fail("Alpha-to-coverage is not supported for NodeMaterial.");
     if (!material.standardMaterial && !isPbrMaterialValue(material))

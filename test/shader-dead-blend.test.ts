@@ -137,4 +137,12 @@ test("the shader materials a scene sets alpha-to-coverage on keep their alpha, n
         kept("cover([material, other][Math.random() > 0.5 ? 0 : 1]!);"),
         [true, true],
     );
+    // One creation the run gives either program.
+    assert.deepEqual(
+        kept(
+            `const either = made(Math.random() > 0.5 ? \`${fragmentSource}\` : \`${fragmentSource.replace("0.625", "0.875")}\`);
+setAlphaToCoverage(either, true);`,
+        ),
+        [true, true],
+    );
 });
