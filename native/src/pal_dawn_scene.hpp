@@ -104,6 +104,7 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_dawn_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#include "pal_scene_renderables.hpp"
 #if BBLITE_LIGHT_COOKIES
 #include "pal_gpu_light_cookie.hpp"
 #endif
@@ -1003,6 +1004,10 @@ struct DawnBackgroundArm {
 };
 #endif
 
+#if BBLITE_HAS_SPRITE_RENDERER
+using SceneSprites = SceneSpriteRecords<DawnSceneSpritePass>;
+#endif
+
 struct DawnState : DawnDevice {
     std::uint64_t material_upload_frame = 0;
     // Declared first so it is destroyed last: every pipeline and bind group
@@ -1042,19 +1047,15 @@ struct DawnState : DawnDevice {
     SpriteUiDawnResources ui;
 #endif
 #if BBLITE_HAS_BILLBOARDS
-    /** One pass per system the scene draws, in its order (`sync_dawn_billboard_passes`). */
-    std::vector<DawnBillboardPass> billboard_passes;
-    /** The scene's `renderable_version` the passes follow. */
-    std::uint64_t billboard_renderable_version = 0;
+    /** Each scene's systems, in the order it draws them (`sync_dawn_billboard_passes`). */
+    PassBlocks<SceneRecords<std::vector<DawnBillboardPass>>> billboards;
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
     std::vector<DawnSpritePass> sprite_passes;
     std::vector<WGPUTexture> sprite_render_textures;
     std::vector<WGPUTextureView> sprite_render_texture_views;
-    DawnSceneSpritePass scene_sprite_pass;
-    bool has_scene_sprite_pass = false;
-    /** The scene's `renderable_version` the scene sprite pass follows. */
-    std::uint64_t scene_sprite_renderable_version = 0;
+    /** Each scene's depth-hosted sprite layers (`sync_dawn_scene_sprite_pass`). */
+    PassBlocks<SceneRecords<SceneSprites>> scene_sprites;
 #endif
 #if BBLITE_HAS_SPLATS
     DawnSplatPrograms splat_programs;
@@ -1934,10 +1935,7 @@ struct DawnState : DawnDevice {
 #endif
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (has_scene_sprite_pass) {
-            release_dawn_scene_sprite_pass(scene_sprite_pass);
-            has_scene_sprite_pass = false;
-        }
+        scene_sprites = {};
         for (DawnSpritePass& pass : sprite_passes) {
             release_dawn_sprite_pass(pass);
         }
@@ -2201,10 +2199,7 @@ struct DawnState : DawnDevice {
         splat_programs = {};
 #endif
 #if BBLITE_HAS_BILLBOARDS
-        for (DawnBillboardPass& billboard : billboard_passes) {
-            release_dawn_billboard_pass(billboard);
-        }
-        billboard_passes.clear();
+        billboards = {};
 #endif
         if (pbr_module)
             wgpuShaderModuleRelease(pbr_module);

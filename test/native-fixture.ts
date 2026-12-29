@@ -21,6 +21,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { TestContext } from "node:test";
 
 import type { Feature } from "../src/compiler/types.js";
+import { pinnedDepthStateHeader } from "../src/lowering/pinned-depth-state.js";
 import {
     discoverDevelopmentTools,
     discoverWindowsBuildTools,
@@ -111,6 +112,16 @@ export function cppSection(
         end = source.indexOf(next, start);
     assert.ok(start >= 0 && end > start, `${first} through ${next}`);
     return source.slice(start, end);
+}
+
+/** Writes the generated depth convention, which the GPU headers read, under an include folder. */
+export function writePinnedDepthState(include: string): void {
+    const directory = join(include, "bblite/upstream");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "pinned_depth_state.hpp"),
+        pinnedDepthStateHeader(new LoweringContext()),
+    );
 }
 
 /** Isolate a namespace-level record, including its member implementations. */

@@ -1192,7 +1192,7 @@ void write_pinned_vat_texture(GpuState& state, GpuMesh& mesh, const MeshRecord& 
 namespace {
 template <class VertexUniforms, class FragmentUniforms, class VertexTextures,
           class FragmentTextures, class FragmentStorage, class VertexStorage>
-void append_prepared_sdl_draw(std::vector<PreparedSdlDraw>& deferred,
+void append_prepared_sdl_draw(std::vector<PreparedSdlPassDraw>& deferred,
                               const std::shared_ptr<PersistentSceneUniforms>& deferred_scene,
                               SDL_GPUGraphicsPipeline* variant_pipeline,
                               const PinnedStageSlots& vertex_slots,
@@ -1263,7 +1263,7 @@ void draw_pinned_variant(
     [[maybe_unused]] GpuGeometryTask* geometry_state
 #if BBLITE_HAS_TAA
     ,
-    std::vector<PreparedSdlDraw>* deferred,
+    std::vector<PreparedSdlPassDraw>* deferred,
     const std::shared_ptr<PersistentSceneUniforms>& deferred_scene
 #endif
 ) {
@@ -2150,7 +2150,7 @@ void draw_standard_variant(
     std::uint32_t esm_shadow_index
 #if BBLITE_HAS_TAA
     ,
-    std::vector<PreparedSdlDraw>* deferred,
+    std::vector<PreparedSdlPassDraw>* deferred,
     const std::shared_ptr<PersistentSceneUniforms>& deferred_scene
 #endif
     ,

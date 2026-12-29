@@ -348,6 +348,7 @@ test("registers unique generated scene targets", () => {
             "regression-two-ssr",
             "regression-cookies",
             "regression-splat-scenes",
+            "regression-layered-renderables",
             "regression-offscreen-scene",
             "regression-two-shadows",
             "regression-gltf-node-transform-animation",

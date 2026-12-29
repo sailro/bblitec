@@ -170,9 +170,11 @@ inline const CameraRecord no_camera_record{};
  * high-precision matrix the camera's storage is F64, so the offset is the
  * unrounded eye and every `large - large = small` runs at full width.
  */
-inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
-    const CameraRecord* camera = handle_find(engine.cameras, scene.camera);
+inline Vec3d floating_origin_offset(const CameraRecord* camera) {
     return camera ? upstream::arc_rotate_eye_position(*camera) : Vec3d{};
+}
+inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
+    return floating_origin_offset(handle_find(engine.cameras, scene.camera));
 }
 
 /**
@@ -188,6 +190,15 @@ inline Vec3d floating_origin_offset(const Scene& scene, const Engine& engine) {
 void apply_light_floating_origin(std::span<upstream::LightEntry> entries, const Scene& scene,
                                  const Engine& engine);
 #endif
+
+/** The offset of a pass rendering through `camera`, or zero when the mode is off. */
+inline Vec3d pass_floating_origin_offset([[maybe_unused]] const CameraRecord* camera) {
+#if BBLITE_FLOATING_ORIGIN
+    return floating_origin_offset(camera);
+#else
+    return Vec3d{};
+#endif
+}
 
 #if BBLITE_HAS_PBR_RENDERER
 /**

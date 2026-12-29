@@ -8,6 +8,7 @@
 #include "pal_sdl_gpu_error.hpp"
 #include "pal_sdl_gpu_resources.hpp"
 #include "pal_owned_gpu_record.hpp"
+#include "pal_pass_target.hpp"
 #include "pal_device_options.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_shader_path.hpp"
@@ -54,6 +55,8 @@
 #endif
 
 namespace bbl::pal {
+
+using SdlPassTarget = PassTarget<SDL_GPUTextureFormat, SDL_GPUSampleCount>;
 
 /** A texture's rows, copied by a copy pass recorded into a command buffer. */
 struct SdlTextureDownload {

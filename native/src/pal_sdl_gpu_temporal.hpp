@@ -7,9 +7,11 @@
 
 #include <array>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace bbl::pal {
@@ -70,6 +72,19 @@ struct PreparedSdlDraw {
     Uint32 instance_count = 1;
 };
 
+/** A renderable's own draws, encoded where the queued pass orders them. */
+using PreparedSdlEncode = std::function<void(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)>;
+using PreparedSdlPassDraw = std::variant<PreparedSdlDraw, PreparedSdlEncode>;
+
+/** The scene block a queued pass binds, from the uniforms its task retains. */
+inline upstream::SceneUniforms retained_scene_block(const PersistentSceneUniforms& uniforms) {
+    upstream::SceneUniforms block{};
+    if (uniforms.drawn.size() * sizeof(float) != sizeof(block))
+        throw std::runtime_error("Temporal scene uniforms do not match their pinned block layout.");
+    std::memcpy(&block, uniforms.drawn.data(), sizeof(block));
+    return block;
+}
+
 struct PreparedSdlScenePass {
     /** Absent for a depth-only pass. */
     std::optional<SDL_GPUColorTargetInfo> target{};
@@ -77,7 +92,7 @@ struct PreparedSdlScenePass {
     /** The R32 copy a depth-only pass refreshes after it (`encode_metal_depth_copy`). */
     SDL_GPUTexture* depth_copy = nullptr;
     std::optional<PixelViewport> viewport{};
-    std::vector<PreparedSdlDraw> draws{};
+    std::vector<PreparedSdlPassDraw> draws{};
 };
 
 inline void encode_sdl_gpu_prepared_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,

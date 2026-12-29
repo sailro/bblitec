@@ -115,9 +115,9 @@ struct Hooks {
     RowWrites rows;
     unsigned uploads = 0, releases = 0;
     SceneSyncOutcome settled{};
-    const CameraRecord* text_camera = nullptr;
+    const CameraRecord* renderable_camera = nullptr;
     bool capture_saw_topology = false;
-    double sprite_delta_ms = -1.0, billboard_delta_ms = -1.0;
+    double sprite_delta_ms = -1.0, renderable_delta_ms = -1.0;
 
     void note(const char* step) { steps.emplace_back(step); }
     void update_sprites(double delta_ms) {
@@ -155,13 +155,10 @@ struct Hooks {
         capture_saw_topology = topology_updated;
     }
     void update_clustered_lights(const SceneSyncOutcome&) { note("clusters"); }
-    void update_text(const SceneSyncOutcome& outcome) {
-        note("text");
-        text_camera = outcome.pass.camera;
-    }
-    void upload_billboards(const SceneSyncOutcome&, double delta_ms) {
-        note("billboards");
-        billboard_delta_ms = delta_ms;
+    void update_renderables(const SceneSyncOutcome& outcome, double delta_ms) {
+        note("renderables");
+        renderable_camera = outcome.pass.camera;
+        renderable_delta_ms = delta_ms;
     }
     void upload_splats(const SceneSyncOutcome&) { note("splats"); }
     void capture_render_state() { note("render capture"); }
@@ -391,9 +388,9 @@ void check_retained_blocks() {
 }
 
 const std::vector<std::string> steady_steps{
-    "sprites",    "shader textures", "rows",           "storage",    "uploaded",
-    "pass",       "palettes",        "capture",        "clusters",   "text",
-    "billboards", "splats",          "render capture", "pass blocks"};
+    "sprites", "shader textures", "rows",       "storage",  "uploaded",
+    "pass",    "palettes",        "capture",    "clusters", "renderables",
+    "splats",  "render capture",  "pass blocks"};
 
 /**
  * A camera-less scene still runs every step, through a null pass; the
@@ -407,10 +404,10 @@ void check_camera_less_frame() {
     Hooks hooks;
     const SceneSyncOutcome outcome = run.synchronize(hooks);
     assert(hooks.steps == steady_steps);
-    assert(hooks.sprite_delta_ms == 7.25 && hooks.billboard_delta_ms == 7.25);
+    assert(hooks.sprite_delta_ms == 7.25 && hooks.renderable_delta_ms == 7.25);
     assert(!outcome.topology_updated && !hooks.capture_saw_topology);
     assert(outcome.surface_extent.width == 640 && outcome.surface_extent.height == 480);
-    assert(!outcome.pass.camera && !hooks.settled.pass.camera && !hooks.text_camera);
+    assert(!outcome.pass.camera && !hooks.settled.pass.camera && !hooks.renderable_camera);
     assert(all_zero(outcome.pass.matrices) && all_zero(hooks.settled.pass.matrices));
 }
 
@@ -443,7 +440,7 @@ void check_transparent_sort() {
     Hooks sorted;
     const SceneSyncOutcome outcome = run.synchronize(sorted);
     assert(outcome.pass.camera == &run.engine.cameras[0]);
-    assert(sorted.text_camera == outcome.pass.camera && !all_zero(outcome.pass.matrices));
+    assert(sorted.renderable_camera == outcome.pass.camera && !all_zero(outcome.pass.matrices));
     assert(transparent.commands.size() == 2 && transparent.commands[0].item.mesh.value == 1 &&
            transparent.commands[1].item.mesh.value == 0);
 
@@ -722,34 +719,7 @@ void check_native_preparation() {
 
 } // namespace
 
-/** What only the root scene's pass draws refuses in a scene layered over it. */
-void check_layered_renderables() {
-    const auto refusal = [](auto&& add) -> std::string {
-        std::vector<std::shared_ptr<Scene>> scenes{std::make_shared<Scene>(),
-                                                   std::make_shared<Scene>()};
-        add(*scenes.front()->state);
-        require_drawn_layers(scenes);
-        add(*scenes.back()->state);
-        try {
-            require_drawn_layers(scenes);
-        } catch (const std::runtime_error& error) {
-            return error.what();
-        }
-        return "";
-    };
-    assert(refusal([](auto& state) {
-               state.billboard_renderables.push_back({0});
-           }).starts_with("The billboards"));
-    assert(refusal([](auto& state) {
-               state.depth_hosted_sprite_layers.push_back({0});
-           }).starts_with("The depth-hosted sprite layers"));
-    assert(refusal([](auto& state) {
-               state.text_renderables.emplace_back();
-           }).starts_with("The text renderables"));
-}
-
 int main() {
-    check_layered_renderables();
     check_mutable_index_rows();
     check_pass_resolution();
     check_retained_blocks();

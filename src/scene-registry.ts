@@ -5386,6 +5386,19 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-layered-renderables",
+        name: "Regression - Billboards, Sprites and Text in Layered Scenes",
+        source: "examples/regression-layered-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Billboards, Sprites and Text in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         id: "regression-offscreen-scene",
         name: "Regression - Scene Rendering Only Offscreen",
         source: "examples/regression-offscreen-scene.ts",

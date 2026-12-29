@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
     cppFunction,
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
     sceneBackendSource,
+    writePinnedDepthState,
 } from "./native-fixture.js";
 
 test("scene attachments preserve MSAA and sprite contexts retain target, load and stage order", (t) => {
@@ -18,7 +20,7 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
         return;
     }
     const output = resolve("artifacts/scene-stage-contracts");
-    mkdirSync(output, { recursive: true });
+    writePinnedDepthState(output);
     const sdlShared = readFileSync("native/src/pal_sdl_gpu_shared.hpp", "utf8");
     writeFileSync(
         join(output, "sdl-page-viewport.hpp"),
@@ -31,13 +33,61 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             ),
         ].join("\n"),
     );
+    // The rule naming the tasks that draw a scene's renderables, and the
+    // draws each backend makes of them, over the fixture's records.
+    const renderables = readFileSync(
+        "native/src/pal_scene_renderables.hpp",
+        "utf8",
+    );
+    writeFileSync(
+        join(output, "renderables.hpp"),
+        [
+            cppFunction(renderables, "inline bool has_pass_renderables("),
+            cppFunction(renderables, "inline bool task_mirrors_scene("),
+            cppRecord(
+                renderables,
+                "template <class Target> struct RenderablePass {",
+            ),
+            cppRecord(
+                renderables,
+                "template <class Target> struct MirroredRenderables {",
+            ),
+            ...(["Sdl", "Dawn"] as const).map((backend) => {
+                const source = readFileSync(
+                    `native/src/pal_${backend === "Sdl" ? "sdl_gpu" : "dawn"}_renderables.hpp`,
+                    "utf8",
+                );
+                return [
+                    `using ${backend}RenderablePass = RenderablePass<${backend}PassTarget>;`,
+                    `using ${backend}MirroredRenderables = MirroredRenderables<${backend}PassTarget>;`,
+                    cppFunction(
+                        source,
+                        `inline ${backend}PassTarget frame_pass_target(`,
+                    ),
+                    ...(backend === "Dawn"
+                        ? [
+                              cppFunction(
+                                  source,
+                                  "inline std::uint32_t billboard_pass_key(",
+                              ),
+                          ]
+                        : []),
+                    cppRecord(source, `class ${backend}RenderableDraws {`),
+                ].join("\n");
+            }),
+        ].join("\n"),
+    );
     for (const [backend, name] of [
         ["Sdl", "sdl"],
         ["Dawn", "dawn"],
     ] as const) {
         const encode = cppFunction(sceneBackendSource(name), "void encode(");
-        const stageStart = encode.indexOf(
-            "for (const upstream::RenderStage stage : render_plan.stages)",
+        // From the scene's renderables, which the stages draw.
+        const stageStart = encode.lastIndexOf(
+            `std::optional<${backend}RenderableDraws> renderables;`,
+            encode.indexOf(
+                "for (const upstream::RenderStage stage : render_plan.stages)",
+            ),
         );
         const stageEnd = encode.indexOf(
             backend === "Sdl"
@@ -61,17 +111,10 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 "#if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES",
                 encode.indexOf("draw_opaque_bucket(draw_lists.opaque"),
             );
-            // Through the transparent list's split arm, then its unsplit
-            // arm and its brace.
-            const unsplit = "draw_list(draw_lists.transparent);";
+            // Through what draws over the transparent bucket.
+            const closing = "draws.closing(into, pass);";
             const meshEnd =
-                encode.indexOf(
-                    "}",
-                    encode.indexOf(
-                        unsplit,
-                        encode.indexOf(unsplit, meshStart) + unsplit.length,
-                    ),
-                ) + 1;
+                encode.indexOf("});", encode.indexOf(closing, meshStart)) + 3;
             const skybox = encode.indexOf(
                 "draw_task_background(",
                 encode.indexOf("SdlRenderPass task_pass"),
@@ -101,21 +144,17 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             );
             writeFileSync(
                 join(output, `${backend}GraphStages.hpp`),
-                `void graph_mesh_stages(const upstream::RenderDrawLists& draw_lists, bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
+                `void graph_mesh_stages(const upstream::RenderDrawLists& draw_lists, const std::optional<SdlMirroredRenderables>& mirrored, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
                 ${encode.slice(meshStart, meshEnd)}
             } void graph_stages() { ${encode.slice(listsStart, listsEnd)} ${encode.slice(graphStart, graphEnd)} }`,
             );
         } else {
             const graphStart = encode.indexOf(
-                "const auto draw_task_list = [&](const auto& list) {",
+                "std::optional<DawnRenderableDraws> renderables;",
             );
-            // The pass ends after the transparent list's split hook.
             const graphEnd = encode.indexOf(
                 "wgpuRenderPassEncoderEnd(task_pass);",
-                encode.indexOf(
-                    "});",
-                    encode.indexOf("pal::draw_split_list(", graphStart),
-                ),
+                encode.indexOf("renderables->closing(task_pass);", graphStart),
             );
             assert.ok(graphStart >= 0 && graphEnd > graphStart);
             writeFileSync(

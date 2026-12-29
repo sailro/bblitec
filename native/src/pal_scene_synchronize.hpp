@@ -6,7 +6,6 @@
 // GPU operations; nothing here names an API.
 #pragma once
 
-#include <bblite/features/has_text.hpp>
 #include <bblite/features/mesh_attribute_update.hpp>
 #include <bblite/features/mesh_geometry_update.hpp>
 #include <bblite/features/refreshed_task_overrides.hpp>
@@ -48,10 +47,6 @@
 #include "pal_gpu_pipeline.hpp"
 #include "pal_pass_camera.hpp"
 #include "pal_runtime_trace.hpp"
-#if BBLITE_HAS_TEXT
-#include <bblite/text_gpu.hpp>
-#include "pal_text_scene.hpp"
-#endif
 
 namespace bbl::pal {
 
@@ -908,32 +903,6 @@ void sync_plan_mesh_rows(const Scene& scene, Engine& engine, const upstream::Ren
     }
 }
 
-#if BBLITE_HAS_TEXT
-/**
- * The text scene's per-frame update over the scene pass, the same on both
- * backends: the retained bindings' scene checks, the capture's frame, the
- * rebind a build since the last frame calls for, then the bindings' own
- * updates through the pass camera and extent.
- */
-template <class TextState>
-void update_scene_text(TextState& text, const Scene& scene, long frame,
-                       const PixelViewport& surface_extent, const PassCamera& pass) {
-    validate_text_scene(scene);
-    text.device->owner->capture.begin_frame(static_cast<std::uint64_t>(frame));
-    text.scene.follow(scene);
-    std::function<js::TypedArray<float>()> read_view_projection;
-    if constexpr (upstream::public_camera_matrix_caches) {
-        read_view_projection = [camera = pass.camera, aspect = pass.matrices.aspect] {
-            return upstream::get_camera_view_projection_matrix(*camera, aspect);
-        };
-    }
-    text.scene.update_for_pass(pass.camera, pass.matrices.live_view_projection,
-                               pass.matrices.aspect, static_cast<double>(surface_extent.width),
-                               static_cast<double>(surface_extent.height),
-                               std::move(read_view_projection));
-}
-#endif
-
 /** The run state one scene frame synchronizes, by reference. */
 template <class Mesh> struct SceneSyncState {
     Engine& engine;
@@ -965,21 +934,6 @@ struct SceneSyncOutcome {
     PassCamera pass{};
 };
 
-/** A scene layered over the root draws its meshes and splats; what only the root's pass draws refuses. */
-inline void require_drawn_layers(const std::vector<std::shared_ptr<Scene>>& scenes) {
-    for (std::size_t layer = 1; layer < scenes.size(); ++layer) {
-        const Scene& scene = *scenes[layer];
-        const char* const undrawn = !scene.state->billboard_renderables.empty() ? "billboards"
-                                    : !scene.state->depth_hosted_sprite_layers.empty()
-                                        ? "depth-hosted sprite layers"
-                                    : !scene.state->text_renderables.empty() ? "text renderables"
-                                                                             : nullptr;
-        if (undrawn)
-            throw std::runtime_error("The " + std::string(undrawn) +
-                                     " of a scene layered over another are not drawn natively.");
-    }
-}
-
 /**
  * Synchronize one scene frame, in the one order both backends run.
  *
@@ -993,8 +947,9 @@ inline void require_drawn_layers(const std::vector<std::shared_ptr<Scene>>& scen
  * `mark_uploaded()`, `settle_pass(outcome)` (the
  * frame's own copy of the pass, which the later steps and the encode read),
  * `stream_bone_palettes()`, `mark_capture(topology_updated)`,
- * `update_text(outcome)`,
- * `update_clustered_lights(outcome)`, `upload_billboards(outcome, delta_ms)`,
+ * `update_clustered_lights(outcome)`, `update_renderables(outcome, delta_ms)`
+ * (the billboards, sprite layers and text of the scene's own pass; the pass of
+ * a frame task updates its own),
  * `upload_splats(outcome)`, `capture_render_state()` and
  * `write_pass_blocks(outcome)`.
  */
@@ -1002,7 +957,6 @@ template <class Mesh, class Backend>
 SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend) {
     Engine& engine = sync.engine;
     Scene& scene = *sync.scenes.front();
-    require_drawn_layers(sync.scenes);
     SceneSyncOutcome outcome;
     trace_dynamic_frame(engine, sync.delta_ms, sync.frame);
     // The renderables' own clocks -- the sprite renderer's hooks, the sprite
@@ -1131,8 +1085,8 @@ SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend)
     // `prepareRenderTaskPass` runs the clustered updater before the
     // bindings' own updates.
     backend.update_clustered_lights(outcome);
-    backend.update_text(outcome);
-    backend.upload_billboards(outcome, renderable_delta_ms);
+    if (!scene.has_frame_passes())
+        backend.update_renderables(outcome, renderable_delta_ms);
     backend.upload_splats(outcome);
     backend.capture_render_state();
     backend.write_pass_blocks(outcome);

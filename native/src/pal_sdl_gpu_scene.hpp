@@ -102,6 +102,7 @@
 #include "pal_gpu_pipeline.hpp"
 #include "pal_sdl_gpu_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#include "pal_scene_renderables.hpp"
 #if BBLITE_LIGHT_COOKIES
 #include "pal_gpu_light_cookie.hpp"
 #endif
@@ -155,6 +156,10 @@
 #endif
 
 namespace bbl::pal {
+
+#if BBLITE_HAS_SPRITE_RENDERER
+using SceneSprites = SceneSpriteRecords<SceneSpritePass>;
+#endif
 
 struct ShaderPassMatrices;
 
@@ -1703,12 +1708,14 @@ struct GpuState : SdlGpuDevice {
     /** The page UI's layer sample count (`sprite_ui_sdl_gpu_layer_samples`). */
     std::optional<SDL_GPUSampleCount> ui_samples;
 #if BBLITE_HAS_BILLBOARDS
-    /** One pass per system the scene draws, in its order (`sync_billboard_passes`). */
-    std::vector<BillboardPass> billboard_passes;
+    /** Each scene's systems, in the order it draws them (`sync_billboard_passes`). */
+    PassBlocks<SceneRecords<std::vector<BillboardPass>>> billboards;
     /** Pre-compiled billboard PSOs keyed by program/blend/target signature. */
-    std::vector<std::shared_ptr<const BillboardPipelineEntry>> billboard_pipeline_cache;
-    /** The scene's `renderable_version` the passes follow. */
-    std::uint64_t billboard_renderable_version = 0;
+    BillboardPipelineCache billboard_pipeline_cache;
+#endif
+#if BBLITE_HAS_SPRITE_RENDERER
+    /** Each scene's depth-hosted sprite layers (`sync_scene_sprite_pass`). */
+    PassBlocks<SceneRecords<SceneSprites>> scene_sprites;
 #endif
 #if BBLITE_HAS_SPLATS
     SdlSplatPipelines splat_pipelines;
@@ -2446,7 +2453,7 @@ void draw_pinned_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
                          GpuGeometryTask* geometry_state = nullptr
 #if BBLITE_HAS_TAA
                          ,
-                         std::vector<PreparedSdlDraw>* deferred = nullptr,
+                         std::vector<PreparedSdlPassDraw>* deferred = nullptr,
                          const std::shared_ptr<PersistentSceneUniforms>& deferred_scene = {}
 #endif
 );
@@ -2639,7 +2646,7 @@ void draw_standard_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_G
                            std::uint32_t esm_shadow_index = invalid_handle
 #if BBLITE_HAS_TAA
                            ,
-                           std::vector<PreparedSdlDraw>* deferred = nullptr,
+                           std::vector<PreparedSdlPassDraw>* deferred = nullptr,
                            const std::shared_ptr<PersistentSceneUniforms>& deferred_scene = {}
 #endif
                            ,
@@ -3097,8 +3104,12 @@ inline void encode_sdl_gpu_prepared_scene(SDL_GPUCommandBuffer* command,
                                               scene.target ? 1u : 0u,
                                               scene.depth ? &*scene.depth : nullptr)};
     set_pass_viewport(pass, scene.viewport);
-    for (const auto& draw : scene.draws)
-        encode_sdl_gpu_prepared_draw(command, pass, draw);
+    for (const PreparedSdlPassDraw& draw : scene.draws) {
+        if (const auto* mesh = std::get_if<PreparedSdlDraw>(&draw))
+            encode_sdl_gpu_prepared_draw(command, pass, *mesh);
+        else
+            std::get<PreparedSdlEncode>(draw)(command, pass);
+    }
     pass.end();
 }
 #endif

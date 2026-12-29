@@ -1,5 +1,6 @@
 #define BBLITE_FLOATING_ORIGIN 0
 #include "pal_gpu_billboard_upload.hpp"
+#include "pal_pass_target.hpp"
 #include <bblite/pal_iteration.hpp>
 #include <algorithm>
 #include <cassert>
@@ -7,6 +8,8 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <unordered_map>
 
 struct Buffer {
     std::vector<float> data;
@@ -40,10 +43,10 @@ using SDL_GPUSampleCount = int;
 using WGPUTextureFormat = int;
 constexpr int SDL_GPU_TEXTUREFORMAT_INVALID = 0, SDL_GPU_SAMPLECOUNT_1 = 1,
               SDL_GPU_SAMPLECOUNT_4 = 4, WGPUTextureFormat_Undefined = 0,
-              WGPUTextureFormat_RGBA8Unorm = 1, WGPUTextureFormat_Depth24PlusStencil8 = 2;
+              WGPUTextureFormat_RGBA8Unorm = 1;
 constexpr int SDL_GPU_BUFFERUSAGE_VERTEX = 1, SDL_GPU_INDEXELEMENTSIZE_16BIT = 2;
 constexpr int WGPUBufferUsage_Vertex = 1, WGPUBufferUsage_CopyDst = 2, WGPUIndexFormat_Uint16 = 2;
-constexpr int WGPUBufferUsage_Index = 4, SDL_GPU_BUFFERUSAGE_INDEX = 4;
+constexpr int WGPUBufferUsage_Index = 4, WGPUBufferUsage_Uniform = 8, SDL_GPU_BUFFERUSAGE_INDEX = 4;
 struct SDL_GPUBufferCreateInfo {
     int usage;
     Uint32 size;
@@ -100,13 +103,14 @@ Buffer* bound = nullptr;
 bool fail_allocate = false, fail_write = false;
 float fx_seconds = 0;
 unsigned texture_uploads = 0;
-// Each billboard pass build: its system, the texels it read, and whether its
-// plan resolved alpha-to-coverage; and the Dawn atlas chains filled.
+// Each billboard pass build: its system and the texels it read. Each pipeline
+// build: whether its plan resolved alpha-to-coverage, its compare and its
+// program. And the Dawn atlas chains filled.
 std::vector<std::uint32_t> billboard_builds;
 std::vector<const std::vector<std::uint8_t>*> billboard_texels;
 std::vector<std::vector<std::uint8_t>> billboard_texel_bytes;
 std::vector<bool> billboard_coverage;
-std::vector<std::optional<bbl::DepthCompare>> billboard_depth_compares;
+std::vector<bbl::DepthCompare> billboard_depth_compares;
 std::vector<std::string> billboard_stems;
 unsigned mip_fills = 0;
 Buffer* allocate(std::size_t bytes) {
@@ -170,6 +174,7 @@ void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout layout) {
     assert(!layout->released && layout->groups == 0);
     layout->released = true;
 }
+void wgpuShaderModuleRelease(WGPUShaderModule) {}
 void wgpuRenderPipelineRelease(WGPURenderPipeline pipeline) {
     assert(!pipeline->released);
     pipeline->released = true;
@@ -281,19 +286,14 @@ void check_layer_sort() {
 } // namespace
 
 namespace bbl::pal {
-struct OwnedSdlPipeline {
-    Resource* value = nullptr;
-    Resource* get() const { return value; }
-    explicit operator bool() const { return value != nullptr; }
-    void reset() {
-        if (value) {
-            wgpuRenderPipelineRelease(value);
-            value = nullptr;
-        }
-    }
-};
+#include "owned.hpp"
+using OwnedSdlPipeline = DawnRenderPipeline;
+using SdlPassTarget = PassTarget<SDL_GPUTextureFormat, SDL_GPUSampleCount>;
+using DawnPassTarget = PassTarget<WGPUTextureFormat, std::uint32_t>;
 template <class Record> struct FixtureRecord : Record {
     explicit FixtureRecord(Resource* = nullptr) {}
+    FixtureRecord(FixtureRecord&&) noexcept = default;
+    FixtureRecord& operator=(FixtureRecord&&) noexcept = default;
     FixtureRecord& operator=(Record record) {
         static_cast<Record&>(*this) = std::move(record);
         return *this;
@@ -324,6 +324,16 @@ struct DawnReflectedLayoutEntry {
     int entry = 0;
     std::string name;
 };
+/** The billboard programs' group 0 holds the pass's scene block alone. */
+template <class Serve>
+Resource* create_dawn_named_group(Resource*, Resource* layout,
+                                  const std::vector<DawnReflectedLayoutEntry>&, Uint32,
+                                  Serve&& serve) {
+    WGPUBindGroupEntry entry{};
+    assert(serve(std::string_view("scene"), entry) && entry.buffer);
+    const WGPUBindGroupDescriptor descriptor{layout, 0, nullptr};
+    return wgpuDeviceCreateBindGroup(nullptr, &descriptor);
+}
 /** The fixture's programs declare their one group last, as the pin's modules do. */
 template <std::size_t Count>
 std::vector<DawnReflectedLayoutEntry>
@@ -374,21 +384,20 @@ PinnedStageSlots read_pinned_stage_slots(const std::string&) { return fragment_s
 int stage_uniform_slot(const PinnedStageSlots&, const char* name) {
     return std::string_view(name) == "fx" ? 1 : 0;
 }
-OwnedSdlPipeline create_sprite_layer_pipeline(Resource*, const Sprite2DLayerRecord&, int, int,
-                                              int) {
+OwnedSdlPipeline create_sprite_layer_pipeline(Resource*, const Sprite2DLayerRecord&,
+                                              const SdlPassTarget&) {
     ++capture::pipelines;
-    return {capture::resource()};
+    return OwnedSdlPipeline{capture::resource()};
 }
 std::vector<Resource*> create_dawn_sprite_layer_layouts(Resource*, const SpriteLayerPipelinePlan&,
                                                         Uint32) {
     return {capture::resource()};
 }
-Resource* create_dawn_sprite_layer_pipeline(Resource*, const std::vector<Resource*>&,
-                                            const SpriteBlendDescriptor&,
-                                            const SpriteLayerPipelinePlan&, Uint32, int, int,
-                                            Uint32) {
+DawnRenderPipeline create_dawn_sprite_layer_pipeline(Resource*, const DawnSpriteLayer&,
+                                                     const Sprite2DLayerRecord&,
+                                                     const DawnPassTarget&) {
     ++capture::pipelines;
-    return capture::resource();
+    return DawnRenderPipeline{capture::resource()};
 }
 Buffer* dawn_sprite_uniform_buffer(Resource*, std::uint64_t size = 64) {
     return capture::allocate(static_cast<std::size_t>(size));
@@ -459,43 +468,62 @@ std::uint32_t atlas_mip_levels(const SpriteAtlasRecord&) { return 1u; }
 std::uint32_t gpu_sample_count_value(SDL_GPUSampleCount samples) {
     return static_cast<std::uint32_t>(samples);
 }
-// The pass builders record what they were handed; the passes they return
-// draw their own instance buffer.
+// The builders record what they were handed; the passes they return draw
+// their own instance buffer, and each pipeline belongs to one target.
 template <class Pass>
 Pass fixture_billboard_pass(const BillboardPassSource& source,
                             const std::vector<std::uint8_t>& texels) {
     capture::billboard_builds.push_back(source.system.value);
     capture::billboard_texels.push_back(&texels);
     capture::billboard_texel_bytes.push_back(texels);
-    capture::billboard_coverage.push_back(source.plan.alpha_to_coverage);
-    capture::billboard_depth_compares.push_back(source.depth_compare);
-    capture::billboard_stems.push_back(source.plan.program_stem);
     Pass pass;
     pass.system = source.system;
     pass.instances = capture::allocate(16);
     return pass;
 }
+void capture_billboard_pipeline(const std::string& stem, bool alpha_to_coverage,
+                                DepthCompare depth_compare) {
+    ++capture::pipelines;
+    capture::billboard_coverage.push_back(alpha_to_coverage);
+    capture::billboard_depth_compares.push_back(depth_compare);
+    capture::billboard_stems.push_back(stem);
+}
 BillboardPass create_billboard_pass(SDL_GPUDevice*, const BillboardPassSource& source,
-                                    const std::vector<std::uint8_t>& texels, SDL_GPUTextureFormat,
-                                    SDL_GPUTextureFormat, SDL_GPUSampleCount,
-                                    std::vector<std::shared_ptr<const BillboardPipelineEntry>>*) {
+                                    const std::vector<std::uint8_t>& texels) {
     auto pass = fixture_billboard_pass<BillboardPass>(source, texels);
-    pass.compiled = std::make_shared<BillboardPipelineEntry>();
+    pass.textures.push_back({capture::resource(), capture::resource()});
     return pass;
+}
+std::shared_ptr<const BillboardPipelineEntry>
+create_billboard_pipeline_entry(SDL_GPUDevice*, BillboardPipelineKey key) {
+    capture_billboard_pipeline(key.program_stem, key.alpha_to_coverage, key.target.depth_compare);
+    auto compiled = std::make_shared<BillboardPipelineEntry>();
+    compiled->key = std::move(key);
+    compiled->fragment_slots.uniforms = {"billboards"};
+    return compiled;
 }
 DawnBillboardPass create_dawn_billboard_pass(WGPUDevice, WGPUQueue,
                                              const BillboardPassSource& source,
-                                             const std::vector<std::uint8_t>& texels,
-                                             WGPUTextureFormat, WGPUTextureFormat, std::uint32_t) {
+                                             const std::vector<std::uint8_t>& texels) {
     return fixture_billboard_pass<DawnBillboardPass>(source, texels);
 }
+DawnBillboardPipeline create_dawn_billboard_pipeline(WGPUDevice, const DawnBillboardResources&,
+                                                     const BillboardPipelineSource& source,
+                                                     const DawnPassTarget&,
+                                                     const std::vector<std::string>&) {
+    capture_billboard_pipeline(source.plan.program_stem, source.plan.alpha_to_coverage,
+                               source.depth_compare);
+    DawnBillboardPipeline pipeline;
+    for (auto& layout : pipeline.group_layouts)
+        layout = DawnBindGroupLayout{capture::resource()};
+    pipeline.pipeline = DawnRenderPipeline{capture::resource()};
+    return pipeline;
+}
+#include "pass-records.hpp"
 struct DawnState {
     WGPUDevice device = nullptr;
     WGPUQueue queue = nullptr;
-    WGPUTextureFormat frame_color_format = WGPUTextureFormat_Undefined;
-    std::uint32_t sample_count = 4;
-    std::vector<DawnBillboardPass> billboard_passes;
-    std::uint64_t billboard_renderable_version = 0;
+    PassBlocks<SceneRecords<std::vector<DawnBillboardPass>>> billboards;
 };
 void generate_mipmaps(DawnState&, WGPUTexture, WGPUTextureFormat, std::uint32_t) {
     ++capture::mip_fills;
@@ -510,6 +538,22 @@ Iteration<bool> run_native_preparation(std::vector<std::function<void()>> jobs, 
 }
 #include "functions.hpp"
 } // namespace bbl::pal
+
+// The frame's own target at four samples, and a task's at one with its own compare.
+const bbl::pal::SdlPassTarget sdl_frame{1, 2, SDL_GPU_SAMPLECOUNT_4, bbl::DepthCompare::greater};
+const bbl::pal::SdlPassTarget sdl_task{3, 2, SDL_GPU_SAMPLECOUNT_1, bbl::DepthCompare::less};
+const bbl::pal::DawnPassTarget dawn_frame{1, 2, 4u, bbl::DepthCompare::greater};
+const bbl::pal::DawnPassTarget dawn_task{3, 2, 1u, bbl::DepthCompare::less};
+
+template <class Run> void throws(Run&& run) {
+    bool thrown = false;
+    try {
+        run();
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    assert(thrown);
+}
 
 void check_pipeline_cache() {
     using namespace bbl;
@@ -554,53 +598,59 @@ void check_pipeline_cache() {
     engine.sprite_layers[1].depth_mode = Sprite2DDepthMode::test;
     capture::pipelines = 0;
     capture::pipeline_releases = 0;
-    auto sdl = create_scene_sprite_pass(nullptr, engine, {{0}, {1}, {2}}, {}, 0, 0, 4);
     DawnMipGenerator mips;
-    auto dawn = create_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, {{0}, {1}, {2}}, {},
-                                              {}, 0, 0, 4);
+    auto sdl = create_scene_sprite_pass(nullptr, engine, {{0}, {1}, {2}}, {});
+    auto dawn =
+        create_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, {{0}, {1}, {2}}, {}, {});
+    GpuBufferUploadBatch uploads;
+    const auto upload = [&](const SdlPassTarget& sdl_target, const DawnPassTarget& dawn_target) {
+        upload_scene_sprite_pass(nullptr, engine, sdl, sdl_target, 640, 480, 0, uploads);
+        upload_dawn_scene_sprite_pass(nullptr, nullptr, engine, dawn, dawn_target, 640, 480, 0);
+    };
+    // One pass of buffers and textures; its pipelines come with each target,
+    // one for every layer of the same fixed state.
+    assert(capture::pipelines == 0 && capture::atlas_fetches == 2);
+    upload(sdl_frame, dawn_frame);
     assert(capture::pipelines == 4 && capture::atlas_fetches == 2);
-    assert(sdl.layers[0].pipeline == sdl.layers[2].pipeline &&
-           sdl.layers[0].pipeline != sdl.layers[1].pipeline);
-    assert(sdl.layers[0].owned_pipeline && !sdl.layers[2].owned_pipeline);
-    assert(dawn.layers[0].pipeline == dawn.layers[2].pipeline &&
-           dawn.layers[0].group_layouts == dawn.layers[2].group_layouts);
-    assert(dawn.layers[0].owns_pipeline && dawn.layers[0].owns_group_layouts &&
-           !dawn.layers[2].owns_pipeline && !dawn.layers[2].owns_group_layouts);
+    const auto same_pipeline = [&](std::size_t a, std::size_t b) {
+        const bool shared =
+            sdl.pipelines.at(sdl_frame).at(a).get() == sdl.pipelines.at(sdl_frame).at(b).get();
+        assert(shared == (dawn.pipelines.at(dawn_frame).at(a).get() ==
+                          dawn.pipelines.at(dawn_frame).at(b).get()));
+        return shared;
+    };
+    assert(same_pipeline(0, 2) && !same_pipeline(0, 1));
     sdl.layers[0].elapsed_ms = 123.25;
     dawn.layers[0].elapsed_ms = 123.25;
     sdl.layers[2].elapsed_ms = 99.75;
     dawn.layers[2].elapsed_ms = 99.75;
-    GpuBufferUploadBatch uploads;
-    upload_scene_sprite_pass(nullptr, engine, sdl, 0, uploads);
-    sync_dawn_scene_sprite_pass_pipelines(nullptr, nullptr, engine, dawn);
+    upload(sdl_frame, dawn_frame);
     assert(capture::pipelines == 4 && capture::pipeline_releases == 0);
+    // A second target binds the same layers with pipelines of its own.
+    upload(sdl_task, dawn_task);
+    assert(capture::pipelines == 8 && capture::pipeline_releases == 0);
+    assert(sdl.pipelines.at(sdl_task).at(0).get() != sdl.pipelines.at(sdl_frame).at(0).get() &&
+           dawn.pipelines.at(dawn_task).at(0).get() != dawn.pipelines.at(dawn_frame).at(0).get());
     engine.sprite_layers[0].depth_mode = Sprite2DDepthMode::test;
     ++engine.sprite_layers[0].pipeline_version;
-    upload_scene_sprite_pass(nullptr, engine, sdl, 0, uploads);
-    sync_dawn_scene_sprite_pass_pipelines(nullptr, nullptr, engine, dawn);
-    assert(capture::pipelines == 8 && capture::pipeline_releases == 4);
-    assert(sdl.layers[0].pipeline == sdl.layers[1].pipeline &&
-           sdl.layers[0].pipeline != sdl.layers[2].pipeline);
-    assert(dawn.layers[0].pipeline == dawn.layers[1].pipeline &&
-           dawn.layers[0].pipeline != dawn.layers[2].pipeline);
+    upload(sdl_frame, dawn_frame);
+    assert(capture::pipelines == 12 && capture::pipeline_releases == 8);
+    assert(same_pipeline(0, 1) && !same_pipeline(0, 2));
     assert(sdl.layers[0].elapsed_ms == 123.25 && dawn.layers[0].elapsed_ms == 123.25);
     assert(sdl.layers[2].elapsed_ms == 99.75 && dawn.layers[2].elapsed_ms == 99.75);
+    // A pass draws only what its update bound; a target without depth binds none.
+    throws([&] {
+        record_scene_sprite_pass(nullptr, nullptr, engine, sdl, sdl_task, Sprite2DDepthMode::test);
+    });
+    throws([&] { bind_scene_sprite_pass(nullptr, engine, sdl, {1, 0, 4}); });
+    throws([&] { bind_dawn_scene_sprite_pass(nullptr, nullptr, engine, dawn, {1, 0, 4u}); });
     release_dawn_scene_sprite_pass_resources(nullptr, dawn);
-    assert(dawn.layers.empty() && dawn.atlases.empty() && capture::pipeline_releases == 6);
-    for (auto& layer : sdl.layers)
-        release_sprite_layer_resources(nullptr, layer);
-    assert(capture::pipeline_releases == 8);
+    assert(dawn.layers.empty() && dawn.atlases.empty() && capture::pipeline_releases == 10);
+    sdl = SceneSpritePass{};
+    assert(capture::pipeline_releases == 12);
     engine.sprite_layers[0].depth_mode = Sprite2DDepthMode::none;
-    try {
-        create_scene_sprite_pass(nullptr, engine, {{0}}, {}, 0, 0, 1);
-        assert(false);
-    } catch (const std::runtime_error&) {
-    }
-    try {
-        create_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, {{0}}, {}, {}, 0, 0, 1);
-        assert(false);
-    } catch (const std::runtime_error&) {
-    }
+    throws([&] { create_scene_sprite_pass(nullptr, engine, {{0}}, {}); });
+    throws([&] { create_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, {{0}}, {}, {}); });
     try {
         create_sprite_renderer(engine, SpriteRendererOptions{.layers = {{1}}});
         assert(false);
@@ -657,12 +707,14 @@ void check_billboard_membership() {
     engine.billboard_systems[3].texture_mask = {0.5f, 0.25f, 1.0f, 0.0f};
     engine.billboard_systems[3].translation_pivot = {0.25f, -0.5f};
     // Only the two-pass blend carries the second program; both programs read one block.
-    const BillboardPassSource two_pass = billboard_pass_source(engine, {3}, 1);
-    assert(std::string_view(two_pass.plan.program_stem) == "billboard_particle_multiply" &&
-           std::string_view(two_pass.plan.add_program_stem) == "billboard_particle");
+    const BillboardPassSource two_pass = billboard_pass_source(engine, {3});
+    const BillboardDrawPlan two_pass_plan = billboard_draw_plan(engine.billboard_systems[3], 1);
+    assert(std::string_view(two_pass_plan.program_stem) == "billboard_particle_multiply" &&
+           std::string_view(two_pass_plan.add_program_stem) == "billboard_particle");
     assert((two_pass.particle_ubo ==
             std::array<float, 8>{0.5f, 0.25f, 1.0f, 0.0f, 0.25f, 0.5f, 0.0f, 0.0f}));
-    assert(std::string_view(billboard_pass_source(engine, {2}, 1).plan.add_program_stem).empty());
+    assert(std::string_view(billboard_draw_plan(engine.billboard_systems[2], 1).add_program_stem)
+               .empty());
     // A cutout system with alpha-to-coverage: the plan resolves it at four
     // samples only.
     engine.billboard_systems[1].depth_mode = BillboardDepthMode::cutout;
@@ -692,83 +744,94 @@ void check_billboard_membership() {
         return capture::draws == wanted;
     };
 
-    // SDL_GPU: one path at setup and in any frame whose scene built since.
-    std::vector<BillboardPass> sdl;
-    std::uint64_t sdl_version = 0;
-    const auto sync_sdl = [&](SDL_GPUSampleCount samples) {
-        sync_billboard_passes(nullptr, engine, scene, sdl, sdl_version, 0, 0, samples);
-    };
-    const auto frame_sdl = [&] {
-        if (sdl_version != version)
-            sync_sdl(SDL_GPU_SAMPLECOUNT_4);
+    // SDL_GPU: one path at setup and in any frame whose scene built since,
+    // then a pipeline for each system and target.
+    SceneRecords<std::vector<BillboardPass>> sdl;
+    BillboardPipelineCache cache;
+    const auto frame_sdl = [&](const SdlPassTarget& target) {
+        sdl.follow(scene, [&](std::vector<BillboardPass>& passes) {
+            sync_billboard_passes(nullptr, engine, scene, passes);
+        });
+        for (BillboardPass& pass : sdl.records)
+            bind_billboard_pass(nullptr, engine, pass, target, cache);
     };
     const auto record_sdl = [&](const BillboardPass& pass) {
-        record_billboard_pass(nullptr, nullptr, engine, pass, bbl::upstream::SceneUniforms{});
+        record_billboard_pass(nullptr, nullptr, engine, pass, sdl_frame,
+                              bbl::upstream::SceneUniforms{});
+    };
+    const auto clear_builds = [] {
+        capture::billboard_builds.clear();
+        capture::billboard_texels.clear();
+        capture::billboard_texel_bytes.clear();
+        capture::billboard_coverage.clear();
+        capture::billboard_depth_compares.clear();
+        capture::billboard_stems.clear();
     };
     publish({0});
-    capture::billboard_builds.clear();
-    capture::billboard_texels.clear();
-    capture::billboard_depth_compares.clear();
-    capture::billboard_stems.clear();
-    sync_sdl(SDL_GPU_SAMPLECOUNT_4);
-    assert((systems(sdl) == std::vector<std::uint32_t>{0}) && sdl_version == version);
-    assert(!capture::billboard_depth_compares.back().has_value() &&
+    clear_builds();
+    frame_sdl(sdl_frame);
+    assert((systems(sdl.records) == std::vector<std::uint32_t>{0}) && !sdl.behind(scene));
+    assert(capture::billboard_depth_compares.back() == DepthCompare::greater &&
            capture::billboard_stems.back() == "billboard");
-    Buffer* const kept = sdl[0].instances;
-    frame_sdl();
-    assert(capture::billboard_builds.size() == 1u);
+    Buffer* const kept = sdl.records[0].instances;
+    frame_sdl(sdl_frame);
+    assert(capture::billboard_builds.size() == 1u && cache.size() == 1u);
     // Published between setup and the first frame, and after it.
     publish({1});
-    frame_sdl();
-    assert((systems(sdl) == std::vector<std::uint32_t>{0, 1}) && sdl[0].instances == kept);
-    assert(capture::billboard_coverage.back() && draws(record_sdl, sdl));
+    frame_sdl(sdl_frame);
+    assert((systems(sdl.records) == std::vector<std::uint32_t>{0, 1}) &&
+           sdl.records[0].instances == kept);
+    assert(capture::billboard_coverage.back() && draws(record_sdl, sdl.records));
     publish({2});
-    frame_sdl();
-    assert((systems(sdl) == std::vector<std::uint32_t>{0, 1, 2}) && sdl[0].instances == kept);
+    frame_sdl(sdl_frame);
+    assert((systems(sdl.records) == std::vector<std::uint32_t>{0, 1, 2}) &&
+           sdl.records[0].instances == kept);
     assert((capture::billboard_builds == std::vector<std::uint32_t>{0, 1, 2}));
+    // The system's own compare wins over its target's.
     assert(capture::billboard_depth_compares.back() == DepthCompare::always &&
            capture::billboard_stems.back() == "billboard_particle");
-    assert(draws(record_sdl, sdl) && sdl_version == version);
+    assert(draws(record_sdl, sdl.records) && !sdl.behind(scene));
     // The realm's records serve the build in place.
     assert(capture::billboard_texels[0] == engine.sprite_atlases[0].rgba.get());
+    // Another target of the scene draws the same buffers through its own pipelines.
+    frame_sdl(sdl_task);
+    assert(capture::billboard_builds.size() == 3u && cache.size() == 6u &&
+           sdl.records[0].instances == kept);
+    assert(capture::billboard_depth_compares[3] == DepthCompare::less &&
+           capture::billboard_depth_compares[5] == DepthCompare::always &&
+           !capture::billboard_coverage[4]);
+    throws([&] { bind_billboard_pass(nullptr, engine, sdl.records[0], {1, 0, 4}, cache); });
     // Disposal empties the list and moves the version.
     members.clear();
     ++version;
-    frame_sdl();
-    assert(sdl.empty());
-    publish({1});
-    sync_sdl(SDL_GPU_SAMPLECOUNT_1);
-    assert(!capture::billboard_coverage.back());
+    frame_sdl(sdl_frame);
+    assert(sdl.records.empty());
 
     // Dawn: setup runs the same path as a native job, beside the realm.
     DawnState state;
+    auto& dawn = state.billboards.scene(scene);
     const auto record_dawn = [&](const DawnBillboardPass& pass) {
-        record_dawn_billboard_pass(nullptr, engine, pass, pass.frame_scene);
+        record_dawn_billboard_pass(nullptr, engine, pass, dawn_frame, billboard_scene_pass);
     };
-    members.clear();
     publish({0, 2, 3});
-    capture::billboard_builds.clear();
-    capture::billboard_texels.clear();
-    capture::billboard_texel_bytes.clear();
-    capture::billboard_depth_compares.clear();
-    capture::billboard_stems.clear();
+    clear_builds();
     capture::mip_fills = 0;
-    auto setup = sync_dawn_billboard_passes(state, engine, scene, true);
+    auto setup = sync_dawn_billboard_passes(state, engine, scene, {dawn_frame}, true);
     assert(setup.advance());
     // A registration publishes a system while the job runs.
     const std::uint64_t setup_version = version;
     publish({1});
     while (setup.advance()) {
     }
-    assert((systems(state.billboard_passes) == std::vector<std::uint32_t>{0, 2, 3}));
-    assert(!capture::billboard_depth_compares[0].has_value() &&
+    assert((systems(dawn.records) == std::vector<std::uint32_t>{0, 2, 3}));
+    assert(capture::billboard_depth_compares[0] == DepthCompare::greater &&
            capture::billboard_depth_compares[1] == DepthCompare::always &&
-           !capture::billboard_depth_compares[2].has_value());
+           capture::billboard_depth_compares[2] == DepthCompare::greater);
     assert(capture::billboard_stems[0] == "billboard" &&
            capture::billboard_stems[1] == "billboard_particle" &&
            capture::billboard_stems[2] == "billboard_particle_multiply");
     // The passes follow the version setup snapshot, so the frame follows again.
-    assert(state.billboard_renderable_version == setup_version && setup_version != version);
+    assert(dawn.version == setup_version && dawn.behind(scene));
     // The job shares each atlas's texels rather than copying them.
     assert(capture::billboard_texels[0] == engine.sprite_atlases[0].rgba.get() &&
            capture::billboard_texel_bytes[0] == *engine.sprite_atlases[0].rgba);
@@ -776,20 +839,37 @@ void check_billboard_membership() {
            capture::billboard_texels[2] == capture::billboard_texels[1]);
     assert(capture::mip_fills == 3u);
     // The first frame follows, in place.
-    Buffer* const dawn_kept = state.billboard_passes[1].instances;
-    auto frame = sync_dawn_billboard_passes(state, engine, scene, false);
+    Buffer* const dawn_kept = dawn.records[1].instances;
+    auto frame = sync_dawn_billboard_passes(state, engine, scene, {}, false);
     assert(!frame.advance());
-    assert((systems(state.billboard_passes) == std::vector<std::uint32_t>{0, 2, 3, 1}));
-    assert(state.billboard_passes[1].instances == dawn_kept && capture::mip_fills == 4u);
-    assert(state.billboard_renderable_version == version);
+    assert((systems(dawn.records) == std::vector<std::uint32_t>{0, 2, 3, 1}));
+    assert(dawn.records[1].instances == dawn_kept && capture::mip_fills == 4u);
+    assert(!dawn.behind(scene));
     // In place too, the build reads the atlas record's shared texels.
     assert(capture::billboard_texels.back() == engine.sprite_atlases[0].rgba.get());
-    assert(capture::billboard_coverage.back() && draws(record_dawn, state.billboard_passes));
+    // Each pass writes the scene block it binds, over the pipelines setup built.
+    const bbl::upstream::SceneUniforms block{};
+    const auto write_scene = [&](const DawnPassTarget& target, std::uint32_t pass_key) {
+        for (DawnBillboardPass& pass : dawn.records)
+            write_dawn_billboard_scene(nullptr, nullptr, engine, pass, target, pass_key, 0, &block,
+                                       sizeof(block));
+    };
+    write_scene(dawn_frame, billboard_scene_pass);
+    assert(capture::billboard_stems.size() == 4u && capture::billboard_coverage.back() &&
+           draws(record_dawn, dawn.records));
+    // Two tasks over one target share its pipeline, each with its own block.
+    write_scene(dawn_task, 0);
+    write_scene(dawn_task, 1);
+    assert(capture::billboard_stems.size() == 8u && !capture::billboard_coverage.back());
+    const DawnBillboardPipeline& shared = dawn.records[0].pipelines.at(dawn_task);
+    assert(shared.scenes.size() == 2u &&
+           shared.scenes.at(0).uniforms.get() != shared.scenes.at(1).uniforms.get());
+    throws([&] { bind_dawn_billboard_pass(nullptr, engine, dawn.records[0], {1, 0, 4u}); });
     members.erase(members.begin());
     ++version;
-    auto disposal = sync_dawn_billboard_passes(state, engine, scene, false);
+    auto disposal = sync_dawn_billboard_passes(state, engine, scene, {}, false);
     assert(!disposal.advance());
-    assert((systems(state.billboard_passes) == std::vector<std::uint32_t>{2, 3, 1}));
+    assert((systems(dawn.records) == std::vector<std::uint32_t>{2, 3, 1}));
     assert(capture::billboard_builds.size() == 4u);
 }
 
@@ -825,46 +905,57 @@ void check_scene_sprite_membership() {
             values.push_back(handle.value);
         return values;
     };
-    const auto follow = [&](auto sync, auto& pass, bool& has_pass, std::uint64_t& followed) {
+    const auto follow = [&](auto& records, auto sync, const auto& target) {
+        auto& pass = records.records.pass;
+        const bool& has_pass = records.records.has_pass;
+        const auto frame = [&] {
+            records.follow(scene, [&](auto& layer) { sync(layer); });
+            assert(!records.behind(scene));
+        };
+        const auto pipeline = [&](std::size_t layer) -> const Resource* {
+            return pass.pipelines.at(target).at(layer).get();
+        };
         // Setup, the scene with nothing published: no pass.
         capture::pipelines = 0;
-        sync();
-        assert(!has_pass && followed == version);
+        frame();
+        assert(!has_pass);
         publish({0});
-        sync();
+        frame();
         assert(has_pass && (layers(pass) == std::vector<std::uint32_t>{0}) &&
-               capture::pipelines == 1 && followed == version);
+               capture::pipelines == 1);
+        const Resource* const first = pipeline(0);
         pass.layers[0].elapsed_ms = 5.0;
         publish({1, 2});
-        sync();
+        frame();
         assert((layers(pass) == std::vector<std::uint32_t>{0, 1, 2}) &&
                pass.layers[0].elapsed_ms == 5.0 && capture::pipelines == 2);
-        assert(pass.layers[2].pipeline == pass.layers[0].pipeline &&
-               pass.layers[1].pipeline != pass.layers[0].pipeline);
+        assert(pipeline(0) == first && pipeline(2) == first && pipeline(1) != first);
         // Disposal empties the list and moves the version.
         members.clear();
         ++version;
-        sync();
-        assert(!has_pass && followed == version);
+        frame();
+        assert(!has_pass);
     };
-    SceneSpritePass sdl;
-    bool has_sdl = false;
-    std::uint64_t sdl_version = 0;
+    SceneRecords<SceneSpriteRecords<SceneSpritePass>> sdl;
     follow(
-        [&] {
-            sync_scene_sprite_pass(nullptr, engine, scene, sdl, has_sdl, sdl_version, {}, 0, 0, 4);
+        sdl,
+        [&](auto& sprites) {
+            sync_scene_sprite_pass(nullptr, engine, scene, sprites.pass, sprites.has_pass, {});
+            if (sprites.has_pass)
+                bind_scene_sprite_pass(nullptr, engine, sprites.pass, sdl_frame);
         },
-        sdl, has_sdl, sdl_version);
-    DawnSceneSpritePass dawn;
+        sdl_frame);
+    SceneRecords<SceneSpriteRecords<DawnSceneSpritePass>> dawn;
     DawnMipGenerator mips;
-    bool has_dawn = false;
-    std::uint64_t dawn_version = 0;
     follow(
-        [&] {
-            sync_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, scene, dawn, has_dawn,
-                                        dawn_version, {}, {}, 0, 0, 4);
+        dawn,
+        [&](auto& sprites) {
+            sync_dawn_scene_sprite_pass(nullptr, nullptr, mips, engine, scene, sprites.pass,
+                                        sprites.has_pass, {}, {});
+            if (sprites.has_pass)
+                bind_dawn_scene_sprite_pass(nullptr, nullptr, engine, sprites.pass, dawn_frame);
         },
-        dawn, has_dawn, dawn_version);
+        dawn_frame);
 }
 
 template <class Gpu, class Upload, class Record>
@@ -974,7 +1065,10 @@ int main() {
     check_layer(
         sdl, engine,
         [&](double dt) { upload_sprite_layer_gpu(nullptr, engine, {0}, sdl, dt, batch); },
-        [&] { record_sprite_layer_gpu(nullptr, nullptr, engine.sprite_layers[0], sdl, 640, 480); });
+        [&] {
+            record_sprite_layer_gpu(nullptr, nullptr, engine.sprite_layers[0], sdl, nullptr, 640,
+                                    480);
+        });
     engine.sprite_layers[0] = Sprite2DLayerRecord{};
     DawnSpriteLayer dawn;
     dawn.layer_uniforms = capture::allocate(64);
@@ -992,7 +1086,7 @@ int main() {
     sdl.bound_textures = select_sprite_fragment_textures({{"maskTex", "atlasTex"}}, textures,
                                                          {"noise", "mask"}, "fixture");
     capture::reset();
-    record_sprite_layer_gpu(nullptr, nullptr, engine.sprite_layers[0], sdl, 640, 480);
+    record_sprite_layer_gpu(nullptr, nullptr, engine.sprite_layers[0], sdl, nullptr, 640, 480);
     assert((capture::textures == std::vector<Resource*>{&mask, &atlas}));
     assert(select_sprite_fragment_textures({{}}, textures, {"noise", "mask"}, "fixture").empty());
     for (const auto& slots : std::vector<PinnedStageSlots>{{{"missingTex"}}, {{"atlasTex"}}}) {
@@ -1024,23 +1118,29 @@ int main() {
         auto* buffer = capture::allocate(4);
         scene_sdl.layers.back().instances = buffer;
         scene_dawn.layers.back().instances = buffer;
+        scene_sdl.layers.back().layer = {index};
+        scene_dawn.layers.back().layer = {index};
+        scene_sdl.layers.back().pipeline_version = layer.pipeline_version;
+        scene_dawn.layers.back().pipeline_version = layer.pipeline_version;
     }
     engine.sprite_layers[1].visible = false;
     engine.sprite_layers[2].count = 0;
     engine.sprite_layers[3].depth_mode = Sprite2DDepthMode::test;
     const std::vector<Buffer*> wanted{scene_sdl.layers[0].instances, scene_sdl.layers[4].instances};
+    bind_scene_sprite_pass(nullptr, engine, scene_sdl, sdl_frame);
+    bind_dawn_scene_sprite_pass(nullptr, nullptr, engine, scene_dawn, dawn_frame);
     capture::reset();
-    record_scene_sprite_pass(nullptr, nullptr, engine, scene_sdl, Sprite2DDepthMode::test_write,
-                             640, 480);
+    record_scene_sprite_pass(nullptr, nullptr, engine, scene_sdl, sdl_frame,
+                             Sprite2DDepthMode::test_write);
     assert(capture::draws == wanted);
     capture::reset();
-    record_dawn_scene_sprite_pass(nullptr, engine, scene_dawn, Sprite2DDepthMode::test_write);
+    record_dawn_scene_sprite_pass(nullptr, engine, scene_dawn, dawn_frame,
+                                  Sprite2DDepthMode::test_write);
     assert(capture::draws == wanted);
     capture::reset();
-    record_dawn_scene_sprite_pass(nullptr, engine, scene_dawn, Sprite2DDepthMode::test);
+    record_dawn_scene_sprite_pass(nullptr, engine, scene_dawn, dawn_frame, Sprite2DDepthMode::test);
     assert(capture::draws == std::vector<Buffer*>{scene_dawn.layers[3].instances});
 
-    Scene scene;
     engine.billboard_systems.resize(1);
     auto& system = engine.billboard_systems[0];
     system.count = 1;
@@ -1053,33 +1153,51 @@ int main() {
     billboard.instances = capture::allocate(16);
     const auto compiled = std::make_shared<BillboardPipelineEntry>();
     compiled->fragment_slots.uniforms = {"billboards", "fx"};
-    billboard.compiled = compiled;
+    billboard.pipelines.get(sdl_frame, [&](const SdlPassTarget&) {
+        return SdlBillboardPipeline{compiled, sdl.bound_textures};
+    });
     GpuBufferUploadBatch billboard_uploads;
     billboard.elapsed_ms = 4294967296.0;
-    billboard.bound_textures = sdl.bound_textures;
     DawnBillboardPass dawn_billboard;
     dawn_billboard.system = {0};
     dawn_billboard.instances = capture::allocate(16);
-    dawn_billboard.frame_scene.uniforms = capture::allocate(sizeof(bbl::upstream::SceneUniforms));
     dawn_billboard.system_uniforms = capture::allocate(16);
     dawn_billboard.fx_uniforms = capture::allocate(16);
     dawn_billboard.elapsed_ms = 4294967296.0;
     const std::array<float, 16> view{};
     const bbl::upstream::SceneUniforms scene_block{};
+    const auto upload_sdl = [&] {
+        upload_billboard_pass(nullptr, engine, billboard, nullptr, view, .25, billboard_uploads);
+    };
+    const auto upload_dawn = [&] {
+        upload_dawn_billboard_pass(nullptr, nullptr, engine, dawn_billboard, nullptr, view, .25);
+    };
+    // `uploadSystem` returns for a hidden or empty system before its shader's
+    // clock advances.
+    for (const auto& [visible, count] : {std::pair{false, 1u}, std::pair{true, 0u}}) {
+        system.visible = visible;
+        system.count = count;
+        capture::reset();
+        upload_sdl();
+        upload_dawn();
+        assert(billboard.elapsed_ms == 4294967296.0 && dawn_billboard.elapsed_ms == 4294967296.0 &&
+               capture::writes.empty());
+    }
+    system.visible = true;
+    system.count = 1;
     for (unsigned frame = 1; frame <= 4; ++frame) {
         capture::reset();
-        upload_billboard_pass(nullptr, scene, engine, billboard, view, .25, billboard_uploads);
-        record_billboard_pass(nullptr, nullptr, engine, billboard, scene_block);
+        upload_sdl();
+        record_billboard_pass(nullptr, nullptr, engine, billboard, sdl_frame, scene_block);
         assert(billboard.elapsed_ms == 4294967296.0 + frame * .25);
         assert(capture::fx_seconds == static_cast<float>(billboard.elapsed_ms / 1000.0));
         assert(capture::writes.size() == (frame == 1 ? 1u : 0u));
         assert((capture::textures == std::vector<Resource*>{&mask, &atlas}));
         capture::reset();
-        upload_dawn_billboard_pass(nullptr, nullptr, scene, engine, dawn_billboard, scene_block,
-                                   .25);
+        upload_dawn();
         assert(dawn_billboard.elapsed_ms == billboard.elapsed_ms);
         assert(capture::fx_seconds == static_cast<float>(dawn_billboard.elapsed_ms / 1000.0));
-        assert(capture::writes.size() == (frame == 1 ? 4u : 3u));
+        assert(capture::writes.size() == (frame == 1 ? 3u : 2u));
     }
 
     // ensureBillboardInstanceBuffer: a system grown past the buffer's capacity
@@ -1092,13 +1210,13 @@ int main() {
     const auto* sdl_before = billboard.instances;
     const auto* dawn_before = dawn_billboard.instances;
     capture::reset();
-    upload_billboard_pass(nullptr, scene, engine, billboard, view, .25, billboard_uploads);
+    upload_sdl();
     assert(billboard.instances != sdl_before && billboard.instance_capacity == 2u);
     assert(capture::writes.size() == 1u);
     capture::reset();
-    upload_dawn_billboard_pass(nullptr, nullptr, scene, engine, dawn_billboard, scene_block, .25);
+    upload_dawn();
     assert(dawn_billboard.instances != dawn_before && dawn_billboard.instance_capacity == 2u);
-    assert(capture::writes.size() == 4u);
+    assert(capture::writes.size() == 3u);
     // The one growth rule on both backends: a buffer that cannot grow stays
     // the pass's own, at its capacity, with its upload stamp.
     system.capacity = 4;
@@ -1108,21 +1226,8 @@ int main() {
     const auto* dawn_grown = dawn_billboard.instances;
     capture::fail_allocate = true;
     capture::reset();
-    for (const auto& grow : std::vector<std::function<void()>>{
-             [&] {
-                 upload_billboard_pass(nullptr, scene, engine, billboard, view, .25,
-                                       billboard_uploads);
-             },
-             [&] {
-                 upload_dawn_billboard_pass(nullptr, nullptr, scene, engine, dawn_billboard,
-                                            scene_block, .25);
-             }}) {
-        try {
-            grow();
-            assert(false);
-        } catch (const std::runtime_error&) {
-        }
-    }
+    throws(upload_sdl);
+    throws(upload_dawn);
     capture::fail_allocate = false;
     assert(billboard.instances == sdl_grown && billboard.instance_capacity == 2u &&
            billboard.upload_stamp.uploaded);

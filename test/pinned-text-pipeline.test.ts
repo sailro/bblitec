@@ -180,14 +180,15 @@ test("default text pipelines thread text:weight and merge cleanly with standalon
     const unweighted = await composeDefaultTextPipelines(false);
     const weighted = await composeDefaultTextPipelines(true);
     const standalone = await composeStandaloneTextPipelines(true);
-    assert.equal(unweighted.length, 5);
-    assert.equal(weighted.length, 10);
-    assert.deepEqual(weighted.slice(0, 5), unweighted);
-    assert.equal(weighted.filter((entry) => entry.weighted === true).length, 5);
+    // Five states with depth, and three without: one sample, four, four to coverage.
+    assert.equal(unweighted.length, 8);
+    assert.equal(weighted.length, 16);
+    assert.deepEqual(weighted.slice(0, 8), unweighted);
+    assert.equal(weighted.filter((entry) => entry.weighted === true).length, 8);
     assert.match(textPipelineHeader(weighted), /4u, true, true, true, true/);
 
     const merged = mergeTextPipelines(weighted, standalone, standalone);
-    assert.equal(merged.length, 12);
+    assert.equal(merged.length, 16);
     // Every (sampleCount, hasDepth, depthWrite, alphaToCoverage, weighted) key is unique.
     const keys = new Set(
         merged.map((entry) =>
@@ -200,7 +201,7 @@ test("default text pipelines thread text:weight and merge cleanly with standalon
             ]),
         ),
     );
-    assert.equal(keys.size, 12);
+    assert.equal(keys.size, 16);
     assert.ok(
         merged.some(
             (entry) =>

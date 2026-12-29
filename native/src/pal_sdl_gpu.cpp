@@ -60,6 +60,7 @@
 
 #include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
+#include "pal_sdl_gpu_renderables.hpp"
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
 #include "pal_sdl_gpu_thin_cull.hpp"
 #endif
@@ -471,11 +472,11 @@ void release(GpuState& state) {
     state.storage_buffers.clear();
     state.storage_float_ranges.clear();
 #if BBLITE_HAS_BILLBOARDS
-    for (BillboardPass& billboard : state.billboard_passes) {
-        release_billboard_pass(state.device, billboard);
-    }
-    state.billboard_passes.clear();
+    state.billboards = {};
     state.billboard_pipeline_cache.clear();
+#endif
+#if BBLITE_HAS_SPRITE_RENDERER
+    state.scene_sprites = {};
 #endif
 #if BBLITE_HAS_PICKING
     release_pick_targets(state.device, state.pick_targets);
@@ -1610,18 +1611,12 @@ class SdlSceneRun {
 #if BBLITE_HAS_SPRITE_RENDERER
         std::vector<SpritePass> sprite_passes;
         std::vector<SDL_GPUTexture*> sprite_render_textures;
-        SceneSpritePass scene_sprite_pass;
-        bool has_scene_sprite_pass = false;
-        /** The scene's `renderable_version` the scene sprite pass follows. */
-        std::uint64_t scene_sprite_renderable_version = 0;
 #endif
         ~Resources() {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
             destroy_ui_rml_runtime(ui_runtime);
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-            if (has_scene_sprite_pass)
-                release_scene_sprite_pass(state.device, scene_sprite_pass);
             for (SpritePass& pass : sprite_passes)
                 release_sprite_pass(state.device, pass);
             for (SDL_GPUTexture* texture : sprite_render_textures)
@@ -1710,6 +1705,16 @@ class SdlSceneRun {
         SDL_GPUTexture* texture = nullptr;
         Uint32 width = 0, height = 0;
     } frozen_capture_;
+
+    /** The render textures a sprite layer's atlas can borrow, by their record's handle. */
+    [[nodiscard]] const std::vector<SDL_GPUTexture*>& layer_render_textures() const {
+#if BBLITE_HAS_SPRITE_RENDERER
+        return data_.resources.sprite_render_textures;
+#else
+        static const std::vector<SDL_GPUTexture*> none;
+        return none;
+#endif
+    }
 
     /** The frame `prepare` opened; every later stage records into it. */
     Frame& current_frame() {
@@ -2060,17 +2065,14 @@ class SdlSceneRun {
 #if BBLITE_HAS_BILLBOARDS
         {
             std::vector<BillboardPipelineKey> queued_billboards;
-            const auto enqueue_billboard = [&](BillboardSystemHandle handle) {
+            const auto enqueue_billboard = [&](BillboardSystemHandle handle,
+                                               const SdlPassTarget& target) {
                 if (handle.value >= engine.billboard_systems.size())
                     return;
                 const BillboardSystemRecord& rec = handle_at(engine.billboard_systems, handle);
                 if (rec.atlas.value >= engine.sprite_atlases.size())
                     return;
-                const BillboardDrawPlan plan =
-                    billboard_draw_plan(rec, gpu_sample_count_value(state.sample_count));
-                BillboardPipelineKey key = make_billboard_pipeline_key(
-                    plan, rec.blend, rec.add_pass_blend, state.frame_color_format,
-                    state.depth_format, state.sample_count, rec.depth_compare);
+                BillboardPipelineKey key = make_billboard_pipeline_key(rec, target);
                 if (std::find(queued_billboards.begin(), queued_billboards.end(), key) !=
                         queued_billboards.end() ||
                     find_cached_billboard_pipeline(state.billboard_pipeline_cache, key)) {
@@ -2084,12 +2086,32 @@ class SdlSceneRun {
                         create_billboard_pipeline_entry(state.device, key);
                 });
             };
-            if (include_disabled) {
-                for (std::uint32_t i = 0; i < engine.billboard_systems.size(); ++i)
-                    enqueue_billboard(BillboardSystemHandle{i});
-            } else if (data_.scene.state) {
-                for (const BillboardSystemHandle handle : data_.scene.state->billboard_renderables)
-                    enqueue_billboard(handle);
+            for (const std::shared_ptr<Scene>& drawn : active_registered_scenes) {
+                if (!drawn || !drawn->state ||
+                    (!include_disabled && drawn->state->billboard_renderables.empty()))
+                    continue;
+                for_each_renderable_target(
+                    engine, *drawn, frame_pass_target(state),
+                    [&](const FrameTaskRecord& task) {
+                        return task_pass_target(state, engine, task);
+                    },
+                    [&](const FrameTaskRecord& task) {
+                        return include_disabled || frame_task_executes(task);
+                    },
+                    [&](const SdlPassTarget& target) {
+                        // Only an allocated target with depth binds a billboard.
+                        if (target.color == SDL_GPU_TEXTUREFORMAT_INVALID ||
+                            target.depth == SDL_GPU_TEXTUREFORMAT_INVALID)
+                            return;
+                        if (include_disabled) {
+                            for (std::uint32_t i = 0; i < engine.billboard_systems.size(); ++i)
+                                enqueue_billboard(BillboardSystemHandle{i}, target);
+                        } else {
+                            for (const BillboardSystemHandle handle :
+                                 drawn->state->billboard_renderables)
+                                enqueue_billboard(handle, target);
+                        }
+                    });
             }
         }
 #endif
@@ -2126,10 +2148,9 @@ class SdlSceneRun {
         [[maybe_unused]] const auto& active_registered_scenes = data_.active_registered_scenes;
         [[maybe_unused]] const auto swapchain_format = data_.swapchain_format;
 #if BBLITE_HAS_BILLBOARDS
-        sync_billboard_passes(state.device, engine, data_.scene, state.billboard_passes,
-                              state.billboard_renderable_version, state.frame_color_format,
-                              state.depth_format, state.sample_count,
-                              &state.billboard_pipeline_cache);
+        for (const std::shared_ptr<Scene>& drawn : active_registered_scenes)
+            if (drawn && drawn->state)
+                scene_billboards(state, engine, *drawn);
 #endif
 #if BBLITE_HAS_EFFECT_TASK
         {
@@ -2783,12 +2804,6 @@ public:
 #if BBLITE_HAS_SPRITE_RENDERER
         [[maybe_unused]] auto& sprite_render_textures = data_.resources.sprite_render_textures;
 #endif
-#if BBLITE_HAS_SPRITE_RENDERER
-        [[maybe_unused]] auto& scene_sprite_pass = data_.resources.scene_sprite_pass;
-#endif
-#if BBLITE_HAS_SPRITE_RENDERER
-        [[maybe_unused]] auto& has_scene_sprite_pass = data_.resources.has_scene_sprite_pass;
-#endif
         [[maybe_unused]] auto& id_buffer_path = data_.frame_options.id_buffer_path;
         [[maybe_unused]] auto& cluster_buffer_path = data_.frame_options.cluster_buffer_path;
 #if BBLITE_HAS_PICKING && BBLITE_HAS_BILLBOARDS
@@ -3009,10 +3024,6 @@ public:
         // in handle order both here and immediately after each callback run.
         sync_sdl_gpu_scene_sprites(state, engine, sprite_passes, sprite_render_textures,
                                    swapchain_format);
-        sync_scene_sprite_pass(
-            state.device, engine, scene, scene_sprite_pass, has_scene_sprite_pass,
-            data_.resources.scene_sprite_renderable_version, sprite_render_textures,
-            color_target.format, state.depth_format, state.sample_count);
 #endif
         // Every material family and scene stage targets this frame attachment.
         state.frame_color_format = color_target.format;
@@ -3462,14 +3473,7 @@ public:
         state.text = std::make_unique<SdlTextRenderer>(
             state.device, !environment_variable("BBLITE_RENDER_CAPTURE").empty());
         state.text->device->color_format = swapchain_format;
-        state.text->device->depth_format = state.depth_format;
-        const std::string text_color_format =
-            swapchain_format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ? "bgra8unorm"
-            : swapchain_format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
-                ? "rgba8unorm"
-                : throw std::runtime_error("Unrepresented default text color target.");
-        bind_scene_text_surface(engine, scene, *state.text, text_color_format,
-                                gpu_sample_count_value(state.sample_count));
+        bbl::text_surface(engine)->device = state.text->device;
 #endif
 
         // One batch for the run: its transfer buffer persists across
@@ -3803,18 +3807,6 @@ public:
                 upload_sprite_pass(rows.state.device, data.engine, sprite_pass, delta_ms,
                                    rows.uploads);
             }
-            // A build since the last frame (its renderable version) may have
-            // published depth-hosted layers; the scene pass follows them.
-            if (resources.scene_sprite_renderable_version != data.scene.state->renderable_version)
-                sync_scene_sprite_pass(
-                    rows.state.device, data.engine, data.scene, resources.scene_sprite_pass,
-                    resources.has_scene_sprite_pass, resources.scene_sprite_renderable_version,
-                    resources.sprite_render_textures, rows.state.frame_color_format,
-                    rows.state.depth_format, rows.state.sample_count);
-            if (resources.has_scene_sprite_pass) {
-                upload_scene_sprite_pass(rows.state.device, data.engine,
-                                         resources.scene_sprite_pass, delta_ms, rows.uploads);
-            }
 #endif
         }
 
@@ -3980,6 +3972,10 @@ public:
 
         void mark_capture(bool topology_updated) {
             auto& data = run.data_;
+#if BBLITE_HAS_TEXT
+            data.resources.state.text->device->owner->capture.begin_frame(
+                static_cast<std::uint64_t>(data.frame));
+#endif
             const FrameOptions& options = data.frame_options;
             Frame& frame = run.current_frame();
             frame.capture_ready = data.captures.frame_capture_ready(data.frame, topology_updated);
@@ -4009,31 +4005,17 @@ public:
 #endif
         }
 
-        void update_text([[maybe_unused]] const SceneSyncOutcome& outcome) {
-#if BBLITE_HAS_TEXT
-            update_scene_text(*rows.state.text, run.data_.scene, run.data_.frame,
-                              outcome.surface_extent, outcome.pass);
-#endif
-        }
-
-        void upload_billboards([[maybe_unused]] const SceneSyncOutcome& outcome,
-                               [[maybe_unused]] double delta_ms) {
-#if BBLITE_HAS_BILLBOARDS
-            // A build since the last frame (its renderable version) may have
-            // changed the systems the scene draws; their passes follow before
-            // any draw reads them. Staged into the frame upload batch so the
-            // draw reads the same view in one submit.
+        void update_renderables(const SceneSyncOutcome& outcome, double delta_ms) {
+            // Staged into the frame upload batch, so the draw reads the same
+            // view in one submit.
             GpuState& state = rows.state;
-            if (state.billboard_renderable_version != run.data_.scene.state->renderable_version)
-                sync_billboard_passes(state.device, run.data_.engine, run.data_.scene,
-                                      state.billboard_passes, state.billboard_renderable_version,
-                                      state.frame_color_format, state.depth_format,
-                                      state.sample_count, &state.billboard_pipeline_cache);
-            for (BillboardPass& billboard : state.billboard_passes) {
-                upload_billboard_pass(state.device, run.data_.scene, run.data_.engine, billboard,
-                                      outcome.pass.matrices.view, delta_ms, rows.uploads);
-            }
-#endif
+            const Scene& scene = run.data_.scene;
+            if (has_pass_renderables(scene))
+                update_pass_renderables(
+                    state, run.data_.engine, {scene, std::nullopt, frame_pass_target(state)},
+                    {outcome.pass, static_cast<double>(outcome.surface_extent.width),
+                     static_cast<double>(outcome.surface_extent.height), delta_ms},
+                    run.layer_render_textures(), rows.uploads);
         }
 
         void upload_splats(const SceneSyncOutcome&) {
@@ -4186,12 +4168,6 @@ public:
 #if BBLITE_HAS_SPRITE_RENDERER
         [[maybe_unused]] auto& sprite_render_textures = data_.resources.sprite_render_textures;
 #endif
-#if BBLITE_HAS_SPRITE_RENDERER
-        [[maybe_unused]] auto& scene_sprite_pass = data_.resources.scene_sprite_pass;
-#endif
-#if BBLITE_HAS_SPRITE_RENDERER
-        [[maybe_unused]] auto& has_scene_sprite_pass = data_.resources.has_scene_sprite_pass;
-#endif
         // The scene's own pass camera, the one the frame's matrices were
         // settled from.
         const CameraRecord* const camera = scene_pass_camera(engine, scene);
@@ -4340,6 +4316,17 @@ public:
                         }
                     }
 #endif
+                    // The billboards, sprite layers and text each mirroring task draws,
+                    // updated through its own camera and target.
+                    update_task_renderables(
+                        state, engine, graph_scene,
+                        [&](const FrameTaskRecord& mirroring) {
+                            return task_pass_target(state, engine, mirroring);
+                        },
+                        [&](const SdlRenderablePass& pass, const RenderableUpdate& update) {
+                            update_pass_renderables(state, engine, pass, update,
+                                                    layer_render_textures(), frame_buffer_uploads);
+                        });
                     // Record staged frame uploads together with any shadow/storage
                     // writes before the first pass in this command buffer; later
                     // layers submit before `command` so writes staged during an
@@ -4462,20 +4449,6 @@ public:
                                                                      sizeof(task_matrix));
                         };
 #endif
-#if BBLITE_HAS_BILLBOARDS
-                    const auto draw_task_billboards =
-                        [&](SDL_GPURenderPass* pass, BillboardDepthMode mode,
-                            const upstream::SceneUniforms& scene_block) {
-                            for (const BillboardPass& billboard : state.billboard_passes) {
-                                if (handle_at(engine.billboard_systems, billboard.system)
-                                        .depth_mode != mode) {
-                                    continue;
-                                }
-                                record_billboard_pass(command, pass, engine, billboard,
-                                                      scene_block);
-                            }
-                        };
-#endif
                     const auto draw_scene = [&](const Scene& draw_context,
                                                 std::vector<GpuMesh>& draw_meshes,
                                                 SDL_GPURenderPass* task_pass,
@@ -4516,11 +4489,15 @@ public:
                                                 // renders standard-Z.
                                                 [[maybe_unused]] const ShadowGeneratorRecord*
                                                     shadow_generator = nullptr,
-                                                [[maybe_unused]] bool draw_scene_billboard_stages =
-                                                    false
+                                                // The buckets of the scene's renderables
+                                                // this pass draws; none for a pass that
+                                                // does not mirror its scene.
+                                                const std::optional<SdlMirroredRenderables>&
+                                                    mirrored = std::nullopt
 #if BBLITE_HAS_TAA
                                                 ,
-                                                std::vector<PreparedSdlDraw>* deferred = nullptr,
+                                                std::vector<PreparedSdlPassDraw>* deferred =
+                                                    nullptr,
                                                 const std::shared_ptr<PersistentSceneUniforms>&
                                                     deferred_scene = {}
 #endif
@@ -4959,20 +4936,47 @@ public:
                         draw_opaque_list(draw_lists.opaque);
 #endif
                         }
+                        std::optional<SdlRenderableDraws> renderables;
+                        if (mirrored && has_pass_renderables(draw_context)) {
+                            renderables.emplace(
+                                state, engine,
+                                SdlRenderablePass{draw_context, pass_task, mirrored->target});
 #if BBLITE_HAS_BILLBOARDS
-                        if (draw_scene_billboard_stages) {
-                            if (!draw_pass_matrices.view)
-                                throw std::runtime_error(
-                                    "Billboard scene stages require a view matrix.");
-                            draw_task_billboards(task_pass, BillboardDepthMode::cutout,
-                                                 write_billboard_scene_block(
-                                                     pass_blocks.pass(draw_context, pass_task),
-                                                     draw_context, engine, draw_camera, draw_matrix,
-                                                     *draw_pass_matrices.view));
+                            renderables->scene_block(write_billboard_scene_block(
+                                pass_blocks.pass(draw_context, pass_task), draw_context, engine,
+                                draw_camera, draw_matrix, *draw_pass_matrices.view));
+#endif
+                        }
+                        // What a renderable's draw binds, the next mesh binds again.
+                        const auto after_renderable = [&] {
                             bound_pipeline = nullptr;
                             state.pass_uniforms.reset();
-                        }
+                            scene_matrix_bound = false;
+                        };
+                        const auto draw_renderables = [&](auto draw) {
+#if BBLITE_HAS_TAA
+                            if (deferred) {
+                                // The queued pass binds the scene block its task retains,
+                                // as the hooks before its submit leave it.
+                                deferred->emplace_back(
+                                    PreparedSdlEncode{[kept = *renderables, draw, deferred_scene](
+                                                          SDL_GPUCommandBuffer* queued,
+                                                          SDL_GPURenderPass* pass) mutable {
+#if BBLITE_HAS_BILLBOARDS
+                                        kept.scene_block(retained_scene_block(*deferred_scene));
 #endif
+                                        draw(kept, queued, pass);
+                                    }});
+                                return;
+                            }
+#endif
+                            draw(*renderables, command, task_pass);
+                            after_renderable();
+                        };
+                        if (renderables && mirrored->opaque)
+                            draw_renderables(
+                                [](const SdlRenderableDraws& draws, SDL_GPUCommandBuffer* into,
+                                   SDL_GPURenderPass* pass) { draws.opaque(into, pass); });
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
                         if (after_opaque) {
                             task_pass = (*after_opaque)();
@@ -4980,67 +4984,62 @@ public:
                             state.pass_uniforms.reset();
                         }
 #endif
+                        // A transparent list through the task's pass breaks: each ends
+                        // the pass, grabs and resumes it before its draw.
+                        const auto draw_transparent_list = [&](const auto& list) {
+                            if (!pass_breaks || !resume_pass || !pass_breaks->enabled()) {
+                                draw_list(list);
+                                return;
+                            }
+                            for (const upstream::RenderDrawCommand& draw_cmd : list.commands) {
+                                if (!sdl_command_draws_now(draw_cmd, engine, draw_meshes))
+                                    continue;
+                                if (pass_breaks->before(
+                                        handle_find(engine.materials, draw_cmd.item.material))) {
+                                    task_pass = (*resume_pass)();
+                                    bound_pipeline = nullptr;
+                                    state.pass_uniforms.reset();
+                                }
+                                draw_one(draw_cmd, nullptr);
+                            }
+                        };
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
                         // Billboards and external renderables sort with the
                         // transparent meshes, as in the scene's own pass.
-                        if (draw_scene_billboard_stages || externals) {
+                        if ((BBLITE_HAS_BILLBOARDS && renderables && mirrored->transparent) ||
+                            externals) {
                             if (!draw_pass_matrices.view)
                                 throw std::runtime_error(
                                     "Transparent ordering requires a view matrix.");
-                            const auto& view = *draw_pass_matrices.view;
-                            TransparentOrder order(draw_camera, view);
+                            TransparentOrder order(draw_camera, *draw_pass_matrices.view);
                             order.add_meshes(draw_lists.transparent, engine);
 #if BBLITE_HAS_BILLBOARDS
-                            const auto* block =
-                                draw_scene_billboard_stages
-                                    ? &write_billboard_scene_block(
-                                          pass_blocks.pass(draw_context, pass_task), draw_context,
-                                          engine, draw_camera, draw_matrix, view)
-                                    : nullptr;
-                            if (block)
-                                order.add_billboards(engine, state.billboard_passes);
+                            if (renderables && mirrored->transparent)
+                                order.add_billboards(engine, renderables->billboards());
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
                             if (externals)
                                 order.add_externals(*externals, draw_context);
 #endif
                             draw_transparent_bucket(
-                                order, draw_lists.transparent, draw_list,
+                                order, draw_lists.transparent, draw_transparent_list,
                                 [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_HAS_BILLBOARDS
-                                    if (!block)
-                                        throw std::runtime_error(
-                                            "A billboard was ordered without its scene block.");
-                                    record_billboard_pass(command, task_pass, engine,
-                                                          state.billboard_passes[index], *block);
-                                    bound_pipeline = nullptr;
-                                    state.pass_uniforms.reset();
-                                    scene_matrix_bound = false;
+                                    draw_renderables([index](const SdlRenderableDraws& draws,
+                                                             SDL_GPUCommandBuffer* into,
+                                                             SDL_GPURenderPass* pass) {
+                                        draws.billboard(into, pass, index);
+                                    });
 #endif
                                 },
                                 draw_external);
                         } else
 #endif
-                            if (pass_breaks && resume_pass) {
-                            if (!pass_breaks->enabled()) {
-                                draw_list(draw_lists.transparent);
-                            } else {
-                                for (const upstream::RenderDrawCommand& draw_cmd :
-                                     draw_lists.transparent.commands) {
-                                    if (!sdl_command_draws_now(draw_cmd, engine, draw_meshes))
-                                        continue;
-                                    if (pass_breaks->before(handle_find(engine.materials,
-                                                                        draw_cmd.item.material))) {
-                                        task_pass = (*resume_pass)();
-                                        bound_pipeline = nullptr;
-                                        state.pass_uniforms.reset();
-                                    }
-                                    draw_one(draw_cmd, nullptr);
-                                }
-                            }
-                        } else {
-                            draw_list(draw_lists.transparent);
-                        }
+                            draw_transparent_list(draw_lists.transparent);
+                        if (renderables && mirrored->transparent)
+                            draw_renderables(
+                                [](const SdlRenderableDraws& draws, SDL_GPUCommandBuffer* into,
+                                   SDL_GPURenderPass* pass) { draws.closing(into, pass); });
                     };
 
 #if BBLITE_HAS_TAA
@@ -5353,7 +5352,7 @@ public:
                                            nullptr, nullptr, &generator
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
                                            ,
-                                           false
+                                           std::nullopt
 #if BBLITE_HAS_TAA
                                            ,
                                            nullptr, {}
@@ -5413,8 +5412,12 @@ public:
                                     draw_scene(graph_scene, graph_meshes, nullptr, {}, {},
                                                task_matrix, task_camera, task_pass_matrices, handle,
                                                handle_at(task_draw_lists, handle), nullptr, nullptr,
-                                               nullptr, nullptr, nullptr, false, &prepared.draws,
-                                               task.scene_uniforms, shader_target);
+                                               nullptr, nullptr, nullptr,
+                                               color && task_mirrors_scene(task)
+                                                   ? std::optional{SdlMirroredRenderables{
+                                                         task_pass_target(shader_target)}}
+                                                   : std::nullopt,
+                                               &prepared.draws, task.scene_uniforms, shader_target);
                                     temporal_passes.emplace_back(std::move(prepared));
                                 };
 #endif
@@ -5525,7 +5528,7 @@ public:
                                            state.shader_pipelines, state.shader_a2c_pipelines,
                                            task_matrix, task_camera, task_pass_matrices, handle,
                                            handle_at(task_draw_lists, handle), nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, false
+                                           nullptr, nullptr, nullptr, std::nullopt
 #if BBLITE_HAS_TAA
                                            ,
                                            nullptr, {}
@@ -5643,20 +5646,14 @@ public:
                             // The pipelines this colour pass draws through: the
                             // task's own attachments, an external depth in the
                             // frame's depth format.
-                            const ShaderTaskTarget task_shader_target{
-                                target.color_format,
-                                task_depth_pointer ? (task.render.depth.source ==
-                                                              RenderTextureSource::geometry_depth
-                                                          ? state.depth_format
-                                                          : pass_depth.depth_format)
-                                                   : SDL_GPU_TEXTUREFORMAT_INVALID,
-                                target_sample_count(state, target_record),
-                                target_record.depth_compare};
+                            const ShaderTaskTarget shader_target =
+                                task_shader_target(state, task, target, target_record);
+                            const SdlPassTarget pass_target = task_pass_target(shader_target);
 #if BBLITE_HAS_TAA
                             if (temporal) {
                                 (void)pal::task_pass_breaks(task, {.temporal = true});
-                                queue_temporal_pass(target_info, task_depth_pointer,
-                                                    task_shader_target, nullptr);
+                                queue_temporal_pass(target_info, task_depth_pointer, shader_target,
+                                                    nullptr);
                                 continue;
                             }
 #endif
@@ -5676,6 +5673,8 @@ public:
                                                  .frame_command_encoder();
                                 return task_frame;
                             };
+                            const TaskUpdateExtent update_extent =
+                                task_update_extent(task, state, pass_depth);
                             const ExternalRenderablePass* const task_externals =
                                 !task.render.auto_mirror
                                     ? nullptr
@@ -5685,16 +5684,15 @@ public:
                                               sdl_webgpu_format_name(target.color_format),
                                               task_depth_pointer
                                                   ? js::Nullable<std::string>(
-                                                        sdl_webgpu_format_name(
-                                                            task_shader_target.depth))
+                                                        sdl_webgpu_format_name(shader_target.depth))
                                                   : js::Nullable<std::string>(),
                                               {},
                                               static_cast<double>(gpu_sample_count_value(
                                                   target_sample_count(state, target_record)))},
                                           pass_blocks.task(handle),
-                                          task_draw_update_context(
-                                              task, state, pass_depth,
-                                              task_pass_camera_handle(engine, task)),
+                                          GpuDrawUpdateContext{
+                                              update_extent.width, update_extent.height,
+                                              task_pass_camera_handle(engine, task)},
                                           open_task_frame);
                             if (task_frame)
                                 task_frame->encode(command);
@@ -5715,8 +5713,6 @@ public:
                             // the final segment (and skips dead MSAA writeback).
                             pal::TaskPassBreaks pass_breaks = pal::task_pass_breaks(
                                 task, {.swapchain = target_record.swapchain,
-                                       .billboard_stages =
-                                           BBLITE_HAS_BILLBOARDS && task.render.scene_stages,
                                        .external_renderables = task_externals != nullptr});
                             upstream::RenderDrawLists split_opaque_only{};
                             const upstream::RenderDrawLists& pass_draw_lists =
@@ -5843,32 +5839,30 @@ public:
 #endif
                                 return task_pass;
                             };
-                            draw_scene(graph_scene, graph_meshes, task_pass, state.shader_pipelines,
-                                       state.shader_a2c_pipelines, task_matrix, task_camera,
-                                       task_pass_matrices, handle, pass_draw_lists, nullptr,
-                                       nullptr, nullptr, nullptr, nullptr, task.render.scene_stages
+                            draw_scene(
+                                graph_scene, graph_meshes, task_pass, state.shader_pipelines,
+                                state.shader_a2c_pipelines, task_matrix, task_camera,
+                                task_pass_matrices, handle, pass_draw_lists, nullptr, nullptr,
+                                nullptr, nullptr, nullptr,
+                                task_mirrors_scene(task)
+                                    ? std::optional{SdlMirroredRenderables{
+                                          pass_target, true, !task.render.split_linear_opaque}}
+                                    : std::nullopt
 #if BBLITE_HAS_TAA
-                                       ,
-                                       nullptr, {}
+                                ,
+                                nullptr, {}
 #endif
-                                       ,
-                                       task_shader_target, &pass_breaks, resume_pass,
-                                       task_externals, after_opaque_fog
+                                ,
+                                shader_target, &pass_breaks, resume_pass, task_externals,
+                                after_opaque_fog
 #if BBLITE_THIN_INSTANCES && BBLITE_THIN_INSTANCE_GPU_CULLING
-                                       ,
-                                       &color_thin_cull
+                                ,
+                                &color_thin_cull
 #endif
-                                       ,
-                                       transparent_bindings_synced);
+                                ,
+                                transparent_bindings_synced);
                             const bool closing_scene_stages =
                                 task.render.scene_stages && !task.render.split_linear_opaque;
-#if BBLITE_HAS_TEXT
-                            // The scene's text, bound for this pass's
-                            // attachments (`validate_text_scene`).
-                            if (closing_scene_stages && graph_layer == 0)
-                                state.text->scene.draw(state.text->borrow_pass(command, task_pass),
-                                                       bbl::text_surface(engine));
-#endif
 #if BBLITE_HAS_SPLATS
                             // A task mirroring its scene draws the scene's clouds
                             // where the scene's own pass does.
@@ -5876,13 +5870,9 @@ public:
                                 if (task.render.split_linear_opaque)
                                     refuse_splats(task.render, graph_scene,
                                                   "a split linear scene pass");
-                                record_splat_passes(
-                                    state.device, command, task_pass, state.splat_pipelines,
-                                    {task_shader_target.color, task_shader_target.depth,
-                                     task_shader_target.samples,
-                                     task_shader_target.depth_compare.value_or(
-                                         upstream::pinned_depth_compare)},
-                                    state.splats.scene(graph_scene).bound());
+                                record_splat_passes(state.device, command, task_pass,
+                                                    state.splat_pipelines, pass_target,
+                                                    state.splats.scene(graph_scene).bound());
                                 state.pass_uniforms.reset();
                             }
 #endif
@@ -6524,7 +6514,9 @@ public:
                                 const FrameTaskRecord& opaque_rec =
                                     handle_at(engine.frame_tasks, stage->owner);
                                 const auto& opaque_lists = handle_at(task_draw_lists, stage->owner);
-                                if (!opaque_lists.transparent.commands.empty()) {
+                                const bool mirrored = task_mirrors_scene(opaque_rec) &&
+                                                      has_pass_renderables(graph_scene);
+                                if (!opaque_lists.transparent.commands.empty() || mirrored) {
                                     const RenderTargetRecord& rt_rec = pal::resolve_render_target(
                                         engine, stage->color, target_user);
                                     const GpuRenderTarget& target = pal::resolve_gpu_target(
@@ -6582,7 +6574,11 @@ public:
                                             state.shader_pipelines, state.shader_a2c_pipelines,
                                             trans_pass_cam.view_projection, trans_cam,
                                             trans_matrices, stage->owner, trans_only, nullptr,
-                                            nullptr, nullptr, nullptr, nullptr, false
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            mirrored
+                                                ? std::optional{SdlMirroredRenderables{
+                                                      task_pass_target(trans_target), false, true}}
+                                                : std::nullopt
 #if BBLITE_HAS_TAA
                                             ,
                                             nullptr, {}
@@ -7250,23 +7246,25 @@ public:
                     scene_matrix_bound = false;
                 };
 #endif
+            // A billboard system or sprite layer draws in the slot its depth
+            // mode gives it: among the opaque meshes when it writes depth,
+            // which everything after has to see, else with the transparent ones.
+            std::optional<SdlRenderableDraws> renderables;
+            if (has_pass_renderables(scene)) {
+                renderables.emplace(
+                    state, engine,
+                    SdlRenderablePass{scene, std::nullopt, frame_pass_target(state)});
 #if BBLITE_HAS_BILLBOARDS
-            // A billboard system draws in the slot its depth mode gives it:
-            // 100 among the opaque meshes, because a cutout system writes
-            // depth and everything after has to see it, and 200 after the
-            // scene's own stages for the transparent modes.
-            const auto draw_billboards = [&](BillboardDepthMode mode) {
-                const upstream::SceneUniforms billboard_block = write_billboard_scene_block(
-                    pass_blocks.scene(scene), scene, engine, camera, matrix, frame_view);
-                for (const BillboardPass& billboard : state.billboard_passes) {
-                    if (handle_at(engine.billboard_systems, billboard.system).depth_mode != mode) {
-                        continue;
-                    }
-                    record_billboard_pass(command, pass, engine, billboard, billboard_block);
-                    pass_drawn = true;
-                }
-            };
+                renderables->scene_block(write_billboard_scene_block(
+                    pass_blocks.scene(scene), scene, engine, camera, matrix, frame_view));
 #endif
+            }
+            const auto after_renderable = [&] {
+                pass_drawn = true;
+                bound_pipeline = nullptr;
+                state.pass_uniforms.reset();
+                scene_matrix_bound = false;
+            };
             for (const upstream::RenderStage stage : render_plan.stages) {
                 bound_pipeline = nullptr;
                 state.pass_uniforms.reset();
@@ -7290,16 +7288,10 @@ public:
                     draw_render_opaque_list(render_plan.draw_lists.opaque);
 #endif
                 }
-#if BBLITE_HAS_SPRITE_RENDERER
-                    if (has_scene_sprite_pass) {
-                        record_scene_sprite_pass(command, pass, engine, scene_sprite_pass,
-                                                 Sprite2DDepthMode::test_write, width, height);
-                        pass_drawn = true;
+                    if (renderables) {
+                        renderables->opaque(command, pass);
+                        after_renderable();
                     }
-#endif
-#if BBLITE_HAS_BILLBOARDS
-                    draw_billboards(BillboardDepthMode::cutout);
-#endif
                     break;
                 case upstream::RenderStage::transparent:
 #if BBLITE_RENDERER_VOLUMETRIC_FOG
@@ -7313,14 +7305,11 @@ public:
 #endif
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
                     {
-#if BBLITE_HAS_BILLBOARDS
-                        const auto& block = write_billboard_scene_block(
-                            pass_blocks.scene(scene), scene, engine, camera, matrix, frame_view);
-#endif
                         TransparentOrder order(camera, frame_view);
                         order.add_meshes(render_plan.draw_lists.transparent, engine);
 #if BBLITE_HAS_BILLBOARDS
-                        order.add_billboards(engine, state.billboard_passes);
+                        if (renderables)
+                            order.add_billboards(engine, renderables->billboards());
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
                         if (externals)
@@ -7330,12 +7319,8 @@ public:
                             order, render_plan.draw_lists.transparent, draw_render_list,
                             [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_HAS_BILLBOARDS
-                                record_billboard_pass(command, pass, engine,
-                                                      state.billboard_passes[index], block);
-                                pass_drawn = true;
-                                bound_pipeline = nullptr;
-                                state.pass_uniforms.reset();
-                                scene_matrix_bound = false;
+                                renderables->billboard(command, pass, index);
+                                after_renderable();
 #endif
                             },
                             draw_external);
@@ -7343,24 +7328,17 @@ public:
 #else
                     draw_render_list(render_plan.draw_lists.transparent);
 #endif
-#if BBLITE_HAS_TEXT
-                    state.text->scene.draw(state.text->borrow_pass(command, pass),
-                                           bbl::text_surface(engine));
-#endif
-#if BBLITE_HAS_SPRITE_RENDERER
-                    if (has_scene_sprite_pass) {
-                        record_scene_sprite_pass(command, pass, engine, scene_sprite_pass,
-                                                 Sprite2DDepthMode::test, width, height);
+                    if (renderables) {
+                        renderables->closing(command, pass);
+                        after_renderable();
                     }
-#endif
 #if BBLITE_HAS_SPLATS
                     // `isTransparent: true` on the pinned renderable, so
                     // a cloud belongs to this bucket. The Dawn sibling
                     // states the ordering caveat.
-                    record_splat_passes(
-                        state.device, command, pass, state.splat_pipelines,
-                        {state.frame_color_format, state.depth_format, state.sample_count},
-                        state.splats.scene(scene).bound());
+                    record_splat_passes(state.device, command, pass, state.splat_pipelines,
+                                        frame_pass_target(state),
+                                        state.splats.scene(scene).bound());
                     state.pass_uniforms.reset();
 #endif
                     break;

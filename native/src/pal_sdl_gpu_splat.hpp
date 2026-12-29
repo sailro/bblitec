@@ -29,8 +29,6 @@
 
 namespace bbl::pal {
 
-using SdlSplatTarget = SplatTarget<SDL_GPUTextureFormat, SDL_GPUSampleCount>;
-
 /** The splat module's pipeline for one target, with the registers its stages keep. */
 struct SdlSplatPipeline {
     OwnedSdlPipeline pipeline;
@@ -44,7 +42,7 @@ struct SdlSplatPipeline {
      */
     int fragment_uniform_slot = -1;
 };
-using SdlSplatPipelines = SplatPipelines<SdlSplatTarget, SdlSplatPipeline>;
+using SdlSplatPipelines = TargetPipelines<SdlPassTarget, SdlSplatPipeline>;
 
 /** One cloud's GPU state. */
 struct SplatPassResources : SplatPassState {
@@ -61,7 +59,7 @@ inline void release_splat_pass_resources(SDL_GPUDevice*, SplatPassResources&) no
 using SplatPass = OwnedGpuRecord<SplatPassResources, std::remove_pointer_t<SDL_GPUDevice*>,
                                  release_splat_pass_resources>;
 
-inline SdlSplatPipeline create_splat_pipeline(SDL_GPUDevice* device, const SdlSplatTarget& target) {
+inline SdlSplatPipeline create_splat_pipeline(SDL_GPUDevice* device, const SdlPassTarget& target) {
     SdlSplatPipeline result;
     PinnedStage vertex_stage = load_pinned_stage(device, "splat.vert", SDL_GPU_SHADERSTAGE_VERTEX);
     const PinnedStageSlots& slots = vertex_stage.slots;
@@ -240,13 +238,13 @@ inline void draw_splat_quads(SDL_GPURenderPass* render_pass, const SplatPass& pa
 /** Draws the clouds into a pass over `target` the caller began. */
 inline void record_splat_passes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
                                 SDL_GPURenderPass* render_pass, SdlSplatPipelines& pipelines,
-                                const SdlSplatTarget& target, std::span<const SplatPass> passes) {
+                                const SdlPassTarget& target, std::span<const SplatPass> passes) {
     if (passes.empty())
         return;
     if (target.depth == SDL_GPU_TEXTUREFORMAT_INVALID)
         gpu_error("a Gaussian splat cloud's render pass has no depth attachment");
     const SdlSplatPipeline& pipeline = pipelines.get(
-        target, [&](const SdlSplatTarget& key) { return create_splat_pipeline(device, key); });
+        target, [&](const SdlPassTarget& key) { return create_splat_pipeline(device, key); });
     for (const SplatPass& pass : passes) {
         if (pass.vertex_count == 0)
             continue;

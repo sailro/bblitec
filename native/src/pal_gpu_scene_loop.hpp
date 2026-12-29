@@ -1,5 +1,5 @@
 // Backend-agnostic scene frame-loop orchestration shared by `pal_dawn.cpp` and
-// `pal_sdl_gpu.cpp`: coroutine driver loop, text-surface binding, event/input
+// `pal_sdl_gpu.cpp`: coroutine driver loop, event/input
 // replay dispatch, frame-system begin/post-submit hooks, and profile draw-count
 // aggregation.
 #pragma once
@@ -7,7 +7,6 @@
 #include <bblite/features/compute_frame_graph.hpp>
 #include <bblite/features/frame_post_submit.hpp>
 #include <bblite/features/has_depth_pyramid.hpp>
-#include <bblite/features/has_text.hpp>
 #include <bblite/features/has_ui.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
 #include <bblite/features/workers.hpp>
@@ -22,9 +21,6 @@
 #endif
 #if BBLITE_FRAME_POST_SUBMIT
 #include <bblite/pal_frame_post_submit.hpp>
-#endif
-#if BBLITE_HAS_TEXT
-#include <bblite/text.hpp>
 #endif
 
 #include <cstddef>
@@ -140,21 +136,6 @@ inline void prepare_scene_draw_pipeline(
         throw std::runtime_error("Startup draw has no compiled material family.");
     }
 }
-
-#if BBLITE_HAS_TEXT
-/** Bind the scene's default text surface to a backend text renderer. */
-template <class TextRenderer>
-inline void bind_scene_text_surface(Engine& engine, Scene& scene, TextRenderer& text,
-                                    const std::string& color_format, std::uint32_t sample_count) {
-    const auto& text_surface = bbl::text_surface(engine);
-    text_surface->device = text.device;
-    text.scene.bind(scene, text_surface,
-                    TextTargetSignature{.color_format = color_format,
-                                        .depth_format = "depth24plus-stencil8",
-                                        .depth_compare = std::nullopt,
-                                        .sample_count = static_cast<double>(sample_count)});
-}
-#endif
 
 /**
  * Poll platform events with camera control dispatch, stop on offscreen exit,
