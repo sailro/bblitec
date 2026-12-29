@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { forEachAnalysisNode } from "./analysis-walk.js";
+import { sourceFileNodes } from "./analysis-walk.js";
 import { KEYED_COLLECTIONS } from "./receiver-methods.js";
 import { libraryName, programChecker } from "./symbols.js";
 import { isTypeAssertion, unwrapTypePreserving } from "./syntax.js";
@@ -63,17 +63,10 @@ function assertedOperand(
 
 /** The program's collection sites, in source order. */
 function collectionSites(program: ts.Program): readonly CollectionSite[] {
-    const sites: CollectionSite[] = [];
-    for (const source of program.getSourceFiles())
-        if (!source.isDeclarationFile)
-            forEachAnalysisNode(
-                source,
-                (node) => {
-                    if (isCollectionSite(node)) sites.push(node);
-                },
-                { types: "skip" },
-            );
-    return sites;
+    return program
+        .getSourceFiles()
+        .filter((source) => !source.isDeclarationFile)
+        .flatMap((source) => sourceFileNodes(source).filter(isCollectionSite));
 }
 
 /** A pure function of the checked program. */

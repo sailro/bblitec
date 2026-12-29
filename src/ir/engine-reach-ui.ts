@@ -5,7 +5,7 @@
 import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
 import { resolveBundledAsset } from "../compiler/assets.js";
-import type { CompileAsset } from "../compiler/types.js";
+import type { CompileAsset, Feature } from "../compiler/types.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -720,6 +720,31 @@ function reachInnerMarkup(
                         : undefined;
                 if (owner) queriedOwners.add(owner);
             });
+    // The features of the SVG tags the program's texts open, in their order.
+    let openedFeatures: ReadonlySet<Feature> | undefined;
+    const textSvgFeatures = (): ReadonlySet<Feature> => {
+        if (openedFeatures) return openedFeatures;
+        const features = new Set<Feature>();
+        const openedTags = (text: string): void => {
+            for (const [, opened] of text.matchAll(/<([a-z]+)/gi)) {
+                const tag = opened!.toLowerCase();
+                if (!svgCreationRefusal(SVG_NAMESPACE, tag))
+                    for (const feature of svgCreationFeatures(tag))
+                        features.add(feature);
+            }
+        };
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "constant" &&
+                    typeof expression.value === "string"
+                )
+                    openedTags(expression.value);
+                else if (expression.kind === "template")
+                    expression.strings.forEach(openedTags);
+            });
+        return (openedFeatures = features);
+    };
     const reachRuntimeInnerHtmlFeatures = (
         store: IrExpression & { kind: "assign" },
     ): void => {
@@ -757,23 +782,7 @@ function reachInnerMarkup(
         // The operands may hold any markup the program writes: each SVG tag
         // its texts open.
         if (flat && !parsedOperands.has(store)) return;
-        const openedTags = (text: string): void => {
-            for (const [, tag] of text.matchAll(/<([a-z]+)/gi))
-                if (!svgCreationRefusal(SVG_NAMESPACE, tag!.toLowerCase()))
-                    svgCreationFeatures(tag!.toLowerCase()).forEach((feature) =>
-                        ctx.reachFeature(feature),
-                    );
-        };
-        for (const fn of program.functions)
-            walkFunction(fn, (expression) => {
-                if (
-                    expression.kind === "constant" &&
-                    typeof expression.value === "string"
-                )
-                    openedTags(expression.value);
-                else if (expression.kind === "template")
-                    expression.strings.forEach(openedTags);
-            });
+        for (const feature of textSvgFeatures()) ctx.reachFeature(feature);
     };
     for (const store of stores)
         refusalUnit(

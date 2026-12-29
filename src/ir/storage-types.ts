@@ -804,6 +804,15 @@ export function calledFunction(value: IrExpression): IrFunction | undefined {
     return undefined;
 }
 
+/** The program function a direct call runs: the one it names, or a closure a binding nothing reassigns holds. */
+export function resolveDirectCallee(
+    call: IrExpression & { kind: "call" },
+): IrFunction | undefined {
+    if (call.callee.kind === "function") return call.callee.function;
+    if (call.callee.kind === "value") return calledFunction(call.callee.value);
+    return undefined;
+}
+
 /**
  * Whether `expr` spreads no own properties in JavaScript (`{}`, `null`,
  * `undefined`, booleans, numbers).

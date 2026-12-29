@@ -66,21 +66,20 @@ import { walkFunction } from "./walk.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import {
-    calledFunction,
     directCallback,
     dynamicArrayCallback,
     isLengthOnlyObject,
     mapEntryPairs,
     mapIteration,
 } from "./storage.js";
-import { isStaticNumberType } from "./storage-types.js";
+import { isStaticNumberType, resolveDirectCallee } from "./storage-types.js";
 import { constantOf } from "./constant-folding.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     literalValuesCpp,
     held,
     addKeyCpp,
-    isElidedNeverSetField,
+    orderedFieldNames,
     ownKeyOrder,
     containerOf,
     identifier,
@@ -410,14 +409,9 @@ export function possibleArgumentValues(
         if (!allKnown) break;
         walkFunction(caller, (expr) => {
             if (!allKnown || expr.kind !== "call") return;
-            const callee = expr.callee;
-            const target =
-                callee.kind === "function" && !callee.receiver
-                    ? callee.function
-                    : callee.kind === "value"
-                      ? calledFunction(callee.value)
-                      : undefined;
-            if (target !== fn) return;
+            const { callee } = expr;
+            if (callee.kind === "function" && callee.receiver) return;
+            if (resolveDirectCallee(expr) !== fn) return;
             calls++;
             const arg = expr.arguments[paramIndex];
             if (!arg || arg.spread) {
@@ -503,11 +497,7 @@ export function nativeValues(
     const value = this.temporary();
     const structMeta = this.nativeStruct(struct);
     const type = this.heldType(result);
-    const fields = ownKeyOrder(
-        structMeta.fields
-            .filter((field) => !isElidedNeverSetField(structMeta, field))
-            .map((field) => field.name),
-    ).map((name) => {
+    const fields = orderedFieldNames(structMeta).map((name) => {
         const field = this.nativeField(struct, name, node);
         return {
             name,
@@ -956,14 +946,7 @@ export function spelledIntrinsic(
         }
         const struct = structOf(unwrapped);
         if (struct !== undefined) {
-            const structMeta = this.nativeStruct(struct);
-            const ordered = ownKeyOrder(
-                structMeta.fields
-                    .filter(
-                        (field) => !isElidedNeverSetField(structMeta, field),
-                    )
-                    .map((field) => field.name),
-            );
+            const ordered = orderedFieldNames(this.nativeStruct(struct));
             const object = this.presentNativeOperand(
                 this.operand(keyed.value, scope),
                 node,
@@ -1024,14 +1007,7 @@ export function spelledIntrinsic(
                 this.operand(keyed.value, scope),
                 node,
             );
-            const structMeta = this.nativeStruct(struct);
-            const ordered = ownKeyOrder(
-                structMeta.fields
-                    .filter(
-                        (field) => !isElidedNeverSetField(structMeta, field),
-                    )
-                    .map((field) => field.name),
-            );
+            const ordered = orderedFieldNames(this.nativeStruct(struct));
             const obj = this.temporary();
             const entries = ordered.map((key) => {
                 const field = this.nativeField(struct, key, node);

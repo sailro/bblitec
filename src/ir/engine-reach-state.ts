@@ -384,27 +384,17 @@ function samePreparedKey(left: PreparedKey, right: PreparedKey): boolean {
 export type PreparedTextureStorage = "file" | "pixels" | "render" | "stored";
 
 /**
- * A prepared argument spelling with its comparable form and optional
- * reached features, so `PathSpellings` compares paths directly without
- * spelling C++ over a placeholder engine.
+ * A prepared argument spelling with its comparable form, so
+ * `PathSpellings` compares paths directly without spelling C++ over a
+ * placeholder engine.
  */
-export interface DescribedPreparedSpelling {
+interface DescribedPreparedSpelling {
     readonly key: PreparedKey;
-    readonly features?: readonly Feature[];
     readonly spell: (engine: string) => string;
 }
 
 /** A prepared argument spelling: a plain C++ string or a described speller. */
 export type PreparedSpellingEntry = string | DescribedPreparedSpelling;
-
-/** Constructs a described prepared argument spelling. */
-export function preparedSpelling(
-    key: PreparedKey,
-    spell: (engine: string) => string,
-    descriptor?: Omit<DescribedPreparedSpelling, "key" | "spell">,
-): DescribedPreparedSpelling {
-    return { key, ...descriptor, spell };
-}
 
 /**
  * A prepared call with its comparable form, optional reached features, and
@@ -1625,7 +1615,7 @@ export class ReachState {
     readonly pickInputs = new Map<IrExpression, Set<string>>();
     readonly keyedStores: Map<IrExpression, readonly KeyedStore[]>;
     /** The plugin stores whose fold took a value for a read (`folded-read`), each at its fold's index. */
-    readonly checkedFolds: IrExpression[] = [];
+    readonly checkedFolds = new Map<IrExpression, number>();
     /** Whether a live pure-2D binding draws from the seeded JS generator. */
     jsRandomReached: boolean;
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */

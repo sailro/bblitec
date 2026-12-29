@@ -39,6 +39,7 @@ import {
     foldLibraryCall,
     foldTemplate,
     foldUnary,
+    isGenerationScalar,
     knownMethodCall,
 } from "./fold.js";
 import { frozenArgument } from "./model.js";
@@ -353,9 +354,7 @@ export function toGenerationValue(
     if (
         value === null ||
         value === undefined ||
-        typeof value === "string" ||
-        typeof value === "number" ||
-        typeof value === "boolean" ||
+        isGenerationScalar(value) ||
         typeof value === "bigint"
     )
         return value;
@@ -617,7 +616,7 @@ function withClosedLiteral<T extends GenerationValue>(
                 // `isChangedLiteral`).
                 const shape = valueOnly ? returnedLast(fn) : undefined;
                 if (shape) return follow(shape.returned);
-                const result = evalPureCallee(fn.body, bound, {
+                const result = evalPureCallee(fn.body, {
                     onReturn: (value) =>
                         value ? follow(value) : UNKNOWN_AT_GENERATION,
                     evalTest: (test) => closedEvalTest(test, checker),
@@ -957,9 +956,8 @@ export function closedGenerationValue(
     ) {
         const folded = foldLibraryCall(
             read.callee.name,
-            read.arguments.map((argument) =>
-                closedGenerationValue(argument.value, checker),
-            ),
+            read.arguments.map((argument) => argument.value),
+            (value) => closedGenerationValue(value, checker),
             true,
         );
         if (folded !== UNKNOWN_AT_GENERATION) return folded;
@@ -994,12 +992,7 @@ export function closedGenerationValue(
                 Array.isArray(list) &&
                 typeof sep === "string" &&
                 read.arguments.length <= 1 &&
-                list.every(
-                    (item) =>
-                        typeof item === "string" ||
-                        typeof item === "number" ||
-                        typeof item === "boolean",
-                )
+                list.every(isGenerationScalar)
             )
                 return list.map(String).join(sep);
         }
@@ -1490,7 +1483,7 @@ function returnedPropertyExpression(
         );
         if (!boundVals) return undefined;
         const res = withPathValues(boundVals, () =>
-            evalPureCallee(fn.body, boundVals, {
+            evalPureCallee(fn.body, {
                 onReturn: (value) => {
                     const fieldExpr = value
                         ? returnedPropertyExpression(
@@ -1595,11 +1588,7 @@ function liftedTemplateStage(
     for (let i = 0; i < read.values.length; i++) {
         const part = read.values[i]!;
         const known = closedGenerationValue(part, checker);
-        if (
-            typeof known === "string" ||
-            typeof known === "number" ||
-            typeof known === "boolean"
-        ) {
+        if (isGenerationScalar(known)) {
             const text = String(known);
             if (allKnown) out += text + (read.strings[i + 1] ?? "");
             nextValues.push({
@@ -1787,11 +1776,7 @@ export function liftedTemplateStageVariants(
     ): readonly StagePiece[] | undefined => {
         if (depth > 16) return undefined;
         const known = closedGenerationValue(expr, checker);
-        if (
-            typeof known === "string" ||
-            typeof known === "number" ||
-            typeof known === "boolean"
-        )
+        if (isGenerationScalar(known))
             return [{ guards: [], text: String(known), values: [] }];
         const read = unview(expr);
         if (read.kind === "property" && !read.optional) {
@@ -2394,11 +2379,7 @@ export function liftedBuilderVariants(
         const known = withPathValues(constSubs, () =>
             closedGenerationValue(expr, checker),
         );
-        if (
-            typeof known === "string" ||
-            typeof known === "number" ||
-            typeof known === "boolean"
-        )
+        if (isGenerationScalar(known))
             return [{ guards: [], parts: [String(known)] }];
 
         const at = unview(expr);
@@ -2669,9 +2650,7 @@ export function liftedBuilderVariants(
         if (known !== UNKNOWN_AT_GENERATION) {
             constSubs.set(stmt.local, known);
             if (
-                typeof known === "string" ||
-                typeof known === "number" ||
-                typeof known === "boolean" ||
+                isGenerationScalar(known) ||
                 known === null ||
                 known === undefined
             ) {

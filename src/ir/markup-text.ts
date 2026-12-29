@@ -11,7 +11,7 @@ import {
     type IrFunction,
     type IrLocal,
 } from "./model.js";
-import { calledFunction } from "./storage-types.js";
+import { resolveDirectCallee } from "./storage-types.js";
 import { returnedValues } from "./walk.js";
 
 /** The library methods whose text holds no markup its receiver and arguments do not. */
@@ -97,12 +97,7 @@ export function markupFree(
             }
             case "call": {
                 const { callee } = read;
-                const called =
-                    callee.kind === "function"
-                        ? callee.function
-                        : callee.kind === "value"
-                          ? calledFunction(callee.value)
-                          : undefined;
+                const called = resolveDirectCallee(read);
                 if (called) return within(called, returnedValues(called));
                 if (callee.kind !== "intrinsic") return false;
                 const passed = read.arguments.every(

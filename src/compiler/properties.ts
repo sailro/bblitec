@@ -1452,23 +1452,21 @@ function buildPropertyRules(): readonly PropertyRule[] {
         },
         // MediaStream and MediaStreamTrack (`bblite/pal_media_stream.hpp`).
         ...MEDIA_STREAM_PROPERTIES.map(
-            ([property, value, native, impure]): PropertyRead => ({
+            ([property, value, native]): PropertyRead => ({
                 owner: "media-stream",
                 property,
                 value,
                 helper: `bbl::pal::media_stream_${native}`,
                 feature: "platform:media-stream",
-                ...(impure ? {} : {}),
             }),
         ),
         ...MEDIA_STREAM_TRACK_PROPERTIES.map(
-            ([property, value, native, impure]): PropertyRead => ({
+            ([property, value, native]): PropertyRead => ({
                 owner: "media-stream-track",
                 property,
                 value,
                 helper: `bbl::pal::media_stream_track_${native}`,
                 feature: "platform:media-stream",
-                ...(impure ? {} : {}),
             }),
         ),
 

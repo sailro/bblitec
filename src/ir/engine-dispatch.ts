@@ -11,6 +11,7 @@ import type {
     SsaoRecordField,
 } from "../compiler/intrinsics/ssao-options.js";
 import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
+import type { Feature } from "../compiler/types.js";
 import type { UiAuthoredMarkupNode } from "../compiler/ui-authored-markup.js";
 import type {
     UiMarkupElement,
@@ -19,6 +20,45 @@ import type {
 import { sanitizeCppIdentifier } from "../cpp-literals.js";
 import type { RunTimePluginMember } from "./material-plugins.js";
 import type { IrExpression, IrFunction } from "./model.js";
+
+/** A member read answered by the runtime function `helper`, reaching `features`. */
+const shaderRead = (helper: string, ...features: readonly Feature[]) => ({
+    helper,
+    features,
+});
+const declarationRead = (helper: string) =>
+    shaderRead(helper, "material:shader-declaration-lists");
+const slotMapRead = (helper: string) =>
+    shaderRead(
+        helper,
+        "material:shader-declaration-lists",
+        "material:shader-slot-maps",
+    );
+
+/**
+ * A ShaderMaterial's own members, by the runtime function answering each off
+ * its record (`undefined` for a material of another family).
+ */
+export const SHADER_MATERIAL_READS: ReadonlyMap<
+    string,
+    ReturnType<typeof shaderRead>
+> = new Map([
+    ["uniformDecls", declarationRead("shader_uniform_decls_value")],
+    [
+        "storageBufferDecls",
+        declarationRead("shader_storage_buffer_decls_value"),
+    ],
+    ["samplerDecls", declarationRead("shader_sampler_decls_value")],
+    ["attributes", declarationRead("shader_attributes_value")],
+    ["vertexSource", declarationRead("shader_vertex_source_value")],
+    ["fragmentSource", declarationRead("shader_fragment_source_value")],
+    ["_uniformValues", slotMapRead("shader_uniform_slots_value")],
+    ["_textureSlots", slotMapRead("shader_texture_slots_value")],
+    ["_storageBufferSlots", slotMapRead("shader_storage_buffer_slots_value")],
+    ["_uniformVersion", shaderRead("shader_uniform_version_value")],
+    ["_resourceVersion", shaderRead("shader_resource_version_value")],
+    ["_uboVersion", shaderRead("material_ubo_version_value")],
+]);
 
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
 export type StoreSpelling =

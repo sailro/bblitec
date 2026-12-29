@@ -46,7 +46,6 @@ import {
 import { absentAt } from "./storage-absences.js";
 
 export {
-    calledFunction,
     constantIndex,
     directCallback,
     dynamicArrayCallback,

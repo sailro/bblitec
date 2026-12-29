@@ -320,12 +320,7 @@ export function hasOwnEffect(
             !isPlainRead?.(value)) ||
         value.kind === "super-property" ||
         (value.kind === "element" &&
-            !(
-                value.index.kind === "constant" &&
-                (typeof value.index.value === "number" ||
-                    typeof value.index.value === "string") &&
-                !reads.has(String(value.index.value))
-            ) &&
+            keyMayRunAccessor(value.index, reads) &&
             !isPlainRead?.(value))
     );
 }

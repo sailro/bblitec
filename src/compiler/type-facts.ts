@@ -222,6 +222,20 @@ export function isTypeReference(type: ts.Type): type is ts.TypeReference {
     );
 }
 
+/** Whether a type, or each member of a union, is an array or a tuple, told by its symbol and flags alone. */
+export function isArrayOrTupleType(type: ts.Type): boolean {
+    const isArray = (each: ts.Type): boolean =>
+        each.symbol?.name === "Array" ||
+        each.symbol?.name === "ReadonlyArray" ||
+        ((each.flags & ts.TypeFlags.Object) !== 0 &&
+            ((each as ts.ObjectType).objectFlags & ts.ObjectFlags.Tuple) !== 0);
+    return unionMembers(type).every(
+        (member) =>
+            isArray(member) ||
+            (isTypeReference(member) && isArray(member.target)),
+    );
+}
+
 /** Whether a type is declared by a library: a declaration file declares its symbol. */
 function libraryDeclaredType(type: ts.Type): boolean {
     return (type.getSymbol()?.declarations ?? []).some(

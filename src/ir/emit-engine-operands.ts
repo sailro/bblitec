@@ -8,7 +8,9 @@ import {
     admitsUndefined,
     presentMembers,
     absentOf,
+    isArrayOrTupleType,
 } from "../compiler/type-facts.js";
+import { isGenerationScalar } from "./fold.js";
 import {
     GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
@@ -93,7 +95,6 @@ import {
 } from "../compiler/properties.js";
 import type { EngineProgram, ProgramEmitter } from "./emit-cpp.js";
 import {
-    isArrayOrTupleType,
     isSceneNodeBridge,
     held,
     siteLiteral,
@@ -438,19 +439,16 @@ export function engineOperand(
     // a bag parameter passes it directly to a dynamic runtime helper.
     const conditional = conditionalOptionLiteral(object);
     if (conditional) {
-        const arm = (literal: OptionLiteral, root: boolean): EngineOperand =>
-            "fields" in literal
+        const arm = (literal: OptionLiteral, root: boolean): EngineOperand => ({
+            get cpp(): string {
+                return root
+                    ? spell()
+                    : refuse(expression.node, CONDITIONAL_OPTIONS.plainValues);
+            },
+            expression,
+            ...(root ? { boxed } : {}),
+            ...("fields" in literal
                 ? {
-                      get cpp(): string {
-                          return root
-                              ? spell()
-                              : refuse(
-                                    expression.node,
-                                    CONDITIONAL_OPTIONS.plainValues,
-                                );
-                      },
-                      expression,
-                      ...(root ? { boxed } : {}),
                       record: {
                           names: [...literal.fields.keys()],
                           field: (name: string) => {
@@ -468,16 +466,6 @@ export function engineOperand(
                       },
                   }
                 : {
-                      get cpp(): string {
-                          return root
-                              ? spell()
-                              : refuse(
-                                    expression.node,
-                                    CONDITIONAL_OPTIONS.plainValues,
-                                );
-                      },
-                      expression,
-                      ...(root ? { boxed } : {}),
                       arms: {
                           condition: this.engineOperand(
                               literal.condition,
@@ -486,7 +474,8 @@ export function engineOperand(
                           then: arm(literal.then, false),
                           otherwise: arm(literal.otherwise, false),
                       },
-                  };
+                  }),
+        });
         return arm(conditional, true);
     }
     const fields = objectFields(object);
@@ -524,7 +513,12 @@ export function engineOperand(
             field: (name: string) => {
                 const operand = (value: IrExpression): EngineOperand =>
                     this.engineOperand(value, scope, bindings, bindEffects);
-                for (const member of [...object.members].reverse()) {
+                for (
+                    let index = object.members.length - 1;
+                    index >= 0;
+                    index--
+                ) {
+                    const member = object.members[index]!;
                     if (member.kind === "field") {
                         if (object.layout.fields[member.field]!.name === name)
                             return operand(member.value);
@@ -987,15 +981,14 @@ export function engineOperand(
                 const spelled = spelledValue();
                 const structId = structOf(this.unwrapNativeHeld(spelled.held));
                 if (structId !== undefined) {
-                    const struct = this.nativeStruct(structId);
                     const present = this.presentNative(
                         spelled,
                         expression.node,
                     );
                     const record = this.temporary();
                     const property = (name: string): SpelledField => {
-                        const own = this.structField(structId, name);
-                        if (!own || isElidedNeverSetField(struct, own.field))
+                        const own = this.heldField(structId, name);
+                        if (!own)
                             return {
                                 cpp: UNDEFINED_VALUE_CPP,
                                 orAbsent: (_p, absent) => absent,
@@ -1117,11 +1110,9 @@ export function engineOperand(
                               spelledValue(),
                               expression.node,
                           );
-                          const record = structOf(spelled.held);
-                          if (
-                              record !== undefined &&
-                              this.nativeStruct(record).length === count
-                          ) {
+                          const bindTuple = (
+                              sizeOf: (tuple: string) => string,
+                          ): string => {
                               const tuple = this.temporary();
                               bindings.push({
                                   expression,
@@ -1132,15 +1123,19 @@ export function engineOperand(
                                           spelled.cpp,
                                           { isConst: true },
                                       ),
-                                      ...(check
-                                          ? [
-                                                check(
-                                                    `static_cast<std::size_t>(${count})`,
-                                                ),
-                                            ]
-                                          : []),
+                                      ...(check ? [check(sizeOf(tuple))] : []),
                                   ],
                               });
+                              return tuple;
+                          };
+                          const record = structOf(spelled.held);
+                          if (
+                              record !== undefined &&
+                              this.nativeStruct(record).length === count
+                          ) {
+                              const tuple = bindTuple(
+                                  () => `static_cast<std::size_t>(${count})`,
+                              );
                               return Array.from(
                                   { length: count },
                                   (_, index) => {
@@ -1159,21 +1154,9 @@ export function engineOperand(
                               );
                           }
                           if (elementsOf(spelled.held) === "number") {
-                              const tuple = this.temporary();
-                              bindings.push({
-                                  expression,
-                                  statements: [
-                                      this.evaluatedOnce(
-                                          this.heldType(spelled.held),
-                                          tuple,
-                                          spelled.cpp,
-                                          { isConst: true },
-                                      ),
-                                      ...(check
-                                          ? [check(`${tuple}.size()`)]
-                                          : []),
-                                  ],
-                              });
+                              const tuple = bindTuple(
+                                  (bound) => `${bound}.size()`,
+                              );
                               return Array.from(
                                   { length: count },
                                   (_, index) =>
@@ -1181,21 +1164,9 @@ export function engineOperand(
                               );
                           }
                           if (spelled.held !== "value") return undefined;
-                          const tuple = this.temporary();
-                          bindings.push({
-                              expression,
-                              statements: [
-                                  this.evaluatedOnce(
-                                      "bbl::ir::Value",
-                                      tuple,
-                                      spelled.cpp,
-                                      { isConst: true },
-                                  ),
-                                  ...(check
-                                      ? [check(`bbl::ir::tuple_size(${tuple})`)]
-                                      : []),
-                              ],
-                          });
+                          const tuple = bindTuple(
+                              (bound) => `bbl::ir::tuple_size(${bound})`,
+                          );
                           return Array.from(
                               { length: count },
                               (_, index) =>
@@ -2140,11 +2111,7 @@ export function engineHandleStore(
     // A value generation knows (`msg.style.opacity = "0"` an arrow
     // returns): stored, then yielded, in either order alike.
     const known = generationValue(expression.value);
-    if (
-        typeof known === "string" ||
-        typeof known === "number" ||
-        typeof known === "boolean"
-    ) {
+    if (isGenerationScalar(known)) {
         const write = this.engineStore(expression, scope);
         const result = this.spell(expression.value, scope);
         if (write)

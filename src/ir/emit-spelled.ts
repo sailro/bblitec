@@ -77,28 +77,6 @@ export const unboxedTypes: ReadonlyMap<Held, string> = new Map([
     ["bigint", "bbl::js::BigInt"],
 ]);
 
-export function isArrayOrTupleType(type: ts.Type): boolean {
-    const check = (t: ts.Type): boolean => {
-        if (t.symbol?.name === "Array" || t.symbol?.name === "ReadonlyArray")
-            return true;
-        if ((t.flags & ts.TypeFlags.Object) !== 0) {
-            const obj = t as ts.ObjectType;
-            if ((obj.objectFlags & ts.ObjectFlags.Tuple) !== 0) return true;
-            if ((obj.objectFlags & ts.ObjectFlags.Reference) !== 0) {
-                const target = (obj as ts.TypeReference).target;
-                if (
-                    (target.objectFlags & ts.ObjectFlags.Tuple) !== 0 ||
-                    target.symbol?.name === "Array" ||
-                    target.symbol?.name === "ReadonlyArray"
-                )
-                    return true;
-            }
-        }
-        return false;
-    };
-    return type.isUnion() ? type.types.every(check) : check(type);
-}
-
 /** Root local, receiver chain, and key for a direct non-optional property chain rooted at a local. */
 export function directSelectorReadInfo(site: {
     readonly object: IrExpression;
@@ -274,6 +252,15 @@ export function ownKeyOrder(names: readonly string[]): string[] {
             .sort((a, b) => keyIndex(a)! - keyIndex(b)!),
         ...names.filter((key) => keyIndex(key) === undefined),
     ];
+}
+
+/** The fields of a native struct that have a member slot, as JavaScript orders its keys. */
+export function orderedFieldNames(struct: IrNativeStruct): string[] {
+    return ownKeyOrder(
+        struct.fields
+            .filter((field) => !isElidedNeverSetField(struct, field))
+            .map((field) => field.name),
+    );
 }
 
 /** Whether a value is a native container: an array, a map, a set, a dictionary, a typed array, whose copies share its storage. */

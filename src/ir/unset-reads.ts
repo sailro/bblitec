@@ -3,14 +3,10 @@ import { bindingReferences } from "../compiler/binding-references.js";
 import { declaredSymbol, valueSymbolOf } from "../compiler/symbols.js";
 import {
     bindingNameIdentifiers,
+    isDeclaredInside,
     unwrapExpression,
     writeSites,
 } from "../compiler/syntax.js";
-
-/** Whether `node` stands in `around`. */
-function isWithin(node: ts.Node, around: ts.Node): boolean {
-    return !!ts.findAncestor(node, (at) => at === around);
-}
 
 /** Whether a `break` or a `continue` in `node` may leave it. */
 function jumpsOut(node: ts.Node): boolean {
@@ -92,7 +88,8 @@ export class UnsetReads {
             const { parent } = at as { parent?: ts.Node };
             if (!parent) break;
             // The variable's own function: each call has another.
-            if (ts.isFunctionLike(at) && isWithin(binding, at)) return false;
+            if (ts.isFunctionLike(at) && isDeclaredInside(binding, at))
+                return false;
             if (ts.isFunctionDeclaration(at)) {
                 // Bound from its scope's start: its calls tell.
                 if (seen.has(at)) return true;

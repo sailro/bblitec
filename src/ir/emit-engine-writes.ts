@@ -1146,7 +1146,7 @@ export function emitEngineWrite(
     if (object.handle === "mesh" && name === "renderOnTop") {
         return `${recordAt(`${engine()}.meshes`, object.cpp)}.render_on_top = ${recordBoolean(value, name, node)};`;
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record"))
+    if (object.handle === "task" && FRAME_TASK_METHODS.has(name))
         return FRAME_TASK_METHODS.storeCpp(
             engine(),
             object.cpp,

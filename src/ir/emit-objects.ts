@@ -48,7 +48,7 @@ import {
     hasKeyCpp,
     nativeFieldName,
     isElidedNeverSetField,
-    ownKeyOrder,
+    orderedFieldNames,
     type Spelled,
     type StructField,
     type Scope,
@@ -201,14 +201,8 @@ export function dynamicObjectSpread(
             )
                 return define(cpp, kind, node);
             const tmp = this.temporary();
-            const ordered = ownKeyOrder(
-                structMeta.fields
-                    .filter(
-                        (field) =>
-                            !isElidedNeverSetField(structMeta, field) &&
-                            !leavesOut(member, field.name),
-                    )
-                    .map((field) => field.name),
+            const ordered = orderedFieldNames(structMeta).filter(
+                (name) => !leavesOut(member, name),
             );
             const defines = ordered.map((fieldName) => {
                 const { field } = this.structField(structId, fieldName)!;

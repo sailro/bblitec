@@ -28,6 +28,7 @@ import {
     type CompiledShaderStorageBuffer,
 } from "../compiler/types.js";
 import { shaderVariantsOf } from "../compiler/values/model.js";
+import { isGenerationScalar } from "./fold.js";
 import {
     isShaderSystemMatrix,
     lowerWgslShaderProgram,
@@ -261,11 +262,7 @@ function resolvePossibleScalars(
 ): Array<number | string | boolean> | undefined {
     const v = unview(expr);
     const known = closedGenerationValue(v, state.checker);
-    if (
-        typeof known === "number" ||
-        typeof known === "string" ||
-        typeof known === "boolean"
-    ) {
+    if (isGenerationScalar(known)) {
         return [known];
     }
     if (depth <= 0) return undefined;

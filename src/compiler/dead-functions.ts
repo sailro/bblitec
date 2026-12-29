@@ -1,7 +1,7 @@
 // Which of a program's functions never run: a binding only they assign keeps
 // its initializer.
 import ts from "typescript";
-import { forEachAnalysisNode } from "./analysis-walk.js";
+import { sourceFileNodes } from "./analysis-walk.js";
 import { bindingRebinds } from "./binding-rebinds.js";
 import {
     calledDeclaration,
@@ -18,24 +18,19 @@ import {
     variableKind,
 } from "./syntax.js";
 
-interface CallGraph {
-    /** Functions some call reaches, by name or through the typed member holding them. */
-    readonly called: ReadonlySet<ts.Node>;
-    /** Functions some code reads as a value, so calls may reach them unseen. */
-    readonly escaped: ReadonlySet<ts.Node>;
-}
-
-const callGraphs = new WeakMap<ts.TypeChecker, CallGraph>();
+const runningFunctions = new WeakMap<ts.TypeChecker, ReadonlySet<ts.Node>>();
 
 /** A named function no code calls or reads: it never runs, so it binds nothing. */
-function neverRuns(graph: CallGraph, owner: ts.SignatureDeclaration): boolean {
+function neverRuns(
+    running: ReadonlySet<ts.Node>,
+    owner: ts.SignatureDeclaration,
+): boolean {
     return (
         (ts.isFunctionDeclaration(owner) ||
             ((ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) &&
                 ts.isVariableDeclaration(owner.parent) &&
                 owner.parent.initializer === owner)) &&
-        !graph.called.has(owner) &&
-        !graph.escaped.has(owner)
+        !running.has(owner)
     );
 }
 
@@ -122,15 +117,19 @@ function calledMembers(
     ];
 }
 
-function callGraph(
+/**
+ * The functions that may run: those some call reaches, by name or through
+ * the typed member holding them, and those some code reads as a value, so
+ * calls may reach them unseen.
+ */
+function functionsThatRun(
     checker: ts.TypeChecker,
     sourceFiles: readonly ts.SourceFile[],
-): CallGraph {
-    const cached = callGraphs.get(checker);
+): ReadonlySet<ts.Node> {
+    const cached = runningFunctions.get(checker);
     if (cached) return cached;
 
-    const called = new Set<ts.Node>();
-    const escaped = new Set<ts.Node>();
+    const running = new Set<ts.Node>();
     const held: { readonly slot: ts.Node; readonly fn: ts.Node }[] = [];
     const members = new Set<ts.Node>();
     const functionNamed = (name: ts.Identifier) => {
@@ -138,37 +137,30 @@ function callGraph(
         return declaration && functionOfDeclaration(declaration);
     };
     for (const source of sourceFiles)
-        forEachAnalysisNode(
-            source,
-            (node) => {
-                if (ts.isIdentifier(node) && !directFunctionUse(node)) {
-                    const fn = functionNamed(node);
-                    const slots = fn && functionSlots(checker, node);
-                    if (slots)
-                        for (const slot of slots) held.push({ slot, fn });
-                    else if (fn) escaped.add(fn);
-                }
-                if (!ts.isCallExpression(node)) return;
-                const fn = calledFunction(checker, node);
-                if (fn) called.add(fn);
-                else
-                    for (const member of calledMembers(checker, node))
-                        members.add(member);
-                // A call through a rebindable binding typed by a function
-                // type resolves to that type: the function it held runs
-                // unseen.
-                const callee = unwrapExpression(node.expression);
-                const named = ts.isIdentifier(callee)
-                    ? functionNamed(callee)
-                    : undefined;
-                if (named && named !== fn) escaped.add(named);
-            },
-            { types: "skip" },
-        );
-    for (const { slot, fn } of held) if (members.has(slot)) called.add(fn);
-    const graph: CallGraph = { called, escaped };
-    callGraphs.set(checker, graph);
-    return graph;
+        for (const node of sourceFileNodes(source)) {
+            if (ts.isIdentifier(node) && !directFunctionUse(node)) {
+                const fn = functionNamed(node);
+                const slots = fn && functionSlots(checker, node);
+                if (slots) for (const slot of slots) held.push({ slot, fn });
+                else if (fn) running.add(fn);
+            }
+            if (!ts.isCallExpression(node)) continue;
+            const fn = calledFunction(checker, node);
+            if (fn) running.add(fn);
+            else
+                for (const member of calledMembers(checker, node))
+                    members.add(member);
+            // A call through a rebindable binding typed by a function type
+            // resolves to that type: the function it held runs unseen.
+            const callee = unwrapExpression(node.expression);
+            const named = ts.isIdentifier(callee)
+                ? functionNamed(callee)
+                : undefined;
+            if (named) running.add(named);
+        }
+    for (const { slot, fn } of held) if (members.has(slot)) running.add(fn);
+    runningFunctions.set(checker, running);
+    return running;
 }
 
 /**
@@ -188,9 +180,9 @@ export function writtenOnlyInDeadFunctions(
         const owner = ts.findAncestor(write.node.parent, ts.isFunctionLike);
         return owner ? [owner] : [];
     });
-    // The program's call graph is asked only of writes that all sit in
+    // The program's calls are asked only of writes that all sit in
     // functions.
     if (owners.length === 0 || owners.length !== writes.length) return false;
-    const graph = callGraph(checker, sourceFiles);
-    return owners.every((owner) => neverRuns(graph, owner));
+    const running = functionsThatRun(checker, sourceFiles);
+    return owners.every((owner) => neverRuns(running, owner));
 }
