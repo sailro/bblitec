@@ -321,11 +321,12 @@ test("verifyStatus returns the wobble-exempt cells with their newest values inst
                 }),
             );
         }
-        const { problems, exempt } = verifyStatus({
+        const options = {
             statusPath,
             parityRoot,
             canvasRoot: join(root, "canvas"),
-        });
+        };
+        const { problems, exempt } = verifyStatus(options);
         // Scene 126 wobbles on both backends: its four cells are reported, not compared.
         assert.equal(exempt.length, 4);
         assert.match(
@@ -342,6 +343,12 @@ test("verifyStatus returns the wobble-exempt cells with their newest values inst
             `${statusPath}:1 scene2 Dawn foreground: published pixel-perfect, measured 0.000`,
             `${statusPath}:2 scene3 Dawn foreground: published 0.000, measured 0.001`,
         ]);
+        assert.deepEqual(verifyStatus({ ...options, sceneId: "scene3" }), {
+            problems: [
+                `${statusPath}:2 scene3 Dawn foreground: published 0.000, measured 0.001`,
+            ],
+            exempt: [],
+        });
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
