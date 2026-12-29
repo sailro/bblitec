@@ -700,7 +700,7 @@ export function lowerMeshGeometryUpdates(context: LoweringContext): string {
                 before =
                     "    auto retained = std::make_shared<MeshCpuStreams>();\n    std::optional<std::array<double, 3>> minimum, maximum;\n    [[maybe_unused]] std::string index_format;\n";
                 after =
-                    "\n    pal::retain_mesh_geometry_snapshot(engine, mesh, std::move(retained), minimum, maximum);";
+                    "\n    pal::retain_mesh_geometry_snapshot(engine, mesh, std::move(retained), minimum, maximum);\n    handle_at(engine.meshes, mesh).retains_u32_gpu_indices = true;";
             } else if (
                 ["updateMeshGeometry", "updateMeshGeometryCapacity"].includes(
                     name,

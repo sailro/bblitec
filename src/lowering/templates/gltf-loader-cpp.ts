@@ -593,7 +593,8 @@ ${
             record.morph_targets_attached = meta.has_morph;
             if (meta.gltf_extras_json) record.gltf_extras_json = std::move(*meta.gltf_extras_json);
             record.authored_sign = -1;
-            record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
+            record.gltf_cpu_colors_retained = captures_mesh_recovery(engine);
+            record.retains_u32_gpu_indices = record.gltf_cpu_colors_retained && meta.u32_indices;
 ${containerProfiles ? "            store_next_mesh_with_profile(engine, mesh_profile + static_cast<std::uint32_t>(gltf_mesh_counter));\n" : ""}            const MeshHandle mesh_handle =
                 store_mesh_record(engine, std::move(record));
             if (instance_matrices) {
@@ -1297,6 +1298,7 @@ struct PreparedGltfMeshMeta {
     bool deformed_geometry = false;
     bool has_skin = false;
     bool has_morph = false;
+    bool u32_indices = false;
     std::size_t skin_index = std::numeric_limits<std::size_t>::max();
     std::size_t material_index = 0;
     bool visible = true;
@@ -1367,6 +1369,7 @@ PreparedGltfMeshMeta prepare_planned_mesh_meta(
             throw std::runtime_error("glTF skeleton storage disagrees with its joint bindings.");
     }
     const GltfPrimitiveStreams streams = gltf_primitive_streams(accessors, planned, planned_geometry);
+    meta.u32_indices = gltf_u32_indices(streams);
     if (planned_morph) {
         const auto& initial_weights = accessors.at(unsigned_value(required(*planned_morph, "weights")));
         meta.morph_default_weights.resize(initial_weights.count);

@@ -801,12 +801,12 @@ export function meshRenderOrderStoreCpp(
 }
 
 /**
- * `node.name = name` on a mesh or a splat cloud (`collection`), held as
+ * `node.name = name` on a mesh, a splat cloud or a light (`collection`), held as
  * `owner` in the engine `engine`: its record's name, as a statement.
  */
 export function recordNameStoreCpp(
     engine: string,
-    collection: "meshes" | "splat_meshes",
+    collection: "meshes" | "splat_meshes" | "lights",
     owner: string,
     name: string,
 ): string {

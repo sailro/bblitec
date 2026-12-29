@@ -5338,6 +5338,10 @@ test("builds a ground from a height map, lit by rect area lights parented to a p
         /bbl::create_ground_from_height_map\(.*bbl::GroundOptions\{10(?:\.0)?, 10(?:\.0)?, 8u, .*\}, 0\.0, 2(?:\.0)?, /,
     );
     assert.match(cpp, /bbl::create_rect_area_light\(/);
+    assert.match(
+        cpp,
+        /\(l\d+_engine\.lights, l\d+_light\)\.name = std::string\("panel light"\);/,
+    );
     assert.match(cpp, /bbl::set_light_parent\(/);
     assert.match(cpp, /bbl::enable_rect_area_lights\(/);
     assert.match(cpp, /bbl::set_pbr_gamma_albedo\(/);

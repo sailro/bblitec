@@ -36,6 +36,7 @@ interface MaterialDefinition {
     normalTexture?: TextureDefinition;
     bumpTexture?: TextureDefinition;
     renderTarget?: boolean;
+    extras?: JsonValue;
 }
 interface GeometryDefinition {
     positions: number[];
@@ -64,9 +65,12 @@ interface SceneDefinition {
         thinInstances?: number;
         loadedHierarchy?: boolean;
         providerParent?: boolean;
+        /** `_cpuGpuIndices`: updated geometry, or a mesh made while recovery captures. */
+        gpuIndices?: boolean;
     })[];
     lights?: {
         kind: "hemispheric" | "directional" | "point" | "spot";
+        name?: string;
         position?: number[];
         direction?: number[];
         angle?: number;
@@ -251,6 +255,14 @@ async function pinnedExport(
             { srgb: from.srgb ?? false },
         );
     const materials = (definition.materials ?? []).map((from) => {
+        const made = pinnedMaterial(from);
+        if (from.extras !== undefined)
+            Object.assign(made, {
+                metadata: { gltf: { extras: from.extras } },
+            });
+        return made;
+    });
+    function pinnedMaterial(from: MaterialDefinition) {
         if (from.standard) {
             const material = lite.createStandardMaterial();
             material.name = from.name ?? "";
@@ -283,7 +295,7 @@ async function pinnedExport(
         if (from.unlit)
             lite.setPbrUnlit(material, triple(from.unlit, [1, 1, 1]));
         return material;
-    });
+    }
     const meshes = (definition.meshes ?? []).map((from) => {
         const { geometry } = from;
         const lane = (values: number[] | undefined) =>
@@ -314,6 +326,9 @@ async function pinnedExport(
                 ? {}
                 : { _topology: from.topology }),
             ...(from.skinned ? { skeleton: {} } : {}),
+            ...(from.gpuIndices
+                ? { _cpuGpuIndices: new Uint32Array(geometry.indices) }
+                : {}),
             ...(from.thinInstances === undefined
                 ? {}
                 : { thinInstances: { count: from.thinInstances } }),
@@ -338,6 +353,7 @@ async function pinnedExport(
                           from.exponent ?? 1,
                           intensity,
                       );
+        if (from.name !== undefined) light.name = from.name;
         if (from.diffuse)
             Object.assign(light, { diffuse: triple(from.diffuse, [1, 1, 1]) });
         if (from.range !== undefined)
@@ -524,9 +540,15 @@ const scenes: Record<string, SceneDefinition> = {
                 metallicFactor: 0.25,
                 roughnessFactor: 0.5,
                 emissive: [2, 1, 0],
+                extras: { tag: "bright", nested: [1, null, true] },
             },
             { name: "flat", unlit: [0.5, 1, 1], alpha: 0.5 },
-            { name: "mirror", standard: true, specularPower: 0 },
+            {
+                name: "mirror",
+                standard: true,
+                specularPower: 0,
+                extras: "polished",
+            },
             { name: "black", emissive: [0, 0, 0], metallicFactor: 2 },
         ],
         meshes: [
@@ -540,11 +562,16 @@ const scenes: Record<string, SceneDefinition> = {
                 scaling: [2, 1, 1],
             },
             { name: "c", geometry: triangle, material: 2 },
-            { name: "d", geometry: triangle, material: 3 },
+            { name: "d", geometry: triangle, material: 3, gpuIndices: true },
         ],
         lights: [
             { kind: "hemispheric", direction: [0, 1, 0] },
-            { kind: "directional", direction: [0, -1, 1], intensity: 2 },
+            {
+                kind: "directional",
+                name: "sun",
+                direction: [0, -1, 1],
+                intensity: 2,
+            },
             {
                 kind: "point",
                 position: [1, 2, 3],
@@ -598,8 +625,13 @@ const scenes: Record<string, SceneDefinition> = {
             { name: "leaning", geometry: triangle, parent: 2 },
         ],
         lights: [
-            { kind: "directional", direction: [0, 0, -1], parent: 3 },
-            { kind: "point", position: [0, 1, 2], parent: 0 },
+            {
+                kind: "directional",
+                name: "held",
+                direction: [0, 0, -1],
+                parent: 3,
+            },
+            { kind: "point", name: "bulb", position: [0, 1, 2], parent: 0 },
             { kind: "spot", direction: [1, 0, 0], parent: 0 },
         ],
     },

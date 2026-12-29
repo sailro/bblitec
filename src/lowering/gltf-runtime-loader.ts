@@ -484,8 +484,8 @@ AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes)
         ModelGeometry geometry = decode_gltf_primitive(buffer, container, tables.views, streams, "triangle-list");
         geometry.owned_packed_geometry = true;
         geometry.cpu_uv2s = streams.texcoords1 != nullptr;
-        geometry.cpu_tangents = geometry.has_tangents && engine.device_recovery != nullptr;
-        geometry.cpu_colors = geometry.has_vertex_colors && engine.device_recovery != nullptr;
+        geometry.cpu_tangents = geometry.has_tangents && captures_mesh_recovery(engine);
+        geometry.cpu_colors = geometry.has_vertex_colors && captures_mesh_recovery(engine);
         if (!geometry.vertices.empty()) {
             const auto bounds = gltf_compute_aabb(GltfPositionsView{&geometry.vertices});
             const auto corner = [&](std::size_t end) {
@@ -505,7 +505,8 @@ AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes)
         record.has_bounds = true;
         record.material = materials.of(primitive);
         record.authored_sign = -1;
-        record.gltf_cpu_colors_retained = engine.device_recovery != nullptr;
+        record.gltf_cpu_colors_retained = captures_mesh_recovery(engine);
+        record.retains_u32_gpu_indices = record.gltf_cpu_colors_retained && gltf_u32_indices(streams);
         record.runtime_attribute_features = true;
         // gltf-feature-primitive.ts winds a primitive under a positive world
         // determinant the other way; the authored mark is that one with the

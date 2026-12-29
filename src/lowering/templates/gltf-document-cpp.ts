@@ -538,6 +538,11 @@ struct GltfPrimitiveStreams {
     const AccessorInfo* indices = nullptr;
 };
 
+/** Whether the pin uploads the primitive's indices as a Uint32Array. */
+bool gltf_u32_indices(const GltfPrimitiveStreams& streams) {
+    return streams.indices ? streams.indices->component_type == 5125 : streams.positions->count > 0xffff;
+}
+
 /**
  * The CPU geometry of \`streams\` in its source winding: the vertex, morph-target
  * and index streams, validated. An absent stream keeps the zeros the pin uploads

@@ -724,10 +724,6 @@ export function emitEngineWrite(
                 "scene.camera",
             ),
         );
-    // A light's name, which no read names: evaluated and kept
-    // nowhere.
-    if (object.handle === "light" && name === ENGINE_MEMBER_DISPATCH.name)
-        return `static_cast<void>(${value.cpp});`;
     // A glTF group's mask, which generation folded (`storeSpellings`).
     if (
         object.handle === "animation-group" &&
@@ -831,14 +827,19 @@ export function emitEngineWrite(
             return `bbl::ir::set_mesh_parent_value(${engine()}, ${object.cpp}, ${value.boxed()});`;
         return refuse(node, PARENT_STORE.refusal(object.handle));
     }
-    // A mesh's or a splat cloud's name, its record's.
-    if (
-        (object.handle === "mesh" || object.handle === "splat-mesh") &&
-        name === ENGINE_MEMBER_DISPATCH.name
-    )
+    // A mesh's, a splat cloud's or a light's name, its record's.
+    const named =
+        object.handle === "mesh"
+            ? "meshes"
+            : object.handle === "splat-mesh"
+              ? "splat_meshes"
+              : object.handle === "light"
+                ? "lights"
+                : undefined;
+    if (named && name === ENGINE_MEMBER_DISPATCH.name)
         return recordNameStoreCpp(
             engine(),
-            object.handle === "mesh" ? "meshes" : "splat_meshes",
+            named,
             object.cpp,
             value.text?.() ??
                 refuse(node, "A name not held as a string is not spelled yet."),

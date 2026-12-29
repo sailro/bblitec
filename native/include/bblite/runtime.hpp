@@ -4027,6 +4027,8 @@ struct MeshRecord {
     int authored_sign = 1;
     /** Whether CPU vertex colors were retained across a glTF load (via device recovery). */
     bool gltf_cpu_colors_retained = false;
+    /** `_cpuGpuIndices` is a Uint32Array: an export keeps the index width. */
+    bool retains_u32_gpu_indices = false;
 };
 
 /**
@@ -4296,6 +4298,8 @@ struct MaterialRecord {
     std::shared_ptr<LocalCubemapRecord> local_environment;
     /** Material.name, copied from the authored asset when one exists. */
     std::string name;
+    /** `metadata.gltf.extras` as JSON text: a glTF material's own `extras`. */
+    std::optional<std::string> gltf_extras_json;
     Color3 diffuse_color{};
     Color4 base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
     // Public source arrays are distinct from the packed float render fields.
@@ -4730,6 +4734,8 @@ inline std::string_view material_family_name(const MaterialRecord& record) {
 }
 
 struct LightRecord {
+    /** `Light.name`: empty until the program names the light. */
+    std::string name;
     LightKind kind = LightKind::directional;
     double parameter_version = 0.0;
     /**
@@ -7409,6 +7415,14 @@ struct Engine::DeviceRecoveryState {
     bool resources_ready = false;
     bool disposed = false;
 };
+
+/** `_deviceLostRecovery._meshCaptureRefs`: a scene registration retains each new mesh's CPU streams. */
+[[nodiscard]] inline bool captures_mesh_recovery(const Engine& engine) {
+    return engine.device_recovery &&
+           std::ranges::any_of(engine.device_recovery->registrations, [](const auto& registration) {
+               return registration->kind == "scene";
+           });
+}
 
 /**
  * The identity a backend publishes for a texture the device-recovery

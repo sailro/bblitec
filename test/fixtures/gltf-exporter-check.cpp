@@ -81,6 +81,8 @@ bbl::MaterialHandle material(bbl::Engine& engine, const json& from) {
     bbl::MaterialRecord& record = engine.materials.at(handle.value);
     record.name = read(from, "name", std::string{});
     record.alpha = read(from, "alpha", 1.0f);
+    if (from.contains("extras"))
+        record.gltf_extras_json = from.at("extras").dump();
     if (from.contains("baseColorTexture"))
         record.base_color_texture = texture(from.at("baseColorTexture"));
     if (read(from, "renderTarget", false))
@@ -133,6 +135,7 @@ bbl::LightHandle light(bbl::Engine& engine, const json& from) {
         handle = bbl::create_spot_light(engine, position, direction, read(from, "angle", 1.0),
                                         read(from, "exponent", 1.0f), intensity);
     bbl::LightRecord& record = engine.lights.at(handle.value);
+    record.name = read(from, "name", std::string{});
     if (from.contains("diffuse")) {
         const auto color = from.at("diffuse").get<std::array<double, 3>>();
         record.diffuse_color = {color[0], color[1], color[2]};
@@ -186,6 +189,7 @@ std::vector<std::uint8_t> export_scene(const json& from) {
         if (read(definition, "providerParent", false))
             mesh.provider_world = [] { return std::array<float, 16>{}; };
         mesh.skeleton_attached = read(definition, "skinned", false);
+        mesh.retains_u32_gpu_indices = read(definition, "gpuIndices", false);
         engine.meshes.push_back(std::move(mesh));
         scene.meshes.push_back(handle);
     }

@@ -40,6 +40,8 @@ nlohmann::json describe(const bbl::Engine& engine, const bbl::AssetRecord& asset
             {"emissive",
              {material.emissive_factor.r, material.emissive_factor.g, material.emissive_factor.b}},
             {"unlit", material.unlit},
+            {"extras", nlohmann::json::parse(material.gltf_extras_json.value_or("null"))},
+            {"retainsU32Indices", mesh.retains_u32_gpu_indices},
         });
     }
     return {{"meshes", meshes}, {"nodes", asset.nodes.size()}};
@@ -55,6 +57,11 @@ int main(int argc, char** argv) {
         nlohmann::json line;
         try {
             bbl::Engine engine;
+            // The pin's recovery capture, which keeps each mesh's GPU indices.
+            auto registration = std::make_shared<bbl::DeviceRecoveryRegistration>();
+            registration->kind = "scene";
+            engine.device_recovery = std::make_shared<bbl::Engine::DeviceRecoveryState>();
+            engine.device_recovery->registrations.push_back(std::move(registration));
             const bbl::AssetHandle asset = bbl::load_gltf_bytes(engine, bytes);
             line = describe(engine, engine.assets.at(asset.value));
         } catch (const std::exception& error) {

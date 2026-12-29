@@ -28,6 +28,8 @@ interface LoadedMesh {
     occlusionStrength: number;
     emissive: number[];
     unlit: boolean;
+    extras: unknown;
+    retainsU32Indices: boolean;
 }
 type Loaded =
     { meshes: LoadedMesh[]; nodes: number } | { error: string; meshes?: never };
@@ -61,6 +63,7 @@ function triangle(): { document: JsonObject; binary: Buffer } {
         Buffer.from(new Uint16Array([0, 1, 2, 0]).buffer),
         Buffer.from(new Float32Array(deltas).buffer),
         Buffer.concat([pixel, Buffer.alloc(4 - (pixel.length % 4))]),
+        Buffer.from(new Uint32Array([0, 1, 2]).buffer),
     ];
     let offset = 0;
     const bufferViews = parts.map((part, index) => {
@@ -118,6 +121,12 @@ function triangle(): { document: JsonObject; binary: Buffer } {
                     type: "SCALAR",
                 },
                 { bufferView: 4, ...vec3 },
+                {
+                    bufferView: 6,
+                    componentType: 5125,
+                    count: 3,
+                    type: "SCALAR",
+                },
             ],
             bufferViews,
             buffers: [{ byteLength: offset }],
@@ -291,6 +300,32 @@ test(
         assert.deepEqual(
             materials.map(({ unlit }) => unlit),
             [false, false, false, false, false, true],
+        );
+    },
+);
+
+test(
+    "a GLB loaded from bytes keeps its materials' extras and its indices' width",
+    { skip: !tools },
+    () => {
+        const extras = { tag: "wall", ids: [1, null] };
+        const loaded = load("retained", [
+            (document) => document,
+            (document) => ({
+                ...primitive(document, { indices: 5 }),
+                materials: [{ extras }],
+            }),
+        ]).map(({ meshes }) => meshes![0]!);
+        assert.deepEqual(
+            loaded.map(({ indices, extras: kept, retainsU32Indices }) => ({
+                indices,
+                kept,
+                retainsU32Indices,
+            })),
+            [
+                { indices: [0, 1, 2], kept: null, retainsU32Indices: false },
+                { indices: [0, 1, 2], kept: extras, retainsU32Indices: true },
+            ],
         );
     },
 );
