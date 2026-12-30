@@ -210,7 +210,7 @@ import {
     executedModule,
     isRuntimeGltfSource,
     knownFieldsBut,
-    makesOwnLights,
+    ownContainersHoldLights,
     makesOwnMeshes,
     recordField,
     pinnedEnumArgument,
@@ -3961,7 +3961,7 @@ export function operation(
                             scene.value,
                             light.value,
                         );
-                else if (makesOwnLights(state))
+                else if (ownContainersHoldLights(state))
                     state.sceneManifest.addDynamicSceneLight();
                 return undefined;
             }
@@ -4009,7 +4009,7 @@ export function operation(
                             scene.value,
                             light.value,
                         );
-                else if (makesOwnLights(state))
+                else if (ownContainersHoldLights(state))
                     state.sceneManifest.addDynamicSceneLight();
                 return undefined;
             }

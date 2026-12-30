@@ -49,6 +49,7 @@ import type {
     VolumetricFogDepthMapping,
     VolumetricFogMediumTermManifest,
 } from "../compiler/types.js";
+import { unionMembers } from "../compiler/type-facts.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
@@ -84,6 +85,7 @@ import type { BakedReadbacks } from "./canvas-readbacks.js";
 import { definesAccessors } from "./effects.js";
 import {
     ENGINE_MEMBER_DISPATCH,
+    isSceneNodeHandle,
     STORE_SPELLING_KIND,
     type StoreSpelling,
 } from "./engine-dispatch.js";
@@ -103,6 +105,7 @@ import {
     loopIterable,
     numberLanes,
     objectFields,
+    ownContainers,
     programRoots,
     reachedFunctions,
     rewriteBlocks,
@@ -1802,8 +1805,8 @@ export class ReachState {
     promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
-    /** Whether the program makes lights of its own (`makesOwnLights`). */
-    ownLights: boolean | undefined;
+    /** Whether a container the program makes may hold a light (`ownContainersHoldLights`). */
+    containerLights: boolean | undefined;
     /** Whether the program loads containers (`loadsContainers`). */
     loadedContainers: boolean | undefined;
     /**
@@ -2263,7 +2266,7 @@ export class ReachState {
         this.awaited = undefined;
         this.promised = undefined;
         this.ownMeshes = undefined;
-        this.ownLights = undefined;
+        this.containerLights = undefined;
         this.loadedContainers = undefined;
         this.depth = undefined;
         this.pools = undefined;
@@ -2677,12 +2680,38 @@ export function makesOwnMeshes(state: ReachState): boolean {
     ));
 }
 
-/** Whether the program makes lights of its own. */
-export function makesOwnLights(state: ReachState): boolean {
-    return (state.ownLights ??= callsOperation(
-        state,
-        ({ lightKind }) => lightKind !== undefined,
-    ));
+/**
+ * Whether a container the program makes (`ownContainers`) may hold a light:
+ * the program makes lights of its own, and a container's entities are not
+ * all nodes its literal lists, or change.
+ */
+export function ownContainersHoldLights(state: ReachState): boolean {
+    return (state.containerLights ??=
+        callsOperation(state, ({ lightKind }) => lightKind !== undefined) &&
+        (!unchangedField(state.program, "entities") ||
+            ownContainers(state.program).some(
+                (container) => !listsNodes(container),
+            )));
+}
+
+/** Whether a container is a literal listing its entities, none of them a light. */
+function listsNodes(container: IrExpression): boolean {
+    const literal = unview(container);
+    if (literal.kind !== "object") return false;
+    const entities = literal.layout.fields.findIndex(
+        ({ name }) => name === "entities",
+    );
+    const list = literal.fields[entities] && unview(literal.fields[entities]);
+    return (
+        list?.kind === "array" &&
+        list.elements.every(
+            ({ value, spread }) =>
+                !spread &&
+                unionMembers(value.type).every((member) =>
+                    isSceneNodeHandle(engineHandleKind(member)),
+                ),
+        )
+    );
 }
 
 /** Whether the program loads containers. */

@@ -9185,7 +9185,7 @@ test("places a container the run chooses, a clone's or a loaded one, in a loop o
                 nodes: [{ name, children: [1] }, { name: "child" }],
             }),
         );
-    const { cpp } = compileIrSource(
+    const { cpp, manifest } = compileIrSource(
         `import { addToScene, cloneTransformNode, createArcRotateCamera, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createSceneContext, getContainerMeshes, loadGltf, registerScene, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
 import type { AssetContainer, EngineContext, Mesh, SceneContext, TransformNode } from "babylon-lite";
 interface PlacementAsset { readonly container: AssetContainer; readonly root: TransformNode; placed: boolean }
@@ -9252,6 +9252,8 @@ main().catch(console.error);
     );
     assert.match(cpp, /\.receives_shadows = true;/);
     assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+    // A clone is no light: the scene's own stays the only one.
+    assert.equal(manifest.dynamicSceneLights, false);
 });
 
 test("unrolls a map over a literal list into per-element loads of an async helper, each URL a module-relative helper's, an element read handing out a record no store writes", (t) => {
@@ -21881,6 +21883,7 @@ ${engineProgram(
             "removeFromScene",
             "type AssetContainer",
             "type Mesh",
+            "type PointLight",
             "type SceneContext",
         ],
     },
@@ -21974,6 +21977,30 @@ test("a place that may hold a container the program makes holds its object", () 
         assert.match(cpp, /asset_container_meshes\([^;]*bbl::ir::Container\(/);
         assert.doesNotMatch(cpp, /unbox\w*<bbl::AssetHandle>/);
     }
+});
+
+test("a container the program makes gives a scene lights the run knows where it may hold one", () => {
+    for (const [held, own, dynamic] of [
+        ["Mesh", "{ entities: [first] }", false],
+        ["Mesh | PointLight", "{ entities: [first, lamp] }", true],
+        ["Mesh | PointLight", "{ entities: listed }", true],
+        [
+            "Mesh | PointLight",
+            "{ entities: [first] as (Mesh | PointLight)[] }",
+            true,
+        ],
+    ] as const)
+        assert.equal(
+            containerProgram(
+                "function put(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); }",
+                `const lamp = createPointLight([0, 1, 0], 1); addToScene(scene, lamp);
+    const listed: (${held})[] = [first];
+    canvas.addEventListener("click", () => { const own = ${own}; ${dynamic ? "own.entities.push(lamp); " : ""}put(scene, own); });
+    console.log(listed.length);`,
+            ).manifest.dynamicSceneLights,
+            dynamic,
+            own,
+        );
 });
 
 test("a container the program makes joins and leaves a scene wherever the run does it", () => {
