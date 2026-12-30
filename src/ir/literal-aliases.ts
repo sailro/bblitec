@@ -545,6 +545,9 @@ export function literalAliases(
         constructors.set(cls, held);
         const instance = instanceOf(cls);
         flow(instance, flows.content(object, RESULT));
+        // A constructor may answer another object than its own, `super()` too.
+        for (let each: IrClass | undefined = cls; each; each = each.base)
+            if (each.construct) flow(ofCall(each.construct, RESULT), instance);
         flows.store(held, PROTOTYPE, instance);
         const construct = constructorOf(cls);
         const runs = construct && functionObject(construct);

@@ -204,6 +204,8 @@ changes("what a jump leaves by", {
 });
 
 changes("a construction", {
+    "what a constructor answers": `${DEFS} class Box { of: Held = { N: 1 }; constructor() { return { of: defs }; } } new Box().of.N = 8;`,
+    "what a base's constructor answers": `${DEFS} class Base { of: Held = { N: 1 }; constructor() { return { of: defs }; } } class Box extends Base { constructor() { super(); this.of.N = 8; } } new Box();`,
     "a field's initializer": `class Box { n = (defs.N = 8); } ${DEFS} console.log(new Box().n);`,
     "a field holding it": `${DEFS} class Box { of = defs; } new Box().of.N = 8;`,
     "a base's constructor": `class Base { constructor(of: Held) { of.N = 8; } } class Box extends Base {} ${DEFS} new Box(defs);`,
