@@ -24,6 +24,7 @@ import ts from "typescript";
 import { CONTAINER_METHOD_FACTS } from "../compiler/library-call-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import {
+    closedPropertyNames,
     finiteScalarValues,
     nullability,
     recordObjectType,
@@ -4125,21 +4126,7 @@ function closedObjectKeys(
         }
         return [...new Set(keys)];
     }
-    const nonNull = checker.getNonNullableType(at.type);
-    if (
-        (nonNull.flags & ts.TypeFlags.Object) !== 0 &&
-        !checker.isArrayType(nonNull) &&
-        !checker.isTupleType(nonNull) &&
-        checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) ===
-            undefined &&
-        checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number) ===
-            undefined &&
-        checker.getSignaturesOfType(nonNull, ts.SignatureKind.Call).length === 0
-    ) {
-        const props = checker.getPropertiesOfType(nonNull);
-        if (props.length > 0) return props.map((p) => p.name);
-    }
-    return undefined;
+    return closedPropertyNames(checker, at.type);
 }
 
 /** Recursively merges two bound-local maps without dropping sibling fields of partial records. */

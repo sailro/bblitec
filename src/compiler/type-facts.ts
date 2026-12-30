@@ -368,6 +368,40 @@ export function tellsNothing(checker: ts.TypeChecker, type: ts.Type): boolean {
 }
 
 /**
+ * The names of the properties a type says its objects have, where it says
+ * every one: none of its members but null and undefined tells nothing of its
+ * objects, is a list or a function, or is indexed. Undefined for another.
+ */
+export function closedPropertyNames(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly string[] | undefined {
+    const members = unionMembers(checker.getNonNullableType(type));
+    const closed = members.every(
+        (member) =>
+            (member.flags &
+                (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !==
+                0 &&
+            !checker.isArrayLikeType(member) &&
+            (checker.getPropertiesOfType(member).length > 0 ||
+                // The `{}` an expression makes, beside what others give.
+                member
+                    .getSymbol()
+                    ?.declarations?.every(ts.isObjectLiteralExpression) ===
+                    true) &&
+            checker.getSignaturesOfType(member, ts.SignatureKind.Call)
+                .length === 0 &&
+            checker.getIndexInfosOfType(member).length === 0,
+    );
+    const names = new Set(
+        members.flatMap((member) =>
+            checker.getPropertiesOfType(member).map(({ name }) => name),
+        ),
+    );
+    return closed && names.size > 0 ? [...names] : undefined;
+}
+
+/**
  * Whether a type leaves open what objects it has: it tells nothing of them,
  * or is a record or a list of such (`Record<string, unknown>`, `any[][]`).
  */
