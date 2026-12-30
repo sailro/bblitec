@@ -84,6 +84,37 @@ test("a call whose evaluation changes something is not folded into its value", (
     );
 });
 
+test("a member of the record a helper returns is written through any type the record is held as", () => {
+    const program = (written: string, read = "tools"): string =>
+        compileIrSource(
+            engineProgram(`    interface Tools { held: boolean; radius: number; }
+    interface EditTools { held: boolean; }
+    function createTools(radius: number): Tools { return { held: false, radius }; }
+    const shared: Tools = { held: false, radius: 2 };
+    function sharedTools(): Tools { return shared; }
+    const edit = ({ edited }: { edited: EditTools }): (() => void) => () => { ${written} };
+    const tools = createTools(Number(JSON.parse("3")));
+    const press = edit({ edited: tools });
+    edit({ edited: shared })();
+    const say = (): void => { if (${read}.held) console.log("held", ${read}.radius); };
+    say();
+    press();
+    say();`),
+            { fileName: "returned-record.ts" },
+        ).cpp;
+    // Nothing writes it: the branch never runs.
+    assert.doesNotMatch(program('console.log("pressed");'), /"held"/);
+    for (const written of [
+        "edited.held = true;",
+        "Object.assign(edited, { held: true });",
+        'const names = ["held"]; for (const name of names) (edited as unknown as Record<string, unknown>)[name] = true;',
+    ]) {
+        assert.match(program(written), /if \([^\n]*\bf0_held\)/, written);
+        // The helper gives a record it does not make.
+        assert.match(program(written, "sharedTools()"), /"held"/, written);
+    }
+});
+
 /** The value a program declaring `helpers`, then running `inner`, composes into a shader's `mark`, or each the run chooses among. */
 function shaderMark(
     helpers: string,
