@@ -140,6 +140,8 @@ template <> struct CloneCodec<ir::Value> {
                 }
                 throw pal::DataCloneError("A weak collection cannot be structured-cloned.");
             }
+            if (ir::is_arguments(object))
+                throw pal::DataCloneError("#<Object> could not be cloned.");
             const auto [id, fresh] = writer.remember(&object);
             if (!fresh)
                 return id;

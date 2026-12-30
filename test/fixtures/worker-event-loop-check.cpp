@@ -178,6 +178,58 @@ void fixed_animation_clock() {
     loop.close();
 }
 
+void idle_callbacks_between_frames() {
+    // Each busy frame outlasts the display's interval, its next tick queued before it ends.
+    bbl::pal::AnimationFrameSource display;
+    EventLoop loop;
+    display.subscribe(loop.inbox());
+    const auto drain = [&] {
+        while (loop.poll()) {
+        }
+    };
+    bool busy = true;
+    int frames = 0;
+    std::optional<int> due_frame, timed_out_frame, idle_frame;
+    const auto start = EventLoop::Clock::now();
+    std::function<void(double)> frame = [&](double) {
+        ++frames;
+        if (!due_frame && EventLoop::Clock::now() - start >= 60ms)
+            due_frame = frames;
+        loop.request_animation_frame(frame);
+        if (busy) {
+            std::this_thread::sleep_for(20ms);
+            busy = frames < 10;
+            if (busy)
+                display.tick(EventLoop::Clock::now());
+        }
+    };
+    loop.post([&] {
+        loop.request_animation_frame(frame);
+        loop.request_idle_callback(
+            [&](const bbl::pal::IdleDeadline& deadline) {
+                require(deadline.did_timeout && deadline.time_remaining() == 0,
+                        "A timed-out idle callback has no time left");
+                require(EventLoop::Clock::now() - start >= 60ms, "An idle timeout came early");
+                timed_out_frame = frames;
+            },
+            60);
+        loop.request_idle_callback(
+            [&](const bbl::pal::IdleDeadline& deadline) {
+                require(!deadline.did_timeout, "An idle callback runs in the time a frame leaves");
+                require(!busy, "An idle callback ran between frames that leave no time");
+                idle_frame = frames;
+            },
+            0);
+        display.tick(EventLoop::Clock::now());
+    });
+    drain();
+    require(frames == 10, "The busy frames did not follow each other");
+    require(timed_out_frame && due_frame && *timed_out_frame <= *due_frame,
+            "An idle timeout waited past the frame that was running at its deadline");
+    require(idle_frame == 10, "An idle callback waited past the first frame that leaves time");
+    loop.close();
+}
+
 void held_fixed_animation_clock() {
     // An engine's capture clock holds at zero through its setup frames, starts
     // with its first rendered frame, and every frame ends with the rendering update.
@@ -831,6 +883,7 @@ int main(int argc, char** argv) {
         ordering_and_cancellation();
         display_animation_frames();
         fixed_animation_clock();
+        idle_callbacks_between_frames();
         held_fixed_animation_clock();
         animation_receipt_next_batch();
         animation_receipt_cancellation();

@@ -1,6 +1,6 @@
 /** Object literals of the IR: their layouts, their members and what they read. */
 import type ts from "typescript";
-import { fieldNameOf, unview } from "./model.js";
+import { fieldNameOf, isSymbolKey, unview } from "./model.js";
 import type {
     IrExpression,
     IrField,
@@ -26,10 +26,21 @@ export function addLiteralLayout(
     return layout;
 }
 
-/** The properties a type names, in the checker's order, as layout fields. */
+/** The properties a type names that are fields, in the checker's order: one keyed by a symbol is none, but `Symbol.iterator`'s. */
+export function typeProperties(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): { readonly name: string; readonly property: ts.Symbol }[] {
+    return checker.getPropertiesOfType(type).flatMap((property) => {
+        const name = fieldNameOf(property.name);
+        return isSymbolKey(name) ? [] : [{ name, property }];
+    });
+}
+
+/** `typeProperties` as layout fields. */
 export function typeFields(checker: ts.TypeChecker, type: ts.Type): IrField[] {
-    return checker.getPropertiesOfType(type).map((property) => ({
-        name: fieldNameOf(property.name),
+    return typeProperties(checker, type).map(({ name, property }) => ({
+        name,
         type: checker.getTypeOfSymbol(property),
     }));
 }

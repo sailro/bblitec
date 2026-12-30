@@ -93,7 +93,11 @@ function loweredSourceFile(file: ts.SourceFile): boolean {
     );
 }
 import { addLiteralLayout, typeFields } from "./literals.js";
-import { windowInterfaceTypeof } from "../compiler/dom-targets.js";
+import {
+    isWindowOnly,
+    windowInterfaceTypeof,
+} from "../compiler/dom-targets.js";
+import { ARGUMENTS_OBJECT } from "./synthetic-intrinsics.js";
 import { memo } from "./memo.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import {
@@ -124,6 +128,7 @@ import {
     libraryGlobal,
     libraryName,
     libraryStaticMember,
+    type LibraryStaticMember,
     forwardedCallShape,
     isLibraryStatic,
     namedMember,
@@ -228,8 +233,13 @@ export function lowerProgram(
     hostUi?: NativeHostUi,
     startup: readonly ts.SourceFile[] = [],
     loader?: PageLoaderProgram,
+    worker = false,
 ): IrProgram {
-    return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
+    return new Frontend(program, checker, hostUi, worker).lower(
+        entry,
+        startup,
+        loader,
+    );
 }
 
 type FunctionLike =
@@ -422,6 +432,8 @@ class Frontend {
         private readonly program: ts.Program,
         private readonly checker: ts.TypeChecker,
         private readonly hostUi: NativeHostUi | undefined,
+        /** The program is a dedicated worker's module. */
+        private readonly worker: boolean,
     ) {}
 
     public lower(
@@ -3510,7 +3522,7 @@ class Frontend {
             if (
                 ts.isIdentifier(operand) &&
                 (this.absentGlobal(operand) ||
-                    ABSENT_LIBRARY_GLOBALS.has(
+                    this.absentLibrary(
                         libraryGlobal(this.checker, operand) ?? "",
                     ))
             )
@@ -3673,8 +3685,36 @@ class Frontend {
     /** A WebGPU interface native represents, which the program's `@webgpu/types` declare. */
     private webGpuInterface(node: ts.Identifier): boolean {
         return (
-            windowInterfaceTypeof(node.text, undefined) === "function" &&
+            windowInterfaceTypeof(node.text, false) === "function" &&
             declaredIn(valueSymbolOf(this.checker, node), "webgpu")
+        );
+    }
+
+    /** A library global the program's realm does not have. */
+    private absentLibrary(name: string): boolean {
+        return (
+            ABSENT_LIBRARY_GLOBALS.has(name) ||
+            (this.worker && isWindowOnly(name))
+        );
+    }
+
+    /** Whether the default library declares a global `name`. */
+    private namesLibraryGlobal(name: string): boolean {
+        return declaredInDefaultLibrary(
+            this.checker.resolveName(
+                name,
+                undefined,
+                ts.SymbolFlags.Value,
+                false,
+            ),
+        );
+    }
+
+    /** Whether `member` is the global object's, naming a global its realm does not have. */
+    private absentMember(member: LibraryStaticMember): boolean {
+        return (
+            GLOBAL_OBJECT_NAMES.has(member.owner) &&
+            this.absentLibrary(member.name)
         );
     }
 
@@ -3724,7 +3764,7 @@ class Frontend {
                     "a library binding that is no global",
                     node.text,
                 );
-            if (ABSENT_LIBRARY_GLOBALS.has(name))
+            if (this.absentLibrary(name))
                 return this.at(node, { kind: "unbound", name });
             return this.at(node, this.globalRead(node, name));
         }
@@ -3883,7 +3923,7 @@ class Frontend {
     }
 
     /**
-     * `arguments`: one array of what the call passed, made before the body
+     * `arguments`: one array-like object of what the call passed, made before the body
      * runs, an arrow function's that of the function around it. Only a rest
      * parameter tells the values past the declared parameters, and no
      * parameter a call may leave out.
@@ -3919,8 +3959,14 @@ class Frontend {
                 kind: "declare",
                 local,
                 initializer: this.at(node, {
-                    kind: "array",
-                    elements: parameters.map(({ local: passed, rest }) => ({
+                    kind: "call",
+                    callee: {
+                        kind: "intrinsic",
+                        name: ARGUMENTS_OBJECT,
+                        optional: false,
+                    },
+                    optional: false,
+                    arguments: parameters.map(({ local: passed, rest }) => ({
                         value: this.at(
                             node,
                             { kind: "local", local: passed },
@@ -4159,7 +4205,9 @@ class Frontend {
     /** The member an access names: none by a symbol the program makes, whose key only the run time knows. */
     private namedMember(node: ts.Node): NamedMember | undefined {
         const member = namedMember(this.checker, node);
-        return member && isProgramSymbolKey(member.name) ? undefined : member;
+        return member && !isProgramSymbolKey(member.name)
+            ? { ...member, name: fieldNameOf(member.name) }
+            : undefined;
     }
 
     private access(
@@ -4268,6 +4316,8 @@ class Frontend {
         const number = numberConstant(node, globals);
         if (number !== undefined) return this.constant(node, number);
         const library = libraryStaticMember(this.checker, node);
+        if (library && this.absentMember(library))
+            return this.constant(node, undefined);
         // A member of the global object no library declares (one a type of
         // the program names, a value a browser page injects) is the global
         // object's own property.
@@ -4278,12 +4328,10 @@ class Frontend {
             !declaredInDefaultLibrary(
                 accessedPropertySymbol(this.checker, node),
             );
-        if (library && !expando && !ABSENT_LIBRARY_GLOBALS.has(library.owner)) {
+        if (library && !expando && !this.absentLibrary(library.owner)) {
             // A member of the global object is the global it names.
             const name = globals(node) ?? `${library.owner}.${library.name}`;
-            return ABSENT_LIBRARY_GLOBALS.has(name)
-                ? this.constant(node, undefined)
-                : this.at(node, { kind: "global", name });
+            return this.at(node, { kind: "global", name });
         }
         // A forwarded Window supports its listener interface and identity, not
         // dynamic reads of unrepresented browser services.
@@ -4428,15 +4476,19 @@ class Frontend {
             });
         }
         const key = unwrapExpression(node.left);
-        if (
-            text === "in" &&
-            ts.isStringLiteralLike(key) &&
-            ABSENT_LIBRARY_GLOBALS.has(key.text) &&
-            GLOBAL_OBJECT_NAMES.has(
-                libraryGlobal(this.checker, node.right) ?? "",
+        if (text === "in" && ts.isStringLiteralLike(key)) {
+            const holder = libraryGlobal(this.checker, node.right) ?? "";
+            if (this.absentLibrary(key.text) && GLOBAL_OBJECT_NAMES.has(holder))
+                return this.constant(node, false);
+            // A member the global has (`windowInterfaceTypeof`), as `typeof` answers it.
+            const type = windowInterfaceTypeof(key.text, false);
+            if (
+                (holder === "window" || holder === "self") &&
+                type &&
+                type !== "undefined"
             )
-        )
-            return this.constant(node, false);
+                return this.constant(node, true);
+        }
         // `#x in o`: a brand check, not a property key.
         if (text === "in" && ts.isPrivateIdentifier(node.left))
             return this.at(node, {
@@ -4648,6 +4700,8 @@ class Frontend {
             this.namespaceImport(callee.expression)
         )
             return this.callee(call, callee.name);
+        const absent = this.absentCallee(callee);
+        if (absent) return { callee: absent, optional };
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
             const engine = symbol && pinnedApiName(symbol);
@@ -4722,10 +4776,14 @@ class Frontend {
                 callee: {
                     kind: "intrinsic",
                     // A member of the global object (`window.setTimeout`)
-                    // is the global it names (`libraryGlobal`).
+                    // is the global it names (`libraryGlobal`), also where a
+                    // type of the program declares it.
                     name:
                         libraryGlobal(this.checker, callee) ??
-                        `${statics.owner}.${statics.name}`,
+                        (isTopLevelWindow(statics.owner) &&
+                        this.namesLibraryGlobal(statics.name)
+                            ? statics.name
+                            : `${statics.owner}.${statics.name}`),
                     optional: false,
                 },
                 optional: false,
@@ -4850,6 +4908,35 @@ class Frontend {
         };
     }
 
+    /**
+     * The callee of a call that names a global its realm does not have
+     * (`absentLibrary`), itself or as the receiver: its read throws, but for
+     * a member of the global object, which is undefined.
+     */
+    private absentCallee(callee: ts.Expression): IrCallee | undefined {
+        const absent = (node: ts.Expression): boolean => {
+            const member = libraryStaticMember(this.checker, node);
+            return (
+                this.absentLibrary(libraryGlobal(this.checker, node) ?? "") ||
+                (member !== undefined && this.absentMember(member))
+            );
+        };
+        if (absent(callee))
+            return { kind: "value", value: this.expression(callee) };
+        if (!isMemberAccess(callee) || !absent(callee.expression))
+            return undefined;
+        const receiver = this.expression(callee.expression);
+        const member = this.namedMember(callee);
+        return receiver.kind === "unbound" || !member
+            ? { kind: "value", value: receiver }
+            : {
+                  kind: "method",
+                  receiver,
+                  name: member.name,
+                  optional: callee.questionDotToken !== undefined,
+              };
+    }
+
     /** `super.m` called in an instance member: its class's base's `m`, on `this`. */
     private superMethod(callee: MemberAccess): IrCallee {
         const { owner, name } = this.superMember(callee);
@@ -4890,7 +4977,8 @@ class Frontend {
     /**
      * The parameters of the constructor `super(...)` runs: a program base's
      * (its own constructor, lowered before its derived classes'), or a
-     * library base's longest construct signature's.
+     * library base's longest construct signature's, each of any type: the
+     * library converts what it is given itself.
      */
     private baseParameters(
         irClass: IrClass,
@@ -4928,7 +5016,7 @@ class Frontend {
             const declared = parameter.valueDeclaration;
             return {
                 name: parameter.name,
-                type: this.checker.getTypeOfSymbol(parameter),
+                type: this.checker.getAnyType(),
                 rest:
                     declared !== undefined &&
                     ts.isParameter(declared) &&
@@ -5022,7 +5110,7 @@ class Frontend {
                 ? libraryStaticMember(this.checker, target)
                 : undefined;
         const library = global ?? (member && `${member.owner}.${member.name}`);
-        if (library !== undefined && !ABSENT_LIBRARY_GLOBALS.has(library))
+        if (library !== undefined && !this.absentLibrary(library))
             return this.at(node, {
                 kind: "new-intrinsic",
                 name: library,

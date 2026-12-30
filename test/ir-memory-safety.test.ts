@@ -21,6 +21,7 @@ test("IR memory safety fixture covers realm isolation, weak collections, weak en
         "/DBBLITE_WORKERS=1",
         "/DBBLITE_OFFSCREEN_SURFACES=1",
         "/DBBLITE_SCENE_NODE_TRANSFORMS=0",
+        "/DBBLITE_WEB_OBJECTS=1",
     ]);
 });
 

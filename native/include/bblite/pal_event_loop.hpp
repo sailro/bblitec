@@ -74,6 +74,36 @@ enum class CompletionLane : std::uint8_t {
 
 inline constexpr std::size_t completion_lane_count = 3;
 
+/** The microtasks of a realm, first in, first out: those queued wait behind the batch that runs. */
+class MicrotaskQueue {
+public:
+    using Task = std::function<void()>;
+    [[nodiscard]] bool empty() const noexcept { return next_ == batch_.size() && queued_.empty(); }
+    void push(Task&& task) { queued_.push_back(std::move(task)); }
+    /** The first of a queue that is not empty. */
+    [[nodiscard]] Task pop() {
+        if (next_ == batch_.size()) {
+            batch_.clear();
+            next_ = 0;
+            batch_.swap(queued_);
+        }
+        return std::move(batch_[next_++]);
+    }
+    /** Drops them all; what their release queues is dropped with them. */
+    void clear() noexcept {
+        while (!empty()) {
+            const auto batch = std::exchange(batch_, {});
+            const auto queued = std::exchange(queued_, {});
+            next_ = 0;
+        }
+    }
+
+private:
+    std::vector<Task> batch_;
+    std::vector<Task> queued_;
+    std::size_t next_ = 0;
+};
+
 /** One realm's scheduler. It has no dependency on Engine, SDL or a GPU. */
 class EventLoop {
 public:
@@ -331,8 +361,16 @@ public:
             const auto continuation = found->second;
             ContinuationScope scope(continuation.context);
             continuation.handle.resume();
+            if (suspended_)
+                static_cast<void>(std::exchange(suspended_, {}));
         }
     }
+    /** `resume_continuation` in a microtask. */
+    void queue_resumption(ContinuationId id) {
+        queue_microtask([this, id] { resume_continuation(id); });
+    }
+    /** What a coroutine hands over as it suspends: dropped once its `resume_continuation` returns to the loop. */
+    void release_after_resume(std::shared_ptr<void> held) noexcept { suspended_ = std::move(held); }
 
     void on_event(EventHandler handler) {
         require_owner();
@@ -458,7 +496,7 @@ public:
         if (!task)
             throw std::invalid_argument("Cannot queue an empty microtask.");
         checkpoint();
-        microtasks_.push_back(std::move(task));
+        microtasks_.push(std::move(task));
     }
 
     TimerId set_timer(Task task, Clock::duration delay, bool repeat = false) {
@@ -844,6 +882,7 @@ private:
         error_handler_ = {};
         rejection_handler_ = {};
         rejection_checks_.clear();
+        suspended_.reset();
     }
     struct NativeDispatch {
         NativeDispatch(bool& state, bool value)
@@ -880,11 +919,8 @@ private:
             bool& value;
             ~Reset() { value = false; }
         } reset{draining_microtasks_};
-        while (!microtasks_.empty()) {
-            auto microtask = std::move(microtasks_.front());
-            microtasks_.pop_front();
-            invoke(std::move(microtask));
-        }
+        while (!microtasks_.empty())
+            invoke(microtasks_.pop());
         auto checks = std::move(rejection_checks_);
         rejection_checks_.clear();
         for (auto& check : checks)
@@ -1133,7 +1169,7 @@ private:
     enum class FixedClock { awaiting_engine, held, first_frame, stepping };
     FixedClock fixed_clock_ = FixedClock::first_frame;
     Task rendering_update_;
-    std::deque<Task> microtasks_;
+    MicrotaskQueue microtasks_;
     std::map<TimerId, Timer> timers_;
     std::priority_queue<Deadline, std::vector<Deadline>, std::greater<Deadline>> deadlines_;
     TimerId next_timer_ = 1;
@@ -1157,6 +1193,7 @@ private:
     bool active_ = false;
     ContinuationId next_continuation_ = 1;
     std::map<ContinuationId, Continuation> continuations_;
+    std::shared_ptr<void> suspended_;
     std::vector<Task> cleanups_;
     EventHandler event_handler_;
     ErrorHandler error_handler_;

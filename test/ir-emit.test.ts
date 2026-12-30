@@ -7046,6 +7046,29 @@ void main();`;
     return expectNodeOutput(t, "async-close", cpp, source, { settled: true });
 });
 
+// Node 22 predates both rules; Chrome 159 follows the specification.
+test("an async iteration over a synchronous iterator closes it when its element rejects or it lacks a `throw`, as Chrome does", (t) => {
+    const source = `const lines: string[] = [];
+const log = (text: string): void => { lines.push(text); };
+function ticks(count: number): void { let p = Promise.resolve(); for (let i = 1; i <= count; i++) p = p.then(() => log(String(i))); }
+async function flush(): Promise<void> { await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); }); console.log(lines.join(" ")); lines.length = 0; }
+function* rejecting(): Generator<unknown> { try { yield 1; yield Promise.reject(new Error("element")); } finally { log("closed"); } }
+async function* overArray(): AsyncGenerator<unknown> { try { yield* [1, 2]; } catch (e) { log((e as Error).name); } }
+async function main(): Promise<void> {
+    ticks(6);
+    try { for await (const v of rejecting()) log("got " + String(v)); } catch (e) { log("threw " + (e as Error).message); }
+    await flush();
+    const it = overArray(); await it.next(); await it.throw(new Error("passed on")); await flush();
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-rejects.ts" });
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/sync-rejects", cpp, {
+        expectedOutput: "1 2 got 1 3 closed 4 threw element 5 6\nTypeError\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
+});
+
 test("closes the generator a loop leaves, also a `for await` over a synchronous one, as Node does", (t) => {
     const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
 function* g(name: string, fails = false): Generator<number> { try { yield 1; yield 2; yield 3; } finally { log("closed", name); if (fails) throw new Error("close " + name); } }

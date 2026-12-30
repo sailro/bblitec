@@ -9,7 +9,7 @@ import {
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
 import { writable } from "../compiler/writable.js";
-import { namedFields } from "./literals.js";
+import { namedFields, typeProperties } from "./literals.js";
 import { memo } from "./memo.js";
 import { site } from "./site.js";
 import {
@@ -596,9 +596,19 @@ const FORWARDED_CALL =
     /^(?:Callable|Newable)?Function\.prototype\.(call|apply|bind)$/;
 const ITERATOR_INTRINSICS =
     /^(?:Array|Map|Set)\.prototype\.(?:entries|keys|values)$/;
+/** The method `name` of a container's class, its `Symbol.iterator` the one it is. */
+const iteratorMethod = (library: string, name: string): string =>
+    name !== ITERATOR_FIELD ? name : library === "Map" ? "entries" : "values";
 
 /** Values, local bindings and private names have their own storage places. */
 type FlowKey = IrExpression | IrLocal | IrPrivateName;
+
+/** What a program stores under a field's name in objects not followed. */
+export interface UnfollowedStores {
+    /** The field's declared type, which a store of no expression's value is of. */
+    readonly type: ts.Type;
+    readonly stores: ReadonlySet<IrExpression | undefined>;
+}
 
 /** The solved inclusion-based flow graph and whole-program pre-scans. */
 export interface StorageFlowResult {
@@ -628,6 +638,8 @@ export interface StorageFlowResult {
     readonly sites: ReadonlyMap<ts.Node | ts.Type, ArraySite>;
     /** The types parsed JSON takes the place of each layout's objects under. */
     readonly parsedTypes: ReadonlyMap<IrLayout, ReadonlySet<ts.Type>>;
+    /** The fields a literal leaves out that a store in an object not followed may give it. */
+    readonly storedUnfollowed: ReadonlyMap<FlowNode, UnfollowedStores>;
     readonly typedSites: ReadonlyMap<ts.Node, TypedSite>;
     readonly dictionarySites: ReadonlyMap<ts.Node | ts.Type, DictionarySite>;
     /** The program's own properties of the Window, held dynamically. */
@@ -1096,9 +1108,8 @@ export function solveStorageFlow(
         if (found) return found;
         const type = declaredType(layout);
         found = type
-            ? checker
-                  .getPropertiesOfType(type)
-                  .map((property) => property.getName())
+            ? typeProperties(checker, type)
+                  .map(({ name }) => name)
                   .filter(
                       (name) =>
                           !layout.fields.some((each) => each.name === name),
@@ -1241,8 +1252,8 @@ export function solveStorageFlow(
                     ...fieldsOf(layout),
                     // A spread of a union makes one: each has its own.
                     ...unionMembers(layout.data ?? ownTypeAt(checker, site))
-                        .flatMap((type) => checker.getPropertiesOfType(type))
-                        .map((each) => each.getName()),
+                        .flatMap((type) => typeProperties(checker, type))
+                        .map(({ name }) => name),
                 ]),
         );
     };
@@ -1267,8 +1278,8 @@ export function solveStorageFlow(
         const known = propertiesOf(layout);
         if (!known) return;
         const names = presentMembers(type)
-            .flatMap((each) => checker.getPropertiesOfType(each))
-            .map((each) => each.getName())
+            .flatMap((each) => typeProperties(checker, each))
+            .map(({ name }) => name)
             .filter((name) => !known.has(name));
         if (names.length === 0) return;
         properties.set(layout, new Set([...known, ...names]));
@@ -1351,10 +1362,10 @@ export function solveStorageFlow(
             if (!isPlainLiteral(made)) return;
             if (!meetsDemand(made, demand, propertiesOf)) alsoOf(made, type);
             for (const each of presentMembers(type))
-                for (const property of checker.getPropertiesOfType(each))
-                    if (hasSlot(made, property.name))
+                for (const { name, property } of typeProperties(checker, each))
+                    if (hasSlot(made, name))
                         assertedAs(
-                            field(made, property.name),
+                            field(made, name),
                             checker.getTypeOfSymbol(property),
                         );
         });
@@ -2182,6 +2193,33 @@ export function solveStorageFlow(
         for (const held of [rest, ...named.values()]) open(held);
     };
     const released = new Set<Allocation>();
+    // The names the program stores in objects not followed, which may be of
+    // any released layout: a field its type declares and its literal leaves
+    // out is stored there too.
+    const releasedLayouts: IrLayout[] = [];
+    const unfollowedStores = new Map<string, Set<IrExpression | undefined>>();
+    const storedUnfollowed = new Map<FlowNode, UnfollowedStores>();
+    const storesUnfollowed = (layout: IrLayout, name: string): void => {
+        const stores = unfollowedStores.get(name);
+        const type = fieldType(layout, name);
+        if (!stores || !type || !lacking(layout).includes(name)) return;
+        const slot = field(layout, name);
+        storeInto(slot, undefined);
+        storedUnfollowed.set(slot, { type, stores });
+    };
+    /** The program stores `stored`, undefined for one no expression gives, as `name` of an object not followed. */
+    const storeUnfollowed = (
+        name: string,
+        stored: IrExpression | undefined,
+    ): void => {
+        const stores = unfollowedStores.get(name);
+        if (stores) {
+            stores.add(stored);
+            return;
+        }
+        unfollowedStores.set(name, new Set([stored]));
+        for (const layout of releasedLayouts) storesUnfollowed(layout, name);
+    };
     /**
      * What `place` holds is given to code outside the program, or to a value
      * not followed: it may store anything in the objects reached.
@@ -2190,6 +2228,11 @@ export function solveStorageFlow(
         rule(place, (value) => {
             if (released.has(value)) return;
             released.add(value);
+            if (isLayout(value)) {
+                releasedLayouts.push(value);
+                for (const name of unfollowedStores.keys())
+                    storesUnfollowed(value, name);
+            }
             outside(
                 value,
                 (held) => {
@@ -2478,10 +2521,16 @@ export function solveStorageFlow(
         );
         return { kind: "iterator-site", node: at, element };
     };
-    /** Flows what a spread or a container's making reads of `iterated` into `into`. */
+    /** Flows what a spread or a container's making reads of `iterable` into `into`. */
     const gives = (iterable: Allocation, into: FlowNode): void => {
         const element = iteratedElement(iterable);
         if (element) flow(element, into);
+        else if (isLayout(iterable) && !hasSlot(iterable, ITERATOR_FIELD))
+            // An array-like literal (`Array.from({ length, 0: value })`).
+            eachField(iterable, (name) => {
+                if (keyIndex(name) !== undefined)
+                    flow(field(iterable, name), into);
+            });
         else markUnknown(into);
     };
 
@@ -2499,6 +2548,16 @@ export function solveStorageFlow(
             },
             into,
         );
+    /** Flows what iterating `iterable`, which holds what `held` does, gives into `into`. */
+    const iteratedInto = (
+        iterable: IrExpression,
+        held: FlowNode,
+        into: FlowNode,
+    ): void => {
+        const iteration = iterationOf(iterable);
+        if (iteration) iterated(iteration, into);
+        else rule(held, (allocation) => gives(allocation, into), into);
+    };
 
     /**
      * Binds a call's arguments to `fn`'s parameters and its result to
@@ -2663,13 +2722,7 @@ export function solveStorageFlow(
             const elements = elementPlace(
                 arrayElementType(checker, arg.value.type),
             );
-            const iter = iterationOf(arg.value);
-            if (iter) {
-                iterated(iter, elements);
-                result.push(elements);
-                continue;
-            }
-            rule(value, (allocation) => gives(allocation, elements), elements);
+            iteratedInto(arg.value, value, elements);
             result.push(elements);
         }
         return result;
@@ -2812,7 +2865,10 @@ export function solveStorageFlow(
                 });
                 whenUnknown(
                     object,
-                    () => release(into),
+                    () => {
+                        storeUnfollowed(target.name, stored);
+                        release(into);
+                    },
                     () => lend(into),
                 );
                 return into;
@@ -2927,9 +2983,7 @@ export function solveStorageFlow(
                 // literal's, made for any type, does not.
                 if (type && !isRecord(layout))
                     for (const member of presentMembers(type))
-                        for (const { name } of checker.getPropertiesOfType(
-                            member,
-                        ))
+                        for (const { name } of typeProperties(checker, member))
                             if (
                                 !excluded.includes(name) &&
                                 !hasSlot(layout, name)
@@ -3166,17 +3220,8 @@ export function solveStorageFlow(
                     const site = setSite(value.node);
                     add(result, site);
                     const source = value.arguments[0];
-                    if (source && !source.spread) {
-                        const iter = iterationOf(source.value);
-                        if (iter) iterated(iter, site.element);
-                        else if (args[0]) {
-                            rule(
-                                args[0],
-                                (allocation) => gives(allocation, site.element),
-                                site.element,
-                            );
-                        }
-                    }
+                    if (source && !source.spread && args[0])
+                        iteratedInto(source.value, args[0], site.element);
                 } else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
                 else if (
@@ -3247,10 +3292,11 @@ export function solveStorageFlow(
                     if (isCopy(member)) {
                         const branches = spreadBranches(member.value);
                         for (const { type } of branches)
-                            for (const property of checker.getPropertiesOfType(
+                            for (const { name } of typeProperties(
+                                checker,
                                 checker.getNonNullableType(type),
                             ))
-                                made.add(property.getName());
+                                made.add(name);
                         // The first field a later member makes.
                         const before = value.layout.fields.find(
                             (each) => !made.has(each.name),
@@ -3367,7 +3413,12 @@ export function solveStorageFlow(
                 );
                 break;
             case "yield":
-                if (value.value) flow(expression(value.value, fn), yielded(fn));
+                if (value.value) {
+                    const held = expression(value.value, fn);
+                    if (value.delegate)
+                        iteratedInto(value.value, held, yielded(fn));
+                    else flow(held, yielded(fn));
+                }
                 markUnknown(result);
                 break;
             case "super-property":
@@ -3872,7 +3923,7 @@ export function solveStorageFlow(
                         const library = containerClass(allocation);
                         if (library)
                             intrinsic(
-                                `${library}.prototype.${target.name}`,
+                                `${library}.prototype.${iteratorMethod(library, target.name)}`,
                                 self,
                                 args,
                                 result,
@@ -4254,17 +4305,9 @@ export function solveStorageFlow(
                         at.kind === "call" && !at.arguments[0]?.spread
                             ? at.arguments[0]?.value
                             : undefined;
-                    const iter = sourceExpr
-                        ? iterationOf(sourceExpr)
-                        : undefined;
                     const flowSourceInto = (target: FlowNode): void => {
-                        if (iter) iterated(iter, target);
-                        else if (args[0]) {
-                            rule(args[0], (allocation) => {
-                                const element = iteratedElement(allocation);
-                                if (element) flow(element, target);
-                            });
-                        }
+                        if (sourceExpr && args[0])
+                            iteratedInto(sourceExpr, args[0], target);
                     };
                     if (args[1]) {
                         // The mapping function's result for each element.
@@ -4396,7 +4439,7 @@ export function solveStorageFlow(
             case "Array.prototype.findLastIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
-            // `array.sort(compare)` and `array.reverse()` mutate in place and return the array.
+            // `sort`, `reverse` and `copyWithin` mutate in place and return the array.
             case "Array.prototype.sort":
                 elements((element) =>
                     callback(0, [element, element], new FlowNode()),
@@ -4404,6 +4447,7 @@ export function solveStorageFlow(
                 if (self) flow(self, result);
                 return;
             case "Array.prototype.reverse":
+            case "Array.prototype.copyWithin":
                 if (self) flow(self, result);
                 return;
             case "Array.prototype.filter":
@@ -4690,13 +4734,12 @@ export function solveStorageFlow(
             // It takes the steps of a program's own iterator, and may close it.
             if (name === ITERATOR_FIELD)
                 rule(field(layout, name), (iterate) => {
-                    if (!isFunction(iterate)) return;
-                    rule(returned(iterate), (iterator) => {
-                        if (!isLayout(iterator)) return;
-                        const held = new FlowNode();
-                        add(held, iterator);
-                        release(held);
-                    });
+                    if (isFunction(iterate))
+                        release(
+                            iterate.generator
+                                ? yielded(iterate)
+                                : returned(iterate),
+                        );
                 });
             if (read !== undefined && IMPLICIT_CALL_FIELDS.has(read))
                 rule(field(layout, name), (getter) => {
@@ -4980,6 +5023,7 @@ export function solveStorageFlow(
             mapSites,
             jsonSites,
             parsedTypes,
+            storedUnfollowed,
             promiseSites,
             readsLacked,
             valueFunctions: (value) =>

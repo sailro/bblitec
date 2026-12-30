@@ -2096,6 +2096,7 @@ export function analyzeNativeAllocations(
         "Array.prototype.slice",
         "Array.prototype.concat",
         "Array.prototype.reverse",
+        "Array.prototype.copyWithin",
         "Array.prototype.at",
         "Array.prototype.pop",
         "Array.prototype.shift",
@@ -2954,6 +2955,8 @@ export function analyzeNativeAllocations(
         else placeStores.set(place, [value]);
         given(place, value);
     };
+    for (const [slot, { stores }] of flow.storedUnfollowed)
+        for (const value of stores) stored(slot, value);
     /**
      * Whether an array is no array of what is stored under a key of `on`,
      * which its type calls no array (`record[key] = 0` over every object of a
@@ -5911,6 +5914,7 @@ export function analyzeNativeAllocations(
             placeStores,
             spreadCopies,
             parsedTypes: flow.parsedTypes,
+            storedUnfollowed: flow.storedUnfollowed,
             tupleLengths,
             untrackedPlaces,
             opaque: opaque.all,

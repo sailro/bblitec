@@ -89,6 +89,7 @@ export type AuthoredSpelling = Extract<
 import { spellAuthoredMarkup } from "../compiler/ui-authored-markup.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import {
+    callbackFunction,
     elementCreation,
     generationValue,
     localInitializer,
@@ -96,6 +97,7 @@ import {
     storedInputTypes,
     unview,
 } from "./engine.js";
+import { eventReadingListener, passedEventUse } from "./event-records.js";
 import { RETAINED_INPUT_TYPES } from "../compiler/ui-authored-markup.js";
 import { requireEngineCpp } from "./emit-engine-args.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
@@ -805,9 +807,26 @@ export function storedArmsCpp(
         )} throw std::logic_error("A stored string is outside the alternatives generation found.");`;
 }
 
-/** An element's `load` or `error` listener as its native callback. */
-const LOAD_ERROR_CALLBACK_CPP =
-    "bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>(listener)";
+/**
+ * The native callback of a `load` or `error` handler, the C++ value
+ * `listener`: called with its event, unless it is a function known to
+ * take none, or no function.
+ */
+function loadErrorHandlerCallbackCpp(
+    handler: IrExpression,
+    engine: string,
+    refused: (message: string) => never,
+): string {
+    const fn = callbackFunction(handler);
+    return fn?.parameters.length === 0 || unview(handler).kind === "constant"
+        ? "bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>(listener)"
+        : eventReadingListener(
+              "pointer",
+              passedEventUse("pointer"),
+              engine,
+              refused,
+          );
+}
 
 /** `img.onload = fn`, `img.onerror = fn`: the element's one handler of the event, which a value that is no function clears. */
 function uiElementLoadErrorHandlerCpp(
@@ -815,27 +834,29 @@ function uiElementLoadErrorHandlerCpp(
     element: string,
     eventName: "load" | "error",
     handler: string,
+    callback: string,
 ): string {
-    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { bbl::set_dom_pointer_handler(${engine}, bbl::DomEventTarget::node(el), ${stringLiteral(eventName)}, listener.is<bbl::ir::Function>() ? ${LOAD_ERROR_CALLBACK_CPP} : bbl::DomPointerListeners::Callback{}); }(${element}, ${handler})`;
+    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { bbl::set_dom_pointer_handler(${engine}, bbl::DomEventTarget::node(el), ${stringLiteral(eventName)}, listener.is<bbl::ir::Function>() ? ${callback} : bbl::DomPointerListeners::Callback{}); }(${element}, ${handler})`;
 }
 
 /**
- * Single owner for registering or removing an element `load` / `error` DOM
- * listener (`img.addEventListener("load", fn)`).
+ * Single owner for registering an element `load` / `error` DOM listener
+ * (`img.addEventListener("load", fn)`) as `callback`, or, without one,
+ * removing it.
  */
 export function uiElementLoadErrorListenerCpp(
     engine: string,
     elExpr: string,
     eventName: "load" | "error",
     listenerExpr: string,
-    removing = false,
+    callback: string | undefined,
     discardPrefix = "",
 ): string {
     const eventType = stringLiteral(eventName);
-    if (removing) {
+    if (callback === undefined) {
         return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::off_dom_pointer(${engine}, bbl::DomEventTarget::node(el), ${eventType}, bbl::ir::listener_identity(listener), false)); }(${elExpr}, ${listenerExpr})`;
     }
-    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::on_dom_pointer(${engine}, bbl::DomEventTarget::node(el), ${eventType}, bbl::ir::listener_identity(listener), ${LOAD_ERROR_CALLBACK_CPP}, false, false, false)); }(${elExpr}, ${listenerExpr})`;
+    return `[&](const bbl::UiElementHandle el, const bbl::ir::Value listener) { ${discardPrefix}if (listener.is<bbl::ir::Function>()) static_cast<void>(bbl::on_dom_pointer(${engine}, bbl::DomEventTarget::node(el), ${eventType}, bbl::ir::listener_identity(listener), ${callback}, false, false, false)); }(${elExpr}, ${listenerExpr})`;
 }
 
 /**
@@ -1150,7 +1171,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
             const listenerCpp = value.boxed
                 ? value.boxed()
                 : `bbl::ir::Value(${value.cpp})`;
-            return `${uiElementLoadErrorHandlerCpp(engine, object.cpp, name === "onload" ? "load" : "error", listenerCpp)};`;
+            return `${uiElementLoadErrorHandlerCpp(engine, object.cpp, name === "onload" ? "load" : "error", listenerCpp, loadErrorHandlerCallbackCpp(value.expression, engine, refused))};`;
         }
         const valCpp = store.string
             ? value.cpp

@@ -650,6 +650,27 @@ namespace detail {
 }
 } // namespace detail
 
+namespace detail {
+/** An `abort` listener of the program: called with the event its signal fires. */
+struct AbortListener {
+    Value function;
+    Value signal;
+
+    void operator()() const {
+        const EventDispatchScope scope;
+        static const Shape& shape = event_shape({"type", "target"});
+        const auto& held = host_of<js::AbortSignal>(signal, "AbortSignal");
+        static_cast<void>(call(
+            function, Value(),
+            Args{event_object(shape, held.abort_event(), Value(std::string("abort")), signal)}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(function);
+        visitor(signal);
+    }
+};
+} // namespace detail
+
 /**
  * `signal.addEventListener(type, listener, options)`: an "abort" listener,
  * called once the signal aborts; a listener of another type, an event no
@@ -662,7 +683,9 @@ inline Value abort_signal_add_listener(const Value& signal, const Value& type,
     if (to_string(type) != "abort")
         return Value();
     const auto [once, capture] = detail::listener_once_capture(options);
-    held.add_abort_listener(listener_identity(listener), void_callback(listener), once, capture);
+    held.add_abort_listener(listener_identity(listener),
+                            js::Callback<void()>(detail::AbortListener{listener, signal}), once,
+                            capture);
     return Value();
 }
 

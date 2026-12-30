@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PNG } from "pngjs";
@@ -19,6 +20,7 @@ import {
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runGeneratedProgram,
+    runHeaderFixture,
     runNativeFixtureCompiler,
     runRmlUiFixture,
 } from "./native-fixture.js";
@@ -2627,6 +2629,300 @@ post(null);`,
     });
 });
 
+test("an event's methods act on its dispatch, whichever target it has", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const log = (...values: unknown[]): void => console.log(values.join(" "));
+const channel = new MessageChannel();
+channel.port2.onmessage = (event: MessageEvent) => {
+    const target = event.target === channel.port2;
+    event.preventDefault();
+    event.stopPropagation();
+    log("message", event.type, String(event.data), target, event.composedPath().length);
+    if (event.data === "last") {
+        channel.port1.close();
+        channel.port2.close();
+        setTimeout(() => globalThis.close(), 0);
+    }
+};
+const controller = new AbortController();
+controller.signal.addEventListener("abort", (event) => {
+    log("abort", event.type, event.target === controller.signal, event.composedPath().length);
+    event.stopImmediatePropagation();
+});
+controller.signal.addEventListener("abort", () => log("not after stopImmediatePropagation"));
+controller.abort();
+const other = new AbortController();
+let kept: Event | undefined;
+other.signal.addEventListener("abort", (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    kept = event;
+});
+other.signal.addEventListener("abort", () => log("second abort listener"));
+other.abort();
+log("after the dispatch", kept!.composedPath().length);
+let errors = 0;
+window.addEventListener("error", (event) => {
+    errors++;
+    log("error", event.type, event.message.includes("failure"), event.composedPath().length);
+    event.preventDefault();
+    if (errors === 1) event.stopImmediatePropagation();
+});
+window.addEventListener("error", (event) => {
+    event.stopPropagation();
+    log("second error listener", errors);
+});
+window.addEventListener("unhandledrejection", (event) => {
+    event.preventDefault();
+    log("rejection", event.type, (event.reason as Error).message);
+    channel.port1.postMessage("last");
+});
+channel.port1.postMessage("first");
+setTimeout(() => { throw new Error("failure one"); }, 0);
+setTimeout(() => { throw new Error("failure two"); }, 1);
+setTimeout(() => { void Promise.reject(new Error("rejected")); }, 5);
+const bare = {} as Event;
+try { bare.preventDefault(); } catch (error) { log((error as Error).name); }
+try { bare.composedPath(); } catch (error) { log((error as Error).name); }
+const absent = [undefined as unknown as Event];
+try { absent[0]!.stopPropagation(); } catch (error) { log((error as Error).name); }
+absent[0]?.preventDefault();
+log("optional");`,
+        { fileName: "event-methods.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/event-methods",
+        cpp + headlessRealmHost({ errors: true, timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "abort abort true 1",
+                "second abort listener",
+                "after the dispatch 0",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "optional",
+                "message message first true 1",
+                "error error true 1",
+                "error error true 1",
+                "second error listener 2",
+                "rejection unhandledrejection rejected",
+                "message message last true 1",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test(
+    "a worker's error and a request's failure obey their event's methods",
+    { skip: !native },
+    () => {
+        runHeaderFixture(native!, "ir-event-methods-check", [
+            "/DBBLITE_WORKERS=1",
+            "/DBBLITE_OFFSCREEN_SURFACES=1",
+            "/DBBLITE_WEB_OBJECTS=1",
+        ]);
+    },
+);
+
+test("the idle callback functions are the Window's, however they are read", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `type Idle = Window & { requestIdleCallback?: typeof requestIdleCallback };
+const held = window as Idle;
+console.log("requestIdleCallback" in window, "cancelIdleCallback" in window);
+console.log(typeof (window as { requestIdleCallback?: unknown }).requestIdleCallback, typeof (window as any).requestIdleCallback, typeof held.requestIdleCallback);
+console.log(!!held.requestIdleCallback, typeof globalThis.requestIdleCallback);
+console.log(held.requestIdleCallback === requestIdleCallback);
+console.log(typeof (window as { requestIdleCallback?: (work: () => void) => number }).requestIdleCallback?.(() => console.log("called through a cast")));
+(window as any).cancelIdleCallback((window as any).requestIdleCallback(() => console.log("cancelled")));
+const run = held.requestIdleCallback;
+if (run) run(() => { console.log("ran"); globalThis.close(); });
+else console.log("no idle");`,
+        { fileName: "idle-functions.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-functions",
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "true true",
+                "function function function",
+                "true function",
+                "true",
+                "number",
+                "called through a cast",
+                "ran",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test("a busy loop runs an idle callback at its timeout, one without when it has time", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const TIMEOUT_MS = 100;
+const BUSY_MS = 400;
+const started = Date.now();
+let busy = true;
+let waiting = 3;
+const { port1, port2 } = new MessageChannel();
+port1.onmessage = () => {
+    const from = Date.now();
+    while (Date.now() - from < 10);
+    busy = Date.now() - started < BUSY_MS;
+    if (busy) port2.postMessage(0);
+};
+port2.postMessage(0);
+function report(name: string, ...facts: unknown[]): void {
+    console.log(name, ...facts);
+    waiting -= 1;
+    if (waiting === 0) globalThis.close();
+}
+const idleSave = (): void => {
+    const ric = (window as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    if (ric) {
+        ric(() => report("save", "idle callback", Date.now() - started >= TIMEOUT_MS, busy), { timeout: TIMEOUT_MS });
+    } else {
+        report("save", "at once", busy);
+    }
+};
+const browserIdle = (work: (remainingMs: number) => void, urgent: boolean): void => {
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback((deadline) => work(deadline.timeRemaining()), urgent ? { timeout: TIMEOUT_MS } : undefined);
+    } else {
+        setTimeout(() => work(urgent ? 0 : Number.POSITIVE_INFINITY), urgent ? 0 : TIMEOUT_MS);
+    }
+};
+idleSave();
+browserIdle((left) => report("urgent", left, Date.now() - started >= TIMEOUT_MS, busy), true);
+browserIdle((left) => report("prebake", left > 0 && left <= 50, busy), false);`,
+        { fileName: "idle-timeouts.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-timeouts",
+        cpp + headlessRealmHost({ timeoutMs: 4000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 8000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "save idle callback true true",
+                "urgent 0 true true",
+                "prebake true false",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test("a worker's global has no member of the Window alone", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-worker-globals-"));
+    try {
+        writeFileSync(
+            join(directory, "globals-worker.ts"),
+            `const answers: unknown[] = [];
+const thrown = (run: () => unknown): string => {
+    try {
+        return String(run());
+    } catch (error) {
+        return (error as Error).name;
+    }
+};
+answers.push(typeof requestIdleCallback, typeof cancelIdleCallback, typeof self.requestIdleCallback, typeof globalThis.requestIdleCallback);
+answers.push("requestIdleCallback" in self, "cancelIdleCallback" in self, "requestIdleCallback" in globalThis);
+answers.push(String(self.requestIdleCallback), String((self as { requestIdleCallback?: unknown }).requestIdleCallback));
+answers.push(thrown(() => requestIdleCallback), thrown(() => requestIdleCallback(() => {})), thrown(() => self.requestIdleCallback(() => {})));
+answers.push(thrown(() => (self as { requestIdleCallback?: typeof requestIdleCallback }).requestIdleCallback?.(() => {})));
+answers.push(typeof localStorage, typeof AudioContext, typeof window, thrown(() => localStorage.getItem("a")));
+answers.push(typeof navigator, typeof performance, "navigator" in self);
+self.postMessage(answers.join());`,
+        );
+        const { cppFiles, manifest } = compileIrSource(
+            `const worker = new Worker(new URL("./globals-worker.ts", import.meta.url), { type: "module" });
+worker.addEventListener("message", (event: MessageEvent<string>) => {
+    console.log(event.data);
+    console.log(typeof requestIdleCallback, "requestIdleCallback" in window);
+    globalThis.close();
+});`,
+            { fileName: join(directory, "main.ts") },
+        );
+        if (!native) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const module = [...cppFiles].find(([path]) =>
+            path.startsWith("sources/workers/"),
+        )![1];
+        runGeneratedProgram(
+            native,
+            "ir-browser/worker-globals",
+            [
+                module,
+                cppFiles.get("main.cpp")!,
+                headlessRealmHost({ timeoutMs: 4000 }),
+            ].join("\n"),
+            {
+                flags: [
+                    ...irRuntimeMacroFlags(manifest.features),
+                    "/DBBLITE_WORKERS=1",
+                    ...OBSERVE_CONSOLE_FLAGS,
+                ],
+                timeoutMs: 8000,
+                // As Chrome prints it.
+                expectedOutput: [
+                    [
+                        "undefined,undefined,undefined,undefined",
+                        "false,false,false",
+                        "undefined,undefined",
+                        "ReferenceError,ReferenceError,TypeError",
+                        "undefined",
+                        "undefined,undefined,undefined,ReferenceError",
+                        "object,object,true",
+                    ].join(),
+                    "function true",
+                    "",
+                ].join("\n"),
+            },
+        );
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const open = indexedDB.open("records", 2);
@@ -2669,7 +2965,11 @@ open.onsuccess = () => {
         console.log("complete");
         db.close();
         const older = indexedDB.open("records", 1);
-        older.onerror = () => { console.log(older.error?.name); globalThis.close(); };
+        older.onerror = (event) => {
+            event.preventDefault();
+            console.log(older.error?.name, event.type, event.target === older, event.composedPath().length);
+            globalThis.close();
+        };
     };
 };`,
         { fileName: "cursor.ts" },
@@ -2715,12 +3015,15 @@ open.onsuccess = () => {
                     },
                 }).replaceAll("\r\n", "\n");
             try {
-                assert.equal(run(), "upgrade\ncomplete\nVersionError\n");
                 assert.equal(
                     run(),
-                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError\n",
+                    "upgrade\ncomplete\nVersionError error true 1\n",
                 );
-                assert.equal(run(), "complete\nVersionError\n");
+                assert.equal(
+                    run(),
+                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError error true 1\n",
+                );
+                assert.equal(run(), "complete\nVersionError error true 1\n");
             } finally {
                 rmSync(root, { recursive: true, force: true });
             }
@@ -3303,7 +3606,7 @@ int main() {
     const auto window = bbl::DomEventTarget::window();
     bbl::DomEventListeners<bbl::PlatformMouseEvent> listeners;
     const auto samples = [](const Value& record) {
-        return call_event_value_method(record, "getCoalescedEvents");
+        return call_named_method(record, "getCoalescedEvents");
     };
     for (const char* type : {"pointerdown", "pointermove", "pointerup"}) {
         listeners.add(window, type, 1, [&](const auto& event) {
