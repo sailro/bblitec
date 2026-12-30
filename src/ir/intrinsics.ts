@@ -33,6 +33,7 @@ import {
     HELD_VIEW_DEFINITION,
     READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
+    IR_WEB_FILES_HEADER,
 } from "./synthetic-intrinsics.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import type { IrArgument, IrExpression } from "./model.js";
@@ -160,7 +161,6 @@ import {
     uiSetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
 import {
-    IR_WEB_FILES_HEADER,
     uiElementLoadErrorListenerCpp,
     uiStyleSurfaceRefusal,
     uiStyleWrite,

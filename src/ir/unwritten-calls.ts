@@ -20,7 +20,7 @@ import {
     type IrExpression,
     type IrProgram,
 } from "./model.js";
-import { engineHandleKind } from "./storage-types.js";
+import { engineHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { walkFunction } from "./walk.js";
 
 /**

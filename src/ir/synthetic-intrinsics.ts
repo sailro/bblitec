@@ -43,3 +43,6 @@ export const WINDOW_HOOK = "globalThis.<hook>";
 
 /** A synchronous packaged `fetch(url)` -> `arrayBuffer()` read (`foldPackagedFetches`). */
 export const READ_PACKAGED_ARRAY_BUFFER = "fetch.packagedArrayBuffer";
+
+/** The header of the web platform's files (`File`, `FileReader`, object URLs). */
+export const IR_WEB_FILES_HEADER = "ir_web_files.hpp";

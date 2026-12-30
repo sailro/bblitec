@@ -73,7 +73,7 @@ import {
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import { MARKUP_EMPTY } from "./synthetic-intrinsics.js";
+import { IR_WEB_FILES_HEADER, MARKUP_EMPTY } from "./synthetic-intrinsics.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
@@ -397,8 +397,6 @@ function createdFileInput(object: EngineOperand): boolean {
         )
     );
 }
-
-export const IR_WEB_FILES_HEADER = "ir_web_files.hpp";
 
 /**
  * The tag of an element the program creates (`document.createElement`),
