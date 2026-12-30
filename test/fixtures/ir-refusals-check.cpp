@@ -112,8 +112,7 @@ void check_missing_members() {
           {"map", "forEach", "slice", "sort", "join", "toString", "with"});
     lacks(ir::detail::construct_search_params(Args{text("a=1")}), {"append", "getAll", "size"});
     lacks(collection_iterator(set_object, IteratorState::Kind::values), {"map", "toArray"});
-    lacks(ir::detail::construct_blob(Args{Value(Array<Value>{text("a")})}),
-          {"slice", "text", "arrayBuffer"});
+    lacks(ir::detail::construct_blob(Args{Value(Array<Value>{text("a")})}), {"slice", "bytes"});
     lacks(ir::detail::construct_form_data(Args{}), {"entries", "forEach"});
 }
 

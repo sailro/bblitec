@@ -181,6 +181,7 @@ import {
     objectField,
     passedArguments,
     deviceQueueCall,
+    namesDirectoryPicker,
     pixelsTextureUpload,
     possibleValues,
     programCallee,
@@ -189,6 +190,8 @@ import {
 } from "./engine.js";
 import {
     appendedMaterialPlugins,
+    appendedPluginMembers,
+    appendedPlugins,
     type FoldedMaterialPlugins,
     foldExecutedMaterialPlugins,
     foldMaterialPluginElements,
@@ -2649,6 +2652,7 @@ export function materialPluginsStore(
                     kind: STORE_SPELLING_KIND.materialPlugins,
                     signature: -1,
                     members: [],
+                    appended: true,
                 });
                 return;
             }
@@ -2657,13 +2661,10 @@ export function materialPluginsStore(
         }
     } else folded = foldMaterialPluginList(fold, node.right, family);
     // The plugins the material's own list held before the appended ones.
-    const existing =
-        appended && owner.value.scenePbrMaterialIndex !== undefined
-            ? (state.sceneManifest.scenePbrMaterials[
-                  owner.value.scenePbrMaterialIndex
-              ]?.plugins ?? [])
-            : [];
-    const members = runTimePluginMembers(folded);
+    const existing = appended ? owner.value.pluginList : undefined;
+    const members = existing
+        ? appendedPluginMembers(existing, folded)
+        : runTimePluginMembers(folded);
     reachFeature(state, "material:plugin-index", node);
     // The plugins whose members the run calls take the list as it
     // runs; else generation read the list whole: it, and a constant
@@ -2698,10 +2699,13 @@ export function materialPluginsStore(
     }
     state.storeSpellings.set(value, {
         kind: STORE_SPELLING_KIND.materialPlugins,
-        signature: recordMaterialPluginList(state.sceneManifest, owner.value, {
-            manifests: [...existing, ...folded.manifests],
-        }),
+        signature: recordMaterialPluginList(
+            state.sceneManifest,
+            owner.value,
+            existing ? appendedPlugins(existing, folded) : folded,
+        ),
         members,
+        appended: appended !== undefined,
         ...(checked === undefined ? {} : { checked }),
     });
 }
@@ -2772,6 +2776,8 @@ export function reachMemberFeature(
         for (const feature of SHADER_MATERIAL_READS.get(value.name)?.features ??
             [])
             reachFeature(state, feature, value.node);
+    if (namesDirectoryPicker(value))
+        reachFeature(state, "browser:file-system", value.node);
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

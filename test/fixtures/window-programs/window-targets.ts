@@ -174,8 +174,7 @@ interface StorageTarget {
 }
 let storageCount = 0;
 const onStorage = (event: StorageNotice) => {
-    if (event.storageArea && event.storageArea !== localStorage)
-        throw new Error("storage identity");
+    if (event.storageArea !== localStorage) throw new Error("storage identity");
     if (event.key !== "setting" || event.newValue !== "next")
         throw new Error("storage payload");
     storageCount++;

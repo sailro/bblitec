@@ -1041,10 +1041,23 @@ const advanceCssAnimations = () => {
         animation.currentTime = now - epoch;
     }
 };
+const engineStarting = () =>
+    engineStartFrame >= 0 ||
+    document.documentElement.dataset.fixedEngineStarting === "true" ||
+    document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.dataset.fixedEngineStarting === "true";
+// A timer keeps its native handle while it runs on wall time.
+const fixedTimers = (timers) =>
+    Array.from(timers.entries()).filter(([, timer]) => timer.native === undefined);
+const releaseNativeTimer = (timer) => {
+    if (timer.native === undefined) return;
+    (timer.period === undefined ? nativeClearTimeout : nativeClearInterval)(timer.native);
+    timer.native = undefined;
+};
 const schedule = () => {
     if (
         scheduled || flushing || done ||
-        (callbacks.size === 0 && timeouts.size === 0 && intervals.size === 0)
+        (callbacks.size === 0 && fixedTimers(timeouts).length === 0 &&
+            fixedTimers(intervals).length === 0)
     ) return;
     scheduled = true;
     nativeId = nativeRaf(() => {
@@ -1052,12 +1065,10 @@ const schedule = () => {
         flushing = true;
         frame += 1;
         const marks = document.documentElement;
-        if (
-            engineStartFrame < 0 &&
-            (marks.dataset.fixedEngineStarting === "true" ||
-                document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.dataset.fixedEngineStarting === "true")
-        ) {
+        if (engineStartFrame < 0 && engineStarting()) {
             engineStartFrame = frame;
+            for (const timers of [timeouts, intervals])
+                for (const timer of timers.values()) releaseNativeTimer(timer);
         }
         // Native initialization is synchronous and its deterministic clock
         // starts with the render loop. Keep browser initialization at the
@@ -1072,17 +1083,18 @@ const schedule = () => {
             if (id > 0) callback(now);
         }
         // Native drains browser timers after the frame's render callbacks,
-        // against this same deterministic clock. Virtualize timers once the
-        // engine epoch is known so UI state and CSS-adjacent application
-        // state do not continue on wall time while rendering runs at 60 Hz.
-        const dueTimeouts = Array.from(timeouts.entries()).filter(
+        // against this same deterministic clock, so UI state and CSS-adjacent
+        // application state do not continue on wall time while rendering
+        // runs at 60 Hz. A timer the program set before starting the engine
+        // is due its delay after the engine epoch, the time it was set at.
+        const dueTimeouts = fixedTimers(timeouts).filter(
             ([, timer]) => timer.due <= now
         );
         for (const [id, timer] of dueTimeouts) {
             timeouts.delete(id);
             timer.callback(...timer.args);
         }
-        const dueIntervals = Array.from(intervals.entries()).filter(
+        const dueIntervals = fixedTimers(intervals).filter(
             ([, timer]) => timer.due <= now
         );
         for (const [, timer] of dueIntervals) {
@@ -1128,40 +1140,52 @@ window.cancelAnimationFrame = (id) => {
         scheduled = false;
     }
 };
-window.setTimeout = (callback, delay = 0, ...args) => {
-    if (engineStartFrame < 0) {
-        return nativeSetTimeout(callback, delay, ...args);
-    }
+const addTimer = (timers, callback, args, delay, period) => {
     const id = nextTimerId++;
-    timeouts.set(id, {
+    const timer = {
         callback: typeof callback === "function" ? callback : () => eval(callback),
         args,
-        due: now + Math.max(0, Number(delay) || 0),
-    });
-    schedule();
-    return id;
-};
-window.clearTimeout = (id) => {
-    if (!timeouts.delete(id)) nativeClearTimeout(id);
-};
-window.setInterval = (callback, delay = 0, ...args) => {
-    if (engineStartFrame < 0) {
-        return nativeSetInterval(callback, delay, ...args);
-    }
-    const id = nextTimerId++;
-    const period = Math.max(1, Number(delay) || 0);
-    intervals.set(id, {
-        callback: typeof callback === "function" ? callback : () => eval(callback),
-        args,
-        due: now + period,
+        due: now + delay,
         period,
-    });
-    schedule();
+        native: undefined,
+    };
+    timers.set(id, timer);
+    if (engineStarting()) {
+        schedule();
+        return id;
+    }
+    // Setup may wait for its timers: they run on wall time until the engine
+    // starts, which takes over the ones still pending.
+    const fire = () => {
+        if (engineStarting()) {
+            releaseNativeTimer(timer);
+            schedule();
+            return;
+        }
+        if (period === undefined) timers.delete(id);
+        timer.callback(...timer.args);
+    };
+    timer.native = period === undefined
+        ? nativeSetTimeout(fire, delay)
+        : nativeSetInterval(fire, period);
     return id;
 };
-window.clearInterval = (id) => {
-    if (!intervals.delete(id)) nativeClearInterval(id);
+const clearTimer = (id) => {
+    for (const timers of [timeouts, intervals]) {
+        const timer = timers.get(id);
+        if (timer === undefined) continue;
+        releaseNativeTimer(timer);
+        timers.delete(id);
+    }
 };
+window.setTimeout = (callback, delay = 0, ...args) =>
+    addTimer(timeouts, callback, args, Math.max(0, Number(delay) || 0));
+window.setInterval = (callback, delay = 0, ...args) => {
+    const period = Math.max(1, Number(delay) || 0);
+    return addTimer(intervals, callback, args, period, period);
+};
+window.clearTimeout = clearTimer;
+window.clearInterval = clearTimer;
 Object.defineProperty(window.performance, "now", {
     configurable: true,
     value: () => now,

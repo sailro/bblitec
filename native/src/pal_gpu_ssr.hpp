@@ -14,6 +14,7 @@
 #include <bblite/runtime.hpp>
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_targets.hpp"
+#include "pal_gpu_textures.hpp"
 
 #if BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 #include <bblite/upstream/prefilter_cube_params.hpp>
@@ -21,6 +22,7 @@
 #if BBLITE_HAS_SSR
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/upstream/ssr_uniforms.hpp>
+#include <bblite/upstream/ssr_validation.hpp>
 #endif
 
 #include <algorithm>
@@ -73,11 +75,10 @@ inline std::array<float, 8> pack_prefilter_cube_params(std::uint32_t size,
 #endif
 
 #if BBLITE_HAS_SSR
-/** Traced width/height for an SSR task, applying `reduced_scale` when enabled. */
+/** Traced width/height for an SSR task, applying its reduced resolution's scale. */
 inline std::pair<std::uint32_t, std::uint32_t>
 ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t height) {
-    const auto edge = [scale =
-                           opts.reduced_enabled ? opts.reduced_scale : 1.0](std::uint32_t size) {
+    const auto edge = [scale = upstream::ssr_resolution_scale(opts)](std::uint32_t size) {
         return (std::max)(1u, static_cast<std::uint32_t>(upstream::ssr_traced_edge(size, scale)));
     };
     return {edge(width), edge(height)};
@@ -105,11 +106,13 @@ inline bool ssr_blurs(const SsrTaskOptions& opts) {
 /** The environment a task reads where it finds no hit. */
 enum class SsrEnvironment : std::uint8_t { none, cube, scene };
 
-inline SsrEnvironment ssr_environment(const SsrTaskOptions& opts, bool scene_environment) {
-    if (opts.environment_cube.value != invalid_handle)
+inline SsrEnvironment ssr_environment(const FrameTaskRecord& task) {
+    if (task.ssr.environment_cube.value != invalid_handle)
         return SsrEnvironment::cube;
-    return opts.use_scene_environment && scene_environment ? SsrEnvironment::scene
-                                                           : SsrEnvironment::none;
+    return task.ssr.use_scene_environment &&
+                   environment_cube_present(task.source_scene->environment)
+               ? SsrEnvironment::scene
+               : SsrEnvironment::none;
 }
 
 /** What `task`, an SSR task, reads this frame of a `width` x `height` source. */

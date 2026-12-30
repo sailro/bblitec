@@ -2,6 +2,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
+import {
+    buildIrNative,
+    irRuntimeMacroFlags,
+    optionalNativeFixtureTools,
+    runGeneratedProgram,
+} from "./native-fixture.js";
+
+const nativeTools = optionalNativeFixtureTools(false);
 
 /** The compiled scene whose module holds `declarations` and whose fog is `enable`. */
 function fogScene(declarations: string, enable: string) {
@@ -14,7 +22,7 @@ function fogScene(declarations: string, enable: string) {
             enableVolumetricFogClusteredLights, enableVolumetricFogColorField,
             enableVolumetricFogLights, enableVolumetricFogSelfShadowing,
             enableVolumetricFogVolumes,
-            registerSceneWithShadowSupport, startEngine,
+            registerSceneWithShadowSupport, startEngine, type LightBase,
         } from "babylon-lite";
         ${declarations}
         async function main() {
@@ -294,4 +302,148 @@ test("a fog reads the options the run gives, its distance from the camera by def
             copied(options),
             /o\.density = [^;]*density[^;]*; o\.height = [^;]*height[^;]*;.* o\.max_density = 2\.0;/,
         );
+});
+
+test("a fog calls the program's sources and reads its scales each frame", (t) => {
+    const { cpp, manifest } = fogScene(
+        `const wind = new Float32Array(4);
+         const gust = {
+             shader: "fn fogDensityAt(p:vec3f)->f32{return gustAt(p,vec3u(0u));}",
+             sampleExpression: "gustAt(worldPosition,id)",
+             uniformFloatCount: 4,
+             writeUniforms(data: Float32Array) { data.set(wind); },
+             validate() { if (wind[0]! > 9) throw new RangeError("too windy"); },
+             isEmpty: () => wind[0] === 0,
+         };
+         const hue = {
+             shader: "fn fogColorAt(p:vec3f)->vec3f{return p;}",
+             validate() { if (wind[1]! > 9) throw new RangeError("too bright"); },
+         };`,
+        `const fog = enableVolumetricFog(scene, engine, { ...medium, densitySource: gust });
+         const lamp = createPointLight([0, 1, 0], 1);
+         addToScene(scene, lamp);
+         const entry = { light: lamp, radianceScale: 2 };
+         enableVolumetricFogLights(fog, [entry]);
+         enableVolumetricFogColorField(fog, hue);
+         setInterval(() => { entry.radianceScale = Math.random(); wind[0] = Math.random(); }, 10);`,
+    );
+    // The injection evaluates the source's own expression.
+    assert.match(JSON.stringify(manifest), /gustAt\(worldPosition,id\)/);
+    assert.match(cpp, /o\.density_callbacks = bbl::ir::fog_source_callbacks\(/);
+    assert.equal(cpp.match(/bbl::ir::fog_source_callbacks\(/g)?.length, 2);
+    assert.match(cpp, /bbl::ir::fog_radiance_scale\(/);
+    buildIrNative(t, "ir-volumetric-fog/callbacks", cpp, manifest.features);
+});
+
+test(
+    "a fog's callbacks run the program's functions, on uniforms that hold NaN before",
+    { skip: !nativeTools },
+    () => {
+        assert.ok(nativeTools);
+        const output = runGeneratedProgram(
+            nativeTools,
+            "ir-fog-callbacks",
+            `#include <bblite/ir_engine.hpp>
+#include <cstdio>
+int main() {
+    using namespace bbl;
+    const ir::Value source = ir::json_parse(std::string("{\\"radianceScale\\": 2}"));
+    const auto put = [](const ir::Value& object, const char* name, const ir::Value& value) {
+        ir::PropertyCache cache;
+        ir::set(object, name, value, cache);
+    };
+    const auto line = [](const char* name, double value) {
+        std::printf("%s %s\\n", name, js::number_to_string(value).c_str());
+    };
+    std::array<float, 2> lanes{5.0f, 5.0f};
+    const auto run = [&] {
+        const FogSourceCallbacks callbacks = ir::fog_source_callbacks(source);
+        callbacks.write_uniforms(lanes.data(), lanes.size());
+        line("first", lanes[0]);
+        line("second", lanes[1]);
+        line("empty", callbacks.is_empty() ? 1.0 : 0.0);
+        try {
+            callbacks.validate();
+            line("valid", 1.0);
+        } catch (const std::exception& error) {
+            std::printf("%s\\n", error.what());
+        }
+    };
+    run();
+    put(source, "writeUniforms", ir::native_function([](ir::Args arguments) {
+        ir::set_element(arguments[0], ir::Value(0.0), ir::Value(0.5));
+        return ir::Value();
+    }));
+    put(source, "isEmpty", ir::native_function([](ir::Args) { return ir::Value(true); }));
+    put(source, "validate", ir::native_function([](ir::Args) -> ir::Value {
+        throw js::NamedError("RangeError", "too windy");
+    }));
+    run();
+    const auto scale = ir::fog_radiance_scale(source);
+    line("scale", scale());
+    put(source, "radianceScale", ir::Value(3.0));
+    line("scale", scale());
+    put(source, "radianceScale", ir::Value());
+    line("scale", scale());
+    line("none", ir::fog_source_callbacks(ir::Value()).validate ? 1.0 : 0.0);
+}
+`,
+            { flags: irRuntimeMacroFlags([]) },
+        );
+        assert.deepEqual(output.trim().split(/\r?\n/), [
+            "first NaN",
+            "second NaN",
+            "empty 0",
+            "valid 1",
+            "first 0.5",
+            "second NaN",
+            "empty 1",
+            "too windy",
+            "scale 2",
+            "scale 3",
+            "scale 1",
+            "none 0",
+        ]);
+    },
+);
+
+test("a fog light entry kept by name holds the light it was made with", () => {
+    assert.throws(
+        () =>
+            fogScene(
+                "",
+                `const fog = enableVolumetricFog(scene, engine, medium);
+                 const lamp = createPointLight([0, 1, 0], 1);
+                 const entry: { light: LightBase; radianceScale: number } = { light: lamp, radianceScale: 2 };
+                 enableVolumetricFogLights(fog, [entry]);
+                 setInterval(() => { entry.light = sun; }, 10);`,
+            ),
+        /entry\.light must be a known light handle/,
+    );
+});
+
+test("a function gives each fog a field of its own size", (t) => {
+    const { cpp, manifest } = fogScene(
+        `import type { VolumetricFog } from "babylon-lite";
+         function tint(fog: VolumetricFog, options: { bounds?: number[] }) {
+             const { bounds } = options;
+             const wide = !!bounds;
+             enableVolumetricFogColorField(fog, {
+                 shader: wide
+                     ? "fn fogColorAt(p:vec3f)->vec3f{return p*2.0;}"
+                     : "fn fogColorAt(p:vec3f)->vec3f{return p;}",
+                 uniformFloatCount: 4 + (wide ? 4 : 0),
+                 writeUniforms(data) { data.fill(bounds ? bounds[0]! : 1); },
+             });
+         }`,
+        `tint(enableVolumetricFog(scene, engine, medium), { bounds: [0.5] });
+         const other = createSceneContext(engine);
+         other.camera = scene.camera;
+         tint(enableVolumetricFog(other, engine, { ...medium, sun: null }), {});`,
+    );
+    assert.equal(
+        cpp.match(/bbl::enable_volumetric_fog_color_field\(/g)?.length,
+        1,
+    );
+    buildIrNative(t, "ir-volumetric-fog/sizes", cpp, manifest.features);
 });

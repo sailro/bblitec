@@ -545,14 +545,14 @@ function recordBindings(): [string, PinnedBinding][] {
     );
 }
 
-/** `typed.set(source, offset)` into a float payload: each lane rounds. */
+/** `typed.set(vector, offset)` of a light's vector into a float payload: each lane rounds. */
 function copyToFloats(
     receiver: string,
     source: string,
     offset: string,
 ): string {
     return (
-        `std::transform(${source}.begin(), ${source}.end(), ` +
+        `std::ranges::transform(${source}.lanes(), ` +
         `${receiver}.begin() + static_cast<std::ptrdiff_t>(${offset}), ` +
         "[](double value) { return static_cast<float>(value); })"
     );

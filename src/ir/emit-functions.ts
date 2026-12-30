@@ -35,6 +35,7 @@ import { unview } from "./engine.js";
 import {
     evaluatedOnceCpp,
     STORED_ENGINE_HANDLE_CPP,
+    installEngineReadsCpp,
 } from "./engine-dispatch.js";
 import { statelessFunction } from "./effects.js";
 import {
@@ -950,7 +951,7 @@ export function declaration(
         const created = this.outlivesCreation(local)
             ? `${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(std::make_shared<bbl::Engine>(${value})); [[maybe_unused]] auto& ${name} = *${STORED_ENGINE_HANDLE_CPP};`
             : `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name});`;
-        return `${created} const auto ${name}_reads = bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP}, &${STORED_ENGINE_HANDLE_CPP});`;
+        return `${created} const auto ${name}_reads = ${installEngineReadsCpp(`*${STORED_ENGINE_HANDLE_CPP}`, this.engineProgram!.documentUrl, `&${STORED_ENGINE_HANDLE_CPP}`)};`;
     }
     const type = this.heldType(this.localHeld(local));
     if (this.globals.has(local))

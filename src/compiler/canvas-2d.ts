@@ -97,7 +97,14 @@ export interface Canvas2DProperty {
 /** The stored context properties, by their DOM name. */
 export const CANVAS_2D_PROPERTIES: ReadonlyMap<string, Canvas2DProperty> =
     new Map<string, Canvas2DProperty>([
-        ["fillStyle", { native: "fill_style", kind: "string", offscreen: {} }],
+        [
+            "fillStyle",
+            {
+                native: "fill_style",
+                kind: "string",
+                offscreen: { setter: "set_canvas_fill_style" },
+            },
+        ],
         ["strokeStyle", { native: "stroke_style", kind: "string" }],
         ["lineWidth", { native: "line_width", kind: "number" }],
         ["lineJoin", { native: "line_join", kind: "string" }],

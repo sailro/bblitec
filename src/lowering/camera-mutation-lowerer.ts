@@ -3,6 +3,7 @@ import ts from "typescript";
 import { cameraRecordRule } from "../compiler/properties.js";
 import {
     cameraScalarWrite,
+    cameraVectorComponentRead,
     cameraVectorComponentWrite,
 } from "../compiler/camera-setters.js";
 import { snakeCase } from "../cpp-literals.js";
@@ -376,8 +377,20 @@ void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::*ve
     double Vec3d::*component, double value) {
 ${componentBodies[0]}
 }
+void write_camera_target_component(CameraRecord& camera, double Vec3d::*component, double value) {
+    if (camera.target_object)
+        camera.target_object->write(component, value);
+    else
+        write_camera_vector_component(camera, &CameraRecord::target, component, value);
+}
 void set_camera_vector(CameraRecord& camera, Vec3d CameraRecord::*vector, Vec3d value) {
 ${bulkBody}
+}
+void set_camera_target(CameraRecord& camera, Vec3d value) {
+    if (camera.target_object)
+        camera.target_object->set(value);
+    else
+        set_camera_vector(camera, &CameraRecord::target, value);
 }`;
     }
 
@@ -473,10 +486,13 @@ ${bulkBody}
         }
         // The target vector is the camera's own: an alias of it
         // (`const target = camera.target`) writes through the same setters.
-        bindings.set("camera.target", { cpp: "camera.target", type: "opaque" });
+        bindings.set("camera.target", {
+            cpp: "camera_target(camera)",
+            type: "opaque",
+        });
         for (const axis of axes)
             bindings.set(`camera.target.${axis}`, {
-                cpp: `camera.target.${axis}`,
+                cpp: cameraVectorComponentRead("camera", "target", axis),
                 type: "scalar",
                 store: (value) =>
                     cameraVectorComponentWrite("camera", "target", axis, value),

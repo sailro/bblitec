@@ -2413,7 +2413,7 @@ export function recordRead(
         const keyCpp =
             indexHeld === "string"
                 ? index
-                : `bbl::ir::to_string(${this.convert(index, indexHeld, "value", node)})`;
+                : `bbl::ir::property_key(${this.convert(index, indexHeld, "value", node)})`;
         const keyVar = this.temporary();
         const arms = fields.map((field, slot) => {
             if (isElidedNeverSetField(structMeta, field))

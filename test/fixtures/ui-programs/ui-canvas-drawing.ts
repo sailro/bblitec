@@ -384,6 +384,82 @@ draw("colours", (ctx) => {
         ctx.fillRect((index % 3) * 20, Math.floor(index / 3) * 20, 20, 20);
     });
 });
+draw("invalid-colours", (ctx) => {
+    const written: string[] = JSON.parse(
+        '["bluish","#12","rgb(1,2)","rgb(1,2,3","","12","hsl(1,2,3)"]',
+    );
+    written.forEach((colour, at) => {
+        ctx.fillStyle = "#208040";
+        ctx.strokeStyle = "#802040";
+        ctx.fillStyle = colour;
+        ctx.strokeStyle = colour;
+        ctx.fillRect(4, 4 + at * 8, 20, 5);
+        ctx.strokeRect(30.5, 4.5 + at * 8, 20, 4);
+    });
+});
+draw("clear-path", (ctx) => {
+    ctx.beginPath();
+    polyline(ctx, notch);
+    ctx.fill();
+    ctx.clearRect(8, 20, 14, 20);
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    polyline(ctx, [5, 5, 55, 30]);
+    ctx.stroke();
+    ctx.clearRect(25, 0, 12, 60);
+});
+draw("clear-image", (ctx) => {
+    ctx.fillRect(0, 0, 30, 60);
+    ctx.drawImage(stamp, 5, 5, 50, 50);
+    ctx.clearRect(20, 15, 25, 25);
+    ctx.drawImage(stamp, 22, 17);
+});
+draw("clear-fraction", (ctx) => {
+    ctx.fillRect(5, 5, 50, 50);
+    ctx.fillStyle = "rgb(240 200 40)";
+    ctx.fillRect(10, 10, 40, 40);
+    ctx.clearRect(15.3, 14.6, 25.5, 20.2);
+    ctx.clearRect(2.5, 45.5, 30, 30);
+});
+draw("clear-rotated", (ctx) => {
+    ctx.fillRect(5, 5, 50, 50);
+    ctx.fillStyle = "#f0c828";
+    ctx.beginPath();
+    ctx.arc(30, 30, 18, 0, tau);
+    ctx.fill();
+    ctx.translate(30, 30);
+    ctx.rotate(0.5);
+    ctx.clearRect(-10, -14, 20, 40);
+});
+draw("clear-pixels", (ctx) => {
+    ctx.putImageData(inked.getImageData(0, 0, 20, 20), 10, 10);
+    ctx.clearRect(14.5, 12.25, 8.5, 9);
+    ctx.fillRect(40, 10, 10, 40);
+    ctx.rotate(0.3);
+    ctx.clearRect(20, 5, 8, 60);
+});
+draw("text-cleared", (ctx) => {
+    ctx.font = "bold 40px Arial";
+    ctx.fillText("HM", -4, 45);
+    ctx.clearRect(10, 20, 14, 14);
+    ctx.clearRect(35, 0, 6, 60);
+    ctx.fillRect(12, 22, 6, 6);
+});
+draw("text-shadow", (ctx) => {
+    ctx.font = "bold 30px Arial";
+    ctx.shadowColor = "#c02020";
+    ctx.shadowBlur = 8;
+    ctx.fillText("HI", 12, 42);
+});
+draw("text-shadow-scaled", (ctx) => {
+    ctx.scale(2, 2);
+    ctx.font = "bold 18px Arial";
+    ctx.fillStyle = "rgba(20,60,120,0.6)";
+    ctx.shadowColor = "rgba(0,0,0,0.8)";
+    ctx.shadowBlur = 14;
+    ctx.fillText("E", 9, 22);
+    ctx.clearRect(5, 5, 10, 5);
+});
 draw("stamp-turned", (ctx) => {
     ctx.translate(48, 30);
     ctx.rotate(Math.PI / 2);

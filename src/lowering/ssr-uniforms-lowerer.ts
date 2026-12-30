@@ -5,8 +5,7 @@
  */
 import ts from "typescript";
 import { sameSource } from "../compiler/syntax.js";
-import { snakeCase } from "../cpp-literals.js";
-import { soleDeclaration, type LoweringContext } from "./context.js";
+import { type LoweringContext } from "./context.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
@@ -14,6 +13,10 @@ import {
     type PinnedBinding,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
+import {
+    ssrControlBindings,
+    withoutAliases,
+} from "./ssr-validation-lowerer.js";
 
 const ssrModule = "src/post-process/screen-space-reflections.ts";
 const ssrFactory = "createScreenSpaceReflectionTask";
@@ -51,20 +54,16 @@ const calls: ReadonlyMap<string, (args: readonly string[]) => string> = new Map(
 function uploadStatement(
     cameraOwner: string,
 ): NonNullable<PinnedNumericScope["statement"]> {
-    return (node) => {
-        const dropped = ts.isVariableStatement(node)
-            ? sameSource(
-                  soleDeclaration(node),
-                  `camera = ${cameraOwner}.camera`,
-              )
-            : ts.isExpressionStatement(node) &&
-              (sameSource(node.expression, "projectionReady = true") ||
-                  sameSource(
-                      node.expression,
-                      "device!.queue.writeBuffer(uniform!, 0, data as Float32Array<ArrayBuffer>)",
-                  ));
-        return dropped ? [] : undefined;
-    };
+    const alias = withoutAliases({ camera: `${cameraOwner}.camera` });
+    return (node) =>
+        ts.isExpressionStatement(node) &&
+        (sameSource(node.expression, "projectionReady = true") ||
+            sameSource(
+                node.expression,
+                "device!.queue.writeBuffer(uniform!, 0, data as Float32Array<ArrayBuffer>)",
+            ))
+            ? []
+            : alias(node);
 }
 
 function reflectionWriter(context: LoweringContext): string {
@@ -100,24 +99,7 @@ function reflectionWriter(context: LoweringContext): string {
             ["environmentScale", scalar("frame.environment_scale")],
             ["environmentOffset", scalar("frame.environment_offset")],
             ["task.environment", bool("frame.has_environment")],
-            ...(
-                [
-                    "maxDistance",
-                    "maxSteps",
-                    "thickness",
-                    "bias",
-                    "edgeFade",
-                    "maxRoughness",
-                    "roughnessFadeStart",
-                    "roughnessBlur",
-                    "environmentIntensity",
-                    "environmentRotationY",
-                    "minReflectance",
-                ] as const
-            ).map((pinned): [string, PinnedBinding] => [
-                `task.${pinned}`,
-                scalar(`task.${snakeCase(pinned)}`),
-            ]),
+            ...ssrControlBindings,
         ]),
     });
 }

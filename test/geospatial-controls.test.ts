@@ -115,8 +115,18 @@ const STEPS: readonly GestureStep[] = [
     ...frames(10),
 ];
 
-/** Where the pinned module leaves the camera at each frame of `STEPS`. */
-async function pinnedPoses(): Promise<number[][]> {
+interface FlyOptions {
+    readonly yaw?: number;
+    readonly pitch?: number;
+    readonly radius?: number;
+    readonly center?: Point;
+    readonly durationMs?: number;
+    readonly centerHopScale?: number;
+    readonly ease?: (progress: number) => number;
+}
+
+/** The pinned camera the native fixtures start from. */
+async function pinnedCamera(): Promise<GeospatialCamera> {
     const { createGeospatialCamera, setGeospatialOrientation } =
         await importPinnedModule<{
             createGeospatialCamera(
@@ -129,15 +139,6 @@ async function pinnedPoses(): Promise<number[][]> {
                 delta: object,
             ): void;
         }>("camera/geospatial-camera.js");
-    const { attachGeospatialControls } = await importPinnedModule<{
-        attachGeospatialControls(
-            this: void,
-            camera: GeospatialCamera,
-            canvas: object,
-            scene: object,
-            options?: PinnedControlOptions,
-        ): () => void;
-    }>("camera/geospatial-camera-controls.js");
     const camera = createGeospatialCamera({ planetRadius: 100 });
     camera.fov = 0.8;
     camera.nearPlane = 1;
@@ -148,6 +149,39 @@ async function pinnedPoses(): Promise<number[][]> {
         radius: 170,
         center: { x: 60, y: 60, z: 50 },
     });
+    return camera;
+}
+
+const pose = ({
+    yaw,
+    pitch,
+    radius,
+    center,
+    position,
+}: GeospatialCamera): number[] => [
+    yaw,
+    pitch,
+    radius,
+    center.x,
+    center.y,
+    center.z,
+    position.x,
+    position.y,
+    position.z,
+];
+
+/** Where the pinned module leaves the camera at each frame of `STEPS`. */
+async function pinnedPoses(): Promise<number[][]> {
+    const { attachGeospatialControls } = await importPinnedModule<{
+        attachGeospatialControls(
+            this: void,
+            camera: GeospatialCamera,
+            canvas: object,
+            scene: object,
+            options?: PinnedControlOptions,
+        ): () => void;
+    }>("camera/geospatial-camera-controls.js");
+    const camera = await pinnedCamera();
     const canvas = gestureCanvas();
     const page = new ListenerTable();
     const scene = { _beforeRender: [] as ((delta: number) => void)[] };
@@ -173,17 +207,7 @@ async function pinnedPoses(): Promise<number[][]> {
     for (const step of STEPS) {
         if (step[0] === "frame") {
             for (const callback of scene._beforeRender) callback(step[2] ?? 0);
-            poses.push([
-                camera.yaw,
-                camera.pitch,
-                camera.radius,
-                camera.center.x,
-                camera.center.y,
-                camera.center.z,
-                camera.position.x,
-                camera.position.y,
-                camera.position.z,
-            ]);
+            poses.push(pose(camera));
         } else if (step[0] === "options") {
             detach();
             assert.equal(canvas.size + page.size, 0);
@@ -236,6 +260,82 @@ ${gestureTables(STEPS, poses)}`,
                 libraries: ["SDL3.lib"],
             }),
             /geospatial-controls-check: ok/,
+        );
+    },
+);
+
+/** The flights `geospatial-fly-check.cpp` starts, and the frame each starts at. */
+const FLIGHTS: readonly (readonly [frame: number, options: FlyOptions])[] = [
+    [0, { yaw: 6, pitch: 0.4, radius: 300, durationMs: 64 }],
+    // Started during the first, which it ends.
+    [
+        2,
+        {
+            center: { x: -40, y: 80, z: 45 },
+            centerHopScale: 0.5,
+            durationMs: 100,
+            ease: (progress) => progress * progress,
+        },
+    ],
+    // The default second.
+    [12, { radius: 120 }],
+];
+
+test(
+    "a flight the program starts moves the camera and settles as the pinned module's",
+    { skip: !tools },
+    async () => {
+        const { flyGeospatialCameraToAsync } = await importPinnedModule<{
+            flyGeospatialCameraToAsync(
+                this: void,
+                camera: GeospatialCamera,
+                scene: object,
+                options: FlyOptions,
+            ): Promise<void>;
+        }>("camera/geospatial-camera-fly.js");
+        const camera = await pinnedCamera();
+        const scene = { _beforeRender: [] as ((delta: number) => void)[] };
+        const settled: number[] = [];
+        const poses: number[][] = [];
+        let frame = 0;
+        for (; frame < 80; ++frame) {
+            for (const [start, options] of FLIGHTS)
+                if (start === frame)
+                    void flyGeospatialCameraToAsync(
+                        camera,
+                        scene,
+                        options,
+                    ).then(() => settled.push(frame));
+            for (const callback of [...scene._beforeRender]) callback(16);
+            // The settled flight's reaction runs before the next frame.
+            await new Promise((resolve) => setImmediate(resolve));
+            poses.push(pose(camera));
+        }
+        assert.equal(settled.length, FLIGHTS.length);
+        assert.match(
+            runNativeFixture(tools!, "geospatial-fly-check", {
+                upstream: {
+                    features: [
+                        "core",
+                        "camera:geospatial",
+                        "camera:geospatial-fly",
+                        "camera:world-matrix-version",
+                    ],
+                    sources: [
+                        "camera_controls.cpp",
+                        "camera_geospatial.cpp",
+                        "camera_math.cpp",
+                        "geospatial_controls.cpp",
+                    ],
+                },
+                files: {
+                    "geospatial-fly-poses.hpp": `namespace bbl {\n${lowerSceneBeforeRenderDispatch(new LoweringContext())}\n}
+${gestureTables([], poses)}`,
+                },
+            }),
+            new RegExp(
+                `geospatial-fly-check: ok, 80 frames, settled ${settled.join(" ")} `,
+            ),
         );
     },
 );

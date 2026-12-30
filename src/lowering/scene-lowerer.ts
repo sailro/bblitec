@@ -157,14 +157,20 @@ interface SceneCoreOptions {
     effectTasks?: boolean;
     /** A task may be added to a registered scene. */
     liveTaskAdd?: boolean;
-    /** A render target's `_colorView` presence is read. */
-    colorViewState?: boolean;
+    /** A render target's state is read (`RENDER_TARGET_READS`). */
+    renderTargetState?: boolean;
+    /** Screen-space reflections are reached: their tasks check their inputs as they record. */
+    ssrTasks?: boolean;
     /** A task may be removed from a graph (`removeTask`). */
     taskRemoval?: boolean;
     /** A render or effect task may be disposed. */
     taskDisposal?: boolean;
     /** Scene code replaces an effect task's `record` / `dispose`. */
     taskMethodSlots?: boolean;
+    /** `disposeScene` disposes frame tasks (`lowerFrameTaskDisposal`). */
+    frameGraphDisposal?: boolean;
+    /** The program holds render tasks (`dispose_render_task`). */
+    renderTasks?: boolean;
     /** The program reads a deformed vertex (`computeDeformedPositionToRef`). */
     deformedPosition?: boolean;
     /** A CSM generator keeps a static cache target (`enableCsmStaticCache`). */
@@ -1729,7 +1735,7 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
         clear: (name: string) => number,
         options: SceneCoreOptions,
     ): string {
-        if (options.taskMethodSlots) {
+        if (options.frameGraphDisposal) {
             const graphDispose = this.context.propertyFunction(
                 "src/frame-graph/frame-graph.ts",
                 "createFrameGraph",
@@ -1753,7 +1759,7 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
                 "Scene frame-graph disposal",
             );
         }
-        return `${options.taskMethodSlots ? lowerFrameTaskDisposal(this.context) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
+        return `${options.frameGraphDisposal ? lowerFrameTaskDisposal(this.context, { effect: options.effectTasks ?? false, render: options.renderTasks ?? false }) : ""}double scene_callback_delta(const Scene& scene, double engine_delta_ms) {
     return ${callbackDelta};
 }
 
@@ -1761,7 +1767,7 @@ Scene create_scene_context(Engine& engine) {
     Scene scene;
     scene.engine = &engine;
 ${
-    options.taskMethodSlots
+    options.frameGraphDisposal
         ? `    // createSceneContext's first disposable is the frame graph.
     scene.disposables.emplace_back([owner = &engine, weak = std::weak_ptr<SceneState>(scene.state)] {
         const auto state = weak.lock();
@@ -2459,7 +2465,14 @@ ${
     // resolvePendingTaskMeshes constructs the queued explicit task renderables there.
     for (const auto task_handle : scene.frame_passes()) {
         auto& task = ${recordAt("scene.engine->frame_tasks", "task_handle")};
-${options.colorViewState ? "        record_task_color_views(*scene.engine, task);\n" : ""}\
+${options.renderTargetState ? "        record_task_targets(*scene.engine, task);\n" : ""}\
+${
+    options.ssrTasks
+        ? `        if (task.kind == FrameTaskKind::ssr || task.kind == FrameTaskKind::ssr_composite)
+            record_ssr_inputs(*scene.engine, scene, task_handle);
+`
+        : ""
+}\
 ${
     options.taskMethodSlots
         ? `        // The build records every task: one scene code wrapped runs its record.
@@ -2612,7 +2625,7 @@ ${
 
 ${
     options.taskBuild
-        ? `${lowerFrameGraphTaskBuild(this.context, this.renderTaskRecordSource(options), { effect: options.effectTasks, ssao: options.ssaoTasks }, options.taskMethodSlots ?? false, options.colorViewState ?? false)}
+        ? `${lowerFrameGraphTaskBuild(this.context, this.renderTaskRecordSource(options), { effect: options.effectTasks, ssao: options.ssaoTasks }, options.taskMethodSlots ?? false, options.renderTargetState ?? false)}
 `
         : ""
 }${options.liveTaskAdd ? this.liveTaskAddSource(options.taskRemoval === true) : ""}${options.taskRemoval ? lowerTaskRemoval(this.context) : ""}${

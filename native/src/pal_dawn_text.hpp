@@ -23,13 +23,13 @@ using DawnTextPipelineLayoutLease = DawnTextLease<WGPUPipelineLayout, wgpuPipeli
  * the per-device pipeline cache `getOrCreateTextPipeline` reads.
  */
 struct DawnTextGpuDevice final : DawnTextGpuResources, TextPipelineProvider {
-    /** The target formats this device's passes draw into. */
+    /** The format of the surface the registered text renderers draw into. */
     WGPUTextureFormat color_format = WGPUTextureFormat_Undefined;
-    WGPUTextureFormat depth_format = WGPUTextureFormat_Undefined;
     std::shared_ptr<DawnTextGpuLayout> layout;
     std::shared_ptr<DawnTextPipelineLayoutLease> pipeline_layout;
     TextPipelineDeviceCacheHandle cache;
-    std::map<std::tuple<const upstream::TextPipelineInfo*, WGPUTextureFormat, WGPUTextureFormat>,
+    std::map<std::tuple<const upstream::TextPipelineInfo*, WGPUTextureFormat, WGPUTextureFormat,
+                        DepthCompare>,
              std::shared_ptr<DawnTextGpuPipeline>>
         pipelines;
 
@@ -95,32 +95,31 @@ struct DawnTextGpuDevice final : DawnTextGpuResources, TextPipelineProvider {
                                   const bbl::js::Nullable<std::string>& depth_stencil_format,
                                   bool depth_write, const std::shared_ptr<const void>& owner_object,
                                   const std::string& depth_compare) override {
-        if (format != dawn_webgpu_format_name(color_format))
-            throw std::runtime_error("Text pipeline format differs from the Dawn target: " +
-                                     format);
         const auto samples = gpu_u32(gpu_size(sample_count));
         const bool has_depth = depth_stencil_format.has_value();
-        if (has_depth && *depth_stencil_format != dawn_webgpu_format_name(depth_format))
-            throw std::runtime_error("Text pipeline depth format differs from the Dawn target: " +
-                                     *depth_stencil_format);
-        if (has_depth && depth_compare != "greater-equal")
-            throw std::runtime_error("Unmapped text depth compare: " + depth_compare);
         const bool alpha_to_coverage =
             text_pipeline_alpha_to_coverage(sample_count, depth_write, owner_object);
+        const auto color = dawn_webgpu_format(format);
+        const auto depth =
+            has_depth ? dawn_webgpu_format(*depth_stencil_format) : WGPUTextureFormat_Undefined;
+        const DepthCompare compare = depth_compare_from_name(depth_compare);
+        const auto variant = [&](bool weighted) {
+            return pipeline(text_pipeline_info(samples, has_depth, depth_write && has_depth,
+                                               alpha_to_coverage, weighted),
+                            color, depth, compare);
+        };
         TextPipelineSet result;
         result.cache = text_pipeline_cache();
-        result.pipeline =
-            pipeline(text_pipeline_info(samples, has_depth, depth_write, alpha_to_coverage));
-        result.variant_pipeline = text_weight_installed
-                                      ? pipeline(text_pipeline_info(samples, has_depth, depth_write,
-                                                                    alpha_to_coverage, true))
-                                      : result.pipeline;
+        result.pipeline = variant(false);
+        result.variant_pipeline = text_weight_installed ? variant(true) : result.pipeline;
         return result;
     }
 
-    std::shared_ptr<DawnTextGpuPipeline> pipeline(const upstream::TextPipelineInfo& info) {
-        const auto depth_target = info.has_depth ? depth_format : WGPUTextureFormat_Undefined;
-        const auto key = std::tuple{&info, color_format, depth_target};
+    std::shared_ptr<DawnTextGpuPipeline> pipeline(const upstream::TextPipelineInfo& info,
+                                                  WGPUTextureFormat color,
+                                                  WGPUTextureFormat depth_target,
+                                                  DepthCompare compare) {
+        const auto key = std::tuple{&info, color, depth_target, compare};
         if (const auto found = pipelines.find(key); found != pipelines.end())
             return found->second;
         auto vertex = retain_dawn_text_resource<DawnTextShaderLease>(
@@ -161,7 +160,7 @@ struct DawnTextGpuDevice final : DawnTextGpuResources, TextPipelineProvider {
         }
         WGPUBlendState blend = blend_state_from(info.blend);
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-        target.format = color_format;
+        target.format = color;
         target.blend = info.blend_enabled ? &blend : nullptr;
         WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
         fragment.module = fragment_module->get();
@@ -170,7 +169,7 @@ struct DawnTextGpuDevice final : DawnTextGpuResources, TextPipelineProvider {
         fragment.targets = &target;
         WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
         depth.format = depth_target;
-        depth.depthCompare = dawn_depth_compare(info.depth_compare);
+        depth.depthCompare = dawn_depth_compare(compare);
         depth.depthWriteEnabled = info.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
         WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
         descriptor.layout = pipeline_layout->get();
@@ -197,19 +196,19 @@ struct DawnTextGpuDevice final : DawnTextGpuResources, TextPipelineProvider {
         created->pipeline = retain_dawn_text_resource<DawnTextPipelineLease>(
             owner, wgpuDeviceCreateRenderPipeline(owner->device, &descriptor), "pipeline");
         if (owner->capture.enabled())
-            created->capture =
-                text_pipeline_capture(info, dawn_webgpu_format_name(color_format),
-                                      info.has_depth ? dawn_webgpu_format_name(depth_target) : "");
+            created->capture = text_pipeline_capture(
+                info, dawn_webgpu_format_name(color),
+                info.has_depth ? dawn_webgpu_format_name(depth_target) : "", compare);
         pipelines.emplace(key, created);
         return created;
     }
 };
 
-/** The Dawn text device, and the scene pass that draws the scene's text through it. */
+/** The Dawn text device, and the passes that draw each scene's text through it. */
 struct DawnTextRenderer {
     std::shared_ptr<DawnTextGpuDevice> device;
 #if BBLITE_HAS_TEXT_RENDERABLE
-    TextScenePass scene;
+    TextScenePasses passes;
 #endif
     DawnTextRenderer(WGPUDevice gpu, WGPUQueue queue, bool capture)
         : device(std::make_shared<DawnTextGpuDevice>(gpu, queue, capture)) {}

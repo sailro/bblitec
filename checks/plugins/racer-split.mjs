@@ -134,7 +134,7 @@ function checkEditor(context, phase) {
             `${where}: lifecycle never presented split-screen`,
         );
     const editorSamples = samples.filter(
-        (sample) => sample.frame >= editorFrame,
+        (sample) => (sample.replayNext ?? 0) >= editorFrame,
     );
     assert(editorSamples.length >= 3, `${where}: missing editor frame samples`);
     let previous;

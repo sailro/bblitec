@@ -62,12 +62,14 @@ import {
     audioLibraryRoots,
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
+import { fogFrameHeader } from "./lowering/fog-frame-lowerer.js";
 import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
 import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
 import {
     prefilterCubeParamsHeader,
     ssrUniformsHeader,
 } from "./lowering/ssr-uniforms-lowerer.js";
+import { ssrValidationHeader } from "./lowering/ssr-validation-lowerer.js";
 import { thinInstanceCullHeader } from "./lowering/thin-instance-cull-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
@@ -123,6 +125,7 @@ import { lowerManagedResources } from "./lowering/managed-resource-lowerer.js";
 import { lowerComputeUniformArena } from "./lowering/compute-uniform-arena-lowerer.js";
 import { lowerComputeUniformWriter } from "./lowering/compute-uniform-writer-lowerer.js";
 import { lowerComputeBindingDecl } from "./lowering/compute-binding-decl-lowerer.js";
+import { RENDER_TARGET_STATE_FEATURE } from "./compiler/properties.js";
 import type { CompiledComputeProgram, Feature } from "./compiler/types.js";
 import { lowerComputeShader } from "./lowering/compute-shader-lowerer.js";
 import { lowerComputeBindings } from "./lowering/compute-bindings-lowerer.js";
@@ -1047,11 +1050,9 @@ class GeneratedSourceWriter {
             options.nodeParticleRegistrations ?? [],
         );
         const transmission = options.transmission;
-        // `buildRenderTarget` allocates `_colorTexture` where it sets
-        // `_colorView`, so an identity read records both.
-        const colorViewState =
-            features.includes("frame-graph:color-view-state") ||
-            features.includes("frame-graph:color-texture-identity");
+        const renderTargetState = features.includes(
+            RENDER_TARGET_STATE_FEATURE,
+        );
         // Every binding-derived material capability -- a composed Standard
         // variant binding the pin's 2D reflection pair (`rT`) or bump pair
         // (`bT`), a PBR variant binding a lightmap or metallic-reflectance
@@ -1180,6 +1181,10 @@ class GeneratedSourceWriter {
                 "upstream/include/bblite/upstream/ssr_uniforms.hpp",
                 ssrUniformsHeader(context),
             );
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_validation.hpp",
+                ssrValidationHeader(context),
+            );
         }
         if (
             features.includes("renderer:ssr") ||
@@ -1198,6 +1203,10 @@ class GeneratedSourceWriter {
             this.tree.write(
                 "upstream/include/bblite/upstream/fog_volume.hpp",
                 fogVolumeHeader(context),
+            );
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_frame.hpp",
+                fogFrameHeader(context),
             );
         }
         if (features.includes("picking:ray")) {
@@ -1491,12 +1500,15 @@ ${lowerThinInstanceSync(context)}
                 ssaoTasks: features.includes("renderer:ssao"),
                 effectTasks: features.includes("effect:task"),
                 liveTaskAdd: features.includes("frame-graph:live-task-add"),
-                colorViewState,
+                renderTargetState,
+                ssrTasks: features.includes("renderer:ssr"),
                 taskRemoval: features.includes("frame-graph:task-removal"),
                 taskDisposal: features.includes("frame-graph:task-disposal"),
                 taskMethodSlots: features.includes(
                     "frame-graph:task-method-slots",
                 ),
+                frameGraphDisposal: features.includes("frame-graph:disposal"),
+                renderTasks: features.includes("renderer:geometry-output"),
                 deformedPosition: features.includes("mesh:deformed-position"),
                 csmStaticCache: features.includes("shadow:csm-static-cache"),
                 sceneTransmission: features.includes("renderer:transmission"),
@@ -1523,10 +1535,7 @@ ${lowerThinInstanceSync(context)}
             new RenderTargetLowerer(context, {
                 surface: features.includes("frame-graph:surface-target"),
                 disposal: features.includes("frame-graph:target-disposal"),
-                colorView: colorViewState,
-                colorTexture: features.includes(
-                    "frame-graph:color-texture-identity",
-                ),
+                builtState: renderTargetState,
             }).lower(),
         );
         emitReached("upstream/src/frame_graph_context.cpp", () =>
@@ -2586,7 +2595,11 @@ ${lowerThinInstanceSync(context)}
         );
         this.emitReached(
             "upstream/src/geospatial_controls.cpp",
-            () => lowerGeospatialControls(context),
+            () =>
+                lowerGeospatialControls(context, {
+                    controls: features.includes("camera:geospatial-controls"),
+                    fly: features.includes("camera:geospatial-fly"),
+                }),
             generated,
             "upstream/include/bblite/upstream/geospatial_controls.hpp",
         );

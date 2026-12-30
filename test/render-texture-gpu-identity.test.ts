@@ -54,7 +54,7 @@ int main() {
     assert(!(resized == created));
     assert(texture(1) == resized);
 
-    engine.render_targets[2].color_view = true;
+    engine.render_targets[2].built = true;
     engine.render_targets[2].color_texture = publish_gpu_texture_identity(engine);
     assert(texture(2) == engine.render_targets[2].color_texture);
     bool refused = false;

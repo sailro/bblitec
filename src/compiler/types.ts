@@ -297,7 +297,8 @@ export interface CompileManifest {
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
     /** True when `environment:ibl` is reached conditionally or in a multi-mode
-     *  program so scenes can draw both with and without an environment. */
+     *  program, or when one of several registered scenes loads no environment
+     *  generation knows, so scenes can draw both with and without one. */
     optionalEnvironment?: boolean;
     /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
     volumetricFogPrograms?: VolumetricFogProgramManifest[];
@@ -1108,6 +1109,8 @@ export interface CompiledShaderDefine {
 export interface CompiledShaderUniformDefault {
     name: string;
     values: number[];
+    /** The value the option gave, which `uniformDecls` holds: a number for one lane, else a list, when unset. */
+    form?: "list" | "float32";
 }
 
 /**
@@ -1767,6 +1770,8 @@ interface SceneTopologyState {
         readonly identity: LightIdentity;
         readonly kind: LightKind;
     }>;
+    /** An environment loader the program calls takes the scene. */
+    readonly loadsEnvironment?: true;
 }
 
 /** What generation knows of a material, a mesh, a light or a scene; written in place only through `writable()`. */
@@ -1789,6 +1794,11 @@ export interface ObjectFacts {
     readonly standardMaterial?: true;
     /** The 1-based Standard plugin signature baked into this material. */
     readonly standardMaterialPluginIndex?: number;
+    /** The plugin list the material's last store holds, in the list's order, and which plugins write uniforms. */
+    readonly pluginList?: {
+        readonly manifests: readonly MaterialPluginManifest[];
+        readonly writesUniforms: readonly boolean[];
+    };
     /** Feature-bearing Standard properties accumulated on this material. */
     readonly standardMaterialInput?: PinnedStandardMaterialInput;
     /** Which composed node graph a material value names. */
@@ -1882,6 +1892,7 @@ export type Feature =
     | "camera:configurable-free"
     | "camera:geospatial"
     | "camera:geospatial-controls"
+    | "camera:geospatial-fly"
     | "camera:orthographic"
     | "camera:world-matrix-version"
     | "camera:view-projection"
@@ -2050,6 +2061,7 @@ export type Feature =
     | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
+    | "scene:disposal"
     // The Vec3 arithmetic of `src/math`, which a scene calls directly and
     // the pin's detailed picking imports.
     | "math:vec3"
@@ -2158,7 +2170,6 @@ export type Feature =
     | "frame-graph:resources"
     | "frame-graph:surface-target"
     | "frame-graph:target-disposal"
-    | "frame-graph:color-view-state"
     | "frame-graph:task-mesh-removal"
     | "frame-graph:task-mesh-refresh"
     | "frame-graph:render-task-transmission"
@@ -2169,6 +2180,7 @@ export type Feature =
     | "frame-graph:task-build"
     | "frame-graph:task-disposal"
     | "frame-graph:task-method-slots"
+    | "frame-graph:disposal"
     | "frame-graph:live-task-add"
     | "frame-graph:task-removal"
     | "renderer:frame-graph"
@@ -2220,6 +2232,8 @@ export type Feature =
      * translation unit owns dialogs and selected-path file IO.
      */
     | "browser:file"
+    /** `showDirectoryPicker` and the handles of the picked folder's files and folders. */
+    | "browser:file-system"
     // Scene-created DOM lowered to the retained UI IR and rendered by RmlUi.
     | "ui:rml"
     // The bounded inline svg/path/rect grammar rendered by RmlUi's SVG plugin.

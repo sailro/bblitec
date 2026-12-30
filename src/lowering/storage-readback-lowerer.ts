@@ -57,7 +57,7 @@ export function lowerStorageReadback(context: LoweringContext): LoweredSource {
             ],
             [
                 "buffer.byteLength",
-                { cpp: "buffer_record.byte_length", type: "scalar" },
+                { cpp: "buffer.byte_length", type: "scalar" },
             ],
             [
                 "buffer._label",

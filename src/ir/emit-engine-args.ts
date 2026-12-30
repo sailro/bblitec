@@ -874,10 +874,12 @@ export function spellArgument(
         case "vec3":
         case "color3": {
             const float =
-                parameter.kind !== "vec3" || parameter.precision === "float";
+                parameter.kind === "vec2" || parameter.precision !== "double";
             const type =
                 parameter.kind === "color3"
-                    ? "bbl::Color3"
+                    ? float
+                        ? "bbl::Color3"
+                        : "bbl::Color3d"
                     : parameter.kind === "vec2"
                       ? "bbl::Vec2"
                       : float

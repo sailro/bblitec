@@ -83,6 +83,8 @@ export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
         ["Object.isSealed", reads("holds")],
         ["Object.keys", reads("computed")],
         ["Object.preventExtensions", writesFirst],
+        ["Object.prototype.hasOwnProperty", reads("computed")],
+        ["Object.prototype.propertyIsEnumerable", reads("computed")],
         ["Object.seal", writesFirst],
         ["Object.setPrototypeOf", writesFirst],
         ["Object.values", reads("holds")],

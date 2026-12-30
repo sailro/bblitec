@@ -27,6 +27,16 @@ extern "C" bool SDLCALL SDL_ShowCursor() {
 
 namespace bbl {
 void set_canvas_dataset(Engine&, std::string, std::string) { assert(false); }
+#if BBLITE_HAS_UI
+bool ui_ignores_activation_key(Engine&, const PlatformMouseEvent&, UiActivationKey) {
+    return false;
+}
+UiActivation::UiActivation(Engine& engine, const PlatformMouseEvent&) : engine_(engine) {}
+void UiActivation::finish(bool) {
+    static_cast<void>(engine_);
+    assert(kind_ == UiActivationKind::Inert && !was_checked_ && !trusted_);
+}
+#endif
 } // namespace bbl
 namespace bbl::pal {
 FrameOptions read_frame_options() {

@@ -8,6 +8,10 @@ import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
+import {
+    RENDER_TARGET_READS,
+    RENDER_TARGET_STATE_FEATURE,
+} from "../compiler/properties.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
@@ -51,6 +55,7 @@ import {
     RUNTIME_KIND_CHILD_PUSH_REFUSAL,
     spellPrepared,
     type TaskTarget,
+    type FogDensityChoice,
     type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
@@ -91,7 +96,7 @@ import {
     trialRefusals,
 } from "./refusal.js";
 import { childPush, childrenMutation } from "./scene-node-reads.js";
-import { engineHandleKind } from "./storage.js";
+import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import { someExpression, walkFunction } from "./walk.js";
 
 export type {
@@ -781,6 +786,12 @@ function reachOnce(
                 ),
             () => undefined,
         );
+    // `disposeScene` disposes the scene's frame graph, each task its targets.
+    if (
+        state.features.has("scene:disposal") &&
+        state.features.has("frame-graph:resources")
+    )
+        reachFeature(state, "frame-graph:disposal");
     // The GPU task timer brackets the scene's frame graph tasks
     // (`gpuTaskTimerExecute`): a program timing them, wherever it reaches
     // the timing, registers each scene through its default render task.
@@ -792,6 +803,21 @@ function reachOnce(
                 kind: STORE_SPELLING_KIND.defaultTaskSceneRegistration,
             });
         }
+    // A render target read through a value whose type does not name it.
+    if (state.features.has("frame-graph:resources"))
+        for (const fn of state.program.functions)
+            walkFunction(fn, (value) => {
+                if (
+                    value.kind === "property" &&
+                    Object.hasOwn(RENDER_TARGET_READS, value.name) &&
+                    presentEngineHandleKind(value.object.type) === undefined
+                )
+                    reachFeature(
+                        state,
+                        RENDER_TARGET_STATE_FEATURE,
+                        value.node,
+                    );
+            });
     // A trial `engineReach` runs again leaves the program as it found it.
     if (state.mixed.length === 0) eraseGenerated(state);
     state.sceneManifest.settle();
@@ -858,17 +884,16 @@ function reachOnce(
             rayDistanceSampling: boolean,
             temporalReprojection: boolean,
             sunShadowType: "none" | "esm" | "pcf" | "csm",
-            densityShader: string | null,
-            densityUniformFloatCount: number,
+            density: FogDensityChoice,
             volumes: VolumetricFogReachBuilder["volumes"],
         ): number => {
             const key = JSON.stringify({
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -886,9 +911,9 @@ function reachOnce(
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -912,12 +937,7 @@ function reachOnce(
         const shadowChoices = builder.sunShadowChoices ?? [
             builder.sunShadowType,
         ];
-        const densityChoices = builder.densityChoices ?? [
-            {
-                shader: builder.densityShader,
-                uniformFloatCount: builder.densityUniformFloatCount,
-            },
-        ];
+        const densityChoices = builder.densityChoices ?? [builder.density];
         const isMatrix =
             rayChoices.length > 1 ||
             temporalChoices.length > 1 ||
@@ -928,8 +948,7 @@ function reachOnce(
                 builder.rayDistanceSampling,
                 builder.temporalReprojection,
                 builder.sunShadowType,
-                builder.densityShader,
-                builder.densityUniformFloatCount,
+                builder.density,
                 builder.volumes,
             );
         } else {
@@ -949,8 +968,7 @@ function reachOnce(
                                 ray,
                                 temporal,
                                 shadow,
-                                d.shader,
-                                d.uniformFloatCount,
+                                d,
                                 null,
                             );
                             variants.push({
@@ -966,8 +984,7 @@ function reachOnce(
                                     ray,
                                     temporal,
                                     shadow,
-                                    null,
-                                    0,
+                                    d,
                                     builder.volumes,
                                 );
                                 variants.push({
@@ -993,6 +1010,8 @@ function reachOnce(
         !state.features.has("ui:rml")
             ? []
             : [...hostPageMarkup.lines];
+    if (state.features.has("browser:file-system"))
+        hostUiLines.push("bbl::ir::install_directory_picker();");
     if (
         state.facts.realm &&
         state.options.mirrorPublicDir &&

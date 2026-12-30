@@ -33,7 +33,7 @@ using WorkerEntry = void (*)(WorkerRealm&);
 enum class HostAccessor : std::uint8_t { device_pixel_ratio, count };
 
 /** One event and one deserialization memo, shared by all recipient listeners. */
-class WorkerMessageEvent {
+class WorkerMessageEvent : public TargetEventFlags {
 public:
     explicit WorkerMessageEvent(SerializedMessage message) : reader_(std::move(message)) {}
     template <typename T> T data() { return js::clone_read<T>(reader_, reader_.root()); }
@@ -43,13 +43,11 @@ private:
 };
 using WorkerMessage = std::shared_ptr<WorkerMessageEvent>;
 
-struct WorkerErrorEvent {
+struct WorkerErrorEvent : TargetEventFlags {
     std::string message;
     std::string filename;
     unsigned line = 0;
     unsigned column = 0;
-    bool default_prevented = false;
-    void prevent_default() { default_prevented = true; }
 };
 
 namespace worker_detail {
@@ -415,11 +413,10 @@ public:
                     loop.run([&] { entry(realm); });
                 } catch (const WorkerTerminated&) {
                 } catch (const std::exception& error) {
-                    worker_detail::post(parent, WorkerErrorEvent{error.what(), {}, 0, 0, false});
+                    worker_detail::post(parent, WorkerErrorEvent{{}, error.what(), {}, 0, 0});
                 } catch (...) {
                     worker_detail::post(
-                        parent,
-                        WorkerErrorEvent{"Unhandled native worker failure", {}, 0, 0, false});
+                        parent, WorkerErrorEvent{{}, "Unhandled native worker failure", {}, 0, 0});
                 }
                 worker_detail::post(parent, std::monostate{});
             });
@@ -511,7 +508,7 @@ private:
         } catch (const WorkerTerminated&) {
             throw;
         } catch (...) {
-            WorkerErrorEvent event{exception_message(std::current_exception()), {}, 0, 0, false};
+            WorkerErrorEvent event{{}, exception_message(std::current_exception()), {}, 0, 0};
             if (parent_)
                 worker_detail::post(*parent_, std::move(event));
             else
@@ -562,9 +559,11 @@ private:
             worker->dispatch_message(loop_, std::move(*message));
         else if (auto* error = std::get_if<WorkerErrorEvent>(&packet->contents)) {
             if (!worker->error(loop_, *error)) {
-                if (parent_)
+                if (parent_) {
+                    // The parent's Worker fires an event of its own.
+                    static_cast<TargetEventFlags&>(*error) = {};
                     worker_detail::post(*parent_, std::move(*error));
-                else
+                } else
                     std::cerr << "Uncaught worker error: " << error->message << '\n';
             }
         }

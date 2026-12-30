@@ -239,10 +239,6 @@ test("normalizes retained CSS cascade keywords and measures width resets", () =>
         cppFunction(projection, "void UiRmlRuntime::update_intrinsic_widths("),
         /GetComputedValues\(\)\.width_auto\(\)/,
     );
-    assert.match(
-        cppFunction(projection, "std::string cascaded_declaration("),
-        /cascade_declaration\(record, property,[\s\S]*for_each_matching_style_rule\(handle, callback\)/,
-    );
     const cascade = cppFunction(projection, "std::string cascade_declaration(");
     assert.match(cascade, /CascadedUiDeclaration cascaded/);
     assert.match(

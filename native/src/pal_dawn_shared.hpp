@@ -16,6 +16,7 @@
 #include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_resources.hpp"
 #include "pal_owned_gpu_record.hpp"
+#include "pal_pass_target.hpp"
 #include "pal_device_options.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_images.hpp"
@@ -92,6 +93,8 @@
 #endif
 
 namespace bbl::pal {
+
+using DawnPassTarget = PassTarget<WGPUTextureFormat, std::uint32_t>;
 
 // Translate shared scene and UI blend states.
 inline WGPUBlendState blend_state_from(const BlendFactors& factors) {

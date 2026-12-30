@@ -214,7 +214,7 @@ const generatedSourceRules: readonly GeneratedSourceRule[] = [
     },
     {
         source: "upstream/src/geospatial_controls.cpp",
-        features: ["camera:geospatial-controls"],
+        features: ["camera:geospatial-controls", "camera:geospatial-fly"],
     },
     {
         source: "upstream/src/env_parse.cpp",

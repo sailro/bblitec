@@ -603,18 +603,11 @@ export function eventValues(): void {
     type PickerWindow = Window & {
         showOpenFilePicker?: () => Promise<unknown>;
         showSaveFilePicker?: () => Promise<unknown>;
-        showDirectoryPicker?: () => Promise<unknown>;
     };
     const pickerWindow = window as PickerWindow;
     const openPicker = pickerWindow.showOpenFilePicker;
     const savePicker = (window as PickerWindow).showSaveFilePicker;
-    const directoryPicker = pickerWindow.showDirectoryPicker;
-    if (
-        openPicker ||
-        savePicker ||
-        directoryPicker ||
-        typeof savePicker !== "undefined"
-    )
+    if (openPicker || savePicker || typeof savePicker !== "undefined")
         throw new Error("native file picker capability");
     function localPicker(): number {
         const window = { showSaveFilePicker: () => 3 };

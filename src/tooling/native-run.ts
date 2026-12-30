@@ -20,10 +20,12 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { compiledBuildDirectory } from "../build-options.js";
 import {
+    binaryCarriesStamp,
     comparePayload,
     computeBuildStamp,
     deployedPayloads,
 } from "../build-stamp.js";
+import { compiledBackend, type NativeBackend } from "./backends.js";
 
 /**
  * Runs `body` with one environment variable set (or, for `undefined`,
@@ -79,6 +81,46 @@ export function defaultExecutable(buildDirectory: string): string {
     );
 }
 
+/** The trees of one scene a measurement chooses its build among. */
+export interface NativeScene {
+    /** The generated tree. */
+    output: string;
+    /** The build of both backends; one backend's own build is a sibling. */
+    buildDirectory: string;
+}
+
+/**
+ * The build a command measuring `backends` runs. One backend has two
+ * candidates, its own build and the build of both: the one built from the
+ * generated tree as it stands, its own first. Measuring both compares the
+ * two renderers of one executable. A command that names no backend takes
+ * the build `BBLITE_BACKEND` selects.
+ */
+export function measuredBuildDirectory(
+    scene: NativeScene,
+    backends?: readonly NativeBackend[],
+): string {
+    if (backends === undefined)
+        return compiledBuildDirectory(scene.buildDirectory);
+    const both = compiledBuildDirectory(scene.buildDirectory, "BOTH");
+    const [backend, second] = backends;
+    if (backend === undefined || second !== undefined) return both;
+    const own = compiledBuildDirectory(
+        scene.buildDirectory,
+        compiledBackend(backend),
+    );
+    const built = [own, both].filter((directory) =>
+        existsSync(defaultExecutable(directory)),
+    );
+    if (built.length < 2) return built[0] ?? own;
+    const { stamp } = computeBuildStamp(scene.output);
+    return (
+        built.find((directory) =>
+            binaryCarriesStamp(defaultExecutable(directory), stamp),
+        ) ?? own
+    );
+}
+
 /**
  * The native executable a measured run spawns: an explicit `--exe` wins,
  * the ambient `BBLITE_NATIVE_EXE` override is the fallback, then the
@@ -87,12 +129,13 @@ export function defaultExecutable(buildDirectory: string): string {
  */
 export function resolveNativeExecutable(
     explicit: string | undefined,
-    buildDirectory: string,
+    scene: NativeScene,
+    backends?: readonly NativeBackend[],
 ): string {
     return resolve(
         explicit ??
             process.env.BBLITE_NATIVE_EXE ??
-            defaultExecutable(compiledBuildDirectory(buildDirectory)),
+            defaultExecutable(measuredBuildDirectory(scene, backends)),
     );
 }
 

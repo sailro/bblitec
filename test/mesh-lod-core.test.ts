@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import {
-    type MeshoptDecoderValue,
-    pinnedMeshoptDecoder,
-} from "../src/compressed-geometry.js";
+import { compileFunction } from "node:vm";
 import { downloadCached } from "../src/asset-download-cache.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
 import { MESH_LOD_LIBRARY } from "../src/lowering/mesh-lod-library.js";
@@ -42,6 +39,27 @@ const FILES = [0, 1, 2].map(
 const [ERRORS, FORMAT, DECODER, MATH, CPU, CACHE] = MESH_LOD_CORE_MODULES;
 
 type Pinned = Record<string, (...args: never[]) => unknown>;
+
+/** The pin's own `meshopt_decoder.js`. */
+async function pinnedDecoderScript(): Promise<string> {
+    return Buffer.from(
+        await downloadCached(`${pinnedLabPublicUrl()}meshopt_decoder.js`),
+    ).toString("utf8");
+}
+
+/** The decoder it exports as a CommonJS module, ready. */
+async function pinnedDecoder(): Promise<unknown> {
+    const module: { exports: { readonly ready?: Promise<void> } } = {
+        exports: {},
+    };
+    Reflect.apply(
+        compileFunction(await pinnedDecoderScript(), ["module", "exports"]),
+        undefined,
+        [module, module.exports],
+    );
+    await module.exports.ready;
+    return module.exports;
+}
 
 function pinned(modules: Map<string, Exports>, module: string): Pinned {
     const exports = modules.get(module);
@@ -275,7 +293,7 @@ interface Runtime {
 function pinnedRun(
     modules: Map<string, Exports>,
     files: readonly Uint8Array[],
-    decoder: MeshoptDecoderValue,
+    decoder: unknown,
     s: Scenario,
 ): string {
     const format = pinned(modules, FORMAT);
@@ -689,11 +707,8 @@ test("the native meshopt decoder is the release the pinned decoder script is bui
     const manifest = JSON.parse(readFileSync("native/vcpkg.json", "utf8")) as {
         overrides?: { name: string; version: string }[];
     };
-    const glue = await downloadCached(
-        `${pinnedLabPublicUrl()}meshopt_decoder.js`,
-    );
     const release = /Built from meshoptimizer (\d+(?:\.\d+)+)/.exec(
-        Buffer.from(glue).toString("utf8"),
+        await pinnedDecoderScript(),
     )?.[1];
     assert.ok(release, "The pinned decoder names no meshoptimizer release.");
     assert.equal(
@@ -722,12 +737,7 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
         parseBootstrap(pinned(modules, FORMAT), bytes),
     );
     const values = scenario(parsed);
-    const expected = pinnedRun(
-        modules,
-        files,
-        await pinnedMeshoptDecoder(),
-        values,
-    );
+    const expected = pinnedRun(modules, files, await pinnedDecoder(), values);
     const native = optionalNativeFixtureTools(true);
     if (!native) {
         t.skip("Native fixture compiler unavailable.");

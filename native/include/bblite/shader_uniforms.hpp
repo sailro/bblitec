@@ -39,8 +39,8 @@ struct ShaderUniformState {
     double version = 0;
     double ubo_version = 0;
     std::shared_ptr<ShaderUniformRangeUpdates> range_updates;
-    /** The numbers run-time creation options held, by uniform offset, which `uniformDecls` copies. */
-    std::vector<std::pair<std::uint32_t, std::vector<double>>> creation_lanes;
+    /** The defaults the creation's options gave at run time, by uniform name, which `uniformDecls` holds. */
+    std::vector<std::pair<std::string, ShaderUniformDefault>> creation_defaults;
     /** A view's source's slots, whose version its uploads also follow. */
     std::shared_ptr<const ShaderUniformState> source;
 
@@ -251,6 +251,9 @@ ShaderUniformRead get_shader_uniform(Engine& engine, MaterialHandle material,
                                      std::string_view name);
 void set_shader_uniform_input(Engine& engine, MaterialHandle material, std::string_view name,
                               const ShaderUniformInput& input);
+/** `createShaderMaterial` over a declared uniform's `defaultValue` only the run knows. */
+void initialize_shader_uniform(Engine& engine, MaterialHandle material, std::string_view name,
+                               ShaderUniformDefault value);
 const std::vector<float>& shader_uniform_render_values(const MaterialRecord& material);
 void enable_shader_uniform_range_updates(Engine& engine, Scene& scene, MaterialHandle material);
 

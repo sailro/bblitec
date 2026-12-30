@@ -34,8 +34,7 @@ void drive_listeners(bbl::Engine& engine) {
         event.property_name = std::move(property);
         auto payload = bbl::dom_event(std::move(event), "transitionend",
                                       bbl::dom_ui_path(engine, fading), true, false);
-        engine.dom_input->transition.dispatch(
-            payload, [](auto& callback, const auto& value) { callback(value); }, &engine);
+        engine.dom_input->transition.dispatch(payload, &engine);
     };
     transition("transform");
     assert(text_of(engine, "transition-log") == "3");

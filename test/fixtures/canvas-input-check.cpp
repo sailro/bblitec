@@ -2,11 +2,6 @@
 #include "window-host-fixture.hpp"
 
 namespace {
-void click(float x, float y) {
-    window_host::move(x, y);
-    window_host::button(true, x, y);
-    window_host::button(false, x, y);
-}
 void key(bool down, SDL_Scancode scancode) {
     SDL_Event event{};
     event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;

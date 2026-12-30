@@ -86,6 +86,7 @@ export const featureSources: Record<Feature, string[]> = {
     "camera:configurable-free": [],
     "camera:geospatial": [],
     "camera:geospatial-controls": [],
+    "camera:geospatial-fly": [],
     "camera:orthographic": [],
     "camera:world-matrix-version": [],
     "camera:view-projection": [],
@@ -241,6 +242,7 @@ export const featureSources: Record<Feature, string[]> = {
     "scene:node-transforms": [],
     "scene:node-hierarchy": [],
     "scene:overlay": [],
+    "scene:disposal": [],
     "shadow:esm": [],
     "shadow:pcf": [],
     "shadow:pcf-directional": [],
@@ -357,7 +359,6 @@ export const featureSources: Record<Feature, string[]> = {
     "frame-graph:resources": [],
     "frame-graph:surface-target": [],
     "frame-graph:target-disposal": [],
-    "frame-graph:color-view-state": [],
     "frame-graph:task-mesh-removal": [],
     "frame-graph:task-mesh-refresh": [],
     "frame-graph:render-task-transmission": [],
@@ -368,6 +369,7 @@ export const featureSources: Record<Feature, string[]> = {
     "frame-graph:task-build": [],
     "frame-graph:task-disposal": [],
     "frame-graph:task-method-slots": [],
+    "frame-graph:disposal": [],
     "frame-graph:live-task-add": [],
     "frame-graph:task-removal": [],
     // A standalone FrameGraphContext has its own task-only driver. It does
@@ -405,6 +407,7 @@ export const featureSources: Record<Feature, string[]> = {
     // Dialogs, selected-path reads, and atomic downloads are isolated in
     // their own PAL unit. Blob/object-URL values stay header-only.
     "browser:file": ["src/pal_file.cpp"],
+    "browser:file-system": ["src/pal_file_system.cpp"],
     // The generated scene talks only to bblite's retained UI IR. RmlUi and
     // its SDL_GPU adapter remain an optional PAL implementation detail.
     "ui:rml": [
@@ -523,14 +526,15 @@ export function asFeatures(names: readonly string[]): Feature[] {
  * same site, and its own implications follow in turn.
  */
 const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
-    "frame-graph:task-method-slots": [
-        "effect:wrapper",
+    "frame-graph:task-method-slots": ["effect:wrapper", "frame-graph:disposal"],
+    "frame-graph:disposal": [
         "frame-graph:task-disposal",
         "frame-graph:target-disposal",
     ],
     // The seam's fetch runs over the native HTTP transport.
     "platform:web-platform": ["platform:http"],
     "browser:image-bitmap": ["platform:web-objects", "image:runtime-decode"],
+    "browser:file-system": ["browser:file", "platform:web-objects"],
     "mesh:thin-instances": ["engine:gpu-retirement"],
     // The stream fetches its sources, decodes WebP images, retires GPU
     // generations behind the queue, parses JSON and collates source URLs.
@@ -601,6 +605,7 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
         "math:mat4-create",
         "picking:ray",
     ],
+    "camera:geospatial-fly": ["camera:geospatial"],
     "mesh:update-geometry": ["mesh:resize-geometry"],
     "compute:task-execution": [
         "compute:task",
@@ -911,7 +916,8 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     // recompute both reach live in their own generated translation unit.
     const cameraGeospatialInclude = features.includes("camera:geospatial")
         ? "#include <bblite/upstream/camera_geospatial.hpp>\n" +
-          (features.includes("camera:geospatial-controls")
+          (features.includes("camera:geospatial-controls") ||
+          features.includes("camera:geospatial-fly")
               ? "#include <bblite/upstream/geospatial_controls.hpp>\n"
               : "")
         : "";
@@ -997,6 +1003,9 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             : "") +
         (features.includes("browser:file")
             ? "#include <bblite/js_file.hpp>\n"
+            : "") +
+        (features.includes("browser:file-system")
+            ? "#include <bblite/ir_file_system.hpp>\n"
             : "") +
         (projection.windowStorageReached
             ? "#include <bblite/pal_window_objects.hpp>\n"

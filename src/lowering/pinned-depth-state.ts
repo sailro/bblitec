@@ -225,6 +225,8 @@ export function pinnedDepthStateHeader(context: LoweringContext): string {
 
 #include <bblite/runtime.hpp>
 
+#include <utility>
+
 namespace bbl::upstream {
 
 /**
@@ -246,6 +248,15 @@ inline constexpr DepthCompare pinned_depth_compare =
 
 /** The far plane under that convention, which is what a pass clears to. */
 inline constexpr float pinned_depth_clear = ${floatLiteral(depthClear)};
+
+/** Every \`GPUCompareFunction\` spelling a target signature can name, and its enumerator. */
+inline constexpr std::pair<const char*, DepthCompare> depth_compare_names[] = {
+${Object.entries(depthCompareByPin)
+    .map(
+        ([name, enumerator]) => `    {"${name}", DepthCompare::${enumerator}},`,
+    )
+    .join("\n")}
+};
 
 // ${context.provenance(depthPolicyPath, "buildRenderPassDescriptor")}
 inline bool render_task_loads_depth(bool external_depth, bool external_eager, bool depth_clear) {

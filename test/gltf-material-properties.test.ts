@@ -1168,8 +1168,8 @@ for (const [variant, context] of [
                     const auto expected = object.get(key, true);
                     assert(std::abs(actual - (expected.nullish() ? fallback : static_cast<float>(expected.number()))) < 1e-6f);
                 };
-                numeric(wanted, "metallicFactor", record.metallic_factor, 1);
-                numeric(wanted, "roughnessFactor", record.roughness_factor, 1);
+                numeric(wanted, "metallicFactor", static_cast<float>(record.metallic_factor), 1);
+                numeric(wanted, "roughnessFactor", static_cast<float>(record.roughness_factor), 1);
                 numeric(wanted, "reflectance", record.reflectance, .04f);
                 numeric(wanted, "_metallicF0Factor", record.metallic_f0_factor, 1);
                 numeric(wanted, "_specularWeight", record.specular_weight, 1);

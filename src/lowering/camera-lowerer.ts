@@ -269,13 +269,21 @@ export class CameraLowerer {
         const members = new Map<string, PinnedBinding>(
             arcRotateEyeMembers.map((member): [string, PinnedBinding] => [
                 `cam.${member}`,
-                { cpp: `camera.${member}`, type: "scalar" },
+                {
+                    cpp: member.startsWith("target.")
+                        ? member
+                        : `camera.${member}`,
+                    type: "scalar",
+                },
             ]),
         );
         return lowerPinnedFunction(this.context, module, symbol, [], {
             cppName: "arc_rotate_local_eye_position",
             enclosing: "createArcRotateCamera",
-            leadingParameters: ["const CameraRecord& camera"],
+            leadingParameters: [
+                "const CameraRecord& camera",
+                "const Vec3d& target",
+            ],
             calls: new Map(),
             memberBindings: members,
             returns: {
@@ -383,7 +391,6 @@ std::array<CameraMatrixScalar, 16> camera_parented_world(
             header: pinnedHeader(
                 ["<bblite/runtime.hpp>", "", "<array>"],
                 `
-Vec3d arc_rotate_eye_position(const CameraRecord& camera);
 /**
  * The width the camera's world matrix is kept at.
  *
@@ -422,13 +429,14 @@ inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/runtime.hpp>
 
-${highPrecisionMatrix ? "#include <bit>\n" : ""}#include <cmath>
+#include <algorithm>
+#include <cmath>
 
 namespace bbl::upstream {
 
 ${this.lowerArcRotateEye()}
 
-Vec3d arc_rotate_eye_position(const CameraRecord& camera) {
+static Vec3d camera_eye_position(const CameraRecord& camera, const Vec3d& target) {
     ${
         geospatial
             ? `// Two of the three pinned factories hold the eye directly:
@@ -438,18 +446,7 @@ Vec3d arc_rotate_eye_position(const CameraRecord& camera) {
     if (camera.kind != CameraKind::arc_rotate) return camera.position;`
             : "if (camera.kind == CameraKind::free) return camera.position;"
     }
-${
-    highPrecisionMatrix
-        ? `    // Memoize the translated eye by its exact F64 inputs.
-    const std::array<std::uint64_t, ${arcRotateEyeMembers.length}> key{
-        ${arcRotateEyeMembers.map((member) => `std::bit_cast<std::uint64_t>(camera.${member})`).join(",\n        ")}};
-    static thread_local std::optional<std::pair<decltype(key), Vec3d>> cached;
-    if (!cached || cached->first != key) {
-        cached.emplace(key, arc_rotate_local_eye_position(camera));
-    }
-    return cached->second;`
-        : "    return arc_rotate_local_eye_position(camera);"
-}
+    return arc_rotate_local_eye_position(camera, target);
 }
 
 ${parentArm}${this.lowerLookAtWorld(highPrecisionMatrix)}
@@ -464,25 +461,33 @@ ${parentArm}${this.lowerLookAtWorld(highPrecisionMatrix)}
 // (\`src/scene/world-matrix-state.ts\` getWorldMatrix), and the storage is
 // the \`allocateMat4()\` array the translation above stores at, so
 // \`getViewMatrix\` downstream reads exactly what the pin stored.
-std::array<CameraMatrixScalar, 16> ${gltfCameras ? "camera_local_matrix" : "camera_world_matrix"}(const CameraRecord& camera) {
+static std::array<CameraMatrixScalar, 16> camera_local_matrix(const CameraRecord& camera) {
     std::array<CameraMatrixScalar, 16> out{};
+    const Vec3d target = camera_target(camera);
     mat4_look_at_world_lh_to_ref(
-        out, arc_rotate_eye_position(camera), camera.target, camera.up_vector);
+        out, camera_eye_position(camera, target), target, camera.up_vector);
 ${this.lowerLocalWorldHandedness(highPrecisionMatrix, geospatial)}    return out;
 }
-${
-    gltfCameras
-        ? `
+
+// ${this.context.provenance("src/scene/world-matrix-state.ts", "createWorldMatrixState")}
+// getWorldMatrix keeps what it composed until a write marks the camera
+// dirty, which is a new version.
 std::array<CameraMatrixScalar, 16> camera_world_matrix(
     const CameraRecord& camera) {
-    const std::array<CameraMatrixScalar, 16> local =
-        camera_local_matrix(camera);
-    return camera.has_parent_world
-        ? camera_parented_world(camera, local)
-        : local;
-}
-`
+    std::array<CameraMatrixScalar, 16> world{};
+    if (camera.world_cache_version == camera.world_matrix_version) {
+        std::ranges::transform(camera.world_cache, world.begin(),
+            [](double lane) { return static_cast<CameraMatrixScalar>(lane); });
+        return world;
+    }
+    world = camera_local_matrix(camera);
+${
+    gltfCameras
+        ? "    if (camera.has_parent_world) world = camera_parented_world(camera, world);\n"
         : ""
+}    std::ranges::copy(world, camera.world_cache.begin());
+    camera.world_cache_version = camera.world_matrix_version;
+    return world;
 }
 // ${this.context.provenance(positionModule, positionSymbol)}
 // \`const w = camera.worldMatrix; return { x: w[12], y: w[13], z: w[14] }\`.

@@ -83,6 +83,8 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-presentation",
         "ui-range-parts",
         "ui-shrink-to-fit",
+        "ui-stacking-order",
+        "ui-textarea-resize",
         "ui-wrap",
     ];
     await runRmlUiFixtures(

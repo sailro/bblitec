@@ -1565,6 +1565,28 @@ export function placeLambda(
 }
 
 /**
+ * Whether an assignment stores a variable's own value back (`var p = p` of
+ * a parameter, `p ??= p`): its place is read alone, as C++ compilers warn
+ * of the store.
+ */
+function storesItself({
+    target,
+    operator,
+    value,
+}: IrExpression & { kind: "assign" }): boolean {
+    const stored = unview(value);
+    return (
+        (target.kind === "local" || target.kind === "static") &&
+        stored.kind === "local" &&
+        stored.local === target.local &&
+        (operator === undefined ||
+            operator === "&&" ||
+            operator === "||" ||
+            operator === "??")
+    );
+}
+
+/**
  * An assignment: the place's operands, then (for a compound one) its
  * old value, then the right side, then the store, as JavaScript orders
  * them; its value is what it stored.
@@ -1597,6 +1619,11 @@ export function assignment(
         };
     }
     const place = this.assignedPlace(expression, scope);
+    if (storesItself(expression))
+        return {
+            cpp: this.convert(place.read, place.held, kind, node),
+            held: kind,
+        };
     // A field's first value no read sees (`overwritten`), where it is
     // held natively: nothing to store.
     if (expression.overwritten && place.held !== "value")
@@ -1997,6 +2024,7 @@ export function assignmentStatement(
     const node = expression.node;
     const operator = expression.operator;
     const place = this.assignedPlace(expression, scope);
+    if (storesItself(expression)) return [`static_cast<void>(${place.read});`];
     if (expression.overwritten && place.held !== "value") return [];
     const writeValue = (value: Spelled): string =>
         this.writePlace(place, value, node);

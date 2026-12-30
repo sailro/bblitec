@@ -175,7 +175,6 @@ struct Color3d {
     double b = 1.0;
     Color3d() = default;
     Color3d(double red, double green, double blue) : r(red), g(green), b(blue) {}
-    Color3d(Color3 value) : r(value.r), g(value.g), b(value.b) {}
 };
 
 // A plain value, zero until written: every producer states all four lanes,
@@ -310,6 +309,13 @@ struct UiElementRef : UiElementHandle {
     std::shared_ptr<const UiElementLease> lease;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(lease); }
 };
+/** An element's key in a weak collection (`ir::EngineObject`): its lease, none without one. */
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const UiElementRef& element) {
+    if (!element.lease)
+        return std::nullopt;
+    return element.lease;
+}
 
 /** Opaque URL token for one engine-owned Blob payload. */
 struct ObjectUrlHandle {
@@ -344,6 +350,7 @@ struct DroppedFiles {
     std::size_t count = 0;
     std::vector<std::uint8_t> bytes;
     std::string name;
+    double last_modified = 0;
 };
 
 /** A file drag over the window: dragenter, dragover, dragleave or drop. */
@@ -450,6 +457,31 @@ struct UiScrollIntoView {
     void set_container(std::string_view value);
 };
 
+/** A call the projection answers at one control, once per revision. */
+struct UiControlRequest {
+    UiElementHandle element{};
+    std::uint64_t revision = 0;
+    bool operator==(const UiControlRequest&) const = default;
+    void ask(UiElementHandle control) {
+        element = control;
+        ++revision;
+    }
+};
+
+/** The latest request of each kind. */
+struct UiControlRequests {
+    /** The control whose text select() selects. */
+    UiControlRequest text_selection;
+    /** The color input whose picker a click opens. */
+    UiControlRequest color_picker;
+    bool operator==(const UiControlRequests&) const = default;
+    void forget(UiElementHandle control) {
+        for (auto* request : {&text_selection, &color_picker})
+            if (request->element == control)
+                request->element = {};
+    }
+};
+
 /** A scrollLeft/scrollTop write in CSS pixels; the projection clamps it to the scroll range. */
 struct UiScrollOffset {
     bool left = false;
@@ -510,6 +542,8 @@ struct StorageBufferHandle {
     std::uint32_t value = invalid_handle;
     std::weak_ptr<Engine> engine{};
     std::uint32_t generation = 0;
+    /** The pin's own `byteLength` field, which outlives the allocation. */
+    double byte_length = 0;
     [[nodiscard]] bool operator==(const StorageBufferHandle& other) const {
         return value == other.value && generation == other.generation &&
                !engine.owner_before(other.engine) && !other.engine.owner_before(engine);
@@ -617,6 +651,20 @@ struct DepthPyramidHandle {
     [[nodiscard]] bool operator==(const DepthPyramidHandle&) const = default;
 };
 
+enum class LightKind {
+    directional,
+    hemispheric,
+    point,
+    spot,
+    // src/light/rect-area-light.ts: a single-sided rectangle emitting along
+    // its local -Z.
+    rect_area,
+};
+
+struct ShadowGeneratorHandle {
+    std::uint32_t value = invalid_handle;
+};
+
 struct VolumetricFogHandle {
     std::uint32_t value = invalid_handle;
     [[nodiscard]] bool operator==(const VolumetricFogHandle&) const = default;
@@ -633,14 +681,23 @@ enum class VolumetricFogDepthMappingKind : std::uint8_t {
     power = 2,
 };
 
+/** The callbacks of a fog's WGSL source (a density, a colour or emission field), none where it names none. */
+struct FogSourceCallbacks {
+    /** Fills the source's uniforms, which hold NaN before. */
+    std::function<void(float*, std::size_t)> write_uniforms{};
+    std::function<void()> validate{};
+    /** Prepares the view's density and answers whether it has none. */
+    std::function<bool()> is_empty{};
+};
+
 struct VolumetricFogOptions {
     std::uint32_t program_id = 0;
     double density = 0.0;
     double height = 0.0;
     double height_falloff = 0.0;
     double max_density = 1.0;
-    Color3 albedo{1.0f, 1.0f, 1.0f};
-    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    Color3d albedo{1.0, 1.0, 1.0};
+    Color3d ambient_radiance{0.1, 0.1, 0.1};
     std::optional<LightHandle> sun{};
     double sun_radiance_scale = 1.0;
     bool shadows_enabled = true;
@@ -655,19 +712,27 @@ struct VolumetricFogOptions {
     bool temporal_reprojection = false;
     double temporal_history_weight = 0.9;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
 };
 
 struct FogVolumeHandle {
     std::uint32_t value = invalid_handle;
 };
 
+struct SceneState;
+
 struct VolumetricFogLightEntry {
     LightHandle light{};
-    double radiance_scale = 1.0;
+    /** The program's multiplier as it is now, 1 where it gives none. */
+    std::function<double()> radiance_scale{};
+    /** The fog's own sun, scaled by `sun_radiance_scale`. */
+    bool follows_sun = false;
     bool has_explicit_shadows = false;
     bool shadows = false;
     bool falloff_physical = false;
+    /** What the light was when the fog took it. */
+    LightKind kind = LightKind::directional;
+    ShadowGeneratorHandle shadow{};
 };
 
 enum class VolumetricFogMediumTermKind {
@@ -678,14 +743,15 @@ enum class VolumetricFogMediumTermKind {
 
 struct VolumetricFogRecord {
     std::uint32_t program_id = 0;
+    std::weak_ptr<SceneState> scene{};
     bool enabled = true;
     bool disposed = false;
     double density = 0.0;
     double height = 0.0;
     double height_falloff = 0.0;
     double max_density = 1.0;
-    Color3 albedo{1.0f, 1.0f, 1.0f};
-    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    Color3d albedo{1.0, 1.0, 1.0};
+    Color3d ambient_radiance{0.1, 0.1, 0.1};
     std::optional<LightHandle> sun{};
     double sun_radiance_scale = 1.0;
     bool shadows_enabled = true;
@@ -698,26 +764,30 @@ struct VolumetricFogRecord {
     double depth_mapping_offset = 0.0;
     bool ray_distance_sampling = false;
     bool temporal_reprojection = false;
+    /** The two above as the fog was made with, which its programs hold. */
+    bool installed_ray_distance_sampling = false;
+    bool installed_temporal_reprojection = false;
     double temporal_history_weight = 0.9;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
     bool color_field_enabled = false;
     std::uint32_t color_field_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> color_field_write_uniforms{};
+    FogSourceCallbacks color_field_callbacks{};
     bool emission_field_enabled = false;
     std::uint32_t emission_field_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> emission_field_write_uniforms{};
+    FogSourceCallbacks emission_field_callbacks{};
     bool shadow_controls_enabled = false;
     double shadow_darkening = 0.0;
     double shadow_hardness = 0.0;
     double shadowed_ray_intensity = 1.0;
+    ShadowGeneratorHandle shadow_controls_generator{};
     bool environment_ambient_enabled = false;
     double environment_ambient_intensity = 1.0;
     bool far_field_enabled = false;
     double far_field_max_opacity = 1.0;
     double far_field_sky_distance = std::numeric_limits<double>::infinity();
     bool self_shadow_enabled = false;
-    std::uint32_t self_shadow_resolution = 64;
+    double self_shadow_resolution = 64.0;
     double self_shadow_extent = 40.0;
     double self_shadow_strength = 1.0;
     bool self_shadow_surfaces = false;
@@ -725,40 +795,43 @@ struct VolumetricFogRecord {
     std::vector<FogVolumeHandle> volumes;
     std::uint32_t volume_uniform_vectors = 0;
     std::uint32_t volume_mask_count = 0;
-    bool selected_lights_enabled = false;
+    /** The injection reads `selected_lights`: the program's selection, or the fog's sun an extension took. */
+    bool lighting_installed = false;
     std::vector<VolumetricFogLightEntry> selected_lights;
-    /** The selection is one directional light, which then is the fog's sun. */
-    bool selected_sun_alone = false;
+    /** The installed light is stored without its phase, applied at integration. */
+    bool lighting_phase_free = false;
     bool clustered_lights_enabled = false;
-    double clustered_radiance_scale = 1.0;
+    /** The program's multiplier as it is now, 1 where it gives none. */
+    std::function<double()> clustered_radiance_scale{};
     bool clustered_falloff_standard = false;
+    std::size_t clustered_point_count = 0;
+    std::size_t clustered_spot_count = 0;
     bool transparency_enabled = false;
     std::uint32_t pre_render_frames = 0;
     std::vector<VolumetricFogMediumTermKind> medium_term_order;
 
     void record_medium_term(VolumetricFogMediumTermKind kind) {
-        if (std::find(medium_term_order.begin(), medium_term_order.end(), kind) ==
-            medium_term_order.end()) {
-            medium_term_order.push_back(kind);
-        }
+        if (std::ranges::find(medium_term_order, kind) != medium_term_order.end())
+            throw std::runtime_error("#1161");
+        medium_term_order.push_back(kind);
     }
 
     [[nodiscard]] bool has_medium_terms() const noexcept {
         return color_field_enabled || emission_field_enabled || environment_ambient_enabled;
     }
 
-    [[nodiscard]] bool uses_selected_lights() const noexcept {
-        return has_medium_terms() || volumes_enabled || selected_lights_enabled ||
-               clustered_lights_enabled || shadow_controls_enabled;
+    /** The installed lighting is one directional light, which is the fog's sun. */
+    [[nodiscard]] bool sole_sun() const noexcept {
+        return selected_lights.size() == 1 && selected_lights[0].kind == LightKind::directional;
     }
 
-    /** Whether the volume holds light without its phase, applied at integration: its lights are a sun alone. */
+    /** Whether the volume holds light without its phase, applied at integration. */
     [[nodiscard]] bool phase_free() const noexcept {
-        if (!uses_selected_lights())
-            return temporal_reprojection;
-        if (volumes_enabled || clustered_lights_enabled)
-            return false;
-        return selected_lights_enabled ? selected_sun_alone : sun.has_value();
+        return lighting_installed ? lighting_phase_free : temporal_reprojection;
+    }
+
+    [[nodiscard]] double cluster_scale() const {
+        return clustered_radiance_scale ? clustered_radiance_scale() : 1.0;
     }
 };
 
@@ -969,10 +1042,6 @@ struct SplatMeshHandle {
     [[nodiscard]] bool operator==(const SplatMeshHandle&) const = default;
 };
 
-struct ShadowGeneratorHandle {
-    std::uint32_t value = invalid_handle;
-};
-
 struct ClusteredLightContainerHandle {
     std::uint32_t value = invalid_handle;
 };
@@ -1113,18 +1182,59 @@ struct GpuPickerRecord {
     bool detailed = false;
 };
 
+/** An array a program holds, whose numbers an engine record reads where they are. */
+struct ProgramNumbers {
+    ProgramNumbers() = default;
+    ProgramNumbers(const ProgramNumbers&) = delete;
+    ProgramNumbers& operator=(const ProgramNumbers&) = delete;
+    virtual ~ProgramNumbers() = default;
+    [[nodiscard]] virtual double read(std::size_t lane) const = 0;
+    virtual void write(std::size_t lane, double value) = 0;
+};
+
+/**
+ * A `[number, number, number]` a clustered light keeps: its own lanes until
+ * the program gives it an array or reads it whole, then that array.
+ */
+class ClusteredVector {
+public:
+    ClusteredVector() = default;
+    ClusteredVector(double x, double y, double z) : lanes_{x, y, z} {}
+    explicit ClusteredVector(std::shared_ptr<ProgramNumbers> program)
+        : program_(std::move(program)) {}
+    [[nodiscard]] double operator[](std::size_t lane) const {
+        return program_ ? program_->read(lane) : lanes_[lane];
+    }
+    [[nodiscard]] std::array<double, 3> lanes() const {
+        return {(*this)[0], (*this)[1], (*this)[2]};
+    }
+    void set(std::size_t lane, double value) {
+        if (program_)
+            program_->write(lane, value);
+        else
+            lanes_[lane] = value;
+    }
+    [[nodiscard]] const std::shared_ptr<ProgramNumbers>& program() const noexcept {
+        return program_;
+    }
+
+private:
+    std::array<double, 3> lanes_{};
+    std::shared_ptr<ProgramNumbers> program_;
+};
+
 /**
  * One light in a clustered container: the pin's `ClusteredPointLight`, and
  * the direction and cone its `ClusteredSpotLight` adds. The factories
  * resolve every option, so the members carry no defaults of their own.
  */
 struct ClusteredLight {
-    js::Tuple<3> position{};
-    js::Tuple<3> diffuse{};
+    ClusteredVector position{};
+    ClusteredVector diffuse{};
     double range = 0.0;
     double intensity = 0.0;
     /** Spot only; a point light leaves the cone unset. */
-    js::Tuple<3> direction{};
+    ClusteredVector direction{};
     double angle = 0.0;
 };
 
@@ -1207,16 +1317,6 @@ enum class CameraKind {
     // free camera's -- the pin's own `position` -- rather than composed from
     // alpha/beta/radius the way an ArcRotate's is.
     geospatial,
-};
-
-enum class LightKind {
-    directional,
-    hemispheric,
-    point,
-    spot,
-    // src/light/rect-area-light.ts: a single-sided rectangle emitting along
-    // its local -Z.
-    rect_area,
 };
 
 /**
@@ -1490,7 +1590,7 @@ struct RenderTextureRef {
     bool depth_only = false;
     /**
      * Set for a Texture2D record over the target's colour view
-     * (`render_target_color_view`): the record's own sampler, and that
+     * (`render_target_attachment_view`): the record's own sampler, and that
      * `GpuSampler`'s object. Unset for the target's own facade, which samples
      * through the target's sampler.
      */
@@ -2249,7 +2349,8 @@ struct DepthPyramidRecord {
     std::uint32_t width = 1;
     std::uint32_t height = 1;
     DepthPyramidReduce reduce = DepthPyramidReduce::max;
-    RenderTextureRef source{};
+    /** A task built it from its source: the pin's `source` is set. */
+    bool built = false;
 };
 
 struct DepthPyramidTaskOptions {
@@ -2283,6 +2384,8 @@ struct SsrTaskOptions {
     bool use_scene_environment = false;
     double environment_intensity = 1.0;
     double environment_rotation_y = 0.0;
+    /** `enableScreenSpaceReflectionReducedResolution` ran: its settings follow. */
+    bool reduced_installed = false;
     bool reduced_enabled = false;
     double reduced_scale = 0.5;
 };
@@ -2385,6 +2488,12 @@ struct RenderTargetRecord {
     std::optional<DepthCompare> depth_compare{};
     /** A retired internal target keeps its handle slot without retaining attachments. */
     bool retired = false;
+    /**
+     * `disposeRenderTarget` destroyed a plain target's attachments. The
+     * program may still hold the target: the next frame whose task writes it
+     * allocates it again, as that task's record does in the pin.
+     */
+    mutable bool released = false;
     std::uint32_t generation = 0;
     /** The CSM static cache copies this depth into another target, or out of one. */
     bool copy_source = false;
@@ -2396,15 +2505,17 @@ struct RenderTargetRecord {
      */
     std::optional<TextureSamplerState> sampler{}, depth_sampler{};
     /**
-     * The pin's `_colorView` is set: from creation for an eager target, and
-     * once a task's record built it otherwise (`record_task_color_views`).
+     * `buildRenderTarget` allocated the attachments: from creation for an
+     * eager target, and once a task's record built it otherwise
+     * (`record_task_targets`).
      */
-    bool color_view = false;
+    bool built = false;
     /**
-     * The pin's `_colorTexture` object, published with each colour
-     * allocation `buildRenderTarget` makes; read while `_colorView` is set.
+     * The pin's `_colorTexture` and `_depthTexture` objects of a target the
+     * records allocate, published with each build; read while `built` is set.
      */
     GpuTextureIdentity color_texture{};
+    GpuTextureIdentity depth_texture{};
     /**
      * The ordinal of the backend's allocation of this target's attachments,
      * written as it allocates them (`create_frame_graph_textures`); 0 until
@@ -2566,6 +2677,9 @@ struct TextureUvTransform {
     bool operator==(const TextureUvTransform&) const = default;
 };
 
+/** The texel a draw samples where a material's slot holds no texture. */
+inline constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
+
 /**
  * A 1x1 texture `createSolidTexture2D` built.
  *
@@ -2593,13 +2707,11 @@ struct SolidTexture {
 // constant nothing checks.
 // A field the emitter forgets is then a compile warning, not a silent value.
 struct PbrMaterialOptions {
-    SolidTexture base_color;
     Color4 base_color_factor;
     bool has_base_color_texture;
     std::shared_ptr<js::NumberStorage> source_base_color_factor;
-    SolidTexture orm;
-    float metallic_factor;
-    float roughness_factor;
+    double metallic_factor;
+    double roughness_factor;
     float direct_intensity;
     float environment_intensity;
     float alpha;
@@ -3263,7 +3375,7 @@ struct FogVolumeOptions {
     Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
     std::string density_source_name;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
 };
 
 struct FogVolumeRecord {
@@ -3292,7 +3404,7 @@ struct FogVolumeRecord {
     std::uint32_t density_source_id = 0;
     std::uint32_t density_uniform_offset = 0;
     std::uint32_t density_uniform_float_count = 0;
-    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    FogSourceCallbacks density_callbacks{};
     std::uint32_t mask_slot = 0;
     // SceneNode TRS lanes
     Vec3d position{0.0, 0.0, 0.0};
@@ -3563,7 +3675,10 @@ struct ModelGeometry {
     /** A glTF primitive's TEXCOORD_1 stream, whether or not the CPU keeps it (`cpu_uv2s`). */
     bool gltf_uv2s = false;
     bool has_vertex_colors = false;
-    /** The object-local box `Mesh.boundMin`/`boundMax` hold. */
+    /**
+     * The object-local box of the vertices, which a Mesh's
+     * `boundMin`/`boundMax` hold where its producer gives them.
+     */
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     /** Bumped after each in-place procedural attribute upload. */
@@ -4285,10 +4400,19 @@ struct ShaderViewSlots {
 
 enum class ShaderDeclarationList : std::uint8_t;
 
+/** A uniform declaration's `defaultValue`: its numbers, and the JavaScript value that holds them. */
+struct ShaderUniformDefault {
+    enum class Form : std::uint8_t { number, list, float32 };
+    Form form = Form::number;
+    std::vector<double> lanes;
+};
+
 struct ShaderMaterialMeta {
     struct UniformDecl {
         std::string name;
         std::string type;
+        /** The default generation knows; one the run gives is the material's own (`creation_defaults`). */
+        std::optional<ShaderUniformDefault> default_value;
     };
     struct StorageDecl {
         std::string name;
@@ -4408,8 +4532,8 @@ struct MaterialRecord {
     // The PBR lanes below carry no initializers: every PBR record is seeded
     // from the pin's own writer defaults (`pbrMaterialRecordSeedCpp`), then
     // takes its creation options or its loader's props.
-    float metallic_factor{};
-    float roughness_factor{};
+    double metallic_factor{};
+    double roughness_factor{};
     float direct_intensity{};
     float environment_intensity{};
     float reflectance{};
@@ -4682,8 +4806,9 @@ struct MaterialRecord {
     std::uint64_t occlusion_texture_generation = 0;
     // Texture-less base color baked to the pinned 8-bit sRGB texel
     // (uploadBaseColorFactorTexture); the hardware decode of these
-    // bytes is the browser's effective base color.
-    std::array<std::uint8_t, 4> base_color_fallback{255, 255, 255, 255};
+    // bytes is the browser's effective base color. None where the slot
+    // holds no texture: a draw then samples `white_texel`.
+    std::optional<std::array<std::uint8_t, 4>> base_color_fallback;
     // The format of the texture `base_color_fallback` stands for when the
     // slot holds no image (an image carries its own, TextureData::srgb): the
     // glTF texture-less factor bake writes an sRGB texel
@@ -4695,7 +4820,8 @@ struct MaterialRecord {
     // uniform factors left at one. Keeping the factor in the texel rather than
     // the uniform is what makes an animated factor behave: the pointer writer
     // multiplies the uniform against this texel, so a baked zero stays zero.
-    std::array<std::uint8_t, 4> orm_fallback{255, 255, 255, 255};
+    // None where the slot holds no texture, as for the base color.
+    std::optional<std::array<std::uint8_t, 4>> orm_fallback;
     RenderTextureRef emissive_render_texture{};
     RenderTextureRef diffuse_render_texture{};
     // The material's own texture slots, in the order the family's variant
@@ -4748,7 +4874,20 @@ inline std::string_view material_family_name(const MaterialRecord& record) {
     return record.standard_material ? "standard" : "pbr";
 }
 
+struct LightRecord;
+
+/** The accessors a kind's factory defines on its light: a store through one checks or derives from the value. */
+struct LightAccessors {
+    using Setter = void (*)(LightRecord&, double);
+    Setter angle = nullptr;
+    Setter width = nullptr;
+    Setter height = nullptr;
+    Setter intensity = nullptr;
+};
+
 struct LightRecord {
+    /** The accessors of the light's kind; null for a kind of plain fields. */
+    const LightAccessors* accessors = nullptr;
     /** `Light.name`: empty until the program names the light. */
     std::string name;
     LightKind kind = LightKind::directional;
@@ -4768,20 +4907,21 @@ struct LightRecord {
     std::vector<MeshHandle> parented_meshes;
     /** A rectangular light's `emissionTexture`: a processed image, or null. */
     std::shared_ptr<const AreaLightImage> emission_texture;
-    Vec3 position{};
+    Vec3d position{};
     Vec3 rotation{};
     Vec3 scaling{1.0f, 1.0f, 1.0f};
     Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
     bool has_rotation_quaternion = false;
-    Vec3 direction{0.0f, 1.0f, 0.0f};
+    Vec3d direction{0.0, 1.0, 0.0};
     double intensity = 1.0;
-    float range = std::numeric_limits<float>::max();
+    /** `Number.MAX_VALUE`, unbounded, until stored. */
+    double range = std::numeric_limits<double>::max();
     // cos(angle/2) for a spot cone, which is what the pinned spot light packs
     // into its direction slot. glTF gives the half-angle directly as
     // spot.outerConeAngle, and the pinned loader doubles it into the full
     // cone angle the light stores, so the cosine of the half-angle is the
     // cosine of outerConeAngle.
-    float cos_half_angle = 1.0f;
+    double cos_half_angle = 1.0;
     /**
      * The full cone angle the cosine above was taken of, at the width the
      * pinned factory holds it (a JavaScript number). Shading reads only the
@@ -4794,10 +4934,10 @@ struct LightRecord {
     // cone cosine to it, so a higher value sharpens the edge. A glTF spot
     // carries no exponent and the PBR path shades cones by inverse-square
     // falloff instead, which never reads this.
-    float exponent = 1.0f;
+    double exponent = 1.0;
     Color3d diffuse_color{};
-    Color3 specular_color{};
-    Color3 ground_color{0.0f, 0.0f, 0.0f};
+    Color3d specular_color{};
+    Color3d ground_color{0.0, 0.0, 0.0};
     // A parent matrix is resolved at each read so ancestor motion stays live.
     std::function<std::array<float, 16>()> parent_world_matrix;
     /** `includedOnlyMeshIds` and `excludedMeshIds`, joined with `MeshRecord::id` at each read. */
@@ -4890,8 +5030,25 @@ struct CameraControlOptions {
     std::function<bool()> external_pick_pending;
     bool keyboard = true;
 };
+/**
+ * An object a program stored whole over a camera's `target`. The camera then
+ * holds it as any object: its writes do not mark the camera's transform dirty.
+ */
+struct CameraTargetObject {
+    CameraTargetObject() = default;
+    CameraTargetObject(const CameraTargetObject&) = delete;
+    CameraTargetObject& operator=(const CameraTargetObject&) = delete;
+    virtual ~CameraTargetObject() = default;
+    [[nodiscard]] virtual Vec3d read() const = 0;
+    virtual void write(double Vec3d::* component, double value) = 0;
+    /** Calls the object's own `set`. */
+    virtual void set(Vec3d value) = 0;
+};
 struct CameraRecord {
     double world_matrix_version = 0.0;
+    /** The world matrix as last composed, and the version it was composed at (`_cachedWorld`). */
+    mutable std::array<double, 16> world_cache{};
+    mutable std::optional<double> world_cache_version;
     mutable double projection_revision = 0.0;
     mutable double projection_fov = std::numeric_limits<double>::quiet_NaN();
     mutable double projection_near = std::numeric_limits<double>::quiet_NaN();
@@ -4915,7 +5072,9 @@ struct CameraRecord {
     double alpha = 0.0;
     double beta = 0.0;
     double radius = 0.0;
+    /** The factory's own observable target; `camera_target` reads the one in force. */
     Vec3d target{};
+    std::shared_ptr<CameraTargetObject> target_object;
     Vec3d up_vector{0.0, 1.0, 0.0};
     double fov = 0.0;
     double near_plane = 0.0;
@@ -4984,6 +5143,11 @@ struct CameraRecord {
     /** `_cancelFly`: ends the fly-to in flight, empty while none is. */
     js::Callback<void()> cancel_fly;
 };
+
+/** A camera's `target` as its pinned readers see it. */
+[[nodiscard]] inline Vec3d camera_target(const CameraRecord& camera) {
+    return camera.target_object ? camera.target_object->read() : camera.target;
+}
 
 struct Scene;
 struct FrameGraphContext;
@@ -5632,6 +5796,12 @@ struct UiElementRecord {
         bool italic = false;
         std::string families = "sans-serif";
     };
+    /** Where a text's glyphs and shadow paint, in backing coordinates: the display that shapes it
+     * writes it once, for the clears that follow in the program. */
+    struct CanvasTextInk {
+        double left = 0.0, top = 0.0, right = 0.0, bottom = 0.0;
+        std::atomic<bool> known = false;
+    };
     struct CanvasDrawCommand {
         enum class Kind { Fill, FillRect, Blit, Text } kind = Kind::Fill;
         /** A fill's contours one after the other, or a blit's destination quad. */
@@ -5658,6 +5828,9 @@ struct UiElementRecord {
         std::string text_baseline = "alphabetic";
         std::string shadow_color = "rgba(0,0,0,0)";
         double shadow_blur = 0.0;
+        /** What clears erased of a text, and where it paints. */
+        std::vector<std::array<CanvasPoint, 4>> cleared;
+        std::shared_ptr<CanvasTextInk> ink;
     };
     /** Canvas2D's current transformation matrix: x' = a x + c y + e, y' = b x + d y + f. */
     struct CanvasTransform {
@@ -5747,7 +5920,6 @@ struct UiElementRecord {
     bool markup_content_overridden = false;
     /** Materialized static-markup nodes owned by this element. */
     std::vector<UiElementRef> markup_children;
-    std::vector<js::Callback<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
     FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
@@ -5919,17 +6091,6 @@ struct PageInputCapture {
     PressCapture<std::pair<std::uint64_t, std::uint64_t>> touches;
 };
 
-/** Dispatches to the element's `type` listeners; the list outlives a listener that grows the
- * element arena or removes it. */
-inline void dispatch_ui_listeners(const UiElementRecord& record, const std::string& type,
-                                  const PlatformMouseEvent& event) {
-    const auto found = record.event_callbacks.find(type);
-    if (found == record.event_callbacks.end())
-        return;
-    const auto listeners = found->second;
-    listeners->dispatch(event);
-}
-
 /** One recyclable object-URL slot. Generation prevents stale-handle reuse. */
 struct ObjectUrlRecord {
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
@@ -5986,9 +6147,10 @@ private:
 /** Exact bytes consented to at selection time; no pathname is retained. */
 struct BrowserFileRecord {
     BrowserFileRecord(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                      double selected_last_modified,
                       std::shared_ptr<BrowserFileStorage> selected_storage)
         : bytes(std::move(selected_bytes)), display_name(std::move(selected_display_name)),
-          storage(std::move(selected_storage)) {
+          last_modified(selected_last_modified), storage(std::move(selected_storage)) {
         if (!storage) {
             throw std::runtime_error("Native selected-file storage is unavailable.");
         }
@@ -5998,10 +6160,12 @@ struct BrowserFileRecord {
     BrowserFileRecord& operator=(const BrowserFileRecord&) = delete;
     ~BrowserFileRecord() { storage->release(bytes.size()); }
 
-    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name) {
+    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                 double selected_last_modified) {
         storage->resize(bytes.size(), selected_bytes.size());
         bytes.swap(selected_bytes);
         display_name.swap(selected_display_name);
+        last_modified = selected_last_modified;
         projection.reset();
     }
 
@@ -6011,6 +6175,7 @@ struct BrowserFileRecord {
 
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    double last_modified;
     /** The program's FileList of this selection (`project_once`). */
     mutable std::any projection;
 
@@ -6289,6 +6454,8 @@ struct Engine {
      * the window loses focus or its text input stops (`pal::observe_text_composition`).
      */
     bool text_composing = false;
+    /** Whether the last keydown was canceled, so the text its key types is dropped. */
+    bool key_text_withheld = false;
     /** The engine draws into a Window realm's DOM canvas (the pin's `isDomCanvas`). */
     bool dom_canvas = false;
     /** The pin's `resizeSurface`, installed on every realm engine; frame heads run it. */
@@ -6445,13 +6612,13 @@ struct Engine {
     bool ui_diagnostic_safe_area_read = false;
     /** Pointer and touch presses inside and outside the page viewport. */
     PageInputCapture ui_page_capture{};
-    /** The control whose text select() last selected; the projection applies each revision. */
-    UiElementHandle ui_text_selection{};
-    std::uint64_t ui_text_selection_revision = 0;
+    UiControlRequests ui_control_requests;
     /** Scroll requests the projection has not applied yet, in call order. */
     std::vector<std::pair<UiElementHandle, UiScrollRequest>> ui_scroll_requests;
     /** Whether a script element exists, so insertions look for scripts to prepare. */
     bool ui_has_scripts = false;
+    /** Whether a radio input exists, so insertions keep one checked in each group. */
+    bool ui_has_radios = false;
     /** Direct document children in live DOM attachment order. */
     std::vector<UiElementRef> ui_root_children;
     struct DocumentRoots {
@@ -6459,8 +6626,6 @@ struct Engine {
         [[nodiscard]] bool active() const noexcept { return html.value != invalid_handle; }
     } ui_document_roots;
     std::function<void(UiElementHandle, const std::string&)> ui_attribute_changed;
-    /** A Window display's details `open` change goes to the realm, whose change fires `toggle`. */
-    std::function<void(UiElementHandle)> ui_details_toggled;
     /** A link's default action (`ui_set_link_navigation`); set by a program with links. */
     void (*ui_link_navigation)(const std::string& url) = nullptr;
     /** A realm host can synchronously publish pending edits before a source layout read. */
@@ -7036,6 +7201,11 @@ inline void retire_material_record(Engine& engine, MaterialHandle handle) {
         engine.free_material_slots.push_back(handle.value);
 }
 
+/** Whether a target may hold attachments. */
+[[nodiscard]] inline bool render_target_allocated(const RenderTargetRecord& record) {
+    return !record.retired && !record.released;
+}
+
 /** Stores a render target record in a retired slot (at the next generation) or appends one. */
 inline RenderTargetHandle store_render_target_record(Engine& engine, RenderTargetRecord record) {
     record.retired = false;
@@ -7060,6 +7230,34 @@ inline void retire_render_target_record(Engine& engine, RenderTargetHandle handl
     ++engine.render_targets_version;
     if (has_next_generation(generation))
         engine.free_render_target_slots.push_back(handle.value);
+}
+
+/** Destroys a non-swapchain render target's attachments and keeps its record. */
+inline void release_render_target_record(Engine& engine, RenderTargetHandle handle) {
+    RenderTargetRecord* found = handle_find(engine.render_targets, handle);
+    if (!found || found->swapchain || !render_target_allocated(*found))
+        return;
+    found->released = true;
+    found->built = false;
+    found->color_texture = found->depth_texture = {};
+    ++engine.render_targets_version;
+}
+
+/**
+ * Disposes a target only its disposed owner names: its slot is offered for
+ * reuse, unless another target still takes its extent from it.
+ */
+inline void dispose_owned_render_target(Engine& engine, RenderTargetHandle handle) {
+    if (handle.value == invalid_handle)
+        return;
+    const bool scaled = std::any_of(engine.render_targets.begin(), engine.render_targets.end(),
+                                    [handle](const RenderTargetRecord& record) {
+                                        return !record.retired && record.scale_source == handle;
+                                    });
+    if (scaled)
+        release_render_target_record(engine, handle);
+    else
+        retire_render_target_record(engine, handle);
 }
 
 /** Engine identity in source data. Realm engines retain their actual owner;
@@ -7407,11 +7605,16 @@ inline bool has_sprite_renderers(const Engine& engine) {
     return !engine.sprite_renderer_contexts().empty();
 }
 
+/** A GPU device's `uncapturederror` event. */
+struct GpuErrorEvent : TargetEventFlags {
+    std::string message;
+};
+
 struct Engine::DeviceRecoveryState {
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> registrations;
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> in_flight;
     /** Each device generation's `uncapturederror` listeners. */
-    std::unordered_map<std::uint64_t, PlatformEventListeners<void(const std::string&)>>
+    std::unordered_map<std::uint64_t, PlatformEventListeners<void(const GpuErrorEvent&)>>
         error_listeners;
     std::unordered_map<const SceneState*, GpuTextureIdentity> environments;
     std::unordered_map<const SceneState*, std::size_t> renderable_counts;
@@ -7505,22 +7708,25 @@ inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture
             reference->record_sampler_object};
 }
 /**
- * The colour attachments a task's record builds (`buildRenderTarget`): a
+ * The targets a task's record builds (`buildRenderTarget`): a
  * render task its own target and, under MSAA, its resolve target unless the
  * target is shared; an effect task its target; a copy task its target and
  * resolve target; a geometry task its target; a post-process task its
  * output; a depth-resolve task its target while that has no depth texture.
- * Each build of a target the records allocate is a new colour texture.
+ * Each build of a target the records allocate makes new textures.
  */
-inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task) {
+inline void record_task_targets(Engine& engine, const FrameTaskRecord& task) {
     const auto build = [&engine](RenderTargetHandle target) {
         auto* record = handle_find(engine.render_targets, target);
         if (!record)
             return;
-        record->color_view = record->has_color;
-        if (record->has_color && !record->swapchain &&
-            record->allocation == TargetAllocation::record)
+        record->built = true;
+        if (record->swapchain || record->allocation != TargetAllocation::record)
+            return;
+        if (record->has_color)
             record->color_texture = publish_gpu_texture_identity(engine);
+        if (record->has_depth)
+            record->depth_texture = publish_gpu_texture_identity(engine);
     };
     switch (task.kind) {
     case FrameTaskKind::render:
@@ -7547,36 +7753,12 @@ inline void record_task_color_views(Engine& engine, const FrameTaskRecord& task)
     case FrameTaskKind::depth_resolve:
         // `!target._depthTexture`: none declared, or not yet allocated.
         if (const auto* target = handle_find(engine.render_targets, task.depth_resolve.target);
-            target && (!target->has_depth || !target->color_view))
+            target && (!target->has_depth || !target->built))
             build(task.depth_resolve.target);
         return;
     default:
         return;
     }
-}
-/** `rt._colorView`'s presence: the swapchain's always, another's once built, none once disposed. */
-[[nodiscard]] inline bool render_target_color_view_set(const Engine& engine,
-                                                       RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    return !record.retired && record.has_color && (record.swapchain || record.color_view);
-}
-/**
- * `rt._colorTexture`: null until a build allocated it and after disposal,
- * set with `_colorView`. The swapchain's is the texture each frame acquires
- * and a surface target's follows its resize replacements; neither is
- * represented.
- */
-[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
-render_target_color_texture(const Engine& engine, RenderTargetHandle target) {
-    const auto& record = handle_at(engine.render_targets, target);
-    if (!record.retired && record.swapchain)
-        throw std::runtime_error("The swapchain target's _colorTexture is not represented.");
-    if (!record.retired && record.allocation == TargetAllocation::surface)
-        throw std::runtime_error(
-            "A surface render-target texture's _colorTexture is not represented.");
-    if (!render_target_color_view_set(engine, target))
-        return std::nullopt;
-    return record.color_texture;
 }
 /**
  * `published`'s identity for the backend's allocation `allocation`: the one
@@ -7591,6 +7773,31 @@ published_attachment(Engine& engine, PublishedAttachment& published, std::uint64
         published.texture = publish_gpu_texture_identity(engine);
     published.allocation = allocation;
     return published.texture;
+}
+/**
+ * `rt._colorTexture`, or its `_depthTexture`: null for an attachment the
+ * target does not have, until a build allocated it and after disposal. The
+ * swapchain's is the texture each frame acquires, a surface target's follows
+ * its resize replacements, and an eager target's is its facade's
+ * `.texture`.
+ */
+[[nodiscard]] inline js::Nullable<GpuTextureIdentity>
+render_target_attachment(Engine& engine, RenderTargetHandle target, bool depth) {
+    auto& record = handle_at(engine.render_targets, target);
+    if (!render_target_allocated(record) || !(depth ? record.has_depth : record.has_color))
+        return std::nullopt;
+    if (record.swapchain)
+        return published_attachment(
+            engine, record.eager_color,
+            std::bit_cast<std::uint64_t>(engine.animation_frame_timestamp_ms));
+    if (record.allocation == TargetAllocation::record) {
+        if (!record.built)
+            return std::nullopt;
+        return depth ? record.depth_texture : record.color_texture;
+    }
+    return published_attachment(
+        engine, depth ? record.eager_depth : record.eager_color,
+        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
 }
 /**
  * `texture.texture` of a render-target or transmission-depth Texture2D: the
@@ -7614,17 +7821,12 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine,
     if (texture.depth_only || !record.has_color)
         throw std::runtime_error("A render target's depth facade does not represent the "
                                  "GPUTexture behind it.");
-    if (record.allocation == TargetAllocation::record) {
-        const js::Nullable<GpuTextureIdentity> built =
-            render_target_color_texture(engine, texture.target);
-        if (!built)
-            throw std::runtime_error(
-                "A frame-graph render target has no colour texture before its build.");
-        return *built;
-    }
-    return published_attachment(
-        engine, record.eager_color,
-        record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+    const js::Nullable<GpuTextureIdentity> built =
+        render_target_attachment(engine, texture.target, false);
+    if (!built)
+        throw std::runtime_error(
+            "A frame-graph render target has no colour texture before its build.");
+    return *built;
 }
 /** `texture.texture` of a stored Texture2D: its render source's (`render_texture_gpu_texture`). */
 inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
@@ -7640,21 +7842,10 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
         if (reference->source == RenderTextureSource::transmission_depth)
             return render_texture_gpu_texture(engine, *reference);
         if (reference->source == RenderTextureSource::render_target) {
-            auto& record = handle_at(engine.render_targets, reference->target);
-            if (!reference->depth_only && record.has_color) {
-                if (record.allocation == TargetAllocation::record) {
-                    const js::Nullable<GpuTextureIdentity> built =
-                        render_target_color_texture(engine, reference->target);
-                    return built ? *built : GpuTextureIdentity{};
-                }
-                return published_attachment(engine, record.eager_color,
-                                            record.allocation == TargetAllocation::surface
-                                                ? record.attachment_allocation
-                                                : 0);
-            }
-            return published_attachment(
-                engine, record.eager_depth,
-                record.allocation == TargetAllocation::surface ? record.attachment_allocation : 0);
+            const auto& record = handle_at(engine.render_targets, reference->target);
+            return render_target_attachment(engine, reference->target,
+                                            reference->depth_only || !record.has_color)
+                .value_or(GpuTextureIdentity{});
         }
     }
     GpuTextureIdentity id{};
@@ -7663,13 +7854,14 @@ inline GpuTextureIdentity stored_texture_gpu_texture(Engine& engine, const Store
     return id;
 }
 /**
- * `rt._colorView`: the one view `buildRenderTarget` creates with each
- * `_colorTexture`, so that allocation's ordinal names the view object too
- * (the shared counter gives no other object that ordinal).
+ * `rt._colorView`, or its `_depthView`: the one view `buildRenderTarget`
+ * creates with each texture, so that allocation's ordinal names the view
+ * object too (the shared counter gives no other object that ordinal).
  */
 [[nodiscard]] inline js::Nullable<GpuTextureView>
-render_target_color_view_object(const Engine& engine, RenderTargetHandle target) {
-    const js::Nullable<GpuTextureIdentity> texture = render_target_color_texture(engine, target);
+render_target_attachment_view(Engine& engine, RenderTargetHandle target, bool depth) {
+    const js::Nullable<GpuTextureIdentity> texture =
+        render_target_attachment(engine, target, depth);
     if (!texture)
         return std::nullopt;
     return GpuTextureView{*texture, texture->object};
@@ -7709,7 +7901,7 @@ GpuTextureIdentity shadow_texture_identity(const Engine& engine, ShadowGenerator
 std::size_t scene_renderable_count(const Scene& scene);
 /** `device.addEventListener("uncapturederror", ...)`: a second live addition of `identity` is ignored. */
 void add_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity,
-                            js::Callback<void(const std::string&)> listener, bool once = false);
+                            js::Callback<void(const GpuErrorEvent&)> listener, bool once = false);
 void remove_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity);
 void report_gpu_error(Engine& engine, const std::string& error);
 std::shared_ptr<DeviceRecoveryRegistration> enable_device_lost_scene_recovery(Engine& engine);
@@ -7962,7 +8154,6 @@ struct UiElementLeaseTable {
         visitor(record.children);
         visitor(record.markup_owner);
         visitor(record.markup_children);
-        visitor(record.click_callbacks);
         for (const auto& [event, listeners] : record.event_callbacks)
             visitor(listeners);
         visitor(record.file_change_callbacks);
@@ -8006,8 +8197,7 @@ inline void reclaim_ui_elements(Engine& engine) {
             engine.ui_element_retired(element);
         if (engine.ui_focused_element == element)
             engine.ui_focused_element = {};
-        if (engine.ui_text_selection == element)
-            engine.ui_text_selection = {};
+        engine.ui_control_requests.forget(element);
         std::erase_if(engine.ui_scroll_requests,
                       [&](const auto& request) { return request.first == element; });
         // Moved out first: destroying the references can end more leases,
@@ -8190,8 +8380,8 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
 
 /**
  * The object-local bounds a mesh has: the box its producer gave the pin's
- * Mesh (`has_bounds`; a `.babylon` mesh has none, though its geometry
- * records one), under whichever sides scene code assigned.
+ * Mesh (`has_bounds`; a `.babylon` mesh has none, `mesh_position_bounds`
+ * though it has), under whichever sides scene code assigned.
  */
 [[nodiscard]] inline MeshLocalBounds mesh_local_bounds(const Engine& engine,
                                                        const MeshRecord& mesh) {
@@ -8205,6 +8395,20 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
             bounds.maximum = geometry.bounds_max;
     }
     return bounds;
+}
+
+/**
+ * The box the pin folds from a mesh's own positions where it culls it
+ * (`computeLocalSphere`), whatever its `boundMin`/`boundMax` say: they bound
+ * a mesh without CPU positions alone.
+ */
+[[nodiscard]] inline MeshLocalBounds mesh_position_bounds(const Engine& engine,
+                                                          const MeshRecord& mesh) {
+    if (mesh.geometry < engine.geometries.size())
+        if (const ModelGeometry& geometry = engine.geometries[mesh.geometry];
+            !geometry.vertices.empty())
+            return {geometry.bounds_min, geometry.bounds_max};
+    return mesh_local_bounds(engine, mesh);
 }
 
 /**
@@ -8323,13 +8527,14 @@ template <typename Data>
 /** Stores a storage buffer in a disposed slot (at the next generation) or appends one. */
 [[nodiscard]] inline StorageBufferHandle
 store_storage_buffer_record(Engine& engine, Engine::StorageBufferRecord record) {
+    const double byte_length = record.byte_length;
     const auto slot = detail::allocate_generational_slot(
         engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
         "Native storage buffer handle space exhausted.",
         [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
             next.version = existing.version + 1;
         });
-    return StorageBufferHandle{slot.index, {}, slot.generation};
+    return StorageBufferHandle{slot.index, {}, slot.generation, byte_length};
 }
 
 /** The record `handle` names; a disposed one once its slot holds a later buffer. */
@@ -8356,6 +8561,7 @@ template <typename Data>
     if (byte_length != 0) {
         std::memcpy(record.bytes.data(), bytes.data(), byte_length);
     }
+    record.byte_length = static_cast<double>(byte_length);
     record.label = std::move(label);
     return store_storage_buffer_record(engine, std::move(record));
 }
@@ -8718,8 +8924,8 @@ material_source_texture(const Engine& engine, MaterialHandle material, MaterialT
         texture.data = record.base_color_texture;
         if (slot == MaterialTextureSlot::base_color && record.has_public_base_color_texture &&
             !texture.data.has_image()) {
-            texture.data.bytes.assign(record.base_color_fallback.begin(),
-                                      record.base_color_fallback.end());
+            const auto texel = record.base_color_fallback.value_or(white_texel);
+            texture.data.bytes.assign(texel.begin(), texel.end());
             texture.data.rgba_width = 1;
             texture.data.rgba_height = 1;
             texture.data.srgb = record.base_color_srgb;
@@ -9132,19 +9338,31 @@ struct SceneState {
 /**
  * Every pass a scene's frame graph executes, in order: the internal passes
  * ahead of every task, then each task followed by the passes it anchors.
+ * Stops at the first that `predicate` holds for, and answers whether one did.
  */
+template <class Predicate>
+[[nodiscard]] bool any_frame_pass(const SceneState& state, Predicate&& predicate) {
+    for (const SceneInternalPass& pass : state.internal_passes)
+        if (pass.after.value == invalid_handle && predicate(pass.task))
+            return true;
+    for (const TaskHandle task : state.tasks) {
+        if (predicate(task))
+            return true;
+        for (const SceneInternalPass& pass : state.internal_passes)
+            if (pass.after.value != invalid_handle && pass.after == task && predicate(pass.task))
+                return true;
+    }
+    return false;
+}
+
+/** The passes `any_frame_pass` visits, as a list a pass may change the scene under. */
 [[nodiscard]] inline std::vector<TaskHandle> scene_frame_passes(const SceneState& state) {
     std::vector<TaskHandle> passes;
     passes.reserve(state.tasks.size() + state.internal_passes.size());
-    for (const SceneInternalPass& pass : state.internal_passes)
-        if (pass.after.value == invalid_handle)
-            passes.push_back(pass.task);
-    for (const TaskHandle task : state.tasks) {
-        passes.push_back(task);
-        for (const SceneInternalPass& pass : state.internal_passes)
-            if (pass.after.value != invalid_handle && pass.after == task)
-                passes.push_back(pass.task);
-    }
+    (void)any_frame_pass(state, [&](TaskHandle pass) {
+        passes.push_back(pass);
+        return false;
+    });
     return passes;
 }
 
@@ -9464,7 +9682,7 @@ inline void rebuild_canvas_task_targets(Engine& engine) {
                 FrameTaskRecordState::pending_build)
                 continue;
             run_frame_task_record_override(engine, handle);
-            record_task_color_views(engine, handle_at(engine.frame_tasks, handle));
+            record_task_targets(engine, handle_at(engine.frame_tasks, handle));
         }
     }
 }
@@ -9580,83 +9798,28 @@ inline void read_depth_pyramid_sources(Engine& engine) {
     return record && record->swapchain;
 }
 
-/**
- * Whether `scene` draws over what its surface holds: the first pass of its frame
- * graph that writes the swapchain loads it (`clear: false`).
- */
-[[nodiscard]] inline bool scene_loads_surface(const Engine& engine, const Scene& scene) {
-    for (const TaskHandle handle : scene.frame_passes()) {
-        const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-        if (task.kind == FrameTaskKind::render && is_swapchain_target(engine, task.render.target))
-            return !task.render.clear;
-        if (task.kind == FrameTaskKind::copy && is_swapchain_target(engine, task.copy.target))
-            return false;
-        if (task.kind == FrameTaskKind::effect && is_swapchain_target(engine, task.effect.target))
-            return !task.effect.clear;
-        if (task.kind == FrameTaskKind::post_process)
-            for (const PostProcessPassOptions& pass : task.post_process.passes)
-                if (is_swapchain_target(engine, pass.output_target))
-                    return !pass.clear;
-    }
-    return false;
-}
+namespace pal {
+/** The pixels a target's attachments take at the canvas's present size. */
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
+render_target_extent(const Engine& engine, RenderTargetHandle target);
+} // namespace pal
 
 /**
- * Visit the registered scenes whose pixels a frame keeps, in
- * rendering-context order, until `visit` answers false. A registered scene
- * clears its surface unless `createOverlayScene` made it or its frame graph
- * loads the surface, so each surface keeps its last clearing scene and those
- * after it, without the suspended overlays. Renderers draw the first as their root.
+ * `RenderTarget._width` (`_height` when `height`): zero until a build and after disposal. The
+ * swapchain target's is the canvas backing store, which `setSurfaceSize` and each frame's
+ * `_refreshScRT` keep it at; a canvas-sized one is rebuilt with each canvas resize.
  */
-template <class Visit> void visit_composited_scenes(const Engine& engine, Visit visit) {
-    const auto scenes = engine.scenes();
-    for (auto at = scenes.begin(); at != scenes.end(); ++at) {
-        const std::shared_ptr<Scene>& scene = *at;
-        if (!scene || (scene->state->overlay_base && overlay_scene_suspended(engine, *scene)))
-            continue;
-        const bool cleared =
-            std::any_of(std::next(at), scenes.end(), [&](const std::shared_ptr<Scene>& later) {
-                return later && !later->state->overlay_base &&
-                       scene_on_surface(*later, scene->surface_canvas) &&
-                       !scene_loads_surface(engine, *later);
-            });
-        if (!cleared && !visit(scene))
-            return;
-    }
-}
-
-/** The first scene `visit_composited_scenes` visits, the frame's root; null when none. */
-[[nodiscard]] inline std::shared_ptr<Scene> composited_root(const Engine& engine) {
-    std::shared_ptr<Scene> root;
-    visit_composited_scenes(engine, [&root](const std::shared_ptr<Scene>& scene) {
-        root = scene;
-        return false;
-    });
-    return root;
-}
-
-/** Every scene `visit_composited_scenes` visits, as a run's plan holds them. */
-[[nodiscard]] inline std::vector<std::shared_ptr<Scene>> composited_scenes(const Engine& engine) {
-    std::vector<std::shared_ptr<Scene>> shown;
-    visit_composited_scenes(engine, [&shown](const std::shared_ptr<Scene>& scene) {
-        shown.push_back(scene);
-        return true;
-    });
-    return shown;
-}
-
-/**
- * `RenderTarget._width` (`_height` when `height`) of the swapchain target: the canvas backing
- * store, which `setSurfaceSize` and each frame's `_refreshScRT` keep it at. Another target's is
- * its frame-graph-built attachment's, which no native record holds.
- */
-[[nodiscard]] inline double swapchain_render_target_extent(Engine& engine,
-                                                           RenderTargetHandle target, bool height) {
-    if (!is_swapchain_target(engine, target))
-        throw std::runtime_error(
-            "RenderTarget._width and _height are read only on the swapchain target.");
+[[nodiscard]] inline double render_target_extent(Engine& engine, RenderTargetHandle target,
+                                                 bool height) {
     ensure_canvas_box(engine);
-    return static_cast<double>(height ? engine.options.height : engine.options.width);
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.swapchain)
+        return static_cast<double>(height ? engine.options.height : engine.options.width);
+    if (!render_target_allocated(record) ||
+        (record.allocation == TargetAllocation::record && !record.built))
+        return 0.0;
+    const auto [columns, rows] = pal::render_target_extent(engine, target);
+    return static_cast<double>(height ? rows : columns);
 }
 
 /** The live public config's color outputs, independent of execution gates. */
@@ -10801,16 +10964,16 @@ inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
         },
         texture);
 }
-LightHandle create_hemispheric_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_directional_light(Engine& engine, Vec3 direction, double intensity = 1.0);
-LightHandle create_point_light(Engine& engine, Vec3 position, double intensity = 1.0);
-LightHandle create_spot_light(Engine& engine, Vec3 position, Vec3 direction, double angle,
-                              float exponent, double intensity = 1.0);
+LightHandle create_hemispheric_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_directional_light(Engine& engine, Vec3d direction, double intensity = 1.0);
+LightHandle create_point_light(Engine& engine, Vec3d position, double intensity = 1.0);
+LightHandle create_spot_light(Engine& engine, Vec3d position, Vec3d direction, double angle,
+                              double exponent, double intensity = 1.0);
 // src/light/rect-area-light.ts createRectAreaLight, with its validateSize
 // checks; width, height and intensity are validating accessors upstream.
-LightHandle create_rect_area_light(Engine& engine, Vec3 position, double width, double height,
+LightHandle create_rect_area_light(Engine& engine, Vec3d position, double width, double height,
                                    double intensity);
-void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3 position);
+void set_rect_area_light_position(Engine& engine, LightHandle light, Vec3d position);
 void set_rect_area_light_width(Engine& engine, LightHandle light, double width);
 void set_rect_area_light_height(Engine& engine, LightHandle light, double height);
 void set_rect_area_light_intensity(Engine& engine, LightHandle light, double intensity);
@@ -10847,11 +11010,11 @@ void set_mesh_light_parent(Engine& engine, MeshHandle mesh, LightHandle light);
 void set_light_rotation_quaternion(Engine& engine, LightHandle light, Vec4 rotation);
 // Per-kind ObservableVec3 setters. Lighting and shadow fits read these fields;
 // light_world_matrix recomposes the current transform when consumed.
-void set_point_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3 direction);
-void set_directional_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_directional_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_point_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_hemispheric_light_direction(Engine& engine, LightHandle light, Vec3d direction);
+void set_directional_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_directional_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // src/scene/transform-node.ts createTransformNode: a SceneNode with the
 // pinned factory's own TRS defaults. Its setters take the same shape the
 // light vector setters take -- the field write plus the version bump a
@@ -10963,8 +11126,8 @@ BoundingBoxGizmoHandle create_bounding_box_gizmo(Engine& engine, UtilityLayerHan
                                                  std::optional<double> rotation_anchor_size);
 void attach_bounding_box_gizmo_to_node(Engine& engine, BoundingBoxGizmoHandle gizmo,
                                        TransformNodeHandle node);
-void set_spot_light_position(Engine& engine, LightHandle light, Vec3 position);
-void set_spot_light_direction(Engine& engine, LightHandle light, Vec3 direction);
+void set_spot_light_position(Engine& engine, LightHandle light, Vec3d position);
+void set_spot_light_direction(Engine& engine, LightHandle light, Vec3d direction);
 // The spot cone angle is an accessor upstream rather than a field: its setter
 // recomputes the cone cosine `_writeLightUbo` packs. The record holds both, so
 // this entry point writes the pair from the pin's own half-angle expression.
@@ -10985,42 +11148,14 @@ CameraHandle enable_orthographic_camera(Engine& engine, CameraHandle camera, dou
 RenderTargetHandle create_render_target(Engine& engine, RenderTargetOptions options);
 void dispose_render_target(Engine& engine, RenderTargetHandle handle);
 
-inline TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
-    (void)handle_at(engine.depth_pyramids, options.depth_pyramid);
-    RenderTargetOptions output_desc;
-    output_desc.samples = 1;
-    output_desc.has_color = true;
-    output_desc.has_depth = false;
-    output_desc.format = TextureFormatClass::rgba16_float;
-    output_desc.has_format = true;
-    output_desc.scale_source = options.source_texture.target;
-    output_desc.width_ratio = 1.0;
-    output_desc.height_ratio = 1.0;
-    options.output_target = create_render_target(engine, output_desc);
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::ssr;
-    task.source_scene = scene.state;
-    task.ssr = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-inline TaskHandle create_ssr_composite_task(Engine& engine, Scene&,
-                                            SsrCompositeTaskOptions options) {
-    RenderTargetOptions output_desc;
-    output_desc.samples = 1;
-    output_desc.has_color = true;
-    output_desc.has_depth = false;
-    output_desc.format = TextureFormatClass::rgba16_float;
-    output_desc.has_format = true;
-    output_desc.scale_source = options.color_texture.target;
-    output_desc.width_ratio = 1.0;
-    output_desc.height_ratio = 1.0;
-    options.output_target = create_render_target(engine, output_desc);
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::ssr_composite;
-    task.ssr_composite = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
+/** `createScreenSpaceReflectionTask` and its composite, refusing what the pin's creation does. */
+TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options);
+TaskHandle create_ssr_composite_task(Engine& engine, Scene& scene, SsrCompositeTaskOptions options);
+/**
+ * The checks an SSR task's or its composite's `record()` makes as registration
+ * builds `scene`'s frame graph: its inputs exist once an earlier task built them.
+ */
+void record_ssr_inputs(Engine& engine, const Scene& scene, TaskHandle handle);
 
 inline TaskHandle create_generate_mipmaps_task(Engine& engine, Scene&,
                                                GenerateMipMapsTaskOptions options) {
@@ -11033,7 +11168,9 @@ inline TaskHandle create_generate_mipmaps_task(Engine& engine, Scene&,
 
 inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task) {
     FrameTaskRecord& record = handle_at(engine.frame_tasks, task);
-    if (!record.ssr.reduced_enabled) {
+    // A later call returns the settings as the program left them.
+    if (!record.ssr.reduced_installed) {
+        record.ssr.reduced_installed = true;
         record.ssr.reduced_enabled = true;
         record.ssr.reduced_scale = 0.5;
     }
@@ -11045,6 +11182,64 @@ inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task)
                                                             const Scene& scene) {
     const CameraRecord* camera = handle_find(engine.cameras, scene.camera);
     return camera ? (std::min)(camera->far_plane, 100.0) : 100.0;
+}
+
+/** What a call adds to a fog, each with its own checks. */
+enum class VolumetricFogPart : std::uint8_t {
+    fog,
+    lights,
+    clustered_lights,
+    shadow_controls,
+    color_field,
+    emission_field,
+    environment_ambient,
+    far_field,
+    self_shadowing,
+    volumes,
+};
+
+/** Refuses what the pin refuses as `part` is added, `fog` holding it. */
+void validate_volumetric_fog_part(Engine& engine, const VolumetricFogRecord& fog,
+                                  VolumetricFogPart part);
+
+/** Adds `part` to a fog as `add` writes it; a refused one leaves the fog as it was. */
+template <class Add>
+void add_volumetric_fog_part(Engine& engine, VolumetricFogHandle fog, VolumetricFogPart part,
+                             Add&& add) {
+    VolumetricFogRecord next = handle_at(engine.volumetric_fogs, fog);
+    add(next);
+    validate_volumetric_fog_part(engine, next, part);
+    handle_at(engine.volumetric_fogs, fog) = std::move(next);
+}
+
+/** The pin's `_enableVolumetricFogLightSet`; `clustered` lights beside them weight the volume by phase. */
+inline void install_volumetric_fog_lights(const Engine& engine, VolumetricFogRecord& fog,
+                                          std::vector<VolumetricFogLightEntry> entries,
+                                          bool clustered = false) {
+    for (VolumetricFogLightEntry& entry : entries) {
+        const LightRecord& light = handle_at(engine.lights, entry.light);
+        entry.kind = light.kind;
+        if (!entry.has_explicit_shadows)
+            entry.shadows = light.shadow_generator.value != invalid_handle;
+        if (entry.shadows)
+            entry.shadow = light.shadow_generator;
+    }
+    fog.lighting_installed = true;
+    fog.selected_lights = std::move(entries);
+    fog.lighting_phase_free = !clustered && fog.sole_sun();
+    if (fog.sole_sun())
+        fog.sun = fog.selected_lights[0].light;
+}
+
+/** The lights an extension reads: those installed, else the fog's sun. */
+inline void install_volumetric_fog_sun(const Engine& engine, VolumetricFogRecord& fog,
+                                       bool clustered = false) {
+    if (fog.lighting_installed)
+        return;
+    std::vector<VolumetricFogLightEntry> entries;
+    if (fog.sun)
+        entries.push_back({.light = *fog.sun, .follows_sun = true});
+    install_volumetric_fog_lights(engine, fog, std::move(entries), clustered);
 }
 
 inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
@@ -11073,7 +11268,11 @@ inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
     record.temporal_reprojection = options.temporal_reprojection;
     record.temporal_history_weight = options.temporal_history_weight;
     record.density_uniform_float_count = options.density_uniform_float_count;
-    record.density_write_uniforms = options.density_write_uniforms;
+    record.density_callbacks = options.density_callbacks;
+    record.scene = scene.state;
+    record.installed_ray_distance_sampling = options.ray_distance_sampling;
+    record.installed_temporal_reprojection = options.temporal_reprojection;
+    validate_volumetric_fog_part(engine, record, VolumetricFogPart::fog);
     const VolumetricFogHandle handle{static_cast<std::uint32_t>(engine.volumetric_fogs.size())};
     engine.volumetric_fogs.push_back(std::move(record));
     scene.volumetric_fog = handle;
@@ -11162,26 +11361,30 @@ inline void dispose_volumetric_fog(Engine& engine, VolumetricFogHandle fog) {
     handle_at(engine.volumetric_fogs, fog).disposed = true;
 }
 
-inline void
-enable_volumetric_fog_color_field(Engine& engine, VolumetricFogHandle fog,
-                                  std::uint32_t uniform_float_count,
-                                  std::function<void(float*, std::size_t)> write_uniforms = {}) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.color_field_enabled = true;
-    record.color_field_uniform_float_count = uniform_float_count;
-    record.color_field_write_uniforms = std::move(write_uniforms);
-    record.record_medium_term(VolumetricFogMediumTermKind::color_field);
+inline void enable_volumetric_fog_color_field(Engine& engine, VolumetricFogHandle fog,
+                                              std::uint32_t uniform_float_count,
+                                              FogSourceCallbacks callbacks = {}) {
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::color_field,
+                            [&](VolumetricFogRecord& record) {
+                                record.record_medium_term(VolumetricFogMediumTermKind::color_field);
+                                install_volumetric_fog_sun(engine, record);
+                                record.color_field_enabled = true;
+                                record.color_field_uniform_float_count = uniform_float_count;
+                                record.color_field_callbacks = std::move(callbacks);
+                            });
 }
 
-inline void
-enable_volumetric_fog_emission_field(Engine& engine, VolumetricFogHandle fog,
-                                     std::uint32_t uniform_float_count,
-                                     std::function<void(float*, std::size_t)> write_uniforms = {}) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.emission_field_enabled = true;
-    record.emission_field_uniform_float_count = uniform_float_count;
-    record.emission_field_write_uniforms = std::move(write_uniforms);
-    record.record_medium_term(VolumetricFogMediumTermKind::emission_field);
+inline void enable_volumetric_fog_emission_field(Engine& engine, VolumetricFogHandle fog,
+                                                 std::uint32_t uniform_float_count,
+                                                 FogSourceCallbacks callbacks = {}) {
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::emission_field, [&](VolumetricFogRecord& record) {
+            record.record_medium_term(VolumetricFogMediumTermKind::emission_field);
+            install_volumetric_fog_sun(engine, record);
+            record.emission_field_enabled = true;
+            record.emission_field_uniform_float_count = uniform_float_count;
+            record.emission_field_callbacks = std::move(callbacks);
+        });
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_shadow_controls(Engine& engine,
@@ -11189,45 +11392,69 @@ inline VolumetricFogHandle enable_volumetric_fog_shadow_controls(Engine& engine,
                                                                  double shadow_darkening,
                                                                  double shadow_hardness,
                                                                  double shadowed_ray_intensity) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.shadow_controls_enabled = true;
-    record.shadow_darkening = shadow_darkening;
-    record.shadow_hardness = shadow_hardness;
-    record.shadowed_ray_intensity = shadowed_ray_intensity;
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::shadow_controls, [&](VolumetricFogRecord& record) {
+            const LightRecord* const sun =
+                record.sun ? handle_find(engine.lights, *record.sun) : nullptr;
+            if (record.lighting_installed || record.self_shadow_enabled)
+                throw std::runtime_error("#1169");
+            if (!sun || sun->kind != LightKind::directional ||
+                sun->shadow_generator.value == invalid_handle)
+                throw std::runtime_error("#1170");
+            // The controls sample the sun's map themselves over unshadowed lighting.
+            install_volumetric_fog_lights(
+                engine, record,
+                {{.light = *record.sun, .follows_sun = true, .has_explicit_shadows = true}});
+            record.shadow_controls_generator = sun->shadow_generator;
+            record.shadow_controls_enabled = true;
+            record.shadow_darkening = shadow_darkening;
+            record.shadow_hardness = shadow_hardness;
+            record.shadowed_ray_intensity = shadowed_ray_intensity;
+        });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_environment_ambient(Engine& engine,
                                                                      VolumetricFogHandle fog,
                                                                      double intensity) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.environment_ambient_enabled = true;
-    record.environment_ambient_intensity = intensity;
-    record.record_medium_term(VolumetricFogMediumTermKind::environment_ambient);
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::environment_ambient, [&](VolumetricFogRecord& record) {
+            record.record_medium_term(VolumetricFogMediumTermKind::environment_ambient);
+            install_volumetric_fog_sun(engine, record);
+            record.environment_ambient_enabled = true;
+            record.environment_ambient_intensity = intensity;
+        });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_far_field(Engine& engine, VolumetricFogHandle fog,
                                                            double max_opacity,
                                                            double sky_distance) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.far_field_enabled = true;
-    record.far_field_max_opacity = max_opacity;
-    record.far_field_sky_distance = sky_distance;
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::far_field,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.far_field_enabled)
+                                    throw std::runtime_error("#1147");
+                                record.far_field_enabled = true;
+                                record.far_field_max_opacity = max_opacity;
+                                record.far_field_sky_distance = sky_distance;
+                            });
     return fog;
 }
 
 inline VolumetricFogHandle enable_volumetric_fog_self_shadowing(Engine& engine,
                                                                 VolumetricFogHandle fog,
-                                                                std::uint32_t resolution,
-                                                                double extent, double strength,
-                                                                bool surfaces) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.self_shadow_enabled = true;
-    record.self_shadow_resolution = resolution;
-    record.self_shadow_extent = extent;
-    record.self_shadow_strength = strength;
-    record.self_shadow_surfaces = surfaces;
+                                                                double resolution, double extent,
+                                                                double strength, bool surfaces) {
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::self_shadowing,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.self_shadow_enabled)
+                                    throw std::runtime_error("#1165");
+                                record.self_shadow_enabled = true;
+                                record.self_shadow_resolution = resolution;
+                                record.self_shadow_extent = extent;
+                                record.self_shadow_strength = strength;
+                                record.self_shadow_surfaces = surfaces;
+                            });
     return fog;
 }
 
@@ -11479,7 +11706,7 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
     rec.density_mask_offset = options.density_mask_offset;
     rec.density_source_name = options.density_source_name;
     rec.density_uniform_float_count = options.density_uniform_float_count;
-    rec.density_write_uniforms = options.density_write_uniforms;
+    rec.density_callbacks = options.density_callbacks;
     const FogVolumeHandle handle{static_cast<std::uint32_t>(engine.fog_volumes.size())};
     engine.fog_volumes.push_back(std::move(rec));
     return handle;
@@ -11487,9 +11714,6 @@ inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions&
 
 inline void enable_volumetric_fog_volumes(Engine& engine, VolumetricFogHandle fog,
                                           const std::vector<FogVolumeHandle>& volumes) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.volumes_enabled = true;
-    record.volumes = volumes;
     std::vector<std::uint64_t> mask_ids;
     std::vector<std::string> source_names;
     std::uint32_t vectors = 1u + static_cast<std::uint32_t>(volumes.size()) * 12u;
@@ -11522,36 +11746,50 @@ inline void enable_volumetric_fog_volumes(Engine& engine, VolumetricFogHandle fo
             v.mask_slot = 0;
         }
     }
-    record.volume_uniform_vectors = vectors;
-    record.volume_mask_count = static_cast<std::uint32_t>(mask_ids.size());
+    add_volumetric_fog_part(
+        engine, fog, VolumetricFogPart::volumes, [&](VolumetricFogRecord& record) {
+            record.volumes_enabled = true;
+            record.volumes = volumes;
+            record.volume_uniform_vectors = vectors;
+            record.volume_mask_count = static_cast<std::uint32_t>(mask_ids.size());
+            install_volumetric_fog_sun(engine, record);
+            // Each volume tints the light it scatters: the injection weights it by phase.
+            record.lighting_phase_free = false;
+        });
 }
 
 inline void enable_volumetric_fog_lights(Engine& engine, VolumetricFogHandle fog,
                                          std::vector<VolumetricFogLightEntry> entries) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    for (auto& entry : entries) {
-        if (!entry.has_explicit_shadows && entry.light.value < engine.lights.size()) {
-            entry.shadows =
-                engine.lights[entry.light.value].shadow_generator.value != invalid_handle;
-        }
-    }
-    record.selected_lights_enabled = true;
-    record.selected_lights = std::move(entries);
-    if (record.selected_lights.size() == 1 &&
-        record.selected_lights[0].light.value < engine.lights.size() &&
-        engine.lights[record.selected_lights[0].light.value].kind == LightKind::directional) {
-        record.selected_sun_alone = true;
-        record.sun = record.selected_lights[0].light;
-    }
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::lights,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.lighting_installed)
+                                    throw std::runtime_error("#1148");
+                                install_volumetric_fog_lights(engine, record, std::move(entries));
+                            });
 }
 
 inline void enable_volumetric_fog_clustered_lights(Engine& engine, VolumetricFogHandle fog,
-                                                   ClusteredLightContainerHandle /*container*/,
-                                                   double radiance_scale, bool falloff_standard) {
-    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
-    record.clustered_lights_enabled = true;
-    record.clustered_radiance_scale = radiance_scale;
-    record.clustered_falloff_standard = falloff_standard;
+                                                   ClusteredLightContainerHandle container,
+                                                   std::function<double()> radiance_scale,
+                                                   bool falloff_standard) {
+    const ClusteredLightContainer& clusters =
+        handle_at(engine.clustered_light_containers, container);
+    add_volumetric_fog_part(engine, fog, VolumetricFogPart::clustered_lights,
+                            [&](VolumetricFogRecord& record) {
+                                if (record.self_shadow_enabled)
+                                    throw std::runtime_error("#1134");
+                                if (record.shadow_controls_enabled)
+                                    throw std::runtime_error("#1176");
+                                if (record.clustered_lights_enabled)
+                                    throw std::runtime_error("#1159");
+                                install_volumetric_fog_sun(engine, record, true);
+                                record.lighting_phase_free = false;
+                                record.clustered_lights_enabled = true;
+                                record.clustered_radiance_scale = std::move(radiance_scale);
+                                record.clustered_falloff_standard = falloff_standard;
+                                record.clustered_point_count = clusters.point_lights.size();
+                                record.clustered_spot_count = clusters.spot_lights.size();
+                            });
 }
 
 inline void enable_volumetric_fog_transparency(Engine& engine, VolumetricFogHandle fog) {
@@ -11686,7 +11924,8 @@ struct PcfSpotShadowOptions {
     double bias;
     double darkness;
     double near_plane;
-    double far_plane;
+    /** Absent, the light's range where the generator is made (`light.range === MAX_VALUE ? 10000 : light.range`). */
+    std::optional<double> far_plane;
 };
 
 /**
@@ -12050,7 +12289,12 @@ void dirty_camera_transform(CameraRecord& camera);
 void write_camera_scalar(CameraRecord& camera, double CameraRecord::* field, double value);
 void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::* vector,
                                    double Vec3d::* component, double value);
+/** `camera.target.<component> = value`, over the target in force. */
+void write_camera_target_component(CameraRecord& camera, double Vec3d::* component, double value);
+/** A camera's own vector's `set`: one dirty mark, whatever the values. */
 void set_camera_vector(CameraRecord& camera, Vec3d CameraRecord::* vector, Vec3d value);
+/** `camera.target.set(...)`, over the target in force. */
+void set_camera_target(CameraRecord& camera, Vec3d value);
 /** `setCameraLimits`: each limit `present_mask` names is written, an absent one removing its wall. */
 void write_camera_limits(Engine& engine, CameraHandle camera, std::uint32_t present_mask,
                          const std::array<std::optional<double>, 6>& limits);

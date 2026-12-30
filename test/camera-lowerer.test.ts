@@ -56,7 +56,6 @@ test("a scene with only a free camera links without the arc-rotate factory", (t)
     const free = lowerer.lowerFreeFactory();
     const controls = lowerer.lowerControls();
 
-    assert.match(math.header, /arc_rotate_eye_position/);
     assert.match(math.header, /camera_world_matrix/);
     assert.match(math.header, /camera_position/);
     assert.doesNotMatch(math.source, /create_arc_rotate_camera/);

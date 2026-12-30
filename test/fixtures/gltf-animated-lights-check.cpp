@@ -18,7 +18,7 @@ const char* bbl::pal::bblite_build_stamp() { return ""; }
 int main(int argc, char** argv) {
     bbl::Engine engine;
     bbl::AssetHandle handle;
-    const auto vec3 = [](const bbl::Vec3& value) {
+    const auto vec3 = [](const bbl::Vec3d& value) {
         return nlohmann::json{value.x, value.y, value.z};
     };
     for (int index = 1; index + 1 < argc; index += 2) {

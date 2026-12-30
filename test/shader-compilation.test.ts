@@ -34,6 +34,8 @@ import {
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import { emitNativeWgslProgram } from "../src/shader-wgsl-emitter.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
+import { composePinnedPbrVariant } from "../src/pinned-pbr-variants.js";
+import { importPinnedModule } from "../src/pinned-shader-composer.js";
 
 const tools = discoverDevelopmentTools();
 
@@ -370,6 +372,67 @@ test(
         }
     },
 );
+
+test("a velocity pass's own block stays a uniform on SDL_GPU, whatever its mesh carries", async () => {
+    const mesh = await importPinnedModule<Record<string, number>>(
+        "material/mesh-features.js",
+    );
+    const every = (...names: string[]) =>
+        names.reduce((bits, name) => bits | mesh[name]!, 0);
+    const uniforms = (wgsl: string) =>
+        [...wgsl.matchAll(/var<uniform>\s*(\w+)/g)].map((match) => match[1]!);
+    const carried = every(
+        "MSH_HAS_TANGENTS",
+        "MSH_HAS_MORPH_TARGETS",
+        "MSH_HAS_THIN_INSTANCES",
+        "MSH_HAS_INSTANCE_COLOR",
+        "MSH_HAS_VERTEX_COLOR",
+        "MSH_HAS_UV2",
+        "MSH_RECEIVE_SHADOWS",
+    );
+    for (const meshFeatures of [
+        0,
+        carried | every("MSH_HAS_SKELETON", "MSH_HAS_SKELETON_8"),
+        carried | every("MSH_VAT"),
+    ]) {
+        const { vertexWgsl } = await composePinnedPbrVariant(
+            {
+                doubleSided: false,
+                enableSpecularAA: true,
+                occlusionStrength: 0,
+            },
+            {
+                meshFeatures,
+                lightMode: 2,
+                ...(meshFeatures === 0
+                    ? {}
+                    : {
+                          shadowLights: [
+                              { lightIndex: 0, shadowType: "pcf" },
+                              { lightIndex: 1, shadowType: "esm" },
+                              { lightIndex: 2, shadowType: "csm" },
+                          ],
+                      }),
+                geometry: {
+                    attachments: ["LINEAR_VELOCITY"],
+                    emitColor: false,
+                    velocity: true,
+                },
+            },
+        );
+        const declared = uniforms(vertexWgsl);
+        assert.ok(declared.includes("gm"));
+        const kept = uniforms(
+            sdlUniformSource(
+                prepareSdlUniformAdaptation(vertexWgsl),
+                declared,
+                "velocity.vert",
+            ) ?? vertexWgsl,
+        );
+        assert.ok(kept.includes("gm"), kept.join());
+        assertUniformBufferCap(kept, "velocity.vert");
+    }
+});
 
 test("uniform adaptation admits only layout-compatible blocks and caps every stage", () => {
     const wgsl = `var<uniform> scene: Scene;

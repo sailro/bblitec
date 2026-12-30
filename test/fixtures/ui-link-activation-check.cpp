@@ -1,4 +1,5 @@
 #include "ui-suite-fixture.hpp"
+#include <bblite/pal_synthetic_events.hpp>
 
 namespace {
 std::vector<std::string> navigations;
@@ -47,6 +48,20 @@ UI_FIXTURE(ui_link_activation) {
         click(40);
         click(160);
         assert(navigations.size() == 3 && navigations.back() == "?quality=low");
+        // So does a click the program constructs, inside the link too.
+        const auto words = ui_create_element(engine, "span");
+        ui_append_child(engine, same, words);
+        const auto dispatch = [&](OwnedDomEvent::Kind kind) {
+            const auto event =
+                synthetic_event_from_options("click", kind, js::JsonValue::from_object({}));
+            event.dom->bubbles = true;
+            static_cast<void>(dispatch_synthetic_event(engine, DomEventTarget::node(words), event));
+        };
+        dispatch(OwnedDomEvent::Kind::Event);
+        assert(navigations.size() == 3);
+        dispatch(OwnedDomEvent::Kind::Mouse);
+        assert(navigations.size() == 4 && navigations.back() == "?quality=low");
+        navigations.pop_back();
         // An href written after projection makes the anchor a link.
         ui_set_attribute(engine, bare, "href", "?late=1");
         pal::update_ui_rml_runtime(runtime, 640, 480);

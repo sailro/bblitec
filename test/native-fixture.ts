@@ -17,10 +17,11 @@ import {
     type IncomingMessage,
     type ServerResponse,
 } from "node:http";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import type { TestContext } from "node:test";
 
 import type { Feature } from "../src/compiler/types.js";
+import { pinnedDepthStateHeader } from "../src/lowering/pinned-depth-state.js";
 import {
     discoverDevelopmentTools,
     discoverWindowsBuildTools,
@@ -52,6 +53,7 @@ import {
     sharedFixtureBuildCache,
     type FixtureCompile,
 } from "./native-fixture-cache.js";
+import { runCaptured } from "../src/tooling/logged-process.js";
 
 /** The development vcpkg install for `triplet` (the one scene builds link against). */
 export function developmentVcpkgRoot(triplet = "x64-windows"): string {
@@ -111,6 +113,16 @@ export function cppSection(
         end = source.indexOf(next, start);
     assert.ok(start >= 0 && end > start, `${first} through ${next}`);
     return source.slice(start, end);
+}
+
+/** Writes the generated depth convention, which the GPU headers read, under an include folder. */
+export function writePinnedDepthState(include: string): void {
+    const directory = join(include, "bblite/upstream");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "pinned_depth_state.hpp"),
+        pinnedDepthStateHeader(new LoweringContext()),
+    );
 }
 
 /** Isolate a namespace-level record, including its member implementations. */
@@ -1686,6 +1698,8 @@ export interface GeneratedProgramOptions {
     flags?: readonly string[];
     timeoutMs?: number;
     expectedOutput?: string;
+    /** Whether AddressSanitizer watches the run. */
+    asan?: boolean;
 }
 
 interface PreparedGeneratedProgram {
@@ -1706,7 +1720,10 @@ function prepareGeneratedProgram(
     const source = join(directory, "check.cpp");
     const executable = join(directory, "check.exe");
     writeFileSync(source, cpp);
-    const flags = options.flags ?? [];
+    const flags = [
+        ...(options.flags ?? []),
+        ...(options.asan ? ASAN_FLAGS : []),
+    ];
     return {
         executable,
         object: join(directory, "check.obj"),
@@ -1733,21 +1750,37 @@ export function withLocaleSupport(
     return `#include <bblite/pal_locale.hpp>\n${cpp}\n#pragma comment(lib, "icu.lib")\n#include "${implementation}"\n`;
 }
 
+export const ASAN_FLAGS: readonly string[] = ["-fsanitize=address"];
+
+/** The folder of clang-cl's sanitizer runtime, which a program built with `ASAN_FLAGS` loads. */
+export function asanRuntimeDirectory(tools: WindowsBuildTools): string {
+    return runCaptured(
+        tools.compiler,
+        ["--print-runtime-dir"],
+        "Find clang-cl's ASan runtime",
+    ).trim();
+}
+
+/** The environment a fixture runs in: the libraries it loads on its `PATH`. */
+export function fixtureRunEnvironment(
+    ...directories: readonly string[]
+): NodeJS.ProcessEnv {
+    return {
+        ...process.env,
+        PATH: [
+            ...directories,
+            join(nativeFixtureVcpkgRoot, "bin"),
+            process.env.PATH ?? "",
+        ].join(delimiter),
+    };
+}
+
 /**
  * Compiles one generated translation unit in `artifacts/<name>` with the
  * fixture's own `flags`, its preamble precompiled (`precompiledPreamble`),
  * and runs it: a failed assertion or an uncaught throw in the program fails
  * the caller. Returns what the program printed.
  */
-function fixtureRunEnvWithVcpkgBin(): NodeJS.ProcessEnv | undefined {
-    const vcpkgBin = join(nativeFixtureVcpkgRoot, "bin");
-    if (!existsSync(vcpkgBin)) return undefined;
-    return {
-        ...process.env,
-        PATH: `${vcpkgBin};${process.env.PATH ?? ""}`,
-    };
-}
-
 export function runGeneratedProgram(
     tools: WindowsBuildTools,
     name: string,
@@ -1761,9 +1794,10 @@ export function runGeneratedProgram(
         arguments_,
         preamble && compileReadingPreamble(tools, preamble, arguments_, object),
     );
-    const env = fixtureRunEnvWithVcpkgBin();
     const output = runFixtureExecutable(executable, {
-        ...(env ? { env } : {}),
+        env: fixtureRunEnvironment(
+            ...(options.asan ? [asanRuntimeDirectory(tools)] : []),
+        ),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)
@@ -1790,9 +1824,10 @@ export async function runGeneratedProgramAsync(
         preamble &&
             compileReadingPreambleAsync(tools, preamble, arguments_, object),
     );
-    const env = fixtureRunEnvWithVcpkgBin();
     const output = await runFixtureExecutableAsync(executable, {
-        ...(env ? { env } : {}),
+        env: fixtureRunEnvironment(
+            ...(options.asan ? [asanRuntimeDirectory(tools)] : []),
+        ),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)

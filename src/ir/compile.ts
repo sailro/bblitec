@@ -52,7 +52,10 @@ import {
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
-import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
+import {
+    installEngineReadsCpp,
+    STORE_SPELLING_KIND,
+} from "./engine-dispatch.js";
 import { engineReach, type EngineReach } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import { specializeGenerics } from "./specialize.js";
@@ -122,6 +125,7 @@ interface IrCompilation {
 function frontendProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
+    workers?: WorkerCompilation,
 ): IrProgram {
     return lowerProgram(
         compiler.program,
@@ -130,6 +134,7 @@ function frontendProgram(
         options.hostPage?.hostUi,
         compiler.startupFiles,
         pageLoaderOf(compiler, options),
+        workers?.namespace !== undefined,
     );
 }
 
@@ -147,7 +152,7 @@ function lowerIrProgram(
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
             compiler,
-            frontendProgram(compiler, options),
+            frontendProgram(compiler, options, workers),
             options,
             runtimeLocation,
             workers,
@@ -391,7 +396,7 @@ function compileIrProgram(
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
-            reached.ir = frontendProgram(compiler, options);
+            reached.ir = frontendProgram(compiler, options, workers);
             return compileLowered(
                 lowerIr(
                     compiler,
@@ -422,6 +427,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
         );
     const result = projectCompileResult({
         ...lowered.parts,
+        ...(lowered.facts.canvasReadyGate
+            ? { canvasReadyGate: true as const }
+            : {}),
         render: (features) => {
             const emitted = emitProgramUnits(
                 lowered.ir,
@@ -791,6 +799,7 @@ function engineProgram(
                               lowered.reach.hostUi,
                               entry,
                               lowered.facts.engineLocal !== undefined,
+                              documentUrlCpp(window),
                           ),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
@@ -838,11 +847,12 @@ function realmBody(
     document: readonly string[],
     entry: string,
     hasEngine: boolean,
+    documentUrl: string,
 ): string {
     return [
         // The renderer feature belongs to the whole binary, including worker modules.
         ...(hasEngine ? ["        realm.loop().await_engine_clock();"] : []),
-        "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
+        `        static_cast<void>(${installEngineReadsCpp("bbl::pal::window_document_engine()", documentUrl)});`,
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0
             ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]

@@ -21,8 +21,23 @@
 namespace bbl::pal {
 
 struct UiControlSchemeProperties {
-    Rml::PropertyId scheme, accent;
+    Rml::PropertyId scheme, accent, resize;
 };
+
+/** The axes the user resizes an element along (`resize`). */
+struct UiResizeAxes {
+    bool horizontal = false, vertical = false;
+    explicit operator bool() const { return horizontal || vertical; }
+};
+
+inline UiResizeAxes ui_resize_axes(Rml::Element& element,
+                                   const UiControlSchemeProperties& properties) {
+    // In the order of the property's keywords; the logical ones follow a horizontal writing mode.
+    constexpr std::array<UiResizeAxes, 6> axes{
+        {{}, {true, true}, {true, false}, {false, true}, {true, false}, {false, true}}};
+    const auto* value = element.GetProperty(properties.resize);
+    return value ? axes.at(static_cast<std::size_t>(value->Get<int>())) : UiResizeAxes{};
+}
 
 /** Instances `Decorator`, a control decorator painted by the element's color scheme. */
 template <typename Decorator>
@@ -51,7 +66,10 @@ inline UiControlSchemeProperties register_ui_control_scheme_properties() {
                             .AddParser("keyword", "auto")
                             .AddParser("color")
                             .GetId();
-    return {scheme, accent};
+    const auto resize = Rml::StyleSheetSpecification::RegisterProperty("resize", "none", false)
+                            .AddParser("keyword", "none, both, horizontal, vertical, inline, block")
+                            .GetId();
+    return {scheme, accent, resize};
 }
 
 struct UiRgba {
@@ -60,6 +78,13 @@ struct UiRgba {
 };
 
 enum class UiControlState : std::uint8_t { Normal, Hovered, Pressed, Disabled };
+
+inline UiControlState ui_control_state(const Rml::Element& element) {
+    return element.IsPseudoClassSet("disabled") ? UiControlState::Disabled
+           : element.IsPseudoClassSet("active") ? UiControlState::Pressed
+           : element.IsPseudoClassSet("hover")  ? UiControlState::Hovered
+                                                : UiControlState::Normal;
+}
 
 /** One scheme's control colors, indexed by UiControlState. */
 struct UiControlPalette {
