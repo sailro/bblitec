@@ -10965,6 +10965,18 @@ inline constexpr std::array array_prototype_methods{
 // ── native objects as dynamic code makes them ─────────────────────────
 
 namespace detail {
+/** What a native array of `T` holds of an element of dynamic data: none of a hole, nor of an undefined `T` has no value for. */
+template <typename T, typename Source>
+[[nodiscard]] js::Slot slot_of([[maybe_unused]] const Source& element) {
+    if constexpr (std::is_same_v<Source, Value>) {
+        if (element.template is<Hole>())
+            return js::Slot::hole;
+        if constexpr (js::default_is_value_v<T>)
+            if (element.template is<Undefined>())
+                return js::Slot::undefined;
+    }
+    return js::Slot::element;
+}
 template <typename T>
 std::optional<std::vector<std::string>> native_own_keys([[maybe_unused]] const T& object) {
     constexpr auto kind = native_kind<T>();
@@ -11133,6 +11145,18 @@ std::optional<bool> edit_native_set(js::Set<V> set, NativeEdit edit, const Value
     set.clear();
     return true;
 }
+/** Appends each of `elements` to a native array, as `read` makes it: a slot that holds none (`slot_of`) stays empty. */
+template <typename T, typename Source, typename Read>
+void append_slots(js::Array<T>& target, const js::Array<Source>& elements, Read&& read) {
+    target.reserve(target.size() + elements.size());
+    for (const auto& element : elements) {
+        const js::Slot slot = slot_of<T>(element);
+        if (slot == js::Slot::element)
+            target.push_back(read(element));
+        else
+            js::array_leave_empty(target, target.size() + 1, slot);
+    }
+}
 template <typename T>
 std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& key,
                                 const Value& value) {
@@ -11145,19 +11169,21 @@ std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& k
             return std::nullopt;
         return record_delete(object, to_string(key));
     } else if constexpr (is_native_array<T>) {
+        T target = object;
+        if (edit == NativeEdit::remove) {
+            const auto index = js::json_property_index(to_string(key));
+            if (!index)
+                throw js::NamedError("TypeError",
+                                     "Cannot delete property 'length' of [object Array]");
+            js::array_empty_slot(target, *index);
+            return true;
+        }
         if (edit != NativeEdit::replace && edit != NativeEdit::append)
             return std::nullopt;
-        const auto& elements = *key.get_if<Array<Value>>();
         T stored;
-        stored.reserve(elements.size());
-        for (const auto& element : elements) {
-            if (element.template is<Hole>())
-                js::array_leave_empty(stored, stored.size() + 1);
-            else
-                stored.push_back(
-                    unbox_native<typename T::value_type>(read_slot(element), "An array's element"));
-        }
-        T target = object;
+        append_slots(stored, *key.get_if<Array<Value>>(), [](const Value& element) {
+            return unbox_native<typename T::value_type>(element, "An array's element");
+        });
         if (edit == NativeEdit::replace)
             target.clear();
         target.append_range(stored, js::Holes::kept);
@@ -11399,10 +11425,27 @@ inline void define_own_property(const Value& target, const std::string& name,
         }
     }
     if (const auto* array = target.get_if<Array<Value>>()) {
-        if (name == "length" || js::json_property_index(name))
-            throw js::NamedError("TypeError", "Array index descriptors are not supported");
-        if (frozen(*array) && !has_own(target, name))
+        const bool own = has_own(target, name);
+        if (frozen(*array) && !own)
             reject();
+        const auto index = js::json_property_index(name);
+        if (index || name == "length") {
+            // An element has every attribute, and the length only that of being writable.
+            const bool attributes = own && index;
+            if (desc.accessor() || !desc.writable.value_or(own) ||
+                desc.enumerable.value_or(attributes) != index.has_value() ||
+                desc.configurable.value_or(attributes) != index.has_value())
+                throw Unsupported("Object.defineProperty of an array's '" + name +
+                                  "' with attributes of its own is not represented.");
+            if (frozen(*array) && desc.value)
+                reject();
+            PropertyCache cache;
+            if (desc.value && !index)
+                set(target, name, *desc.value, cache);
+            else if (index && (desc.value || !own))
+                set_element(target, static_cast<double>(*index), desc.value.value_or(Value()));
+            return;
+        }
         define_own_property(array_properties(*array, true), name, desc);
         return;
     }
@@ -11970,7 +12013,10 @@ template <typename T, typename Member> struct ElementsMirror final : js::ArrayMi
                       : js::ArrayStorage<Member>::empty(values.slot(index));
     }
     void write(std::size_t index, const Member& element) override {
-        js::array_index_write(values, index) = read_document<T>(element, "An element store");
+        if (slot_of<T>(element) == js::Slot::hole)
+            js::array_empty_slot(values, index);
+        else
+            js::array_index_write(values, index) = read_document<T>(element, "An element store");
     }
     void gc_trace(const js::TraceVisitor& visitor) const override { visitor(values); }
 };
@@ -12139,9 +12185,7 @@ template <typename... Each>
 }
 template <typename T, typename Source>
 void append_elements(js::Array<T>& made, const js::Array<Source>& values, const char* site) {
-    made.reserve(values.size());
-    for (const auto& value : values)
-        made.push_back(read_document<T>(value, site));
+    append_slots(made, values, [&](const Source& value) { return read_document<T>(value, site); });
 }
 } // namespace detail
 

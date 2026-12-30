@@ -37,7 +37,7 @@ Rules:
 | RegExp | Literals and `RegExp` construction, `test`, `exec`, `replace` with callbacks, captured `split`; flags `g`/`i`/`u` only, no match `index`/`groups` |
 | Intl | `Intl.NumberFormat(locale, options)` `format`, `toLocaleString` |
 | Encoding | UTF-8 `TextEncoder`, `TextDecoder` `decode` |
-| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, functions, typed arrays and named array properties, and of a plain value on an engine object's writable member; `Object.defineProperty(globalThis, ...)` |
+| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, functions, typed arrays and named array properties, and of a plain value on an array's elements and `length` or an engine object's writable member; `Object.defineProperty(globalThis, ...)` |
 | JSON | `parse` (no reviver), `stringify` (`toJSON`, no replacer) |
 | Date | `Date.now`, `Date.UTC`, time-value construction, UTC getters/setters, `setTime`, `toISOString`, `valueOf`; no local getters, component construction, or `Date.parse` |
 | Functions | `call`, `apply`, `bind` |

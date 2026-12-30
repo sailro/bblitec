@@ -6368,6 +6368,18 @@ inline void array_leave_empty(Array<T>& values, std::size_t count, Slot slot = S
         throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
 }
 
+/** `delete values[index]`, of a slot within an Array: it holds no element, and no value. */
+template <typename T> void array_empty_slot(Array<T>& values, std::size_t index) {
+    if constexpr (std::default_initializable<T>) {
+        if (index >= values.size())
+            return;
+        values.require_owned();
+        values[index] = ArrayStorage<T>::empty(Slot::hole);
+        values.set_slots(index, index + 1, Slot::hole);
+    } else
+        throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
+}
+
 /** An Array's slot as a callback that takes `undefined` is given it: its element, none where it is empty. */
 template <typename T> struct ElementSlot {
     const T* element = nullptr;

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { compileIrSource } from "../src/ir/compile.js";
@@ -6728,7 +6729,69 @@ const REFUSED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
     ["const, popped by an unknown found a function", /'pop' is not spelled/],
     ["const, popped by a callback given its this", /forEach takes 1 argument/],
 ]);
+/** The traps the native program stops in, by what it says: a property its object's type has not, a row that is a list, a method of a method. */
+const STOPPED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
+    ["getter run by Object.assign", /property write of 'n' is not represented/],
+    ["element destructured into, rest", /Unexpected variant member/],
+    ["const, popped by a call called", /read of 'call' on a function/],
+]);
 const ROW = "interface Row { id: number }";
+
+/** A program with each name it declares at its top followed by `suffix`: several make one program. */
+function withOwnNames(source: string, suffix: string): string {
+    const file = ts.createSourceFile(
+        "trap.ts",
+        source,
+        ts.ScriptTarget.ESNext,
+        true,
+    );
+    const own = new Set<string>();
+    const declare = (name: ts.BindingName): void => {
+        if (ts.isIdentifier(name)) own.add(name.text);
+        else
+            for (const element of name.elements)
+                if (ts.isBindingElement(element)) declare(element.name);
+    };
+    for (const statement of file.statements)
+        if (ts.isVariableStatement(statement))
+            for (const each of statement.declarationList.declarations)
+                declare(each.name);
+        else if (
+            (ts.isFunctionDeclaration(statement) ||
+                ts.isClassDeclaration(statement) ||
+                ts.isInterfaceDeclaration(statement) ||
+                ts.isTypeAliasDeclaration(statement)) &&
+            statement.name
+        )
+            own.add(statement.name.text);
+    let text = "";
+    let copied = 0;
+    const visit = (node: ts.Node): void => {
+        if (ts.isIdentifier(node) && own.has(node.text)) {
+            const { parent } = node;
+            const shorthand =
+                ts.isShorthandPropertyAssignment(parent) ||
+                (ts.isBindingElement(parent) &&
+                    ts.isObjectBindingPattern(parent.parent) &&
+                    !parent.propertyName);
+            const member =
+                (ts.isPropertyAccessExpression(parent) ||
+                    ts.isPropertyAssignment(parent) ||
+                    ts.isClassElement(parent) ||
+                    ts.isTypeElement(parent)) &&
+                parent.name === node;
+            const field =
+                ts.isBindingElement(parent) && parent.propertyName === node;
+            if (!member && !field) {
+                text += `${source.slice(copied, node.getStart(file))}${shorthand ? `${node.text}: ` : ""}${node.text}${suffix}`;
+                copied = node.end;
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return text + source.slice(copied);
+}
 
 test("no array Node leaves a hole in is proved to have none", async () => {
     const wrong: string[] = [];
@@ -6748,6 +6811,81 @@ test("no array Node leaves a hole in is proved to have none", async () => {
             wrong.push(name);
     }
     assert.deepEqual(wrong, []);
+});
+
+test("an array has the holes Node leaves in it, however its stores are ordered", async (t) => {
+    const shown =
+        "console.log(rows.length, rows.map((row) => row === undefined ? -1 : row.id), rows.findIndex((row) => row === undefined));";
+    for (const [name, message] of REFUSED_HOLE_TRAPS)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `${ROW}\n${holeTraps.get(name)!}\n${shown}\nexport {};`,
+                    { fileName: "refused-trap.ts" },
+                ),
+            message,
+            name,
+        );
+    // A removal taken as a value says every array of its program may be
+    // shortened: those traps are a program of their own, to hide no other.
+    const taking = /\b(?:pop|splice)\b(?!\()|\[name\]/;
+    const accepted = [...holeTraps].filter(
+        ([name]) =>
+            !REFUSED_HOLE_TRAPS.has(name) && !STOPPED_HOLE_TRAPS.has(name),
+    );
+    await t.test(
+        "a trap stops where it is not represented",
+        { skip: !native },
+        () => {
+            for (const [name, message] of STOPPED_HOLE_TRAPS) {
+                const { cpp } = compileIrSource(
+                    `${ROW}\n${holeTraps.get(name)!}\n${shown}\nexport {};`,
+                    { fileName: "stopped-trap.ts" },
+                );
+                assert.throws(
+                    () => {
+                        runGeneratedProgram(
+                            native!,
+                            "ir-emit/stopped-trap",
+                            cpp,
+                        );
+                    },
+                    message,
+                    name,
+                );
+            }
+        },
+    );
+    for (const [program, traps] of [
+        ["hole-traps", accepted.filter(([, trap]) => !taking.test(trap))],
+        ["taken-hole-traps", accepted.filter(([, trap]) => taking.test(trap))],
+    ] as const) {
+        assert.ok(traps.length > 0);
+        const run = traps
+            .map(([name, trap], at) =>
+                withOwnNames(
+                    `${trap}\nconsole.log(${JSON.stringify(name)});\n${shown}`,
+                    `_${at}`,
+                ),
+            )
+            .join("\n");
+        const { cpp, manifest } = compileIrSource(
+            `${ROW}\n${run}\nexport {};`,
+            {
+                fileName: `${program}.ts`,
+            },
+        );
+        await expectNodeOutput(
+            t,
+            program,
+            cpp,
+            `${ROW}\n(async () => {\n${run}\n})();`,
+            {
+                settled: true,
+                flags: irRuntimeMacroFlags(manifest.features),
+            },
+        );
+    }
 });
 
 test("a search gives its callback undefined for the slots it removes, whatever removes them, as Node does", (t) => {
@@ -6785,6 +6923,36 @@ const counts = [1, 2, 3];
 console.log(counts.findIndex((count) => { counts.pop(); counts.pop(); return !(count > 0); }), seen);`;
     const { cpp } = compileIrSource(source, { fileName: "cut-searches.ts" });
     return expectNodeOutput(t, "cut-searches", cpp, source);
+});
+
+test("a deleted element, a copy and a definition leave a native array the slots Node leaves", (t) => {
+    const source = `const counts: number[] = [1, 2, 3];
+console.log(delete counts[1], delete counts[7], counts, counts.length, 1 in counts, counts[1]);
+const names: string[] = ["a", "b", "c"];
+delete names[2];
+console.log(names, names.findIndex((name) => name === undefined), names.map((name) => name.length));
+const made = new Array<string>(3);
+made[2] = "z";
+let copied: string[] = ["y"];
+copied = structuredClone(made);
+console.log(copied.findIndex((name) => name === undefined), copied.find((name) => name === undefined), copied);
+for (const name of copied) console.log(name === undefined);
+const read = (text: string): number[] => JSON.parse(text);
+const xs = read("[1,2,3]");
+xs[5] = 4;
+console.log(xs.findIndex((x) => x === undefined), xs);
+const lengths = Array.from({ length: 2 }) as string[];
+console.log(lengths.findIndex((text) => text === undefined), lengths.length);
+const fixed: number[] = [1, 2, 3];
+Object.defineProperty(fixed, "length", { value: 1 });
+Object.defineProperty(fixed, 0, { value: 5 });
+Object.defineProperty(fixed, 3, { value: 9, writable: true, enumerable: true, configurable: true });
+console.log(fixed, fixed.length);
+const given: number[] = [1];
+Object.assign(given, { 3: 4 });
+console.log(given.findIndex((x) => x === undefined), given);`;
+    const { cpp } = compileIrSource(source, { fileName: "deleted-slots.ts" });
+    return expectNodeOutput(t, "deleted-slots", cpp, source);
 });
 
 test("a loop over an array gives the holes a store left as undefined, as Node does", (t) => {
