@@ -31,6 +31,7 @@ import {
     runNativeFixtureCompiler,
     pinnedVec3HeaderFlag,
 } from "./native-fixture.js";
+import { nodeRun } from "./language-construct-programs.js";
 import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
 import {
     DEFAULT_UPSTREAM_EMIT_OPTIONS,
@@ -3053,6 +3054,97 @@ function put(engine: Engine, scene: Scene, solid: Solid): void {
         // A function doing nothing else goes with its value.
         assert.doesNotMatch(compile(""), /_cut\(/);
     });
+
+test("evaluates what a statement holds before a helper call moved before it, as Node does", (t) => {
+    /** Each form, and whether the call is moved: what runs code before it keeps it in place. */
+    const forms: readonly (readonly [expression: string, moved: boolean])[] = [
+        ["[total, made({ n: 3 }).n]", true],
+        ["[total + 1, made({ n: 3 }).n]", true],
+        ["[-total, made({ n: 3 }).n]", true],
+        ["[`t${total}`, made({ n: 3 }).n]", true],
+        ["[total > 1 ? 1 : 0, made({ n: 3 }).n]", true],
+        ["[total && 5, made({ n: 3 }).n]", true],
+        ["[none ?? total, made({ n: 3 }).n]", true],
+        ["[table[total % 3], made({ n: 3 }).n]", true],
+        ["[[5, 6, 7][total % 3], made({ n: 3 }).n]", true],
+        ["{ a: total * 2, b: made({ n: 3 }).n }", true],
+        ["[[total], made({ n: 3 }).n]", true],
+        ["[{ x: held.total + 1 }, made({ n: 3 }).n]", true],
+        ["[{ ...held }, made({ n: 3 }).n]", true],
+        ["[held.list.length, made({ n: 3 }).n]", true],
+        ["[Box.count, made({ n: 3 }).n]", true],
+        ["[Box.count + 1, made({ n: 3 }).n]", true],
+        ["[box.read(), made({ n: 3 }).n]", false],
+        ["[Math.max(total, 0), made({ n: 3 }).n]", false],
+        ["[held.list.includes(1), made({ n: 3 }).n]", false],
+        ["[typeof held.list[0], made({ n: 3 }).n]", true],
+        ["[0 in held.list, made({ n: 3 }).n]", true],
+        ["[held.list.slice(), made({ n: 3 }).n]", false],
+        ["[held.list.join(), made({ n: 3 }).n]", false],
+        ["[held?.total, made({ n: 3 }).n]", true],
+        ["[...listed(), made({ n: 3 })]", false],
+        ["spread(listed())", false],
+        ["[...held.list, made({ n: 3 }).n]", false],
+        ["String.fromCharCode(64 + total, made({ n: 65 }).n)", true],
+        ["held.list.concat(made({ n: 3 }).n)", true],
+        ["[total, made({ n: 3 }).n, total, made({ n: 4 }).n, total]", true],
+    ];
+    const lengthVec3 =
+        "const lengthVec3 = ({ x, y, z }: { x: number; y: number; z: number }) => Math.hypot(x, y, z);";
+    const program = (imported: string) => `${imported}
+let total = 1;
+const none: number | undefined = undefined;
+const table = [5, 6, 7];
+const held = { list: [1], total: 1 };
+class Box { static count = 1; own = 1; read(): number { return this.own; } }
+const box = new Box();
+function made(props: { n: number }): { n: number } {
+    const result = { n: 0 };
+    console.log("helper", total);
+    Object.assign(result, props);
+    total++;
+    held.total++;
+    held.list = [];
+    table[2] = 60;
+    Box.count++;
+    box.own++;
+    return result;
+}
+function* listed(): Generator<{ n: number }> {
+    console.log("listed", total);
+    yield { n: total };
+}
+function spread(iterable: Iterable<{ n: number }>): unknown {
+    return [...iterable, made({ n: 3 })];
+}
+${forms.map(([form], index) => `function form${index}(): unknown { return ${form.startsWith("{") ? `(${form})` : form}; }`).join("\n")}
+${forms.map((_, index) => `held.list = [1]; console.log(${index}, JSON.stringify(form${index}()));`).join("\n")}
+console.log(lengthVec3({ x: 3, y: 4, z: 0 }));
+`;
+    const { cpp, manifest } = compileIrSource(
+        program('import { lengthVec3 } from "babylon-lite";'),
+        { fileName: "helper-call-order.ts" },
+    );
+    for (const [index, [form, moved]] of forms.entries()) {
+        const body = new RegExp(`_form${index}\\(\\) \\{([^]*?)\\n\\}`).exec(
+            cpp,
+        )?.[1];
+        assert.ok(body, form);
+        assert.equal(body.includes('"helper"'), moved, `${form}\n${body}`);
+    }
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) return t.skip("no native tools");
+    const expected = nodeRun(program(lengthVec3));
+    assert.equal(expected.uncaught, undefined);
+    runGeneratedProgram(tools, "ir-engine-native/helper-call-order", cpp, {
+        expectedOutput: expected.stdout,
+        flags: [
+            ...irRuntimeMacroFlags(manifest.features),
+            ...OBSERVE_CONSOLE_FLAGS,
+            pinnedVec3HeaderFlag(),
+        ],
+    });
+});
 
 test("refuses a function's run-time use of a value only generation holds", () => {
     const refuses = (functions: string, body: string, message: RegExp) =>

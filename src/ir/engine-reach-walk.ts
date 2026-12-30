@@ -218,6 +218,7 @@ import {
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import {
+    calleeOperand,
     containsThrow,
     mayFallThrough,
     returnedValues,
@@ -268,23 +269,6 @@ function particleElement(
               bridge: index,
           }
         : refuse(at.node, PARTICLE_2D_BRIDGE_REFUSALS.index);
-}
-
-/**
- * What a call evaluates before its arguments, in run order: its receiver, or
- * the value it calls.
- */
-function calleeReached(
-    state: ReachState,
-    { callee }: IrExpression & { kind: "call" },
-): void {
-    const evaluated =
-        callee.kind === "value"
-            ? callee.value
-            : callee.kind === "method" || callee.kind === "intrinsic"
-              ? callee.receiver
-              : undefined;
-    if (evaluated) expression(state, evaluated);
 }
 
 /** Walks an argument expression and records any reached material shader variants on it. */
@@ -562,7 +546,10 @@ function expression(
                 const running =
                     called !== undefined &&
                     state.engineFunctions.running.has(called);
-                if (!running) calleeReached(state, value);
+                if (!running) {
+                    const operand = calleeOperand(value.callee);
+                    if (operand) expression(state, operand);
+                }
                 const args = value.arguments.map((argument) => {
                     if (running && argument.spread)
                         refuse(

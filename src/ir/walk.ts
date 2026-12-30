@@ -12,6 +12,15 @@ import {
     type IrStatement,
 } from "./model.js";
 
+/** What a call evaluates before its arguments: its receiver, or the function value it calls. */
+export function calleeOperand(callee: IrCallee): IrExpression | undefined {
+    return callee.kind === "value"
+        ? callee.value
+        : "receiver" in callee
+          ? callee.receiver
+          : undefined;
+}
+
 /**
  * Visits every expression (and, with `visitStatement` and `visitBlock`,
  * every statement and block) of an IR tree; a closure's body is its own
@@ -45,20 +54,9 @@ export function walker(
                 break;
             case "call": {
                 const callee = value.callee;
-                if (
-                    callee.kind === "method" ||
-                    callee.kind === "super-method" ||
-                    callee.kind === "private"
-                )
-                    expression(callee.receiver);
-                else if (callee.kind === "keyed-method") {
-                    expression(callee.receiver);
-                    expression(callee.key);
-                } else if (callee.kind === "function" && callee.receiver)
-                    expression(callee.receiver);
-                else if (callee.kind === "value") expression(callee.value);
-                else if (callee.kind === "intrinsic" && callee.receiver)
-                    expression(callee.receiver);
+                const operand = calleeOperand(callee);
+                if (operand) expression(operand);
+                if (callee.kind === "keyed-method") expression(callee.key);
                 const args = value.arguments;
                 for (let i = 0; i < args.length; i++)
                     expression(args[i]!.value);

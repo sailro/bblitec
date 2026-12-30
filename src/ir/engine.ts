@@ -31,7 +31,12 @@ import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
 import { moduleRelativeAssetHelper } from "../compiler/module-relative-assets.js";
-import { hasEffects, hasOwnEffect, type AccessorReads } from "./effects.js";
+import {
+    givesTheSameAnytime,
+    hasEffects,
+    hasOwnEffect,
+    type AccessorReads,
+} from "./effects.js";
 import {
     runsUnwritten,
     unwrittenCalls,
@@ -149,6 +154,7 @@ import {
     frozenArgument,
     type IrArgument,
     type IrBlock,
+    type IrCallee,
     type IrClass,
     type IrExpression,
     type IrFunction,
@@ -172,6 +178,7 @@ export {
 };
 import {
     argumentAt,
+    calleeOperand,
     containsReturn,
     nestedBlocks,
     readsThis,
@@ -5956,124 +5963,204 @@ function forwardsShaderOptions(fn: IrFunction): boolean {
  * an array element, an object field, the value returned) declared by a
  * fresh local just before the statement, which reads the local instead, as
  * long as nothing the statement evaluates before the call runs code: the
- * calls keep their run order. Whether one was.
+ * calls keep their run order. What the statement evaluates before such a call,
+ * which may write what it reads, is declared before it too. Whether a call was.
  */
 export function hoistCalls(
     fn: IrFunction,
     hoists: (call: IrExpression) => boolean,
     nextId: () => number,
     reads: AccessorReads,
-    rebuilt?: (from: IrExpression, to: IrExpression) => void,
+    rebuilt: (from: IrExpression, to: IrExpression) => void = () => {},
 ): boolean {
     let any = false;
-    const around = (from: IrExpression, to: IrExpression): IrExpression => {
-        rebuilt?.(from, to);
-        return to;
-    };
     rewriteBlocks(fn.body, (statement) => {
+        const value =
+            statement.kind === "expression" || statement.kind === "return"
+                ? statement.value
+                : statement.kind === "declare"
+                  ? statement.initializer
+                  : undefined;
+        // A statement that is the call itself is inlined where it is.
+        if (!value || (statement.kind !== "return" && hoists(unview(value))))
+            return undefined;
+        const first = declaredFirst(value, hoists, reads);
+        if (first.length === 0) return undefined;
+        any = true;
         const declared: IrStatement[] = [];
-        // Once a part the statement evaluates runs code, a later call
-        // moved before the statement would run before it.
-        let ordered = true;
-        const visit = (value: IrExpression): IrExpression => {
-            if (ordered && hoists(unview(value))) {
+        const rewritten = rewriteInRunOrder(value, hoists, reads, {
+            part(from, to) {
+                if (from !== first[declared.length]) return to;
                 const local: IrLocal = {
                     id: nextId(),
                     name: "element",
-                    type: value.type,
-                    declaration: value.node,
+                    type: from.type,
+                    declaration: from.node,
                     function: fn,
                     captured: false,
                     reassigned: false,
                 };
                 fn.locals.push(local);
-                declared.push({ kind: "declare", local, initializer: value });
+                declared.push({ kind: "declare", local, initializer: to });
                 return {
-                    node: value.node,
-                    type: value.type,
+                    node: from.node,
+                    type: from.type,
                     kind: "local",
                     local,
                 };
-            }
-            if (value.kind === "call") {
-                const callee = value.callee;
-                if (
-                    "receiver" in callee &&
-                    callee.receiver &&
-                    hasEffects(callee.receiver, reads)
-                )
-                    ordered = false;
-                const args = value.arguments.map((argument) => ({
-                    ...argument,
-                    value: visit(argument.value),
-                }));
-                // The call runs after its arguments, before what follows.
-                ordered = false;
-                return args.some(
-                    (argument, index) =>
-                        argument.value !== value.arguments[index]!.value,
-                )
-                    ? around(value, { ...value, arguments: args })
-                    : value;
-            }
-            if (value.kind === "array") {
-                const elements = value.elements.map((element) => ({
-                    ...element,
-                    value: visit(element.value),
-                }));
-                return elements.some(
-                    (element, index) =>
-                        element.value !== value.elements[index]!.value,
-                )
-                    ? around(value, { ...value, elements })
-                    : value;
-            }
-            if (value.kind === "object") {
-                const fields = value.fields.map(visit);
-                return fields.some(
-                    (field, index) => field !== value.fields[index],
-                )
-                    ? around(value, { ...value, fields })
-                    : value;
-            }
-            if (value.kind === "view") {
-                const inner = visit(value.value);
-                return inner === value.value
-                    ? value
-                    : around(value, { ...value, value: inner });
-            }
-            if (
-                value.kind === "property" ||
-                (value.kind === "element" && !hasEffects(value.index, reads))
-            ) {
-                const object = visit(value.object);
-                // An accessor the read runs is run after the object's call.
-                if (hasOwnEffect(value, reads)) ordered = false;
-                return object === value.object
-                    ? value
-                    : around(value, { ...value, object });
-            }
-            if (hasEffects(value, reads)) ordered = false;
-            return value;
-        };
-        // A statement that is the call itself is inlined where it is.
-        const top = (value: IrExpression): IrExpression =>
-            hoists(unview(value)) ? value : visit(value);
-        const rewritten: IrStatement | undefined =
-            statement.kind === "expression"
-                ? { ...statement, value: top(statement.value) }
-                : statement.kind === "declare" && statement.initializer
-                  ? { ...statement, initializer: top(statement.initializer) }
-                  : statement.kind === "return" && statement.value
-                    ? { ...statement, value: visit(statement.value) }
-                    : undefined;
-        if (!rewritten || declared.length === 0) return undefined;
-        any = true;
-        return [...declared, rewritten];
+            },
+            rebuilt,
+        });
+        return [
+            ...declared,
+            statement.kind === "declare"
+                ? { ...statement, initializer: rewritten }
+                : { ...statement, value: rewritten },
+        ];
     });
     return any;
 }
 
+/**
+ * What `hoistCalls` declares of `value`, in run order: its calls, and each
+ * part evaluated before the last of them that evaluated later could give
+ * another value.
+ */
+function declaredFirst(
+    value: IrExpression,
+    hoists: (call: IrExpression) => boolean,
+    reads: AccessorReads,
+): readonly IrExpression[] {
+    const parts: IrExpression[] = [];
+    let calls = 0;
+    rewriteInRunOrder(value, hoists, reads, {
+        part(part) {
+            if (hoists(unview(part))) calls = parts.push(part);
+            else if (
+                !["this", "class", "global"].includes(part.kind) &&
+                !givesTheSameAnytime(part)
+            ) {
+                // The read of a member stands for those of what holds it.
+                while (parts.length > calls && holds(part, parts.at(-1)!))
+                    parts.pop();
+                parts.push(part);
+            }
+            return part;
+        },
+        rebuilt() {},
+    });
+    return parts.slice(0, calls);
+}
+
+/** Whether a member's read is made of `inner`, an object it is read from. */
+function holds(read: IrExpression, inner: IrExpression): boolean {
+    const object =
+        read.kind === "property" || read.kind === "element"
+            ? read.object
+            : read.kind === "view"
+              ? read.value
+              : undefined;
+    return object !== undefined && (object === inner || holds(object, inner));
+}
+
+/**
+ * Rewrites, in run order, each part a statement evaluates of `value`
+ * before it runs code: a call `hoists` answers for, and a read. A call's
+ * callee and arguments, an array's elements, an object's fields and the
+ * object of a member are parts of their own; what one of them became makes
+ * its holder anew (`rebuilt`).
+ */
+function rewriteInRunOrder(
+    value: IrExpression,
+    hoists: (call: IrExpression) => boolean,
+    reads: AccessorReads,
+    each: {
+        readonly part: (from: IrExpression, to: IrExpression) => IrExpression;
+        readonly rebuilt: (from: IrExpression, to: IrExpression) => void;
+    },
+): IrExpression {
+    // Once a part runs code, a later call moved before the statement would
+    // run before it.
+    let ordered = true;
+    const around = <T extends IrExpression>(
+        from: T,
+        changed: Partial<T>,
+    ): T => {
+        const entries = Object.entries(changed) as [keyof T, unknown][];
+        if (entries.every(([key, field]) => from[key] === field)) return from;
+        const to = { ...from, ...changed };
+        each.rebuilt(from, to);
+        return to;
+    };
+    const list = <T extends IrArgument>(items: readonly T[]): readonly T[] => {
+        const visited = items.map((item) => {
+            const to = visit(item.value);
+            // It is iterated before what follows it is evaluated.
+            if (item.spread) ordered = false;
+            return to === item.value ? item : { ...item, value: to };
+        });
+        return visited.some((item, index) => item !== items[index])
+            ? visited
+            : items;
+    };
+    const visitCallee = (callee: IrCallee): IrCallee => {
+        const read = calleeOperand(callee);
+        if (!read) return callee;
+        if (
+            hasEffects(read, reads) ||
+            (callee.kind === "keyed-method" && hasEffects(callee.key, reads))
+        ) {
+            ordered = false;
+            return callee;
+        }
+        const to = visit(read);
+        return to === read
+            ? callee
+            : callee.kind === "value"
+              ? { ...callee, value: to }
+              : ({ ...callee, receiver: to } as IrCallee);
+    };
+    const visit = (from: IrExpression): IrExpression => {
+        if (!ordered) return from;
+        if (hoists(unview(from))) return each.part(from, from);
+        switch (from.kind) {
+            case "call": {
+                const callee = visitCallee(from.callee);
+                const args = list(from.arguments);
+                // The call runs after its arguments, before what follows.
+                ordered = false;
+                return around(from, { callee, arguments: args });
+            }
+            case "array":
+                return around(from, { elements: list(from.elements) });
+            case "object": {
+                const fields = from.fields.map(visit);
+                return fields.some(
+                    (field, index) => field !== from.fields[index],
+                )
+                    ? around(from, { fields })
+                    : from;
+            }
+            case "view":
+                return around(from, { value: visit(from.value) });
+            case "property":
+            case "element": {
+                if (from.kind === "element" && hasEffects(from.index, reads))
+                    break;
+                const to = around(from, { object: visit(from.object) });
+                // An accessor the read runs is run after the object's call.
+                if (hasOwnEffect(from, reads)) ordered = false;
+                return ordered ? each.part(from, to) : to;
+            }
+        }
+        if (hasEffects(from, reads)) {
+            ordered = false;
+            return from;
+        }
+        return each.part(from, from);
+    };
+    return visit(value);
+}
 /**
  * Whether a type is a record (no engine object itself, no array) with a
  * property holding an engine object, or a dictionary of them
