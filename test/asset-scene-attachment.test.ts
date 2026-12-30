@@ -230,24 +230,24 @@ nlohmann::json snapshot(const Scene& scene) {
     std::vector<std::uint32_t> groups;
     for (const auto group : scene.animation_groups) groups.push_back(group.value);
     return {{"camera", scene.camera.value == invalid_handle ? -1 : static_cast<int>(scene.camera.value)},
-        {"color", scene.clear_color.r}, {"meshes", scene.meshes.size()}, {"lights", scene.lights.size()},
+        {"color", scene.clear_color[0]}, {"meshes", scene.meshes.size()}, {"lights", scene.lights.size()},
         {"groups", groups}, {"callbacks", scene.before_render.size()}};
 }
 void check(const nlohmann::json& test_case) {
     const auto& input = test_case.at("input"); const auto variant = test_case.at("variant").get<std::size_t>();
     Engine engine; Scene scene; scene.engine = &engine;
     if (input.at("existingCamera").get<bool>()) scene.camera = CameraHandle{8};
-    scene.clear_color.r = 7; scene.before_render.push_back([](double) {});
+    scene.clear_color.set(0, 7.0); scene.before_render.push_back([](double) {});
     engine.assets.emplace_back(); auto& record = engine.assets.back();
     record.meshes = {MeshHandle{0}}; record.lights = {LightHandle{0}};
     record.has_camera = input.at("camera").get<bool>(); record.camera = CameraHandle{3};
-    record.has_clear_color = input.at("color").get<bool>(); record.clear_color.r = 4;
+    record.has_clear_color = input.at("color").get<bool>(); record.clear_color.set(0, 4.0);
     for (const auto& group : input.at("groups")) record.animation_groups.push_back(AnimationGroupHandle{group.get<std::uint32_t>()});
     record.animation_tick = [](double) {};
     record.animation_seek = [](double) {};
     nlohmann::json events = nlohmann::json::array();
     record.scene_setup = [&](Scene& target) {
-        assert(&target == &scene); events.push_back(snapshot(target)); target.clear_color.r = 9;
+        assert(&target == &scene); events.push_back(snapshot(target)); target.clear_color.set(0, 9.0);
         if (input.value("failSetup", false)) throw std::runtime_error("setup");
     };
     fail_mesh = input.value("failMesh", false);
@@ -499,7 +499,7 @@ nlohmann::json check(const nlohmann::json& test_case) {
     scene.disposables.push_back([] {});
     std::vector<std::size_t> hooks{scene.before_render[0].identity()};
     for (std::size_t index = 0; index < input.at("added").get<std::size_t>(); ++index) {
-        scene.animation_groups.insert(scene.animation_groups.end(), record.animation_groups.begin(), record.animation_groups.end());
+        for (const auto group : record.animation_groups) scene.animation_groups.push_back(group);
         record.before_render_hook = [](double) {};
         scene.before_render.push_back(record.before_render_hook);
         hooks.push_back(record.before_render_hook.identity());

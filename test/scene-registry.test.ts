@@ -348,6 +348,7 @@ test("registers unique generated scene targets", () => {
             "regression-two-ssr",
             "regression-cookies",
             "regression-splat-scenes",
+            "regression-container-removal",
             "regression-layered-environments",
             "regression-environment-after-registration",
             "regression-environment-after-start",

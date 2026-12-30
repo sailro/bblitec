@@ -29,6 +29,7 @@ import {
     isDictionarySite,
     isFunction,
     documentNames,
+    emptySlot,
     isJsonSite,
     isLayout,
     isMapSite,
@@ -619,6 +620,7 @@ export function analyzeStorage(
             );
         },
         namesField: (value, name) => documentNames(checker, value.type, name),
+        emptySlot: (value) => emptySlot(checker, value),
         holdsNoObject: (value, name) =>
             (storedNode(value)?.values ?? []).every(
                 (each) =>

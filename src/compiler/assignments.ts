@@ -747,6 +747,42 @@ export const CLUSTERED_LIGHT_FIELDS: Readonly<
     direction: { kind: "vector", spot: true },
 };
 
+/** An object of the program's that an engine record keeps for its numbers (`bbl::SharedLanes`). */
+interface SharedLanes {
+    /** Where the record keeps it. */
+    readonly cpp: string;
+    /** The object's member holding each lane, in order. */
+    readonly lanes: readonly string[];
+    /** What makes the field of the program's object, and gives that object back. */
+    readonly hold: string;
+    readonly value: string;
+}
+
+/** The field `name` of an engine object of `kind`, where the program's object is what it keeps. */
+export function sharedLanes(
+    kind: string | undefined,
+    name: string,
+    object: string,
+    engine: () => string,
+): SharedLanes | undefined {
+    if (kind === "scene" && name === "clearColor")
+        return {
+            cpp: `${object}.clear_color`,
+            lanes: ["r", "g", "b", "a"],
+            hold: "bbl::ir::clear_color",
+            value: "bbl::ir::clear_color_value",
+        };
+    return kind === "clustered-light" &&
+        CLUSTERED_LIGHT_FIELDS[name]?.kind === "vector"
+        ? {
+              cpp: `bbl::clustered_light_at(${engine()}, ${object}).${name}`,
+              lanes: ["0", "1", "2"],
+              hold: "bbl::ir::clustered_vector",
+              value: "bbl::ir::clustered_vector_value",
+          }
+        : undefined;
+}
+
 /** A clustered container's numbers, each with its native record's field. */
 export const CLUSTERED_CONTAINER_FIELDS: Readonly<Record<string, string>> = {
     horizontalTiles: "horizontal_tiles",

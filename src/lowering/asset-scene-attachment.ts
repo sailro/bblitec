@@ -230,7 +230,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                         );
                     const groups = lowerer.expression(spread.expression);
                     return [
-                        `${indent}scene.animation_groups.insert(scene.animation_groups.end(), ${groups}.begin(), ${groups}.end());`,
+                        `${indent}scene.animation_groups.append_range(${groups});`,
                     ];
                 }
                 if (

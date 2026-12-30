@@ -890,6 +890,74 @@ private:
     return static_cast<const detail::ProgramArray&>(*vector.program()).array;
 }
 
+namespace detail {
+/** The `{ r, g, b, a }` a program shares with a scene or a container. */
+class ProgramColor final : public ProgramNumbers {
+public:
+    explicit ProgramColor(Value stored) : color(std::move(stored)) {}
+    [[nodiscard]] double read(std::size_t lane) const override {
+        const Value held = get(color, names.at(lane), caches_[lane]);
+        return lane == 3 && held.is<Undefined>() ? 1.0 : to_number(held);
+    }
+    void write(std::size_t lane, double value) override {
+        ir::set(color, names.at(lane), Value(value), caches_[lane]);
+    }
+    const Value color;
+
+private:
+    static constexpr std::array<std::string_view, 4> names{"r", "g", "b", "a"};
+    mutable std::array<PropertyCache, 4> caches_;
+};
+} // namespace detail
+
+/** The clear colour a scene or a container keeps of `color`: the object itself. */
+[[nodiscard]] inline ClearColor clear_color(Value color) {
+    return ClearColor(std::make_shared<detail::ProgramColor>(std::move(color)));
+}
+
+/** A `clearColor` read whole: the object its owner keeps, the same one at each read. */
+[[nodiscard]] inline Value clear_color_value(ClearColor& color) {
+    if (!color.program()) {
+        static const Shape& shape = Shape::literal({"r", "g", "b", "a"});
+        color = clear_color(make_object(
+            shape, {Value(color[0]), Value(color[1]), Value(color[2]), Value(color[3])}));
+    }
+    return static_cast<const detail::ProgramColor&>(*color.program()).color;
+}
+
+namespace detail {
+/** The program's array of a scene's list, which only the scene's operations edit. */
+template <typename T> class ProgramSceneList final : public SceneListArray<T> {
+public:
+    explicit ProgramSceneList(const std::vector<T>& values) {
+        array.reserve(values.size());
+        for (const T& value : values)
+            push(value);
+        array.retained_storage()->writes =
+            std::is_same_v<T, MeshHandle> ? ArrayWrites::scene_meshes : ArrayWrites::scene_lights;
+    }
+    void push(const T& value) override { array.push_back(box_engine(value)); }
+    void erase(std::size_t index) override {
+        array.erase(array.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    void clear() override { array.clear(); }
+    void trace(const js::TraceVisitor& visitor) const override { visitor(array); }
+    Array<Value> array;
+};
+} // namespace detail
+
+/**
+ * A scene's list read whole (`scene.lights`): one array, the same at each
+ * read, holding what the scene holds then. A program's own write of it is a
+ * TypeError: the pin's `meshes` and `lights` are what its operations built
+ * renderables and light slots from.
+ */
+template <typename T> [[nodiscard]] Value scene_list(SceneList<T>& list) {
+    if (!list.array())
+        list.share(std::make_shared<detail::ProgramSceneList<T>>(list));
+    return Value(static_cast<const detail::ProgramSceneList<T>&>(*list.array()).array);
+}
+
 /** A clustered container's `pointLights`, or its `spotLights`: a list of its lights as they are now. */
 [[nodiscard]] inline Value
 clustered_lights_value(Engine& engine, ClusteredLightContainerHandle container, bool spot) {
@@ -1385,16 +1453,7 @@ template <typename Event> [[nodiscard]] Value event_composed_path_value(const Ev
     return Value(std::move(out));
 }
 
-[[nodiscard]] inline Color4 color4_of(const Value& value) {
-    PropertyCache rc, gc, bc, ac;
-    const Value a = get(value, "a", ac);
-    return Color4{
-        static_cast<float>(to_number(get(value, "r", rc))),
-        static_cast<float>(to_number(get(value, "g", gc))),
-        static_cast<float>(to_number(get(value, "b", bc))),
-        a.is<Undefined>() ? 1.0f : static_cast<float>(to_number(a)),
-    };
-}
+[[nodiscard]] inline Color4 color4_of(const Value& value) { return clear_color(value); }
 
 /**
  * An AssetContainer the program holds as a value: a loaded one's asset, or an
@@ -1473,10 +1532,10 @@ template <typename Visit> void each_entity(const Container& container, const Vis
 
 /** Gives a record the clear colour, the camera and the animation groups the program's object holds now. */
 inline void read_container(Engine& engine, const Container& container, AssetRecord& record) {
-    const Value clear_color = container.field("clearColor");
-    record.has_clear_color = truthy(clear_color);
+    const Value color = container.field("clearColor");
+    record.has_clear_color = truthy(color);
     if (record.has_clear_color)
-        record.clear_color = color4_of(clear_color);
+        record.clear_color = clear_color(color);
     const Value camera = container.field("camera");
     record.has_camera = truthy(camera);
     if (record.has_camera)

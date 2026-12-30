@@ -18,6 +18,7 @@ import {
     functionRefOf,
     handleOf,
     heldEquals,
+    heldOptional,
     isPrimitiveVariant,
     membersOf,
     promiseOf,
@@ -534,9 +535,16 @@ export function convertSpelled(
     to: Held,
     node: ts.Node,
 ): string {
+    // An empty slot boxes as what the pin's holds.
+    const slot =
+        spelled.emptySlot && to === "value"
+            ? heldOptional(spelled.emptySlot, spelled.held)
+            : undefined;
     return this.convert(
-        spelled.cpp,
-        spelled.held,
+        slot
+            ? this.convert(spelled.cpp, spelled.held, slot, node)
+            : spelled.cpp,
+        slot ?? spelled.held,
         to,
         node,
         spelled.absent,

@@ -470,7 +470,7 @@ const VARIANTS: readonly Variant[] = [
                 ({ scene, lights }) => {
                     scene.lights.splice(2, 0, lights[2]!);
                 },
-                "scene.lights.insert(scene.lights.begin() + 2, LightHandle{2});",
+                "{ const std::vector<LightHandle> after(scene.lights.begin() + 2, scene.lights.end()); while (scene.lights.size() > 2) scene.lights.erase(scene.lights.end() - 1); scene.lights.push_back(LightHandle{2}); for (const LightHandle light : after) scene.lights.push_back(light); }",
             ),
             ...sweep(
                 "colour uniform",

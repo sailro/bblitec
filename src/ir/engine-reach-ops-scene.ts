@@ -269,6 +269,7 @@ import {
     recordAnimationPaths,
     recordAnimationTargetCpp,
 } from "./record-animation.js";
+import { noteRecomposition } from "./built-materials.js";
 import { recordSceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
 import { walkFunction } from "./walk.js";
@@ -1420,6 +1421,7 @@ export function operation(
     const reached = engineOperation(name);
     if (!reached) return refuseUnknownOperation(name, call);
     libraryUrlSources(state, name, call, reached);
+    noteRecomposition(state, call, name, args, atRunTime);
     // A group operation on a property group runs the property one in
     // place of the glTF one its row spells (`PROPERTY_GROUP_OPERATIONS`).
     const propertyVariant =

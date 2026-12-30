@@ -529,7 +529,12 @@ int main() {
     enable(first, {0, 0, 0}, {0, 1, 0});
     scene.lights.erase(scene.lights.begin());
     enable(first, {1, 0, 0}, {0, 1, 0});
-    scene.lights.insert(scene.lights.begin(), first);
+    {
+        const std::vector<LightHandle> others = scene.lights;
+        scene.lights.clear();
+        scene.lights.push_back(first);
+        for (const LightHandle other : others) scene.lights.push_back(other);
+    }
     enable(LightHandle{64}, {1, 0, 0}, {0, 1, 0});
     LightCookieCpuState state;
     const auto update = [&] {

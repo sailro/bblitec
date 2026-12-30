@@ -5,9 +5,11 @@
  */
 import type ts from "typescript";
 import { isNullable } from "../compiler/type-facts.js";
+import { clearColorObserved } from "./scene-clear-color.js";
 import {
     CLUSTERED_CONTAINER_FIELDS,
     CLUSTERED_LIGHT_FIELDS,
+    sharedLanes,
     gltfGroupFieldStore,
     lightProperties,
     lightSetter,
@@ -184,6 +186,7 @@ import {
 import {
     engineConstantName,
     generationValue,
+    objectFields,
     possibleValues,
     recordMember,
     unview,
@@ -1297,22 +1300,34 @@ export function emitEngineWrite(
         if (field)
             return `${recordAt(`${engine()}.clustered_light_containers`, object.cpp)}.${field} = ${spellDouble(value, name)};`;
     }
-    const clusteredField =
-        object.handle === "clustered-light"
-            ? CLUSTERED_LIGHT_FIELDS[name]
-            : undefined;
-    if (clusteredField)
-        return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${
-            clusteredField.kind === "number"
-                ? spellDouble(value, name)
-                : `bbl::ir::clustered_vector(${
-                      value.boxed?.() ??
-                      refuse(
-                          node,
-                          `A clustered light's ${name} is not held as a value here.`,
-                      )
-                  })`
-        };`;
+    if (
+        object.handle === "clustered-light" &&
+        CLUSTERED_LIGHT_FIELDS[name]?.kind === "number"
+    )
+        return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${spellDouble(value, name)};`;
+    const shared = sharedLanes(object.handle, name, object.cpp, engine);
+    if (
+        shared &&
+        (object.handle !== "scene" || clearColorObserved(options.program))
+    ) {
+        // A colour written at the store is no other object of the program's.
+        const written = objectFields(value.expression);
+        const lanes =
+            object.handle === "scene" &&
+            written &&
+            [...written.keys()].join() === shared.lanes.join()
+                ? shared.lanes.map((lane) => value.field?.(lane))
+                : [];
+        if (lanes.length > 0 && lanes.every((lane) => lane !== undefined))
+            return `${shared.cpp} = bbl::ClearColor{${lanes.map((lane) => spellDouble(lane, name)).join(", ")}};`;
+        return `${shared.cpp} = ${shared.hold}(${
+            value.boxed?.() ??
+            refuse(
+                node,
+                `The ${name} of a ${object.handle} is not held as a value here.`,
+            )
+        });`;
+    }
     const location =
         object.handle &&
         fieldLocation(object.handle, name, object.cpp, engine());
@@ -1387,18 +1402,15 @@ export function emitEngineVectorComponentWrite(
             ),
         ];
     }
-    if (
-        object.handle === "clustered-light" &&
-        CLUSTERED_LIGHT_FIELDS[vector]?.kind === "vector" &&
-        ["0", "1", "2"].includes(component)
-    ) {
-        const lanes = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${vector}`;
+    const shared = sharedLanes(object.handle, vector, object.cpp, engine);
+    if (shared?.lanes.includes(component)) {
+        const lane = shared.lanes.indexOf(component);
         const number = spellDouble(value, component);
         return [
-            `${lanes}.set(${component}, ${
+            `${shared.cpp}.set(${lane}, ${
                 operator === undefined
                     ? number
-                    : `${lanes}[${component}] ${arithmetic(operator, node)} (${number})`
+                    : `${shared.cpp}[${lane}] ${arithmetic(operator, node)} (${number})`
             });`,
         ];
     }

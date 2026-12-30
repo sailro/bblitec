@@ -412,6 +412,7 @@ Repository fixtures against pinned Babylon Lite.
 | two-shadows | <img src="images/scenes/regression-two-shadows.png" alt="Two scenes with shadows rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Shadows |
 | splat-scenes | <img src="images/scenes/regression-splat-scenes.png" alt="Gaussian clouds in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Gaussian Clouds in Layered Scenes |
 | offscreen-scene | <img src="images/scenes/regression-offscreen-scene.png" alt="Scene rendering only offscreen" width="160"> | pixel‑perfect | pixel‑perfect | Scene Rendering Only Offscreen |
+| container-removal | <img src="images/scenes/regression-container-removal.png" alt="Container removal rendering" width="160"> | pixel‑perfect | pixel‑perfect | Container Removal |
 | layered-environments | <img src="images/scenes/regression-layered-environments.png" alt="Environments in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environments in Layered Scenes |
 | environment-after-registration | <img src="images/scenes/regression-environment-after-registration.png" alt="Environment loaded after its scene is registered rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environment Loaded After Registration |
 | environment-after-start | <img src="images/scenes/regression-environment-after-start.png" alt="Environment loaded after the engine starts rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environment Loaded After the Engine Starts |

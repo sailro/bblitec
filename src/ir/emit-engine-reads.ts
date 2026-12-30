@@ -3,9 +3,11 @@
  * queries (`inTest`, `read`, `wholeRead`, `vectorComponentRead`, `colorField`,
  * `taskTexture`, `styleAttribute`, `markupQuery`, `packagedFetch`).
  */
+import { clearColorObserved } from "./scene-clear-color.js";
 import {
     CLUSTERED_CONTAINER_FIELDS,
     CLUSTERED_LIGHT_FIELDS,
+    sharedLanes,
     CLUSTERED_LIGHT_LISTS,
     lightVectorAxis,
 } from "../compiler/assignments.js";
@@ -565,19 +567,16 @@ export function emitEngineRead(
             handle: "message-port",
         };
     }
-    const clusteredField =
-        object.handle === "clustered-light"
-            ? CLUSTERED_LIGHT_FIELDS[name]
-            : undefined;
-    if (clusteredField) {
-        const field = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name}`;
-        return clusteredField.kind === "number"
-            ? { cpp: field, primitive: "number" }
-            : {
-                  cpp: `bbl::ir::clustered_vector_value(${field})`,
-                  value: true,
-              };
-    }
+    if (
+        object.handle === "clustered-light" &&
+        CLUSTERED_LIGHT_FIELDS[name]?.kind === "number"
+    )
+        return {
+            cpp: `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name}`,
+            primitive: "number",
+        };
+    const shared = sharedLanes(object.handle, name, object.cpp, engine);
+    if (shared) return { cpp: `${shared.value}(${shared.cpp})`, value: true };
     const location =
         object.handle &&
         fieldLocation(object.handle, name, object.cpp, engine());
@@ -590,7 +589,7 @@ export function emitEngineRead(
     // A native colour is no JavaScript value; an engine operation
     // takes it whole (`colorField`).
     const kind = fieldValueKind(object.handle, name);
-    if (kind === "color3" || kind === "color4")
+    if (kind === "color3")
         return refuse(
             node,
             `The engine colour ${name} of a ${object.handle} read as a value is not spelled yet.`,
@@ -695,6 +694,12 @@ export function emitEngineVectorComponentRead(
             ),
             primitive: "number",
         };
+    const shared = sharedLanes(object.handle, vector, object.cpp, engine);
+    if (shared?.lanes.includes(component))
+        return {
+            cpp: `${shared.cpp}[${shared.lanes.indexOf(component)}]`,
+            primitive: "number",
+        };
     // A light's position or direction lane, its record's.
     if (
         object.handle === "light" &&
@@ -737,14 +742,17 @@ export function emitEngineColorField(
     name: string,
     kind: "color3" | "color4",
 ): string | undefined {
-    return object.handle && fieldValueKind(object.handle, name) === kind
-        ? fieldLocation(
-              object.handle,
-              name,
-              object.cpp,
-              requireEngineCpp(options.engine, object.expression.node),
-          )
-        : undefined;
+    if (!object.handle || fieldValueKind(object.handle, name) !== kind)
+        return undefined;
+    const engine = () =>
+        requireEngineCpp(options.engine, object.expression.node);
+    // The object itself, where the program can tell it from its colour.
+    const shared =
+        clearColorObserved(options.program) &&
+        sharedLanes(object.handle, name, object.cpp, engine);
+    return shared
+        ? `${shared.hold}(${shared.value}(${shared.cpp}))`
+        : fieldLocation(object.handle, name, object.cpp, engine());
 }
 
 /** Spells a task-published render texture read (`EngineEmission.taskTexture`). */

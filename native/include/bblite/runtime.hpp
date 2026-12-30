@@ -10,6 +10,7 @@
 #include <bblite/js_callback.hpp>
 #include <bblite/listener_lease.hpp>
 #include <bblite/platform_event_listeners.hpp>
+#include <bblite/scene_list.hpp>
 #include <bblite/snapshot_list.hpp>
 #include <bblite/rendering_contexts.hpp>
 #include <bblite/dom_event_state.hpp>
@@ -1182,7 +1183,7 @@ struct GpuPickerRecord {
     bool detailed = false;
 };
 
-/** An array a program holds, whose numbers an engine record reads where they are. */
+/** An object a program holds, whose numbers an engine record reads where they are. */
 struct ProgramNumbers {
     ProgramNumbers() = default;
     ProgramNumbers(const ProgramNumbers&) = delete;
@@ -1193,20 +1194,24 @@ struct ProgramNumbers {
 };
 
 /**
- * A `[number, number, number]` a clustered light keeps: its own lanes until
- * the program gives it an array or reads it whole, then that array.
+ * The numbers of an object an engine record keeps: its own lanes until the
+ * program gives it an object or reads it whole, then that object's.
  */
-class ClusteredVector {
+template <std::size_t count> class SharedLanes {
 public:
-    ClusteredVector() = default;
-    ClusteredVector(double x, double y, double z) : lanes_{x, y, z} {}
-    explicit ClusteredVector(std::shared_ptr<ProgramNumbers> program)
-        : program_(std::move(program)) {}
+    SharedLanes() = default;
+    template <typename... Lanes>
+        requires(sizeof...(Lanes) == count && (std::is_same_v<Lanes, double> && ...))
+    SharedLanes(Lanes... lanes) : lanes_{lanes...} {}
+    explicit SharedLanes(std::shared_ptr<ProgramNumbers> program) : program_(std::move(program)) {}
     [[nodiscard]] double operator[](std::size_t lane) const {
         return program_ ? program_->read(lane) : lanes_[lane];
     }
-    [[nodiscard]] std::array<double, 3> lanes() const {
-        return {(*this)[0], (*this)[1], (*this)[2]};
+    [[nodiscard]] std::array<double, count> lanes() const {
+        std::array<double, count> read;
+        for (std::size_t lane = 0; lane < count; ++lane)
+            read[lane] = (*this)[lane];
+        return read;
     }
     void set(std::size_t lane, double value) {
         if (program_)
@@ -1219,8 +1224,24 @@ public:
     }
 
 private:
-    std::array<double, 3> lanes_{};
+    std::array<double, count> lanes_{};
     std::shared_ptr<ProgramNumbers> program_;
+};
+/** A `[number, number, number]` a clustered light keeps. */
+using ClusteredVector = SharedLanes<3>;
+
+/** The `{ r, g, b, a }` a scene or a container keeps as its `clearColor`. */
+class ClearColor : public SharedLanes<4> {
+public:
+    using SharedLanes::SharedLanes;
+    ClearColor(const Color4& color)
+        : SharedLanes(static_cast<double>(color.r), static_cast<double>(color.g),
+                      static_cast<double>(color.b), static_cast<double>(color.a)) {}
+    [[nodiscard]] operator Color4() const {
+        const auto [r, g, b, a] = lanes();
+        return {static_cast<float>(r), static_cast<float>(g), static_cast<float>(b),
+                static_cast<float>(a)};
+    }
 };
 
 /**
@@ -1637,7 +1658,7 @@ struct RenderTaskOptions {
      * its scene's live `clearColor`, read at execution
      * (`att.clearValue = cfg.clrColor ?? sc.clearColor`, render-task-base.ts).
      */
-    std::optional<Color4> clear_color{};
+    std::optional<ClearColor> clear_color{};
     bool clear = false;
     CameraHandle camera{};
     bool has_camera = false;
@@ -5288,7 +5309,7 @@ struct AssetRecord {
      * The cameras the `_camera` loader feature instantiated, one per
      * referencing glTF node in node order — `AssetContainer.cameras`.
      */
-    std::vector<CameraHandle> cameras;
+    js::Array<CameraHandle> cameras;
     // The synthetic root's own transform for a hierarchy clone. The cloned
     // mesh records carry it as `outer_position`/`outer_rotation`; these
     // values preserve absolute assignment and clone-of-clone semantics.
@@ -5320,7 +5341,7 @@ struct AssetRecord {
     std::size_t linked_import_nodes = 0;
     std::size_t import_nodes = 0;
     CameraHandle camera{};
-    Color4 clear_color{};
+    ClearColor clear_color{};
     bool has_camera = false;
     bool has_clear_color = false;
     std::function<void(double)> animation_tick;
@@ -5354,23 +5375,23 @@ struct AssetRecord {
      * `container.flowGraphs`: the graphs the document declares, in graph
      * order, filled at load; the generated flow-graph unit runs them.
      */
-    std::vector<FlowGraphHandle> flow_graphs;
+    js::Array<FlowGraphHandle> flow_graphs;
     /**
      * `container.flowGraphRuntimes`: the runtimes the latest addToScene
      * attached for this asset, one per graph in graph order. Assigned per
      * add and kept past the scene's disposal, as the pin keeps its
      * resolved array.
      */
-    std::vector<std::shared_ptr<FlowGraphRuntime>> flow_graph_runtimes;
+    js::Array<std::shared_ptr<FlowGraphRuntime>> flow_graph_runtimes;
     /**
      * `AssetContainer._gaussianSplats`: the clouds the pinned
      * `KHR_gaussian_splatting` feature contributed, one per GS primitive, in
      * document order. The loader builds them; `scene_setup` registers them,
      * which is where upstream fills the same list.
      */
-    std::vector<SplatMeshHandle> gaussian_splats;
+    js::Array<SplatMeshHandle> gaussian_splats;
     /** This asset's clips, in the document's own animation order. */
-    std::vector<AnimationGroupHandle> animation_groups;
+    js::Array<AnimationGroupHandle> animation_groups;
     /** Sets one clip's isPlaying, through the loader's own runtime. */
     std::function<void(std::size_t, bool)> set_clip_playing;
     /** Sets one clip's _stopped, which decides whether a seek reaches it. */
@@ -5407,7 +5428,7 @@ struct AssetRecord {
      * `AssetContainer.skeletons`: the skeletons the opt-in bone-control
      * chunk built for this file, empty for every other scene.
      */
-    std::vector<SkeletonHandle> skeletons;
+    js::Array<SkeletonHandle> skeletons;
     /**
      * The asset-wide overrides, one slot per glTF node -- the pin keys its
      * `_overrides` map by node index for the same reason, since a single
@@ -5485,7 +5506,7 @@ struct HierarchyInstancePoolRecord {
     AssetHandle root{};
     double capacity = 0;
     double count = 0;
-    std::vector<MeshHandle> meshes;
+    js::Array<MeshHandle> meshes;
     std::vector<HierarchyInstancePoolBinding> bindings;
     std::array<float, 16> scratch{};
 };
@@ -9067,7 +9088,7 @@ struct SceneBackground {
     // build the renderable (`publish_scene_background`).
     float exposure = 1.0f;
     float contrast = 1.0f;
-    Color4 clear_color{};
+    std::array<double, 4> clear_color{};
 
     [[nodiscard]] bool draws() const noexcept {
         return has_ground || has_skybox || has_solid_skybox || has_image_skybox;
@@ -9243,10 +9264,10 @@ struct SceneState {
      * area lighting then stays solid).
      */
     std::shared_ptr<const AreaLightEmission> area_light_emission;
-    Color4 clear_color{};
+    ClearColor clear_color{};
     CameraHandle camera{};
-    std::vector<MeshHandle> meshes;
-    std::vector<LightHandle> lights;
+    SceneList<MeshHandle> meshes;
+    SceneList<LightHandle> lights;
     /** The pin's `FrameGraph._tasks`, in its order. */
     std::vector<TaskHandle> tasks;
     /**
@@ -9260,7 +9281,7 @@ struct SceneState {
     std::optional<std::string> shadow_task_name;
     /** Shadow generators retired only after a replacement rebuild succeeds. */
     std::vector<ShadowGeneratorHandle> pending_shadow_retirements;
-    std::vector<AnimationGroupHandle> animation_groups;
+    js::Array<AnimationGroupHandle> animation_groups;
     /** Scene collection membership, allocated on first add. Handles are engine-local indices. */
     std::unique_ptr<std::unordered_set<std::uint32_t>> billboard_members;
     std::unique_ptr<std::unordered_set<std::uint32_t>> depth_sprite_members;
@@ -9400,6 +9421,8 @@ struct SceneState {
     Vec4 clip_plane{};
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(overlay_base);
+        visitor(meshes);
+        visitor(lights);
         visitor(before_render);
         visitor(disposables);
         visitor(animation_seekers);
@@ -9485,13 +9508,13 @@ struct Scene {
     std::optional<UiElementRef>& surface_canvas;
     bool& disposed;
     bool& mirrored_meshes;
-    Color4& clear_color;
+    ClearColor& clear_color;
     CameraHandle& camera;
-    std::vector<MeshHandle>& meshes;
-    std::vector<LightHandle>& lights;
+    SceneList<MeshHandle>& meshes;
+    SceneList<LightHandle>& lights;
     std::vector<TaskHandle>& tasks;
     std::vector<ShadowGeneratorHandle>& pending_shadow_retirements;
-    std::vector<AnimationGroupHandle>& animation_groups;
+    js::Array<AnimationGroupHandle>& animation_groups;
     std::vector<BillboardSystemHandle>& billboard_systems;
     std::vector<Sprite2DLayerHandle>& depth_hosted_sprite_layers;
     std::vector<SplatMeshHandle>& splat_meshes;
@@ -9673,7 +9696,7 @@ inline void publish_scene_background(SceneState& state,
         return;
     background->exposure = state.environment.exposure;
     background->contrast = state.environment.contrast;
-    background->clear_color = state.clear_color;
+    background->clear_color = state.clear_color.lanes();
     state.backgrounds.push_back(background);
     state.surroundings_changed = true;
 }

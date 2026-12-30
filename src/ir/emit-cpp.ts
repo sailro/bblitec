@@ -446,6 +446,7 @@ export class ProgramEmitter {
         emitEngineOperands.presentEngineTypeOf;
     public readonly engineCpp = emitEngineOperands.engineCpp;
     public readonly engineResult = emitEngineOperands.engineResult;
+    public readonly slotRead = emitEngineOperands.slotRead;
     public readonly expandEngineArguments =
         emitEngineOperands.expandEngineArguments;
     public readonly engineCall = emitEngineOperands.engineCall;

@@ -77,9 +77,9 @@ const nativeScenePaths: ReadonlyMap<string, string> = new Map([
         "static_cast<double>(background.contrast)",
     ],
     ["scene.clearColor", "background.clear_color"],
-    ["scene.clearColor.r", "static_cast<double>(background.clear_color.r)"],
-    ["scene.clearColor.g", "static_cast<double>(background.clear_color.g)"],
-    ["scene.clearColor.b", "static_cast<double>(background.clear_color.b)"],
+    ["scene.clearColor.r", "background.clear_color[0]"],
+    ["scene.clearColor.g", "background.clear_color[1]"],
+    ["scene.clearColor.b", "background.clear_color[2]"],
 ]);
 
 /** The two tuples every factory receives. */
@@ -303,9 +303,9 @@ function loweredParameter(
                 binding: { cpp, type: "f64-buffer" },
             };
         case "GPUColorDict":
-            for (const lane of ["r", "g", "b", "a"]) {
+            for (const [index, lane] of ["r", "g", "b", "a"].entries()) {
                 memberBindings.set(`${pinned}.${lane}`, {
-                    cpp: `static_cast<double>(${cpp}.${lane})`,
+                    cpp: `${cpp}[${index}]`,
                     type: "scalar",
                 });
             }
@@ -314,7 +314,7 @@ function loweredParameter(
                 kind: "record",
                 annotation,
                 cpp,
-                cppType: "Color4",
+                cppType: "std::array<double, 4>",
                 binding: { cpp, type: "opaque" },
             };
         default:

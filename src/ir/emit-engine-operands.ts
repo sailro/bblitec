@@ -1825,6 +1825,17 @@ export function engineResult(
     };
 }
 
+/** A read of an engine object as spelled, with what it is where its slot is empty (`Spelled.emptySlot`). */
+export function slotRead(
+    this: ProgramEmitter,
+    expression: IrExpression,
+    spelled: Spelled,
+): Spelled {
+    const emptySlot =
+        handleOf(spelled.held) && this.storage.emptySlot(expression);
+    return emptySlot ? { ...spelled, emptySlot } : spelled;
+}
+
 /**
  * Expands an engine call's or engine method's arguments, reading any
  * fixed-length tuple spread lane by lane through `EngineOperand.lanes`.

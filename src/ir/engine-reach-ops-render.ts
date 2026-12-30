@@ -252,6 +252,12 @@ import {
     textureSlotWrite,
     uniformSlotWrite,
 } from "./engine-reach-materials.js";
+import {
+    everySceneBuilt,
+    noteBentNormals,
+    noteComposedOption,
+    noteRegistered,
+} from "./built-materials.js";
 import { arcRotateProgram } from "./engine-reach-members.js";
 import {
     argument,
@@ -1461,27 +1467,27 @@ export function reachRenderOperation(
             return undefined;
         }
         case "setStandardSoftTransparentShadow": {
+            const order =
+                "setStandardSoftTransparentShadow must run before scene registration.";
             if (
                 (atRunTime && !runsInPlace(state, call)) ||
                 state.registered ||
                 state.started
             )
-                return refuse(
-                    call.node,
-                    "setStandardSoftTransparentShadow must run before scene registration.",
-                );
+                return refuse(call.node, order);
+            noteComposedOption(state, args[0], call, order);
             return undefined;
         }
         case "setNodeSoftTransparentShadow": {
+            const order =
+                "setNodeSoftTransparentShadow must run before scene registration.";
             if (
                 (atRunTime && !runsInPlace(state, call)) ||
                 state.registered ||
                 state.started
             )
-                return refuse(
-                    call.node,
-                    "setNodeSoftTransparentShadow must run before scene registration.",
-                );
+                return refuse(call.node, order);
+            noteComposedOption(state, args[0], call, order);
             const index =
                 args[0]?.kind === "material"
                     ? args[0].value.nodeMaterialIndex
@@ -2569,6 +2575,7 @@ export function reachRenderOperation(
         case "setShadowOnly": {
             if (atRunTime || state.registered || state.started)
                 return refuse(call.node, SHADOW_ONLY.order);
+            noteComposedOption(state, args[0], call, SHADOW_ONLY.order);
             const bag = argument(call, 1);
             const fields = bag
                 ? (objectFields(bag) ??
@@ -2809,6 +2816,15 @@ export function reachRenderOperation(
                 return refuse(
                     value?.node ?? call.node,
                     "setPbrAlphaCutoff's cutoff is a number generation knows here.",
+                );
+            const composed =
+                state.sceneManifest.scenePbrMaterials[index]?.alphaCutOff ?? 0;
+            if (cutoff !== composed)
+                noteComposedOption(
+                    state,
+                    args[0],
+                    call,
+                    PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
                 );
             recordPbrAlphaCutoff(
                 state.sceneManifest,
@@ -3753,11 +3769,11 @@ export function reachRenderOperation(
                 },
             };
         }
-        // Generation installs the hooks before it composes; the call,
-        // unconditional ahead of registration, is erased.
+        // Generation installs the hooks before it composes, or not at all
+        // (`settleComposedOptions`); the call, unconditional, is erased.
         case "enableBentNormals":
-            if (atRunTime || state.registered || state.started)
-                return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
+            if (atRunTime) return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
+            noteBentNormals(state, call);
             state.generated.add(call);
             return undefined;
         // A PBR material composes its parallax extension from what it
@@ -3799,6 +3815,12 @@ export function reachRenderOperation(
                 state.started
             )
                 return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
+            noteComposedOption(
+                state,
+                args[0],
+                call,
+                STANDARD_LIGHTMAP_REFUSALS.order,
+            );
             const texture = argument(call, 1);
             const cleared = texture && generationValue(texture) === null;
             const spell =
@@ -6611,7 +6633,11 @@ export function reachRenderOperation(
                 previousDepth,
             );
             if (refusal) return refuse(call.node, refusal);
-            if (state.registered || state.started)
+            if (
+                state.registered ||
+                state.started ||
+                (!atRunTime && everySceneBuilt(state, state.built.scenes))
+            )
                 return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
             state.sceneManifest.recordGeometryVelocity(
                 task.manifest,
@@ -7049,10 +7075,12 @@ export function reachRenderOperation(
                 });
             } else state.sceneRegistrations.push(call);
             if (!atRunTime) state.registered = true;
+            noteRegistered(state, call, args[0]);
             registerReachedScene(state, call, args[0]);
             return undefined;
         case "registerSceneWithShadowSupport":
             if (!atRunTime) state.registered = true;
+            noteRegistered(state, call, args[0]);
             registerReachedScene(state, call, args[0]);
             return undefined;
         case "startEngine":
