@@ -21,8 +21,9 @@ import {
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import {
     lowerResizeSurface,
-    surfaceResizeInstallCpp,
+    surfaceResizeCpp,
 } from "../compiler/surface-pixel-ratio.js";
+import { readOften } from "../cpp-in-place.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
     FRAME_TASK_METHODS,
@@ -155,20 +156,23 @@ export function emitEngineCall(
                     spelledField(canvas, name).asHandle?.("ui-element")
                   : undefined;
         const created = held
-            ? `bbl::ir::create_realm_engine(${engineOptionsCpp(
-                  options.title,
-                  options.width,
-                  options.height,
-                  engineCreation(),
-              )}, canvas)`
-            : element &&
-              realmEngineCreationCpp(
-                  options.title,
-                  options.width,
-                  options.height,
-                  "canvas",
-                  engineCreation(),
-              );
+            ? (value: string): string =>
+                  `bbl::ir::create_realm_engine(${engineOptionsCpp(
+                      options.title,
+                      options.width,
+                      options.height,
+                      engineCreation(),
+                  )}, ${value})`
+            : element
+              ? (value: string): string =>
+                    realmEngineCreationCpp(
+                        options.title,
+                        options.width,
+                        options.height,
+                        value,
+                        engineCreation(),
+                    )
+              : undefined;
         if (!created)
             return refuse(
                 node,
@@ -180,7 +184,12 @@ export function emitEngineCall(
         );
         // Its canvas element kept for `engine.canvas`.
         return {
-            cpp: `[&]() { const auto& canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+            cpp: readOften(
+                held ?? element!,
+                "canvas",
+                (value) =>
+                    `bbl::ir::engine_on(${created(value)}, ${value}, ${surfaceResizeCpp(resize)})`,
+            ),
             handle: "engine",
         };
     }

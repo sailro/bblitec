@@ -40,6 +40,7 @@
 #include <bblite/runtime.hpp>
 #include <bblite/shader_uniforms.hpp>
 
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -117,6 +118,11 @@ namespace bbl::ir {
                                                               MeshHandle mesh);
 
 #if BBLITE_HAS_UI
+/** `input.valueAsNumber` of the text entered: NaN where there is none. */
+[[nodiscard]] inline double entered_number(const std::string& text) {
+    return text.empty() ? std::numeric_limits<double>::quiet_NaN() : js::number_from_string(text);
+}
+
 /** Web IDL selects the boolean or dictionary overload, then converts each member in order. */
 inline void scroll_into_view(Engine& engine, UiElementHandle node, const Value& options) {
     if (is_nullish(options)) {
@@ -441,6 +447,16 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
     if (const auto* object = canvas.get_if<EngineObject>())
         if (const auto* element = object->get_if<UiElementRef>())
             remember_engine_canvas(engine, *element);
+}
+
+/** `engine`, just created on `canvas`, which `engine.canvas` gives; its surface resized as every frame resizes it. */
+template <typename Canvas>
+[[nodiscard]] std::shared_ptr<Engine>
+engine_on(std::shared_ptr<Engine> engine, const Canvas& canvas, void (*resize_surface)(Engine&),
+          void (*resize_canvas)(pal::OffscreenRun&, double, double)) {
+    remember_engine_canvas(*engine, canvas);
+    install_surface_resize(*engine, resize_surface, resize_canvas);
+    return engine;
 }
 
 /** `engine.canvas`: the canvas element the realm engine was created on. */
@@ -2060,6 +2076,35 @@ inline void set_mesh_parent_value(Engine& engine, MeshHandle mesh, const Value& 
 #else
     return Value();
 #endif
+}
+
+/** Whether `engine`, a realm's, runs the realm's frames: its own loop does else. */
+[[nodiscard]] inline bool runs_frames(const Engine* engine) {
+    return engine && !engine->stopped && engine->render_function;
+}
+
+/** A realm's `requestAnimationFrame(callback)`: the request's id. */
+template <typename Realm = pal::WorkerRealm>
+double request_engine_frame(Engine* engine, const Value& callback) {
+    return runs_frames(engine) ? static_cast<double>(bbl::request_animation_frame(
+                                     *engine, frame_callback(callback)))
+                               : request_animation_frame<Realm>(callback);
+}
+
+/** `request_engine_frame` of a native closure. */
+template <typename Realm = pal::WorkerRealm>
+double request_engine_frame_callback(Engine* engine, js::Callback<void(double)> callback) {
+    return runs_frames(engine)
+               ? static_cast<double>(bbl::request_animation_frame(*engine, std::move(callback)))
+               : request_animation_frame_callback<Realm>(std::move(callback));
+}
+
+/** A realm's `cancelAnimationFrame(id)`. */
+inline void cancel_engine_frame(Engine* engine, double id) {
+    if (runs_frames(engine))
+        bbl::cancel_animation_frame(*engine, static_cast<std::size_t>(id));
+    else
+        cancel_animation_frame(Value(id));
 }
 
 } // namespace ir

@@ -78,6 +78,7 @@ import {
     snakeCase,
     stringLiteral,
 } from "./cpp-literals.js";
+import { readOften, recordCpp } from "./cpp-in-place.js";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import {
     pooledSamplerCpp,
@@ -3184,12 +3185,12 @@ export const SPRITE_RENDERER_DEPTH_REFUSAL =
 const SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL =
     "createSpriteAnimationManager's options are unreached: fixedDeltaMs overrides the caller's own step, and onUpdate is a per-tick callback of the autonomous loop this port does not run.";
 
-/** A record of `keys` holding `values` (C++), its shape made once at its site. */
+/** A record of `keys` holding `values` (C++), its shape made once. */
 function siteRecordCpp(
     keys: readonly string[],
     values: readonly string[],
 ): string {
-    return `bbl::ir::make_object([]() -> const bbl::ir::Shape& { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}); return shape; }(), {${values.join(", ")}})`;
+    return `bbl::ir::make_object(bbl::ir::literal_shape<${keys.map((key) => `"${key}"`).join(", ")}>(), {${values.join(", ")}})`;
 }
 
 /** The pin's `Sprite2DHandle` (`sprite-2d-handle.ts`): a plain record of the sprite's layer and its stable id, which survives the layer's swap-remove. */
@@ -3314,9 +3315,13 @@ function computeBindingOptionsCpp(options: SpelledField): string {
                 : option.form === "boolean"
                   ? spelledBoolean(field, name)
                   : spelledText(field, name);
-        return `options.${option.cpp} = ${value}; `;
+        return [option.cpp, value] as const;
     });
-    return `[&]() { bbl::ComputeBindingOptions options; ${writes.join("")}return options; }()`;
+    return recordCpp(
+        "bbl::ComputeBindingOptions",
+        writes,
+        COMPUTE_BINDING_DECL.fields,
+    );
 }
 
 /**
@@ -3343,8 +3348,18 @@ function computeDispatchOptionsCpp(options: SpelledField): string {
         if (!COMPUTE_DISPATCH.dimensions.includes(name))
             size.fail(COMPUTE_DISPATCH.dimensionRefusal(name));
         const value = present(size.field?.(name), COMPUTE_DISPATCH.sizeRefusal);
-        return `options.size.${name} = ${spelledNumber(value, name)}; `;
+        return [name, spelledNumber(value, name)] as const;
     });
+    const fields: (readonly [string, string])[] = [
+        [
+            "size",
+            recordCpp(
+                "bbl::ComputeDispatchSize",
+                writes,
+                COMPUTE_DISPATCH.dimensions,
+            ),
+        ],
+    ];
     for (const name of literal(options)) {
         if (name === "size") continue;
         if (name !== "enabled")
@@ -3353,9 +3368,9 @@ function computeDispatchOptionsCpp(options: SpelledField): string {
             options.field?.(name),
             COMPUTE_DISPATCH.optionRefusal(name),
         );
-        writes.push(`options.enabled = ${spelledBoolean(value, name)}; `);
+        fields.push(["enabled", spelledBoolean(value, name)]);
     }
-    return `[&]() { bbl::ComputeDispatchOptions options; ${writes.join("")}return options; }()`;
+    return recordCpp("bbl::ComputeDispatchOptions", fields);
 }
 
 /** A task's dispatch added or removed (`COMPUTE_TASK.membershipCpp`). */
@@ -3603,7 +3618,7 @@ function cameraMatrixOperation(
 
 /** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
 function hitRecordValueCpp(hit: HitRecord, pick: string): string {
-    const names = hit.fields.map(([name]) => `"${name}"`);
+    const names = hit.fields.map(([name]) => name);
     const values = hit.fields.map(([, read, form]) =>
         form === "handle"
             ? `bbl::ir::box_engine(${read})`
@@ -3613,7 +3628,7 @@ function hitRecordValueCpp(hit: HitRecord, pick: string): string {
                 ? `bbl::ir::tuple_value(${read})`
                 : `bbl::ir::Value(${read})`,
     );
-    return `[&](const auto& ${hit.result}) -> bbl::ir::Value { if (${hit.miss}) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
+    return `[&](const auto& ${hit.result}) { return ${hit.miss} ? bbl::ir::Value(bbl::ir::Null{}) : ${siteRecordCpp(names, values)}; }(${pick})`;
 }
 
 /**
@@ -4406,6 +4421,18 @@ function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
 }
 
+/** `value` over `default_scene`, the scene of `scene`, its default render task built first (`defaultRenderTaskFunction`). */
+function afterDefaultRenderTask(
+    scene: string,
+    value: (scene: string) => string,
+): string {
+    return readOften(
+        scene,
+        "default_scene",
+        (read) => `${DEFAULT_RENDER_TASK_FUNCTION}(${read}), ${value(read)}`,
+    );
+}
+
 /**
  * `registerScene` through the scene's default render task, built first
  * (`defaultRenderTaskFunction`), then the scene registered: a scene
@@ -4421,7 +4448,7 @@ export const DEFAULT_TASK_SCENE_REGISTRATION = {
         lower: defaultRenderTaskFunction,
     },
     cpp: (scene: string): string =>
-        `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene(default_scene); }(${scene})`,
+        afterDefaultRenderTask(scene, (read) => `bbl::register_scene(${read})`),
 };
 
 /**
@@ -4432,7 +4459,7 @@ export const DEFAULT_RENDER_TASK_READ = {
     features: DEFAULT_RENDER_TASK_FEATURES,
     native: DEFAULT_TASK_SCENE_REGISTRATION.native,
     cpp: (scene: string): string =>
-        `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); return ${defaultRenderTaskHandleCpp("default_scene")}; }(${scene})`,
+        afterDefaultRenderTask(scene, defaultRenderTaskHandleCpp),
 };
 
 /** A scene's default render task's handle, once built. */
@@ -5120,9 +5147,24 @@ interface RenderTaskSpelling {
 
 /** `bbl::RenderTaskOptions` from its parts. */
 function renderTaskOptionsCpp(task: RenderTaskSpelling): string {
-    const options = `bbl::RenderTaskOptions{${task.name}, ${task.target}, ${task.clearColor}, ${task.clear}, ${task.camera}, ${task.hasCamera ? "true" : "false"}, ${task.canvasSize}, ${task.autoMirror}, false, ${task.depth}, ${task.resolve}}`;
-    if (!task.depthClear && !task.sharedTarget) return options;
-    return `[&]() { auto options = ${options}; ${task.depthClear ? `options.depth_clear = ${task.depthClear};` : ""} ${task.sharedTarget ? `options.shared_target = ${task.sharedTarget};` : ""} return options; }()`;
+    return recordCpp("bbl::RenderTaskOptions", [
+        ["name", task.name],
+        ["target", task.target],
+        ["clear_color", task.clearColor],
+        ["clear", task.clear],
+        ["camera", task.camera],
+        ["has_camera", String(task.hasCamera)],
+        ["canvas_size", task.canvasSize],
+        ["auto_mirror", task.autoMirror],
+        ["depth", task.depth],
+        ["resolve_target", task.resolve],
+        ...(task.depthClear
+            ? ([["depth_clear", task.depthClear]] as const)
+            : []),
+        ...(task.sharedTarget
+            ? ([["shared_target", task.sharedTarget]] as const)
+            : []),
+    ]);
 }
 
 /** A task added to a scene that may be registered already: the native add checks at run time. */
@@ -6611,7 +6653,9 @@ function sceneTaskAdd(atStart: boolean): EngineOperation {
         parameters: [handle("scene"), handle("task")],
         required: 2,
         spellNoEngine: ([scene, task]) =>
-            `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); ${liveTaskAddCpp("default_scene", task ?? "", atStart)}; }(${scene})`,
+            afterDefaultRenderTask(scene ?? "", (read) =>
+                liveTaskAddCpp(read, task ?? "", atStart),
+            ),
         native: {
             name: DEFAULT_RENDER_TASK_FUNCTION,
             lower: defaultRenderTaskFunction,
@@ -10957,7 +11001,12 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spellNoEngine: ([forward, up]) =>
-            `[&](const auto& quaternion) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z", "w"}); return bbl::ir::make_object(shape, {bbl::ir::Value(quaternion[0]), bbl::ir::Value(quaternion[1]), bbl::ir::Value(quaternion[2]), bbl::ir::Value(quaternion[3])}); }(${lookDirectionQuatCpp(forward ?? "", up ?? "")})`,
+            `[&](const auto& quaternion) { return ${siteRecordCpp(
+                ["x", "y", "z", "w"],
+                [0, 1, 2, 3].map(
+                    (lane) => `bbl::ir::Value(quaternion[${lane}])`,
+                ),
+            )}; }(${lookDirectionQuatCpp(forward ?? "", up ?? "")})`,
         value: true,
         synchronous: true,
     },
@@ -14100,7 +14149,10 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("scene")],
         required: 1,
         spellNoEngine: ([scene]) =>
-            `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene_with_shadow_support(default_scene); }(${scene})`,
+            afterDefaultRenderTask(
+                scene ?? "",
+                (read) => `bbl::register_scene_with_shadow_support(${read})`,
+            ),
         native: {
             name: DEFAULT_RENDER_TASK_FUNCTION,
             lower: defaultRenderTaskFunction,

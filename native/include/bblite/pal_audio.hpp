@@ -397,6 +397,13 @@ inline void audio_connect(AudioNodeHandle source, AudioParamHandle destination) 
     audio_connect_param(std::move(source), std::move(destination));
 }
 
+/** `source.connect(destination)`, which gives its destination. */
+template <typename Destination>
+Destination audio_connected(AudioNodeHandle source, Destination destination) {
+    audio_connect(std::move(source), destination);
+    return destination;
+}
+
 /** `node.disconnect()` -- every outgoing edge. */
 void audio_disconnect(AudioNodeHandle node);
 

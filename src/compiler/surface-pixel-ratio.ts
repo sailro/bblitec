@@ -23,14 +23,7 @@ export function surfaceMaxPixelRatioStoreCpp(
     return `bbl::set_surface_max_device_pixel_ratio(${engine}, ${cap}, &${resize})`;
 }
 
-/**
- * A realm engine's surface resize installed (`resize`, the lowered
- * `resizeSurface`), as a statement: the pin's `createEngine` resizes its
- * surface once, and every frame head and cap write runs the same resize.
- */
-export function surfaceResizeInstallCpp(
-    engine: string,
-    resize: string,
-): string {
-    return `bbl::install_surface_resize(*${engine}, &${resize}, &${resize}_auxiliary);`;
+/** What `bbl::install_surface_resize` installs of `resize`, the lowered `resizeSurface`: its surface's and an auxiliary canvas's. */
+export function surfaceResizeCpp(resize: string): string {
+    return `&${resize}, &${resize}_auxiliary`;
 }

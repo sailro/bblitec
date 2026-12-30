@@ -1,3 +1,4 @@
+import { readOften } from "../cpp-in-place.js";
 import { snakeCase } from "../cpp-literals.js";
 import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 import { MEDIA_QUERY } from "./canvas.js";
@@ -572,7 +573,12 @@ export function enginePropertyReadRule(
                 return {
                     features,
                     spell: (ownerCpp, engineCpp) => ({
-                        cpp: `[&](const auto& owner) -> bbl::ir::Value { if (!(${found("owner", engineCpp)})) return bbl::ir::Value(); return bbl::ir::box_engine(${helperCallCpp(helper, fn, "owner", engineCpp)}); }(${ownerCpp})`,
+                        cpp: readOften(
+                            ownerCpp,
+                            "owner",
+                            (read) =>
+                                `(${found(read, engineCpp)}) ? bbl::ir::box_engine(${helperCallCpp(helper, fn, read, engineCpp)}) : bbl::ir::Value()`,
+                        ),
                         value: true,
                     }),
                 };

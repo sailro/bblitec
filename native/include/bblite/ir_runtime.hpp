@@ -2357,6 +2357,13 @@ private:
     return Value(js::make_ref<Object>(Shape::root(&cls)));
 }
 
+/** `made`, a new instance, once its class's constructor ran over it. */
+template <typename Made, typename Construct, typename... Given>
+[[nodiscard]] Made constructed(Made made, Construct construct, Given&&... given) {
+    construct(made, std::forward<Given>(given)...);
+    return made;
+}
+
 /** The class an object was created as, or null for a literal or another value. */
 [[nodiscard]] inline const Class* class_of(const Value& value) {
     if (const auto* native = value.get_if<EngineObject>()) {
@@ -3300,6 +3307,11 @@ template <typename T, typename U>
     if (value)
         return box_engine<T>(T(*value));
     return null ? Value(js::Null{}) : Value();
+}
+
+/** The text a lookup found, else `none`. */
+[[nodiscard]] inline Value found_text(js::Nullable<std::string> found, Value none = Value()) {
+    return found.has_value() ? Value(std::move(*found)) : none;
 }
 
 /** A value as an optional engine handle: none for the absent value it stands for. */
@@ -9917,6 +9929,20 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
     detail::add_property(target, key, pair, true, nullptr);
 }
 
+/** A property key a template takes. */
+template <std::size_t Size> struct ShapeKey {
+    char text[Size];
+    // NOLINTNEXTLINE(google-explicit-constructor): a string literal is the argument.
+    consteval ShapeKey(const char (&key)[Size]) { std::copy_n(key, Size, text); }
+};
+
+/** The shape of a literal of `Keys`, found once. */
+template <ShapeKey... Keys> [[nodiscard]] const Shape& literal_shape() {
+    static const Shape& shape =
+        Shape::literal({std::string_view(Keys.text, sizeof(Keys.text) - 1)...});
+    return shape;
+}
+
 /** An empty object literal, its members defined after. */
 [[nodiscard]] inline Value make_literal() {
     return Value(js::make_ref<Object>(Shape::root(nullptr)));
@@ -10084,6 +10110,32 @@ inline void define_rest(const Value& rest, const Value& source,
         define(rest, key, value, cache);
     });
 }
+
+/** An object literal with spreads or accessors, its members defined in the order of the calls (`js::ArrayLiteral`). */
+class ObjectLiteral {
+public:
+    ObjectLiteral&& define(std::string_view key, const Value& value, PropertyCache& cache) && {
+        ir::define(object_, key, value, cache);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_accessor(std::string_view key, Value get, Value set) && {
+        ir::define_accessor(object_, key, std::move(get), std::move(set));
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_spread(const Value& source) && {
+        ir::define_spread(object_, source);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_rest(const Value& source,
+                                std::initializer_list<std::string_view> excluded) && {
+        ir::define_rest(object_, source, excluded);
+        return std::move(*this);
+    }
+    [[nodiscard]] Value made() && { return std::move(object_); }
+
+private:
+    Value object_ = make_literal();
+};
 
 /**
  * `delete object[key]`: the object's own property goes, its object to
@@ -13312,6 +13364,13 @@ private:
 
 /** `throw value`. */
 [[noreturn]] inline void throw_value(Value value) { throw Thrown(std::move(value)); }
+
+/** `object`, whose member the source reads; where it is absent, a TypeError saying `message`. */
+template <typename T> [[nodiscard]] const T& present_object(const T& object, const char* message) {
+    if (!object) [[unlikely]]
+        throw_value(make_error("TypeError", message));
+    return object;
+}
 
 /**
  * The value a source `catch` binds: a thrown value as it was thrown, a native

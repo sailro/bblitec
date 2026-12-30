@@ -147,6 +147,7 @@ import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
 } from "../conditional-options.js";
+import { readOften } from "../cpp-in-place.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     clearColorCpp,
@@ -4342,18 +4343,16 @@ function holdEnvironment(
         preparedCall(
             preparedKey("loadEnvironment-held", environment.initializer),
             (engine, [scene]) => {
-                const load = spellEngineOperation(
-                    ENGINE_OPERATIONS.loadEnvironment,
-                    engine,
-                    ["scene", environment.initializer],
-                );
-                return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                return readOften(
                     scene?.cpp ??
-                    refuse(
-                        environment.call.node,
-                        "loadEnvironment takes its scene.",
-                    )
-                })`;
+                        refuse(
+                            environment.call.node,
+                            "loadEnvironment takes its scene.",
+                        ),
+                    "scene",
+                    (read) =>
+                        `bbl::ir::hold_environment(${read}, ${spellEngineOperation(ENGINE_OPERATIONS.loadEnvironment, engine, [read, environment.initializer])})`,
+                );
             },
         ),
     );

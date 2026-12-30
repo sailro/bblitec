@@ -1894,6 +1894,31 @@ inline void array_append_projected(Array<T>& target, const Array<Source>& values
 }
 
 /**
+ * An array literal with spreads, its items added in the order of the calls:
+ * each call completes before the next one's arguments evaluate.
+ */
+template <typename T> class ArrayLiteral {
+public:
+    ArrayLiteral&& with(T value) && {
+        array_.push_back(std::move(value));
+        return std::move(*this);
+    }
+    template <typename Iterable> ArrayLiteral&& spread(const Iterable& values) && {
+        array_append(array_, values);
+        return std::move(*this);
+    }
+    template <typename Source, typename Project>
+    ArrayLiteral&& spread(const Array<Source>& values, Project&& project) && {
+        array_append_projected(array_, values, std::forward<Project>(project));
+        return std::move(*this);
+    }
+    [[nodiscard]] Array<T> made() && { return std::move(array_); }
+
+private:
+    Array<T> array_;
+};
+
+/**
  * The slot an indexed write fills in an Array whose element type has no
  * default value (an event reference): it replaces an element or appends one
  * at the end. A write further past the end would leave holes that no value
@@ -3484,6 +3509,19 @@ public:
     Dictionary() = default;
     // NOLINTNEXTLINE(google-explicit-constructor): a Map operation's result stays the dictionary.
     Dictionary(Map<K, V> entries) : Map<K, V>(std::move(entries)) {}
+};
+/** A dictionary literal of `count` fields, set in the order of the calls (`ArrayLiteral`). */
+template <typename K, typename V> class DictionaryLiteral {
+public:
+    explicit DictionaryLiteral(std::size_t count) { entries_.reserve(count); }
+    DictionaryLiteral&& with(const K& key, V value) && {
+        entries_.set(key, std::move(value));
+        return std::move(*this);
+    }
+    [[nodiscard]] Dictionary<K, V> made() && { return std::move(entries_); }
+
+private:
+    Dictionary<K, V> entries_;
 };
 namespace gc {
 template <typename K, typename V> struct Traceable<Dictionary<K, V>> : Traceable<Map<K, V>> {};
@@ -7162,6 +7200,11 @@ array_store_checked(TypedArray<T>& values, double index, const char* site) {
 }
 
 [[nodiscard]] inline bool number_truthy(double value) { return value != 0.0 && !std::isnan(value); }
+
+/** `value || other`. */
+[[nodiscard]] inline double number_or(double value, double other) {
+    return number_truthy(value) ? value : other;
+}
 
 // JavaScript typed arrays reached by the compiled subset.
 using U8CArray = TypedArray<ClampedByte>;

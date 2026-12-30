@@ -270,6 +270,11 @@ inline const Class abort_controller_class{"AbortController",
     return detail::make_builtin(dom_rect_class, HostObject(DomRectState{x, y, width, height}));
 }
 
+/** The DOMRect of an element's laid-out border box (`UiClientRect`). */
+template <typename Box> [[nodiscard]] Value dom_rect_of_box(const Box& box) {
+    return make_dom_rect(box.left, box.top, box.bounding_width, box.bounding_height);
+}
+
 /** `new DOMRect(x, y, width, height)`: each ToNumber, an omitted one 0. */
 [[nodiscard]] inline Value dom_rect_of(const Value& x, const Value& y, const Value& width,
                                        const Value& height) {

@@ -467,7 +467,7 @@ export function uiElementRead(
         if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
         return {
-            cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; if (!found.has_value()) return bbl::ir::Value(); return bbl::ir::Value(*found); }()`,
+            cpp: `bbl::ir::found_text(${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))})`,
         };
     }
     // The element view from here on.
@@ -530,7 +530,7 @@ export function uiElementRead(
     }
     if (name === "valueAsNumber" && declaresTags(object, ["input"]))
         return {
-            cpp: `[](const std::string& s) { return s.empty() ? std::numeric_limits<double>::quiet_NaN() : bbl::js::number_from_string(s); }(${uiFormValueCpp(engine, object.cpp)})`,
+            cpp: `bbl::ir::entered_number(${uiFormValueCpp(engine, object.cpp)})`,
             primitive: "number",
         };
     if (name === "selectedIndex" && declaresTags(object, ["select"]))

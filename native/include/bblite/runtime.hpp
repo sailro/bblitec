@@ -1533,6 +1533,18 @@ struct RenderTargetOptions {
     bool mipmapped = false;
 };
 
+/** `options`, their depth attachment one the target's texture samples. */
+[[nodiscard]] inline RenderTargetOptions sampling_depth(RenderTargetOptions options) {
+    options.sampled_depth = true;
+    return options;
+}
+
+/** `sampling_depth` of the options where they have a single-sample depth attachment. */
+[[nodiscard]] inline RenderTargetOptions sampling_single_sample_depth(RenderTargetOptions options) {
+    options.sampled_depth = options.has_depth && options.samples == 1u;
+    return options;
+}
+
 enum class TextureFilter {
     nearest,
     linear,
@@ -1618,14 +1630,14 @@ struct TransmissionGrab {
 };
 
 struct RenderTaskOptions {
-    std::string name;
+    std::string name{};
     RenderTargetHandle target{};
     /**
      * `clrColor`, absent when the task named none: the pass then clears to
      * its scene's live `clearColor`, read at execution
      * (`att.clearValue = cfg.clrColor ?? sc.clearColor`, render-task-base.ts).
      */
-    std::optional<Color4> clear_color;
+    std::optional<Color4> clear_color{};
     bool clear = false;
     CameraHandle camera{};
     bool has_camera = false;
