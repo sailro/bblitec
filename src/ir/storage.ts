@@ -143,14 +143,14 @@ export function analyzeStorage(
     } = resolver;
     const { nodes, fields, fieldType, storedNode, storesOf } = flow;
 
-    const natives = analyzeNativeAllocations(
+    const natives = analyzeNativeAllocations({
         program,
         checker,
         flow,
         representation,
         engineObjects,
         bakedVideos,
-    );
+    });
 
     // Pre-index group members once to avoid O(N^2) scans over layouts and groups.
     const arraySitesByGroup = new Map<Allocation, ArraySite[]>();
