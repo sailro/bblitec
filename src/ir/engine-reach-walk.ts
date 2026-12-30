@@ -120,6 +120,7 @@ import {
     writesCameraType,
     mayBeOwnContainer,
 } from "./engine-reach-members.js";
+import { noteBuilt, noteMade } from "./built-materials.js";
 import {
     engineOptions,
     recordsNothingPerCall,
@@ -533,8 +534,10 @@ function expression(
                                     fn.body,
                                     parametersOf(fn),
                                 )))
-                    )
+                    ) {
+                        noteBuilt(state, value, fn, args, builtReads(state));
                         return bindAtRunTime(state, fn, args);
+                    }
                     state.followedCalls.add(value);
                     return follow(
                         state,
@@ -560,8 +563,12 @@ function expression(
                     expression(state, value.callee.receiver);
                 else if (value.callee.kind === "value")
                     expression(state, value.callee.value);
-                for (const argument of value.arguments)
-                    reachedArgument(state, argument.value);
+                const args = value.arguments.map((argument) =>
+                    reachedArgument(state, argument.value),
+                );
+                const method = classMethodCallee(state, value);
+                if (method)
+                    noteBuilt(state, value, method, args, builtReads(state));
                 recordAssignedMaterial(state, value, true);
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
@@ -582,6 +589,7 @@ function expression(
                     value,
                 );
             const reached = operation(state, name, value, args);
+            noteMade(state, reached);
             recordMaterialExprVariants(state, value, reached);
             // Walked on several paths (`walkIterations`, a function
             // followed per call), what it made is each path's: a read
@@ -981,7 +989,12 @@ function expression(
                 value.target.kind === "property" &&
                 isNodeInputStore(state, value.target)
             )
-                nodeInputStore(state, value, true);
+                nodeInputStore(
+                    state,
+                    value,
+                    true,
+                    nodeInputMaterial(state, value.target),
+                );
             else if (value.target.kind === "property")
                 store(
                     state,
@@ -3767,6 +3780,27 @@ function mappedElementOf(
         fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
     return last && runtimeValue(state, last.returned);
 }
+
+/** The material of an input a store names through it (`material.inputs.name.texture`). */
+function nodeInputMaterial(
+    state: ReachState,
+    target: IrPlace & { kind: "property" },
+): Reached | undefined {
+    const input = unview(target.object);
+    const inputs =
+        input.kind === "property" || input.kind === "element"
+            ? unview(input.object)
+            : undefined;
+    return inputs?.kind === "property" && inputs.name === "inputs"
+        ? runtimeValue(state, inputs.object)
+        : undefined;
+}
+
+/** How `noteBuilt` reads the program out of run order. */
+const builtReads = (state: ReachState): Parameters<typeof noteBuilt>[4] => ({
+    value: (value) => runtimeValue(state, value),
+    callee: (value) => programCallee(value) ?? classMethodCallee(state, value),
+});
 
 /** Guard recursive calls and callbacks while following out-of-order values. */
 const activeRuntimeValues = new Set<IrExpression>();

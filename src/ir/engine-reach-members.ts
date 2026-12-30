@@ -170,6 +170,11 @@ import {
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
+    refuseComposedAsset,
+    refuseComposedOption,
+    noteMaterialChange,
+} from "./built-materials.js";
+import {
     constructorField,
     containerLiteralEntity,
     ownContainers,
@@ -1168,6 +1173,7 @@ export function store(
         });
         return;
     }
+    const order = `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`;
     // A scene-code PBR material's ORM or base-colour slot written before
     // its first build (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
     // whatever made it (`set_pbr_texture`); its presence composes nothing.
@@ -1179,10 +1185,8 @@ export function store(
         materialValueFamily(owner.value) === "pbr"
     ) {
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        refuseComposedOption(state, owner, node, order);
         if (value?.kind !== "texture")
             return refuse(
                 node,
@@ -1208,10 +1212,8 @@ export function store(
                 `A store to PBR ${name} is reached on the loaded material of each mesh a proven walk visits in run order; another is not reached yet.`,
             );
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        refuseComposedAsset(state, walk.asset, node, order);
         if (value?.kind !== "texture" || value.storage !== "file")
             return refuse(
                 node,
@@ -1746,6 +1748,7 @@ export function nodeInputStore(
     state: ReachState,
     store: IrExpression & { kind: "assign" },
     ordered: boolean,
+    material?: Reached,
 ): void {
     if (store.operator !== undefined)
         refuse(store.node, NODE_INPUT_REFUSALS.computed);
@@ -1757,6 +1760,13 @@ export function nodeInputStore(
             state.started)
     )
         refuse(store.node, NODE_INPUT_REFUSALS.order);
+    if (store.target.kind === "property" && store.target.name === "texture")
+        refuseComposedOption(
+            state,
+            material,
+            store.node,
+            NODE_INPUT_REFUSALS.order,
+        );
     reachFeature(state, NODE_INPUTS_FEATURE, store.node);
 }
 
@@ -2012,6 +2022,12 @@ export function recordedStore(
     // A mesh's material stored in run order is the one a read sees
     // (`meshMaterial`); stored out of it, none run order knows, and
     // one run order read already refuses.
+    if (name === "material")
+        noteMaterialChange(
+            state,
+            ordered,
+            owner?.kind === "mesh" ? owner.sceneMeshIndex : undefined,
+        );
     if (owner?.kind === "mesh" && name === "material") {
         if (ordered) {
             if (value?.kind === "material")

@@ -248,7 +248,7 @@ const passesElements = (name: string): boolean => {
 };
 
 /** The operations that register a scene. */
-const REGISTERS: ReadonlySet<string> = new Set([
+export const REGISTERS: ReadonlySet<string> = new Set([
     "registerScene",
     "registerSceneWithShadowSupport",
 ]);
@@ -344,7 +344,7 @@ function waits(statement: IrStatement): boolean {
 }
 
 /** The promises an await of `value` waits for: its own, or each one `Promise.all` takes. */
-function awaitedPromises(value: IrExpression): readonly IrExpression[] {
+export function awaitedPromises(value: IrExpression): readonly IrExpression[] {
     const promise = unview(value);
     const all =
         promise.kind === "call" &&

@@ -14526,8 +14526,8 @@ export const PBR_UNLIT_TINT_REFUSAL =
 /** The pin reads the bent-normal hooks when a material is first built. */
 export const BENT_NORMALS_ORDER_REFUSAL =
     "enableBentNormals is lowered as an unconditional call before " +
-    "scene registration: a material built before it composes " +
-    "without the bent-normal arm.";
+    "any scene registration or after every one: a material built before it " +
+    "composes without the bent-normal arm.";
 
 /**
  * `setShadowOnly`: composition input the scene PBR material's row records,
