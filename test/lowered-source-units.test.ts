@@ -7,6 +7,8 @@ import { renderLoweredSourceUnits } from "../src/compiler/lowered-source-units.j
 import { cppTokens } from "../src/compiler/cpp-identifiers.js";
 import { scanCode } from "../src/compiler/source-units.js";
 import { outlineLoweredBody } from "../src/compiler/lowered-body.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
 import {
     buildNativeFixture,
     optionalNativeFixtureTools,
@@ -33,6 +35,18 @@ test("unit weights count repeated names, not quoted data, comments or numeric su
     const { identifiers, weight } = scanCode(source);
     assert.deepEqual([...identifiers], [...new Set(names)]);
     assert.equal(weight, names.length);
+});
+
+test("the glTF loader is one unit: its frame code inlines its own helpers", () => {
+    const path = "upstream/src/gltf_loader.cpp";
+    const loader = new GltfLowerer(new LoweringContext()).lowerLoaderAdapter({
+        animationPointer: true,
+    });
+    assert.deepEqual(
+        [...renderLoweredSourceUnits(path, loader.source, loader.whole)],
+        [[path, loader.source]],
+    );
+    assert.ok(renderLoweredSourceUnits(path, loader.source).size > 1);
 });
 
 test("packed lowered modules share private records, globals, statics and default arguments", (t) => {

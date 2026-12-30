@@ -145,12 +145,15 @@ const NATIVE_BODIES =
  * Bodies remain opaque here. Anonymous namespaces gain one module-private name
  * so records, mutable globals and function-local statics retain one identity.
  * Native bodies the module closes with are a part of their own.
+ * A `whole` module is one unit: parts do not inline into one another.
  */
 export function renderLoweredSourceUnits(
     path: string,
     source: string,
+    whole = false,
 ): ReadonlyMap<string, string> {
     const unchanged = new Map([[path, source]]);
+    if (whole) return unchanged;
     const bodies = NATIVE_BODIES.exec(source)?.[0] ?? "";
     source = source.slice(0, source.length - bodies.length);
     if (source.length < unitMaximumWeight) return unchanged;

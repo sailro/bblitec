@@ -483,6 +483,7 @@ ${body}
             ? lowerBoneControl(this.context)
             : { loading: "", entryPoints: "" };
         return {
+            whole: true,
             modulePath,
             symbolName,
             header: "",
