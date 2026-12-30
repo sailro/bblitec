@@ -991,7 +991,9 @@ export function spelledIntrinsic(
                   };
         }
         if (
-            (unwrapped === "value" || variantOf(unwrapped)) &&
+            (unwrapped === "value" ||
+                variantOf(unwrapped) ||
+                elementsOf(unwrapped)) &&
             elementsOf(result) === "string"
         )
             return {
