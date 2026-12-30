@@ -6814,6 +6814,7 @@ console.log(sum, text, xs.map((x) => x + 1), names.filter((name) => name > "a"),
     const tests = /ElementSlot|array_item|array_write_index/;
     const proved = emitted(`const xs = [1, 2]; const names: string[] = [];
 xs.push(3); names.push("a", "b"); names[0] = "z"; names[names.length] = "c";
+xs.copyWithin(0, 1); names.copyWithin(1, 0, 1);
 for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! + 1;
 const n = 3; const more = new Array<number>(n).fill(0); for (let i = 0; i < n; i++) more[i] = i; xs.push(...more);`);
     assert.doesNotMatch(proved, tests);
@@ -6861,12 +6862,23 @@ const REFUSED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
     ["holes of a split's kind", /Array\.of/],
     ["const, popped by an unknown found a function", /'pop' is not spelled/],
     ["const, popped by a callback given its this", /forEach takes 1 argument/],
+    ["this: splice.apply through a table", /Array\.prototype read as a value/],
+    ["this: Reflect.apply", /Reflect\.apply/],
+    ["this: forEach's thisArg", /Array\.prototype read as a value/],
+    ["this: call.call", /Function\.prototype read as a value/],
+    ["this: subclass", /super\(\) of the library's Array/],
+    ["this: spread to call", /a spread receiver/],
+    ["a hole in a literal", /an array hole/],
 ]);
 /** The traps the native program stops in, by what it says: a property its object's type has not, a row that is a list, a method of a method. */
 const STOPPED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
     ["getter run by Object.assign", /property write of 'n' is not represented/],
     ["element destructured into, rest", /Unexpected variant member/],
     ["const, popped by a call called", /read of 'call' on a function/],
+    [
+        "this: own method on the array",
+        /property write of 'cut' is not represented/,
+    ],
 ]);
 const ROW = "interface Row { id: number }";
 

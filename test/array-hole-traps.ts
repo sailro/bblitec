@@ -475,6 +475,62 @@ const fixed = [r(1), r(2), r(3)]; const keep = JSON.parse("{}"); keep.list = fix
 const fixed = [r(1), r(2), r(3)]; const keep = JSON.parse("{}"); keep.list = fixed; const { pop } = fixed; pop.call(keep.list); pop.call(keep.list); fixed[3] = r(3); rows = fixed;`,
     "const, shortened once awaited": `
 const fixed = [r(1), r(2), r(3)]; const got: any = await Promise.resolve(fixed); got.length = 0; fixed[3] = r(3); rows = fixed;`,
+    "this: pop.call": `
+const pop = rows.pop; pop.call(rows); pop.call(rows);
+rows[2] = r(1);`,
+    "this: splice.apply through a table": `
+const m = { take: Array.prototype.splice as (this: Row[], a: number, b: number) => Row[] }; m.take.apply(rows, [0, 2]);
+rows[2] = r(1);`,
+    "this: Reflect.apply": `
+Reflect.apply(Array.prototype.shift, rows, []); Reflect.apply(Array.prototype.shift, rows, []);
+rows[2] = r(1);`,
+    "this: bound twice": `
+const f = rows.pop.bind(rows); const g = f.bind(null); g(); g();
+rows[2] = r(1);`,
+    "this: bind given to a list": `
+const fs = [rows.pop.bind(rows)]; fs[0]!(); fs[0]!();
+rows[2] = r(1);`,
+    "this: forEach's thisArg": `
+[1, 2].forEach(Array.prototype.pop as never, rows);
+rows[2] = r(1);`,
+    "this: call.call": `
+(Function.prototype.call as Function).call(rows.pop, rows); (Function.prototype.call as Function).call(rows.pop, rows);
+rows[2] = r(1);`,
+    "this: own method pops this": `
+const o = { cut(this: Row[]) { this.pop(); this.pop(); } }; o.cut.call(rows);
+rows[2] = r(1);`,
+    "this: own method on the array": `
+(rows as unknown as { cut: () => void }).cut = function (this: Row[]) { this.length = 0; }; (rows as unknown as { cut: () => void }).cut();
+rows[2] = r(1);`,
+    "this: held in unknown": `
+const u: unknown = rows; (u as Row[]).length = 0;
+rows[2] = r(1);`,
+    "this: chosen method": `
+const pick = (n: number) => n > 0 ? rows.pop : rows.shift; pick(1).call(rows); pick(-1).call(rows);
+rows[2] = r(1);`,
+    "this: keyed method": `
+const k = ['po', 'p'].join('') as 'pop'; rows[k](); rows[k]();
+rows[2] = r(1);`,
+    "this: destructured": `
+const { pop } = rows; pop.apply(rows); pop.apply(rows);
+rows[2] = r(1);`,
+    "this: subclass": `
+class L extends Array<Row> { cut() { this.length = 0; } } const l = new L(); l.push(r(1), r(2), r(3)); rows = l; l.cut();
+rows[2] = r(1);`,
+    "this: given to any": `
+const f: any = (x: any) => { x.length = 0; }; f(rows);
+rows[2] = r(1);`,
+    "this: returned by a getter": `
+const o = { get list() { return rows; } }; o.list.length = 0;
+rows[2] = r(1);`,
+    "this: super method": `
+class A { cut(x: Row[]) { x.length = 0; } } class B extends A { cut(x: Row[]) { super.cut(x); } } new B().cut(rows);
+rows[2] = r(1);`,
+    "this: spread to call": `
+const args = [rows] as [Row[]]; rows.pop.call(...args); rows.pop.call(...args);
+rows[2] = r(1);`,
+    "a hole in a literal": `
+rows = [r(1), , r(3)] as Row[];`,
 };
 
 /** What every trap starts from. */

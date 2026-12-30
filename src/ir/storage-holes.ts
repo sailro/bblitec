@@ -32,6 +32,7 @@ import {
     isFunction,
     isLayout,
     keepsHoles,
+    type Allocation,
     type ArraySite,
     type FlowNode,
 } from "./storage-types.js";
@@ -156,11 +157,25 @@ function calledOn(
     }
 }
 
+/** Whether `value` is an instance of a class derived from the library's Array, whose elements nothing follows. */
+function isDerivedArray(value: Allocation): boolean {
+    if (!isLayout(value)) return false;
+    for (let cls = value.class; cls; cls = cls.base)
+        if (cls.libraryBase === "Array") return true;
+    return false;
+}
+
 /** The arrays `place` holds, where all it may hold is known and made in the program. */
 export function followedArrays(
     place: FlowNode | undefined,
 ): readonly ArraySite[] | undefined {
-    if (!place || place.unknown !== undefined || place.foreign || place.keyed)
+    if (
+        !place ||
+        place.unknown !== undefined ||
+        place.foreign ||
+        place.keyed ||
+        place.values.some(isDerivedArray)
+    )
         return undefined;
     const arrays = place.values.filter(isArraySite);
     return arrays.length > 0 ? arrays : undefined;
