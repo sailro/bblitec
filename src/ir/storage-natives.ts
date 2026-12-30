@@ -1,6 +1,7 @@
 import ts from "typescript";
 import {
     CONTAINER_METHOD_FACTS,
+    isFollowed,
     keepsNothing,
 } from "../compiler/library-call-facts.js";
 import { site } from "./site.js";
@@ -1467,30 +1468,6 @@ export function analyzeNativeAllocations(
               : name.includes("Map.")
                 ? isMapSite
                 : isSetSite;
-    /** The other intrinsics the flow follows through a tracked receiver. */
-    const trackedIntrinsicReceivers: ReadonlySet<string> = new Set([
-        ...TRACKED_ELEMENT_CALLBACKS,
-        "Array.prototype.pop",
-        "Array.prototype.shift",
-        "Array.prototype.slice",
-        "Array.prototype.includes",
-        "Array.prototype.indexOf",
-        "Array.prototype.lastIndexOf",
-        "Array.prototype.at",
-        "Map.prototype.get",
-        "Map.prototype.has",
-        "Map.prototype.delete",
-        "Map.prototype.values",
-        "Map.prototype.entries",
-        "WeakMap.prototype.get",
-        "WeakMap.prototype.has",
-        "WeakMap.prototype.delete",
-        "Set.prototype.has",
-        "Set.prototype.delete",
-        ...COLLECTION_FOR_EACH,
-        "Set.prototype.values",
-        "Set.prototype.keys",
-    ]);
     const markTracked = (expr: IrExpression | undefined): void => {
         if (expr) trackedExprs.add(expr);
     };
@@ -1704,8 +1681,9 @@ export function analyzeNativeAllocations(
                             }
                         } else if (
                             callee.kind === "intrinsic" &&
-                            (containerStore(callee.name) !== undefined ||
-                                trackedIntrinsicReceivers.has(callee.name)) &&
+                            (isFollowed(callee.name) ||
+                                TRACKED_ELEMENT_CALLBACKS.has(callee.name) ||
+                                COLLECTION_FOR_EACH.has(callee.name)) &&
                             !value.optional &&
                             value.arguments.every((a) => !a.spread)
                         ) {
@@ -1762,9 +1740,6 @@ export function analyzeNativeAllocations(
                                         isSetSite(a),
                                 )
                             ) {
-                                // Lookup / read-only container intrinsics (`get`, `has`, `delete`,
-                                // `includes`, `indexOf`, `lastIndexOf`, `at`, `pop`, `shift`,
-                                // `slice`, `values`, `entries`, `keys`).
                                 markTracked(recv);
                                 for (const arg of value.arguments)
                                     markTracked(arg.value);
@@ -2088,17 +2063,6 @@ export function analyzeNativeAllocations(
     /** Operations that invoke nothing, or whose whole flow `storage-flow.ts` follows unconditionally. */
     const invokesNothing = (name: string): boolean =>
         keepsNothing(name) || name === "Object.freeze" || name === "Array.of";
-    // Non-mutating array intrinsics whose output flow in `storage-flow.ts`
-    // depends on the receiver being a tracked `ArraySite` or `EntriesArraySite`.
-    const TRACKED_ARRAY_INTRINSICS: ReadonlySet<string> = new Set([
-        "Array.prototype.slice",
-        "Array.prototype.concat",
-        "Array.prototype.reverse",
-        "Array.prototype.copyWithin",
-        "Array.prototype.at",
-        "Array.prototype.pop",
-        "Array.prototype.shift",
-    ]);
     const isTrackedArrayLike = (expr: IrExpression | undefined): boolean => {
         if (!expr || untracked(expr)) return false;
         const held = holds(expr);
@@ -2322,7 +2286,8 @@ export function analyzeNativeAllocations(
                             ) {
                                 markInvTracked(value.arguments[0]!.value);
                             } else if (
-                                TRACKED_ARRAY_INTRINSICS.has(callee.name) &&
+                                CONTAINER_METHOD_FACTS.get(callee.name)
+                                    ?.followed &&
                                 isTrackedArrayLike(callee.receiver)
                             ) {
                                 markInvTracked(callee.receiver);
