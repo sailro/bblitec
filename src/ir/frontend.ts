@@ -94,6 +94,7 @@ function loweredSourceFile(file: ts.SourceFile): boolean {
 }
 import { addLiteralLayout, typeFields } from "./literals.js";
 import { windowInterfaceTypeof } from "../compiler/dom-targets.js";
+import { ARGUMENTS_OBJECT } from "./synthetic-intrinsics.js";
 import { memo } from "./memo.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import {
@@ -3883,7 +3884,7 @@ class Frontend {
     }
 
     /**
-     * `arguments`: one array of what the call passed, made before the body
+     * `arguments`: one array-like object of what the call passed, made before the body
      * runs, an arrow function's that of the function around it. Only a rest
      * parameter tells the values past the declared parameters, and no
      * parameter a call may leave out.
@@ -3919,8 +3920,14 @@ class Frontend {
                 kind: "declare",
                 local,
                 initializer: this.at(node, {
-                    kind: "array",
-                    elements: parameters.map(({ local: passed, rest }) => ({
+                    kind: "call",
+                    callee: {
+                        kind: "intrinsic",
+                        name: ARGUMENTS_OBJECT,
+                        optional: false,
+                    },
+                    optional: false,
+                    arguments: parameters.map(({ local: passed, rest }) => ({
                         value: this.at(
                             node,
                             { kind: "local", local: passed },

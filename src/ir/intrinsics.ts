@@ -20,6 +20,7 @@ import {
     unview,
 } from "./engine.js";
 import {
+    ARGUMENTS_OBJECT,
     DISPATCH_CUSTOM_EVENTS,
     FORM_NAMED_ITEM,
     GLOBAL_DEFINE_PROPERTY,
@@ -7963,6 +7964,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Array.prototype.toSorted",
         arrayMethod("array_to_sorted", ["value"], 0, "value"),
+    ],
+    [
+        ARGUMENTS_OBJECT,
+        (call, spelling) => ({
+            cpp: `bbl::ir::make_arguments(${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            held: "value",
+        }),
     ],
     [
         "Array",

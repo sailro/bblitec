@@ -4357,6 +4357,12 @@ native_application_error_listener(js::Callback<void(Value)> callback, bool rejec
  */
 enum class Strictness : bool { sloppy, strict };
 
+inline const Class arguments_class{"Arguments", nullptr, {}, {}, nullptr, {}};
+/** Whether `object` is a function's `arguments` (`make_arguments`). */
+[[nodiscard]] inline bool is_arguments(const Object& object) {
+    return object.shape->owner() == &arguments_class;
+}
+
 /** `Object.prototype.toString.call(value)` (`[object ...]`), of a value it has a tag for. */
 [[nodiscard]] inline std::string object_to_string(const Value& value) {
     if (value.is<Undefined>())
@@ -4397,7 +4403,7 @@ enum class Strictness : bool { sloppy, strict };
     // class that extends one inherits the tag.
     const Object& object = **value.get_if<ObjectRef>();
     if (object.internal.index() == 0)
-        return "[object Object]";
+        return is_arguments(object) ? "[object Arguments]" : "[object Object]";
     const Class* cls = object.shape->owner();
     if (!cls || std::holds_alternative<ProxyState>(object.internal) ||
         std::holds_alternative<IteratorState>(object.internal))
@@ -4725,7 +4731,7 @@ namespace detail {
             if (const Class* library = detail::library_error_class(target.shape->owner()))
                 return Value(key == "name" ? std::string(library->name) : std::string());
         // An instance's constructor is its class.
-        if (key == "constructor" && target.shape->owner())
+        if (key == "constructor" && target.shape->owner() && !is_arguments(target))
             return class_value(*target.shape->owner());
         detail::refuse_unrepresented(target.shape->owner(), key);
         if (js::object_prototype_has_property(key))
@@ -4974,16 +4980,16 @@ namespace detail {
 
 /** Adds a data property: a capped transition of a shared shape, or in place in a dictionary. */
 inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
-                         PropertyCache* cache) {
+                         PropertyCache* cache, bool enumerable = true) {
     if (target.dictionary) {
-        target.push_dictionary_property({std::string(key), true, accessor});
-    } else if (const Shape* next = target.shape->try_with(key, true, accessor)) {
+        target.push_dictionary_property({std::string(key), enumerable, accessor});
+    } else if (const Shape* next = target.shape->try_with(key, enumerable, accessor)) {
         if (cache)
             cache->record({target.shape, next, 0, static_cast<std::uint32_t>(target.slots.size()),
                            PropertyCache::Kind::transition});
         target.shape = next;
     } else {
-        target.push_dictionary_property({std::string(key), true, accessor});
+        target.push_dictionary_property({std::string(key), enumerable, accessor});
     }
     target.slots.push_back(value);
 }
@@ -7444,6 +7450,14 @@ private:
         }
         return end();
     }
+    if (state.source.is<ObjectRef>()) {
+        // An `arguments` object, by its live length.
+        const double index = static_cast<double>(state.position);
+        if (!(index < to_number(get(state.source, "length"))))
+            return end();
+        ++state.position;
+        return element(state.source, index);
+    }
     throw std::logic_error("An iteration over a value that is no iterable.");
 }
 
@@ -7477,6 +7491,40 @@ inline const Class iterator_class{"Iterator",
 /** An iterator object over `source`: `map.keys()`, `set.entries()`, `array.values()`. */
 [[nodiscard]] inline Value make_iterator(const Value& source, IteratorState::Kind kind) {
     return detail::make_builtin(iterator_class, IteratorState(source, kind));
+}
+
+namespace detail {
+/** What every `arguments` object of a realm holds beside its values: one function each. */
+struct ArgumentsMembers {
+    Value iterator = Value(Function(
+        [](const Value& self, Args) { return make_iterator(self, IteratorState::Kind::values); }));
+    Value callee = [] {
+        const Value poison(Function([](const Value&, Args) -> Value {
+            throw js::NamedError("TypeError",
+                                 "'caller', 'callee', and 'arguments' properties may not be "
+                                 "accessed on strict mode functions or the arguments objects for "
+                                 "calls to them");
+        }));
+        return accessor_pair(poison, poison);
+    }();
+};
+} // namespace detail
+
+/**
+ * `arguments`: an array-like object of what the call passed, whose `length`, iterator and
+ * `callee` are its own and not enumerable.
+ */
+[[nodiscard]] inline Value make_arguments(Array<Value> values) {
+    const auto& members = js::realm_scratch<detail::ArgumentsMembers>();
+    auto made = js::make_ref<Object>(Shape::root(&arguments_class));
+    Object& object = *made;
+    double index = 0;
+    for (auto& value : values)
+        detail::add_property(object, js::number_to_string(index++), value, false, nullptr);
+    detail::add_property(object, "length", Value(index), false, nullptr, false);
+    detail::add_property(object, "callee", members.callee, true, nullptr, false);
+    detail::add_property(object, "@@iterator", members.iterator, false, nullptr, false);
+    return Value(std::move(made));
 }
 
 namespace detail {
@@ -12757,7 +12805,10 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
         throw Unsupported("console.log of a circular structure is not represented.");
     const Class* cls = object ? (*object)->shape->owner() : nullptr;
     const std::string class_name = cls ? std::string(cls->name) : "";
-    const std::string open = values ? "[" : class_name.empty() ? "{" : class_name + " {";
+    const std::string open = values                             ? "["
+                             : class_name.empty()               ? "{"
+                             : object && is_arguments(**object) ? "[Arguments] {"
+                                                                : class_name + " {";
     const auto keys =
         object ? own_keys(**object) : std::vector<std::pair<std::string, std::uint32_t>>{};
     if (values ? values->empty() : keys.empty())
