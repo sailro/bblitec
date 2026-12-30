@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PNG } from "pngjs";
@@ -2745,6 +2746,8 @@ console.log("requestIdleCallback" in window, "cancelIdleCallback" in window);
 console.log(typeof (window as { requestIdleCallback?: unknown }).requestIdleCallback, typeof (window as any).requestIdleCallback, typeof held.requestIdleCallback);
 console.log(!!held.requestIdleCallback, typeof globalThis.requestIdleCallback);
 console.log(held.requestIdleCallback === requestIdleCallback);
+console.log(typeof (window as { requestIdleCallback?: (work: () => void) => number }).requestIdleCallback?.(() => console.log("called through a cast")));
+(window as any).cancelIdleCallback((window as any).requestIdleCallback(() => console.log("cancelled")));
 const run = held.requestIdleCallback;
 if (run) run(() => { console.log("ran"); globalThis.close(); });
 else console.log("no idle");`,
@@ -2771,11 +2774,153 @@ else console.log("no idle");`,
                 "function function function",
                 "true function",
                 "true",
+                "number",
+                "called through a cast",
                 "ran",
                 "",
             ].join("\n"),
         },
     );
+});
+
+test("a busy loop runs an idle callback at its timeout, one without when it has time", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const TIMEOUT_MS = 100;
+const BUSY_MS = 400;
+const started = Date.now();
+let busy = true;
+let waiting = 3;
+const { port1, port2 } = new MessageChannel();
+port1.onmessage = () => {
+    const from = Date.now();
+    while (Date.now() - from < 10);
+    busy = Date.now() - started < BUSY_MS;
+    if (busy) port2.postMessage(0);
+};
+port2.postMessage(0);
+function report(name: string, ...facts: unknown[]): void {
+    console.log(name, ...facts);
+    waiting -= 1;
+    if (waiting === 0) globalThis.close();
+}
+const idleSave = (): void => {
+    const ric = (window as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    if (ric) {
+        ric(() => report("save", "idle callback", Date.now() - started >= TIMEOUT_MS, busy), { timeout: TIMEOUT_MS });
+    } else {
+        report("save", "at once", busy);
+    }
+};
+const browserIdle = (work: (remainingMs: number) => void, urgent: boolean): void => {
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback((deadline) => work(deadline.timeRemaining()), urgent ? { timeout: TIMEOUT_MS } : undefined);
+    } else {
+        setTimeout(() => work(urgent ? 0 : Number.POSITIVE_INFINITY), urgent ? 0 : TIMEOUT_MS);
+    }
+};
+idleSave();
+browserIdle((left) => report("urgent", left, Date.now() - started >= TIMEOUT_MS, busy), true);
+browserIdle((left) => report("prebake", left > 0 && left <= 50, busy), false);`,
+        { fileName: "idle-timeouts.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-timeouts",
+        cpp + headlessRealmHost({ timeoutMs: 4000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 8000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "save idle callback true true",
+                "urgent 0 true true",
+                "prebake true false",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test("a worker's global has no member of the Window alone", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-worker-globals-"));
+    try {
+        writeFileSync(
+            join(directory, "globals-worker.ts"),
+            `const answers: unknown[] = [];
+const thrown = (run: () => unknown): string => {
+    try {
+        return String(run());
+    } catch (error) {
+        return (error as Error).name;
+    }
+};
+answers.push(typeof requestIdleCallback, typeof cancelIdleCallback, typeof self.requestIdleCallback, typeof globalThis.requestIdleCallback);
+answers.push("requestIdleCallback" in self, "cancelIdleCallback" in self, "requestIdleCallback" in globalThis);
+answers.push(String(self.requestIdleCallback), String((self as { requestIdleCallback?: unknown }).requestIdleCallback));
+answers.push(thrown(() => requestIdleCallback), thrown(() => requestIdleCallback(() => {})), thrown(() => self.requestIdleCallback(() => {})));
+answers.push(thrown(() => (self as { requestIdleCallback?: typeof requestIdleCallback }).requestIdleCallback?.(() => {})));
+answers.push(typeof localStorage, typeof AudioContext, typeof window, thrown(() => localStorage.getItem("a")));
+answers.push(typeof navigator, typeof performance, "navigator" in self);
+self.postMessage(answers.join());`,
+        );
+        const { cppFiles, manifest } = compileIrSource(
+            `const worker = new Worker(new URL("./globals-worker.ts", import.meta.url), { type: "module" });
+worker.addEventListener("message", (event: MessageEvent<string>) => {
+    console.log(event.data);
+    console.log(typeof requestIdleCallback, "requestIdleCallback" in window);
+    globalThis.close();
+});`,
+            { fileName: join(directory, "main.ts") },
+        );
+        if (!native) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const module = [...cppFiles].find(([path]) =>
+            path.startsWith("sources/workers/"),
+        )![1];
+        runGeneratedProgram(
+            native,
+            "ir-browser/worker-globals",
+            [
+                module,
+                cppFiles.get("main.cpp")!,
+                headlessRealmHost({ timeoutMs: 4000 }),
+            ].join("\n"),
+            {
+                flags: [
+                    ...irRuntimeMacroFlags(manifest.features),
+                    "/DBBLITE_WORKERS=1",
+                    ...OBSERVE_CONSOLE_FLAGS,
+                ],
+                timeoutMs: 8000,
+                // As Chrome prints it.
+                expectedOutput: [
+                    [
+                        "undefined,undefined,undefined,undefined",
+                        "false,false,false",
+                        "undefined,undefined",
+                        "ReferenceError,ReferenceError,TypeError",
+                        "undefined",
+                        "undefined,undefined,undefined,ReferenceError",
+                        "object,object,true",
+                    ].join(),
+                    "function true",
+                    "",
+                ].join("\n"),
+            },
+        );
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
 });
 
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {

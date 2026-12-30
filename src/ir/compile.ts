@@ -122,6 +122,7 @@ interface IrCompilation {
 function frontendProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
+    workers?: WorkerCompilation,
 ): IrProgram {
     return lowerProgram(
         compiler.program,
@@ -130,6 +131,7 @@ function frontendProgram(
         options.hostPage?.hostUi,
         compiler.startupFiles,
         pageLoaderOf(compiler, options),
+        workers?.namespace !== undefined,
     );
 }
 
@@ -147,7 +149,7 @@ function lowerIrProgram(
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
             compiler,
-            frontendProgram(compiler, options),
+            frontendProgram(compiler, options, workers),
             options,
             runtimeLocation,
             workers,
@@ -391,7 +393,7 @@ function compileIrProgram(
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
-            reached.ir = frontendProgram(compiler, options);
+            reached.ir = frontendProgram(compiler, options, workers);
             return compileLowered(
                 lowerIr(
                     compiler,

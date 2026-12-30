@@ -74,20 +74,35 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     ["Request", { kind: "platform", typeOf: "undefined" }],
 ]);
 
+/** Those of `WINDOW_INTERFACES` a dedicated worker's global has too. */
+const WORKER_INTERFACES: ReadonlySet<string> = new Set([
+    "navigator",
+    "location",
+    "performance",
+    "GPUAdapter",
+    "Request",
+]);
+
+/** Whether `name` is of the Window's global alone: a dedicated worker's has none. */
+export function isWindowOnly(name: string): boolean {
+    return WINDOW_INTERFACES.has(name) && !WORKER_INTERFACES.has(name);
+}
+
 /**
- * `typeof` of a represented Window interface or object: undefined in a
- * dedicated worker, else function (object for a platform object). Outside an
+ * `typeof` of a represented Window interface or object, in a realm that has
+ * it (`isWindowOnly`): function (object for a platform object). Outside an
  * application realm an observer is undecided, since only that realm builds one.
  */
 export function windowInterfaceTypeof(
     name: string | undefined,
-    workers: { readonly namespace: string | undefined } | undefined,
+    applicationRealm: boolean,
 ): "function" | "object" | "undefined" | undefined {
     const entry = WINDOW_INTERFACES.get(name ?? "");
     if (!entry) return undefined;
-    if (workers?.namespace) return "undefined";
     if (entry.kind === "platform") return entry.typeOf;
-    return entry.kind === "observer" && !workers ? undefined : "function";
+    return entry.kind === "observer" && !applicationRealm
+        ? undefined
+        : "function";
 }
 
 /** The tag a declared element interface names. */

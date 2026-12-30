@@ -1127,9 +1127,7 @@ export function spellNatural(
                 expression.operator === "typeof" && tested.kind === "global"
                     ? (windowInterfaceTypeof(
                           tested.name,
-                          this.engineProgram?.facts.realm
-                              ? { namespace: undefined }
-                              : undefined,
+                          this.engineProgram?.facts.realm === true,
                       ) ??
                       (tested.name.includes(".") &&
                       IR_INTRINSICS.has(tested.name) &&
