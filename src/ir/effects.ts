@@ -493,10 +493,15 @@ export function hasOwnEffect(
     );
 }
 
-/** Whether a value may be absent where a member of it is read: its type admits it, an assertion denies it, or an array's end is before it. */
-function mayBeAbsent(value: IrExpression): boolean {
+/** Whether a value may be absent where a member of it is read: its type admits it, an assertion denies it, an array's end is before it, or a dictionary lacks it. */
+export function mayBeAbsent(value: IrExpression): boolean {
     const read = unview(value);
-    return read.kind === "element" || absentOf(read.type) !== "none";
+    return (
+        read.kind === "element" ||
+        absentOf(read.type) !== "none" ||
+        (read.kind === "property" &&
+            !read.object.type.getNonNullableType().getProperty(read.name))
+    );
 }
 
 /** Whether evaluating the expression, or reading a member of it where `object`, may read one of an absent value: JavaScript's TypeError. */

@@ -2445,7 +2445,15 @@ export function chainLink(
                             held: "value",
                         });
                     }
-                    if (!link.optional)
+                    // A native class's method is always there.
+                    const struct = structOf(
+                        this.unwrapNativeHeld(receiver.held),
+                    );
+                    if (
+                        !link.optional ||
+                        (struct !== undefined &&
+                            this.structClass(struct)?.methods.has(callee.name))
+                    )
                         return as(
                             this.methodCall(
                                 receiver,
