@@ -18,7 +18,10 @@ import type { LoweredSource, LoweringContext } from "./context.js";
 
 const MODULE = "src/material/material-rebuild.ts";
 
-export function lowerMaterialRebuild(context: LoweringContext): LoweredSource {
+export function lowerMaterialRebuild(
+    context: LoweringContext,
+    rebuildsPbrGroups = false,
+): LoweredSource {
     const { declaration: renderables } = context.functionDeclaration(
         MODULE,
         "rebuildMaterialRenderables",
@@ -92,7 +95,7 @@ js::Nullable<js::Promise<js::PromiseVoid>> rebuild_material(Engine& engine, Scen
         return drawn.value == source.value ||
                ${record("drawn")}.source_material.value == source.value;
     };
-    bool pbr = false;
+    ${rebuildsPbrGroups ? "std::vector<MeshHandle> pbr_meshes;" : "bool pbr = false;"}
     bool changed = false;
     for (const MeshHandle mesh : scene.meshes) {
         const MaterialHandle drawn = handle_at(engine.meshes, mesh).material;
@@ -101,7 +104,11 @@ js::Nullable<js::Promise<js::PromiseVoid>> rebuild_material(Engine& engine, Scen
         ++target.build_generation;
         ++handle_at(engine.meshes, mesh).renderable_generation;
         changed = true;
-        pbr = pbr || material_family_name(target) == "pbr";
+        ${
+            rebuildsPbrGroups
+                ? 'if (material_family_name(target) == "pbr") pbr_meshes.push_back(mesh);'
+                : 'pbr = pbr || material_family_name(target) == "pbr";'
+        }
     }
     // \`_renderableVersion++\`: the next frame plans the scene again.
     if (changed) ++scene.render_topology_version;
@@ -111,6 +118,7 @@ js::Nullable<js::Promise<js::PromiseVoid>> rebuild_material(Engine& engine, Scen
                                    [&](const std::shared_ptr<Scene>& entry) {
                                        return entry && entry->shares_identity(scene);
                                    });
+${rebuildsPbrGroups ? "    const bool pbr = !pbr_meshes.empty();\n    if (pbr && built) rebuild_pbr_meshes(scene, pbr_meshes);\n" : ""}\
     return pbr && built
                ? js::Nullable<js::Promise<js::PromiseVoid>>{js::Promise<js::PromiseVoid>::resolved({})}
                : js::Nullable<js::Promise<js::PromiseVoid>>{};

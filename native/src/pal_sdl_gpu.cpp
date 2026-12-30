@@ -3225,11 +3225,7 @@ public:
             // Environment and reflection-cube decoding and uploads read these
             // snapshots and write backend state only. Mesh uploads bind the
             // reflection cubes, so this job finishes before them.
-            std::vector<EnvironmentState> environments;
-            for (const std::shared_ptr<Scene>& composited : active_registered_scenes) {
-                environments.push_back(composited->environment);
-                state.environments.add(*composited);
-            }
+            auto environments = state.environments.plan(active_registered_scenes);
             const auto reflection_cubes = use_standard_material
                                               ? engine.reflection_cubes
                                               : std::vector<std::array<TextureData, 6>>{};
@@ -3237,7 +3233,7 @@ public:
 #if BBLITE_WORKERS
             std::vector<std::function<void()>> decode_jobs;
             for (std::size_t index = 0; index < environments.size(); ++index) {
-                const EnvironmentState& environment = environments[index];
+                const EnvironmentState& environment = environments[index].source;
                 if (environment.specular_rgba16f || !environment_cube_present(environment))
                     continue;
 #if BBLITE_COMPUTE_TEXTURES
@@ -3266,14 +3262,14 @@ public:
             std::vector<std::function<void()>> environment_jobs;
             environment_jobs.emplace_back([&] {
                 for (std::size_t index = 0; index < environments.size(); ++index) {
-                    SdlSceneEnvironment& uploaded =
-                        state.environments.of(*active_registered_scenes[index]);
-                    uploaded.cube = upload_environment(state.device, environments[index], 6, false,
+                    auto& [source, record] = environments[index];
+                    SdlSceneEnvironment& uploaded = *record;
+                    uploaded.cube = upload_environment(state.device, source, 6, false,
                                                        &uploaded.cube_gpu, predecoded_faces[index]);
                     if (!uploaded.cube_gpu)
                         uploaded.owned_cube = OwnedSdlTexture{uploaded.cube, {state.device}};
-                    uploaded.brdf_lut = OwnedSdlTexture{
-                        upload_brdf_lut(state.device, environments[index]), {state.device}};
+                    uploaded.brdf_lut =
+                        OwnedSdlTexture{upload_brdf_lut(state.device, source), {state.device}};
                 }
 #if BBLITE_RECT_AREA_LIGHTS
                 // The startup scene's area resources, read and uploaded
@@ -3399,16 +3395,14 @@ public:
                 if (arms.empty())
                     continue;
                 background_jobs.emplace_back(
-                    [&state, &record = state.environments.of(*composited),
-                     environment = composited->environment, arms = std::move(arms),
+                    [&state, composited = composited->state, arms = std::move(arms),
                      targets = renderable_targets(
                          engine, *composited, frame_pass_target(state),
                          [&](const FrameTaskRecord& task) {
                              return task_pass_target(state, engine, task);
                          },
                          [](const FrameTaskRecord&) { return true; })]() mutable {
-                        create_background_arms(state, record, environment, std::move(arms),
-                                               targets);
+                        create_background_arms(state, *composited, std::move(arms), targets);
                     });
             }
 #endif

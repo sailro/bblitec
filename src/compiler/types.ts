@@ -195,11 +195,18 @@ export interface CompileManifest {
     /** Static pinned shaper output, without a native text-renderer activation. */
     textData?: CompiledTextData[];
     /**
-     * The pinned tone-mapping export the scene assigned, when it assigned one.
-     * Absent means the pin's own default, which is what `pbr-renderable.ts`
-     * resolves an unset `imageProcessing.toneMapping` to.
+     * The pinned tone-mapping exports a scene's PBR group may compose with,
+     * where the program assigns one. Absent means the pin's own default, which
+     * is what `pbr-renderable.ts` resolves an unset
+     * `imageProcessing.toneMapping` to.
      */
-    toneMapping?: string;
+    toneMappings?: string[];
+    /**
+     * A scene may draw a glTF asset with no curve selected, though the program
+     * selects one: an asset that turns tone mapping on (EXT_lights_image_based)
+     * then composes with the pin's default.
+     */
+    unsetAssetToneMapping?: true;
     /** The sprite-family custom fragment shaders scene code built. */
     spriteCustomShaders: SpriteCustomShaderManifest[];
     /** Every `pickAsync` discard rule a site folds to, in reach order. */
@@ -1788,6 +1795,8 @@ interface SceneTopologyState {
     }>;
     /** An environment loader the program calls takes the scene. */
     readonly loadsEnvironment?: true;
+    /** The program gives the scene its fog before it can be registered. */
+    readonly fogged?: true;
 }
 
 /** What generation knows of a material, a mesh, a light or a scene; written in place only through `writable()`. */
@@ -2077,6 +2086,7 @@ export type Feature =
     | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
+    | "scene:late-environment"
     | "scene:disposal"
     // The Vec3 arithmetic of `src/math`, which a scene calls directly and
     // the pin's detailed picking imports.
@@ -2208,6 +2218,8 @@ export type Feature =
     | "renderer:transmission"
     | "material:pbr-linear-image-processing"
     | "renderer:fog"
+    | "renderer:late-fog"
+    | "renderer:tone-mapping-curves"
     | "renderer:clip-plane"
     | "renderer:geometry-output"
     | "renderer:post-process"

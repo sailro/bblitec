@@ -840,7 +840,25 @@ inline void write_light(JsonWriter& json, std::size_t index, const LightRecord& 
     json.end_object();
 }
 
-inline void write_environment(JsonWriter& json, const EnvironmentState& environment) {
+inline void write_background(JsonWriter& json, const SceneBackground& background) {
+    json.begin_object();
+    json.field("hasGround", background.has_ground);
+    json.field("hasSkybox", background.has_skybox);
+    json.field("hasSolidSkybox", background.has_solid_skybox);
+    json.field("hasImageSkybox", background.has_image_skybox);
+    json.field("skyboxUsesEnvironment", background.skybox_environment != nullptr);
+    json.field("groundSize", background.ground_size);
+    json.field("skyboxSize", background.skybox_size);
+    json.field("imageSkyboxSize", background.image_skybox_size);
+    json.field("skyboxWidth", background.skybox_width);
+    json.field("skyboxMipCount", background.skybox_mip_count);
+    json.field("rootPosition", background.root_position);
+    json.field("primaryColor", background.primary_color);
+    json.end_object();
+}
+
+inline void write_environment(JsonWriter& json, const Scene& scene) {
+    const EnvironmentState& environment = scene.environment;
     json.begin_object();
     json.field("hasIrradiance", environment.has_irradiance);
     json.field("exposure", environment.exposure);
@@ -854,19 +872,11 @@ inline void write_environment(JsonWriter& json, const EnvironmentState& environm
     json.field("specularRgba16f", environment.specular_rgba16f);
     json.field("brdfLutWidth", environment.brdf_lut_width);
     json.field("brdfLutRgba16f", environment.brdf_lut_rgba16f);
-    json.field("hasGround", environment.has_ground);
-    json.field("hasSkybox", environment.has_skybox);
-    json.field("hasImageSkybox", environment.has_image_skybox);
-    json.field("backgroundEnabledByDefault", environment.background_enabled_by_default);
-    json.field("skyboxUsesEnvironment", environment.skybox_uses_environment);
-    json.field("groundSize", environment.ground_size);
-    json.field("skyboxSize", environment.skybox_size);
-    json.field("imageSkyboxSize", environment.image_skybox_size);
-    json.field("skyboxWidth", environment.skybox_width);
-    json.field("skyboxMipCount", environment.skybox_mip_count);
-    json.field("groundPosition", environment.ground_position);
-    json.field("skyboxPosition", environment.skybox_position);
-    json.field("primaryColor", environment.primary_color);
+    json.key("backgrounds");
+    json.begin_array();
+    for (const std::shared_ptr<const SceneBackground>& background : scene.state->backgrounds)
+        write_background(json, *background);
+    json.end_array();
     json.key("sphericalHarmonics");
     json.begin_array();
     for (const Color3& harmonic : environment.spherical_harmonics) {
@@ -1853,7 +1863,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     json.end_object();
 
     json.key("environment");
-    write_environment(json, scene.environment);
+    write_environment(json, scene);
 
     json.key("lights");
     json.begin_array();
@@ -1940,11 +1950,10 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     // capture pairs against the browser's by size.
     FrameOptions every_background;
     every_background.background_flag = "1";
-    for (const upstream::PinnedBackgroundArmKind kind :
-         select_pinned_backgrounds(every_background, scene.environment)) {
-        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-        const std::vector<std::uint8_t> block =
-            upstream::pinned_background_buffers(arm, scene).mesh_block;
+    for (const PinnedBackgroundArmBuffers& drawn :
+         pinned_background_arm_buffers(every_background, scene)) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(drawn.kind);
+        const std::vector<std::uint8_t>& block = drawn.buffers.mesh_block;
         std::vector<float> floats(block.size() / sizeof(float));
         std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
         write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),

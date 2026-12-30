@@ -6359,6 +6359,15 @@ struct DeviceRecoveryRegistration {
     std::function<void(const std::string&)> on_failed;
 };
 
+struct SceneBackground;
+
+/** A skybox `push_image_skybox` added to a built scene, and the version it saw there. */
+struct LateBackground {
+    std::weak_ptr<SceneState> scene;
+    std::uint64_t version = 0;
+    std::shared_ptr<SceneBackground> background;
+};
+
 using MeshMaterialSceneOwners = std::vector<std::weak_ptr<SceneState>>;
 
 using RenderingContextList =
@@ -6844,6 +6853,10 @@ struct Engine {
      * references into the disposed scene.
      */
     bool renderer_restart_requested = false;
+    /** `rebuildMaterial` has rebuilt a PBR material: later calls ask what their group composed. */
+    bool pbr_rebuild_checks = false;
+    /** The skyboxes added to built scenes, until a pass collects them (`publish_late_backgrounds`). */
+    std::vector<LateBackground> late_backgrounds;
     /** Diagnostic input continues across renderer restarts and scene changes. */
     std::size_t input_replay_next_frame = 0;
     unsigned int input_replay_mouse_buttons = 0u;
@@ -9003,6 +9016,27 @@ struct EnvironmentState {
     TextureData brdf_lut;
     std::uint32_t brdf_lut_width = 0;
     bool brdf_lut_rgba16f = false;
+};
+
+/**
+ * An environment built renderables sample, held by each of them: the scene's
+ * PBR composition, a node material's output, a skybox. It goes with the last.
+ */
+struct SampledEnvironment {
+    /** `SceneState::environment_identity` while the scene held it. */
+    std::uint64_t identity = 0;
+    /** Its state once the scene holds another; until then the scene's own. */
+    std::optional<EnvironmentState> replaced;
+    /** Whether the running renderer has it. */
+    bool uploaded = false;
+};
+
+/**
+ * What one loader call draws around its scene: a ground and at most one of
+ * each skybox. The pinned loaders push these renderables apart from the
+ * environment, and a later load neither replaces nor removes them.
+ */
+struct SceneBackground {
     TextureData ground_texture;
     TextureData skybox_texture;
     std::array<TextureData, 6> image_skybox_faces{};
@@ -9016,8 +9050,8 @@ struct EnvironmentState {
     // skybox and does not skip one. It shades from the clear colour and
     // shares nothing with the cubemap arms above.
     bool has_solid_skybox = false;
-    bool background_enabled_by_default = false;
-    bool skybox_uses_environment = false;
+    /** The environment whose cube the skybox samples; null when it draws its own DDS. */
+    std::shared_ptr<const SampledEnvironment> skybox_environment{};
     // Lowered from pinned background/environment loaders into generated
     // `upstream/environment_defaults.hpp` and applied when an environment
     // loader runs; kept zero/default-initialized here for non-environment TUs.
@@ -9027,9 +9061,37 @@ struct EnvironmentState {
     std::uint32_t skybox_width = 0;
     std::uint32_t skybox_mip_count = 0;
     std::uint32_t skybox_data_offset = 0;
-    Vec3d ground_position{};
-    Vec3d skybox_position{};
+    Vec3d root_position{};
     Color3 primary_color{};
+    // What the pinned factories write into each mesh block once, when they
+    // build the renderable (`publish_scene_background`).
+    float exposure = 1.0f;
+    float contrast = 1.0f;
+    Color4 clear_color{};
+
+    [[nodiscard]] bool draws() const noexcept {
+        return has_ground || has_skybox || has_solid_skybox || has_image_skybox;
+    }
+    /** Whether the running renderer has what it samples; one published since its start waits for the next. */
+    [[nodiscard]] bool uploaded() const noexcept {
+        return !skybox_environment || skybox_environment->uploaded;
+    }
+};
+
+/**
+ * What a scene's PBR group composes its pipelines with: the environment, the
+ * tone mapping and the fog `buildPbrRenderables` closes over. A write after the build
+ * reaches them when the group builds again.
+ */
+struct PbrComposition {
+    bool tone_mapping = false;
+    /** `EnvironmentState::tone_mapping`: the curve it composes with. */
+    std::string tone_curve;
+    bool has_environment = false;
+    /** Whether `scene.fog` was set; its values stay live in the scene block. */
+    bool fog = false;
+    /** That environment, null for none. */
+    std::shared_ptr<const SampledEnvironment> environment{};
 };
 
 /**
@@ -9076,6 +9138,8 @@ struct SourceMaterialDraw {
     SourceMaterialDrawGuard guard = nullptr;
     mutable ShaderPacketSystemOwner shader_packet{};
     mutable ThinMaterialBindingOwner thin_binding{};
+    /** The environment a node material's bind group took (`sample_node_environment`). */
+    std::shared_ptr<const SampledEnvironment> environment{};
     /** This forward renderable's identity, unique per engine: a rebuild of the mesh's
      *  renderable publishes a new output, as the pin's scene publishes a new Renderable. */
     std::uint64_t identity = 0;
@@ -9107,6 +9171,8 @@ struct SourceMaterialGroupState {
     bool own_build_published = false;
     /** Empty while `_w` is unset. */
     std::optional<PbrLazyWidening> widening;
+    /** The variants the group's last build composed for its meshes (`_b`), kept for `rebuildMaterial`. */
+    std::vector<std::size_t> composed_variants;
 };
 using SourceMaterialGroups = js::Map<std::uint64_t, std::shared_ptr<SourceMaterialGroupState>>;
 
@@ -9289,6 +9355,16 @@ struct SceneState {
     /** `createSceneContext`: fog is null and _envTextures is absent. */
     std::uint64_t fog_identity = 0;
     std::uint64_t environment_identity = 0;
+    /** What the PBR group was last built with (`compose_pbr_environment`). */
+    PbrComposition pbr_composition;
+    /** Whether the Standard group was last built with a fog (`compose_standard_fog`). */
+    bool standard_fog = false;
+    /** The environments something of the scene samples, which the renderers upload (`hold_environment`). */
+    std::vector<std::weak_ptr<SampledEnvironment>> sampled_environments;
+    /** It samples an environment or draws a background the running renderer has not uploaded. */
+    bool surroundings_changed = false;
+    /** What the scene's builds published around it, in order (`publish_scene_background`). */
+    std::vector<std::shared_ptr<const SceneBackground>> backgrounds;
     double fixed_delta_ms = 0.0;
     /** Mesh, light, or shadow changes that require renderer state rebuild. */
     std::uint64_t render_topology_version = 0;
@@ -9521,6 +9597,113 @@ private:
 // copy cannot throw between the destruction and the placement.
 static_assert(std::is_nothrow_copy_constructible_v<Scene>);
 static_assert(std::is_nothrow_move_constructible_v<Scene>);
+
+/** The environment the scene holds, for what a loader or a build makes with it; null without one. */
+[[nodiscard]] inline std::shared_ptr<const SampledEnvironment> hold_environment(SceneState& state) {
+    if (state.environment_identity == 0)
+        return nullptr;
+    std::shared_ptr<SampledEnvironment> held;
+    std::erase_if(state.sampled_environments,
+                  [&](const std::weak_ptr<SampledEnvironment>& sampled) {
+                      const auto live = sampled.lock();
+                      if (live && live->identity == state.environment_identity)
+                          held = live;
+                      return !live;
+                  });
+    if (!held) {
+        held = std::make_shared<SampledEnvironment>();
+        held->identity = state.environment_identity;
+        state.sampled_environments.push_back(held);
+    }
+    return held;
+}
+
+/**
+ * `scene._envTextures = textures`. What was built with the environment this
+ * replaces keeps sampling it.
+ */
+inline void set_scene_environment(SceneState& state, EnvironmentState environment,
+                                  std::uint64_t identity) {
+    if (state.environment_identity != identity)
+        for (const auto& sampled : state.sampled_environments)
+            if (const auto live = sampled.lock();
+                live && live->identity == state.environment_identity && !live->replaced)
+                live->replaced = std::move(state.environment);
+    state.environment = std::move(environment);
+    state.environment_identity = identity;
+}
+
+/** Builds a renderable with an environment, which the running renderer may not have uploaded. */
+inline void sample_environment(SceneState& state, const SampledEnvironment* environment) {
+    if (environment && !environment->uploaded)
+        state.surroundings_changed = true;
+}
+
+/** pbr-renderable.ts buildPbrRenderables: what a build of the PBR group closes over. */
+inline void compose_pbr_environment(SceneState& state) {
+    auto environment = hold_environment(state);
+    // The renderers lead a scene's records with the one its group binds.
+    if (state.pbr_composition.environment != environment)
+        state.surroundings_changed = true;
+    state.pbr_composition = {state.environment.tone_mapping_enabled, state.environment.tone_mapping,
+                             state.environment.has_irradiance, state.fog_identity != 0,
+                             std::move(environment)};
+}
+
+/** standard-group-builder.ts: a build of the Standard group imports the fog of a scene that has one. */
+inline void compose_standard_fog(SceneState& state) {
+    state.standard_fog = state.fog_identity != 0;
+}
+
+/** What a build of all the scene's groups closes over. */
+inline void compose_scene_groups(SceneState& state) {
+    compose_pbr_environment(state);
+    compose_standard_fog(state);
+}
+
+/** Moves with the scene's `_renderableVersion`, on which its passes collect its renderables. */
+[[nodiscard]] inline std::uint64_t scene_collection_version(const SceneState& state) {
+    return state.renderable_version + state.render_topology_version;
+}
+
+/** `scene._renderables.push` of what a loader draws around the scene. */
+inline void publish_scene_background(SceneState& state,
+                                     const std::shared_ptr<SceneBackground>& background) {
+    if (!background->draws())
+        return;
+    background->exposure = state.environment.exposure;
+    background->contrast = state.environment.contrast;
+    background->clear_color = state.clear_color;
+    state.backgrounds.push_back(background);
+    state.surroundings_changed = true;
+}
+
+/**
+ * load-skybox.ts pushes its renderable itself, with no version bump: a built
+ * scene's passes collect it once something else moves the version.
+ */
+inline void push_image_skybox(Scene& scene, const std::shared_ptr<SceneBackground>& background) {
+    if (scene.state->source_built && scene.engine)
+        scene.engine->late_backgrounds.push_back(
+            {scene.state, scene_collection_version(*scene.state), background});
+    else
+        publish_scene_background(*scene.state, background);
+}
+
+/** Publishes the late skyboxes whose scene has moved its version since. */
+inline void publish_late_backgrounds(Engine& engine) {
+    if (engine.late_backgrounds.empty())
+        return;
+    std::erase_if(engine.late_backgrounds, [](const LateBackground& late) {
+        const auto state = late.scene.lock();
+        if (state && !state->disposed) {
+            if (scene_collection_version(*state) == late.version)
+                return false;
+            publish_scene_background(*state, late.background);
+        }
+        return true;
+    });
+}
 
 /** The pin's `scene._renderableVersion`, a JavaScript number ({@link SceneState::renderable_version}). */
 [[nodiscard]] inline double scene_renderable_version(const Scene& scene) {
@@ -12105,11 +12288,40 @@ void enable_render_task_mesh_refresh(Engine& engine, TaskHandle task);
 void add_to_scene(Scene& scene, MeshHandle mesh);
 void add_to_scene(Scene& scene, TransformNodeHandle node);
 void add_to_scene(Scene& scene, LightHandle light);
+void add_to_scene(Scene& scene, CameraHandle camera);
 void add_to_scene(Scene& scene, AssetHandle asset);
 void add_to_scene(Scene& scene, const SceneNodeHandle& node);
 void add_asset_entities(Scene& scene, AssetHandle asset);
 /** What adding a container does with its record, once `add_entities` added its entities. */
 void attach_container(Scene& scene, AssetRecord& record, const std::function<void()>& add_entities);
+/** What removing a container does with its record, once `remove_entities` removed its entities. */
+void detach_container(Scene& scene, AssetRecord& record,
+                      const std::function<void()>& remove_entities);
+/**
+ * A loaded container's `entities`: its synthetic root, or the nodes and
+ * meshes with no parent of a loader that makes none, then each light the
+ * loader appended, in node order (load-gltf.ts, gltf-feature-lights-punctual.ts).
+ */
+[[nodiscard]] inline std::vector<SceneNodeHandle> loaded_entities(const Engine& engine,
+                                                                  AssetHandle asset) {
+    const AssetRecord& record = engine.assets.at(asset.value);
+    std::vector<SceneNodeHandle> entities;
+    if (record.has_synthetic_root) {
+        entities.emplace_back(asset);
+    } else {
+        for (const TransformNodeHandle& node : record.nodes)
+            if (node.value < engine.transform_nodes.size() &&
+                engine.transform_nodes[node.value].parent.value == invalid_handle)
+                entities.emplace_back(node);
+        for (const MeshHandle mesh : record.meshes)
+            if (mesh.value < engine.meshes.size() &&
+                engine.meshes[mesh.value].parent.value == invalid_handle &&
+                engine.meshes[mesh.value].transform_parent.value == invalid_handle)
+                entities.emplace_back(mesh);
+    }
+    entities.insert(entities.end(), record.lights.begin(), record.lights.end());
+    return entities;
+}
 AssetHandle clone_asset_root(Engine& engine, AssetHandle asset);
 MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh);
 SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node);
@@ -12193,8 +12405,11 @@ void set_scene_node_rotation_quaternion_component(Engine& engine, const SceneNod
                                                   std::size_t component, float value);
 void remove_from_scene(Scene& scene, MeshHandle mesh);
 void remove_from_scene(Scene& scene, LightHandle light);
+void remove_from_scene(Scene& scene, CameraHandle camera);
 void dispose_mesh_gpu(Engine& engine, MeshHandle mesh);
 void remove_from_scene(Scene& scene, const SceneNodeHandle& node);
+/** A loaded container's removal; its root's alone is a `SceneNodeHandle`'s. */
+void remove_from_scene(Scene& scene, AssetHandle asset);
 void on_before_render(Scene& scene, js::Callback<void(double)> callback);
 void run_scene_before_render(Scene& scene, double delta_ms);
 inline void render_frame_step(Engine& engine, double delta_ms) {

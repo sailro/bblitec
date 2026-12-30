@@ -56,7 +56,7 @@ Stages, in order. Each file states its rule in its header.
 | Stage | Modules |
 | --- | --- |
 | Typed IR | `frontend.ts` builds the model of `model.ts` from the checked program |
-| Engine reach and folds | `engine.ts` (helper inlining, generation-time values, browser host), `engine-reach*.ts` (features, scene records, assets), `scene-environments.ts` (what scenes without an environment draw), `engine-dispatch.ts` (dispatch keys shared with emission) |
+| Engine reach and folds | `engine.ts` (helper inlining, generation-time values, browser host), `engine-reach*.ts` (features, scene records, assets), `scene-environments.ts` (what scenes without an environment draw, the changes that may reach a registered scene, the tone-mapping curves), `engine-dispatch.ts` (dispatch keys shared with emission) |
 | Rewrites | Passes that spell one construct as another storage already knows, run in the order of `compile.ts` |
 | Storage | `storage.ts`, `storage-*.ts` (whole program) |
 | Emission | `emit-cpp.ts` (its state), `emit-*.ts` (its methods, one module per kind of construct), `emit-engine*.ts` (engine), `emit-dom.ts` (document), `intrinsics.ts` (library) |

@@ -50,6 +50,11 @@ export const featureMacros: readonly FeatureMacro[] = [
     },
     { macro: "BBLITE_LIGHT_HIERARCHY", anyOf: ["light:hierarchy"] },
     { macro: "BBLITE_MESH_OPACITY", anyOf: ["mesh:opacity"] },
+    { macro: "BBLITE_LATE_FOG", anyOf: ["renderer:late-fog"] },
+    {
+        macro: "BBLITE_TONE_MAPPING_CURVES",
+        anyOf: ["renderer:tone-mapping-curves"],
+    },
     { macro: "BBLITE_COMPUTE_TEXTURES", anyOf: ["compute:storage-texture"] },
     { macro: "BBLITE_COMPUTE_MIPMAPS", anyOf: ["compute:texture-mipmaps"] },
     {

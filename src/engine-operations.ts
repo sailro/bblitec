@@ -1607,7 +1607,12 @@ const SPRITE_2D_PROPS: readonly string[] = [
  * takes yet (`createEngine`'s options), which refuses when passed.
  */
 export type EngineArgument =
-    | { readonly kind: "handle"; readonly handle: EngineObjectKind }
+    | {
+          readonly kind: "handle";
+          readonly handle: EngineObjectKind;
+          /** Whether it takes any entity of a scene: a container or a light too, which the run tells apart. */
+          readonly entity?: true;
+      }
     | { readonly kind: "number"; readonly precision: "float" | "double" }
     /** A two-lane vector (`bbl::Vec2`). */
     | { readonly kind: "vec2" }
@@ -4996,6 +5001,13 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
+
+/** What a scene takes or drops (`SceneEntity`). */
+const sceneEntity: EngineArgument = {
+    kind: "handle",
+    handle: "scene-node",
+    entity: true,
+};
 
 /** An effect wrapper of the effect the engine reach records, by its index (prepared). */
 const effectWrapperCreation: EngineOperation = {
@@ -10068,7 +10080,7 @@ export const ENGINE_OPERATIONS = operations({
     addToScene: {
         ordered: true,
         features: [],
-        parameters: [handle("scene"), handle("scene-node")],
+        parameters: [handle("scene"), sceneEntity],
         required: 2,
         spellNoEngine: ([scene, resource]) =>
             `bbl::add_to_scene(${scene}, ${resource})`,
@@ -10078,7 +10090,7 @@ export const ENGINE_OPERATIONS = operations({
     removeFromScene: {
         ordered: true,
         features: [],
-        parameters: [handle("scene"), handle("scene-node")],
+        parameters: [handle("scene"), sceneEntity],
         required: 2,
         spellNoEngine: ([scene, resource]) =>
             SCENE_REMOVAL.cpp(scene ?? "", resource ?? ""),

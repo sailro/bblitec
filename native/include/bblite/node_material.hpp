@@ -41,6 +41,10 @@ struct NodeMaterialInputsState {
 
 double set_node_input_scalar(const NodeInputHandle& input, double value);
 
+/** The environment a renderable of `material` built now binds; null for a graph that reads none. */
+std::shared_ptr<const SampledEnvironment> sample_node_environment(SceneState& scene,
+                                                                  const MaterialRecord& material);
+
 /** Scene-core keys a group by each material's distinct _buildGroup function. */
 struct NodeMaterialGroupState {
     MaterialHandle initial_material;

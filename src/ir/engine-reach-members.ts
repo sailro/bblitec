@@ -166,6 +166,7 @@ import {
     volumetricFogSettingField,
     fogVolumeSettingField,
     storedThrough,
+    noteSceneChange,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
@@ -1252,6 +1253,9 @@ export function store(
     // Composition keeps both tone-mapping states once a scene writes it.
     if (owner?.kind === "image-processing" && name === "toneMappingEnabled") {
         state.sceneManifest.recordToneMappingEnabledMutation();
+        if (generationValue(stored) !== false)
+            state.toneMappingEnables.add(site);
+        noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         return;
     }
     // The curve is one of the pin's `ToneMapping` records, whose WGSL
@@ -1261,8 +1265,11 @@ export function store(
     // which the IR does not reach yet.)
     if (owner?.kind === "image-processing" && name === "toneMapping") {
         const curve = engineConstantName(stored);
-        if (curve !== undefined && toneMappingExportNames().includes(curve))
-            state.sceneManifest.selectToneMapping(curve, stored.node);
+        if (curve !== undefined && toneMappingExportNames().includes(curve)) {
+            state.sceneManifest.selectToneMapping(curve);
+            state.toneMappingCurves.add(site);
+            noteSceneChange(state, state.lateToneMappings, site, owner.scene);
+        }
         return;
     }
     if (
@@ -1477,6 +1484,27 @@ export function unorderedCameraWrite(state: ReachState, node: ts.Node): void {
             node,
             "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
         );
+}
+
+/**
+ * Records a scene's camera stored as `camera`, none where it takes it away:
+ * the run's where it stores it out of run order (`atRunTime`), on any scene
+ * the program made where the reach knows none.
+ */
+export function storeSceneCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+    camera: Reached | undefined,
+    atRunTime: boolean,
+    node: ts.Node,
+): void {
+    if (atRunTime) unorderedCameraWrite(state, node);
+    const known = scene?.kind === "scene" ? scene : undefined;
+    if (known && camera && !atRunTime) {
+        known.camera = camera;
+        return;
+    }
+    for (const each of known ? [known] : state.scenes) delete each.camera;
 }
 
 /** Whether a store replaces `Math.random` in a program of native sets. */
@@ -1851,11 +1879,7 @@ export function recordedStore(
         (reachedOwner?.kind === "scene" ||
             (!reachedOwner && engineHandleKind(object) === "scene"))
     ) {
-        unorderedCameraWrite(state, stored.node);
-        for (const scene of reachedOwner?.kind === "scene"
-            ? [reachedOwner]
-            : state.scenes)
-            delete scene.camera;
+        storeSceneCamera(state, reachedOwner, undefined, true, stored.node);
         return;
     }
     const owner =
@@ -2109,7 +2133,10 @@ function member(
                                           : name === "camera"
                                             ? owner.camera
                                             : name === "imageProcessing"
-                                              ? { kind: "image-processing" }
+                                              ? {
+                                                    kind: "image-processing",
+                                                    scene: owner,
+                                                }
                                               : name === "meshes"
                                                 ? { kind: "runtime-meshes" }
                                                 : undefined;

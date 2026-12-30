@@ -2202,7 +2202,8 @@ const GpuState::EsmBlur* esm_caster_params_for(const GpuState& state, const Engi
  * rather than per family.
  */
 [[maybe_unused]] PinnedResource state_resource_for(const GpuState& state, const Scene& scene,
-                                                   upstream::MaterialTextureSource source);
+                                                   upstream::MaterialTextureSource source,
+                                                   std::uint64_t environment = 0);
 #endif
 
 /**
@@ -2725,7 +2726,7 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
                                    std::span<const DecodedRgbdFace> predecoded_faces = {});
 
 #if BBLITE_PINNED_BACKGROUNDS
-SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState& environment);
+SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const SceneBackground& background);
 
 SDL_GPUVertexElementFormat pinned_vertex_format(upstream::PinnedVertexFormat format);
 
@@ -2737,8 +2738,7 @@ SDL_GPUVertexElementFormat pinned_vertex_format(upstream::PinnedVertexFormat for
  * image, the DDS skybox's cube, the environment's specular cube for the .env
  * arm, and the image skybox's six faces.
  */
-void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
-                            const EnvironmentState& environment,
+void create_background_arms(GpuState& state, const SceneState& scene,
                             std::vector<PinnedBackgroundArmBuffers> arms,
                             const std::vector<SdlPassTarget>& targets);
 

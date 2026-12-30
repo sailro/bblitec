@@ -358,15 +358,17 @@ void bind_area_light_emission_slots(const DawnAreaLightEmission* area_light_emis
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PINNED_MATERIALS
-PinnedResource
-state_resource_for(const DawnState& state, const Scene& scene,
-                   upstream::MaterialTextureSource source,
-                   [[maybe_unused]] const DawnAreaLightEmission* area_light_emission) {
+PinnedResource state_resource_for(const DawnState& state, const Scene& scene,
+                                  upstream::MaterialTextureSource source,
+                                  [[maybe_unused]] const DawnAreaLightEmission* area_light_emission,
+                                  std::uint64_t environment) {
     switch (source) {
     case upstream::MaterialTextureSource::environment_cube:
-        return PinnedResource{state.environments.of(scene).cube_view, state.default_sampler};
+        return PinnedResource{state.environments.of(*scene.state, environment).cube_view,
+                              state.default_sampler};
     case upstream::MaterialTextureSource::brdf_lut:
-        return PinnedResource{state.environments.of(scene).brdf_view, state.clamp_sampler};
+        return PinnedResource{state.environments.of(*scene.state, environment).brdf_view,
+                              state.clamp_sampler};
     case upstream::MaterialTextureSource::scene_color:
         return PinnedResource{state.transmission_color_view, state.transmission_sampler};
 #if BBLITE_RECT_AREA_LIGHTS
@@ -2155,7 +2157,7 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0
 WGPUBindGroup build_node_draw_group(
     DawnState& state, [[maybe_unused]] const Scene& scene, [[maybe_unused]] const Engine& engine,
-    DawnMesh& mesh, const DawnDrawState& draw_state, std::size_t variant,
+    DawnMesh& mesh, const DawnDrawState& draw_state, const upstream::RenderItem& item,
     // Which of the graph's two compiled views, and the material that says
     // so -- an ESM caster view carries both the bit and its generator.
     pal::NodeCasterKind caster_kind, [[maybe_unused]] const MaterialRecord* material,
@@ -2163,6 +2165,7 @@ WGPUBindGroup build_node_draw_group(
     // gpUniforms comes with it because only the encode knows which task.
     std::size_t geometry_variant, [[maybe_unused]] WGPUBuffer geometry_params) {
     [[maybe_unused]] const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
+    const std::size_t variant = item.shader_variant;
     const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
@@ -2226,7 +2229,8 @@ WGPUBindGroup build_node_draw_group(
         // families -- the graph's names join it by source.
         const auto pair = [&](std::uint32_t texture_binding, std::uint32_t sampler_binding,
                               upstream::MaterialTextureSource source) {
-            const PinnedResource resource = state_resource_for(state, scene, source, nullptr);
+            const PinnedResource resource =
+                state_resource_for(state, scene, source, nullptr, item.environment_identity);
             WGPUBindGroupEntry texture = WGPU_BIND_GROUP_ENTRY_INIT;
             texture.binding = texture_binding;
             texture.textureView = resource.view;
@@ -2409,9 +2413,8 @@ void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
                 state, node_mesh_block_for(mesh_blocks, scene, engine, draw.item.mesh), draw_state);
             if (!draw_state.group) {
                 draw_state.group = build_node_draw_group(
-                    state, scene, engine, mesh, draw_state, draw.item.shader_variant,
-                    pal::NodeCasterKind::none, nullptr, geometry_variant,
-                    geometry.pinned_geometry_params);
+                    state, scene, engine, mesh, draw_state, draw.item, pal::NodeCasterKind::none,
+                    nullptr, geometry_variant, geometry.pinned_geometry_params);
             }
         }
     }

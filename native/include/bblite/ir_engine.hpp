@@ -45,12 +45,6 @@
 #include <utility>
 
 namespace bbl {
-/**
- * `addToScene(scene, camera)`: nothing; a camera's handle reaches the
- * scene's own `camera` store, not its node list.
- */
-inline void add_to_scene(Scene&, CameraHandle) {}
-
 /** `canvas.focus()`: a focused element that keeps its focus keeps the canvas from it. */
 inline void focus_canvas(Engine& engine) {
 #if BBLITE_HAS_UI
@@ -1433,6 +1427,36 @@ private:
     std::optional<AssetHandle> loaded_;
 };
 
+/** What a scene is given where only the run knows which entity it is: a container, a camera, a light or a node. */
+struct SceneEntity {
+    Value value;
+};
+
+namespace detail {
+/** Has `visit` take a scene entity as what it is: a container, a camera, a light, or a scene node. */
+template <typename Visit> void visit_entity(const Value& entity, const Visit& visit) {
+    if (const auto loaded = engine_handle_if<AssetHandle>(entity)) {
+        visit(*loaded);
+        return;
+    }
+    if (const auto camera = engine_handle_if<CameraHandle>(entity)) {
+        visit(*camera);
+        return;
+    }
+#if BBLITE_SCENE_NODE_TRANSFORMS
+    if (is_program_object(entity)) {
+        visit(Container(entity, "a scene entity"));
+        return;
+    }
+#endif
+    const auto node = unbox_engine<SceneNodeHandle>(entity, "a scene entity");
+    if (const auto* light = std::get_if<LightHandle>(&node))
+        visit(*light);
+    else
+        visit(node);
+}
+} // namespace detail
+
 #if BBLITE_SCENE_NODE_TRANSFORMS
 namespace detail {
 /** The hook each container the program made last gave a scene: the pin's `_beforeRenderHook`, on the container. */
@@ -1440,16 +1464,11 @@ struct ContainerHooks {
     js::WeakMap<js::Callback<void(double)>> of;
 };
 
-/** Has `visit` take each entity it holds now: a light, or a scene node. */
+/** Has `visit` take each entity it holds now (`visit_entity`). */
 template <typename Visit> void each_entity(const Container& container, const Visit& visit) {
     const Array<Value> entities = array_of(container.field("entities"));
-    for (std::size_t index = 0; index < entities.size(); ++index) {
-        const auto node = unbox_engine<SceneNodeHandle>(entities[index], "a scene entity");
-        if (const auto* light = std::get_if<LightHandle>(&node))
-            visit(*light);
-        else
-            visit(node);
-    }
+    for (std::size_t index = 0; index < entities.size(); ++index)
+        visit_entity(entities[index], visit);
 }
 
 /** Gives a record the clear colour, the camera and the animation groups the program's object holds now. */
@@ -1489,36 +1508,9 @@ inline void read_container(Engine& engine, const Container& container, AssetReco
     return js::array_from_iterable<MeshHandle>(engine.assets.at(asset.value).meshes);
 }
 
-/**
- * A loaded container's `entities`, as the program's array: its synthetic
- * root, then each punctual light the loader appended, in node order
- * (load-gltf.ts, gltf-feature-lights-punctual.ts).
- */
+/** A loaded container's `entities` (`loaded_entities`), as the program's array. */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
-    const AssetRecord& record = engine.assets.at(asset.value);
-    Array<Value> entities{};
-    if (record.has_synthetic_root) {
-        entities.push_back(box_engine(asset));
-    } else {
-        for (const TransformNodeHandle& tn : record.nodes) {
-            if (tn.value != invalid_handle && tn.value < engine.transform_nodes.size() &&
-                engine.transform_nodes[tn.value].parent.value == invalid_handle) {
-                entities.push_back(box_engine(SceneNodeHandle{tn}));
-            }
-        }
-        for (const MeshHandle& mesh : record.meshes) {
-            if (mesh.value != invalid_handle && mesh.value < engine.meshes.size()) {
-                const MeshRecord& mr = engine.meshes[mesh.value];
-                if (mr.parent.value == invalid_handle &&
-                    mr.transform_parent.value == invalid_handle) {
-                    entities.push_back(box_engine(SceneNodeHandle{mesh}));
-                }
-            }
-        }
-    }
-    for (const LightHandle light : record.lights)
-        entities.push_back(box_engine(light));
-    return Value(std::move(entities));
+    return engine_array(loaded_entities(engine, asset));
 }
 
 #if BBLITE_SCENE_NODE_TRANSFORMS
@@ -1528,8 +1520,12 @@ inline void read_container(Engine& engine, const Container& container, AssetReco
     if (container.loaded())
         return asset_container_meshes(engine, *container.loaded());
     js::Array<SceneNodeHandle> entities;
-    detail::each_entity(container,
-                        [&](const auto& entity) { entities.push_back(SceneNodeHandle{entity}); });
+    detail::each_entity(container, [&]<typename Entity>(const Entity& entity) {
+        // The pin walks each entity's `children`, which a container or a camera has none of.
+        if constexpr (std::is_convertible_v<Entity, SceneNodeHandle> &&
+                      !std::is_same_v<Entity, AssetHandle>)
+            entities.push_back(SceneNodeHandle{entity});
+    });
     return container_meshes(engine, entities);
 }
 
@@ -1939,33 +1935,29 @@ inline void add_to_scene(Scene& scene, const ir::Container& container) {
 /** scene-remove.ts `removeFromScene`'s container arm, over a container the program holds. */
 inline void remove_from_scene(Scene& scene, const ir::Container& container) {
     if (container.loaded()) {
-        remove_from_scene(scene, SceneNodeHandle{*container.loaded()});
+        remove_from_scene(scene, *container.loaded());
         return;
-    }
-    ir::detail::each_entity(container,
-                            [&](const auto& entity) { remove_from_scene(scene, entity); });
-    AssetRecord record;
-    ir::detail::read_container(*scene.engine, container, record);
-    if (record.has_camera && scene.camera == record.camera)
-        scene.camera = {};
-    for (const AnimationGroupHandle group : record.animation_groups) {
-        const auto found = std::ranges::find(scene.animation_groups, group);
-        if (found != scene.animation_groups.end())
-            scene.animation_groups.erase(found);
     }
     auto& hooks = engine_ir_table<ir::detail::ContainerHooks>(*scene.engine).of;
-    const auto hook = hooks.get_owned(container.key());
-    if (!hook)
-        return;
-    const auto found =
-        std::ranges::find_if(scene.before_render, [&](const js::Callback<void(double)>& each) {
-            return each.identity() == hook.identity();
-        });
-    if (found != scene.before_render.end())
-        scene.before_render.erase(found, std::next(found));
+    AssetRecord record;
+    detach_container(scene, record, [&] {
+        ir::detail::each_entity(container,
+                                [&](const auto& entity) { remove_from_scene(scene, entity); });
+        ir::detail::read_container(*scene.engine, container, record);
+        record.before_render_hook = hooks.get_owned(container.key());
+    });
     hooks.erase(container.key());
 }
+
+inline void remove_from_scene(Scene& scene, const ir::SceneEntity& entity) {
+    ir::detail::visit_entity(entity.value,
+                             [&](const auto& each) { remove_from_scene(scene, each); });
+}
 #endif
+
+inline void add_to_scene(Scene& scene, const ir::SceneEntity& entity) {
+    ir::detail::visit_entity(entity.value, [&](const auto& each) { add_to_scene(scene, each); });
+}
 
 inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::Value& v) {
     if (ir::is_nullish(v)) {

@@ -1102,6 +1102,13 @@ export function engineOperand(
                     expression.node,
                 );
             },
+            asEntity: () => {
+                const spelled = spelledValue();
+                return spelled.held === "value" &&
+                    !expression.type.getProperty("entities")
+                    ? `bbl::ir::SceneEntity{${spelled.cpp}}`
+                    : undefined;
+            },
             asOptionalHandle: (kind) => {
                 const spelled = spelledValue();
                 if (spelled.held === "value")

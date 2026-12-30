@@ -733,6 +733,9 @@ struct RenderMeshSourceKey {
     std::uint32_t material_generation = 0;
     upstream::RenderMaterialKind material_kind = upstream::RenderMaterialKind::standard;
     std::uint64_t material_build = 0;
+#if BBLITE_NODE_VARIANTS > 0
+    std::uint64_t environment_identity = 0;
+#endif
     bool operator==(const RenderMeshSourceKey&) const = default;
 };
 
@@ -746,6 +749,9 @@ struct RenderMeshSourceKeyHash {
         mix(key.material_generation);
         mix(static_cast<std::uint64_t>(key.material_kind));
         mix(key.material_build);
+#if BBLITE_NODE_VARIANTS > 0
+        mix(key.environment_identity);
+#endif
         return h;
     }
 };
@@ -753,8 +759,11 @@ struct RenderMeshSourceKeyHash {
 [[nodiscard]] inline RenderMeshSourceKey
 render_mesh_source_key(const upstream::RenderItem& item) noexcept {
     return RenderMeshSourceKey{
-        item.mesh.value,          item.mesh.generation, item.geometry,       item.material.value,
-        item.material.generation, item.material_kind,   item.material_build,
+        item.mesh.value,           item.mesh.generation, item.geometry,       item.material.value,
+        item.material.generation,  item.material_kind,   item.material_build,
+#if BBLITE_NODE_VARIANTS > 0
+        item.environment_identity,
+#endif
     };
 }
 

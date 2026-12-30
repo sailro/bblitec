@@ -39,7 +39,10 @@ test("the environment defaults header states the pinned defaults", () => {
     assert.match(header, /bool enable_noise = true;/);
     assert.match(header, /double ground_size = 15\.0;/);
     assert.match(header, /double skybox_size = 20\.0;/);
-    assert.match(header, /void apply_environment_defaults\(/);
+    assert.match(
+        header,
+        /std::shared_ptr<SceneBackground> make_scene_background\(\)/,
+    );
 
     const envAdapter = lowerer.lowerLoaderAdapter({
         loadEnvironment: true,
@@ -49,14 +52,14 @@ test("the environment defaults header states the pinned defaults", () => {
         envAdapter,
         /#include <bblite\/upstream\/environment_defaults\.hpp>/,
     );
-    assert.match(envAdapter, /apply_environment_defaults\(/);
+    assert.match(envAdapter, /make_scene_background\(\)/);
 
     const hdrAdapter = lowerer.lowerHdrLoaderAdapter().source;
     assert.match(
         hdrAdapter,
         /#include <bblite\/upstream\/environment_defaults\.hpp>/,
     );
-    assert.match(hdrAdapter, /apply_environment_defaults\(/);
+    assert.match(hdrAdapter, /make_scene_background\(\)/);
 });
 
 test("changed pinned environment defaults reach the header and diverging ones refuse", () => {
@@ -167,15 +170,15 @@ test("changed pinned environment defaults reach the header and diverging ones re
     );
 });
 
-test("the runtime EnvironmentState carries no Babylon Lite background defaults", () => {
+test("the runtime SceneBackground carries no Babylon Lite background defaults", () => {
     const runtime = readFileSync(
         resolve("native/include/bblite/runtime.hpp"),
         "utf8",
     );
-    const start = runtime.indexOf("struct EnvironmentState {");
-    assert.ok(start >= 0, "expected struct EnvironmentState in runtime.hpp");
+    const start = runtime.indexOf("struct SceneBackground {");
+    assert.ok(start >= 0, "expected struct SceneBackground in runtime.hpp");
     const end = runtime.indexOf("\n};", start);
-    assert.ok(end > start, "expected terminated struct EnvironmentState");
+    assert.ok(end > start, "expected terminated struct SceneBackground");
     const block = runtime.slice(start, end);
     assert.match(block, /bool enable_noise = false;/);
     assert.match(block, /double ground_size = 0\.0;/);

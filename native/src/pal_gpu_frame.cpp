@@ -34,7 +34,11 @@ bool request_renderer_restart_if_scene_set_changed(
     if (engine.device_recovery && engine.device_recovery->requested)
         return true;
 #endif
-    if (!registered_scene_set_changed(engine, planned))
+    publish_late_backgrounds(engine);
+    if (!registered_scene_set_changed(engine, planned) &&
+        std::ranges::none_of(planned, [](const std::shared_ptr<Scene>& scene) {
+            return scene->state->surroundings_changed;
+        }))
         return false;
     // A realm's animation loop outlives a mode's last scene: an asynchronous replacement
     // can register after this frame. Standalone runs retain their empty-scene exit.

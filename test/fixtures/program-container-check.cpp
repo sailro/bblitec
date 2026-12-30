@@ -30,15 +30,6 @@ MeshHandle create_box(Engine& engine, BoxOptions) {
     return MeshHandle{static_cast<std::uint32_t>(engine.meshes.size() - 1)};
 }
 
-AssetHandle load_gltf(Engine& engine, const std::string&) {
-    const std::uint32_t asset = static_cast<std::uint32_t>(engine.assets.size());
-    engine.assets.emplace_back().has_synthetic_root = true;
-    engine.assets.back().animation_tick_group = [](std::size_t, double, bool) { ++ticks; };
-    engine.animation_groups.emplace_back().asset = asset;
-    engine.assets.back().animation_groups.push_back(AnimationGroupHandle{0});
-    return AssetHandle{asset};
-}
-
 LightHandle create_hemispheric_light(Engine& engine, Vec3d, double) {
     engine.lights.emplace_back();
     return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
@@ -47,6 +38,28 @@ LightHandle create_hemispheric_light(Engine& engine, Vec3d, double) {
 CameraHandle create_arc_rotate_camera(Engine& engine, double, double, double, Vec3d) {
     engine.cameras.emplace_back();
     return CameraHandle{static_cast<std::uint32_t>(engine.cameras.size() - 1)};
+}
+
+AssetHandle load_gltf(Engine& engine, const std::string&) {
+    const std::uint32_t asset = static_cast<std::uint32_t>(engine.assets.size());
+    AssetRecord& record = engine.assets.emplace_back();
+    record.has_synthetic_root = true;
+    record.meshes = {create_box(engine, {})};
+    record.lights = {create_hemispheric_light(engine, {}, 1.0)};
+    record.camera = create_arc_rotate_camera(engine, 0.0, 0.0, 1.0, {});
+    record.has_camera = true;
+    record.animation_tick = [](double) { ++ticks; };
+    record.animation_tick_group = [](std::size_t, double, bool) { ++ticks; };
+    record.animation_groups = {
+        AnimationGroupHandle{static_cast<std::uint32_t>(engine.animation_groups.size())}};
+    engine.animation_groups.emplace_back().asset = asset;
+    // A loader feature's wiring, which it undoes when the container leaves the scene.
+    record.scene_setup = js::Callback<void(Scene&)>([&engine, asset](Scene& scene) {
+        const js::Callback<void()> cleanup([] { std::cout << "cleanup\n"; });
+        engine.assets.at(asset).scene_cleanups[scene.state] = cleanup;
+        scene.disposables.push_back(cleanup);
+    });
+    return AssetHandle{asset};
 }
 
 void add_to_scene(Scene& scene, MeshHandle mesh) {
@@ -60,6 +73,8 @@ void add_to_scene(Scene& scene, LightHandle light) {
 }
 
 void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
+    if (std::holds_alternative<AssetHandle>(node))
+        throw std::runtime_error("A container is added as its root.");
     add_to_scene(scene, std::get<MeshHandle>(node));
 }
 
@@ -103,6 +118,7 @@ void start_engine(Engine& engine) {
         std::cout << "ticks " << ticks << ", assets " << engine.assets.size() << '\n';
     }
     const Color4& clear = watched->clear_color;
+    std::cout << "disposables " << watched->disposables.size() << '\n';
     std::cout << "clear " << clear.r << ' ' << clear.g << ' ' << clear.b << ' ' << clear.a << '\n';
 }
 

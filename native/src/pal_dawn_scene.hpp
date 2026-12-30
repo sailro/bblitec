@@ -2699,7 +2699,7 @@ struct PinnedResource {
 state_resource_for(const DawnState& state, const Scene& scene,
                    upstream::MaterialTextureSource source,
                    // The draw's emission allocation (`area_light_emission_of`).
-                   const DawnAreaLightEmission* area_light_emission);
+                   const DawnAreaLightEmission* area_light_emission, std::uint64_t environment = 0);
 #endif
 
 #if BBLITE_PBR_VARIANTS > 0
@@ -3385,7 +3385,7 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
 WGPUBindGroup
 build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
                       [[maybe_unused]] const Engine& engine, DawnMesh& mesh,
-                      const DawnDrawState& draw_state, std::size_t variant,
+                      const DawnDrawState& draw_state, const upstream::RenderItem& item,
                       // Which of the graph's two compiled views, and the material that says
                       // so -- an ESM caster view carries both the bit and its generator.
                       pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
@@ -3945,7 +3945,7 @@ void recreate_dawn_scene_targets(DawnState& state, const Scene& scene, std::uint
 
 #if BBLITE_PINNED_BACKGROUNDS
 /** A DDS skybox's cube, every level the container carries. */
-WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& environment);
+WGPUTexture upload_dawn_dds_skybox(DawnState& state, const SceneBackground& background);
 
 /** A buffer over `bytes`, padded to the four-byte multiple a queue write takes. */
 inline WGPUBuffer create_padded_buffer(DawnState& state, WGPUBufferUsage usage,
@@ -3971,8 +3971,7 @@ WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format);
  * faces. `arms` are the drawn arms with their own buffers
  * (`pinned_background_arm_buffers`).
  */
-void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
-                                 const EnvironmentState& environment,
+void create_dawn_background_arms(DawnState& state, const SceneState& scene,
                                  std::vector<PinnedBackgroundArmBuffers> arms,
                                  const std::vector<DawnPassTarget>& targets);
 
