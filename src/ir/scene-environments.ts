@@ -33,6 +33,7 @@ import type {
 import { defaultToneMappingName } from "../pinned-tone-mapping.js";
 import { pushCall } from "./engine-reach-members.js";
 import {
+    mayHoldScene,
     reachFeature,
     type Reached,
     type ReachState,
@@ -44,6 +45,7 @@ import {
     engineCallName,
     generationValue,
     holdsPrimitives,
+    localInitializer,
     objectFields,
     UNKNOWN_AT_GENERATION,
     unview,
@@ -271,6 +273,29 @@ const mayBeUndefined = (type: ts.Type): boolean =>
             0,
     );
 
+/** The function a local always holds. */
+function localFunction(local: IrLocal): IrFunction | undefined {
+    const value = local.reassigned ? undefined : localInitializer(local);
+    const held = value && unview(value);
+    return held?.kind === "closure" ? held.function : undefined;
+}
+
+/** A function, or statements of one. */
+type ProgramCode = IrFunction | { readonly statements: readonly IrStatement[] };
+
+/** Visits every expression and statement of `code`, a function's parameters included. */
+function walkCode(
+    code: ProgramCode,
+    visit: (value: IrExpression) => void,
+    visitStatement: (statement: IrStatement) => void,
+): void {
+    if ("statements" in code)
+        walker(visit, visitStatement).block({
+            statements: [...code.statements],
+        });
+    else walkFunction(code, visit, visitStatement);
+}
+
 /** The list whose elements the library call `value` gives a program function, and that function. */
 function elementCall(
     value: IrExpression,
@@ -334,6 +359,17 @@ function awaitedPromises(value: IrExpression): readonly IrExpression[] {
         : [list];
 }
 
+/** Whether `statement` may run a function of the program, by a call or while it waits. */
+function runsProgram(statement: IrStatement): boolean {
+    let runs = waits(statement);
+    walker((value) => {
+        if (value.kind === "new") runs = true;
+        if (value.kind === "call" && value.callee.kind !== "intrinsic")
+            runs ||= engineCallName(value) === undefined;
+    }).block({ statements: [statement] });
+    return runs;
+}
+
 /** The scene an expression gives what a registration is asked for, undefined for one that gives none. */
 type SceneGift = (
     state: ReachState,
@@ -374,6 +410,8 @@ class SceneEnvironments {
     private readonly awaitedCalls = new Set<IrExpression>();
     /** The calls a function returns what they return of, its caller's to await. */
     private readonly returnedCalls = new Set<IrExpression>();
+    /** The functions that hold or call each program function. */
+    private readonly users = new Map<IrFunction, Set<IrFunction>>();
     /** How many times the program holds each function as a value, and the calls giving it each element of a list. */
     private readonly held = new Map<IrFunction, number>();
     private readonly elementCalls = new Map<IrFunction, IrExpression[]>();
@@ -390,6 +428,11 @@ class SceneEnvironments {
     /** The writes that may be a node's `parent`, `children` or `material`, by the expression making them. */
     private readonly nodeWrites = new Map<IrExpression, PropertyWrites>();
     private readonly functionLoads = new Map<string, boolean>();
+    /** The functions that may give the scene a local holds to code that could draw it (`functionsRunning`). */
+    private readonly exposing = new Map<
+        IrLocal,
+        ReadonlySet<IrFunction> | undefined
+    >();
     /** How many values each local, and each field name, holding an engine object takes, and whether run order missed one of them. */
     private readonly values = new Map<
         IrLocal | string,
@@ -402,7 +445,14 @@ class SceneEnvironments {
     ) {
         for (const [fn, sites] of state.callSites)
             for (const site of sites) this.callees.set(site, fn);
-        for (const fn of state.program.functions) this.index(fn);
+        for (const fn of state.program.functions) {
+            this.index(fn);
+            this.functionUses(fn, (used) => {
+                const users = this.users.get(used);
+                if (users) users.add(fn);
+                else this.users.set(used, new Set([fn]));
+            });
+        }
         const asserted = new Set<ts.Type>();
         for (const view of this.views)
             if (this.mayBeNode(unview(view).type, asserted))
@@ -785,8 +835,8 @@ class SceneEnvironments {
     public given(topology: ObjectFacts["sceneTopologyState"]): boolean {
         return (
             topology?.loadsEnvironment === true &&
-            ![...this.state.lateEnvironments.values()].some((scenes) =>
-                scenes.has(topology),
+            ![...this.state.lateEnvironments.values()].some(({ unlit }) =>
+                unlit.has(topology),
             )
         );
     }
@@ -801,14 +851,18 @@ class SceneEnvironments {
         const fn = this.owners.get(site);
         const [at, ...outer] = (fn && this.path(fn.body, site)) ?? [];
         if (!local || !at) return false;
-        const { statements } = at.block;
+        if (this.givenAbove([at, ...outer], local) === true) return true;
+        const rest = at.block.statements.slice(at.index + 1);
+        const gives = rest.findIndex((each) => this.loads(each, local));
+        // What took the scene earlier may register it from a function it runs.
+        const [given] = rest.slice(gives);
+        const between = rest.slice(
+            0,
+            given?.kind === "expression" ? gives : gives + 1,
+        );
         return (
-            this.givenAbove([at, ...outer], local) === true ||
-            this.blockLoads(
-                { statements: statements.slice(at.index + 1) },
-                local,
-                false,
-            )
+            this.blockLoads({ statements: rest }, local, false) &&
+            !(this.escapes(local) && between.some(runsProgram))
         );
     }
 
@@ -932,16 +986,14 @@ class SceneEnvironments {
         const fn = local.function;
         const path = this.path(fn.body, site);
         if (!path || local.reassigned || followed.has(local)) return false;
-        const risks = (statements: readonly IrStatement[]): number =>
-            this.risks(statements, local, site, followed);
-        // A closure may run at any time.
-        const captured = this.state.program.functions.some(
-            (each) =>
-                each !== fn &&
-                each.captures.includes(local) &&
-                risks(each.body.statements) > 0,
+        const running = this.functionsRunning(
+            local,
+            (each) => this.risks(each, local, site, followed) > 0,
         );
-        if (captured) return false;
+        if (!running) return false;
+        const risks = (statements: readonly IrStatement[]): number =>
+            this.risks({ statements }, local, site, followed) +
+            this.mentions(statements, running);
         /** What `statement` does outside its blocks `inner`. */
         const outside = (
             statement: IrStatement,
@@ -1081,22 +1133,22 @@ class SceneEnvironments {
                 ({ block }) => block === at.block,
             )
                 ? this.unregistered(scene, site, from, pending)
-                : this.risks(
+                : !this.exposesAny(
                       at.block.statements.slice(declared + 1),
                       scene,
                       site,
                       from,
-                  ) === 0;
+                  );
         });
     }
 
     /**
-     * How many times `statements` may register what `local` holds or give it
+     * How many times `code` may register what `local` holds or give it
      * to code this module does not follow; the call `site` passing it to a
      * local of `followed` does neither, nor another statement taking it there.
      */
     private risks(
-        statements: readonly IrStatement[],
+        code: ProgramCode,
         local: IrLocal,
         site: IrExpression,
         followed: ReadonlySet<IrLocal>,
@@ -1115,7 +1167,8 @@ class SceneEnvironments {
             )
                 risks--;
         });
-        walker(
+        walkCode(
+            code,
             (value) => {
                 call =
                     (value.kind === "call" || value.kind === "new") &&
@@ -1128,8 +1181,99 @@ class SceneEnvironments {
                 call = undefined;
                 visit.statement(statement);
             },
-        ).block({ statements: [...statements] });
+        );
         return risks;
+    }
+
+    /** Whether `statements`, or a function they run, may register what `local` holds (`risks`). */
+    private exposesAny(
+        statements: readonly IrStatement[],
+        local: IrLocal,
+        site: IrExpression,
+        followed: ReadonlySet<IrLocal>,
+    ): boolean {
+        const running = this.functionsRunning(
+            local,
+            (each) => this.risks(each, local, site, followed) > 0,
+        );
+        return (
+            !running ||
+            this.risks({ statements }, local, site, followed) > 0 ||
+            this.mentions(statements, running) > 0
+        );
+    }
+
+    /**
+     * The functions that do to what `local` holds what `test` looks for, the
+     * enclosing ones' local, and those holding or calling one; undefined where
+     * the program runs one this module does not see it call.
+     */
+    private functionsRunning(
+        local: IrLocal,
+        test: (fn: IrFunction) => boolean,
+    ): ReadonlySet<IrFunction> | undefined {
+        const running = new Set(
+            this.state.program.functions.filter(
+                (each) =>
+                    each !== local.function &&
+                    each.captures.includes(local) &&
+                    test(each),
+            ),
+        );
+        // A function the loop adds is visited too: a `Set` iterates it.
+        for (const each of running) {
+            const users = this.users.get(each);
+            if (!users || each.owner) return undefined;
+            for (const user of users)
+                if (user !== local.function) running.add(user);
+        }
+        return running;
+    }
+
+    /** How many times `statements` hold or call one of `functions`. */
+    private mentions(
+        statements: readonly IrStatement[],
+        functions: ReadonlySet<IrFunction>,
+    ): number {
+        if (functions.size === 0) return 0;
+        let mentions = 0;
+        this.functionUses({ statements }, (fn) => {
+            if (functions.has(fn)) mentions++;
+        });
+        return mentions;
+    }
+
+    /** Reports each use `code` makes of a program function: a call, or a value that is not a local's own, which its reads are. */
+    private functionUses(
+        code: ProgramCode,
+        report: (fn: IrFunction) => void,
+    ): void {
+        const declared = new Set<IrExpression>();
+        walkCode(
+            code,
+            (value) => {
+                const fn =
+                    value.kind === "closure" && !declared.has(value)
+                        ? value.function
+                        : value.kind === "local"
+                          ? localFunction(value.local)
+                          : value.kind === "call" &&
+                              value.callee.kind === "function"
+                            ? value.callee.function
+                            : value.kind === "new"
+                              ? value.class.construct
+                              : undefined;
+                if (fn) report(fn);
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    localFunction(statement.local)
+                )
+                    declared.add(unview(statement.initializer));
+            },
+        );
     }
 
     /**
@@ -1143,6 +1287,21 @@ class SceneEnvironments {
         return (
             use.kind === "register" || (use.kind === "given" && this.readBack)
         );
+    }
+
+    /** Whether other code than what names `local` may register what it holds. */
+    private escapes(local: IrLocal): boolean {
+        let unknown = 0;
+        for (const use of this.uses.get(local) ?? []) {
+            unknown += use.kind === "read" ? 1 : -1;
+            if (
+                use.kind === "alias"
+                    ? this.mayRegister(use.local)
+                    : use.kind !== "register" && this.registers(use)
+            )
+                return true;
+        }
+        return unknown > 0;
     }
 
     /** Whether the program may register what `local` holds, wherever it gives it. */
@@ -1182,6 +1341,23 @@ class SceneEnvironments {
 
     /** Whether `statement` may give the scene `local` holds to code that could draw it. */
     private exposes(statement: IrStatement, local: IrLocal): boolean {
+        if (!this.exposing.has(local))
+            this.exposing.set(
+                local,
+                this.functionsRunning(local, (fn) =>
+                    this.exposesHere(fn, local),
+                ),
+            );
+        const running = this.exposing.get(local);
+        return (
+            !running ||
+            this.exposesHere({ statements: [statement] }, local) ||
+            this.mentions([statement], running) > 0
+        );
+    }
+
+    /** Whether `code` itself does what `exposes` looks for. */
+    private exposesHere(code: ProgramCode, local: IrLocal): boolean {
         let unknown = 0;
         let exposed = false;
         const visit = this.visitor((used, use) => {
@@ -1190,9 +1366,7 @@ class SceneEnvironments {
             else if (use.kind !== "given") unknown--;
             if (use.kind === "register" || use.kind === "alias") exposed = true;
         });
-        walker(visit.expression, visit.statement).block({
-            statements: [statement],
-        });
+        walkCode(code, visit.expression, visit.statement);
         return exposed || unknown > 0;
     }
 
@@ -1409,13 +1583,24 @@ class SceneEnvironments {
 }
 
 /**
- * Settles which of the changes run order found on a scene that may be
- * registered (`noteLateChange`) may come then: those of a scene the program
- * makes on the way there (`SceneEnvironments.changedBeforeRegistered`) do not.
+ * Leaves of the changes the walk noted (`noteSceneChange`) those that may
+ * come once their scene is registered. Run order tells the others where it
+ * walks every registration of the scene, each function's where it is called;
+ * else the program does, where it makes the scene on the way to the change
+ * (`SceneEnvironments.changedBeforeRegistered`).
  */
 export function settleLateChanges(state: ReachState): void {
     const { lateEnvironments, lateFogs, lateToneMappings } = state;
     const changes = [lateEnvironments, lateFogs, lateToneMappings];
+    for (const late of changes)
+        for (const [site, { ordered, scenes }] of late)
+            if (
+                ordered &&
+                ![...scenes].some((scene) =>
+                    mayHoldScene(state.unorderedRegistrations, scene),
+                )
+            )
+                late.delete(site);
     if (changes.every(({ size }) => size === 0)) return;
     const scenes = new SceneEnvironments(state, environmentGift);
     for (const late of changes)
@@ -1444,7 +1629,7 @@ export function recordEnvironmentlessScenes(state: ReachState): void {
     const { registeredTopologies } = state;
     const several = state.scenes.length > 1;
     const late = [...state.lateEnvironments.values()].some(
-        ({ size }) => size > 0,
+        ({ unlit }) => unlit.size > 0,
     );
     if ((!several && !late) || registeredTopologies.length === 0) return;
     const scenes = new SceneEnvironments(state, environmentGift);

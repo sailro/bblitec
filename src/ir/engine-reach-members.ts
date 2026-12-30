@@ -166,7 +166,7 @@ import {
     volumetricFogSettingField,
     fogVolumeSettingField,
     storedThrough,
-    noteLateChange,
+    noteSceneChange,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
@@ -1255,7 +1255,7 @@ export function store(
         state.sceneManifest.recordToneMappingEnabledMutation();
         if (generationValue(stored) !== false)
             state.toneMappingEnables.add(site);
-        noteLateChange(state, state.lateToneMappings, site, owner.scene);
+        noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         return;
     }
     // The curve is one of the pin's `ToneMapping` records, whose WGSL
@@ -1268,7 +1268,7 @@ export function store(
         if (curve !== undefined && toneMappingExportNames().includes(curve)) {
             state.sceneManifest.selectToneMapping(curve);
             state.toneMappingCurves.add(site);
-            noteLateChange(state, state.lateToneMappings, site, owner.scene);
+            noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         }
         return;
     }

@@ -652,3 +652,127 @@ test("takes a branch that leaves the function for another way than what follows 
         "renderer:late-fog",
     ]);
 });
+
+/** Each way a program may register `scene` other than where it says so, and the declarations it needs. */
+const INDIRECT: ReadonlyMap<string, readonly [string, string?]> = new Map([
+    [
+        "closure",
+        [
+            "const register = async () => { await registerScene(scene); }; await register();",
+        ],
+    ],
+    [
+        "default",
+        [
+            "const register = async (each: SceneContext = scene) => { await registerScene(each); }; await register();",
+        ],
+    ],
+    [
+        "hoisted",
+        [
+            "await register(); async function register() { await registerScene(scene); }",
+        ],
+    ],
+    [
+        "nested",
+        [
+            "const inner = async () => { await registerScene(scene); }; const register = async () => { await inner(); }; await register();",
+        ],
+    ],
+    [
+        "getter",
+        [
+            "const world = { get ready() { return registerScene(scene); } }; await world.ready;",
+        ],
+    ],
+    [
+        "class",
+        [
+            "const world = new World(scene); await world.register();",
+            "class World { constructor(readonly scene: SceneContext) {} async register() { await registerScene(this.scene); } }",
+        ],
+    ],
+]);
+
+/** `oneScene`, registered by `register` alone, with its declarations. */
+const indirectly = (
+    before: string,
+    [register, declarations = ""]: readonly [string, string?],
+    after: string,
+): string =>
+    oneScene(before, "/*after*/").replace(
+        /await registerScene\(scene\);\s*\/\*after\*\//,
+        () => `${register} ${after} ${START}`,
+    ) + declarations;
+
+test("takes a change for a late one after a function that registers the scene", () => {
+    for (const [name, way] of INDIRECT) {
+        assert.deepEqual(
+            lateFeatures(
+                indirectly("", way, `${FOG} ${LOAD}`),
+                `indirect-${name}.ts`,
+            ),
+            ["scene:late-environment", "renderer:late-fog"],
+            name,
+        );
+        assert.deepEqual(
+            lateFeatures(
+                indirectly(`${FOG} ${LOAD}`, way, ""),
+                `indirect-early-${name}.ts`,
+            ),
+            [],
+            name,
+        );
+        assert.deepEqual(
+            compileIrSource(indirectly(MAPPED, way, ACES), {
+                fileName: `indirect-curve-${name}.ts`,
+            }).manifest.toneMappings,
+            ["AcesToneMapping", "StandardToneMapping"],
+            name,
+        );
+    }
+});
+
+test("takes the scene each turn of a loop changes for any of its list", () => {
+    const listed = (list: string, body: string): string =>
+        oneScene(
+            `const list = ${list}; for (const each of list) { ${body} await registerScene(each); }`,
+            START,
+        ).replace("await registerScene(scene);", "");
+    const fog = (scene: string): string => FOG.replace("scene", scene);
+    for (const [name, source] of [
+        [
+            "first",
+            listed(
+                "[createSceneContext(engine), createSceneContext(engine)]",
+                fog("list[0]!"),
+            ),
+        ],
+        ["twice", listed("[scene, scene]", fog("each"))],
+    ] as const)
+        assert.deepEqual(
+            lateFeatures(source, `listed-${name}.ts`),
+            ["renderer:late-fog"],
+            name,
+        );
+    assert.deepEqual(
+        lateFeatures(
+            listed(
+                "[createSceneContext(engine), createSceneContext(engine)]",
+                fog("each"),
+            ),
+            "listed-own.ts",
+        ),
+        [],
+    );
+});
+
+test("takes a fog one way gives a scene for no fog of another way", () => {
+    const left = oneScene(
+        `if (performance.now() > 5) { addToScene(scene, createHemisphericLight([1, 0, 0], 1)); ${FOG} await registerScene(scene); return; }`,
+        `${FOG} ${START}`,
+    );
+    assert.deepEqual(lateFeatures(left, "fog-one-way.ts"), [
+        "renderer:late-fog",
+    ]);
+});
