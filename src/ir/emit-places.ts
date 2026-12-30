@@ -41,6 +41,7 @@ import {
     variantOf,
     type Held,
 } from "./intrinsics.js";
+import { memo } from "./memo.js";
 import type { IrArgument, IrExpression, IrLayout, IrPlace } from "./model.js";
 import { getterField } from "./model.js";
 import { IrRefusal, refuse } from "./refusal.js";
@@ -650,21 +651,22 @@ export function literalShape(
     layout: IrLayout,
 ): string | undefined {
     if (layout.kind !== "literal") return undefined;
-    const keys = layout.fields
-        .map((field) => stringLiteral(field.name))
-        .join(", ");
-    const defined = this.shapesByKeys.get(keys);
-    if (defined !== undefined) return defined;
-    const name = `shape_${layout.id}`;
-    this.shapesByKeys.set(keys, name);
-    this.shapeDefinitions.push({
-        name,
-        proto: `const bbl::ir::Shape& ${name}();`,
-        // A function-local static: built at its first use, where an
-        // allocation failure is the caller's.
-        body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+    return memo(this.literalShapes, layout, () => {
+        const keys = layout.fields
+            .map((field) => stringLiteral(field.name))
+            .join(", ");
+        return memo(this.shapesByKeys, keys, () => {
+            const name = `shape_${layout.id}`;
+            this.shapeDefinitions.push({
+                name,
+                proto: `const bbl::ir::Shape& ${name}();`,
+                // A function-local static: built at its first use, where an
+                // allocation failure is the caller's.
+                body: `const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+            });
+            return name;
+        });
     });
-    return name;
 }
 
 /**

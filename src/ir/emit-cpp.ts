@@ -31,6 +31,7 @@ import type {
     IrClass,
     IrExpression,
     IrFunction,
+    IrLayout,
     IrLocal,
     IrNativeStruct,
     IrPlace,
@@ -262,6 +263,8 @@ export class ProgramEmitter {
     // Collected while spelling, so an inlined operation belongs to its caller's unit.
     public readonly bodyHeaders: string[] = [];
     public readonly shapesByKeys = new Map<string, string>();
+    /** The shape of each literal layout read so far (`literalShape`). */
+    public readonly literalShapes = new Map<IrLayout, string>();
     /** The native structs storage holds object literals in, by id. */
     public readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
     /** Their fields by name (`structField`). */
