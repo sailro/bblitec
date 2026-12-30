@@ -1215,7 +1215,7 @@ main().catch(console.error);
     ).cpp;
     assert.match(
         runtimeArray,
-        /static_cast<float>\(\(t\d+\.size\(\) > 2u \? t\d+\[2u\] : /,
+        /static_cast<float>\(\((\w+_color)\.size\(\) > 2u \? \1\[2u\] : /,
     );
     // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
     assert.throws(
