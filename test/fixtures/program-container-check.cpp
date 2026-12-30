@@ -39,7 +39,7 @@ AssetHandle load_gltf(Engine& engine, const std::string&) {
     return AssetHandle{asset};
 }
 
-LightHandle create_hemispheric_light(Engine& engine, Vec3, double) {
+LightHandle create_hemispheric_light(Engine& engine, Vec3d, double) {
     engine.lights.emplace_back();
     return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
 }
