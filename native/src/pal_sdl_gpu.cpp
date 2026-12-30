@@ -4593,7 +4593,7 @@ public:
                             :
 #if BBLITE_HAS_TAA
                             deferred_scene
-                                ? temporal_clean_scene_block(*deferred_scene)
+                                ? temporal_scene_block(deferred_scene->clean)
                                 :
 #endif
                                 write_pass_scene_block(pass_blocks.pass(draw_context, pass_task),
@@ -4921,11 +4921,12 @@ public:
                                                           SDL_GPUCommandBuffer* queued,
                                                           SDL_GPURenderPass* pass) mutable {
 #if BBLITE_HAS_BILLBOARDS
-                                        kept.scene_block(retained_scene_block(*deferred_scene));
+                                        kept.scene_block(
+                                            temporal_scene_block(deferred_scene->drawn));
 #endif
 #if BBLITE_PINNED_BACKGROUNDS
                                         kept.background_block(
-                                            retained_scene_block(*deferred_scene));
+                                            temporal_scene_block(deferred_scene->drawn));
 #endif
                                         draw(kept, queued, pass);
                                     }});

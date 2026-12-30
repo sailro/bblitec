@@ -93,14 +93,13 @@ void prepare_temporal_scene_uniforms(FrameTaskRecord& task, CameraRecord* camera
         });
 }
 
-inline upstream::SceneUniforms temporal_clean_scene_block(const PersistentSceneUniforms& source) {
+/** The scene block of a task's retained uniforms: its `clean` or its `drawn` lanes. */
+inline upstream::SceneUniforms temporal_scene_block(const std::vector<float>& lanes) {
     static_assert(std::is_trivially_copyable_v<upstream::SceneUniforms>);
     upstream::SceneUniforms block{};
-    if (source.clean.size() * sizeof(float) != sizeof(block)) {
-        throw std::runtime_error(
-            "Temporal clean scene UBO does not match its pinned block layout.");
-    }
-    std::memcpy(static_cast<void*>(&block), source.clean.data(), sizeof(block));
+    if (lanes.size() * sizeof(float) != sizeof(block))
+        throw std::runtime_error("Temporal scene uniforms do not match their pinned block layout.");
+    std::memcpy(static_cast<void*>(&block), lanes.data(), sizeof(block));
     return block;
 }
 
