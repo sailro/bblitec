@@ -52,7 +52,7 @@ import {
 } from "./engine-dispatch.js";
 import type { PlainObject } from "./effects.js";
 import { unwrittenCalls, type UnwrittenCalls } from "./unwritten-calls.js";
-import { mayFallThrough, walker, walkFunction } from "./walk.js";
+import { mayFallThrough } from "./walk.js";
 import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import { presentEngineHandleKind } from "./storage.js";
 import {
@@ -66,7 +66,6 @@ import {
     type Spelled,
     type StructField,
     type Scope,
-    namedLocals,
     type CacheSite,
 } from "./emit-spelled.js";
 import * as emitArguments from "./emit-arguments.js";
@@ -221,42 +220,6 @@ function initialization(local: IrLocal): {
             ? "declared"
             : undefined;
     return { variable, initialized };
-}
-
-/**
- * The locals a clause of a `switch` in `fn` declares that its other
- * clauses name: every clause shares one scope.
- */
-function clauseSharedLocals(fn: IrFunction): readonly IrLocal[] {
-    const shared: IrLocal[] = [];
-    walkFunction(
-        fn,
-        () => undefined,
-        (statement) => {
-            if (statement.kind !== "switch") return;
-            const clauses = statement.cases.map(({ test, body }) => {
-                const named = new Set<IrLocal>();
-                const walk = walker((expression) => {
-                    for (const local of namedLocals(expression))
-                        named.add(local);
-                });
-                if (test) walk.expression(test);
-                walk.block(body);
-                return { body, named };
-            });
-            for (const clause of clauses)
-                for (const each of clause.body.statements)
-                    if (
-                        each.kind === "declare" &&
-                        clauses.some(
-                            (other) =>
-                                other !== clause && other.named.has(each.local),
-                        )
-                    )
-                        shared.push(each.local);
-        },
-    );
-    return shared;
 }
 
 export class ProgramEmitter {
@@ -827,8 +790,6 @@ export class ProgramEmitter {
                     this.bindingIds.set(local, `${fn.id}_${slot++}`);
             }
             this.functionNames.set(fn, functionCppName(fn));
-            for (const local of clauseSharedLocals(fn))
-                this.clauseShared.add(local);
             for (const captured of fn.captures) {
                 let list = this.capturingFunctions.get(captured);
                 if (!list) this.capturingFunctions.set(captured, (list = []));

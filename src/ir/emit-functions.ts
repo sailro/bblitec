@@ -53,6 +53,7 @@ import {
     type Spelled,
     type Operand,
     type Scope,
+    namedLocals,
     siteCachesName,
 } from "./emit-spelled.js";
 
@@ -333,25 +334,67 @@ export function defaultsOverload(
 }
 
 /**
+ * The locals a clause of a `switch` declares that its other clauses name:
+ * every clause shares one scope.
+ */
+function clauseSharedLocals({
+    cases,
+}: IrStatement & { kind: "switch" }): readonly IrLocal[] {
+    // The one clause that names each local, undefined where several do.
+    const naming = new Map<IrLocal, IrBlock | undefined>();
+    for (const { test, body } of cases) {
+        const walk = walker((expression) => {
+            for (const local of namedLocals(expression))
+                naming.set(
+                    local,
+                    (naming.has(local) ? naming.get(local) : body) === body
+                        ? body
+                        : undefined,
+                );
+        });
+        if (test) walk.expression(test);
+        walk.block(body);
+    }
+    return cases.flatMap(({ body }) =>
+        body.statements.flatMap((each) =>
+            each.kind === "declare" &&
+            naming.has(each.local) &&
+            naming.get(each.local) !== body
+                ? [each.local]
+                : [],
+        ),
+    );
+}
+
+/**
  * The functions that take a receiver: methods; functions reading `this`
  * (an arrow's is its creator's, any other's its caller's); and
- * functions creating or calling an arrow that needs one.
+ * functions creating or calling an arrow that needs one. The same walk
+ * finds the locals the clauses of a `switch` share (`clauseShared`).
  */
 export function findReceivers(this: ProgramEmitter): void {
     const reached = new Map<IrFunction, IrFunction[]>();
     for (const fn of this.program.functions) {
         const targets: IrFunction[] = [];
         let usesThis = false;
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "this") usesThis = true;
-            else if (expression.kind === "closure")
-                targets.push(expression.function);
-            else if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            )
-                targets.push(expression.callee.function);
-        });
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "this") usesThis = true;
+                else if (expression.kind === "closure")
+                    targets.push(expression.function);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                )
+                    targets.push(expression.callee.function);
+            },
+            (statement) => {
+                if (statement.kind !== "switch") return;
+                for (const local of clauseSharedLocals(statement))
+                    this.clauseShared.add(local);
+            },
+        );
         reached.set(fn, targets);
         if (fn.owner || usesThis) this.withSelf.add(fn);
     }
