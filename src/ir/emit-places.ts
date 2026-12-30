@@ -51,6 +51,13 @@ import { walker } from "./walk.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import { constantIndex, presentEngineHandleKind } from "./storage.js";
 import { isStaticNumberType } from "./storage-types.js";
+import {
+    inPlaceCpp,
+    namesStorage,
+    readOften,
+    type InPlace,
+} from "../cpp-in-place.js";
+import { placed } from "./emit-statements.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     directSelectorReadInfo,
@@ -68,6 +75,7 @@ import {
     type SpelledPlace,
     NULL_VALUE_CPP,
     UNDEFINED_VALUE_CPP,
+    rebound,
 } from "./emit-spelled.js";
 
 function selectorReadKey(site: {
@@ -291,18 +299,24 @@ export function propertyRead(
                 node,
             );
         if (isNeverSet(structMeta, fieldMeta)) {
+            if (structMeta.absent !== "none") {
+                const present = `bbl::ir::present_object(${from}, ${stringLiteral(`Cannot read properties of ${structMeta.absent} (reading '${name}')`)})`;
+                const unnamed = this.unnamedRead(struct, present, name);
+                return unnamed
+                    ? { cpp: unnamed, held: "value" }
+                    : {
+                          cpp: `(static_cast<void>(${present}), ${UNDEFINED_VALUE_CPP})`,
+                          held: "value",
+                          absent: "undefined",
+                      };
+            }
             const temp = this.temporary();
             const unnamed = this.unnamedRead(struct, temp, name);
-            if (structMeta.absent !== "none") {
-                return {
-                    cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { if (!${temp}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot read properties of ${structMeta.absent === "null" ? "null" : "undefined"} (reading '${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}')")); return ${unnamed ?? UNDEFINED_VALUE_CPP}; }(${from})`,
-                    held: "value",
-                    ...(unnamed ? {} : { absent: "undefined" as const }),
-                };
-            }
             if (unnamed)
                 return {
-                    cpp: `[&](const auto& ${temp}) -> bbl::ir::Value { return ${unnamed}; }(${from})`,
+                    cpp: readOften(from, temp, (read) =>
+                        this.unnamedRead(struct, read, name)!,
+                    ),
                     held: "value",
                 };
             return {
@@ -1554,12 +1568,12 @@ export function placeLambda(
     this: ProgramEmitter,
     place: SpelledPlace,
     kind: Held,
-    body: string,
+    body: InPlace,
     bodyAwait?: ts.Node,
 ): string {
     return this.immediate(
         this.heldType(kind),
-        [...place.prelude, body].join(" "),
+        { ...body, run: [...place.prelude, body.run ?? ""].join(" ") },
         place.awaitNode ?? bodyAwait,
     );
 }
@@ -1612,7 +1626,10 @@ export function assignment(
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `const bbl::ir::Value ${tmp} = ${listener}; bbl::ir::add_message_listener(bbl::ir::box_engine(bbl::ir::WorkerGlobal{}), ${tmp}); return ${this.convert(tmp, "value", kind, node)};`,
+                {
+                    run: `const bbl::ir::Value ${tmp} = ${listener}; bbl::ir::add_message_listener(bbl::ir::box_engine(bbl::ir::WorkerGlobal{}), ${tmp});`,
+                    value: this.convert(tmp, "value", kind, node),
+                },
                 awaitNode,
             ),
             held: kind,
@@ -1631,8 +1648,16 @@ export function assignment(
             cpp: this.undefinedAs(kind, node),
             held: kind,
         };
-    const store = (value: Spelled): string =>
-        `${this.writePlace(place, value, node)} return ${this.convertSpelled(value, kind, node)};`;
+    const store = (value: Spelled): InPlace & { readonly run: string } => ({
+        run: this.writePlace(place, value, node),
+        value: this.convertSpelled(value, kind, node),
+    });
+    // What is stored, taken into a variable first.
+    const storing = (stored: Spelled): InPlace => {
+        const name = this.temporary();
+        const { run, ...given } = store({ cpp: name, held: stored.held });
+        return { run: `auto ${name} = ${stored.cpp}; ${run}`, ...given };
+    };
     if (operator === undefined) {
         const spelled = this.spell(expression.value, scope);
         const value = this.storedValue(spelled, place, node);
@@ -1651,14 +1676,8 @@ export function assignment(
                 ...(awaitNode ? { awaitNode } : {}),
             };
         }
-        const stored = this.temporary();
         return {
-            cpp: this.placeLambda(
-                place,
-                kind,
-                `auto ${stored} = ${value.cpp}; ${store({ cpp: stored, held: value.held })}`,
-                value.awaitNode,
-            ),
+            cpp: this.placeLambda(place, kind, storing(value), value.awaitNode),
             held: kind,
         };
     }
@@ -1676,12 +1695,18 @@ export function assignment(
             }
         }
         const value = this.spell(expression.value, scope);
-        const right = this.temporary();
         return {
             cpp: this.placeLambda(
                 place,
                 kind,
-                `${read} if (${keep}) return ${this.convert(keptCpp, keptHeld, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
+                {
+                    run: read,
+                    test: keep,
+                    then: {
+                        value: this.convert(keptCpp, keptHeld, kind, node),
+                    },
+                    otherwise: storing(value),
+                },
                 value.awaitNode,
             ),
             held: kind,
@@ -1696,12 +1721,12 @@ export function assignment(
         };
     const { current, read } = this.assignedCurrent(place, operator, node);
     const result = this.binary(operator, current, right, node, undefined);
-    const combined = this.temporary();
+    const stored = storing(result);
     return {
         cpp: this.placeLambda(
             place,
             kind,
-            `${read} auto ${combined} = ${result.cpp}; ${store({ cpp: combined, held: result.held })}`,
+            { ...stored, run: `${read} ${stored.run}` },
             right.awaitNode ?? result.awaitNode,
         ),
         held: kind,
@@ -1788,28 +1813,53 @@ export function keyedFieldRead(
     node: ts.Node,
 ): string {
     const meta = this.nativeStruct(struct);
-    const reads = [...names].map((name) => {
+    const named = namesStorage(key) ? key : "key";
+    const none = structOf(kind) !== undefined;
+    // Another key's value, one no field of the object has, is undefined.
+    const other: InPlace =
+        kind === "value" || none || optionalOf(kind)?.absent === "undefined"
+            ? { value: this.lackedAs(kind, node), nothing: true }
+            : {
+                  throws: 'bbl::ir::Unsupported("A key names no field of its native struct.")',
+              };
+    const body = [...names].reduceRight<InPlace>((otherwise, name) => {
         const field = this.nativeField(struct, name, node);
         const own = this.structField(struct, name)?.field;
         const read = `${object}->${field.cpp}`;
-        const named = `if (key == ${stringLiteral(name)})`;
-        if (own && isElidedNeverSetField(meta, own))
-            return `${named} return ${structOf(kind) !== undefined ? `${this.heldType(kind)}{}` : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node)};`;
-        if (
-            own?.neverSet ||
-            (field.held === "value" && structOf(kind) !== undefined)
-        )
-            return `${named} { if (bbl::ir::is_nullish(${read})) return ${this.heldType(kind)}{}; throw bbl::ir::Unsupported("A native struct field is not nullish."); }`;
-        return `${named} return ${this.convert(read, field.held, kind, node)};`;
+        const then: InPlace =
+            own && isElidedNeverSetField(meta, own)
+                ? {
+                      value: none
+                          ? `${this.heldType(kind)}{}`
+                          : this.convert(
+                                UNDEFINED_VALUE_CPP,
+                                "value",
+                                kind,
+                                node,
+                            ),
+                  }
+                : own?.neverSet || (field.held === "value" && none)
+                  ? {
+                        test: `bbl::ir::is_nullish(${read})`,
+                        then: { value: `${this.heldType(kind)}{}` },
+                        otherwise: {
+                            throws: 'bbl::ir::Unsupported("A native struct field is not nullish.")',
+                        },
+                    }
+                  : { value: this.convert(read, field.held, kind, node) };
+        return {
+            test: `${named} == ${stringLiteral(name)}`,
+            then,
+            otherwise,
+        };
+    }, other);
+    return inPlaceCpp({
+        type: this.heldType(kind),
+        body:
+            named === key
+                ? body
+                : { ...body, run: `const std::string& key = ${key};` },
     });
-    // Another key's value, one no field of the object has, is undefined.
-    const other =
-        kind === "value" ||
-        structOf(kind) !== undefined ||
-        optionalOf(kind)?.absent === "undefined"
-            ? `return ${this.lackedAs(kind, node)};`
-            : 'throw bbl::ir::Unsupported("A key names no field of its native struct.");';
-    return `[&]() -> ${this.heldType(kind)} { const std::string& key = ${key}; ${reads.join(" ")} ${other} }()`;
 }
 
 /** The statement storing `value` into `place`, a number through its number write. */
@@ -2031,10 +2081,12 @@ export function assignmentStatement(
     if (operator === undefined) {
         const spelled = this.spell(expression.value, scope);
         const value = this.storedValue(spelled, place, node);
-        const stmt = writeValue(value);
+        const stored = placed(value.cpp, (cpp) =>
+            writeValue(rebound(value, cpp)),
+        );
         return place.prelude.length === 0
-            ? [stmt]
-            : [`{ ${place.prelude.join(" ")} ${stmt} }`];
+            ? stored
+            : [`{ ${[...place.prelude, ...stored].join(" ")} }`];
     }
     if (operator === "&&" || operator === "||" || operator === "??") {
         const { current, read } = this.assignedCurrent(place, operator, node);
@@ -2211,18 +2263,22 @@ export function update(
     const old = this.temporary();
     const next = this.temporary();
     return {
-        cpp: this.placeLambda(
-            place,
-            kind,
-            `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
+        cpp: this.placeLambda(place, kind, {
+            run: `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
                 this.convert(
                     next,
                     "number",
                     place.writeHeld ?? place.held,
                     node,
                 ),
-            )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
-        ),
+            )}`,
+            value: this.convert(
+                expression.prefix ? next : old,
+                "number",
+                kind,
+                node,
+            ),
+        }),
         held: kind,
     };
 }
@@ -2250,7 +2306,7 @@ export function deletion(
             return {
                 cpp: this.immediate(
                     "bool",
-                    `${removal} return true;`,
+                    { run: removal, value: "true" },
                     awaitNode,
                 ),
                 held: "boolean",
@@ -2269,7 +2325,10 @@ export function deletion(
         return {
             cpp: this.immediate(
                 "bool",
-                `${spelled.holder.prelude.join(" ")} return bbl::ir::json_delete(${spelled.holder.cpp}, ${spelled.key});`,
+                {
+                    run: spelled.holder.prelude.join(" "),
+                    value: `bbl::ir::json_delete(${spelled.holder.cpp}, ${spelled.key})`,
+                },
                 awaitNode,
             ),
             held: "boolean",
@@ -2285,7 +2344,10 @@ export function deletion(
         return {
             cpp: this.immediate(
                 "bool",
-                `${holder.prelude.join(" ")} [[maybe_unused]] const auto& ${object} = ${holder.cpp}; ${this.fieldRemoval(struct, target.name, object)} return true;`,
+                {
+                    run: `${holder.prelude.join(" ")} [[maybe_unused]] const auto& ${object} = ${holder.cpp}; ${this.fieldRemoval(struct, target.name, object)}`,
+                    value: "true",
+                },
                 awaitNode,
             ),
             held: "boolean",
@@ -2304,7 +2366,10 @@ export function deletion(
         return {
             cpp: this.immediate(
                 "bool",
-                `${spelled.holder.prelude.join(" ")} return bbl::ir::record_delete(${spelled.holder.cpp}, ${spelled.key});`,
+                {
+                    run: spelled.holder.prelude.join(" "),
+                    value: `bbl::ir::record_delete(${spelled.holder.cpp}, ${spelled.key})`,
+                },
                 awaitNode,
             ),
             held: "boolean",

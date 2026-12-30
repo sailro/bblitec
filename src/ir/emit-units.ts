@@ -14,7 +14,7 @@ import {
     type SourceUnit,
 } from "../compiler/source-units.js";
 import { keyIndex } from "../compiler/syntax.js";
-import { stringLiteral, stringViewLiteral } from "../cpp-literals.js";
+import { indent, stringLiteral, stringViewLiteral } from "../cpp-literals.js";
 import { cppWithoutPayloads } from "../compiler/cpp-identifiers.js";
 import {
     IR_ERROR_CLASSES,
@@ -64,7 +64,6 @@ import {
     containerOf,
     nativeHeld,
     type Spelled,
-    indent,
     type CacheSite,
     siteCachesName,
 } from "./emit-spelled.js";

@@ -3,6 +3,7 @@
  * passed past or short of a function's parameters.
  */
 import ts from "typescript";
+import { chainedLiteral } from "../cpp-in-place.js";
 import {
     optionalOf,
     elementsOf,
@@ -637,16 +638,43 @@ export function argumentArray(
 ): string {
     if (!values.some((value) => value.spread))
         return `bbl::js::Array<bbl::ir::Value>{${values.map((value) => value.cpp).join(", ")}}`;
+    return this.arrayOfValues(
+        values,
+        values.find((value) => value.awaitNode)?.awaitNode,
+    );
+}
+
+/** A `bbl::js::Array` of values, a spread's iteration appended, in order. */
+export function arrayOfValues(
+    this: ProgramEmitter,
+    values: readonly { readonly cpp: string; readonly spread: boolean }[],
+    awaitNode: ts.Node | undefined,
+): string {
+    const chained = awaitNode
+        ? undefined
+        : chainedLiteral(
+              "bbl::js::ArrayLiteral<bbl::ir::Value>()",
+              values.map(({ cpp, spread }) =>
+                  spread
+                      ? `.spread(bbl::ir::collect(${cpp}))`
+                      : `.with(${cpp})`,
+              ),
+          );
+    if (chained) return chained;
     const array = this.temporary();
     return this.immediate(
         "bbl::js::Array<bbl::ir::Value>",
-        `bbl::js::Array<bbl::ir::Value> ${array}; ${values
-            .map((value) =>
-                value.spread
-                    ? `bbl::ir::append_spread(${array}, ${value.cpp});`
-                    : `${array}.push_back(${value.cpp});`,
-            )
-            .join(" ")} return ${array};`,
-        values.find((value) => value.awaitNode)?.awaitNode,
+        {
+            run: `bbl::js::Array<bbl::ir::Value> ${array}; ${values
+                .map(({ cpp, spread }) =>
+                    spread
+                        ? `bbl::ir::append_spread(${array}, ${cpp});`
+                        : `${array}.push_back(${cpp});`,
+                )
+                .join(" ")}`,
+            value: array,
+            made: true,
+        },
+        awaitNode,
     );
 }

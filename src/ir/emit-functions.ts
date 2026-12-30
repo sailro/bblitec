@@ -3,7 +3,7 @@
  * captured, bodies, generators and the entry.
  */
 import ts from "typescript";
-import { stringLiteral } from "../cpp-literals.js";
+import { indent, indentUnit, stringLiteral } from "../cpp-literals.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
     optionalOf,
@@ -44,6 +44,7 @@ import {
     walker,
     walkFunction,
 } from "./walk.js";
+import { placed } from "./emit-statements.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     held,
@@ -52,8 +53,6 @@ import {
     type Spelled,
     type Operand,
     type Scope,
-    indentUnit,
-    indent,
     siteCachesName,
 } from "./emit-spelled.js";
 
@@ -955,9 +954,11 @@ export function declaration(
     }
     const type = this.heldType(this.localHeld(local));
     if (this.globals.has(local))
-        return this.statics.has(local)
-            ? `${name} = ${value ?? `${type}{}`};`
-            : `${name}.init(${value ?? `${type}{}`});`;
+        return placed(value ?? `${type}{}`, (stored) =>
+            this.statics.has(local)
+                ? `${name} = ${stored};`
+                : `${name}.init(${stored});`,
+        ).join("\n");
     if (this.celled(local))
         return `auto ${name} = bbl::js::make_ref<bbl::ir::Binding<${type}>>(${value ?? ""});`;
     if (value === undefined) return `[[maybe_unused]] ${type} ${name}{};`;

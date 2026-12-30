@@ -398,6 +398,17 @@ export function rebound(spelled: Spelled, cpp: string): Spelled {
     };
 }
 
+/** Whether a C++ value of the kind is numbers alone: its copy is one of them, its end nothing. */
+export function copiesTrivially(kind: Held): boolean {
+    const value = optionalOf(kind)?.value ?? kind;
+    return value === "number" || value === "boolean";
+}
+
+/** Whether a variable holding the value may end later than the value would: its end does nothing. */
+export function endsSilently(value: Spelled): boolean {
+    return !value.promise && !value.stack && copiesTrivially(value.held);
+}
+
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
 export interface Operand extends Spelled {
     readonly node: ts.Node;
@@ -454,6 +465,8 @@ export interface FinallyFrame {
 export interface EngineBinding {
     readonly expression: IrExpression;
     readonly statements: readonly string[];
+    /** The one name the statements declare, and the C++ it takes. */
+    readonly read?: { readonly name: string; readonly cpp: string };
 }
 
 /** A lazily cached pure property read hoisted to the top of a selector lambda. */
@@ -527,16 +540,10 @@ export interface SpelledPlace {
     readonly awaitNode?: ts.Node;
 }
 
-export const indentUnit = "    ";
-
 /** The absent constants, as dynamic values. */
 export const NULL_VALUE_CPP = "bbl::ir::Value(bbl::js::Null{})";
 
 export const UNDEFINED_VALUE_CPP = "bbl::ir::Value()";
-
-export function indent(lines: readonly string[]): string[] {
-    return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
-}
 
 /** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
 export function engineObjectLabel(kind: EngineObjectKind): string {

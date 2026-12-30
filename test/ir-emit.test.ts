@@ -26,6 +26,7 @@ import type { IrExpression } from "../src/ir/model.js";
 import { analyzeStorage } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
 import { holeTraps } from "./array-hole-traps.js";
+import { operandOrderTraps } from "./operand-order-traps.js";
 import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
@@ -1321,7 +1322,7 @@ console.log(n);
     return expectNodeOutput(t, "loops", cpp, source);
 });
 
-test("an awaited first operand of a logical expression runs in the coroutine, before its lambda", () => {
+test("an awaited first operand of a logical expression runs in the coroutine, before what tests it", () => {
     const source = (
         initializer: string,
     ) => `async function main(): Promise<void> {
@@ -1336,7 +1337,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return bbl::ir::read_native<bbl::js::Array<double>>\(\2, [^)]*\); return [^;]*; \}\(\);/,
+        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]* = \(!bbl::ir::is_nullish\(\1\) \? [^?:]*(?:::[^?:]*)*bbl::ir::read_native<bbl::js::Array<double>>\(\1, [^\n]*;\n/,
     );
     // An await past the first operand is hoisted into a coroutine branch rather than inside a lambda.
     const chained = compileIrSource(
@@ -5191,7 +5192,7 @@ console.log(results.join(" "), calls, log.join(","));
     // the guarded typed body over the method read, else its call.
     assert.match(
         cpp,
-        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(\2, function_tag\(std::type_identity<\6>\{\}\)\)\) return \(\*\5\.env\)\(\3, \4\); return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
+        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(\2, function_tag\(std::type_identity<\6>\{\}\)\)\) return \(\*\5\.env\)\(\3, \4\); return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\);/,
     );
     // No argument that runs code is spelled inside a branch or the fallback.
     assert.doesNotMatch(
@@ -5978,7 +5979,7 @@ console.log(one, afterOne, two, other, inc, afterInc, run(ops[1]!, 20), calls);
     );
     assert.match(
         cpp,
-        /auto (t\d+) = f\d+_bump\(\); return std::visit\([^;]*;[^;]*f\d+_Inc_run\(object, l\d+_x\);[^;]*;?[^;]*f\d+_Add_run\(object, l\d+_x, \1\)/,
+        /auto (t\d+) = f\d+_bump\(\);\s+return std::visit\([^;]*;[^;]*f\d+_Inc_run\(object, l\d+_x\);[^;]*;?[^;]*f\d+_Add_run\(object, l\d+_x, \1\)/,
     );
     assert.doesNotMatch(cpp, /_anonymous\([^;]*f\d+_bump\(\)/);
     return expectNodeOutput(t, "dispatch-omitted-argument", cpp, source);
@@ -6166,7 +6167,7 @@ console.log(replacedAt(1), replacedAt(0), replacedAt(1));`;
     });
     assert.match(
         cpp,
-        /f\d+_xAt\([^\n]*\{\n[^\n]*auto& (t\d+) = l\d+_entryAt; [^\n]*= f\d+_entryAt\(\1\.c0, \1\.c1, \1\.c2, l\d+_index\);/,
+        /f\d+_xAt\([^\n]*\{\n(?: *\{\n)?[^\n]*= f\d+_entryAt\((l\d+_entryAt)\.c0, \1\.c1, \1\.c2, l\d+_index\);/,
     );
     assert.match(
         cpp,
@@ -7155,7 +7156,7 @@ console.log(add("ab", 2) + add("c", 1), made);`;
 });
 
 test("spells no lambda for an expression whose operands need no order, and keeps the order of the others, as Node does", (t) => {
-    const inOrder = `interface Entity { kind: string; step: number }
+    const inOrder = `interface Entity { kind: string; step: number; label?: string; next?: Entity; tags?: string[] }
 const kinds = new Set(["door", "lift"]);
 const byKind = new Map<string, Entity>();
 function known(kind: string): string {
@@ -7178,10 +7179,64 @@ function later(entity: Entity): () => boolean {
     count += 1;
     return read;
 }
+interface Options { depth?: number; name?: string; on?: boolean; near?: { at: number } }
+class Lift { at: Entity | undefined; steps = 0; }
+const lift = new Lift();
+function chained(entity: Entity | undefined): string {
+    const label = entity?.label ?? "none";
+    const step = entity?.next?.step ?? 0;
+    const tags = lift.at?.tags?.length ?? 0;
+    return label + step + tags;
+}
+function options(from: Options): number {
+    const depth = from.depth ?? 1;
+    const near = from.near?.at ?? depth;
+    return near + (from.on ? 1 : 0) + (lift.steps || 4);
+}
+function copies(entity: Entity, more: readonly number[]): number {
+    const all = [0, ...more, entity.step, ...more];
+    const counts: Record<string, number> = { one: entity.step, two: all.length };
+    return all.length + counts["one"]!;
+}
+function pairs(values: Float32Array | undefined): number {
+    let total = 0;
+    for (let i = 0; i + 1 < values!.length; i += 2) total += values![i + 1]! * 2;
+    return total;
+}
+function moved(entity: Entity): void {
+    lift.at = entity;
+    lift.steps += entity.step;
+    lift.at.next ??= { kind: "end", step: 0 };
+}
+interface Mark { at?: number; label?: string }
+interface Panel { size?: number[] | null }
+interface Cell { value: number; unset?: number }
+interface Tool { mark: Mark; close: (n: number) => string }
+function makeTool(name: string, marks: string[]): Tool {
+    let closed = 0;
+    return { mark: name === "a" ? { at: 1 } : {}, close: (n) => name + (closed += n) + marks.length };
+}
+const tools: { now: Tool } = { now: makeTool("a", ["m"]) };
+function stored(panel: Panel, size: number[] | undefined): boolean {
+    panel.size = size;
+    return "at" in tools.now.mark;
+}
+function closing(): string {
+    return tools.now.close(2);
+}
+function unset(cell: Cell | undefined): number | undefined {
+    return cell!.unset;
+}
 const entities: Entity[] = [{ kind: "door", step: 1 }, { kind: "lamp", step: 2 }];
 console.log(walk([4, 5, 6]), later(entities[0]!)(), later(entities[1]!)());
 byKind.set("door", entities[0]!);
-console.log(known("door"), known("none"));`;
+console.log(known("door"), known("none"));
+moved({ kind: "a", step: 2, label: "l", tags: ["t"] });
+console.log(chained(lift.at), chained(undefined), options({}), options({ depth: 3, near: { at: 4 }, on: true }), pairs(new Float32Array([1, 2, 3])), copies({ kind: "c", step: 1 }, [1, 2]));
+const panel: Panel = { size: null };
+console.log(stored(panel, [1]), panel.size?.length, closing(), closing(), unset({ value: 1 }));
+tools.now = makeTool("b", []);
+console.log(stored(panel, undefined), panel.size === undefined, closing());`;
     const ordered = `
 const slots = [0, 0, 0, 0, 0, 0];
 const three = (a: number, b: number, c: number): string => a + "," + b + "," + c;
@@ -7202,6 +7257,17 @@ mixed(1);`;
     assert.doesNotMatch(functions!, /\[&\]/);
     const source = inOrder + ordered;
     return expectNodeOutput(t, "unordered-operands", compiled(source), source);
+});
+
+test("evaluates operands that write, throw, await or give a temporary as Node does", async (t) => {
+    for (const [name, source] of operandOrderTraps) {
+        const { cpp } = compileIrSource(source, {
+            fileName: `operand-order-${name}.ts`,
+        });
+        await expectNodeOutput(t, `operand-order-${name}`, cpp, source, {
+            settled: true,
+        });
+    }
 });
 
 test("defines a literal's shape only where an object literal is made of it", (t) => {

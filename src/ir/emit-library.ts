@@ -7,6 +7,7 @@ import { absentOf, presentMembers } from "../compiler/type-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import { isTopLevelWindow, libraryName } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
+import { namesStorage, readOften } from "../cpp-in-place.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { canvasSizeCpp, IR_CANVAS_HEADER } from "../compiler/canvas.js";
@@ -503,7 +504,11 @@ export function nativeValues(
         return {
             cpp: this.immediate(
                 this.heldType(result),
-                `${this.heldType(result)} ${made}; for (const auto& ${each} : ${listed}) ${made}.push_back(${this.convert(each, values, elements, node)}); return ${made};`,
+                {
+                    run: `${this.heldType(result)} ${made}; for (const auto& ${each} : ${listed}) ${made}.push_back(${this.convert(each, values, elements, node)});`,
+                    value: made,
+                    made: true,
+                },
                 object.awaitNode,
             ),
             held: result,
@@ -515,7 +520,8 @@ export function nativeValues(
             node,
             `Object.values of a ${formatHeld(object.held)} as a native array is not spelled.`,
         );
-    const value = this.temporary();
+    const reread = !object.awaitNode && namesStorage(object.cpp);
+    const value = reread ? object.cpp : this.temporary();
     const structMeta = this.nativeStruct(struct);
     const type = this.heldType(result);
     const fields = orderedFieldNames(structMeta).map((name) => {
@@ -535,34 +541,45 @@ export function nativeValues(
     const key = this.temporary();
     const unnamed = this.temporary();
     if (structMeta.keyed) this.keysFrom.asked.add(struct);
+    const whole =
+        !structMeta.keyed && fields.every(({ present }) => present === "true");
+    const run = [
+        ...(reread ? [] : [`const auto ${value} = ${object.cpp};`]),
+        ...(whole
+            ? []
+            : [
+                  `${type} ${listed};`,
+                  structMeta.keyed
+                      ? `for (const auto& ${key} : ${value}->keys_->properties()) { ${fields
+                            .map(
+                                ({ name, cpp }) =>
+                                    `if (${key}.key == ${stringLiteral(name)}) ${listed}.push_back(${cpp});`,
+                            )
+                            .concat(
+                                this.isDynamicBoxable(elements)
+                                    ? `if (const auto ${unnamed} = bbl::ir::unnamed_member(${value}->keys_, ${key}.key)) ${listed}.push_back(${this.convert(`(*${unnamed})`, "value", elements, node)});`
+                                    : [],
+                            )
+                            .join(" else ")} }`
+                      : fields
+                            .map(
+                                ({ present, cpp }) =>
+                                    `if (${present}) ${listed}.push_back(${cpp});`,
+                            )
+                            .join(" "),
+              ]),
+    ].join(" ");
     return {
         cpp: this.immediate(
             type,
-            `const auto ${value} = ${object.cpp}; ${
-                !structMeta.keyed &&
-                fields.every(({ present }) => present === "true")
-                    ? `return ${type}{${fields.map(({ cpp }) => cpp).join(", ")}};`
-                    : `${type} ${listed}; ${
-                          structMeta.keyed
-                              ? `for (const auto& ${key} : ${value}->keys_->properties()) { ${fields
-                                    .map(
-                                        ({ name, cpp }) =>
-                                            `if (${key}.key == ${stringLiteral(name)}) ${listed}.push_back(${cpp});`,
-                                    )
-                                    .concat(
-                                        this.isDynamicBoxable(elements)
-                                            ? `if (const auto ${unnamed} = bbl::ir::unnamed_member(${value}->keys_, ${key}.key)) ${listed}.push_back(${this.convert(`(*${unnamed})`, "value", elements, node)});`
-                                            : [],
-                                    )
-                                    .join(" else ")} }`
-                              : fields
-                                    .map(
-                                        ({ present, cpp }) =>
-                                            `if (${present}) ${listed}.push_back(${cpp});`,
-                                    )
-                                    .join(" ")
-                      } return ${listed};`
-            }`,
+            {
+                run,
+                ...(whole
+                    ? {
+                          value: `${type}{${fields.map(({ cpp }) => cpp).join(", ")}}`,
+                      }
+                    : { value: listed, made: true }),
+            },
             object.awaitNode,
         ),
         held: result,
@@ -694,7 +711,11 @@ export function nativeMapFromEntries(
         return {
             cpp: this.immediate(
                 mapType,
-                `${mapType} ${name}; ${inserts.join(" ")} return ${name};`,
+                {
+                    run: `${mapType} ${name}; ${inserts.join(" ")}`,
+                    value: name,
+                    made: true,
+                },
                 undefined,
             ),
             held: result,
@@ -1033,17 +1054,22 @@ export function spelledIntrinsic(
                 node,
             );
             const ordered = orderedFieldNames(this.nativeStruct(struct));
-            const obj = this.temporary();
-            const entries = ordered.map((key) => {
-                const field = this.nativeField(struct, key, node);
-                const val = this.boxed(
-                    { cpp: `${obj}->${field.cpp}`, held: field.held },
-                    node,
-                );
-                return `bbl::ir::make_array({bbl::ir::Value(std::string(${stringLiteral(key)})), ${val}})`;
-            });
+            const entries = (obj: string): string[] =>
+                ordered.map((key) => {
+                    const field = this.nativeField(struct, key, node);
+                    const val = this.boxed(
+                        { cpp: `${obj}->${field.cpp}`, held: field.held },
+                        node,
+                    );
+                    return `bbl::ir::make_array({bbl::ir::Value(std::string(${stringLiteral(key)})), ${val}})`;
+                });
             return {
-                cpp: `[&](const auto& ${obj}) { if (!${obj}) bbl::ir::throw_value(bbl::ir::make_error("TypeError", "Cannot convert undefined or null to object")); return bbl::ir::make_array(${literalValuesCpp(entries)}); }(${object.cpp})`,
+                cpp: readOften(
+                    object.cpp,
+                    this.temporary(),
+                    (obj) =>
+                        `static_cast<void>(bbl::ir::present_object(${obj}, "Cannot convert undefined or null to object")), bbl::ir::make_array(${literalValuesCpp(entries(obj))})`,
+                ),
                 held: "value",
                 ...(object.awaitNode ? { awaitNode: object.awaitNode } : {}),
             };
@@ -1396,8 +1422,9 @@ export function spelledIntrinsic(
                         ? chunk
                         : "value",
                 node: argument.value.node,
+                // A lambda: it reads what it captures where it is called.
                 effects: false,
-                constant: false,
+                constant: true,
             };
         }
         if (callback && !receiver && index === 0 && read.kind === "object")
@@ -1614,14 +1641,12 @@ export function construction(
             held: "value",
         };
     }
-    const { operands, spell } = this.callArguments(
+    const { operands, spell, bindOnce } = this.callArguments(
         this.constructorParameters(cls),
         expression.arguments,
         scope,
         node,
     );
-    const names = operands.map(() => this.temporary());
-    const object = this.temporary();
     // A native class's instance is its struct, made empty for its
     // constructor to fill.
     const kind: Held = native === undefined ? "value" : heldStruct(native);
@@ -1629,26 +1654,36 @@ export function construction(
         native === undefined
             ? `bbl::ir::make_instance(${this.classNames.get(cls)!})`
             : `bbl::js::make_ref<native_${native}>()`;
-    return {
-        cpp: this.immediate(
-            this.heldType(kind),
-            `${operands
-                .map((operand, index) =>
-                    this.evaluatedOnce("auto", names[index]!, operand.cpp, {
-                        maybeUnused: true,
-                    }),
-                )
-                .join(
-                    " ",
-                )} auto ${object} = ${instance}; ${this.constructorNames.get(cls)!}(${[
-                ...(cls.construct
-                    ? this.environment(cls.construct, scope, node)
-                    : []),
-                object,
-                ...spell(names),
-            ].join(", ")}); return ${object};`,
-            operands.find((operand) => operand.awaitNode)?.awaitNode,
-        ),
-        held: kind,
-    };
+    const construct = this.constructorNames.get(cls)!;
+    const captured = cls.construct
+        ? this.environment(cls.construct, scope, node)
+        : [];
+    return this.sequenced(
+        operands,
+        (values) => {
+            const given = spell(values);
+            if (captured.length === 0)
+                return {
+                    cpp: `bbl::ir::constructed(${[instance, construct, ...given].join(", ")})`,
+                    held: kind,
+                };
+            const object = this.temporary();
+            return {
+                cpp: this.immediate(
+                    this.heldType(kind),
+                    {
+                        run: `auto ${object} = ${instance}; ${construct}(${[...captured, object, ...given].join(", ")});`,
+                        value: object,
+                        made: true,
+                    },
+                    operands.find(
+                        (operand, index) =>
+                            operand.awaitNode && operand.cpp === values[index],
+                    )?.awaitNode,
+                ),
+                held: kind,
+            };
+        },
+        bindOnce,
+    );
 }

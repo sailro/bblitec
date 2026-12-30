@@ -197,6 +197,30 @@ export function emitProgramUnits(
     };
 }
 
+/** What declares a local, and when it holds its value: undefined where that is not known (a `var`, a clause of a `switch` another may jump over). */
+function initialization(local: IrLocal): {
+    readonly variable: ts.Node;
+    readonly initialized: "hoisted" | "always" | "declared" | undefined;
+} {
+    const declaration = local.declaration;
+    const variable = ts.isBindingElement(declaration)
+        ? ts.walkUpBindingElementsAndPatterns(declaration)
+        : declaration;
+    const initialized = ts.isFunctionDeclaration(variable)
+        ? "hoisted"
+        : ts.isParameter(variable) || ts.isFunctionLike(variable)
+          ? "always"
+          : ts.isVariableDeclaration(variable) &&
+              (ts.getCombinedNodeFlags(variable) &
+                  (ts.NodeFlags.Let | ts.NodeFlags.Const)) !==
+                  0 &&
+              !ts.isCaseClause(variable.parent.parent.parent) &&
+              !ts.isDefaultClause(variable.parent.parent.parent)
+            ? "declared"
+            : undefined;
+    return { variable, initialized };
+}
+
 /**
  * The locals a clause of a `switch` in `fn` declares that its other
  * clauses name: every clause shares one scope.
@@ -283,6 +307,8 @@ export class ProgramEmitter {
      * each a `bbl::js::InitializedBinding`, a binding no read checks.
      */
     public readonly settled = new Set<IrLocal>();
+    /** The top-level constants no code reads before their declaration ran, held as any kind (`initializedConstants`). */
+    public readonly initializedGlobals = new Set<IrLocal>();
     /**
      * The checked top-level constants the C++ scope emission is in read
      * already, each with the reference that read gave and its function
@@ -539,6 +565,7 @@ export class ProgramEmitter {
     public readonly entryDefinition = emitFunctions.entryDefinition;
 
     public readonly immediate = emitStatements.immediate;
+    public readonly discarded = emitStatements.discarded;
     public readonly block = emitStatements.block;
     public readonly forgetCheckedBindings =
         emitStatements.forgetCheckedBindings;
@@ -579,6 +606,7 @@ export class ProgramEmitter {
     public readonly readsDocument = emitExpressions.readsDocument;
     public readonly operand = emitExpressions.operand;
     public readonly operandOf = emitExpressions.operandOf;
+    public readonly spelledAs = emitExpressions.spelledAs;
     public readonly sequenced = emitExpressions.sequenced;
     public readonly stableOperand = emitExpressions.stableOperand;
     public readonly boundOperands = emitExpressions.boundOperands;
@@ -701,6 +729,7 @@ export class ProgramEmitter {
     public readonly spreadSnapshot = emitArguments.spreadSnapshot;
     public readonly argumentPack = emitArguments.argumentPack;
     public readonly argumentArray = emitArguments.argumentArray;
+    public readonly arrayOfValues = emitArguments.arrayOfValues;
 
     public readonly readsReceiver = emitCalls.readsReceiver;
     public readonly methodReceiver = emitCalls.methodReceiver;
@@ -822,6 +851,8 @@ export class ProgramEmitter {
             else if (typeof value === "boolean" && kind === "boolean")
                 this.constants.set(local, String(value));
         }
+        for (const local of [...constants.initialized, ...constants.settled])
+            this.initializedGlobals.add(local);
         for (const local of constants.settled) {
             if (!this.globals.has(local)) continue;
             const kind = this.heldOf(local);
@@ -973,23 +1004,7 @@ export class ProgramEmitter {
     public capturedValue(local: IrLocal): boolean {
         const known = this.capturedValues.get(local);
         if (known !== undefined) return known;
-        const declaration = local.declaration;
-        const variable = ts.isBindingElement(declaration)
-            ? ts.walkUpBindingElementsAndPatterns(declaration)
-            : declaration;
-        const initialized = ts.isFunctionDeclaration(variable)
-            ? "hoisted"
-            : ts.isParameter(variable) || ts.isFunctionLike(variable)
-              ? "always"
-              : ts.isVariableDeclaration(variable) &&
-                  variable.initializer !== undefined &&
-                  (ts.getCombinedNodeFlags(variable) &
-                      (ts.NodeFlags.Let | ts.NodeFlags.Const)) !==
-                      0 &&
-                  !ts.isCaseClause(variable.parent.parent.parent) &&
-                  !ts.isDefaultClause(variable.parent.parent.parent)
-                ? "declared"
-                : undefined;
+        const { variable, initialized } = initialization(local);
         // A copy shares what the value reaches: a primitive, a dynamic
         // value, a native handle; an engine object may be a whole state.
         const kind = this.localHeld(local);
@@ -1000,6 +1015,9 @@ export class ProgramEmitter {
             !this.isEngineLocal(local) &&
             handleOf(kind) === undefined &&
             initialized !== undefined &&
+            (initialized !== "declared" ||
+                (ts.isVariableDeclaration(variable) &&
+                    variable.initializer !== undefined)) &&
             (this.capturingFunctions.get(local) ?? []).every(
                 (fn) =>
                     initialized === "always" ||
@@ -1012,6 +1030,49 @@ export class ProgramEmitter {
             );
         this.capturedValues.set(local, answer);
         return answer;
+    }
+
+    /**
+     * Whether the local holds its value wherever `node` reads it: the read
+     * follows its declaration, in the same function or in a function value,
+     * which code there makes. A function declaration may run ahead of it.
+     */
+    public holdsValue(local: IrLocal, node: ts.Node): boolean {
+        if (this.initializedGlobals.has(local)) return true;
+        // Read ahead of the statement, in the function that reads it here.
+        const checked = this.checkedBindings.get(local);
+        if (
+            checked &&
+            checked.function?.declaration ===
+                (ts.findAncestor(node, ts.isFunctionLike) ??
+                    node.getSourceFile())
+        )
+            return true;
+        const { variable, initialized } = initialization(local);
+        if (initialized === undefined) return false;
+        if (initialized === "hoisted" || ts.isFunctionLike(variable))
+            return true;
+        if (
+            node.pos < variable.end ||
+            node.getSourceFile() !== variable.getSourceFile()
+        )
+            return false;
+        if (initialized === "always") return true;
+        // The value a `for`-`of` or a `for`-`in` runs over is read first.
+        const loop = variable.parent.parent;
+        if (
+            (ts.isForOfStatement(loop) || ts.isForInStatement(loop)) &&
+            node.pos < loop.statement.pos
+        )
+            return false;
+        let outer: ts.Node | undefined;
+        for (
+            let at: ts.Node | undefined = node;
+            at && at.pos > variable.pos;
+            at = at.parent
+        )
+            if (ts.isFunctionLike(at)) outer = at;
+        return !outer || !ts.isFunctionDeclaration(outer);
     }
 
     public localHeld(local: IrLocal): Held {

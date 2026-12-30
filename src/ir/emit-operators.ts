@@ -43,12 +43,14 @@ import {
     type CppPrecedence,
 } from "../lowering/pinned-numeric-expression.js";
 import { constantOf } from "./constant-folding.js";
+import { namesStorage, readOften, type InPlace } from "../cpp-in-place.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     unboxedTypes,
     isSceneNodeBridge,
     containerOf,
     nativeHeld,
+    endsSilently,
     neverNullish,
     holdsNull,
     precedenceOf,
@@ -260,9 +262,13 @@ export function nullish(
                 held: "boolean",
             };
         if (hasNull && hasUndef) {
-            const v = this.temporary();
             return {
-                cpp: `[&]() { const auto& ${v} = ${operand.cpp}; return std::holds_alternative<bbl::ir::Null>(${v}) || std::holds_alternative<bbl::ir::Undefined>(${v}); }()`,
+                cpp: readOften(
+                    operand.cpp,
+                    this.temporary(),
+                    (v) =>
+                        `std::holds_alternative<bbl::ir::Null>(${v}) || std::holds_alternative<bbl::ir::Undefined>(${v})`,
+                ),
                 held: "boolean",
             };
         }
@@ -313,21 +319,21 @@ export function nullish(
               ? ("optional" as const)
               : undefined);
     if (optional && inner) {
-        const value = this.temporary();
-        const innerNone =
-            inner === "struct" ? `!*${value}` : `!${value}->has_value()`;
         const innerAbsent =
             inner === "struct" ? innerStructAbsent : innerOpt!.absent;
-        const test =
-            which === "nullish"
+        const test = (value: string): string => {
+            const innerNone =
+                inner === "struct" ? `!*${value}` : `!${value}->has_value()`;
+            return which === "nullish"
                 ? `!${value}.has_value() || ${innerNone}`
                 : which === optional.absent
                   ? `!${value}.has_value()`
                   : which === innerAbsent
                     ? `${value}.has_value() && ${innerNone}`
                     : "false";
+        };
         return {
-            cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`,
+            cpp: readOften(operand.cpp, this.temporary(), test),
             held: "boolean",
         };
     }
@@ -357,9 +363,13 @@ export function nullish(
                       precedence: CPP_PRECEDENCE.unary,
                   };
         if (which === "null") {
-            const value = this.temporary();
             return {
-                cpp: `[&]() { const auto& ${value} = ${operand.cpp}; return ${value}.has_value() && !bbl::ir::truthy_engine(*${value}); }()`,
+                cpp: readOften(
+                    operand.cpp,
+                    this.temporary(),
+                    (value) =>
+                        `${value}.has_value() && !bbl::ir::truthy_engine(*${value})`,
+                ),
                 held: "boolean",
             };
         }
@@ -374,7 +384,11 @@ export function nullish(
         return {
             cpp:
                 which === "nullish"
-                    ? `[](const bbl::js::JsonValue& v) { return v.is_null() || v.is_undefined(); }(${operand.cpp})`
+                    ? readOften(
+                          operand.cpp,
+                          this.temporary(),
+                          (v) => `${v}.is_null() || ${v}.is_undefined()`,
+                      )
                     : `${asOperand(operand, CPP_PRECEDENCE.postfix)}.${which === "null" ? "is_null" : "is_undefined"}()`,
             held: "boolean",
         };
@@ -451,13 +465,18 @@ export function unary(
                 absent === "null" ? "object" : "undefined";
             const optional = optionalOf(operand.held);
             const struct = structOf(operand.held);
-            const value = this.temporary();
+            const either = (test: string, one: string, other: string): string =>
+                `std::string(${test} ? "${one}" : "${other}")`;
             return {
                 cpp: optional
-                    ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value}.has_value() ? "${present(optional.value)}" : "${absentType(optional.absent)}"); }()`
+                    ? either(
+                          `${asOperand(operand, CPP_PRECEDENCE.postfix)}.has_value()`,
+                          present(optional.value),
+                          absentType(optional.absent),
+                      )
                     : struct !== undefined &&
                         this.nativeStruct(struct).absent !== "null"
-                      ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value} ? "object" : "undefined"); }()`
+                      ? either(operand.cpp, "object", "undefined")
                       : `(static_cast<void>(${operand.cpp}), std::string("${present(operand.held)}"))`,
                 held: "string",
             };
@@ -735,7 +754,10 @@ export function binary(
                 return {
                     cpp: this.immediate(
                         "bool",
-                        `const std::string ${key} = ${this.stringOf(left, node)}; return ${obj.cpp}.has_property(${key});`,
+                        {
+                            run: `const std::string ${key} = ${this.stringOf(left, node)};`,
+                            value: `${obj.cpp}.has_property(${key})`,
+                        },
                         left.awaitNode ?? right.awaitNode,
                     ),
                     held: "boolean",
@@ -748,7 +770,10 @@ export function binary(
                 return {
                     cpp: this.immediate(
                         "bool",
-                        `const std::string ${key} = ${this.convertSpelled(left, "string", node)}; return bbl::ir::record_has(${dict.cpp}, ${key});`,
+                        {
+                            run: `const std::string ${key} = ${this.convertSpelled(left, "string", node)};`,
+                            value: `bbl::ir::record_has(${dict.cpp}, ${key})`,
+                        },
                         left.awaitNode ?? right.awaitNode,
                     ),
                     held: "boolean",
@@ -776,21 +801,27 @@ export function binary(
                 }
                 const rightStruct = structOf(this.unwrapNativeHeld(right.held));
                 if (rightStruct !== undefined) {
-                    const object = this.temporary();
+                    const present = this.presentNative(right, node);
+                    const stored = namesStorage(present.cpp);
+                    const object = stored ? present.cpp : this.temporary();
                     const has = this.structHasKey(
                         rightStruct,
                         object,
                         keyConst,
                     );
-                    const present = this.presentNative(right, node);
                     return {
                         cpp: ["true", "false"].includes(has)
                             ? `(static_cast<void>(${left.cpp}), static_cast<void>(${right.cpp}), ${has})`
-                            : this.immediate(
-                                  "bool",
-                                  `const auto ${object} = ${present.cpp}; return ${has};`,
-                                  right.awaitNode,
-                              ),
+                            : stored
+                              ? `(${has})`
+                              : this.immediate(
+                                    "bool",
+                                    {
+                                        run: `const auto ${object} = ${present.cpp};`,
+                                        value: has,
+                                    },
+                                    right.awaitNode,
+                                ),
                         held: "boolean",
                     };
                 }
@@ -988,17 +1019,17 @@ export function strictEquality(
             const jExpr = operand(jsonSide, jsonOp, CPP_PRECEDENCE.postfix);
             if (otherHeld === "number")
                 return {
-                    cpp: `[](const bbl::js::JsonValue& j, double v) { return j.is_number() && j.to_number() == v; }(${jExpr}, ${otherSide})`,
+                    cpp: `${jExpr}.strict_equals(${otherSide})`,
                     held: "boolean",
                 };
             if (otherHeld === "string")
                 return {
-                    cpp: `[](const bbl::js::JsonValue& j, std::string_view v) { return j.is_string() && j.to_string() == v; }(${jExpr}, ${stringLiteralView(otherSide) ?? otherSide})`,
+                    cpp: `${jExpr}.strict_equals(${stringLiteralView(otherSide) ?? otherSide})`,
                     held: "boolean",
                 };
             if (otherHeld === "boolean")
                 return {
-                    cpp: `[](const bbl::js::JsonValue& j, bool v) { return j.is_boolean() && j.truthy() == v; }(${jExpr}, ${otherSide})`,
+                    cpp: `${jExpr}.strict_equals(${otherSide})`,
                     held: "boolean",
                 };
             return {
@@ -1287,7 +1318,8 @@ export function logical(
     right: Spelled,
     kind: Held,
     node: ts.Node,
-    rightCheap = false,
+    // A right operand that costs no more than testing for it, and reads nothing the left writes where it is a literal.
+    rightCheap?: "literal" | "local",
 ): Spelled {
     // A truth value (storage's for one only a test reads): each operand's.
     if (kind === "boolean") {
@@ -1374,7 +1406,21 @@ export function logical(
             held: kind,
         };
     }
-    const name = this.temporary();
+    if (
+        operator === "||" &&
+        rightCheap === "literal" &&
+        !left.awaitNode &&
+        !namesStorage(left.cpp) &&
+        [left.held, right.held, kind].every((held) => held === "number")
+    )
+        return {
+            cpp: `bbl::js::number_or(${left.cpp}, ${right.cpp})`,
+            held: kind,
+        };
+    // A left operand that names storage is read where it is tested, then
+    // where it is kept: nothing runs between the two.
+    const reread = !left.awaitNode && namesStorage(left.cpp);
+    const name = reread ? left.cpp : this.temporary();
     const holder: Spelled = { cpp: name, held: left.held };
     const keep =
         operator === "&&"
@@ -1408,14 +1454,19 @@ export function logical(
                   kind,
                   node,
               ));
-    const decided = `if (${keep}) return ${leftKept}; return ${this.convertSpelled(right, kind, node)};`;
+    const decided: InPlace = {
+        test: keep,
+        then: { value: leftKept },
+        otherwise: { value: this.convertSpelled(right, kind, node) },
+    };
     // A left operand that awaits (`(await p) ?? []`) is the lambda's
     // argument: it runs first, as it does inside, in the coroutine,
     // which cannot suspend inside the lambda.
     if (left.awaitNode)
         return {
             cpp: this.immediate(this.heldType(kind), decided, right.awaitNode, {
-                declaration: `auto ${name}`,
+                type: "auto",
+                name,
                 argument: left.cpp,
             }),
             held: kind,
@@ -1424,7 +1475,15 @@ export function logical(
     return {
         cpp: this.immediate(
             this.heldType(kind),
-            `${this.evaluatedOnce("auto", name, left.cpp, { isConst: true })} ${decided}`,
+            reread
+                ? decided
+                : {
+                      run: this.evaluatedOnce("auto", name, left.cpp, {
+                          isConst: true,
+                      }),
+                      open: this.unchanging.has(left.cpp) || endsSilently(left),
+                      ...decided,
+                  },
             right.awaitNode,
         ),
         held: kind,

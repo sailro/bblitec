@@ -3,7 +3,13 @@
  * and the jumps through them.
  */
 import ts from "typescript";
-import { stringLiteral } from "../cpp-literals.js";
+import { indent, indentUnit, stringLiteral } from "../cpp-literals.js";
+import {
+    inPlaceCpp,
+    inPlaceStatements,
+    inPlaceType,
+    type InPlace,
+} from "../cpp-in-place.js";
 import {
     optionalOf,
     dictionaryOf,
@@ -43,9 +49,8 @@ import {
     type FinallyFrame,
     type SelectorValueCache,
     type Scope,
-    indentUnit,
+    type Spelled,
     UNDEFINED_VALUE_CPP,
-    indent,
     namedLocals,
 } from "./emit-spelled.js";
 
@@ -98,14 +103,12 @@ function readsLocal(statement: IrStatement, local: IrLocal): boolean {
 export function immediate(
     this: ProgramEmitter,
     type: string | undefined,
-    body: string,
+    body: InPlace | string,
     bodyAwait: ts.Node | undefined,
-    parameter: {
-        readonly declaration: string;
+    parameter?: {
+        readonly type: string;
+        readonly name: string;
         readonly argument: string;
-    } = {
-        declaration: "",
-        argument: "",
     },
 ): string {
     if (bodyAwait !== undefined)
@@ -113,7 +116,49 @@ export function immediate(
             bodyAwait,
             "An await inside an expression spelled as a lambda (a sequence of operands with effects, a compound assignment, `&&`/`||`/`??` past its first operand, an optional chain, an object literal with members, an array spread, a construction) is not spelled yet.",
         );
-    return `[&](${parameter.declaration})${type ? ` -> ${type}` : ""} { ${body} }(${parameter.argument})`;
+    return inPlaceCpp({
+        type,
+        ...(parameter ? { parameters: [parameter] } : {}),
+        body,
+    });
+}
+
+/** The statements evaluating `spelled` for what it runs alone. */
+export function discarded(
+    this: ProgramEmitter,
+    spelled: Spelled,
+    node: ts.Node,
+): string[] {
+    const discard = (
+        value: string,
+        given?: { readonly nothing?: boolean },
+    ): string =>
+        given?.nothing || this.variableNames.has(value)
+            ? ""
+            : `${this.convert(value, spelled.held, "void", node)};`;
+    return inPlaceStatements(spelled.cpp, discard) ?? [discard(spelled.cpp)];
+}
+
+/** The statements storing `cpp` through `store`, a lambda called in place run in their block. */
+export function placed(
+    cpp: string,
+    store: (value: string) => string,
+): string[] {
+    return (
+        inPlaceStatements(cpp, (value, { made }) =>
+            store(made ? `std::move(${value})` : value),
+        ) ?? [store(cpp)]
+    );
+}
+
+/** The statements returning `cpp` from a function that returns a `type`. */
+function returned(cpp: string, type: string): string[] {
+    const back = (value: string): string => `return ${value};`;
+    return (
+        (inPlaceType(cpp) === type
+            ? inPlaceStatements(cpp, back, true)
+            : undefined) ?? [back(cpp)]
+    );
 }
 
 // ── statements ────────────────────────────────────────────────────
@@ -1030,9 +1075,7 @@ export function statement(
             if (updated !== undefined) return [...updated];
             // Its value is discarded: spelled as it is naturally held.
             const discarded = this.unconverted(statement.value, scope);
-            return [
-                `${this.convertSpelled(discarded, "void", statement.value.node)};`,
-            ];
+            return this.discarded(discarded, statement.value.node);
         }
         case "declare": {
             const local = statement.local;
@@ -1088,9 +1131,10 @@ export function statement(
                   );
             // A captured local's cell is its block's (`block`).
             if (this.celled(local))
-                return [
-                    `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local))}{}`});`,
-                ];
+                return placed(
+                    value ?? `${this.heldType(this.localHeld(local))}{}`,
+                    (stored) => `${this.localName(local)}->init(${stored});`,
+                );
             return [
                 this.declaration(local, value),
                 ...(this.isEngineLocal(local)
@@ -1211,17 +1255,16 @@ export function returnStatement(
     if (scope.result === "void") {
         if (!value) return [...prefix, "return;"];
         const discarded = this.unconverted(value, scope);
-        return [
-            ...prefix,
-            `${this.convertSpelled(discarded, "void", value.node)};`,
-            "return;",
-        ];
+        return [...prefix, ...this.discarded(discarded, value.node), "return;"];
     }
     return [
         ...prefix,
-        value
-            ? `return ${this.expression(value, scope.result, scope)};`
-            : this.returnUndefined(scope.result, node),
+        ...(value
+            ? returned(
+                  this.expression(value, scope.result, scope),
+                  this.heldType(scope.result),
+              )
+            : [this.returnUndefined(scope.result, node)]),
     ];
 }
 
