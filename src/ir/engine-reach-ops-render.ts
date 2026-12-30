@@ -389,12 +389,11 @@ function collectFogDensityChoices(
             return;
         }
         const label = "enableVolumetricFog densitySource";
+        const field = fogFields(state, u);
         addSpec({
-            ...fogShaderSource(state, u, label),
+            ...fogShaderSource(state, u, label, field),
             sampleExpression:
-                fogField(
-                    state,
-                    u,
+                field(
                     "sampleExpression",
                     isString,
                     `${label}.sampleExpression`,
@@ -490,12 +489,21 @@ function fogVariantSelectorCpp(
     return `[&](bool r, bool t, std::uint32_t s, int d, bool hv) -> std::uint32_t { ${cases} throw std::runtime_error("No volumetric fog shader is composed for the options and the sun's shadow this fog has."); }(${rayCpp}, ${temporalCpp}, ${shadowIdxCpp}, ${densityIdxCpp}, ${hasVolumesCpp})`;
 }
 
+/** The value of a field of a fog options object, where it has one; refuses one generation does not know. */
+type FogFields = <T>(
+    name: string,
+    is: (value: GenerationValue) => value is T & GenerationValue,
+    label: string,
+    kind: string,
+) => T | undefined;
+
 /**
- * Runs `run` with the parameters of the volumetric-fog helpers walked per
- * call site at the arguments of that site (`callSiteArgExprs`): their
- * values, or the expressions generation knows in part.
+ * The fields of the fog options object `source`, the parameters of the
+ * volumetric-fog helpers walked per call site at the arguments of that site
+ * (`callSiteArgExprs`): their values, or the expressions generation knows
+ * in part.
  */
-function atFogCallSite<T>(state: ReachState, run: () => T): T {
+function fogFields(state: ReachState, source: IrExpression): FogFields {
     const values = new Map<IrLocal, GenerationValue>();
     const literals = new Map<IrLocal, IrExpression>();
     for (const [local, expression] of state.callSiteArgExprs) {
@@ -507,25 +515,20 @@ function atFogCallSite<T>(state: ReachState, run: () => T): T {
         if (value === UNKNOWN_AT_GENERATION) literals.set(local, expression);
         else values.set(local, value);
     }
-    return withPathValues(values, run, literals);
-}
-
-/** The value of `name` of the fog options object `source`, where it has one; refuses one generation does not know. */
-function fogField<T>(
-    state: ReachState,
-    source: IrExpression,
-    name: string,
-    is: (value: GenerationValue) => value is T & GenerationValue,
-    label: string,
-    kind: string,
-): T | undefined {
-    const value = atFogCallSite(state, () =>
-        closedPropertyOf(source, name, state.checker),
-    );
-    if (value === undefined) return undefined;
-    if (value === UNKNOWN_AT_GENERATION || !is(value))
-        return refuse(source.node, `${label} must fold to a constant ${kind}.`);
-    return value;
+    return (name, is, label, kind) => {
+        const value = withPathValues(
+            values,
+            () => closedPropertyOf(source, name, state.checker),
+            literals,
+        );
+        if (value === undefined) return undefined;
+        if (value === UNKNOWN_AT_GENERATION || !is(value))
+            return refuse(
+                source.node,
+                `${label} must fold to a constant ${kind}.`,
+            );
+        return value;
+    };
 }
 
 const isString = (value: GenerationValue): value is string =>
@@ -555,6 +558,7 @@ function fogShaderSource(
     state: ReachState,
     source: IrExpression,
     label: string,
+    field = fogFields(state, source),
 ): FogShaderSource {
     const shader = `${label}.shader`;
     const type = state.checker.getNonNullableType(source.type);
@@ -563,22 +567,13 @@ function fogShaderSource(
             (name) => type.getProperty(name) !== undefined,
         ),
         shader:
-            fogField(
-                state,
-                source,
-                "shader",
-                isString,
-                shader,
-                "WGSL string",
-            ) ??
+            field("shader", isString, shader, "WGSL string") ??
             refuse(
                 source.node,
                 `${shader} must fold to a constant WGSL string.`,
             ),
         uniformFloatCount:
-            fogField(
-                state,
-                source,
+            field(
                 "uniformFloatCount",
                 isNumber,
                 `${label}.uniformFloatCount`,
@@ -5004,18 +4999,10 @@ export function reachRenderOperation(
             };
             if (depthMapField) {
                 const label = "enableVolumetricFog depthMapping";
+                const fields = fogFields(state, depthMapField);
                 const field = (name: string) =>
-                    fogField(
-                        state,
-                        depthMapField,
-                        name,
-                        isNumber,
-                        `${label}.${name}`,
-                        "number",
-                    );
-                const kind = fogField(
-                    state,
-                    depthMapField,
+                    fields(name, isNumber, `${label}.${name}`, "number");
+                const kind = fields(
                     "kind",
                     isString,
                     `${label}.kind`,
@@ -5486,9 +5473,7 @@ export function reachRenderOperation(
             const opts = argument(call, 1);
             const surfaces =
                 (opts &&
-                    fogField(
-                        state,
-                        opts,
+                    fogFields(state, opts)(
                         "surfaces",
                         isBoolean,
                         `${name} surfaces`,
@@ -5588,9 +5573,8 @@ export function reachRenderOperation(
             let densityCalled = false;
             if (dsField) {
                 const label = "createFogVolume densitySource";
-                const functionName = fogField(
-                    state,
-                    dsField,
+                const field = fogFields(state, dsField);
+                const functionName = field(
                     "functionName",
                     isString,
                     `${label}.functionName`,
@@ -5601,9 +5585,7 @@ export function reachRenderOperation(
                         dsField.node,
                         `${label} requires a constant functionName.`,
                     );
-                const includes = fogField(
-                    state,
-                    dsField,
+                const includes = field(
                     "includes",
                     isStringList,
                     `${label}.includes`,
@@ -5613,6 +5595,7 @@ export function reachRenderOperation(
                     state,
                     dsField,
                     label,
+                    field,
                 );
                 densitySource = {
                     ...source,
@@ -5934,10 +5917,9 @@ export function reachRenderOperation(
                         `enableVolumetricFogLights does not support light kind '${kind ?? "unknown"}'.`,
                     );
                 }
+                const field = fogFields(state, el.value);
                 const falloff =
-                    fogField(
-                        state,
-                        el.value,
+                    field(
                         "falloff",
                         isOneOf("standard", "physical"),
                         "enableVolumetricFogLights entry.falloff",
@@ -5946,9 +5928,7 @@ export function reachRenderOperation(
                 const sgIndex =
                     lightReached.value.lightIdentity?.shadowGeneratorIndex;
                 const shadowsEnabled =
-                    fogField(
-                        state,
-                        el.value,
+                    field(
                         "shadows",
                         isBoolean,
                         "enableVolumetricFogLights entry.shadows",
@@ -6022,9 +6002,7 @@ export function reachRenderOperation(
             const optsArg = argument(call, 2);
             const falloff =
                 (optsArg &&
-                    fogField(
-                        state,
-                        optsArg,
+                    fogFields(state, optsArg)(
                         "falloff",
                         isOneOf("gltf", "standard"),
                         "enableVolumetricFogClusteredLights falloff",
