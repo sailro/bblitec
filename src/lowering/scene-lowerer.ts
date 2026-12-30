@@ -731,7 +731,15 @@ ${setParentHelpersCpp(this.context)}
 
 } // namespace
 
-void set_asset_root_parent(
+${
+    options.transformNodes
+        ? `void reparent_transform_node(
+    Engine& engine, TransformNodeHandle child, TransformNodeHandle parent) {
+    set_scene_node_parent(engine, child, parent);
+}
+`
+        : ""
+}void set_asset_root_parent(
     Engine& engine,
     AssetHandle child,
     TransformNodeHandle parent) {

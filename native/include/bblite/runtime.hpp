@@ -12326,10 +12326,7 @@ void set_mesh_parent(Engine& engine, MeshHandle child, MeshHandle parent);
 void set_mesh_parent(Engine& engine, MeshHandle child, TransformNodeHandle parent);
 void set_asset_root_parent(Engine& engine, AssetHandle child, TransformNodeHandle parent);
 /** The same setParent over a transform-node child; none detaches it. */
-inline void reparent_transform_node(Engine& engine, TransformNodeHandle child,
-                                    TransformNodeHandle parent) {
-    set_scene_node_parent(engine, child, parent);
-}
+void reparent_transform_node(Engine& engine, TransformNodeHandle child, TransformNodeHandle parent);
 /** src/scene/visibility.ts setMeshVisible cascade. */
 void set_mesh_visible(Engine& engine, MeshHandle mesh, bool visible);
 void set_scene_node_visible(Engine& engine, const SceneNodeHandle& node, bool visible);
