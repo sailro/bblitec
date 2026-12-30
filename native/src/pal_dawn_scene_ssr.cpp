@@ -455,6 +455,7 @@ void record_depth_pyramid_task(DawnState& state, Engine& engine, TaskHandle hand
     entry.source_depth = depth_view;
     record.width = src_w;
     record.height = src_h;
+    record.built = true;
 
     const std::array<WGPUBindGroupLayoutEntry, 1> depth_bgl{
         bgl_texture(0, WGPUShaderStage_Fragment, WGPUTextureSampleType_Depth)};

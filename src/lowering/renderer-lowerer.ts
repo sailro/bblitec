@@ -1255,6 +1255,14 @@ export class RendererLowerer {
                 attributes: program.attributes,
                 vertexSource: program.vertexSource,
                 fragmentSource: program.fragmentSource,
+                uniformDefaults: program.uniforms.flatMap(
+                    (signature, index) => {
+                        const entry = program.uniformDefaults.find(({ name }) =>
+                            signature.startsWith(`${name}:`),
+                        );
+                        return entry ? [{ index, entry }] : [];
+                    },
+                ),
                 uniformSlots: shaderUniformSlots(
                     program.uniforms,
                     valueLayout,
@@ -1366,6 +1374,7 @@ export class RendererLowerer {
 ${
     shaderDeclarationLists
         ? `        ${info.liftedUniforms}u,
+        {${info.uniformDefaults.map(({ index, entry }) => `{${index}u, ShaderUniformDefault{ShaderUniformDefault::Form::${entry.form ?? (entry.values.length === 1 ? "number" : "list")}, {${entry.values.map((value) => this.context.doubleLiteral(value)).join(", ")}}}}`).join(", ")}},
         {${info.attributes.map((name) => `"${name}"`).join(", ")}},
         shader_sources[${internSource(info.vertexSource)}u](),
         shader_sources[${internSource(info.fragmentSource)}u](),
@@ -1676,6 +1685,8 @@ ${
         ? `    // How many trailing uniform_slots are source numbers lifted into
     // uniforms; the material's uniformDecls holds the slots before them.
     std::uint32_t lifted_uniforms = 0;
+    // The declared uniforms' defaultValue, by uniform_slots index.
+    std::vector<std::pair<std::uint32_t, ShaderUniformDefault>> uniform_defaults;
     // The material's attributes option, in its order.
     std::vector<const char*> attributes;
     std::string_view vertex_source;

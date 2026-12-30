@@ -498,7 +498,7 @@ export function emitEngineWrite(
     if (vfSetting) {
         const target = `${recordAt(`${engine()}.volumetric_fogs`, object.cpp)}.${vfSetting.field}`;
         if (vfSetting.value === "color3") {
-            return `${target} = ${spellArgument({ kind: "color3" }, value, name)};`;
+            return `${target} = ${spellArgument({ kind: "color3", precision: "double" }, value, name)};`;
         }
         return `${target} = ${
             vfSetting.value === "boolean"

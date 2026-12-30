@@ -13,6 +13,7 @@ import {
     prefilterCubeParamsHeader,
     ssrUniformsHeader,
 } from "../src/lowering/ssr-uniforms-lowerer.js";
+import { ssrValidationHeader } from "../src/lowering/ssr-validation-lowerer.js";
 import { thinInstanceCullHeader } from "../src/lowering/thin-instance-cull-lowerer.js";
 import {
     importPinnedModule,
@@ -297,6 +298,7 @@ ${cppFunction(readFileSync("native/src/pal_gpu_shared.cpp", "utf8"), "bool envir
 inline std::vector<std::uint8_t> read_binary_file(const std::string&) { return {}; }
 }
 ${body(ssrUniformsHeader(context))}
+${body(ssrValidationHeader(context))}
 ${body(prefilterCubeParamsHeader(context))}
 ${body(readFileSync("native/src/pal_gpu_ssr.hpp", "utf8"))}
 ${PRINT}

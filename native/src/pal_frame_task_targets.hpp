@@ -124,9 +124,13 @@ void visit_task_targets(const FrameTaskRecord& task, Sampled&& sampled, Written&
     case FrameTaskKind::generate_mipmaps:
         visit(task.generate_mipmaps.target);
         return;
+    case FrameTaskKind::msaa_resolve:
+        sampled(task.msaa_resolve.source_texture);
+        visit(task.msaa_resolve.output_target);
+        visit(task.msaa_resolve.depth_target);
+        return;
     case FrameTaskKind::depth_pyramid:
     case FrameTaskKind::ssao:
-    case FrameTaskKind::msaa_resolve:
     case FrameTaskKind::volumetric_fog_dust:
     case FrameTaskKind::linear_after_opaque:
     case FrameTaskKind::linear_transparent:

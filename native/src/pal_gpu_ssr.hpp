@@ -22,6 +22,7 @@
 #if BBLITE_HAS_SSR
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/upstream/ssr_uniforms.hpp>
+#include <bblite/upstream/ssr_validation.hpp>
 #endif
 
 #include <algorithm>
@@ -74,11 +75,10 @@ inline std::array<float, 8> pack_prefilter_cube_params(std::uint32_t size,
 #endif
 
 #if BBLITE_HAS_SSR
-/** Traced width/height for an SSR task, applying `reduced_scale` when enabled. */
+/** Traced width/height for an SSR task, applying its reduced resolution's scale. */
 inline std::pair<std::uint32_t, std::uint32_t>
 ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t height) {
-    const auto edge = [scale =
-                           opts.reduced_enabled ? opts.reduced_scale : 1.0](std::uint32_t size) {
+    const auto edge = [scale = upstream::ssr_resolution_scale(opts)](std::uint32_t size) {
         return (std::max)(1u, static_cast<std::uint32_t>(upstream::ssr_traced_edge(size, scale)));
     };
     return {edge(width), edge(height)};

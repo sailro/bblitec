@@ -24,11 +24,14 @@ const gridModule = "src/render/volume/view-volume-grid.ts";
 const radianceModule = "src/volumetric-fog/volumetric-fog-radiance.ts";
 const environmentModule = "src/volumetric-fog/volumetric-fog-environment.ts";
 
-const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
-const bool = (cpp: string): PinnedBinding => ({ cpp, type: "bool" });
-const text = (cpp: string): PinnedBinding => ({ cpp, type: "string" });
-const lanes = (cpp: string): PinnedBinding => ({ cpp, type: "f64-buffer" });
-const matrix = (cpp: string): PinnedBinding => ({ cpp, type: "f32" });
+export const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
+export const bool = (cpp: string): PinnedBinding => ({ cpp, type: "bool" });
+export const text = (cpp: string): PinnedBinding => ({ cpp, type: "string" });
+export const lanes = (cpp: string): PinnedBinding => ({
+    cpp,
+    type: "f64-buffer",
+});
+export const matrix = (cpp: string): PinnedBinding => ({ cpp, type: "f32" });
 
 const record = (
     pinned: string,
@@ -127,7 +130,7 @@ const spatialMembers = new Map<string, PinnedBinding>([
     ),
 ]);
 
-const gridMembers = new Map<string, PinnedBinding>([
+export const gridMembers = new Map<string, PinnedBinding>([
     ...(
         [
             ["targetWidth", "target_width"],
@@ -151,7 +154,7 @@ const gridMembers = new Map<string, PinnedBinding>([
     ["grid.depthMapping.exponent", scalar("grid.depth_mapping_exponent")],
 ]);
 
-const call =
+export const call =
     (name: string) =>
     (args: readonly string[]): string =>
         `${name}(${args.join(", ")})`;

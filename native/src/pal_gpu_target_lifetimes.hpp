@@ -231,7 +231,16 @@ template <class Visit> void visit_executed_frame_tasks(const Engine& engine, Vis
             if (target.value != invalid_handle && target.value < engine.render_targets.size())
                 resolve_render_target(engine, target, user);
         };
-        visit_task_targets(task, live, live);
+        // The SSR tasks refuse a released input themselves, as the pin's do.
+        const bool checks_inputs =
+            task.kind == FrameTaskKind::ssr || task.kind == FrameTaskKind::ssr_composite;
+        visit_task_targets(
+            task,
+            [&](RenderTargetHandle target) {
+                if (!checks_inputs)
+                    live(target);
+            },
+            live);
 #endif
     });
     return revived;

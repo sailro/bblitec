@@ -159,6 +159,8 @@ interface SceneCoreOptions {
     liveTaskAdd?: boolean;
     /** A render target's state is read (`RENDER_TARGET_READS`). */
     renderTargetState?: boolean;
+    /** Screen-space reflections are reached: their tasks check their inputs as they record. */
+    ssrTasks?: boolean;
     /** A task may be removed from a graph (`removeTask`). */
     taskRemoval?: boolean;
     /** A render or effect task may be disposed. */
@@ -2464,6 +2466,13 @@ ${
     for (const auto task_handle : scene.frame_passes()) {
         auto& task = ${recordAt("scene.engine->frame_tasks", "task_handle")};
 ${options.renderTargetState ? "        record_task_targets(*scene.engine, task);\n" : ""}\
+${
+    options.ssrTasks
+        ? `        if (task.kind == FrameTaskKind::ssr || task.kind == FrameTaskKind::ssr_composite)
+            record_ssr_inputs(*scene.engine, scene, task_handle);
+`
+        : ""
+}\
 ${
     options.taskMethodSlots
         ? `        // The build records every task: one scene code wrapped runs its record.

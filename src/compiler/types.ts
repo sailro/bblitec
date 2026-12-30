@@ -1109,6 +1109,8 @@ export interface CompiledShaderDefine {
 export interface CompiledShaderUniformDefault {
     name: string;
     values: number[];
+    /** The value the option gave, which `uniformDecls` holds: a number for one lane, else a list, when unset. */
+    form?: "list" | "float32";
 }
 
 /**

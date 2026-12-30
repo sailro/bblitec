@@ -10,11 +10,13 @@
 #include <bblite/features/has_picking.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_splats.hpp>
+#include <bblite/features/has_ssr.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
 #include <bblite/features/has_sprites.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/has_ui.hpp>
 #include <bblite/features/mesh_opacity.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/shadow_morph_bounds.hpp>
 #include <bblite/features/shadow_skeleton_bounds.hpp>
 #include <bblite/features/shadows_csm.hpp>
@@ -44,6 +46,12 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_gpu_shader_passes.hpp"
+#if BBLITE_HAS_SSR
+#include "pal_gpu_ssr.hpp"
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+#include "pal_gpu_volumetric_fog.hpp"
+#endif
 
 #if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/pinned_world_transform.hpp>
@@ -2894,6 +2902,252 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
 #endif
 
 } // namespace bbl::pal
+
+// ---------------------------------------------------------------------------
+// Volumetric fog (pal_gpu_volumetric_fog.hpp)
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+namespace bbl {
+void validate_volumetric_fog_part(Engine& engine, const VolumetricFogRecord& fog,
+                                  VolumetricFogPart part) {
+    ensure_canvas_box(engine);
+    RenderTargetRecord surface;
+    if (const std::shared_ptr<SceneState> scene = fog.scene.lock())
+        surface.surface_canvas = scene->surface_canvas;
+    const auto [width, height] = pal::surface_target_extent(
+        engine, surface, static_cast<std::uint32_t>(engine.options.width),
+        static_cast<std::uint32_t>(engine.options.height));
+    pal::check_volumetric_fog_part(engine, fog, part, width, height);
+}
+} // namespace bbl
+#endif
+
+// ---------------------------------------------------------------------------
+// Screen-space reflections (pal_gpu_ssr.hpp)
+
+#if BBLITE_HAS_SSR
+namespace bbl {
+namespace {
+
+std::string_view ssr_format_name(TextureFormatClass format) {
+    switch (format) {
+    case TextureFormatClass::rgba8_unorm:
+        return "rgba8unorm";
+    case TextureFormatClass::r8_unorm:
+        return "r8unorm";
+    case TextureFormatClass::r16_float:
+        return "r16float";
+    case TextureFormatClass::rg16_float:
+        return "rg16float";
+    case TextureFormatClass::r32_float:
+        return "r32float";
+    case TextureFormatClass::rgba16_float:
+        return "rgba16float";
+    }
+    return {};
+}
+
+/** The target a texture reference names; none for a geometry task's own attachment. */
+RenderTargetHandle ssr_input_target(const Engine& engine, const RenderTextureRef& texture) {
+    switch (texture.source) {
+    case RenderTextureSource::render_target:
+        return texture.target;
+    case RenderTextureSource::geometry_output:
+        return handle_at(engine.frame_tasks, texture.task).geometry.target;
+    case RenderTextureSource::geometry:
+        return {};
+    default:
+        throw std::runtime_error(
+            "An SSR input is a render target or a geometry renderer's colour attachment.");
+    }
+}
+
+/** An input's `_descriptor`. */
+upstream::SsrInput ssr_input_descriptor(const Engine& engine, const RenderTextureRef& texture) {
+    upstream::SsrInput input;
+    const RenderTargetHandle target = ssr_input_target(engine, texture);
+    if (target.value == invalid_handle) {
+        const auto& attachments = handle_at(engine.frame_tasks, texture.task).geometry.attachments;
+        const auto found = std::find_if(attachments.begin(), attachments.end(),
+                                        [&](const GeometryTextureDescription& description) {
+                                            return description.type == texture.geometry_type;
+                                        });
+        if (found == attachments.end())
+            throw std::runtime_error("Geometry source attachment was not requested.");
+        input.format = ssr_format_name(pal::geometry_format_class(*found));
+        return input;
+    }
+    // A released slot keeps its descriptor; a reused one is another target's.
+    const RenderTargetRecord& record = engine.render_targets.at(target.value);
+    input.samples = static_cast<double>(record.samples);
+    if (record.has_color && !record.swapchain && record.has_format)
+        input.format = ssr_format_name(record.format);
+    return input;
+}
+
+/**
+ * An input with its texture as the canvas's present size builds it. A geometry
+ * task's attachments follow its scene's surface, as a canvas-sized target does.
+ */
+template <class Built>
+upstream::SsrInput ssr_input(const Engine& engine, const SceneState* scene,
+                             const RenderTextureRef& texture, Built&& built) {
+    upstream::SsrInput input = ssr_input_descriptor(engine, texture);
+    const RenderTargetHandle target = ssr_input_target(engine, texture);
+    input.built = built(texture, target);
+    if (!input.built)
+        return input;
+    std::pair<std::uint32_t, std::uint32_t> extent;
+    if (target.value == invalid_handle) {
+        RenderTargetRecord surface;
+        if (scene)
+            surface.surface_canvas = scene->surface_canvas;
+        extent = pal::surface_target_extent(engine, surface,
+                                            static_cast<std::uint32_t>(engine.options.width),
+                                            static_cast<std::uint32_t>(engine.options.height));
+    } else {
+        extent = pal::render_target_extent(engine, target);
+        if (handle_at(engine.render_targets, target).mipmapped)
+            input.mips = pal::render_target_mip_level_count(extent.first, extent.second);
+    }
+    input.width = extent.first;
+    input.height = extent.second;
+    return input;
+}
+
+template <class Built>
+upstream::SsrInputs ssr_inputs(const Engine& engine, const FrameTaskRecord& task, Built&& built) {
+    const SceneState* scene = task.source_scene.get();
+    const SsrTaskOptions& options = task.ssr;
+    const DepthPyramidRecord& pyramid = handle_at(engine.depth_pyramids, options.depth_pyramid);
+    return {.source = ssr_input(engine, scene, options.source_texture, built),
+            .normal = ssr_input(engine, scene, options.normal_texture, built),
+            .reflectivity = ssr_input(engine, scene, options.reflectivity_texture, built),
+            .pyramid_format =
+                pyramid.reduce == DepthPyramidReduce::nearest_farthest ? "rg32float" : "r32float",
+            .pyramid_width = static_cast<double>(pyramid.width),
+            .pyramid_height = static_cast<double>(pyramid.height),
+            .pyramid_built = pyramid.built};
+}
+
+void validate_ssr_controls(const Engine& engine, const SsrTaskOptions& options) {
+    upstream::validate_ssr_controls(options, handle_at(engine.cameras, options.camera).viewport);
+}
+
+/** `prepare()` of either task: its inputs, and the reduced resolution's scale. */
+template <class Built>
+void validate_ssr_inputs(const Engine& engine, const FrameTaskRecord& task, bool tracing,
+                         Built&& built) {
+    if (task.kind == FrameTaskKind::ssr) {
+        validate_ssr_controls(engine, task.ssr);
+        upstream::validate_ssr_live_inputs(task.ssr, tracing, ssr_inputs(engine, task, built));
+        static_cast<void>(upstream::ssr_resolution_scale(task.ssr));
+        return;
+    }
+    const FrameTaskRecord& reflections =
+        handle_at(engine.frame_tasks, task.ssr_composite.reflections_task);
+    const auto input = [&](const RenderTextureRef& texture) {
+        return ssr_input(engine, reflections.source_scene.get(), texture, built);
+    };
+    RenderTextureRef output;
+    output.target = reflections.ssr.output_target;
+    const upstream::SsrInput color = input(task.ssr_composite.color_texture);
+    upstream::validate_ssr_composite_inputs(
+        task.ssr_composite, color,
+        {color, input(task.ssr_composite.specular_texture), input(reflections.ssr.normal_texture),
+         input(reflections.ssr.reflectivity_texture), input(output)});
+}
+
+/** The colour target both tasks write, at `source`'s extent. */
+RenderTargetHandle create_ssr_output(Engine& engine, const RenderTextureRef& source) {
+    RenderTargetOptions output;
+    output.format = TextureFormatClass::rgba16_float;
+    output.has_format = true;
+    output.scale_source = source.target;
+    return create_render_target(engine, output);
+}
+
+} // namespace
+
+TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr;
+    task.source_scene = scene.state;
+    validate_ssr_controls(engine, options);
+    task.ssr = std::move(options);
+    const auto unbuilt = [](const RenderTextureRef&, RenderTargetHandle) { return false; };
+    upstream::validate_ssr_descriptors(task.ssr, ssr_inputs(engine, task, unbuilt));
+    task.ssr.output_target = create_ssr_output(engine, task.ssr.source_texture);
+    return append_frame_task(engine, std::move(task));
+}
+
+TaskHandle create_ssr_composite_task(Engine& engine, Scene&, SsrCompositeTaskOptions options) {
+    upstream::validate_ssr_composite_descriptors(
+        options, ssr_input_descriptor(engine, options.color_texture),
+        ssr_input_descriptor(engine, options.specular_texture));
+    options.output_target = create_ssr_output(engine, options.color_texture);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr_composite;
+    task.ssr_composite = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+void record_ssr_inputs(Engine& engine, const Scene& scene, TaskHandle handle) {
+    ensure_canvas_box(engine);
+    // Whether `builds` accepts a task recorded before this one: one of a
+    // registered scene's, or an earlier one of this scene's.
+    const auto recorded = [&](const auto& builds) {
+        const auto any = [&](const std::vector<TaskHandle>& tasks) {
+            for (const TaskHandle each : tasks) {
+                if (each == handle)
+                    return false;
+                if (builds(each, handle_at(engine.frame_tasks, each)))
+                    return true;
+            }
+            return false;
+        };
+        return any(scene.frame_passes()) ||
+               std::any_of(engine.scenes().begin(), engine.scenes().end(),
+                           [&](const auto& other) { return other && any(other->frame_passes()); });
+    };
+    const auto built = [&](const RenderTextureRef& texture, RenderTargetHandle target) {
+        if (target.value == invalid_handle)
+            return recorded(
+                [&](TaskHandle each, const FrameTaskRecord&) { return each == texture.task; });
+        const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+        if (!record || record->retired)
+            return false;
+        if (record->swapchain || record->allocation != TargetAllocation::record)
+            return render_target_allocated(*record);
+        return recorded([&](TaskHandle, const FrameTaskRecord& task) {
+            if (task.kind == FrameTaskKind::render && task.render.shared_target)
+                return false;
+            bool written = false;
+            pal::visit_task_targets(
+                task, [](RenderTargetHandle) {},
+                [&](RenderTargetHandle each) { written = written || each == target; });
+            return written;
+        });
+    };
+    validate_ssr_inputs(engine, handle_at(engine.frame_tasks, handle), false, built);
+}
+
+void pal::validate_ssr_frame(Engine& engine, const FrameTaskRecord& task) {
+    ensure_canvas_box(engine);
+    if (task.kind == FrameTaskKind::ssr_composite)
+        upstream::validate_ssr_composite_strength(task.ssr_composite);
+    validate_ssr_inputs(engine, task, task.ssr.enabled,
+                        [&](const RenderTextureRef& texture, RenderTargetHandle target) {
+                            if (target.value == invalid_handle)
+                                return handle_find(engine.frame_tasks, texture.task) != nullptr;
+                            const RenderTargetRecord* record =
+                                handle_find(engine.render_targets, target);
+                            return record && render_target_allocated(*record);
+                        });
+}
+
+} // namespace bbl
+#endif
 
 #if BBLITE_PBR_VARIANTS > 0
 namespace bbl {

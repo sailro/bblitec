@@ -649,8 +649,7 @@ GpuState::PinnedResolvedStage build_pinned_resolved_stage(const PinnedStageSlots
             kind = K::morph;
 #endif
 #if BBLITE_GEOMETRY_VELOCITY
-        else if (const FeatureBinding fb = feature_binding(name);
-                 fb == FeatureBinding::velocity_block || fb == FeatureBinding::previous_morph)
+        else if (feature_binding(name) == FeatureBinding::previous_morph)
             kind = K::velocity;
 #endif
         out.storage.push_back(kind);
@@ -1033,19 +1032,6 @@ void record_velocity_upload(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command
 }
 } // namespace
 
-void SdlVelocitySink::block(MeshHandle mesh, std::span<const float> floats) {
-    GpuGeometryVelocity& velocity = mesh_velocity_resources(task.mesh_velocity, mesh);
-    if (!velocity.block)
-        return;
-    record_velocity_upload(
-        state.device, command, velocity.block_staging, floats,
-        [&](SDL_GPUCopyPass* pass, SDL_GPUTransferBuffer* source, std::uint32_t bytes) {
-            const SDL_GPUTransferBufferLocation from{source, 0};
-            const SDL_GPUBufferRegion to{velocity.block, 0, bytes};
-            SDL_UploadToGPUBuffer(pass, &from, &to, false);
-        });
-}
-
 void SdlVelocitySink::bones(MeshHandle mesh, std::span<const float> floats) {
     GpuGeometryVelocity& velocity = mesh_velocity_resources(task.mesh_velocity, mesh);
     const auto texels = static_cast<std::uint32_t>(floats.size() / 4u);
@@ -1088,24 +1074,12 @@ void SdlVelocitySink::morph(MeshHandle mesh, std::span<const float> floats) {
         });
 }
 
-SDL_GPUBuffer* pbr_velocity_block_buffer(GpuState& state, GpuGeometryTask& task, MeshHandle mesh) {
-    const upstream::PbrGeometryVelocity& pbr = pbr_velocity_state(task.velocity, mesh);
-    GpuGeometryVelocity& velocity = mesh_velocity_resources(task.mesh_velocity, mesh);
-    if (!velocity.block) {
-        velocity.block = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-                                       pbr.data.data(), sizeof(pbr.data));
-    }
-    return velocity.block;
-}
-
 void release_geometry_velocity(GpuState& state, GpuGeometryTask& task) {
     for (GpuGeometryVelocity& velocity : task.mesh_velocity) {
         if (velocity.bones)
             SDL_ReleaseGPUTexture(state.device, velocity.bones);
         if (velocity.morph)
             SDL_ReleaseGPUBuffer(state.device, velocity.morph);
-        if (velocity.block)
-            SDL_ReleaseGPUBuffer(state.device, velocity.block);
     }
     task.mesh_velocity.clear();
 }
@@ -1122,20 +1096,14 @@ const GpuGeometryVelocity& velocity_resources(const GpuGeometryTask* task, MeshH
 }
 
 /**
- * A velocity view's vertex storage, by the pin's binding name: a PBR
- * renderable's demoted `gm` block, or either family's previous weights.
- * Null for any other name.
+ * A velocity view's vertex storage, by the pin's binding name: either
+ * family's previous weights, null for any other name.
  */
-SDL_GPUBuffer* velocity_storage_for(GpuState& state, GpuGeometryTask* task, MeshHandle mesh,
+SDL_GPUBuffer* velocity_storage_for(const GpuGeometryTask* task, MeshHandle mesh,
                                     std::string_view name) {
-    switch (feature_binding(name)) {
-    case FeatureBinding::velocity_block:
-        return task ? pbr_velocity_block_buffer(state, *task, mesh) : nullptr;
-    case FeatureBinding::previous_morph:
-        return velocity_resources(task, mesh).morph;
-    default:
-        return nullptr;
-    }
+    return feature_binding(name) == FeatureBinding::previous_morph
+               ? velocity_resources(task, mesh).morph
+               : nullptr;
 }
 
 #if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
@@ -1492,7 +1460,7 @@ void draw_pinned_variant(
             return morph_storage_buffer_for(mesh, name);
 #if BBLITE_GEOMETRY_VELOCITY
         case K::velocity:
-            return velocity_storage_for(state, geometry_state, item.mesh, name);
+            return velocity_storage_for(geometry_state, item.mesh, name);
 #endif
         default:
 #if BBLITE_PBR_SHADOWS
@@ -2318,7 +2286,7 @@ void draw_standard_variant(
         if (SDL_GPUBuffer* morph = morph_storage_buffer_for(mesh, name))
             return morph;
 #if BBLITE_GEOMETRY_VELOCITY
-        if (SDL_GPUBuffer* velocity = velocity_storage_for(state, geometry_state, item.mesh, name))
+        if (SDL_GPUBuffer* velocity = velocity_storage_for(geometry_state, item.mesh, name))
             return velocity;
 #endif
 #if BBLITE_STANDARD_SHADOWS

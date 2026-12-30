@@ -440,6 +440,16 @@ void check_render_target(Engine& engine) {
     record_task_targets(engine, task);
     assert(!same(color, read(target, "_colorTexture")) &&
            !same(depth, read(target, "_depthTexture")));
+    // Released, a target keeps its record and reads as unbuilt until its task records again.
+    release_render_target_record(engine, RenderTargetHandle{0});
+    for (const char* key : {"_colorTexture", "_colorView", "_depthTexture", "_depthView"})
+        assert(is_nullish(read(target, key)));
+    assert(to_number(read(target, "_width")) == 0.0);
+    release_render_target_record(engine, RenderTargetHandle{1});
+    const Value released = box_engine(RenderTargetHandle{1});
+    assert(is_nullish(read(released, "_colorTexture")) &&
+           to_number(read(released, "_width")) == 0.0);
+    engine.render_targets[1].released = false;
     engine.render_targets[0].retired = true;
     assert(is_nullish(read(target, "_colorTexture")) && is_nullish(read(target, "_depthView")));
     assert(to_number(read(target, "_height")) == 0.0);

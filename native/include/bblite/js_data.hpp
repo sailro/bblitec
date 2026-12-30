@@ -7517,8 +7517,9 @@ inline void typed_array_set(U8Array target, const U8Array& source, double offset
 }
 
 /** The same `set`, over the owned storage a lowered pinned body keeps a typed array in. */
-template <typename T>
-inline void typed_array_set(std::vector<T>& target, const std::vector<T>& source, double offset) {
+template <typename Storage>
+    requires(!requires(const Storage& view) { view.buffer(); })
+inline void typed_array_set(Storage& target, const Storage& source, double offset) {
     const auto start = typed_array_set_start(target.size(), source.size(), offset);
     std::copy(source.begin(), source.end(), target.begin() + static_cast<std::ptrdiff_t>(start));
 }

@@ -1024,6 +1024,43 @@ template <class Declared> [[nodiscard]] Value shader_typed_decl(const Declared& 
     return make_object(shape, {Value(declared.name), Value(declared.type)});
 }
 
+/**
+ * A `uniformDecls` entry of `material`: its `defaultValue` the one its
+ * program declares, else the one its creation, or its source's, was given.
+ */
+[[nodiscard]] inline Value shader_uniform_decl(const Engine& engine, MaterialHandle material,
+                                               const ShaderMaterialMeta::UniformDecl& declared) {
+    const ShaderUniformDefault* value = declared.default_value ? &*declared.default_value : nullptr;
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    for (const ShaderUniformState* state = record.shader_uniforms.get(); !value && state;
+         state = state->source.get())
+        for (const auto& [name, given] : state->creation_defaults)
+            if (name == declared.name)
+                value = &given;
+    if (!value)
+        return shader_typed_decl(declared);
+    static const Shape& shape = Shape::literal({"name", "type", "defaultValue"});
+    const auto held = [&]() -> Value {
+        switch (value->form) {
+        case ShaderUniformDefault::Form::number:
+            return Value(value->lanes.at(0));
+        case ShaderUniformDefault::Form::float32: {
+            std::vector<float> lanes;
+            for (const double lane : value->lanes)
+                lanes.push_back(js::fround_f32(lane));
+            return typed_value(js::F32Array(std::move(lanes)));
+        }
+        case ShaderUniformDefault::Form::list:
+            break;
+        }
+        Array<Value> lanes;
+        for (const double lane : value->lanes)
+            lanes.push_back(Value(lane));
+        return Value(std::move(lanes));
+    };
+    return make_object(shape, {Value(declared.name), Value(declared.type), held()});
+}
+
 [[nodiscard]] inline Value shader_sampler_decl(const ShaderMaterialMeta::SamplerDecl& declared) {
     static const Shape& shape = Shape::literal({"name", "sampleType", "viewDimension"});
     return make_object(
@@ -1076,11 +1113,13 @@ template <class Decls, class Decl, class Read>
 }
 } // namespace detail
 
-/** `material.uniformDecls`, each its name and type. */
+/** `material.uniformDecls`: each its name and type, and its default where it has one. */
 [[nodiscard]] inline Value shader_uniform_decls_value(const Engine& engine,
                                                       MaterialHandle material) {
     return detail::shader_list(engine, material, &ShaderMaterialMeta::uniform_decls,
-                               &detail::shader_typed_decl<ShaderMaterialMeta::UniformDecl>);
+                               [&](const ShaderMaterialMeta::UniformDecl& declared) {
+                                   return detail::shader_uniform_decl(engine, material, declared);
+                               });
 }
 [[nodiscard]] inline Value shader_storage_buffer_decls_value(const Engine& engine,
                                                              MaterialHandle material) {
@@ -1107,6 +1146,55 @@ template <class Decls, class Decl, class Read>
     return meta ? Value(meta->fragment_source) : Value();
 }
 
+/** `createShaderMaterial` over a declared uniform's run-time `defaultValue`; a nullish one is none. */
+inline void initialize_shader_uniform(Engine& engine, MaterialHandle material,
+                                      std::string_view name, const Value& value) {
+    if (is_nullish(value))
+        return;
+    ShaderUniformDefault given;
+    if (const double* number = value.get_if<double>()) {
+        given.lanes.push_back(*number);
+    } else {
+        const auto* object = value.get_if<ObjectRef>();
+        const auto* typed = object ? detail::typed_numbers_of((*object)->internal) : nullptr;
+        given.form = typed && std::holds_alternative<js::F32Array>(*typed)
+                         ? ShaderUniformDefault::Form::float32
+                         : ShaderUniformDefault::Form::list;
+        for (const double lane : number_list(value))
+            given.lanes.push_back(lane);
+    }
+    bbl::initialize_shader_uniform(engine, material, name, std::move(given));
+}
+
+/** The callbacks of a fog's WGSL source, each read of the program's object as the fog calls it. */
+[[nodiscard]] inline FogSourceCallbacks fog_source_callbacks(const Value& source) {
+    if (is_nullish(source))
+        return {};
+    const auto run = [source](std::string_view name, Array<Value> arguments) {
+        const Value member = get(source, name);
+        return is_nullish(member) ? Value() : call(member, source, std::move(arguments));
+    };
+    return {
+        .write_uniforms =
+            [run](float* out, std::size_t count) {
+                // The array the fog passes holds NaN where the program writes nothing.
+                const js::TypedArray<float> values(count, std::numeric_limits<float>::quiet_NaN());
+                static_cast<void>(run("writeUniforms", {typed_value(values)}));
+                std::copy_n(values.data(), count, out);
+            },
+        .validate = [run] { static_cast<void>(run("validate", {})); },
+        .is_empty = [run] { return truthy(run("isEmpty", {})); },
+    };
+}
+
+/** The `radianceScale` of a fog's selected light or clustered lights, read at each frame. */
+[[nodiscard]] inline std::function<double()> fog_radiance_scale(const Value& options) {
+    return [options] {
+        const Value scale = is_nullish(options) ? Value() : get(options, "radianceScale");
+        return is_nullish(scale) ? 1.0 : to_number(scale);
+    };
+}
+
 /** `material._uniformValues`: each declared uniform's slot, whose `value` is the material's own array. */
 [[nodiscard]] inline Value shader_uniform_slots_value(Engine& engine, MaterialHandle material) {
     const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);
@@ -1116,7 +1204,7 @@ template <class Decls, class Decl, class Read>
     static const Shape& shape = Shape::literal({"decl", "value"});
     for (const auto& declared : meta->uniform_decls)
         map_set(slots, Value(declared.name),
-                make_object(shape, {detail::shader_typed_decl(declared),
+                make_object(shape, {detail::shader_uniform_decl(engine, material, declared),
                                     typed_value(shader_slot_uniform_value(
                                         engine, material, declared.name, declared.type,
                                         detail::shader_uniform_lanes(declared.type)))}));

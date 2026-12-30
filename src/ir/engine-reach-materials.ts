@@ -40,7 +40,7 @@ import {
     effectWrapperRecord,
 } from "../compiler/intrinsics/effect.js";
 import {
-    checkTaskTextureSlot,
+    checkRenderTextureSlot,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import {
@@ -275,7 +275,6 @@ export interface RuntimeShaderDefault {
     /** When set, `index` names a spread element whose runtime list holds the uniform at `spreadIndex`. */
     readonly spreadIndex?: number;
     readonly name: string;
-    readonly components: number;
     readonly lifted: boolean;
 }
 
@@ -471,7 +470,6 @@ export function sceneShaderMaterial(
                     ? { spreadIndex: runtimeLocation.spreadIndex }
                     : {}),
                 name,
-                components,
                 lifted: liftedEntries.has(index),
             });
         else if (defaultValue !== undefined) {
@@ -485,7 +483,13 @@ export function sceneShaderMaterial(
                 fail(
                     `Shader uniform default '${name}' is ${components} number(s) generation knows here.`,
                 );
-            uniformDefaults.push({ name, values });
+            uniformDefaults.push({
+                name,
+                values,
+                ...(components === 1 && Array.isArray(defaultValue)
+                    ? { form: "list" as const }
+                    : {}),
+            });
         }
         return signature;
     });
@@ -2478,8 +2482,8 @@ export function ssaoGeometryInput(
 }
 
 /**
- * A render-texture slot's value (`describe`): a render target, or a texture
- * a task publishes that the slot takes (`checkTaskTextureSlot`).
+ * A render-texture slot's value (`describe`): a render target or a texture
+ * a task publishes, of those the slot takes (`checkRenderTextureSlot`).
  */
 export function renderTextureSlot(
     state: ReachState,
@@ -2498,10 +2502,12 @@ export function renderTextureSlot(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
         );
-    if (texture)
-        checkTaskTextureSlot(texture.facts, describe, slot, (message) =>
-            refuse(value.node, message),
-        );
+    checkRenderTextureSlot(
+        texture?.facts ?? { renderTextureSource: "render-target" },
+        describe,
+        slot,
+        (message) => refuse(value.node, message),
+    );
 }
 
 /** A slot taking a render target (`describe`): a texture a task publishes is none. */

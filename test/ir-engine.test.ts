@@ -15471,17 +15471,16 @@ main().catch(console.error);
 `,
         { fileName: "runtime-uniform-default.ts" },
     );
-    // The row's tint, read as numbers, zero where it has none.
-    assert.match(
-        cpp,
-        /i < t\d+\.size\(\) \? t\d+\[i\] : 0\.0\); return out; \}\(bbl::ir::read_document<bbl::js::Array<double>>\(/,
-    );
-    assert.ok(
-        cpp.includes(
-            'bbl::set_shader_uniform(l0_engine, material, std::string("uGain")',
-        ) || cpp.includes('"uGain"'),
-        cpp,
-    );
+    for (const [uniform, field] of [
+        ["uTint", "tint"],
+        ["uGain", "gain"],
+    ] as const)
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::ir::initialize_shader_uniform\\(l\\d+_engine, material, "${uniform}", [^;]*read_property\\("${field}"\\)`,
+            ),
+        );
 });
 
 test("splits a shader material's creation over the outcomes its sources depend on", () => {
@@ -16302,6 +16301,40 @@ test("refuses a geometry task's texture it was not asked for and its depth sampl
     assert.match(
         cpp,
         /bbl::ir::box_engine\(bbl::geometry_task_depth_texture\(/,
+    );
+});
+
+test("a slot naming the textures it takes compares a render target with them as it does a task's texture", () => {
+    const program = (depth: string) =>
+        geometryTaskProgram()
+            .replace("createBox,", "createBox, createSsaoTask,")
+            .replace(
+                "const geometry =",
+                'const shared = createRenderTarget({ lbl: "shared", dFormat: "depth32float", samples: 1, size: { width: 256, height: 256 } });\n    const geometry =',
+            )
+            .replace(
+                "addTask(scene, coc);",
+                `addTask(scene, coc);\n    addTask(scene, createSsaoTask({ depthTexture: ${depth}, camera, radius: 0.6 }, engine, scene));`,
+            );
+    const compile = (source: string) =>
+        compileIrSource(source, { fileName: "slot-sources.ts" });
+    assert.match(
+        compile(program("geometry.geometryDepthTexture")).cpp,
+        /create_ssao_task_0\(/,
+    );
+    assert.throws(
+        () => compile(program("shared")),
+        /createSsaoTask depthTexture accepts geometry-depth textures, received a render-target one\./,
+    );
+    // A render task's depth is either.
+    assert.match(
+        compile(
+            program("geometry.geometryDepthTexture").replace(
+                "depth: geometry.geometryDepthTexture,",
+                "depth: shared,",
+            ),
+        ).cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*\w+_shared/,
     );
 });
 
@@ -20011,8 +20044,10 @@ void main();
 `,
         { fileName: "spread-uniform-defaults-and-effect-name.ts" },
     );
-    assert.match(cpp, /bbl::ir::tuple_numbers\(/);
-    assert.match(cpp, /uOrigin/);
+    assert.match(
+        cpp,
+        /bbl::ir::initialize_shader_uniform\([^;]*, material, "uOrigin", /,
+    );
 });
 
 test("supports createShaderMaterial custom blend, composition bundles with callbacks, and call-site-paired multi-option helpers", () => {

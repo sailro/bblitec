@@ -782,7 +782,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:shader-uniform-creation-lanes": {
         provenance:
             "src/material/shader/shader-material.ts#createShaderMaterial " +
-            "(uniformDecls copies each declaration's defaultValue)",
+            "(a declaration's run-time defaultValue)",
         consumers: GENERATOR,
     },
     "material:shader-slot-maps": {
