@@ -306,6 +306,11 @@ export function holdsNull(kind: Held): boolean {
     return handle !== undefined && handleHoldsNull(handle);
 }
 
+/** Whether a value is never null or undefined: held as one that holds neither, read from no slot that may be empty. */
+export function alwaysPresent(spelled: Spelled): boolean {
+    return neverNullish(spelled.held) && spelled.emptySlot === undefined;
+}
+
 /** A C++ identifier fragment of a source name. */
 export function identifier(name: string): string {
     return sanitizeCppIdentifier(name) || "anonymous";
@@ -349,6 +354,8 @@ export interface Spelled {
     readonly nothing?: true;
     /** Whether `cpp` is a literal `null` or `undefined` constant (or empty optional standing for one). */
     readonly absent?: "null" | "undefined";
+    /** What the empty handle `cpp` may be stands for, where `held` holds no absence (`IrStorage.emptySlot`). */
+    readonly emptySlot?: "null" | "undefined";
     /**
      * A proven recursive fill's loop over `entities` (`mesh-walk-fill`): given
      * the target dynamic list's C++, returns the statement pushing the
@@ -388,13 +395,14 @@ export interface Spelled {
 /** A spelled value where a variable or an operation of its own, `cpp`, took it: what its first spelling told of it is gone. */
 export function rebound(spelled: Spelled, cpp: string): Spelled {
     if (cpp === spelled.cpp) return spelled;
-    const { held, absent, nothing, promise } = spelled;
+    const { held, absent, nothing, promise, emptySlot } = spelled;
     return {
         cpp,
         held,
         ...(absent ? { absent } : {}),
         ...(nothing ? { nothing } : {}),
         ...(promise ? { promise } : {}),
+        ...(emptySlot ? { emptySlot } : {}),
     };
 }
 

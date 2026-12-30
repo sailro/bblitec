@@ -1070,6 +1070,12 @@ export interface IrStorage {
     givesField(value: IrExpression, name: string): boolean;
     /** Whether an expression's type names the field `name` of the objects it holds, or says nothing of their fields. */
     namesField(value: IrExpression, name: string): boolean;
+    /**
+     * What an engine object's slot `value` reads holds where empty and the
+     * read's type, narrowed by an earlier store or test, leaves out
+     * (`scene.camera` past a store and a `removeFromScene`).
+     */
+    emptySlot(value: IrExpression): "null" | "undefined" | undefined;
     /** Whether no object the program makes is ever in field `name` of the literals and instances `value` holds. */
     holdsNoObject(value: IrStored, name: string): boolean;
     /** Whether `value`, whose type names only objects, is given none anywhere: null or undefined where it is read. */

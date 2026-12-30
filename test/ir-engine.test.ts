@@ -3935,6 +3935,53 @@ ${store}`,
     );
 });
 
+test("a slot of an engine object is tested where its type, narrowed by a store, names it present", () => {
+    const tested = (statements: string, test: string) =>
+        compileIrSource(
+            engineProgram(
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0], 1);
+    ${statements}
+    const answer = ${test};
+    console.log(answer === undefined ? "none" : String(answer));`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "createDirectionalLight",
+                        "createPcfDirectionalShadowGenerator",
+                        "removeFromScene",
+                    ],
+                },
+            ),
+            { fileName: "engine-slot.ts" },
+        ).cpp;
+    const removed =
+        "scene.camera = camera; removeFromScene(scene, scene.camera);";
+    for (const [statements, test, slot] of [
+        [removed, "scene.camera === null", "camera"],
+        [removed, "scene.camera !== null", "camera"],
+        [removed, "scene.camera == null", "camera"],
+        [removed, "scene.camera?.alpha", "t\\d+"],
+        [removed, "(scene.camera ?? camera).alpha", "t\\d+"],
+        [`${removed} const gone = scene.camera;`, "gone === null", "gone"],
+        [
+            "addToScene(scene, light); light.shadowGenerator = createPcfDirectionalShadowGenerator(engine, light);",
+            "light.shadowGenerator == null",
+            "shadow_generator",
+        ],
+    ] as const)
+        assert.match(
+            tested(statements, test),
+            new RegExp(`truthy_engine\\([^;]*${slot}\\)`),
+            test,
+        );
+    assert.doesNotMatch(
+        tested(removed, "scene.camera === undefined"),
+        /truthy_engine/,
+    );
+});
+
 test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
     const source = (push: string) =>
         engineProgram(
