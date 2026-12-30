@@ -501,10 +501,13 @@ namespace detail {
 }
 } // namespace detail
 
-/** An array's elements, and whether `Object.freeze` froze it. */
+/** Who may write an array: anyone, no one once `Object.freeze` froze it, or the operations of the scene it is a list of. */
+enum class ArrayWrites : std::uint8_t { open, frozen, scene_meshes, scene_lights };
+
+/** An array's elements, and who may write it. */
 struct ArrayElements : js::TwinnedMembers<Value> {
     using js::TwinnedMembers<Value>::TwinnedMembers;
-    bool frozen = false;
+    ArrayWrites writes = ArrayWrites::open;
 };
 } // namespace bbl::ir
 
@@ -4585,9 +4588,16 @@ inline void failed_write(Strictness strictness, const std::string& message) {
         throw js::NamedError("TypeError", message);
 }
 
-/** Whether `Object.freeze` froze the array. */
+/** Whether an array about to be written is one `Object.freeze` froze; a TypeError for a scene's list, whose operations alone write it. */
 [[nodiscard]] inline bool frozen(const Array<Value>& values) {
-    return values.retained_storage()->frozen;
+    const ArrayWrites writes = values.retained_storage()->writes;
+    if (writes > ArrayWrites::frozen) [[unlikely]]
+        throw js::NamedError(
+            "TypeError",
+            std::string("Cannot write ") +
+                (writes == ArrayWrites::scene_meshes ? "scene.meshes" : "scene.lights") +
+                ": addToScene and removeFromScene alone change it");
+    return writes == ArrayWrites::frozen;
 }
 } // namespace detail
 
@@ -12052,7 +12062,8 @@ inline Value object_freeze(const Value value) {
                 throw js::NamedError("TypeError", "Cannot freeze array buffer views with elements");
         target.freeze();
     } else if (const auto* values = value.get_if<Array<Value>>()) {
-        values->retained_storage()->frozen = true;
+        if (!detail::frozen(*values))
+            values->retained_storage()->writes = ArrayWrites::frozen;
         const Value own = detail::array_properties(*values);
         if (own.is<ObjectRef>())
             static_cast<void>(object_freeze(own));
@@ -12067,7 +12078,7 @@ inline Value object_freeze(const Value value) {
     if (const auto* reference = value.get_if<ObjectRef>())
         return (*reference)->frozen();
     if (const auto* values = value.get_if<Array<Value>>())
-        return detail::frozen(*values);
+        return values->retained_storage()->writes == ArrayWrites::frozen;
     if (const auto* function = value.get_if<Function>()) {
         const Value own = detail::function_properties(*function);
         const auto* properties = own.get_if<ObjectRef>();

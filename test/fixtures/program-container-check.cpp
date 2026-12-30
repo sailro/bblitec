@@ -35,8 +35,12 @@ LightHandle create_hemispheric_light(Engine& engine, Vec3d, double) {
     return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
 }
 
-CameraHandle create_arc_rotate_camera(Engine& engine, double, double, double, Vec3d) {
-    engine.cameras.emplace_back();
+CameraHandle create_arc_rotate_camera(Engine& engine, double alpha, double beta, double radius,
+                                      Vec3d) {
+    CameraRecord& camera = engine.cameras.emplace_back();
+    camera.alpha = alpha;
+    camera.beta = beta;
+    camera.radius = radius;
     return CameraHandle{static_cast<std::uint32_t>(engine.cameras.size() - 1)};
 }
 
@@ -78,11 +82,15 @@ void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
     add_to_scene(scene, std::get<MeshHandle>(node));
 }
 
-void remove_from_scene(Scene& scene, MeshHandle mesh) { std::erase(scene.meshes, mesh); }
+void remove_from_scene(Scene& scene, MeshHandle mesh) {
+    if (const auto found = std::ranges::find(scene.meshes, mesh); found != scene.meshes.end())
+        scene.meshes.erase(found);
+}
 
 void remove_from_scene(Scene& scene, LightHandle light) {
     std::cout << "-light\n";
-    std::erase(scene.lights, light);
+    if (const auto found = std::ranges::find(scene.lights, light); found != scene.lights.end())
+        scene.lights.erase(found);
 }
 
 std::size_t SceneNodeChildrenView::size() const {
@@ -117,7 +125,7 @@ void start_engine(Engine& engine) {
         js::collect_cycles();
         std::cout << "ticks " << ticks << ", assets " << engine.assets.size() << '\n';
     }
-    const Color4& clear = watched->clear_color;
+    const Color4 clear = watched->clear_color;
     std::cout << "disposables " << watched->disposables.size() << '\n';
     std::cout << "clear " << clear.r << ' ' << clear.g << ' ' << clear.b << ' ' << clear.a << '\n';
 }

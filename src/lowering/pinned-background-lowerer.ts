@@ -77,9 +77,9 @@ const nativeScenePaths: ReadonlyMap<string, string> = new Map([
         "static_cast<double>(scene.environment.contrast)",
     ],
     ["scene.clearColor", "scene.clear_color"],
-    ["scene.clearColor.r", "static_cast<double>(scene.clear_color.r)"],
-    ["scene.clearColor.g", "static_cast<double>(scene.clear_color.g)"],
-    ["scene.clearColor.b", "static_cast<double>(scene.clear_color.b)"],
+    ["scene.clearColor.r", "scene.clear_color[0]"],
+    ["scene.clearColor.g", "scene.clear_color[1]"],
+    ["scene.clearColor.b", "scene.clear_color[2]"],
 ]);
 
 /** The two tuples every factory receives, by the root the arm draws at. */

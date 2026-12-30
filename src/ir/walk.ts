@@ -13,12 +13,14 @@ import {
 } from "./model.js";
 
 /**
- * Visits every expression (and, with `visitStatement`, every statement) of
- * an IR tree; a closure's body is its own function's.
+ * Visits every expression (and, with `visitStatement` and `visitBlock`,
+ * every statement and block) of an IR tree; a closure's body is its own
+ * function's.
  */
 export function walker(
     visit: (expression: IrExpression) => void,
     visitStatement?: (statement: IrStatement) => void,
+    visitBlock?: (block: IrBlock) => void,
 ): {
     readonly expression: (value: IrExpression) => void;
     readonly block: (value: IrBlock) => void;
@@ -230,6 +232,7 @@ export function walker(
         }
     };
     const block = (value: IrBlock): void => {
+        visitBlock?.(value);
         const statements = value.statements;
         for (let i = 0; i < statements.length; i++) statement(statements[i]!);
     };
@@ -241,8 +244,9 @@ export function walkFunction(
     fn: IrFunction,
     visit: (expression: IrExpression) => void,
     visitStatement?: (statement: IrStatement) => void,
+    visitBlock?: (block: IrBlock) => void,
 ): void {
-    const walk = walker(visit, visitStatement);
+    const walk = walker(visit, visitStatement, visitBlock);
     for (const parameter of fn.parameters)
         if (parameter.initializer) walk.expression(parameter.initializer);
     walk.block(fn.body);

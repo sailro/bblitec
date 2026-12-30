@@ -743,8 +743,6 @@ export class SceneLowerer {
                 );
             }
         }
-        const value = (input: number): string =>
-            this.context.floatLiteral(input);
         const meshDirtySource = this.meshDirtySource(
             options.lightChildren === true,
         );
@@ -922,7 +920,7 @@ std::uint32_t scene_material_families(const Scene& scene) {
 } // namespace
 
 ${lowerMeshMaterialSetter(this.context, options.meshOpacity === true)}
-${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetCloneSource(cloneSuffix, nodeHierarchy)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
+${this.sceneCreationSource(callbackDelta, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetCloneSource(cloneSuffix, nodeHierarchy)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
     require_scene_engine(scene);
 ${options.sceneTransmission ? this.rejectSharedTransmissionRetarget() : ""}    scene.transmission_enabled = true;
 }
@@ -1737,7 +1735,6 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
 
     private sceneCreationSource(
         callbackDelta: string,
-        value: (input: number) => string,
         clear: (name: string) => number,
         options: SceneCoreOptions,
     ): string {
@@ -1791,12 +1788,7 @@ ${options.pbrSceneHooks ? "    scene.state->source_material_publication = true;\
 #if BBLITE_HAS_UI
     scene.surface_canvas = engine.surface_canvas;
 #endif
-    scene.clear_color = Color4{
-        ${value(clear("r"))},
-        ${value(clear("g"))},
-        ${value(clear("b"))},
-        ${value(clear("a"))},
-    };
+    scene.clear_color = ClearColor{${["r", "g", "b", "a"].map((lane) => this.context.doubleLiteral(clear(lane))).join(", ")}};
     return scene;
 }
 

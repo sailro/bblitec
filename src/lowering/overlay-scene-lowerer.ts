@@ -642,7 +642,7 @@ Scene create_overlay_scene(const Scene& base_scene, OverlayTargets targets) {
             throw std::runtime_error("createOverlayScene requires a distinct single-sample resolve target matching its multisample color format.");
     }
     Scene scene = create_scene_context(engine);
-    scene.clear_color = Color4{0.0f, 0.0f, 0.0f, 0.0f};
+    scene.clear_color = ClearColor{0.0, 0.0, 0.0, 0.0};
     scene.state->default_render_task_samples = rt.samples;
     RenderTargetOptions depth{};
     depth.has_color = false;

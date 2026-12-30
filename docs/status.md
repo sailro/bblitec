@@ -412,6 +412,7 @@ Repository fixtures against pinned Babylon Lite.
 | two-shadows | <img src="images/scenes/regression-two-shadows.png" alt="Two scenes with shadows rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Shadows |
 | splat-scenes | <img src="images/scenes/regression-splat-scenes.png" alt="Gaussian clouds in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Gaussian Clouds in Layered Scenes |
 | offscreen-scene | <img src="images/scenes/regression-offscreen-scene.png" alt="Scene rendering only offscreen" width="160"> | pixel‑perfect | pixel‑perfect | Scene Rendering Only Offscreen |
+| container-removal | <img src="images/scenes/regression-container-removal.png" alt="Container removal rendering" width="160"> | pixel‑perfect | pixel‑perfect | Container Removal |
 | layered-environments | <img src="images/scenes/regression-layered-environments.png" alt="Environments in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environments in Layered Scenes |
 | layered-renderables | <img src="images/scenes/regression-layered-renderables.png" alt="Billboards, sprites and text in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Billboards, Sprites and Text in Layered Scenes |
 | mirrored-renderables | <img src="images/scenes/regression-mirrored-renderables.png" alt="Backgrounds, billboards and sprites in a mirroring task rendering" width="160"> | pixel‑perfect | pixel‑perfect | Backgrounds, Billboards and Sprites in a Mirroring Task |
