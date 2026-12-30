@@ -950,7 +950,7 @@ export interface IrNativeStruct {
         /** Whether nothing writes the field once its object is made. */
         readonly fixed?: true;
     }[];
-    /** A tuple's (its fields its indices): the length its literals share. */
+    /** A tuple's (its fields its indices): the length of its longest literal, a shorter one leaving the fields it lacks unset. */
     readonly length?: number;
     /**
      * Whether each object keeps its own keys in their order, where dynamic

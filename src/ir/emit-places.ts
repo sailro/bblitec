@@ -265,7 +265,7 @@ export function propertyRead(
         }
     }
     const struct = structOf(object.held);
-    // A tuple's length: the one its literals share.
+    // A tuple's length: one a use reads is the same for all its literals.
     const tupleLength =
         struct === undefined ? undefined : this.nativeStruct(struct).length;
     if (name === "length" && tupleLength !== undefined)

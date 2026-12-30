@@ -168,21 +168,19 @@ export function analyzeStorage(
         list.push(layout);
     }
 
-    // A tuple struct's length, its literals' own where they share one.
-    const tupleLengths = new Map<number, number>();
+    // The lengths of a tuple struct's literals, the shortest and the longest.
+    const tupleLengths = new Map<
+        number,
+        { readonly shortest: number; readonly longest: number }
+    >();
     for (const [root, layout] of natives.tuples) {
-        const sizes = new Set(
-            (arraySitesByGroup.get(root) ?? []).map((member) => {
-                const node = member.node;
-                return ts.isArrayLiteralExpression(node)
-                    ? node.elements.length
-                    : layout.fields.length;
-            }),
+        const sizes = (arraySitesByGroup.get(root) ?? [root]).map((each) =>
+            natives.tupleLengths.get(each)!,
         );
-        tupleLengths.set(
-            layout.id,
-            sizes.size === 1 ? [...sizes][0]! : layout.fields.length,
-        );
+        tupleLengths.set(layout.id, {
+            shortest: Math.min(...sizes),
+            longest: Math.max(...sizes),
+        });
     }
     /**
      * The absent value a struct or tuple group's field admits, across its
@@ -411,6 +409,7 @@ export function analyzeStorage(
         },
         nativeStructs: () =>
             [...natives.structFields].map(([root, slots]) => {
+                const lengths = tupleLengths.get(root.id);
                 const groupLayouts = layoutsByGroup.get(root) ?? [];
                 const literalOnly =
                     groupLayouts.length > 0 &&
@@ -419,18 +418,17 @@ export function analyzeStorage(
                     id: root.id,
                     absent: natives.absents.get(root) ?? "none",
                     ...(literalOnly ? { literalOnly: true as const } : {}),
-                    ...(natives.keyedRoots.has(root) &&
-                    !tupleLengths.has(root.id)
+                    ...(natives.keyedRoots.has(root) && !lengths
                         ? { keyed: true as const }
                         : {}),
                     ...(natives.frozenRoots.has(root)
                         ? { frozen: true as const }
                         : {}),
-                    ...(tupleLengths.has(root.id)
-                        ? { length: tupleLengths.get(root.id)! }
-                        : {}),
-                    fields: slots.map((slot) => {
-                        const unset = natives.lacked(groupLayouts, slot.name);
+                    ...(lengths ? { length: lengths.longest } : {}),
+                    fields: slots.map((slot, index) => {
+                        const unset = lengths
+                            ? index >= lengths.shortest
+                            : natives.lacked(groupLayouts, slot.name);
                         return {
                             name: slot.name,
                             ...(unset ? { unset: true as const } : {}),

@@ -161,6 +161,8 @@ export interface NativeGroups {
     readonly dynamic: ReadonlyMap<Allocation, string>;
     /** Each tuple group's struct, one field per index (`tupleOf`). */
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+    /** The length of each array literal of no spread. */
+    readonly tupleLengths: ReadonlyMap<ArraySite, number>;
     /** Closed-set polymorphic method dispatch targets per call site. */
     readonly closedMethodCalls: ReadonlyMap<
         IrExpression,
