@@ -12,6 +12,7 @@
  * is held so only where the program asks whether it is undefined.
  */
 import ts from "typescript";
+import { unionMembers } from "../compiler/type-facts.js";
 import {
     assertedPresent,
     isNullishConstant,
@@ -22,6 +23,7 @@ import {
     type IrProgram,
 } from "./model.js";
 import { boundedStores } from "./bounded-stores.js";
+import { accessorNames, runsOnlyItself } from "./effects.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import {
     constantIndex,
@@ -101,6 +103,64 @@ function leftBy(
                   (value.kind === "property" && value.name === "length");
     }).expression(index);
     return counted ? HOLE << UNLIKELY : HOLE;
+}
+
+/** Whether a value of `type`, no union, may be a function. */
+function mayBeCalled(type: ts.Type): boolean {
+    return (
+        (type.flags &
+            (ts.TypeFlags.Any |
+                ts.TypeFlags.Unknown |
+                ts.TypeFlags.Instantiable)) !==
+            0 || type.getCallSignatures().length > 0
+    );
+}
+
+/** The methods of a function that call it on their first argument, or make one that does. */
+const CALLS_ON: ReadonlySet<string> = new Set(["call", "apply", "bind"]);
+/** The library calls that call their callback on the argument after it. */
+const CALLS_BACK_ON =
+    /^(?:\w+\.prototype\.(?:forEach|map|flatMap|filter|some|every|find|findIndex|findLast|findLastIndex)|\w+\.from)$/;
+
+/** The function a call calls on a `this` it is given: `f` of `f.call(self)`, and of `xs.map(f, self)`. */
+function calledOnGiven(
+    value: IrExpression & { readonly kind: "call" },
+): IrExpression | undefined {
+    const { callee } = value;
+    switch (callee.kind) {
+        case "method":
+            return CALLS_ON.has(callee.name) ? callee.receiver : undefined;
+        case "keyed-method":
+            return unionMembers(callee.receiver.type).some(mayBeCalled)
+                ? callee.receiver
+                : undefined;
+        case "intrinsic": {
+            const { name, receiver } = callee;
+            if (receiver && CALLS_ON.has(name.slice(name.lastIndexOf(".") + 1)))
+                return receiver;
+            if (!CALLS_BACK_ON.test(name)) return undefined;
+            const at = name.endsWith(".from") ? 1 : 0;
+            const given = value.arguments;
+            const spread = given.find((each) => each.spread);
+            return spread
+                ? spread.value
+                : given.length > at + 1
+                  ? given[at]!.value
+                  : undefined;
+        }
+        default:
+            return undefined;
+    }
+}
+
+/** The arrays `place` holds, where all it may hold is known and made in the program. */
+export function followedArrays(
+    place: FlowNode | undefined,
+): readonly ArraySite[] | undefined {
+    if (!place || place.unknown !== undefined || place.foreign || place.keyed)
+        return undefined;
+    const arrays = place.values.filter(isArraySite);
+    return arrays.length > 0 ? arrays : undefined;
 }
 
 /** The operands of a test of truth `value` is. */
@@ -239,41 +299,72 @@ export function emptySlots(
     const stored = new Set<ArraySite>();
     /** The arrays something may take slots from. */
     const shortened = new Set<ArraySite>();
-    /** The arrays written in ways the analysis does not follow, or made of values it does not. */
+    /** The arrays written in ways the analysis does not follow. */
     const unproved = new Set<ArraySite>();
     const arraysOf = (value: IrExpression): readonly ArraySite[] =>
         nodes.get(value)?.values.filter(isArraySite) ?? [];
+    /** What is done to the array may leave any of its slots empty. */
+    const unfollowed = (array: IrExpression): void => {
+        for (const each of arraysOf(array)) {
+            unproved.add(each);
+            give(each.element, HOLE << UNLIKELY);
+        }
+    };
     /** The element stores, which leave slots empty by what may shorten their array. */
     const stores: (readonly [IrExpression, readonly ArraySite[]])[] = [];
+    /** Whether `value` reads a method that removes slots, by its name or by one the run time chooses, of what may be an array. */
+    const readsRemoval = (value: IrExpression): boolean => {
+        if (value.kind !== "property" && value.kind !== "element") return false;
+        const named =
+            value.kind === "property"
+                ? REMOVALS.has(`Array.prototype.${value.name}`)
+                : !(value.index.type.flags & ts.TypeFlags.NumberLike);
+        const place = nodes.get(value.object);
+        return (
+            named &&
+            unionMembers(value.type).some(mayBeCalled) &&
+            !(
+                place &&
+                !place.unknown &&
+                !place.foreign &&
+                place.values.length > 0 &&
+                place.values.every(isLayout)
+            )
+        );
+    };
     const functionsOf = (value: IrExpression): readonly IrFunction[] =>
         nodes.get(value)?.values.filter(isFunction) ?? [];
-    const removals = new Map<IrFunction, number>();
-    /** The slots a call of `fn` may take from the array a search runs over. */
-    const removedBy = (fn: IrFunction): number => {
-        const known = removals.get(fn);
-        if (known !== undefined) return known;
-        removals.set(fn, 0);
-        let removed = 0;
-        walkFunction(fn, (value) => {
-            if (value.kind === "assign") {
-                const { target } = value;
-                if (target.kind === "property" && target.name === "length")
-                    removed |= HOLE;
-            } else if (value.kind === "call") {
-                const { callee } = value;
-                if (callee.kind === "function")
-                    removed |= removedBy(callee.function);
-                else if (callee.kind === "value")
-                    for (const each of functionsOf(callee.value))
-                        removed |= removedBy(each);
-                else if (callee.kind !== "intrinsic")
-                    removed |= HOLE << UNLIKELY;
-                else if (REMOVALS.has(callee.name)) removed |= HOLE;
-            }
+    /** The places a method that removes slots is read into, as a value (`const { pop } = xs`). */
+    const removals: FlowNode[] = [];
+    /** What the program calls with a `this` of its choice. */
+    const calledOn: IrExpression[] = [];
+    /**
+     * Whether a call that chooses its `this` may be given a method that
+     * removes slots, which any array may then be given to: only calls whose
+     * function is known to be the program's are not.
+     */
+    const removalRun = (): boolean => {
+        const holding = new Set(removals);
+        for (const place of holding)
+            for (const into of place.targets ?? []) holding.add(into);
+        return calledOn.some((called) => {
+            const place = nodes.get(called);
+            return (
+                !place ||
+                holding.has(place) ||
+                place.unknown !== undefined ||
+                place.foreign === true ||
+                place.values.length === 0 ||
+                !place.values.every(isFunction)
+            );
         });
-        removals.set(fn, removed);
-        return removed;
     };
+    let anyShortened = false;
+    /** Whether something in the program may take slots from an array of `site`. */
+    const mayShorten = (site: ArraySite): boolean =>
+        anyShortened || shortened.has(site) || unproved.has(site);
+    /** The searches: the callback, the local it takes the element by, and the array. */
+    const searches: (readonly [IrFunction, IrLocal, IrExpression])[] = [];
     const localOf = new Map<FlowNode, IrLocal>();
     for (const fn of program.functions)
         for (const local of [
@@ -289,7 +380,15 @@ export function emptySlots(
     const take = (local: IrLocal, empty: number): void => {
         given.set(local, (given.get(local) ?? 0) | empty);
     };
-    const takes = (local: IrLocal, empty: number): void => {
+    /** `local` is given the elements of `array`, and of its slots those `empty` says. */
+    const takes = (
+        local: IrLocal,
+        empty: number,
+        array: IrExpression | undefined,
+    ): void => {
+        // An array that is not followed may have any.
+        if (!array || !followedArrays(nodes.get(array)))
+            take(local, empty << UNLIKELY);
         const place = nodes.get(local);
         if (!place) return;
         const every = (taking.get(place)?.[1] ?? 0) | empty;
@@ -335,20 +434,23 @@ export function emptySlots(
                         give(each.element, HOLE);
                     return;
                 }
+                if (readsRemoval(value)) {
+                    const place = nodes.get(value);
+                    if (place) removals.push(place);
+                }
                 if (value.kind !== "call") return;
+                const called = calledOnGiven(value);
+                if (called) calledOn.push(called);
                 if (value.callee.kind !== "intrinsic") {
                     if ("receiver" in value.callee && value.callee.receiver)
-                        for (const each of arraysOf(value.callee.receiver))
-                            unproved.add(each);
+                        unfollowed(value.callee.receiver);
                     return;
                 }
                 const { name, receiver } = value.callee;
                 if (REMOVALS.has(name) && receiver)
                     arraysOf(receiver).forEach((each) => shortened.add(each));
                 if (PROPERTY_WRITES.test(name) && value.arguments[0])
-                    arraysOf(value.arguments[0].value).forEach((each) =>
-                        unproved.add(each),
-                    );
+                    unfollowed(value.arguments[0].value);
                 // `Array.from` of an object of a length alone.
                 if (name === "Array.from" && value.arguments.length === 1) {
                     const from = value.arguments[0]!.value;
@@ -356,7 +458,9 @@ export function emptySlots(
                         !(from.type.flags & ts.TypeFlags.StringLike) &&
                         !nodes.get(from)?.values.some((each) => !isLayout(each))
                     )
-                        arraysOf(value).forEach((each) => unproved.add(each));
+                        arraysOf(value).forEach((each) =>
+                            give(each.element, UNDEFINED),
+                        );
                 }
                 const role = ELEMENT_CALLBACK_ROLES.get(name);
                 const callback = value.arguments[0]?.value;
@@ -368,21 +472,36 @@ export function emptySlots(
                         each.parameters[role.returns === "accumulator" ? 1 : 0]
                             ?.local;
                     if (!local) continue;
-                    const searches = SEARCHES.has(name);
-                    takes(local, searches ? LIKELY_SLOTS : UNDEFINED);
-                    if (searches) take(local, removedBy(each));
+                    const search = SEARCHES.has(name);
+                    takes(local, search ? LIKELY_SLOTS : UNDEFINED, receiver);
+                    if (search && receiver)
+                        searches.push([each, local, receiver]);
                 }
             },
             (statement) => {
                 if (statement.kind === "for-of" && !statement.skipsHoles)
-                    takes(statement.local, LIKELY_SLOTS);
+                    takes(statement.local, LIKELY_SLOTS, statement.iterable);
             },
         );
+    anyShortened = removalRun();
     const bounded = boundedStores(program);
     for (const [index, arrays] of stores)
         for (const each of arrays)
-            if (!bounded.has(index) || shortened.has(each))
-                give(each.element, leftBy(index, each, shortened.has(each)));
+            if (!bounded.has(index) || mayShorten(each))
+                give(each.element, leftBy(index, each, mayShorten(each)));
+    /** The callbacks of a search that may take slots from the array it runs over. */
+    const shortening = new Set<IrFunction>();
+    const accessors = accessorNames(program);
+    for (const [callback, local, array] of searches) {
+        const arrays = arraysOf(array);
+        if (
+            (arrays.length > 0 && !arrays.some(mayShorten)) ||
+            runsOnlyItself(callback, accessors)
+        )
+            continue;
+        shortening.add(callback);
+        take(local, HOLE);
+    }
     for (const site of siteOf.values())
         // An array made of holes that is stored in is most likely filled.
         if (keepsHoles(site))
@@ -458,12 +577,8 @@ export function emptySlots(
         locals,
         unasserted: new Set([...asserted].filter(givesUndefined)),
         dense: new Set(
-            [...siteOf.values()].filter(
-                (site) => !slots.get(site.element) && !unproved.has(site),
-            ),
+            [...siteOf.values()].filter((site) => !slots.get(site.element)),
         ),
-        shortening: new Set(
-            [...removals].filter(([, removed]) => removed).map(([fn]) => fn),
-        ),
+        shortening,
     };
 }

@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { CompileError } from "../src/compiler/compile-error.js";
+import { createCompilerProgram } from "../src/compiler/program.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import {
     entriesOf,
@@ -19,6 +20,11 @@ import {
     heldOptional,
     optionalOf,
 } from "../src/ir/intrinsics.js";
+import { lowerProgram } from "../src/ir/frontend.js";
+import type { IrExpression } from "../src/ir/model.js";
+import { analyzeStorage } from "../src/ir/storage.js";
+import { walkFunction } from "../src/ir/walk.js";
+import { holeTraps } from "./array-hole-traps.js";
 import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
@@ -6686,6 +6692,99 @@ const n = 3; const more = new Array<number>(n).fill(0); for (let i = 0; i < n; i
         ),
         tests,
     );
+});
+
+/** Whether the array whose `map` the program ends with is proved to have no empty slot. */
+function provedFull(source: string): boolean {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("hole-trap.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    let mapped: IrExpression | undefined;
+    walkFunction(ir.entry, (value) => {
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Array.prototype.map"
+        )
+            mapped = value.callee.receiver;
+    });
+    assert.ok(mapped);
+    return analyzeStorage(ir, checker).dense(mapped);
+}
+
+/** The traps the compiler refuses, by what it says. */
+const REFUSED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
+    ["static getter", /static class accessor/],
+    ["getter run by Object.values", /Object\.values of a value/],
+    ["const, popped through call", /Array\.prototype read as a value/],
+    ["const, popped through Reflect.apply", /Reflect\.apply/],
+    ["const, spliced through apply", /Array\.prototype read as a value/],
+    ["const, length by Reflect.set", /Reflect\.set/],
+    ["deleted by Reflect", /Reflect\.deleteProperty/],
+    ["holes copied within", /copyWithin/],
+    ["holes of a split's kind", /Array\.of/],
+    ["const, popped by an unknown found a function", /'pop' is not spelled/],
+    ["const, popped by a callback given its this", /forEach takes 1 argument/],
+]);
+const ROW = "interface Row { id: number }";
+
+test("no array Node leaves a hole in is proved to have none", async () => {
+    const wrong: string[] = [];
+    for (const [name, trap] of holeTraps) {
+        if (REFUSED_HOLE_TRAPS.has(name)) continue;
+        const { stdout, uncaught } = await nodeSettled(
+            `(async () => {\n${trap}\nlet holes = 0;\nfor (let at = 0; at < rows.length; at++) if (!(at in rows)) holes++;\nconsole.log(holes);\n})();`,
+        );
+        assert.equal(uncaught, undefined, name);
+        assert.match(stdout, /^\d+\n$/, name);
+        if (
+            stdout !== "0\n" &&
+            provedFull(
+                `${ROW}\n${trap}\nrows.map((row) => row.id);\nexport {};`,
+            )
+        )
+            wrong.push(name);
+    }
+    assert.deepEqual(wrong, []);
+});
+
+test("a search gives its callback undefined for the slots it removes, whatever removes them, as Node does", (t) => {
+    const searches = [
+        "names.length--;",
+        "names.splice(1);",
+        "[1].forEach(() => { names.splice(1); });",
+        "new Cut();",
+        "cuts(1);",
+        "less(1);",
+        "seen += cutter.size;",
+        "seen += `${text}`.length;",
+        "for (const each of cutting()) seen += each;",
+        "taken();",
+    ];
+    const source = `let names: string[] = [];
+let seen = 0;
+class Cut { constructor() { names.splice(1); } }
+class Text { toString(): string { names.splice(1); return "cut"; } }
+const text = new Text();
+const cutter = { get size(): number { names.splice(1); return 1; } };
+function* cutting(): Generator<number> { names.splice(1); yield 1; }
+const cuts = (deep: number): void => { if (deep > 0) less(deep - 1); names.splice(1); };
+const less = (deep: number): void => { if (deep > 0) cuts(deep - 1); };
+${searches
+    .map(
+        (cut, at) => `names = ["a", "b", "c"];
+${cut === "taken();" ? "const taken = names.pop.bind(names);" : ""}
+names.find((name) => { console.log(${at}, name); ${cut} return false; });
+names = ["a", "b", "c"];
+${cut === "taken();" ? "" : `console.log(names.findIndex((name) => { ${cut} return name === undefined; }));`}`,
+    )
+    .join("\n")}
+const counts = [1, 2, 3];
+console.log(counts.findIndex((count) => { counts.pop(); counts.pop(); return !(count > 0); }), seen);`;
+    const { cpp } = compileIrSource(source, { fileName: "cut-searches.ts" });
+    return expectNodeOutput(t, "cut-searches", cpp, source);
 });
 
 test("a loop over an array gives the holes a store left as undefined, as Node does", (t) => {

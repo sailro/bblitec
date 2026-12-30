@@ -294,6 +294,82 @@ export function readsNoState(expression: IrExpression): boolean {
     return result;
 }
 
+/** The lookups of a collection, which compare what it holds and run nothing. */
+const LOOKUPS: ReadonlySet<string> = new Set([
+    "Array.prototype.includes",
+    "Array.prototype.indexOf",
+    "Map.prototype.get",
+    "Map.prototype.has",
+    "Set.prototype.has",
+]);
+
+/** Whether an expression, its operands aside, is one known to run no function: none of the program's, and none that changes what the program holds. */
+function runsNothing(
+    value: IrExpression,
+    accessors: ReadonlySet<string>,
+): boolean {
+    if (OPERATOR_KINDS.has(value.kind))
+        return (
+            !readsObject(value) &&
+            !(value.kind === "binary" && value.operator === "instanceof")
+        );
+    switch (value.kind) {
+        case "local":
+        case "this":
+        case "optional-chain":
+            return true;
+        case "property":
+            return !accessors.has(value.name);
+        case "private":
+            return value.name.member.kind === "field";
+        case "element":
+            return (
+                primitiveValue(value.index) &&
+                (accessors.size === 0 ||
+                    (value.index.type.flags & ts.TypeFlags.NumberLike) !== 0)
+            );
+        case "call":
+            return (
+                pureStringCall(value) ||
+                pureNumberCall(value) ||
+                (value.callee.kind === "intrinsic" &&
+                    LOOKUPS.has(value.callee.name))
+            );
+        default:
+            return false;
+    }
+}
+
+/**
+ * Whether a call of `fn` runs no code but its own and that of the functions
+ * it names, all made of what is known to run none (`runsNothing`): what is
+ * not known to counts as code that may do anything.
+ */
+export function runsOnlyItself(
+    fn: IrFunction,
+    accessors: ReadonlySet<string>,
+): boolean {
+    const functions = new Set([fn]);
+    let only = true;
+    for (const each of functions) {
+        only &&= !each.async && !each.generator;
+        if (!only) return false;
+        walkFunction(
+            each,
+            (value) => {
+                if (value.kind === "call" && value.callee.kind === "function")
+                    functions.add(value.callee.function);
+                else only &&= runsNothing(value, accessors);
+            },
+            (statement) => {
+                only &&=
+                    statement.kind !== "for-of" && statement.kind !== "for-in";
+            },
+        );
+    }
+    return only;
+}
+
 /**
  * Which property/element reads may run a getter: `false` (none), `true` (any),
  * or the exact set of accessor property names defined in the program (`accessorNames`).
