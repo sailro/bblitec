@@ -2220,6 +2220,8 @@ export type Feature =
      * translation unit owns dialogs and selected-path file IO.
      */
     | "browser:file"
+    /** `showDirectoryPicker` and the handles of the picked folder's files and folders. */
+    | "browser:file-system"
     // Scene-created DOM lowered to the retained UI IR and rendered by RmlUi.
     | "ui:rml"
     // The bounded inline svg/path/rect grammar rendered by RmlUi's SVG plugin.

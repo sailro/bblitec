@@ -41,7 +41,10 @@ enum class CloneStorageTag : std::uint8_t {
     blob,
     bigint,
     array_with_properties,
+    /** A File stored before its modification time was. */
     file,
+    dated_file,
+    file_system_entry,
 };
 
 class CloneStorageOutput {
@@ -183,12 +186,19 @@ private:
                     out.tag(CloneStorageTag::date);
                     out.number(value.time);
                 } else if constexpr (std::is_same_v<Node, CloneBlob>) {
-                    out.tag(value.name ? CloneStorageTag::file : CloneStorageTag::blob);
-                    if (value.name)
-                        out.text(*value.name);
+                    out.tag(value.file ? CloneStorageTag::dated_file : CloneStorageTag::blob);
+                    if (value.file) {
+                        out.text(value.file->name);
+                        out.number(value.file->last_modified);
+                    }
                     out.text(value.type);
                     out.size(value.bytes.size());
                     out.bytes(value.bytes.data(), value.bytes.size());
+                } else if constexpr (std::is_same_v<Node, FileSystemEntry>) {
+                    out.tag(CloneStorageTag::file_system_entry);
+                    out.text(value.path);
+                    out.text(value.name);
+                    out.u8(value.directory);
                 } else {
                     static_assert(std::is_same_v<Node, CloneView>);
                     out.tag(CloneStorageTag::view);
@@ -271,14 +281,25 @@ private:
             node = CloneDate{in.number()};
             break;
         case CloneStorageTag::file:
+        case CloneStorageTag::dated_file:
         case CloneStorageTag::blob: {
             CloneBlob blob;
-            if (tag == CloneStorageTag::file)
-                blob.name = in.text();
+            if (tag != CloneStorageTag::blob)
+                blob.file = FileIdentity{in.text()};
+            if (tag == CloneStorageTag::dated_file)
+                blob.file->last_modified = in.number();
             blob.type = in.text();
             const auto stored = in.bytes(in.count(1));
             blob.bytes.assign(stored.begin(), stored.end());
             node = std::move(blob);
+            break;
+        }
+        case CloneStorageTag::file_system_entry: {
+            FileSystemEntry entry;
+            entry.path = in.text();
+            entry.name = in.text();
+            entry.directory = in.u8() != 0;
+            node = std::move(entry);
             break;
         }
         case CloneStorageTag::view: {

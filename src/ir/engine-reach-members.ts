@@ -181,6 +181,7 @@ import {
     objectField,
     passedArguments,
     deviceQueueCall,
+    namesDirectoryPicker,
     pixelsTextureUpload,
     possibleValues,
     programCallee,
@@ -2772,6 +2773,8 @@ export function reachMemberFeature(
         for (const feature of SHADER_MATERIAL_READS.get(value.name)?.features ??
             [])
             reachFeature(state, feature, value.node);
+    if (namesDirectoryPicker(value))
+        reachFeature(state, "browser:file-system", value.node);
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =

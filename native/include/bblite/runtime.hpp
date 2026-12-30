@@ -344,6 +344,7 @@ struct DroppedFiles {
     std::size_t count = 0;
     std::vector<std::uint8_t> bytes;
     std::string name;
+    double last_modified = 0;
 };
 
 /** A file drag over the window: dragenter, dragover, dragleave or drop. */
@@ -6008,9 +6009,10 @@ private:
 /** Exact bytes consented to at selection time; no pathname is retained. */
 struct BrowserFileRecord {
     BrowserFileRecord(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                      double selected_last_modified,
                       std::shared_ptr<BrowserFileStorage> selected_storage)
         : bytes(std::move(selected_bytes)), display_name(std::move(selected_display_name)),
-          storage(std::move(selected_storage)) {
+          last_modified(selected_last_modified), storage(std::move(selected_storage)) {
         if (!storage) {
             throw std::runtime_error("Native selected-file storage is unavailable.");
         }
@@ -6020,10 +6022,12 @@ struct BrowserFileRecord {
     BrowserFileRecord& operator=(const BrowserFileRecord&) = delete;
     ~BrowserFileRecord() { storage->release(bytes.size()); }
 
-    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name) {
+    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                 double selected_last_modified) {
         storage->resize(bytes.size(), selected_bytes.size());
         bytes.swap(selected_bytes);
         display_name.swap(selected_display_name);
+        last_modified = selected_last_modified;
         projection.reset();
     }
 
@@ -6033,6 +6037,7 @@ struct BrowserFileRecord {
 
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    double last_modified;
     /** The program's FileList of this selection (`project_once`). */
     mutable std::any projection;
 

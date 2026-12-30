@@ -1561,6 +1561,7 @@ inline std::shared_ptr<DomEventBatch> dom_drag_input(Engine& engine, const SDL_E
             auto snapshot = detail::selected_file_snapshot(std::filesystem::path(path));
             input.dropped_files.bytes = std::move(snapshot.bytes);
             input.dropped_files.name = std::move(snapshot.display_name);
+            input.dropped_files.last_modified = snapshot.last_modified;
         }
 #endif
         ++input.dropped_files.count;

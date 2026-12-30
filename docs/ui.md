@@ -49,7 +49,8 @@ ownership, events, and CSS translation; backends own uploads, layers, and premul
 - Anchors: object-URL `href` downloads; string `href` navigates like `location.assign`. Non-`_self`/`_parent`/`_top` `target` is inert; string `href` with `download` refuses.
 - Save dialogs publish accepted selections only. Single-file inputs only (`FileList[0]`).
 - Limits: 256 MiB live selection cap; drops count up to 4096 files and snapshot the first (64 MiB); `Blob` 64 MiB.
-- `File` exposes `name`, `size`, `text()` (UTF-8, BOM stripped). `FileReader` supports `readAsText` only (BOM-detected, else UTF-8). File System Access pickers are absent.
+- `File` exposes `name`, `size`, `lastModified`, `text()` (UTF-8, BOM stripped). `FileReader` supports `readAsText` only (BOM-detected, else UTF-8).
+- `showDirectoryPicker()` opens the system's folder dialog (absent on Android and iOS, `startIn` honoured). Its handles read, write, create, list, resolve and remove files and folders under the picked one, and survive `structuredClone` and IndexedDB; their permissions are always granted. `move()` and a writable's `getWriter()` refuse. `showOpenFilePicker` and `showSaveFilePicker` are absent.
 - iOS uses UIKit Files; other platforms use SDL dialogs. Window file dialogs run on the display thread; callbacks, selections, and object URLs stay in the application realm.
 
 ## Markup and SVG

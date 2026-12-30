@@ -32,9 +32,20 @@ void push_click(float x) {
 }
 } // namespace
 
-static void fixture_file_dialog(SDL_FileDialogType, SDL_DialogFileCallback callback, void* data,
-                                SDL_PropertiesID) {
+static void fixture_file_dialog(SDL_FileDialogType type, SDL_DialogFileCallback callback,
+                                void* data, SDL_PropertiesID properties) {
     assert(std::this_thread::get_id() == display_thread);
+    if (type == SDL_FILEDIALOG_OPENFOLDER) {
+        // The folder dialog has no filter, and opens where the program asked.
+        assert(!SDL_HasProperty(properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER));
+        const auto start = file_path.parent_path().string();
+        assert(SDL_GetStringProperty(properties, SDL_PROP_FILE_DIALOG_LOCATION_STRING, "") ==
+               start);
+        const auto folder = start + "/";
+        const char* folders[] = {folder.c_str(), nullptr};
+        callback(data, folders, 0);
+        return;
+    }
     ++dialogs;
     if (dialogs == 3) {
         SDL_SetError("fixture dialog failure");
@@ -48,6 +59,7 @@ static void fixture_file_dialog(SDL_FileDialogType, SDL_DialogFileCallback callb
 #define SDL_ShowFileDialogWithProperties fixture_file_dialog
 #include "pal_file.cpp"
 #undef SDL_ShowFileDialogWithProperties
+#include "pal_file_system.cpp"
 
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
@@ -111,6 +123,11 @@ int main() {
             engine, DomEventTarget::node(button), "click", 1, [&realm](const PlatformMouseEvent&) {
                 assert(std::this_thread::get_id() != display_thread);
                 auto& owner = window_document_engine();
+                const auto folder =
+                    choose_directory(owner, FileSystemEntry{pal::detail::utf8_path_text(file_path),
+                                                            "selected.json"});
+                assert(folder && folder->directory && folder->name == "window-files" &&
+                       pal::detail::utf8_file_path(folder->path) == file_path.parent_path());
                 const js::Blob blob({js::BlobPart("{\"parts\":[]}")}, "application/json");
                 const auto url = js::create_object_url(owner, blob);
                 const auto anchor = ui_create_element(owner, "a");

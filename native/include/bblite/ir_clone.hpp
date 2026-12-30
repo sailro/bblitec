@@ -1,12 +1,16 @@
 #pragma once
 
 // One structured clone representation for local copies, messages and durable records.
+#include <bblite/features/has_file_system.hpp>
 #include <bblite/features/web_objects.hpp>
 #include <bblite/features/workers.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_structured_clone.hpp>
 #if BBLITE_WEB_OBJECTS
 #include <bblite/ir_web_streams.hpp>
+#endif
+#if BBLITE_HAS_FILE_SYSTEM
+#include <bblite/ir_file_system.hpp>
 #endif
 #if BBLITE_WORKERS
 #include <bblite/pal_canvas.hpp>
@@ -92,6 +96,14 @@ template <> struct CloneCodec<ir::Value> {
                     return clone_write(writer, view->view);
                 if (const auto* blob = host->get_if<Blob>())
                     return CloneCodec<Blob>::write(writer, *blob, &object);
+#if BBLITE_HAS_FILE_SYSTEM
+                if (const auto* entry = host->get_if<pal::FileSystemEntry>()) {
+                    const auto [id, fresh] = writer.remember(&object);
+                    if (fresh)
+                        writer.replace(id, *entry);
+                    return id;
+                }
+#endif
                 throw pal::DataCloneError("This platform object cannot be structured-cloned.");
             }
 #endif
@@ -205,6 +217,13 @@ template <> struct CloneCodec<ir::Value> {
 #endif
         if (const auto* known = reader.recalled<ir::Value>(id))
             return *known;
+#if BBLITE_HAS_FILE_SYSTEM
+        if (const auto* entry = std::get_if<pal::FileSystemEntry>(&node)) {
+            ir::Value value = ir::file_system_handle_value(*entry);
+            reader.remember(id, value);
+            return value;
+        }
+#endif
 #if BBLITE_WORKERS
         if (std::holds_alternative<pal::CloneTransfer>(node)) {
             auto resource = reader.take_transfer(id);
