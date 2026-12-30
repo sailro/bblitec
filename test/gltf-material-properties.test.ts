@@ -898,6 +898,16 @@ for (const [variant, context] of [
                 assert(mutable_array.undefined() && retained_array.size() == 4);
             }
             {
+                const auto storage = std::make_shared<bbl::js::NumberStorage>();
+                storage->push_back(1.0);
+                const GltfPbrValue numbers{storage};
+                numbers.set_at(0.0, GltfPbrValue{2.0});
+                numbers.set_at(3.0, GltfPbrValue{4.0});
+                assert(numbers.size() == 4 && numbers.at(0.0).number() == 2.0 && numbers.at(3.0).number() == 4.0);
+                assert(numbers.at(1.0).undefined() && numbers.at(2.0).undefined());
+                assert(numbers.elements()[1].undefined() && numbers.elements()[3].number() == 4.0);
+            }
+            {
                 const auto live = outstanding_allocations;
                 {
                     auto owner = GltfPbrValue::array({GltfPbrValue{1.0}});

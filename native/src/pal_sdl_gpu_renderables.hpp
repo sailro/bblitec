@@ -12,11 +12,9 @@
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 namespace bbl::pal {
@@ -122,15 +120,6 @@ update_pass_renderables(GpuState& state, Engine& engine, const SdlRenderablePass
     (void)pass;
     (void)update;
     (void)uploads;
-}
-
-/** The scene block a queued pass binds, from the uniforms its task retains. */
-inline upstream::SceneUniforms retained_scene_block(const PersistentSceneUniforms& uniforms) {
-    upstream::SceneUniforms block{};
-    if (uniforms.drawn.size() * sizeof(float) != sizeof(block))
-        throw std::runtime_error("Temporal scene uniforms do not match their pinned block layout.");
-    std::memcpy(&block, uniforms.drawn.data(), sizeof(block));
-    return block;
 }
 
 /**

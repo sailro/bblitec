@@ -149,15 +149,15 @@ static void grow_billboard_capacity(BillboardSystemRecord& system, double min_ca
 ${grow}
 }
 static void write_billboard_instance(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    double index, const BillboardSpriteProps& props, bool is_add) {
+    std::uint32_t index, const BillboardSpriteProps& props, bool is_add) {
     const auto previous = is_add ? std::span<const float>{}
         : std::span<const float>(system.instance_data)
-              .subspan(gpu_size(index) * system.instance_floats_per_sprite, system.instance_floats_per_sprite);
+              .subspan(static_cast<std::size_t>(index) * system.instance_floats_per_sprite, system.instance_floats_per_sprite);
     const auto* const prev = is_add ? nullptr : &previous;
 ${write}
 }
 static void set_billboard_instance_frame(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    double index, double frame) {
+    std::uint32_t index, double frame) {
 ${frame}
 }
 `;

@@ -434,6 +434,17 @@
       "variants": ["vcpkg", "trimmed"]
     },
     {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-debug-message-callback.patch",
+      "purpose": "The errors and warnings of the D3D12 debug layer reach SDL's log",
+      "upstream": {
+        "state": "merged",
+        "link": "https://github.com/libsdl-org/SDL/pull/16327",
+        "retire": "Drop at SDL 3.4.18, the first release that carries it."
+      },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
       "library": "sdl3-image",
       "file": "native/vcpkg-overlay-ports/sdl3-image/dependencies.diff",
       "purpose": "vcpkg's dependency discovery for SDL_image codecs",

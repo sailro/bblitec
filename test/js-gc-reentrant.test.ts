@@ -19,6 +19,11 @@ if (asan && !tools)
     );
 for (const [name, fixture, expected] of [
     [
+        "Arrays and number-keyed Maps hold what a plain model of them holds",
+        "js-containers-check",
+        "containers: ok",
+    ],
+    [
         "WeakMap traces values only through reachable keys and owners",
         "js-gc-ephemeron-check",
         "gc-ephemerons: ok",

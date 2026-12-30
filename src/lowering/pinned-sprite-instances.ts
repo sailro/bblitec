@@ -80,7 +80,7 @@ export function lowerSpriteInstances(context: LoweringContext): string {
     const auto* previous = is_add ? nullptr : &previous_view;
 ${writer}
 }
-void set_sprite_frame(Sprite2DLayerRecord& layer, const SpriteAtlasRecord& atlas, double index, double frame) {
+void set_sprite_frame(Sprite2DLayerRecord& layer, const SpriteAtlasRecord& atlas, std::uint32_t index, double frame) {
 ${setter}
 }
 `;

@@ -5,13 +5,14 @@
  */
 import ts from "typescript";
 import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
-import type {
-    IrBlock,
-    IrClass,
-    IrExpression,
-    IrFunction,
-    IrProgram,
-    IrStatement,
+import {
+    isNullishConstant,
+    type IrBlock,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrProgram,
+    type IrStatement,
 } from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import { containsReturn, walker, walkFunction } from "./walk.js";
@@ -198,14 +199,43 @@ const OPERATOR_KINDS: ReadonlySet<string> = new Set([
     "template",
 ]);
 
+/** Whether an operator reads what an object it is given holds: its keys (`in`), or its text or number (`${list}`, `+list`). */
+function readsObject(value: IrExpression): boolean {
+    const converts = (operand: IrExpression): boolean =>
+        !primitiveValue(operand);
+    switch (value.kind) {
+        case "template":
+            return value.values.some(converts);
+        case "unary":
+            return (
+                ["+", "-", "~"].includes(value.operator) &&
+                converts(value.operand)
+            );
+        case "binary": {
+            const { operator, left, right } = value;
+            if (operator === "in") return true;
+            if (["===", "!==", "instanceof"].includes(operator)) return false;
+            // An object loosely equals none by what it is, not by what it holds.
+            if (
+                (operator === "==" || operator === "!=") &&
+                (isNullishConstant(left) || isNullishConstant(right))
+            )
+                return false;
+            return converts(left) || converts(right);
+        }
+        default:
+            return false;
+    }
+}
+
 /**
  * Whether one expression, its operands aside, reads no state a write
- * could change: an operator, a read of a local nothing reassigns (or of
+ * could change: an operator on what it is given, a read of a local nothing reassigns (or of
  * `own`'s own local), a pure library call, a call of a function that
  * reads none (`statelessFunction`), or a store into `own`'s own local.
  */
 function stateless(value: IrExpression, own?: IrFunction): boolean {
-    if (OPERATOR_KINDS.has(value.kind)) return true;
+    if (OPERATOR_KINDS.has(value.kind)) return !readsObject(value);
     if (value.kind === "local")
         return !value.local.reassigned || value.local.function === own;
     if (pureStringCall(value) || pureNumberCall(value)) return true;
@@ -262,6 +292,82 @@ export function readsNoState(expression: IrExpression): boolean {
         if (result && !stateless(value)) result = false;
     }).expression(expression);
     return result;
+}
+
+/** The lookups of a collection, which compare what it holds and run nothing. */
+const LOOKUPS: ReadonlySet<string> = new Set([
+    "Array.prototype.includes",
+    "Array.prototype.indexOf",
+    "Map.prototype.get",
+    "Map.prototype.has",
+    "Set.prototype.has",
+]);
+
+/** Whether an expression, its operands aside, is one known to run no function: none of the program's, and none that changes what the program holds. */
+function runsNothing(
+    value: IrExpression,
+    accessors: ReadonlySet<string>,
+): boolean {
+    if (OPERATOR_KINDS.has(value.kind))
+        return (
+            !readsObject(value) &&
+            !(value.kind === "binary" && value.operator === "instanceof")
+        );
+    switch (value.kind) {
+        case "local":
+        case "this":
+        case "optional-chain":
+            return true;
+        case "property":
+            return !accessors.has(value.name);
+        case "private":
+            return value.name.member.kind === "field";
+        case "element":
+            return (
+                primitiveValue(value.index) &&
+                (accessors.size === 0 ||
+                    (value.index.type.flags & ts.TypeFlags.NumberLike) !== 0)
+            );
+        case "call":
+            return (
+                pureStringCall(value) ||
+                pureNumberCall(value) ||
+                (value.callee.kind === "intrinsic" &&
+                    LOOKUPS.has(value.callee.name))
+            );
+        default:
+            return false;
+    }
+}
+
+/**
+ * Whether a call of `fn` runs no code but its own and that of the functions
+ * it names, all made of what is known to run none (`runsNothing`): what is
+ * not known to counts as code that may do anything.
+ */
+export function runsOnlyItself(
+    fn: IrFunction,
+    accessors: ReadonlySet<string>,
+): boolean {
+    const functions = new Set([fn]);
+    let only = true;
+    for (const each of functions) {
+        only &&= !each.async && !each.generator;
+        if (!only) return false;
+        walkFunction(
+            each,
+            (value) => {
+                if (value.kind === "call" && value.callee.kind === "function")
+                    functions.add(value.callee.function);
+                else only &&= runsNothing(value, accessors);
+            },
+            (statement) => {
+                only &&=
+                    statement.kind !== "for-of" && statement.kind !== "for-in";
+            },
+        );
+    }
+    return only;
 }
 
 /**

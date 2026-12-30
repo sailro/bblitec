@@ -59,10 +59,24 @@ int main() try {
         render();
         assert(texture().id != id);
         id = texture().id;
+        const auto enabled = *texture().rgba;
         ui_set_attribute(engine, range, "disabled", "");
         update();
         render();
         assert(texture().id != id);
+        // An enabled control paints its thumb and its track as it did, also after a
+        // layout that found it disabled.
+        ui_set_style_property(engine, panel, "width", "180px");
+        update();
+        ui_set_style_property(engine, panel, "width", "236px");
+        update();
+        ui_remove_attribute(engine, range, "disabled");
+        update();
+        render();
+        assert(*texture().rgba == enabled);
+        ui_set_attribute(engine, range, "disabled", "");
+        update();
+        render();
         id = texture().id;
         ui_set_style_property(engine, range, "appearance", "none");
         update();

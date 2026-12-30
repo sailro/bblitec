@@ -304,8 +304,9 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 | `BBLITE_BAKE_CACHE=0`      | Bypass executed bakes (`artifacts/bake-cache`)                               |
 
 - Defaults use CPU affinity, RAM and Ninja history (`tools/model-build-scheduling.mjs`).
-- ccache keys are checkout-relative, so worktrees share hits. Units read content-addressed generated-header folders
-  (`native/native-header-cache.cmake`). The clang-cl PCH precompiles C++20 STL, `<bblite/runtime.hpp>`,
+- ccache keys are checkout-relative, so worktrees share hits; a Windows tree with a header path beyond Ninja's
+  260-character limit keeps absolute keys, shared within its checkout only. Units read content-addressed
+  generated-header folders (`native/native-header-cache.cmake`). The clang-cl PCH precompiles C++20 STL, `<bblite/runtime.hpp>`,
   `<bblite/pal_image.hpp>` (when image codecs are active), and backend C headers via a forced-include exception record
   (`bblite_pch_exceptions.hpp`) for Microsoft-ABI CatchableType copy constructors, sharing cache keys across trees under
   ccache. In development, 64 or more generated units starting with `#include "application.hpp"` use a separate

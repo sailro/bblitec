@@ -28,13 +28,14 @@ const spriteFrameShape: PinnedRecordShape = {
     })),
 };
 
+/** `atlas.frames`, read only at what `resolveSpriteFrame` returned: it throws for a frame the atlas lacks. */
 export function spriteFramesBinding(cpp: string): PinnedBinding {
     return {
         cpp,
         type: "record-list",
         record: spriteFrameShape,
         indexedRead: (owner, index) =>
-            `bbl::js::array_index_checked(${owner}, ${index}, "Sprite atlas frame")`,
+            `${owner}[static_cast<std::size_t>(${index})]`,
     };
 }
 

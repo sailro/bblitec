@@ -161,6 +161,7 @@ export function createRepresentationResolver(
         entryLoops,
         tested,
         numericOperands,
+        emptySlots,
         nodes,
         returns,
         fieldsOf,
@@ -171,6 +172,9 @@ export function createRepresentationResolver(
         storesOf,
     } = flow;
 
+    /** Whether `value` is asserted present, and checked so where it is read. */
+    const assertsPresent = (value: IrExpression): boolean =>
+        assertedPresent(value) && !emptySlots.unasserted.has(value);
     /** The one native object every store of a field slot produces (`producedHandle`). */
     const producedSlot = (layout: IrLayout, name: string) => {
         const stores = storesOf(layout, name);
@@ -720,6 +724,13 @@ export function createRepresentationResolver(
         // A native local boxed for the operation reading it.
         if ("kind" in value && nativeState?.boxedReads.has(value))
             return { kind: "dynamic" };
+        // An asserted read that gives the undefined it finds is the read.
+        if (
+            "kind" in value &&
+            value.kind === "view" &&
+            emptySlots.unasserted.has(value)
+        )
+            return representation(value.value);
         // An allocation storage holds natively.
         const place =
             nativeState && groupRepresentationFn
@@ -967,6 +978,15 @@ export function createRepresentationResolver(
             (value.kind === "local"
                 ? unchecked.has(value.local) && kinds.mayStray(value)
                 : kinds.strays(value) && passesForeign(value))
+        )
+            return { kind: "dynamic" };
+        // One held dynamic may be undefined, which its type leaves out.
+        if (
+            value.kind === "local" &&
+            unchecked.has(value.local) &&
+            checked.kind === "optional" &&
+            checked.absent === "null" &&
+            unboxed(checked.value)
         )
             return { kind: "dynamic" };
         return checked.kind === "handle" &&
@@ -1434,7 +1454,7 @@ export function createRepresentationResolver(
             // engine object: `entities[0] as SceneNode` names the handle a
             // native operation takes, unboxed checked as the asserted type.
             case "view": {
-                if (ts.isNonNullExpression(value.node)) return false;
+                if (assertsPresent(value)) return false;
                 const asserted = representationOf(
                     checker,
                     value.type,
@@ -1598,10 +1618,7 @@ export function createRepresentationResolver(
             case "constant":
                 return value.value === undefined;
             case "view":
-                return (
-                    !ts.isNonNullExpression(value.node) &&
-                    mayBeUndefined(value.value)
-                );
+                return !assertsPresent(value) && mayBeUndefined(value.value);
             case "element": {
                 let objectRep = representation(value.object);
                 while (objectRep.kind === "optional")
@@ -1877,8 +1894,7 @@ export function createRepresentationResolver(
         uncheckedFields.clear();
         for (const local of absentParameters) unchecked.add(local);
         const isNarrowedPresent = (expr: IrExpression): boolean => {
-            if (expr.kind === "view" && ts.isNonNullExpression(expr.node))
-                return true;
+            if (assertsPresent(expr)) return true;
             if (absentOf(expr.type) !== "none") return false;
             const raw = unview(expr);
             if (raw.kind === "local")
@@ -1897,6 +1913,14 @@ export function createRepresentationResolver(
             }
             return false;
         };
+        /** Whether a primitive held so holds undefined apart from its other values. */
+        const holdsUndefined = (held: IrRepresentation): boolean =>
+            (held.kind === "optional" &&
+                held.absent === "undefined" &&
+                unboxed(held.value)) ||
+            (held.kind === "variant" &&
+                (held.absent === "undefined" || held.absent === "both") &&
+                held.members.every(unboxed));
         const provenCtx = getProvenCtx();
         for (let changed = true; changed;) {
             clearRepresentationMemo();
@@ -1924,6 +1948,14 @@ export function createRepresentationResolver(
                     kinds.given(local).some(heldForeign)
                 )
                     demote(local);
+            // An empty slot's undefined, as an unchecked read's.
+            for (const local of emptySlots.locals) {
+                if (unchecked.has(local) || promotedOptional.has(local))
+                    continue;
+                const held = produced(local.type, producedLocals.get(local));
+                if (isSinglePrimitive(held)) promote(local, held.kind);
+                else if (!holdsUndefined(held)) demote(local);
+            }
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
@@ -2006,15 +2038,7 @@ export function createRepresentationResolver(
                             // unchecked undefined as none. For a `T | null`
                             // non-unboxed local, `null` is already valid; only
                             // a possible `undefined` widens it to `both`.
-                            !(
-                                (held.kind === "optional" &&
-                                    held.absent === "undefined" &&
-                                    unboxed(held.value)) ||
-                                (held.kind === "variant" &&
-                                    (held.absent === "undefined" ||
-                                        held.absent === "both") &&
-                                    held.members.every(unboxed))
-                            ) &&
+                            !holdsUndefined(held) &&
                             (absentOf(local.type) === "null"
                                 ? mayBeUndefined(value)
                                 : mayBeUnchecked(value))
@@ -2062,15 +2086,7 @@ export function createRepresentationResolver(
                 } else if (
                     !unboxed(held) &&
                     held.kind !== "handle" &&
-                    !(
-                        (held.kind === "optional" &&
-                            held.absent === "undefined" &&
-                            unboxed(held.value)) ||
-                        (held.kind === "variant" &&
-                            (held.absent === "undefined" ||
-                                held.absent === "both") &&
-                            held.members.every(unboxed))
-                    ) &&
+                    !holdsUndefined(held) &&
                     (absentOf(local.type) === "null"
                         ? mayBeUndefined(value)
                         : mayBeUnchecked(value))

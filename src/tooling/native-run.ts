@@ -218,8 +218,24 @@ interface NativeSpawnOptions {
 }
 
 /**
+ * What the D3D12 debug layer reported in a log: each distinct message, its
+ * addresses masked, with how many times it came.
+ */
+function gpuDebugMessages(log: string): Map<string, number> {
+    const messages = new Map<string, number>();
+    const pattern =
+        /D3D12 (?:ERROR|WARNING): [^]*?\[\w+ (?:CORRUPTION|ERROR|WARNING) #\d+\]/g;
+    for (const [message] of log.matchAll(pattern)) {
+        const masked = message.replace(/0x[0-9a-f]+/gi, "0x…");
+        messages.set(masked, (messages.get(masked) ?? 0) + 1);
+    }
+    return messages;
+}
+
+/**
  * The one measured-run spawn: npm_* environment hygiene, the synchronous
- * child, and the exit contract.
+ * child, and the exit contract. A run under `--gpu-debug` also fails on
+ * what the debug layer reports.
  */
 export function spawnNativeMeasured(
     executable: string,
@@ -239,16 +255,26 @@ export function spawnNativeMeasured(
         if (dropVariables.includes(name)) continue;
         inherited[name] = value;
     }
+    const environment = { ...inherited, ...overrides };
+    const gpuDebug = environment.BBLITE_GPU_DEBUG === "1";
     const result = spawnSync(resolve(executable), [...arguments_], {
-        // A report that parses the renderer's frame lines takes stderr
-        // back; every other measured run streams it to the terminal.
-        stdio: captureStderr ? ["ignore", "ignore", "pipe"] : "inherit",
+        // A report that parses the renderer's frame lines and a debug-layer
+        // run take stderr back; every other measured run streams it to the
+        // terminal.
+        stdio: captureStderr
+            ? ["ignore", "ignore", "pipe"]
+            : gpuDebug
+              ? ["inherit", "inherit", "pipe"]
+              : "inherit",
         windowsHide: true,
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
         timeout: timeoutMs,
-        env: { ...inherited, ...overrides },
+        env: environment,
     });
+    if (gpuDebug && !captureStderr && result.stderr) {
+        process.stderr.write(result.stderr);
+    }
     const tail =
         captureStderr && result.stderr ? `\n${result.stderr.slice(-2000)}` : "";
     if (result.error) {
@@ -265,6 +291,17 @@ export function spawnNativeMeasured(
         throw new Error(
             `Native renderer exited with status ${result.status}.${tail}`,
         );
+    }
+    if (gpuDebug) {
+        const messages = gpuDebugMessages(result.stderr);
+        if (messages.size > 0) {
+            throw new Error(
+                `The D3D12 debug layer reported ${messages.size} distinct message(s):\n` +
+                    [...messages]
+                        .map(([message, count]) => `${count} x ${message}`)
+                        .join("\n"),
+            );
+        }
     }
     return captureStderr ? result.stderr : "";
 }

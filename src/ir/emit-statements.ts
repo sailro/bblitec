@@ -14,6 +14,7 @@ import {
     heldEntry,
     heldEquals,
     membersOf,
+    structOf,
     typedOf,
     type Held,
 } from "./intrinsics.js";
@@ -1608,10 +1609,12 @@ export function forOfStatement(
         const values = this.temporary();
         const index = this.temporary();
         const local = statement.local;
+        const dense = this.storage.dense(statement.iterable);
         const bound = (read: string): string => {
-            const array = statement.skipsHoles
-                ? `bbl::js::array_without_holes(${read})`
-                : read;
+            const array =
+                statement.skipsHoles && !dense
+                    ? `bbl::js::array_without_holes(${read})`
+                    : read;
             return suspends(statement.body)
                 ? `const auto ${values} = ${array};`
                 : this.evaluatedOnce("auto", values, array, {
@@ -1619,14 +1622,17 @@ export function forOfStatement(
                   });
         };
         // A local that holds undefined takes a hole's, NaN where it is
-        // read as a number.
+        // read as a number; a struct's reference has a none of its own.
         const kind = this.localHeld(local);
         const item =
             kind !== "value" && heldEquals(kind, elements)
                 ? {
                       cpp: `bbl::ir::read_now(${
-                          elements === "number" &&
-                          this.storage.lenientLocal(local)
+                          dense ||
+                          (elements === "number"
+                              ? this.storage.lenientLocal(local)
+                              : structOf(elements) !== undefined &&
+                                !this.refusesHole(local, elements))
                               ? `${values}[${index}]`
                               : `bbl::js::array_item${this.absentIsNull(elements) ? "<true>" : ""}(${values}, ${index})`
                       })`,

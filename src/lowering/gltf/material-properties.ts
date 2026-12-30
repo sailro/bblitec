@@ -467,18 +467,18 @@ GltfCoreMaterial gltf_pbr_core_storage(const GltfPbrValue& value) {
 ${[...gltfCoreMaterialFields]
     .map(([name, type]) => {
         const access = `value.get(${JSON.stringify(name)})`;
+        if (type === "std::vector<double>")
+            return `    { const auto numbers = ${access}.numeric_array(); core.${name}.assign(numbers->begin(), numbers->end()); }`;
         const expression =
-            type === "std::vector<double>"
-                ? `*${access}.numeric_array()`
-                : type === "double"
-                  ? `${access}.number()`
-                  : type === "bool"
-                    ? `${access}.truthy()`
-                    : type === "std::string"
-                      ? `${access}.string()`
-                      : type === "GltfMaterialImage"
-                        ? `${access}.nullish() ? GltfMaterialImage{} : ${access}.image()`
-                        : `${access}.source()`;
+            type === "double"
+                ? `${access}.number()`
+                : type === "bool"
+                  ? `${access}.truthy()`
+                  : type === "std::string"
+                    ? `${access}.string()`
+                    : type === "GltfMaterialImage"
+                      ? `${access}.nullish() ? GltfMaterialImage{} : ${access}.image()`
+                      : `${access}.source()`;
         return `    core.${name} = ${expression};`;
     })
     .join("\n")}
