@@ -1049,11 +1049,11 @@ void fail_device_recovery(Engine& engine, const std::string& error) {
     device_recovery_failed(engine, state, error);
     state.in_flight.clear();
 }
-static PlatformEventListeners<void(const std::string&)>& gpu_error_listeners(const GpuDeviceIdentity& device) {
+static PlatformEventListeners<void(const GpuErrorEvent&)>& gpu_error_listeners(const GpuDeviceIdentity& device) {
     if (!device.engine) throw std::runtime_error("Invalid GPU device identity.");
     return recovery_state(*device.engine).error_listeners[device.generation];
 }
-void add_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity, js::Callback<void(const std::string&)> listener, bool once) {
+void add_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity, js::Callback<void(const GpuErrorEvent&)> listener, bool once) {
     gpu_error_listeners(device).add(identity, std::move(listener), once);
 }
 void remove_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity) {
@@ -1063,7 +1063,7 @@ void report_gpu_error(Engine& engine, const std::string& error) {
     const auto state = engine.device_recovery;
     if (!state) return;
     const auto found = state->error_listeners.find(engine.device_generation);
-    if (found != state->error_listeners.end()) found->second.dispatch(error);
+    if (found != state->error_listeners.end()) found->second.dispatch({{}, error});
 }
 EnvironmentIdentity environment_identity(const Scene& scene) {
     return {scene.engine, scene.state, scene.state->environment_identity, nullptr};

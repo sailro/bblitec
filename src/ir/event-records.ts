@@ -694,3 +694,35 @@ export function eventRecordCpp(
         : `return ${make};`;
     return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); ${body} }`;
 }
+
+/**
+ * A pointer or keyboard listener reading its event: called with its record
+ * (`eventRecordCpp`); an async listener calls no method of it, as it may
+ * call after the dispatch.
+ */
+export function eventReadingListener(
+    family: string,
+    use: EventParameterUse,
+    engine: string | undefined,
+    refuse: (message: string) => never,
+    nativeCallbackCpp?: string,
+): string {
+    if (!isRecordEventFamily(family))
+        return refuse(
+            `A ${family} listener reading its event is not spelled yet.`,
+        );
+    if (use.async && use.methods.length > 0)
+        refuse(
+            "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
+        );
+    const convert = eventRecordCpp(
+        family,
+        use,
+        `A ${family} listener`,
+        refuse,
+        engine,
+    );
+    return nativeCallbackCpp
+        ? `bbl::ir::native_event_reading_listener<${recordEventCpp(family)}>(${nativeCallbackCpp}, ${convert})`
+        : `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${convert})`;
+}

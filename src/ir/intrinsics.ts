@@ -46,10 +46,9 @@ import { BUILTIN_ACCESSOR_KEYS } from "../compiler/shared-tables.js";
 import { STORAGE_METHODS, WEB_STORAGE_AREAS } from "../compiler/web-storage.js";
 import {
     constructedEventFieldsCpp,
-    eventRecordCpp,
+    eventReadingListener,
     isRecordEventFamily,
     passedEventUse,
-    recordEventCpp,
     type EventParameterUse,
 } from "./event-records.js";
 import {
@@ -4137,6 +4136,7 @@ function domListenerRows(): [string, Speller][] {
                     const discardOpts = options
                         ? `static_cast<void>(${spelling.convert(options, "value")}); `
                         : "";
+                    const listenerCpp = spelling.convert(listener!, "value");
                     return {
                         cpp: uiElementLoadErrorListenerCpp(
                             domEngine(spelling),
@@ -4146,8 +4146,15 @@ function domListenerRows(): [string, Speller][] {
                                 "A DOM listener's target",
                             ),
                             name,
-                            spelling.convert(listener!, "value"),
-                            removing,
+                            listenerCpp,
+                            removing
+                                ? undefined
+                                : listenerCallback(
+                                      "pointer",
+                                      listener,
+                                      removing,
+                                      spelling,
+                                  ),
                             discardOpts,
                         ),
                         held: "void",
@@ -4601,38 +4608,6 @@ function listenerHasSignal(
         obj?.kind === "object" &&
         obj.layout.fields.some((field) => field.name === "signal")
     );
-}
-
-/**
- * A pointer or keyboard listener reading its event: called with its record
- * (`eventRecordCpp`); an async listener calls no method of it, as it may
- * call after the dispatch.
- */
-function eventReadingListener(
-    family: string,
-    use: EventParameterUse,
-    engine: string | undefined,
-    refuse: (message: string) => never,
-    nativeCallbackCpp?: string,
-): string {
-    if (!isRecordEventFamily(family))
-        return refuse(
-            `A ${family} listener reading its event is not spelled yet.`,
-        );
-    if (use.async && use.methods.length > 0)
-        refuse(
-            "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
-        );
-    const convert = eventRecordCpp(
-        family,
-        use,
-        `A ${family} listener`,
-        refuse,
-        engine,
-    );
-    return nativeCallbackCpp
-        ? `bbl::ir::native_event_reading_listener<${recordEventCpp(family)}>(${nativeCallbackCpp}, ${convert})`
-        : `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${convert})`;
 }
 
 /**
@@ -8364,7 +8339,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "composedPath", bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{}))`,
+                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "composedPath")`,
                 held: "value",
             };
         },

@@ -19,6 +19,7 @@ import {
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runGeneratedProgram,
+    runHeaderFixture,
     runNativeFixtureCompiler,
     runRmlUiFixture,
 } from "./native-fixture.js";
@@ -2627,6 +2628,115 @@ post(null);`,
     });
 });
 
+test("an event's methods act on its dispatch, whichever target it has", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const log = (...values: unknown[]): void => console.log(values.join(" "));
+const channel = new MessageChannel();
+channel.port2.onmessage = (event: MessageEvent) => {
+    const target = event.target === channel.port2;
+    event.preventDefault();
+    event.stopPropagation();
+    log("message", event.type, String(event.data), target, event.composedPath().length);
+    if (event.data === "last") {
+        channel.port1.close();
+        channel.port2.close();
+        setTimeout(() => globalThis.close(), 0);
+    }
+};
+const controller = new AbortController();
+controller.signal.addEventListener("abort", (event) => {
+    log("abort", event.type, event.target === controller.signal, event.composedPath().length);
+    event.stopImmediatePropagation();
+});
+controller.signal.addEventListener("abort", () => log("not after stopImmediatePropagation"));
+controller.abort();
+const other = new AbortController();
+let kept: Event | undefined;
+other.signal.addEventListener("abort", (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    kept = event;
+});
+other.signal.addEventListener("abort", () => log("second abort listener"));
+other.abort();
+log("after the dispatch", kept!.composedPath().length);
+let errors = 0;
+window.addEventListener("error", (event) => {
+    errors++;
+    log("error", event.type, event.message.includes("failure"), event.composedPath().length);
+    event.preventDefault();
+    if (errors === 1) event.stopImmediatePropagation();
+});
+window.addEventListener("error", (event) => {
+    event.stopPropagation();
+    log("second error listener", errors);
+});
+window.addEventListener("unhandledrejection", (event) => {
+    event.preventDefault();
+    log("rejection", event.type, (event.reason as Error).message);
+    channel.port1.postMessage("last");
+});
+channel.port1.postMessage("first");
+setTimeout(() => { throw new Error("failure one"); }, 0);
+setTimeout(() => { throw new Error("failure two"); }, 1);
+setTimeout(() => { void Promise.reject(new Error("rejected")); }, 5);
+const bare = {} as Event;
+try { bare.preventDefault(); } catch (error) { log((error as Error).name); }
+try { bare.composedPath(); } catch (error) { log((error as Error).name); }
+const absent = [undefined as unknown as Event];
+try { absent[0]!.stopPropagation(); } catch (error) { log((error as Error).name); }
+absent[0]?.preventDefault();
+log("optional");`,
+        { fileName: "event-methods.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/event-methods",
+        cpp + headlessRealmHost({ errors: true, timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "abort abort true 1",
+                "second abort listener",
+                "after the dispatch 0",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "optional",
+                "message message first true 1",
+                "error error true 1",
+                "error error true 1",
+                "second error listener 2",
+                "rejection unhandledrejection rejected",
+                "message message last true 1",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test(
+    "a worker's error and a request's failure obey their event's methods",
+    { skip: !native },
+    () => {
+        runHeaderFixture(native!, "ir-event-methods-check", [
+            "/DBBLITE_WORKERS=1",
+            "/DBBLITE_OFFSCREEN_SURFACES=1",
+            "/DBBLITE_WEB_OBJECTS=1",
+        ]);
+    },
+);
+
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const open = indexedDB.open("records", 2);
@@ -2669,7 +2779,11 @@ open.onsuccess = () => {
         console.log("complete");
         db.close();
         const older = indexedDB.open("records", 1);
-        older.onerror = () => { console.log(older.error?.name); globalThis.close(); };
+        older.onerror = (event) => {
+            event.preventDefault();
+            console.log(older.error?.name, event.type, event.target === older, event.composedPath().length);
+            globalThis.close();
+        };
     };
 };`,
         { fileName: "cursor.ts" },
@@ -2715,12 +2829,15 @@ open.onsuccess = () => {
                     },
                 }).replaceAll("\r\n", "\n");
             try {
-                assert.equal(run(), "upgrade\ncomplete\nVersionError\n");
                 assert.equal(
                     run(),
-                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError\n",
+                    "upgrade\ncomplete\nVersionError error true 1\n",
                 );
-                assert.equal(run(), "complete\nVersionError\n");
+                assert.equal(
+                    run(),
+                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError error true 1\n",
+                );
+                assert.equal(run(), "complete\nVersionError error true 1\n");
             } finally {
                 rmSync(root, { recursive: true, force: true });
             }

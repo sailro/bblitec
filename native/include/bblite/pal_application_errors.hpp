@@ -17,6 +17,7 @@ namespace bbl::pal {
  */
 struct ApplicationErrorEvent : PlatformEventFlags {
     std::string message;
+    std::exception_ptr error;
 };
 
 class ApplicationErrors {
@@ -45,6 +46,7 @@ private:
     }
     void report(bool rejection, std::exception_ptr error) {
         ApplicationErrorEvent event;
+        event.error = error;
         event.dom = new_dom_event_state();
         auto& state = *event.dom;
         state.type = rejection ? "unhandledrejection" : "error";

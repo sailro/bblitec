@@ -4263,14 +4263,63 @@ template <typename Event>
         })));
 }
 
+template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event);
+[[nodiscard]] inline const Value& window_object();
+[[nodiscard]] Value caught(const std::exception_ptr& error);
+
 namespace detail {
 [[nodiscard]] inline Value from_json(const js::JsonValue& json);
+
+/** The shape of an event object made here: its own members, then the methods of `event_object`. */
+[[nodiscard]] inline const Shape& event_shape(std::initializer_list<std::string_view> own) {
+    std::vector<std::string_view> keys(own);
+    keys.insert(keys.end(),
+                {"preventDefault", "stopPropagation", "stopImmediatePropagation", "composedPath"});
+    return Shape::literal(std::span<const std::string_view>(keys));
+}
+
+/**
+ * An event object of `shape` (`event_shape`): `own`, its members, and Event's methods, which
+ * act on `event` while it is dispatched; `path` is its `composedPath`.
+ */
+template <typename Event, typename... Own>
+[[nodiscard]] Value event_object(const Shape& shape, const Event& event, Value path, Own&&... own) {
+    return make_object(
+        shape,
+        {std::forward<Own>(own)...,
+         event_method(
+             event, +[](const Event& dispatched) { dispatched.prevent_default(); }),
+         event_method(
+             event, +[](const Event& dispatched) { dispatched.stop_propagation(); }),
+         event_method(
+             event, +[](const Event& dispatched) { dispatched.stop_immediate_propagation(); }),
+         std::move(path)});
+}
+
+/** `composedPath` of an event whose dispatch crosses `targets` alone: none once it has ended. */
+[[nodiscard]] inline Value event_path(Array<Value> targets) {
+    const std::uint64_t generation =
+        active_event_dispatch_generations.empty() ? 0 : active_event_dispatch_generations.back();
+    return Value(Function(js::make_closure(
+        std::tuple{std::move(targets), generation}, [](auto& environment, Value, Args) {
+            const auto& [path, dispatch] = environment;
+            return Value(event_dispatch_is_active(dispatch) ? Array<Value>(path.begin(), path.end())
+                                                            : Array<Value>{});
+        })));
+}
+
+/** `event_path` of an event that has its DOM state. */
+template <typename Event> [[nodiscard]] Value dom_event_path(const Event& event) {
+    return event_value_method(
+        event, +[](const Event& dispatched) { return event_composed_path_value(dispatched); });
+}
 } // namespace detail
 
 /** A custom event (`CustomEvent`) as the program reads it: its type and its detail. */
 template <typename Event> [[nodiscard]] Value custom_event_value(const Event& event) {
-    static const Shape& shape = Shape::literal({"type", "detail"});
-    return make_object(shape, {Value(event.dom->type), detail::from_json(event.detail())});
+    static const Shape& shape = detail::event_shape({"type", "detail"});
+    return detail::event_object(shape, event, detail::dom_event_path(event), Value(event.dom->type),
+                                detail::from_json(event.detail()));
 }
 
 /** `listener` as a custom event's callback, called with the event (`custom_event_value`). */
@@ -4291,21 +4340,22 @@ native_custom_event_listener(js::Callback<void(Value)> callback) {
 
 /**
  * A window error (`ErrorEvent`) or rejection (`PromiseRejectionEvent`) as
- * the program reads it: its type, and an Error of its message as its error
- * (with the message and an unknown location) or as its reason.
+ * the program reads it: its type, and the value thrown as its error (with
+ * its message and an unknown location) or as its reason.
  */
 template <typename Event>
 [[nodiscard]] Value application_error_value(const Event& event, bool rejection) {
+    Value path = detail::event_path({window_object()});
     if (rejection) {
-        static const Shape& shape = Shape::literal({"type", "reason"});
-        return make_object(
-            shape, {Value(std::string("unhandledrejection")), make_error("Error", event.message)});
+        static const Shape& shape = detail::event_shape({"type", "reason"});
+        return detail::event_object(shape, event, std::move(path),
+                                    Value(std::string("unhandledrejection")), caught(event.error));
     }
     static const Shape& shape =
-        Shape::literal({"type", "message", "error", "filename", "lineno", "colno"});
-    return make_object(shape, {Value(std::string("error")), Value(event.message),
-                               make_error("Error", event.message), Value(std::string()), Value(0.0),
-                               Value(0.0)});
+        detail::event_shape({"type", "message", "error", "filename", "lineno", "colno"});
+    return detail::event_object(shape, event, std::move(path), Value(std::string("error")),
+                                Value(event.message), caught(event.error), Value(std::string()),
+                                Value(0.0), Value(0.0));
 }
 
 /** `listener` as the window's error or rejection callback, called with the event (`application_error_value`). */
@@ -8633,13 +8683,6 @@ inline double atomics_notify(const Value& typed, double index, double count) {
     if (!i32)
         throw js::NamedError("TypeError", "Atomics.notify requires an Int32Array");
     return js::atomics_notify(*i32, index, count);
-}
-
-/** A GPU `uncapturederror` event as the program reads it: `{ error: { message } }`. */
-[[nodiscard]] inline Value gpu_error_event(const std::string& message) {
-    static const Shape& error = Shape::literal({"message"});
-    static const Shape& event = Shape::literal({"error"});
-    return make_object(event, {make_object(error, {box(message)})});
 }
 
 /** A typed array a native call made fresh (`composeMat4`'s), as the program's value, not copied. */
@@ -13974,29 +14017,17 @@ struct CallWithEvent {
 }
 
 /**
- * `event.preventDefault()` (or a propagation method) on the event record a
- * listener reading it received (`event_method`), during its dispatch. A
- * record without the method does nothing.
+ * `event.composedPath()` (or another method) on the event object a listener
+ * reading it received; a value without the method throws, as every call does.
  */
-inline void call_event_method(const Value& event, std::string_view name) {
-    if (is_nullish(event))
-        return;
-    PropertyCache cache;
-    const Value method = get(event, name, cache);
-    if (!method.is<Function>())
-        return;
-    static_cast<void>(call(method, event, Args{}));
+[[nodiscard]] inline Value call_event_value_method(const Value& event, std::string_view name) {
+    MethodCache cache;
+    return call_method(event, name, cache, Args{});
 }
 
-[[nodiscard]] inline Value call_event_value_method(const Value& event, std::string_view name,
-                                                   Value fallback = Value()) {
-    if (is_nullish(event))
-        return fallback;
-    PropertyCache cache;
-    const Value method = get(event, name, cache);
-    if (!method.is<Function>())
-        return fallback;
-    return call(method, event, Args{});
+/** `event.preventDefault()` or a propagation method: `call_event_value_method` of no result. */
+inline void call_event_method(const Value& event, std::string_view name) {
+    static_cast<void>(call_event_value_method(event, name));
 }
 
 /** `Object.prototype` as a value: an object that has no property but those every object inherits. */

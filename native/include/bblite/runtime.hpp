@@ -7541,11 +7541,16 @@ inline bool has_sprite_renderers(const Engine& engine) {
     return !engine.sprite_renderer_contexts().empty();
 }
 
+/** A GPU device's `uncapturederror` event. */
+struct GpuErrorEvent : TargetEventFlags {
+    std::string message;
+};
+
 struct Engine::DeviceRecoveryState {
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> registrations;
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> in_flight;
     /** Each device generation's `uncapturederror` listeners. */
-    std::unordered_map<std::uint64_t, PlatformEventListeners<void(const std::string&)>>
+    std::unordered_map<std::uint64_t, PlatformEventListeners<void(const GpuErrorEvent&)>>
         error_listeners;
     std::unordered_map<const SceneState*, GpuTextureIdentity> environments;
     std::unordered_map<const SceneState*, std::size_t> renderable_counts;
@@ -7832,7 +7837,7 @@ GpuTextureIdentity shadow_texture_identity(const Engine& engine, ShadowGenerator
 std::size_t scene_renderable_count(const Scene& scene);
 /** `device.addEventListener("uncapturederror", ...)`: a second live addition of `identity` is ignored. */
 void add_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity,
-                            js::Callback<void(const std::string&)> listener, bool once = false);
+                            js::Callback<void(const GpuErrorEvent&)> listener, bool once = false);
 void remove_gpu_error_listener(GpuDeviceIdentity device, std::size_t identity);
 void report_gpu_error(Engine& engine, const std::string& error);
 std::shared_ptr<DeviceRecoveryRegistration> enable_device_lost_scene_recovery(Engine& engine);

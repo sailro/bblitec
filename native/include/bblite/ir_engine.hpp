@@ -402,7 +402,7 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
                         Value(gpu_default_limits.max_buffer_size)});
 }
 
-/** `device.addEventListener("uncapturederror", listener, options)`, its event `gpu_error_event`'s. */
+/** `device.addEventListener("uncapturederror", listener, options)`: its event is `{ error: { message } }`. */
 inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener,
                                    const Value& options = Value()) {
     const std::size_t identity = listener_identity(listener);
@@ -411,8 +411,17 @@ inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value&
         [&] {
             bbl::add_gpu_error_listener(
                 device, identity,
-                js::Callback<void(const std::string&)>(
-                    event_callback<std::string>(listener, &gpu_error_event)),
+                event_reading_listener<GpuErrorEvent>(
+                    listener,
+                    [device](const GpuErrorEvent& event) {
+                        static const Shape& error = Shape::literal({"message"});
+                        static const Shape& shape =
+                            detail::event_shape({"error", "type", "target"});
+                        const Value target = box_engine(device);
+                        return detail::event_object(shape, event, detail::event_path({target}),
+                                                    make_object(error, {box(event.message)}),
+                                                    Value(std::string("uncapturederror")), target);
+                    }),
                 listener_option_once(options));
         },
         [device, identity] { bbl::remove_gpu_error_listener(device, identity); });

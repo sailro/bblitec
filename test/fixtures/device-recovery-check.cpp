@@ -129,8 +129,8 @@ int main() {
         bbl::disable_device_recovery(first);
     };
     first->on_recovered = [&] { ++recovered; };
-    const auto count = [&](const std::string& error) {
-        assert(error == "old");
+    const auto count = [&](const bbl::GpuErrorEvent& error) {
+        assert(error.message == "old");
         ++errors;
     };
     bbl::add_gpu_error_listener(old_device, 1, count);
@@ -142,6 +142,16 @@ int main() {
     assert(errors == 2);
     bbl::report_gpu_error(engine, "old");
     assert(errors == 3);
+    const auto device = bbl::gpu_device_identity(engine);
+    bbl::add_gpu_error_listener(device, 4, [&](const bbl::GpuErrorEvent& error) {
+        ++errors;
+        error.stop_immediate_propagation();
+    });
+    bbl::add_gpu_error_listener(device, 5, count);
+    bbl::report_gpu_error(engine, "old");
+    assert(errors == 5);
+    bbl::remove_gpu_error_listener(device, 4);
+    bbl::remove_gpu_error_listener(device, 5);
     bbl::force_device_loss(engine);
     bbl::begin_device_recovery(engine);
     assert(lost == 1 && recovered == 0 && !engine.stopped);

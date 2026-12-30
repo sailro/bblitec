@@ -117,11 +117,23 @@ inline void post_message(const Value& target, const Value& message, const Value&
     unbox_engine<WorkerRef>(target, "a Worker")->post_message(std::move(serialized));
 }
 
-/** A message event as the program reads it: its `data`, the message received. */
-[[nodiscard]] inline Value message_event_value(const pal::WorkerMessage& message) {
-    static const Shape& shape = Shape::literal({"data"});
-    return make_object(shape, {message->data<Value>()});
+namespace detail {
+/** The boxed object of `held` while it lives: a listener its target owns must not keep it. */
+template <typename Object> [[nodiscard]] auto weak_target(const std::shared_ptr<Object>& held) {
+    return [target = std::weak_ptr<Object>(held)] { return box_engine(target.lock()); };
 }
+/** A `message` listener whose events' target `target` gives: a message's data and its event. */
+template <typename Target>
+[[nodiscard]] pal::Worker::MessageCallback message_listener(Value listener, Target target) {
+    return event_reading_listener<pal::WorkerMessage>(
+        std::move(listener), [target = std::move(target)](const pal::WorkerMessage& message) {
+            static const Shape& shape = event_shape({"data", "type", "target"});
+            const Value receiver = target();
+            return event_object(shape, *message, event_path({receiver}), message->data<Value>(),
+                                Value(std::string("message")), receiver);
+        });
+}
+} // namespace detail
 
 /** `port.onmessage = listener`: installs or clears the message handler and starts the port. */
 inline void set_message_port_onmessage(const MessagePortRef& port, Value listener) {
@@ -132,45 +144,43 @@ inline void set_message_port_onmessage(const MessagePortRef& port, Value listene
         port->set_message_handler({});
         return;
     }
-    auto callback = event_reading_listener<pal::WorkerMessage>(
-        std::move(listener),
-        [](const pal::WorkerMessage& message) { return message_event_value(message); });
-    port->set_message_handler(std::move(callback));
-}
-
-/** A worker's error event as the program reads it: its message and location. */
-[[nodiscard]] inline Value worker_error_value(const pal::WorkerErrorEvent& event) {
-    static const Shape& shape = Shape::literal({"message", "filename", "lineno", "colno"});
-    return make_object(shape, {Value(event.message), Value(event.filename),
-                               Value(static_cast<double>(event.line)),
-                               Value(static_cast<double>(event.column))});
+    port->set_message_handler(
+        detail::message_listener(std::move(listener), detail::weak_target(port)));
 }
 
 /**
  * A `message` listener of a Worker, or of the worker global
  * (`is_worker_global`): `listener` called with the message event
- * (`message_event_value`).
+ * (`message_listener`).
  */
 inline void add_message_listener(const Value& target, Value listener) {
     install_worker_object_reads();
-    auto callback = event_reading_listener<pal::WorkerMessage>(
-        std::move(listener),
-        [](const pal::WorkerMessage& message) { return message_event_value(message); });
-    if (is_worker_global(target))
-        pal::WorkerRealm::current().add_message_listener(std::move(callback));
-    else
-        unbox_engine<WorkerRef>(target, "a Worker")->add_message_listener(std::move(callback));
+    if (is_worker_global(target)) {
+        pal::WorkerRealm::current().add_message_listener(detail::message_listener(
+            std::move(listener), [] { return box_engine(WorkerGlobal{}); }));
+        return;
+    }
+    const auto worker = unbox_engine<WorkerRef>(target, "a Worker");
+    worker->add_message_listener(
+        detail::message_listener(std::move(listener), detail::weak_target(worker)));
 }
 
-/** A Worker's `error` listener: `listener` called with the error event (`worker_error_value`). */
-inline void add_worker_error_listener(const Value& worker, Value listener) {
-    const auto convert = [](const pal::WorkerErrorEvent& event) {
-        return worker_error_value(event);
+/** A Worker's `error` listener: `listener` called with the event, its message and location. */
+inline void add_worker_error_listener(const Value& target, Value listener) {
+    const auto worker = unbox_engine<WorkerRef>(target, "a Worker");
+    const auto convert = [target =
+                              detail::weak_target(worker)](const pal::WorkerErrorEvent& event) {
+        static const Shape& shape =
+            detail::event_shape({"message", "filename", "lineno", "colno", "type", "target"});
+        const Value receiver = target();
+        return detail::event_object(
+            shape, event, detail::event_path({receiver}), Value(event.message),
+            Value(event.filename), Value(static_cast<double>(event.line)),
+            Value(static_cast<double>(event.column)), Value(std::string("error")), receiver);
     };
-    unbox_engine<WorkerRef>(worker, "a Worker")
-        ->add_error_listener(pal::Worker::ErrorCallback(
-            EventReadingListener<pal::WorkerErrorEvent, decltype(convert)>{std::move(listener),
-                                                                           convert}));
+    worker->add_error_listener(
+        pal::Worker::ErrorCallback(EventReadingListener<pal::WorkerErrorEvent, decltype(convert)>{
+            std::move(listener), convert}));
 }
 
 /** `canvas.transferControlToOffscreen()` of a retained window canvas. */

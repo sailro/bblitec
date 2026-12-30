@@ -13,24 +13,53 @@ inline void idb_property(const Value& object, std::string_view name, const Value
     set(object, name, value, cache);
 }
 
-inline void idb_fire(const Value& target, std::string_view handler) {
+/** The event object of an `IdbEvent`, whose methods act for as long as it is dispatched. */
+struct IdbEventObject {
+    explicit IdbEventObject(Value target) : target(std::move(target)) {}
+    EventDispatchScope scope;
+    Value target;
+    Value object;
+};
+
+/** What an event of `target` crosses: a request, its transaction, their database. */
+inline Array<Value> idb_event_path(const Value& target) {
+    Array<Value> path;
+    for (Value node = target; !is_nullish(node);) {
+        path.push_back(node);
+        const Value transaction = get(node, "transaction");
+        node = is_nullish(transaction) ? get(node, "db") : transaction;
+    }
+    return path;
+}
+
+inline void idb_fire(const Value& target, std::string_view handler, const js::IdbEvent& event) {
+    if (!event.object)
+        event.object = std::make_shared<IdbEventObject>(target);
+    auto& made = *static_cast<IdbEventObject*>(event.object.get());
     const Value listener = get(target, handler);
     if (!listener.is<Function>())
         return;
-    static const Shape& event = Shape::literal({"target"});
-    static_cast<void>(call(listener, target, Args{make_object(event, {target})}));
+    if (is_nullish(made.object)) {
+        static const Shape& shape = event_shape({"type", "target"});
+        made.object = event_object(
+            shape, static_cast<const TargetEventFlags&>(event),
+            event_path(idb_event_path(made.target)),
+            Value(std::string(handler.substr(std::string_view("on").size()))), made.target);
+    }
+    static_cast<void>(call(listener, target, Args{made.object}));
 }
 
 template <typename Handle>
 js::IdbHandler idb_failure(const Value& target, const Handle& handle, std::string_view handler) {
-    return js::make_closure(std::tuple{target, handle, handler}, [](auto& env) {
-        const auto& [object, source, name] = env;
-        if (const auto error = source.error())
-            idb_property(object, "error", caught(*error));
-        if constexpr (!std::is_same_v<Handle, js::IdbTransaction>)
-            idb_property(object, "readyState", Value(std::string("done")));
-        idb_fire(object, name);
-    });
+    return js::make_closure(std::tuple{target, handle, handler},
+                            [](auto& env, const js::IdbEvent& event) {
+                                const auto& [object, source, name] = env;
+                                if (const auto error = source.error())
+                                    idb_property(object, "error", caught(*error));
+                                if constexpr (!std::is_same_v<Handle, js::IdbTransaction>)
+                                    idb_property(object, "readyState", Value(std::string("done")));
+                                idb_fire(object, name, event);
+                            });
 }
 
 inline void idb_store_names(const Value& db) {
@@ -76,12 +105,13 @@ Value idb_request(const Request& source, const Value& transaction = Value(Null{}
     const auto request =
         make_object(shape, {Value(), Value(Null{}), Value(std::string("pending")), transaction});
     const auto handler = [&](std::string_view name) -> js::IdbHandler {
-        return js::make_closure(std::tuple{request, source, name}, [](auto& env) {
-            const auto& [target, native, event] = env;
-            idb_property(target, "result", idb_result(get(target, "result"), native.result()));
-            idb_property(target, "readyState", Value(std::string("done")));
-            idb_fire(target, event);
-        });
+        return js::make_closure(
+            std::tuple{request, source, name}, [](auto& env, const js::IdbEvent& event) {
+                const auto& [target, native, handler] = env;
+                idb_property(target, "result", idb_result(get(target, "result"), native.result()));
+                idb_property(target, "readyState", Value(std::string("done")));
+                idb_fire(target, handler, event);
+            });
     };
     if constexpr (std::is_same_v<Request, js::IdbOpenRequest>)
         source.set_onupgradeneeded(handler("onupgradeneeded"));
@@ -141,8 +171,9 @@ inline Value idb_transaction(const Value& db, const Value& stores, const Value& 
     detail::idb_property(object, "db", db);
     detail::idb_property(object, "mode", Value(access));
     detail::idb_property(object, "error", Value(Null{}));
-    tx.set_oncomplete(js::make_closure(
-        object, [](const Value& target) { detail::idb_fire(target, "oncomplete"); }));
+    tx.set_oncomplete(js::make_closure(object, [](const Value& target, const js::IdbEvent& event) {
+        detail::idb_fire(target, "oncomplete", event);
+    }));
     tx.set_onerror(detail::idb_failure(object, tx, "onerror"));
     tx.set_onabort(detail::idb_failure(object, tx, "onabort"));
     return object;
