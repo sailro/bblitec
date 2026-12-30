@@ -492,7 +492,13 @@ export class SpriteLowerer {
         const body = lowerPinnedBody(file, declaration.body!.statements, {
             bindings: new Map<string, PinnedBinding>([
                 ["frame", { cpp: "frame", type: "scalar" }],
-                ["atlas.frames", { cpp: "atlas.frames", type: "record-list" }],
+                [
+                    "atlas.frames.length",
+                    {
+                        cpp: "bbl::js::array_length(atlas.frames)",
+                        type: "scalar",
+                    },
+                ],
             ]),
             calls: new Map(),
             returnValue: (expression, lowerer) =>

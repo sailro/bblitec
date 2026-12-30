@@ -54,6 +54,7 @@ import {
 } from "./model.js";
 import { primitiveType, primitiveValue } from "./effects.js";
 import { followAbsences } from "./storage-absences.js";
+import { emptySlots, type EmptySlots } from "./storage-holes.js";
 import { readsThis, returnedValues, walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
@@ -417,7 +418,8 @@ function mapEntryLoops(program: IrProgram): {
  * argument of a `Math` function, a condition, the left of `||`, the value of a compound numeric store, and
  * a store into a number local every read of which is one of these. A view
  * or a conditional in such a place passes it on to its value or its arms.
- * `locals`: the number locals every read of which is one of them.
+ * `locals`: the number locals every read of which is one of them; `reads`:
+ * every local read.
  */
 function lenientNumberReads(
     program: IrProgram,
@@ -425,6 +427,7 @@ function lenientNumberReads(
 ): {
     readonly operands: ReadonlySet<IrExpression>;
     readonly locals: ReadonlySet<IrLocal>;
+    readonly reads: ReadonlySet<IrLocal>;
 } {
     const operands = new Set<IrExpression>();
     const reads = new Map<IrLocal, IrExpression[]>();
@@ -568,6 +571,7 @@ function lenientNumberReads(
     return {
         operands,
         locals: new Set([...reads.keys()].filter(readAsNumber)),
+        reads: new Set(reads.keys()),
     };
 }
 
@@ -626,6 +630,9 @@ export interface StorageFlowResult {
     readonly numericOperands: ReadonlySet<IrExpression>;
     /** The number locals whose every read is one. */
     readonly numericLocals: ReadonlySet<IrLocal>;
+    /** The locals the program reads. */
+    readonly readLocals: ReadonlySet<IrLocal>;
+    readonly emptySlots: EmptySlots;
     readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
     readonly fields: ReadonlyMap<string, FlowNode>;
     /** The properties the program gives library objects, held in dynamic objects. */
@@ -829,6 +836,8 @@ export function solveStorageFlow(
     /** What a map entry's index 0 and index 1 read, by its loop's iterable (`entryLoops`). */
     const entryParts = new Map<IrExpression, readonly [FlowNode, FlowNode]>();
     const nodes = new Map<FlowKey, FlowNode>();
+    /** The elements of each array `map` reads, with those of the array it makes. */
+    const mappedElements: [FlowNode, FlowNode][] = [];
     const fields = new Map<string, FlowNode>();
     const returns = new Map<IrFunction, FlowNode>();
     const callTargets = new Map<IrExpression, Set<IrFunction>>();
@@ -4485,7 +4494,10 @@ export function solveStorageFlow(
             case "Array.prototype.map": {
                 const site = arraySite(at.node);
                 add(result, site);
-                elements((element) => callback(0, [element], site.element));
+                elements((element) => {
+                    mappedElements.push([element, site.element]);
+                    callback(0, [element], site.element);
+                });
                 return;
             }
             case "Array.prototype.flatMap": {
@@ -5007,6 +5019,15 @@ export function solveStorageFlow(
             tested: testedValues(program),
             numericOperands: lenient.operands,
             numericLocals: lenient.locals,
+            readLocals: lenient.reads,
+            emptySlots: emptySlots(
+                program,
+                nodes,
+                sites.values(),
+                [...released].filter(isArraySite),
+                mappedElements,
+                lenient.locals,
+            ),
             nodes,
             fields,
             givenProperties: [...givenProperties.values()].flatMap(

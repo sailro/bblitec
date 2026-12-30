@@ -955,6 +955,7 @@ export function numeric(
     operand: Spelled,
     node: ts.Node,
 ): string {
+    if (operand.exact) return this.numeric(operand.exact(), node);
     if (variantOf(operand.held))
         return `bbl::ir::variant_to_number(${operand.cpp})`;
     const opt = optionalOf(operand.held);
@@ -1007,6 +1008,7 @@ export function stringOf(
     operand: Spelled,
     node: ts.Node,
 ): string {
+    if (operand.exact) return this.stringOf(operand.exact(), node);
     if (variantOf(operand.held))
         return `bbl::ir::variant_to_string(${operand.cpp})`;
     const optional = optionalOf(operand.held);

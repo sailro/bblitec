@@ -2972,17 +2972,27 @@ template <typename T> [[noreturn]] BBLITE_NOINLINE void throw_absent(const char*
 } // namespace detail
 
 /**
- * A value narrowing proved present: its value, which a native container's
- * operation may change in place; refused where it is absent (`throw_absent`).
+ * A value its program says is present: its value, which a native container's
+ * operation may change in place. An absent object is the reference to none,
+ * which its use refuses; another is refused here (`throw_absent`).
  */
 template <typename Optional>
 [[nodiscard]] decltype(auto) present_optional(Optional&& value, const char* site) {
-    if (!value) [[unlikely]]
-        detail::throw_absent<typename std::remove_cvref_t<Optional>::value_type>(site);
+    using T = typename std::remove_cvref_t<Optional>::value_type;
+    if (!value) [[unlikely]] {
+        if constexpr (js::is_ref_v<T>) {
+            if constexpr (std::is_lvalue_reference_v<Optional>) {
+                static T none;
+                return static_cast<decltype(*value)>(none);
+            } else
+                return T();
+        } else
+            detail::throw_absent<T>(site);
+    }
     if constexpr (std::is_lvalue_reference_v<Optional>)
-        return *value;
+        return static_cast<decltype(*value)>(*value);
     else
-        return typename std::remove_cvref_t<Optional>::value_type(std::move(*value));
+        return T(std::move(*value));
 }
 
 /** `value` absent as the outer optional is, else what the inner one holds, in place; refused where that is absent. */
@@ -5866,8 +5876,8 @@ template <typename T, typename S, typename Project>
     out.reserve(range.size());
     for (std::size_t index = 0; index < range.size(); ++index) {
         const S item = read_now(range[index]);
-        out.push_back(js::call_for_element(project, item, static_cast<double>(index),
-                                           js::slot_holds(range, index)));
+        out.push_back(js::call_for_element(project, js::slot_holds(range, index) ? &item : nullptr,
+                                           static_cast<double>(index)));
     }
     return out;
 }
@@ -5895,8 +5905,8 @@ template <typename T, typename Range, typename Project>
 template <typename Out, typename T, typename F, typename Append>
 Out native_flat_map(js::Array<T> values, F&& callback, Append&& append) {
     Out out;
-    js::array_visit(values, [&](const T& element, double index, bool held) {
-        append(out, js::call_for_element(callback, element, index, held));
+    js::array_visit(values, [&](const T* element, double index) {
+        append(out, js::call_for_element(callback, element, index));
         return false;
     });
     return out;
@@ -5943,10 +5953,19 @@ template <typename T>
     return value;
 }
 
-/** A native array's `values[index]` its program says is present: none (`native_element_optional`) is refused (`throw_absent`). */
+/** Whether `values[index]` gives a value its program says is present: an object's hole gives a reference to none, which its use refuses. */
+template <typename T>
+[[nodiscard]] bool native_element_given(const js::Array<T>& values, double index) {
+    if constexpr (js::is_ref_v<T>)
+        return js::array_has_index(values, index);
+    else
+        return js::array_holds(values, index);
+}
+
+/** A native array's `values[index]` its program says is present: none (`native_element_given`) is refused (`throw_absent`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] T native_element_present(const js::Array<T>& values, double index, const char* site) {
-    if (!js::array_holds(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     if constexpr (NullIsHole)
         if (!values[js::accepted_index(index)]) [[unlikely]]
@@ -5958,7 +5977,7 @@ template <bool NullIsHole = false, typename T>
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] const js::Ref<T>& native_element_present_in(const js::Array<js::Ref<T>>& values,
                                                           double index, const char* site) {
-    if (!js::array_holds(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     const js::Ref<T>& entry = values[js::accepted_index(index)];
     if constexpr (NullIsHole)
@@ -5986,6 +6005,25 @@ template <bool NullIsHole = false, typename T>
             return std::nullopt;
     }
     return entry;
+}
+
+/** Which of its absent values a native array's `values[index]` is asked to be. */
+enum class ElementAbsence : std::uint8_t { null, undefined, either };
+
+/** Whether `values[index]` is absent so, its elements holding null alone where they are none, read in place. */
+template <ElementAbsence Asked, typename T>
+[[nodiscard]] bool native_element_absent(const js::Array<T>& values, double index) {
+    if (!js::array_holds(values, index))
+        return Asked != ElementAbsence::null;
+    if constexpr (Asked == ElementAbsence::undefined) {
+        return false;
+    } else {
+        const T& element = values[js::array_index(index)];
+        if constexpr (requires { std::holds_alternative<Null>(element); })
+            return std::holds_alternative<Null>(element);
+        else
+            return !element;
+    }
 }
 
 namespace detail {
@@ -6351,10 +6389,10 @@ void native_map_for_each(const js::Map<K, V>& map, Fn&& fn) {
         fn(entry.second, entry.first);
 }
 
-/** A native number array's `values[index]` as `number_or_nan` reads it. */
+/** A native number array's `values[index]` as `number_or_nan` reads it: NaN for an empty slot too. */
 [[nodiscard]] inline double native_number_or_nan(const js::Array<double>& values, double index) {
-    return js::array_has_index(values, index) ? values[js::accepted_index(index)]
-                                              : std::numeric_limits<double>::quiet_NaN();
+    return js::array_holds(values, index) ? values[js::accepted_index(index)]
+                                          : std::numeric_limits<double>::quiet_NaN();
 }
 
 /**
@@ -11008,7 +11046,7 @@ inline Value array_reverse(const Value array) {
     detail::edit_array(array, [](Array<Value>& values) {
         if (values.size() > 1 && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot reverse a frozen array");
-        std::reverse(values.begin(), values.end());
+        values.reverse();
     });
     return array;
 }
@@ -11020,8 +11058,7 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
         const auto [first, last] = js::relative_slice_bounds(values.size(), start, end);
         if (first < last && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot fill a frozen array");
-        for (std::size_t index = first; index < last; ++index)
-            values[index] = value;
+        js::array_fill_range(values, value, start, end);
     });
     return array;
 }
@@ -11326,6 +11363,18 @@ inline constexpr std::array array_prototype_methods{
 // ── native objects as dynamic code makes them ─────────────────────────
 
 namespace detail {
+/** What a native array of `T` holds of an element of dynamic data: none of a hole, nor of an undefined `T` has no value for. */
+template <typename T, typename Source>
+[[nodiscard]] js::Slot slot_of([[maybe_unused]] const Source& element) {
+    if constexpr (std::is_same_v<Source, Value>) {
+        if (element.template is<Hole>())
+            return js::Slot::hole;
+        if constexpr (js::default_is_value_v<T>)
+            if (element.template is<Undefined>())
+                return js::Slot::undefined;
+    }
+    return js::Slot::element;
+}
 template <typename T>
 std::optional<std::vector<std::string>> native_own_keys([[maybe_unused]] const T& object) {
     constexpr auto kind = native_kind<T>();
@@ -11494,6 +11543,18 @@ std::optional<bool> edit_native_set(js::Set<V> set, NativeEdit edit, const Value
     set.clear();
     return true;
 }
+/** Appends each of `elements` to a native array, as `read` makes it: a slot that holds none (`slot_of`) stays empty. */
+template <typename T, typename Source, typename Read>
+void append_slots(js::Array<T>& target, const js::Array<Source>& elements, Read&& read) {
+    target.reserve(target.size() + elements.size());
+    for (const auto& element : elements) {
+        const js::Slot slot = slot_of<T>(element);
+        if (slot == js::Slot::element)
+            target.push_back(read(element));
+        else
+            js::array_leave_empty(target, target.size() + 1, slot);
+    }
+}
 template <typename T>
 std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& key,
                                 const Value& value) {
@@ -11506,19 +11567,21 @@ std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& k
             return std::nullopt;
         return record_delete(object, to_string(key));
     } else if constexpr (is_native_array<T>) {
+        T target = object;
+        if (edit == NativeEdit::remove) {
+            const auto index = js::json_property_index(to_string(key));
+            if (!index)
+                throw js::NamedError("TypeError",
+                                     "Cannot delete property 'length' of [object Array]");
+            js::array_empty_slot(target, *index);
+            return true;
+        }
         if (edit != NativeEdit::replace && edit != NativeEdit::append)
             return std::nullopt;
-        const auto& elements = *key.get_if<Array<Value>>();
         T stored;
-        stored.reserve(elements.size());
-        for (const auto& element : elements) {
-            if (element.template is<Hole>())
-                js::array_leave_empty(stored, stored.size() + 1);
-            else
-                stored.push_back(
-                    unbox_native<typename T::value_type>(read_slot(element), "An array's element"));
-        }
-        T target = object;
+        append_slots(stored, *key.get_if<Array<Value>>(), [](const Value& element) {
+            return unbox_native<typename T::value_type>(element, "An array's element");
+        });
         if (edit == NativeEdit::replace)
             target.clear();
         target.append_range(stored, js::Holes::kept);
@@ -11760,10 +11823,27 @@ inline void define_own_property(const Value& target, const std::string& name,
         }
     }
     if (const auto* array = target.get_if<Array<Value>>()) {
-        if (name == "length" || js::json_property_index(name))
-            throw js::NamedError("TypeError", "Array index descriptors are not supported");
-        if (frozen(*array) && !has_own(target, name))
+        const bool own = has_own(target, name);
+        if (frozen(*array) && !own)
             reject();
+        const auto index = js::json_property_index(name);
+        if (index || name == "length") {
+            // An element has every attribute, and the length only that of being writable.
+            const bool attributes = own && index;
+            if (desc.accessor() || !desc.writable.value_or(own) ||
+                desc.enumerable.value_or(attributes) != index.has_value() ||
+                desc.configurable.value_or(attributes) != index.has_value())
+                throw Unsupported("Object.defineProperty of an array's '" + name +
+                                  "' with attributes of its own is not represented.");
+            if (frozen(*array) && desc.value)
+                reject();
+            PropertyCache cache;
+            if (desc.value && !index)
+                set(target, name, *desc.value, cache);
+            else if (index && (desc.value || !own))
+                set_element(target, static_cast<double>(*index), desc.value.value_or(Value()));
+            return;
+        }
         define_own_property(array_properties(*array, true), name, desc);
         return;
     }
@@ -12330,7 +12410,10 @@ template <typename T, typename Member> struct ElementsMirror final : js::ArrayMi
                       : js::ArrayStorage<Member>::empty(values.slot(index));
     }
     void write(std::size_t index, const Member& element) override {
-        js::array_index_write(values, index) = read_document<T>(element, "An element store");
+        if (slot_of<T>(element) == js::Slot::hole)
+            js::array_empty_slot(values, index);
+        else
+            js::array_index_write(values, index) = read_document<T>(element, "An element store");
     }
     void gc_trace(const js::TraceVisitor& visitor) const override { visitor(values); }
 };
@@ -12499,9 +12582,7 @@ template <typename... Each>
 }
 template <typename T, typename Source>
 void append_elements(js::Array<T>& made, const js::Array<Source>& values, const char* site) {
-    made.reserve(values.size());
-    for (const auto& value : values)
-        made.push_back(read_document<T>(value, site));
+    append_slots(made, values, [&](const Source& value) { return read_document<T>(value, site); });
 }
 } // namespace detail
 

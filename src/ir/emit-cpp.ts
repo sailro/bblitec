@@ -743,6 +743,7 @@ export class ProgramEmitter {
     public readonly firstUseGlobal = emitLibrary.firstUseGlobal;
     public readonly intrinsicSpelling = emitLibrary.intrinsicSpelling;
     public readonly absentIsNull = emitLibrary.absentIsNull;
+    public readonly refusesHole = emitLibrary.refusesHole;
     public readonly nonNullStruct = emitLibrary.nonNullStruct;
     public readonly possibleArgumentValues = emitLibrary.possibleArgumentValues;
     public readonly receiverOperand = emitLibrary.receiverOperand;

@@ -238,6 +238,8 @@ export function nullish(
     which: "null" | "undefined" | "nullish",
     type?: ts.Type,
 ): Spelled {
+    if (operand.isAbsent)
+        return { cpp: operand.isAbsent(which), held: "boolean" };
     const variant = variantOf(operand.held);
     if (variant) {
         const hasNull = variant.absent === "null" || variant.absent === "both";
@@ -416,9 +418,9 @@ export function unary(
                 held: "number",
             };
         case "typeof": {
-            if (operand.held === "value" || operand.asValue)
+            if (operand.held === "value" || operand.exact)
                 return {
-                    cpp: `bbl::ir::type_of(${operand.asValue?.() ?? operand.cpp})`,
+                    cpp: `bbl::ir::type_of(${this.converted(operand, "value", node)})`,
                     held: "string",
                 };
             if (operand.held === "json")
@@ -502,6 +504,14 @@ export function binary(
     node: ts.Node,
     source: (IrExpression & { kind: "binary" }) | undefined,
 ): Spelled {
+    if (left.exact || right.exact)
+        return this.binary(
+            operator,
+            exactOperand(left),
+            exactOperand(right),
+            node,
+            source,
+        );
     const kinds = [left.held, right.held];
     const both = (kind: Held): boolean =>
         kinds.every((value) => heldEquals(value, kind));
@@ -895,6 +905,20 @@ export function absenceLayers(
         },
     };
 }
+
+/** A native array's read whose undefined and null compare apart (`Spelled.exact`), any other operand as it is. */
+const exactOperand = (operand: Operand): Operand => {
+    const { node, effects, onlyThrows, constant, exact } = operand;
+    return exact
+        ? {
+              ...exact(),
+              node,
+              effects,
+              constant,
+              ...(onlyThrows ? { onlyThrows } : {}),
+          }
+        : operand;
+};
 
 /** `===`: values compared unboxed where both are, else as dynamic values. */
 export function strictEquality(
@@ -1414,9 +1438,11 @@ export function template(
 ): Spelled {
     // Nothing checks a value asserted present (`x!`): its absence is text.
     const operands = expression.values.map((value) =>
-        assertedPresent(value)
-            ? this.unconverted(value, scope)
-            : this.operand(value, scope),
+        exactOperand(
+            assertedPresent(value)
+                ? this.unconverted(value, scope)
+                : this.operand(value, scope),
+        ),
     );
     return this.sequenced(operands, (values) => {
         const parts = expression.strings.flatMap((text, index) => {
