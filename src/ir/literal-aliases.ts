@@ -1481,11 +1481,12 @@ function answers(
         changesAny: (of) => {
             const held = objectsOf(of);
             if (held.size === 0) return !holdsNoLiteral(of.type);
-            const visited = new Set(hosted.flatMap((each) => [...each]));
+            const visited = new Set<MadeObject>();
             const stack = [...held];
             let mended = false;
             for (let next = stack.pop(); next; next = stack.pop()) {
-                if (visited.has(next)) continue;
+                if (visited.has(next) || hosted.some((each) => each.has(next)))
+                    continue;
                 visited.add(next);
                 if (isWritten(next)) return true;
                 mended ||= isWritten(next, NOT_FINITE);
