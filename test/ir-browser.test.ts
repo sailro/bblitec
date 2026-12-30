@@ -1400,7 +1400,7 @@ test("reads an element's layout extents, a created canvas's client box its UI re
         { fileName: "dom-layout-extents.ts" },
     );
     for (const pattern of [
-        /make_dom_rect\(box.left, box.top, box.bounding_width, box.bounding_height\)/,
+        /bbl::ir::dom_rect_of_box\(bbl::ui_get_client_rect\(\w+, \w+_panel\)\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
@@ -1967,7 +1967,7 @@ new Swatches().build();
     assert.match(
         compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
             .cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element inserted that the program may not know still queries the retained tree at run time.
     assert.match(
@@ -1977,7 +1977,7 @@ new Swatches().build();
             ),
             { fileName: "dom-query-retained.ts" },
         ).cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -2223,7 +2223,7 @@ test("reads and writes an element's dataset as its data attributes", () => {
     );
     for (const pattern of [
         /bbl::ui_set_attribute\(\w+, \w+card, "data-player-name", std::string\("ada"\)\);/,
-        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); if \(!found\.has_value\(\)\) return bbl::ir::Value\(\); return bbl::ir::Value\(\*found\);/,
+        /bbl::ir::found_text\(bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\)\)/,
     ])
         assert.match(cpp, pattern);
 });
@@ -3095,7 +3095,7 @@ test("appends to the document's body, and spread nodes in order", () => {
         { fileName: "dom-body.ts" },
     );
     for (const pattern of [
-        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /(?:const auto& parent = \w+list;|parent = \w+list)[^]*for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \}/,
         /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
     ])
         assert.match(cpp, pattern);

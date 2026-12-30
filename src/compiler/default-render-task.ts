@@ -25,9 +25,9 @@ export function defaultRenderTaskFunction(): {
     readonly lines: string[];
 } {
     return {
-        prototype: `void ${DEFAULT_RENDER_TASK_FUNCTION}(const bbl::Scene& scene);`,
+        prototype: `void ${DEFAULT_RENDER_TASK_FUNCTION}(bbl::Scene& scene);`,
         lines: [
-            `void ${DEFAULT_RENDER_TASK_FUNCTION}(const bbl::Scene& scene) {`,
+            `void ${DEFAULT_RENDER_TASK_FUNCTION}(bbl::Scene& scene) {`,
             '    if (!scene.engine) throw std::runtime_error("A scene render task requires its owning engine.");',
             "    if (scene.state->default_render_task && scene.state->default_render_task_handle.value == bbl::invalid_handle) {",
             "        auto& engine = *scene.engine;",

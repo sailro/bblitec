@@ -248,13 +248,30 @@ const LITERAL =
     /^(?:static_cast<[\w:]+>\(|std::string\(|std::string\{)?(?:-?[\d.]+(?:[eE][+-]?\d+)?[fu]?|true|false|"(?:[^"\\]|\\.)*"|\w+(?:::\w+)+)[)}]?$/;
 
 /**
+ * The aggregates `recordCpp` makes. Each field of one has an initializer in
+ * its declaration: a field left out is that, and no warning.
+ */
+export const RECORD_TYPES = [
+    "bbl::ComputeBindingOptions",
+    "bbl::ComputeDispatchOptions",
+    "bbl::ComputeDispatchSize",
+    "bbl::FogVolumeOptions",
+    "bbl::MsaaResolveTaskOptions",
+    "bbl::RenderTargetOptions",
+    "bbl::RenderTaskOptions",
+    "bbl::SsrCompositeTaskOptions",
+    "bbl::VolumetricFogDustTaskOptions",
+    "bbl::VolumetricFogOptions",
+] as const;
+
+/**
  * A new `type`, an aggregate, its `fields` given the values that follow each
  * in the order they are written, which is the order they evaluate in. Where
  * that is not the order `declared` declares them in, only literals move;
  * statements store the values where another would.
  */
 export function recordCpp(
-    type: string,
+    type: (typeof RECORD_TYPES)[number],
     fields: readonly (readonly [name: string, value: string])[],
     declared?: readonly string[],
 ): string {

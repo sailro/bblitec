@@ -3135,12 +3135,12 @@ struct FileTextureLoad;
  */
 struct ParallaxOcclusionProps {
     TextureData height_texture{};
-    std::optional<double> height_scale;
-    std::optional<double> height_center;
-    std::optional<std::string> height_channel;
-    std::optional<double> min_steps;
-    std::optional<double> max_steps;
-    std::optional<double> refinement_steps;
+    std::optional<double> height_scale{};
+    std::optional<double> height_center{};
+    std::optional<std::string> height_channel{};
+    std::optional<double> min_steps{};
+    std::optional<double> max_steps{};
+    std::optional<double> refinement_steps{};
 };
 
 /**
@@ -3385,7 +3385,7 @@ struct FogVolumeOptions {
     std::optional<StoredTexture> density_mask_texture{};
     Vec3 density_mask_tiling{1.0f, 1.0f, 1.0f};
     Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
-    std::string density_source_name;
+    std::string density_source_name{};
     std::uint32_t density_uniform_float_count = 0;
     FogSourceCallbacks density_callbacks{};
 };

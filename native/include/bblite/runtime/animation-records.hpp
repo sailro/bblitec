@@ -272,9 +272,9 @@ using PropertyAnimationManager = std::shared_ptr<PropertyAnimationManagerRecord>
 
 struct PropertyAnimationManagerOptions {
     double fixed_delta_ms = 0.0;
-    js::Callback<void(double)> on_update;
+    js::Callback<void(double)> on_update{};
     /** Overrides host inference when source options.engine was absent. */
-    std::optional<bool> source_engine_present;
+    std::optional<bool> source_engine_present{};
 };
 
 struct PropertyAnimationGroupOptions {

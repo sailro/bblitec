@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+    RECORD_TYPES,
     chainedLiteral,
     inPlaceCpp,
     inPlaceDeclaration,
@@ -10,6 +12,13 @@ import {
     recordCpp,
     renamed,
 } from "../src/cpp-in-place.js";
+import {
+    cppRecord,
+    optionalNativeFixtureTools,
+    runGeneratedProgram,
+} from "./native-fixture.js";
+
+const tools = optionalNativeFixtureTools();
 
 test("a lambda that runs no statement is the conditional expression that gives its value", () => {
     assert.equal(
@@ -97,7 +106,7 @@ test("the fields of a record evaluate in the order they are written", () => {
     const declared = ["a", "b", "c"];
     assert.equal(
         recordCpp(
-            "R",
+            "bbl::FogVolumeOptions",
             [
                 ["c", "true"],
                 ["a", "f()"],
@@ -105,30 +114,30 @@ test("the fields of a record evaluate in the order they are written", () => {
             ],
             declared,
         ),
-        "R{.a = f(), .b = g(), .c = true}",
+        "bbl::FogVolumeOptions{.a = f(), .b = g(), .c = true}",
     );
     assert.match(
         recordCpp(
-            "R",
+            "bbl::FogVolumeOptions",
             [
                 ["b", "g()"],
                 ["a", "f()"],
             ],
             declared,
         ),
-        /R record; record\.b = g\(\); record\.a = f\(\); return record;/,
+        /FogVolumeOptions record; record\.b = g\(\); record\.a = f\(\); return record;/,
     );
     // A read may see what the call before it wrote.
     assert.match(
         recordCpp(
-            "R",
+            "bbl::FogVolumeOptions",
             [
                 ["b", "g()"],
                 ["a", "x"],
             ],
             declared,
         ),
-        /R record;/,
+        /FogVolumeOptions record;/,
     );
 });
 
@@ -143,3 +152,45 @@ test("a literal of many calls, or with an item that takes statements, is not cha
         undefined,
     );
 });
+
+test(
+    "a record made of one of its fields compiles, the others left to their declarations",
+    { skip: !tools },
+    () => {
+        const headers = [
+            "runtime.hpp",
+            "pal_compute_binding.hpp",
+            "pal_compute_dispatch.hpp",
+        ];
+        const declarations = headers
+            .map((header) =>
+                readFileSync(`native/include/bblite/${header}`, "utf8"),
+            )
+            .join("\n");
+        const made = RECORD_TYPES.map((type) => {
+            const declaration = cppRecord(
+                declarations,
+                `struct ${type.replace("bbl::", "")} {`,
+            ).replace(/\/\*[^]*?\*\/|\/\/.*/g, "");
+            const field = /^\s+[\w:<>, ]+ (\w+)\s*(?:=|\{|;)/m.exec(
+                declaration,
+            )?.[1];
+            assert.ok(field, type);
+            return `static_cast<void>(${recordCpp(type, [[field, "{}"]])});`;
+        });
+        assert.equal(
+            runGeneratedProgram(
+                tools!,
+                "record-types-check",
+                `${headers.map((header) => `#include <bblite/${header}>\n`).join("")}#include <cstdio>
+int main() {
+    ${made.join("\n    ")}
+    std::puts("ok");
+}
+`,
+                { flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"] },
+            ).trim(),
+            "ok",
+        );
+    },
+);

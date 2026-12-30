@@ -4429,6 +4429,7 @@ function afterDefaultRenderTask(
         scene,
         "default_scene",
         (read) => `${DEFAULT_RENDER_TASK_FUNCTION}(${read}), ${value(read)}`,
+        "auto",
     );
 }
 
