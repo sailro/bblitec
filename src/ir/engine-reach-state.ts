@@ -1719,10 +1719,14 @@ export class ReachState {
         IrExpression,
         ObjectFacts["sceneTopologyState"][]
     >;
+    /** The assignments of a local the reach followed in run order. */
+    readonly followedAssigns: Set<IrExpression>;
     /** The calls that load a scene's environment. */
     readonly environmentLoads: Set<IrExpression>;
     /** What each `addToScene` call adds. */
     readonly sceneAdditions: Map<IrExpression, SceneAddition>;
+    /** Each `Object.assign` giving a mesh its material, and whether every walk of it knew both (`recordAssignedMaterial`). */
+    readonly assignedMaterials: Map<IrExpression, boolean>;
     /**
      * How deep the reach walks code out of run order (`reachUnordered`):
      * there a record may be one of several the run makes (a mesh's
@@ -2166,8 +2170,10 @@ export class ReachState {
         this.propertyGroups = false;
         this.registeredTopologies = [];
         this.sceneRegistrationTopologies = new Map();
+        this.followedAssigns = new Set();
         this.environmentLoads = new Set();
         this.sceneAdditions = new Map();
+        this.assignedMaterials = new Map();
         this.unorderedDepth = 0;
         this.walkedFunctions = [];
         this.sceneManifest = new SceneManifestRecorder({

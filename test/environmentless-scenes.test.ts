@@ -277,3 +277,142 @@ test("follows a scene without an environment through the functions that take it,
     const { registeredLightKinds: _, ...drawn } = held!;
     assert.deepEqual(drawn, ANYTHING);
 });
+
+/** A program whose `plain` scene loads no environment, `body` before the registrations and `register` the second one. */
+const beside = (body: string, register = "await registerScene(plain);") =>
+    twoScenes(body).replace("await registerScene(plain);", register);
+
+/** Whether the scenes without an environment may draw the ball's material. */
+function drawsBall(source: string, fileName: string): boolean {
+    const { manifest } = compileIrSource(source, { fileName });
+    const meshes = manifest.environmentlessScenes?.meshes;
+    const ball = manifest.scenePbrMaterials[1]!;
+    return (
+        manifest.optionalEnvironment === true ||
+        meshes === null ||
+        ball.unknownSceneMesh === true ||
+        (ball.sceneMeshIndices ?? []).some((index) => meshes?.includes(index))
+    );
+}
+
+const DEFAULTED =
+    "const reg = async (s: SceneContext = plain): Promise<void> => { await registerScene(s); };";
+const BALL = "addToScene(plain, ball);";
+const BOX = "addToScene(plain, box);";
+const FLAG = "const flag = performance.now() > 5;";
+
+test("follows a parameter's default value where a call leaves it out or passes undefined", () => {
+    for (const [name, body, register] of [
+        ["left-out", DEFAULTED, "await reg();"],
+        ["undefined", DEFAULTED, "await reg(undefined);"],
+        [
+            "unset",
+            `${DEFAULTED} let none: SceneContext | undefined;`,
+            "await reg(none);",
+        ],
+        [
+            "loaded-or-unset",
+            `${DEFAULTED} ${FLAG} let none: SceneContext | undefined = lit; if (flag) none = undefined;`,
+            "await reg(none);",
+        ],
+    ] as const) {
+        const source = beside(`${BALL} ${body}`, register);
+        assert.ok(drawsBall(source, `default-${name}.ts`), name);
+    }
+    const drawn = without(
+        beside(`${BALL} ${DEFAULTED}`, "await reg(undefined);"),
+        "default-precise.ts",
+    );
+    assert.deepEqual(drawn?.meshes, [1]);
+    assert.equal(drawn.clusteredLights, false);
+});
+
+test("sees a material or a child given to a mesh however the program writes it", () => {
+    for (const [name, body] of [
+        ["assign", "Object.assign(box, { material: ball.material });"],
+        [
+            "assign-function",
+            "const dress = (m: typeof box, from: typeof box): void => { Object.assign(m, { material: from.material }); }; dress(box, ball);",
+        ],
+        [
+            "assign-options",
+            "const options = { material: ball.material }; Object.assign(box, options);",
+        ],
+        [
+            "define",
+            'Object.defineProperty(box, "material", { value: ball.material });',
+        ],
+        [
+            "run-time-key",
+            `${FLAG} const put = (into: Record<string, unknown>, key: string, value: unknown): void => { into[key] = value; }; put(box as unknown as Record<string, unknown>, flag ? "material" : "name", ball.material);`,
+        ],
+        ["parent", "Object.assign(ball, { parent: box });"],
+        [
+            "define-parent",
+            "Object.defineProperties(ball, { parent: { value: box } });",
+        ],
+        [
+            "children",
+            "const { children } = box; box.children.push(ball); console.log(children.length);",
+        ],
+    ] as const)
+        assert.ok(
+            drawsBall(beside(`${BOX} ${body}`), `written-${name}.ts`),
+            name,
+        );
+    const named = without(
+        beside(`${BOX} Object.assign(box, { name: "crate" });`),
+        "written-name.ts",
+    );
+    assert.deepEqual(named?.meshes, [0]);
+    const assigned = without(
+        beside(`${BOX} Object.assign(box, { material: ball.material });`),
+        "written-known.ts",
+    );
+    assert.deepEqual(assigned?.meshes, [0]);
+});
+
+test("takes a variable a branch or a function gives another value for any of them", () => {
+    for (const [name, body, register] of [
+        ["mesh", "let m = box; if (flag) m = ball; addToScene(plain, m);"],
+        [
+            "mesh-by-call",
+            "let m = box; const swap = (): void => { m = ball; }; swap(); addToScene(plain, m);",
+        ],
+        [
+            "dressed",
+            `${BOX} let m = ball; if (flag) m = box; m.material = ball.material;`,
+        ],
+        [
+            "material-field",
+            `${BOX} const o = { worn: box.material }; if (flag) o.worn = ball.material; box.material = o.worn;`,
+        ],
+        [
+            "scene",
+            `${BALL} let s = lit; if (flag) s = plain;`,
+            "await registerScene(s);",
+        ],
+        [
+            "scene-choice",
+            `${BALL} const s = flag ? plain : lit;`,
+            "await registerScene(s);",
+        ],
+    ] as const)
+        assert.ok(
+            drawsBall(beside(`${FLAG} ${body}`, register), `given-${name}.ts`),
+            name,
+        );
+});
+
+test("composes the lights of each scene a registration may take", async () => {
+    const program = beside(
+        `${FLAG} addToScene(plain, createHemisphericLight([0, 1, 0], 1)); ${BALL} let s = lit; if (flag) s = plain;`,
+        "",
+    ).replace("await registerScene(lit);", "await registerScene(s);");
+    const { without: materials, arms } = await composed(
+        program,
+        "registered-either.ts",
+    );
+    assert.ok(materials.includes(1));
+    assert.ok(arms.includes("1 hemispheric"));
+});

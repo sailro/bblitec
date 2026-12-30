@@ -9,12 +9,26 @@
  * where every value its local takes is given one before it is registered
  * (`SceneEnvironments.loaded`), and what the others draw is read off every use
  * of the locals they may be in (`SceneEnvironments.draws`). A use this module
- * does not follow leaves the draws unknown, which composes every one.
+ * does not follow leaves the draws unknown, which composes every one. So does,
+ * for what it may touch, a material, a child or a value the reach has no
+ * record of (`propertyWrites`, `SceneEnvironments.guesses`).
  */
+import ts from "typescript";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import type { SceneManifestRecorder } from "../compiler/scene-manifest.js";
+import { presentMembers, unionMembers } from "../compiler/type-facts.js";
 import type { CompileAsset, LightKind } from "../compiler/types.js";
 import type { Reached, ReachState } from "./engine-reach-state.js";
-import { engineCallName, unview } from "./engine.js";
+import { definedProperties, libraryArguments } from "./defined-properties.js";
+import { isSceneNodeHandle } from "./engine-dispatch.js";
+import {
+    engineCallName,
+    generationValue,
+    holdsPrimitives,
+    objectFields,
+    UNKNOWN_AT_GENERATION,
+    unview,
+} from "./engine.js";
 import type {
     IrBlock,
     IrExpression,
@@ -22,7 +36,7 @@ import type {
     IrLocal,
     IrStatement,
 } from "./model.js";
-import { isNullishConstant } from "./model.js";
+import { isNullishConstant, isUndefinedConstant } from "./model.js";
 import { presentEngineHandleKind } from "./storage.js";
 import {
     argumentAt,
@@ -128,6 +142,64 @@ type SceneUse =
     /** Another local takes the scene. */
     | { readonly kind: "alias"; readonly local: IrLocal };
 
+/** The properties of a node that change what adding it to a scene draws. */
+const NODE_LINKS: ReadonlySet<string> = new Set([
+    "children",
+    "material",
+    "parent",
+]);
+
+/** The library calls that write properties on the object they are given. */
+const WRITES_PROPERTIES = /^(?:Object|Reflect)\.(?:assign|set|define\w+)$/;
+
+/** The properties `value` writes on an object, `names` undefined where they may be any. */
+interface PropertyWrites {
+    readonly object: IrExpression;
+    readonly names: readonly string[] | undefined;
+}
+
+/** What `value` writes, however it is written; undefined for an expression that writes no property. */
+function propertyWrites(value: IrExpression): PropertyWrites | undefined {
+    if (value.kind === "assign" || value.kind === "update") {
+        const { target } = value;
+        if (target.kind === "property")
+            return { object: target.object, names: [target.name] };
+        if (target.kind !== "element") return undefined;
+        const key = generationValue(target.index);
+        // An array's element, or a value that is neither node nor material.
+        if (
+            (key !== UNKNOWN_AT_GENERATION && typeof key !== "string") ||
+            target.index.type.flags & ts.TypeFlags.NumberLike ||
+            value.kind === "update" ||
+            holdsPrimitives(value.value.type)
+        )
+            return undefined;
+        return {
+            object: target.object,
+            names: typeof key === "string" ? [key] : undefined,
+        };
+    }
+    if (
+        value.kind !== "call" ||
+        value.callee.kind !== "intrinsic" ||
+        !WRITES_PROPERTIES.test(value.callee.name) ||
+        !value.arguments[0]
+    )
+        return undefined;
+    const object = value.arguments[0].value;
+    const defined = definedProperties(value);
+    if (defined) return { object, names: [...defined.descriptors.keys()] };
+    const sources = libraryArguments(value, "Object.assign")
+        ?.slice(1)
+        .map(objectFields);
+    return {
+        object,
+        names: sources?.every((fields) => fields !== undefined)
+            ? sources.flatMap((fields) => [...fields.keys()])
+            : undefined,
+    };
+}
+
 const holdsScene = (local: IrLocal): boolean =>
     presentEngineHandleKind(local.type) === "scene";
 
@@ -137,6 +209,25 @@ function sceneLocal(value: IrExpression | undefined): IrLocal | undefined {
     return read?.kind === "local" && holdsScene(read.local)
         ? read.local
         : undefined;
+}
+
+const mayBeUndefined = (type: ts.Type): boolean =>
+    unionMembers(type).some(
+        ({ flags }) =>
+            (flags &
+                (ts.TypeFlags.Undefined |
+                    ts.TypeFlags.Any |
+                    ts.TypeFlags.Unknown)) !==
+            0,
+    );
+
+/** Whether `call` passes nothing at `index`, no spread argument standing there. */
+function leavesOut(call: IrExpression, index: number): boolean {
+    return (
+        (call.kind === "call" || call.kind === "new") &&
+        call.arguments.length <= index &&
+        !call.arguments.some((each) => each.spread)
+    );
 }
 
 /** Whether a statement of a block may leave it before the next one. */
@@ -170,21 +261,112 @@ class SceneEnvironments {
     /** The function each call that takes a scene is in. */
     private readonly owners = new Map<IrExpression, IrFunction>();
     /** Whether the program puts a node under another, which an addition then adds too. */
-    private parents = false;
+    private readonly parents: boolean;
+    /** Whether it gives a mesh a material the reach did not record. */
+    private readonly reassigned: boolean;
+    /** The type of a mesh, where the program has one. */
+    private mesh: ts.Type | undefined;
+    /** What each type assertion gives a type of its own. */
+    private readonly views: (IrExpression & { kind: "view" })[] = [];
+    /** The writes that may be a node's `parent`, `children` or `material`, by the expression making them. */
+    private readonly nodeWrites = new Map<IrExpression, PropertyWrites>();
     private readonly functionLoads = new Map<string, boolean>();
+    /** How many values each local, and each field name, holding an engine object takes, and whether run order missed one of them. */
+    private readonly values = new Map<
+        IrLocal | string,
+        { readonly scene: boolean; count: number; missed: boolean }
+    >();
 
     public constructor(private readonly state: ReachState) {
         for (const [fn, sites] of state.callSites)
             for (const site of sites) this.callees.set(site, fn);
         for (const fn of state.program.functions) this.index(fn);
+        const asserted = new Set<ts.Type>();
+        for (const view of this.views)
+            if (this.mayBeNode(unview(view).type, asserted))
+                for (const member of presentMembers(view.type))
+                    asserted.add(member);
+        const nodes = [...this.nodeWrites].filter(
+            ([, { object }]) =>
+                this.mayBeNode(object.type, asserted) ||
+                this.mayBeNode(unview(object).type, asserted),
+        );
+        const writes = (...sought: string[]) =>
+            nodes.filter(
+                ([, { names }]) =>
+                    !names || sought.some((name) => names.includes(name)),
+            );
+        this.parents = writes("parent", "children").length > 0;
+        this.reassigned = writes("material").some(
+            ([value, { object }]) =>
+                !(value.kind === "assign"
+                    ? presentEngineHandleKind(unview(object).type) === "mesh"
+                    : state.assignedMaterials.get(value)),
+        );
+    }
+
+    /** Whether a value of type `type` may be a scene node or a light, `asserted` the types an assertion gives one. */
+    private mayBeNode(type: ts.Type, asserted: ReadonlySet<ts.Type>): boolean {
+        const { checker } = this.state;
+        return presentMembers(type).some((member) => {
+            const kind = pinnedHandleKind(member);
+            if (kind !== undefined)
+                return kind === "light" || isSceneNodeHandle(kind);
+            if (
+                asserted.has(member) ||
+                member.flags &
+                    (ts.TypeFlags.Any |
+                        ts.TypeFlags.Unknown |
+                        ts.TypeFlags.NonPrimitive |
+                        ts.TypeFlags.TypeParameter)
+            )
+                return true;
+            if (member.isIntersection())
+                return member.types.some((part) =>
+                    this.mayBeNode(part, asserted),
+                );
+            return (
+                this.mesh !== undefined &&
+                !holdsPrimitives(member) &&
+                checker.isTypeAssignableTo(this.mesh, member)
+            );
+        });
     }
 
     private index(fn: IrFunction): void {
+        fn.parameters.forEach(({ local, initializer }, index) => {
+            if (local.reassigned)
+                this.values.set(local, {
+                    scene: holdsScene(local),
+                    count: 1,
+                    missed: false,
+                });
+            if (!initializer) return;
+            // An argument that may be undefined leaves it either value.
+            this.gives(local, initializer, true);
+            for (const site of this.state.callSites.get(fn) ?? []) {
+                const passed = argumentAt(site, index);
+                if (
+                    passed &&
+                    !isUndefinedConstant(passed) &&
+                    mayBeUndefined(unview(passed).type)
+                )
+                    this.gives(local, passed, true);
+            }
+        });
         const visit = this.visitor((local, use) => {
             const uses = this.uses.get(local);
             if (uses) uses.push(use);
             else this.uses.set(local, [use]);
         });
+        for (const { local, initializer } of fn.parameters) {
+            const scene = holdsScene(local) && sceneLocal(initializer);
+            if (!scene) continue;
+            const uses = this.uses.get(scene);
+            const alias: SceneUse = { kind: "alias", local };
+            if (uses) uses.push(alias);
+            else this.uses.set(scene, [alias]);
+        }
         const write = (local: IrLocal, value: IrExpression): void => {
             if (!holdsScene(local)) return;
             const writes = this.writes.get(local);
@@ -195,20 +377,42 @@ class SceneEnvironments {
             fn,
             (value) => {
                 visit.expression(value);
-                if (value.kind === "assign") {
-                    if (value.target.kind === "local")
-                        write(value.target.local, value.value);
-                    if (
-                        value.target.kind === "property" &&
-                        value.target.name === "parent"
-                    )
-                        this.parents = true;
+                if (value.kind === "assign" && value.target.kind === "local") {
+                    write(value.target.local, value.value);
+                    this.gives(
+                        value.target.local,
+                        value.value,
+                        !this.state.followedAssigns.has(value),
+                    );
                 }
+                // The reach reads a literal's field as the literal gives it.
                 if (
-                    (value.kind === "property" && value.name === "children") ||
-                    engineCallName(value) === "setParent"
+                    value.kind === "assign" &&
+                    value.target.kind === "property" &&
+                    presentEngineHandleKind(value.target.object.type) ===
+                        undefined
                 )
-                    this.parents = true;
+                    this.gives(value.target.name, value.value, true);
+                for (const [name, given] of objectFields(value) ?? [])
+                    this.gives(name, given, false);
+                if (value.kind === "view") this.views.push(value);
+                if (pinnedHandleKind(value.type) === "mesh")
+                    this.mesh ??= value.type;
+                const child =
+                    engineCallName(value) === "setParent"
+                        ? argumentAt(value, 0)
+                        : undefined;
+                // A list of children read may be changed.
+                const written = child
+                    ? { object: child, names: ["parent"] }
+                    : value.kind === "property" && value.name === "children"
+                      ? { object: value.object, names: ["children"] }
+                      : propertyWrites(value);
+                if (
+                    !written?.names ||
+                    written.names.some((name) => NODE_LINKS.has(name))
+                )
+                    if (written) this.nodeWrites.set(value, written);
                 if (
                     (value.kind === "call" || value.kind === "new") &&
                     value.arguments.some((each) => sceneLocal(each.value))
@@ -219,9 +423,44 @@ class SceneEnvironments {
                 visit.statement(statement);
                 if (statement.kind !== "declare") return;
                 this.declared.add(statement.local);
-                if (statement.initializer)
-                    write(statement.local, statement.initializer);
+                if (!statement.initializer) return;
+                write(statement.local, statement.initializer);
+                this.gives(statement.local, statement.initializer, false);
             },
+        );
+    }
+
+    /** Counts a value given to `holder`, a local or a program object's field by its name, `missed` where run order did not follow it. */
+    private gives(
+        holder: IrLocal | string,
+        value: IrExpression,
+        missed: boolean,
+    ): void {
+        const type = typeof holder === "string" ? value.type : holder.type;
+        const kinds = presentMembers(type).map(pinnedHandleKind);
+        if (
+            isNullishConstant(value) ||
+            kinds.every((kind) => kind === undefined)
+        )
+            return;
+        const known = this.values.get(holder) ?? {
+            scene: kinds.includes("scene"),
+            count: 0,
+            missed: false,
+        };
+        known.count++;
+        known.missed ||= missed;
+        this.values.set(holder, known);
+    }
+
+    /**
+     * Whether a local or a field holding a scene, or with `scene` false
+     * another engine object, may hold another value than the one run order
+     * gave it: one a branch or a function gives it.
+     */
+    public guesses(scene: boolean): boolean {
+        return [...this.values.values()].some(
+            (each) => each.missed && each.count > 1 && each.scene === scene,
         );
     }
 
@@ -322,10 +561,18 @@ class SceneEnvironments {
         };
     }
 
-    /** Whether every scene the registration `call` registers was given its environment before it. */
+    /**
+     * Whether every scene the registration `call` registers has its
+     * environment: one the reach knows, where the program loads it; another,
+     * where the program gives it one before it. The runtime draws a scene with
+     * the environment it has then, and refuses a frame before a later load.
+     */
     public loaded(call: IrExpression): boolean {
         const topologies = this.state.sceneRegistrationTopologies.get(call);
-        if (topologies?.every((topology) => topology?.loadsEnvironment))
+        if (
+            !this.guesses(true) &&
+            topologies?.every((topology) => topology?.loadsEnvironment)
+        )
             return true;
         const local = sceneLocal(argumentAt(call, 0));
         return local !== undefined && this.loadedBefore(call, local, new Set());
@@ -348,8 +595,10 @@ class SceneEnvironments {
                 if (this.stores(statement, local)) return false;
             }
         const index = fn.parameters.findIndex((each) => each.local === local);
+        // A call may leave a parameter its default value, another scene.
         return (
             index >= 0 &&
+            !fn.parameters[index]!.initializer &&
             !local.reassigned &&
             !!this.sitesOf(fn)?.every((each) => {
                 const passed = sceneLocal(argumentAt(each, index));
@@ -582,6 +831,7 @@ class SceneEnvironments {
         const meshes = new Set<number>();
         const assets = new Set<CompileAsset>();
         const lightKinds = new Set<LightKind>();
+        const guesses = this.guesses(false);
         let anyMesh = false;
         let anyLight = false;
         let clusteredLights = false;
@@ -598,6 +848,7 @@ class SceneEnvironments {
                 // A child is added with the node it is under.
                 const tree =
                     !addition ||
+                    guesses ||
                     (this.parents &&
                         (addition.anyMesh ||
                             addition.meshes.size > 0 ||
@@ -615,6 +866,7 @@ class SceneEnvironments {
             assets: anyMesh ? null : [...assets],
             lightKinds: anyLight ? null : [...lightKinds],
             clusteredLights,
+            anyMaterial: guesses || this.reassigned,
         };
     }
 
@@ -642,37 +894,52 @@ class SceneEnvironments {
             (each) => each.local === local,
         );
         if (index < 0) return writes && this.declared.has(local);
+        const { initializer } = local.function.parameters[index]!;
         return (
             writes &&
-            !!this.sitesOf(local.function)?.every((site) =>
-                this.sources(argumentAt(site, index), locals),
-            )
+            (!initializer || this.sources(initializer, locals)) &&
+            !!this.sitesOf(local.function)?.every((site) => {
+                const passed = argumentAt(site, index);
+                // Left out, it is the default value.
+                return passed || !initializer
+                    ? this.sources(passed, locals)
+                    : leavesOut(site, index);
+            })
         );
     }
 }
 
 /**
- * Records what the registered scenes without an environment draw, in a
- * program that registers several scenes, one of which at least the reach does
- * not see load one. An asset may bring the environment the program draws with.
+ * Records, in a program that makes several scenes, what those it registers
+ * without an environment draw. An asset may bring the environment the program
+ * draws with.
  */
 export function recordEnvironmentlessScenes(state: ReachState): void {
     const registrations = [...state.sceneRegistrationTopologies];
+    const { registeredTopologies } = state;
+    if (state.scenes.length < 2 || registeredTopologies.length === 0) return;
+    const scenes = new SceneEnvironments(state);
+    const guessed = scenes.guesses(true);
+    // The one scene registered may be any of them, whose lights differ.
+    if (guessed || registeredTopologies.every((topology) => !topology))
+        registeredTopologies.push(undefined);
     if (
-        state.registeredTopologies.length < 2 ||
-        registrations.every(([, topologies]) =>
-            topologies.every((topology) => topology?.loadsEnvironment),
-        )
+        registeredTopologies.length < 2 ||
+        (!guessed &&
+            registrations.every(([, topologies]) =>
+                topologies.every((topology) => topology?.loadsEnvironment),
+            ))
     )
         return;
-    const scenes = new SceneEnvironments(state);
     const without = registrations
         .map(([call]) => call)
         .filter((call) => !scenes.loaded(call));
     state.sceneManifest.recordEnvironmentlessScenes(
         scenes.draws(without),
-        without.flatMap(
-            (call) => state.sceneRegistrationTopologies.get(call) ?? [],
+        without.flatMap((call) =>
+            guessed
+                ? [undefined]
+                : (state.sceneRegistrationTopologies.get(call) ?? []),
         ),
     );
 }

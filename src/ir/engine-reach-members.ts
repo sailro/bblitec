@@ -178,6 +178,7 @@ import {
     heldValue,
     isGenerationRecord,
     localInitializer,
+    objectFields,
     objectField,
     passedArguments,
     deviceQueueCall,
@@ -219,6 +220,7 @@ import type {
     IrPlace,
 } from "./model.js";
 import { IrRefusal, refuse } from "./refusal.js";
+import { libraryArguments } from "./defined-properties.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,
@@ -1753,6 +1755,55 @@ function recursiveMeshWalkStore(node: ts.Node): boolean {
         ts.isForOfStatement(loop) &&
         isRecursiveImportedMeshWalk(loop, binding) === node
     );
+}
+
+/**
+ * The store of its material that `Object.assign(mesh, { material })` makes,
+ * written out; undefined for another expression.
+ */
+export function assignedMaterial(
+    value: IrExpression,
+): Parameters<typeof recordedStore>[1] | undefined {
+    if (value.kind !== "call") return undefined;
+    const [object, source, ...rest] =
+        libraryArguments(value, "Object.assign") ?? [];
+    const material =
+        source && rest.length === 0
+            ? objectFields(source)?.get("material")
+            : undefined;
+    return object && material && presentEngineHandleKind(object.type) === "mesh"
+        ? {
+              node: value.node,
+              type: material.type,
+              kind: "assign",
+              target: { kind: "property", object, name: "material" },
+              value: material,
+          }
+        : undefined;
+}
+
+/**
+ * Records the material `call` gives a mesh by `Object.assign`, as its store
+ * would, where the reach knows both; the run gives it any other.
+ */
+export function recordAssignedMaterial(
+    state: ReachState,
+    call: IrExpression,
+    ordered: boolean,
+): void {
+    const stored = assignedMaterial(call);
+    if (stored?.target.kind !== "property") return;
+    const { target } = stored;
+    const owner = state.walk.runtimeValue(target.object);
+    const material = state.walk.runtimeValue(stored.value);
+    const known =
+        (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+        material?.kind === "material";
+    state.assignedMaterials.set(
+        call,
+        known && state.assignedMaterials.get(call) !== false,
+    );
+    if (known) recordedStore(state, stored, target, owner, material, ordered);
 }
 
 /**

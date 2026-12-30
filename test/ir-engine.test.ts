@@ -22280,3 +22280,47 @@ void main();
         ),
     );
 });
+
+test("records a mesh's material given by Object.assign as its store does", () => {
+    const records = (made: string, given: string): string => {
+        const { manifest } = compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createShaderMaterial, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const material = ${made};
+    ${given}
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "assigned-material.ts" },
+        );
+        return JSON.stringify([
+            manifest.features,
+            manifest.sceneMeshes,
+            manifest.scenePbrMaterials,
+        ]);
+    };
+    const later = (store: string): string =>
+        `canvas.addEventListener("click", () => { ${store} });`;
+    const stored = "box.material = material;";
+    const assigned = "Object.assign(box, { material });";
+    for (const made of [
+        "createPbrMaterial({ metallicFactor: 1, alpha: 0.5 })",
+        "createStandardMaterial()",
+        'createShaderMaterial({ name: "flat", vertexSource: "@vertex fn mainVertex(@location(0) position: vec3f) -> @builtin(position) vec4f { return vec4f(position, 1.0); }", fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4f { return vec4f(1.0); }", attributes: ["position"], uniforms: [] })',
+    ]) {
+        assert.equal(records(made, assigned), records(made, stored), made);
+        assert.equal(
+            records(made, later(assigned)),
+            records(made, later(stored)),
+            made,
+        );
+    }
+});

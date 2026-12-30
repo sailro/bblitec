@@ -618,7 +618,9 @@ export async function composeScenePipeline({
         sceneGroups.push({
             arms: await armsOf(
                 staticArms &&
-                    unionLightArms(environmentless.registeredLightKinds),
+                    !environmentless.registeredLightKinds.includes(null)
+                    ? unionLightArms(environmentless.registeredLightKinds)
+                    : undefined,
                 reachedToneMappingStates(sharedPinnedContext(), {
                     ...toneMapping,
                     features: [],

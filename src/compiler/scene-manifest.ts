@@ -1545,6 +1545,8 @@ export class SceneManifestRecorder {
             | (Pick<EnvironmentlessScenes, "lightKinds" | "clusteredLights"> & {
                   readonly meshes: readonly number[] | null;
                   readonly assets: readonly CompileAsset[] | null;
+                  /** Whether a mesh may be given a material no record tells. */
+                  readonly anyMaterial: boolean;
               })
             | undefined,
         topologies: readonly ObjectFacts["sceneTopologyState"][],
@@ -1568,13 +1570,15 @@ export class SceneManifestRecorder {
             draws.meshes.length + draws.assets.length > 0;
         const anyMaterial =
             drawsMesh &&
-            (this.unknownMaterialMeshProfiles.size > 0 ||
+            (draws.anyMaterial ||
+                this.unknownMaterialMeshProfiles.size > 0 ||
                 this.loadedMaterialReassigned);
         const loadedMaterial = draws.meshes?.some(
             (index) => this.sceneMeshes[index]?.assetPbrMaterial,
         );
         this.environmentlessScenes = {
-            ...draws,
+            lightKinds: draws.lightKinds,
+            clusteredLights: draws.clusteredLights,
             meshes:
                 anyMaterial || !draws.meshes
                     ? null
