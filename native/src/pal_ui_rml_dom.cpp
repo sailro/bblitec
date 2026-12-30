@@ -2388,37 +2388,42 @@ UiElementRef ui_labeled_control(Engine& engine, UiElementHandle label) {
                                                                 : UiElementRef{};
 }
 
-/** What a click on an input does. */
-UiActivationKind ui_input_activation(Engine& engine, UiElementHandle element) {
-    if (ui_activation_disabled(ui_element(engine, element)))
-        return UiActivationKind::Inert;
+/** What a click on an input does. No press clicks a disabled one; a click the program constructs
+ * does, and Chromium then still checks a box but opens no picker. */
+UiActivationKind ui_input_activation(Engine& engine, UiElementHandle element, bool left_button) {
     const std::string type = ui_element_type(engine, element);
-    return type == "checkbox" ? UiActivationKind::Checkbox
-           : type == "radio"  ? UiActivationKind::Radio
-           : type == "color"  ? UiActivationKind::Color
-           : type == "file"   ? UiActivationKind::File
-                              : UiActivationKind::Inert;
+    if (type == "checkbox" || type == "radio")
+        return !left_button         ? UiActivationKind::Inert
+               : type == "checkbox" ? UiActivationKind::Checkbox
+                                    : UiActivationKind::Radio;
+    return ui_activation_disabled(ui_element(engine, element)) ? UiActivationKind::Inert
+           : type == "color"                                   ? UiActivationKind::Color
+           : type == "file"                                    ? UiActivationKind::File
+                                                               : UiActivationKind::Inert;
 }
 } // namespace
 
-UiActivationTarget ui_activation_target(Engine& engine, const std::vector<DomEventTarget>& path) {
+UiActivationTarget ui_activation_target(Engine& engine, const PlatformMouseEvent& click) {
+    const auto& state = dom_event_state(click);
+    const bool left_button = click.button == 0;
     // Interactive content that has no activation of its own: a label around it leaves it alone.
     bool interactive = false;
-    for (const auto& target : path) {
+    const std::span path(state.path);
+    for (const auto& target : state.bubbles ? path : path.first(1)) {
         if (target.kind != DomEventTargetKind::Element || !dom_target_current(engine, target))
             continue;
         const UiElementHandle element{target.element, target.generation};
         const auto& record = ui_element(engine, element);
         if (ui_is_link(record))
-            return {UiActivationKind::Link, element};
+            return {left_button ? UiActivationKind::Link : UiActivationKind::Inert, element};
 #if BBLITE_HAS_BROWSER_FILE
         if (!record.download_name.empty())
-            return {UiActivationKind::File, element};
+            return {left_button ? UiActivationKind::File : UiActivationKind::Inert, element};
 #endif
         if (record.svg_namespace)
             continue;
         if (record.tag == "input")
-            return {ui_input_activation(engine, element), element};
+            return {ui_input_activation(engine, element, left_button), element};
         if (record.tag == "button" || record.tag == "select" || record.tag == "textarea")
             return {UiActivationKind::Inert, element};
         if (record.tag == "label")
@@ -2433,23 +2438,24 @@ UiActivationTarget ui_activation_target(Engine& engine, const std::vector<DomEve
 
 bool ui_ignores_activation_key(Engine& engine, const PlatformMouseEvent& click,
                                UiActivationKey key) {
-    const auto [kind, element] = ui_activation_target(engine, dom_event_state(click).path);
+    const auto [kind, element] = ui_activation_target(engine, click);
     if (key == UiActivationKey::Space)
         return kind == UiActivationKind::Link ||
                (kind == UiActivationKind::Radio && ui_get_checked(engine, element));
     return kind == UiActivationKind::Checkbox || kind == UiActivationKind::Radio;
 }
 
-UiActivation::UiActivation(Engine& engine, const std::vector<DomEventTarget>& path)
-    : engine_(engine) {
-    const auto found = ui_activation_target(engine, path);
+UiActivation::UiActivation(Engine& engine, const PlatformMouseEvent& click) : engine_(engine) {
+    const auto found = ui_activation_target(engine, click);
     kind_ = found.kind;
     if (kind_ == UiActivationKind::Inert)
         return;
     // A listener may take the element out of its last place.
     target_ = ui_element_ref(engine, found.element);
-    if (path.front().kind == DomEventTargetKind::Element)
-        origin_ = {path.front().element, path.front().generation};
+    const auto& state = dom_event_state(click);
+    trusted_ = state.trusted;
+    if (const auto& clicked = state.path.front(); clicked.kind == DomEventTargetKind::Element)
+        origin_ = {clicked.element, clicked.generation};
     if (kind_ != UiActivationKind::Checkbox && kind_ != UiActivationKind::Radio)
         return;
     was_checked_ = ui_get_checked(engine, target_);
@@ -2512,7 +2518,7 @@ void UiActivation::finish(bool canceled) {
             ui_contains(engine_, control, origin_))
             return;
         ui_focus(engine_, control);
-        ui_click(engine_, control, true);
+        ui_click(engine_, control, trusted_);
         return;
     }
     default:

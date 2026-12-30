@@ -636,9 +636,9 @@ struct UiActivationTarget {
     UiElementHandle element{};
 };
 
-/** The nearest element of a click's path that acts on it, itself included; an inert one stops
- * the search, as a button in a label does. */
-UiActivationTarget ui_activation_target(Engine& engine, const std::vector<DomEventTarget>& path);
+/** The element clicked, or where the click bubbles the nearest one around it, that acts on it; an
+ * inert one stops the search, as a button in a label does. */
+UiActivationTarget ui_activation_target(Engine& engine, const PlatformMouseEvent& click);
 
 /** Whether what a click would activate ignores the key that makes it: Enter leaves a checkbox and
  * a radio alone, and Space a link and a checked radio. */
@@ -650,7 +650,7 @@ bool ui_ignores_activation_key(Engine& engine, const PlatformMouseEvent& click,
  * back when a listener canceled the click. */
 class UiActivation {
 public:
-    UiActivation(Engine& engine, const std::vector<DomEventTarget>& path);
+    UiActivation(Engine& engine, const PlatformMouseEvent& click);
     void finish(bool canceled);
 
 private:
@@ -661,13 +661,15 @@ private:
     /** The element clicked. */
     UiElementHandle origin_{};
     bool was_checked_ = false;
+    /** Whether the user made the click, and so the one a label passes on. */
+    bool trusted_ = false;
 };
 #endif
 
 /** Dispatches a click where script runs: its listeners, then what it activates. */
 inline void dispatch_dom_click(Engine& engine, const PlatformMouseEvent& event) {
 #if BBLITE_HAS_UI
-    UiActivation activation(engine, dom_event_state(event).path);
+    UiActivation activation(engine, event);
 #endif
     if (engine.dom_input)
         engine.dom_input->pointer.dispatch(event, &engine);

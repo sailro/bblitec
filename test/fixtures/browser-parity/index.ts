@@ -4,6 +4,7 @@ import {
     colorActivation,
     radioActivation,
 } from "./activation.js";
+import { dispatchedActivation } from "./dispatched.js";
 import { focusTargets } from "./focus.js";
 import { reloads } from "./images.js";
 import { lines } from "./log.js";
@@ -19,6 +20,7 @@ async function main(): Promise<void> {
     ancestorActivation();
     radioActivation();
     colorActivation();
+    dispatchedActivation();
     markup();
     urls();
     prompt();

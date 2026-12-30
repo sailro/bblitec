@@ -31,10 +31,10 @@ void set_canvas_dataset(Engine&, std::string, std::string) { assert(false); }
 bool ui_ignores_activation_key(Engine&, const PlatformMouseEvent&, UiActivationKey) {
     return false;
 }
-UiActivation::UiActivation(Engine& engine, const std::vector<DomEventTarget>&) : engine_(engine) {}
+UiActivation::UiActivation(Engine& engine, const PlatformMouseEvent&) : engine_(engine) {}
 void UiActivation::finish(bool) {
     static_cast<void>(engine_);
-    assert(kind_ == UiActivationKind::Inert && !was_checked_);
+    assert(kind_ == UiActivationKind::Inert && !was_checked_ && !trusted_);
 }
 #endif
 } // namespace bbl

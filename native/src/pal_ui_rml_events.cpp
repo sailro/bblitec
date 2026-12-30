@@ -116,19 +116,18 @@ void UiClickListener::ProcessEvent(Rml::Event& event) {
     if (ui_scrollbar_hit(event.GetTargetElement()))
         return;
     auto& engine = runtime.engine;
-    const auto path = runtime.event_path(event.GetTargetElement());
+    const auto click = ui_click_event(runtime.event_path(event.GetTargetElement()), true);
     if (!engine.dom_input || !engine.dom_input->native_pointer_default) {
         const auto batch = std::make_shared<DomEventBatch>();
-        batch->events.push_back({.payload = ui_click_event(path, true),
-                                 .controls_default = true,
-                                 .key = runtime.activation_key});
+        batch->events.push_back(
+            {.payload = click, .controls_default = true, .key = runtime.activation_key});
         dispatch_dom_batch(engine, batch);
         if (batch->ready() && batch->default_prevented) {
             runtime.default_prevented = true;
             event.StopPropagation();
         }
     }
-    if (ui_activation_target(engine, path).kind != UiActivationKind::Inert)
+    if (ui_activation_target(engine, click).kind != UiActivationKind::Inert)
         event.StopPropagation();
 }
 

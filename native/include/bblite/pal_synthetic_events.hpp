@@ -161,6 +161,11 @@ synthetic_keyboard_event_from_options(std::string type, const js::JsonValue& opt
     }
     if (keyboard)
         dom_input(engine).keyboard.dispatch(*keyboard, &engine);
+    else if (event.dom->type == "click" &&
+             (event.event().payload_kind == OwnedDomEvent::Kind::Mouse ||
+              event.event().payload_kind == OwnedDomEvent::Kind::Pointer))
+        // Only a MouseEvent's click activates what it reaches, and a wheel's is none to Chromium.
+        dispatch_dom_click(engine, event.event());
     else
         dom_input(engine).pointer.dispatch(event.event(), &engine);
     return !event.is_default_prevented();
