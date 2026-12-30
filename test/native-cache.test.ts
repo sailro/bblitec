@@ -455,6 +455,102 @@ target_sources(check PRIVATE $<TARGET_OBJECTS:app>)
     assert.deepEqual(rebuild("46"), ["direct_cache_hit", "direct_cache_hit"]);
 });
 
+test("a tree whose headers reach Ninja's path limit builds, without the paths other checkouts share", (t) => {
+    const tools = discoverDevelopmentTools();
+    if (process.platform !== "win32" || !tools.cmake || !tools.ccache) {
+        t.skip("Windows, CMake and ccache are required.");
+        return;
+    }
+    const windows = discoverWindowsBuildTools("clangcl");
+    const root = mkdtempSync(join(tmpdir(), "bblite-path-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const native = join(root, "native");
+    const file = (path: string, text: string): void => {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, text);
+    };
+    file(
+        join(native, "main.cpp"),
+        `#include <bblite/value.hpp>
+#if FIXTURE_PHYSICS
+#include <bullet/btDispatcher.h>
+#endif
+int main() { return 0; }
+`,
+    );
+    file(
+        join(native, "CMakeLists.txt"),
+        `cmake_minimum_required(VERSION 3.24)
+project(path_fixture LANGUAGES CXX)
+set(BBLITE_NATIVE_ROOT "${cmakePath(native)}")
+include("${cmakePath(resolve("native/compiler-cache.cmake"))}")
+add_executable(check main.cpp)
+target_include_directories(check PRIVATE
+    "\${BBLITE_GENERATED_DIR}/upstream/include"
+    "\${VCPKG_INSTALLED_DIR}/\${VCPKG_TARGET_TRIPLET}/include")
+target_compile_definitions(check PRIVATE "$<$<IN_LIST:physics,\${BBLITE_DEPENDENCIES}>:FIXTURE_PHYSICS=1>")
+`,
+    );
+    // Builds a tree in which the header Ninja resolves from the build folder,
+    // the generated one or Bullet's, takes `length` characters, and says
+    // whether ccache kept base_dir.
+    const keepsBaseDirectory = (
+        padded: "generated" | "install",
+        length: number,
+        dependencies = "",
+    ): boolean => {
+        const name = `${padded}-${length}-${dependencies}`;
+        const build = join(native, name);
+        const headers = {
+            generated: "upstream/include/bblite/value.hpp",
+            install: "x64-windows/include/bullet/btDispatcher.h",
+        };
+        const folder = (tree: "generated" | "install"): string => {
+            const parent = join(root, `${name}-${tree}`);
+            const spelled = `${build}\\${relative(build, join(parent, "x", headers[tree]))}`;
+            const directory = join(
+                parent,
+                "x".repeat(tree === padded ? length - spelled.length + 1 : 1),
+            );
+            file(join(directory, headers[tree]), "#pragma once\n");
+            return directory;
+        };
+        const run = (args: string[]): string =>
+            execFileSync(tools.cmake!, args, {
+                env: windows.environment,
+                encoding: "utf8",
+                stdio: "pipe",
+            });
+        run([
+            "-S",
+            native,
+            "-B",
+            build,
+            "-G",
+            "Ninja",
+            `-DCMAKE_MAKE_PROGRAM=${windows.ninja}`,
+            `-DCMAKE_CXX_COMPILER=${windows.compiler}`,
+            `-DBBLITE_GENERATED_DIR=${cmakePath(folder("generated"))}`,
+            `-DBBLITE_CCACHE=${tools.ccache}`,
+            `-DBBLITE_NATIVE_CACHE_DIR=${join(root, "cache")}`,
+            `-DBBLITE_DEPENDENCIES=${dependencies}`,
+            `-DVCPKG_INSTALLED_DIR=${cmakePath(folder("install"))}`,
+            "-DVCPKG_TARGET_TRIPLET=x64-windows",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ]);
+        run(["--build", build]);
+        return ["build.ninja", "CMakeFiles/rules.ninja"].some((path) =>
+            readFileSync(join(build, path), "utf8").includes("base_dir="),
+        );
+    };
+    assert.equal(keepsBaseDirectory("generated", 259), true);
+    assert.equal(keepsBaseDirectory("generated", 260), false);
+    assert.equal(keepsBaseDirectory("install", 259, "physics"), true);
+    assert.equal(keepsBaseDirectory("install", 260, "physics"), false);
+    // Only a physics build reads Bullet's headers, the longest of the install.
+    assert.equal(keepsBaseDirectory("install", 260), true);
+});
+
 test("content-addressed compile inputs stay under the cache root without ccache", (t) => {
     const tools = discoverDevelopmentTools();
     const ninja =
