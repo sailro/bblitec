@@ -29,6 +29,8 @@ import type {
     EffectManifest,
     GeometryOutputTaskManifest,
     GeometryTextureTypeName,
+    CompileAsset,
+    EnvironmentlessScenes,
     LightKind,
     PostProcessCompositeManifest,
     PostProcessTaskManifest,
@@ -238,6 +240,8 @@ export class SceneManifestRecorder {
     private readonly runtimeMaterialProfiles = new Set<number>();
     private runtimeMeshProfileCount = 0;
     private profiledGltfLoads = false;
+    private environmentlessScenes: EnvironmentlessScenes | undefined;
+    private loadedMaterialReassigned = false;
     private readonly runtimeShaderProfiles = new Set<number>();
     private readonly runtimeNodeProfiles = new Set<number>();
     private reachedPlainSpriteLayer = false;
@@ -372,10 +376,9 @@ export class SceneManifestRecorder {
                 : {}),
             dynamicSceneLights: this.dynamicSceneLights,
             mutableToneMappingEnabled: this.mutableToneMappingEnabled,
-            ...(this.optionalEnvironment ||
-            (registeredScenes.length > 1 &&
-                registeredScenes.some((scene) => !scene?.loadsEnvironment))
-                ? { optionalEnvironment: true }
+            ...(this.optionalEnvironment ? { optionalEnvironment: true } : {}),
+            ...(this.environmentlessScenes
+                ? { environmentlessScenes: this.environmentlessScenes }
                 : {}),
             ...(this.volumetricFogPrograms.length > 0
                 ? { volumetricFogPrograms: this.volumetricFogPrograms }
@@ -1346,6 +1349,11 @@ export class SceneManifestRecorder {
         this.unknownMaterialMeshProfiles.add(meshIndex);
     }
 
+    /** A loaded material is stored on a mesh generation does not name, of any asset. */
+    public recordLoadedMaterialReassigned(): void {
+        this.loadedMaterialReassigned = true;
+    }
+
     public recordUnknownStandardMeshMaterial(): void {
         this.standardMaterialUnknownMesh = true;
     }
@@ -1525,6 +1533,58 @@ export class SceneManifestRecorder {
      *  IBL scene arms. */
     public recordOptionalEnvironment(): void {
         this.optionalEnvironment = true;
+    }
+
+    /**
+     * What the registered scenes that load no environment draw, none where the
+     * program does not tell, and each one's lights. Where a mesh may be given
+     * a material generation does not know, those drawn may be any.
+     */
+    public recordEnvironmentlessScenes(
+        draws:
+            | (Pick<EnvironmentlessScenes, "lightKinds" | "clusteredLights"> & {
+                  readonly meshes: readonly number[] | null;
+                  readonly assets: readonly CompileAsset[] | null;
+              })
+            | undefined,
+        topologies: readonly ObjectFacts["sceneTopologyState"][],
+    ): void {
+        const registeredLightKinds = topologies.map(
+            (topology) => topology?.lights.map(({ kind }) => kind) ?? null,
+        );
+        if (!draws) {
+            this.environmentlessScenes = {
+                meshes: null,
+                assets: null,
+                lightKinds: null,
+                registeredLightKinds,
+                clusteredLights: true,
+            };
+            return;
+        }
+        const drawsMesh =
+            draws.meshes === null ||
+            draws.assets === null ||
+            draws.meshes.length + draws.assets.length > 0;
+        const anyMaterial =
+            drawsMesh &&
+            (this.unknownMaterialMeshProfiles.size > 0 ||
+                this.loadedMaterialReassigned);
+        const loadedMaterial = draws.meshes?.some(
+            (index) => this.sceneMeshes[index]?.assetPbrMaterial,
+        );
+        this.environmentlessScenes = {
+            ...draws,
+            meshes:
+                anyMaterial || !draws.meshes
+                    ? null
+                    : [...draws.meshes].sort((left, right) => left - right),
+            assets:
+                anyMaterial || loadedMaterial || !draws.assets
+                    ? null
+                    : draws.assets.map(({ output }) => output),
+            registeredLightKinds,
+        };
     }
 
     /** `scene` loads an environment, so its draws take the IBL arms. */

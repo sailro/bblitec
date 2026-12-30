@@ -3,7 +3,6 @@
  * shadow, texture, and environment operation reach (`src/ir/engine-reach.ts`).
  */
 import ts from "typescript";
-import { registerSceneTopology } from "../compiler/admissions.js";
 import { CompileError } from "../compiler/compile-error.js";
 import { assetPathCpp } from "../compiler/assets.js";
 import {
@@ -273,7 +272,8 @@ import {
     reachFeature,
     type ReachState,
     runsInPlace,
-    sceneValue,
+    loadReachedEnvironment,
+    registerReachedScene,
     spelledOperand,
     type StorageDataKind,
     recordField,
@@ -6200,7 +6200,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadHdrEnvironment": {
-            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
+            loadReachedEnvironment(state, call, args[0]);
             const urlArg = argument(call, 1);
             const { value, url } =
                 args[1]?.kind === "fetched-url" && urlArg
@@ -6233,7 +6233,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadDdsEnvironment": {
-            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
+            loadReachedEnvironment(state, call, args[0]);
             const { value, url } = knownString(state, call, 1, name);
             const load = ddsEnvironmentLoad(
                 state.assetRegistry,
@@ -6248,7 +6248,7 @@ export function reachRenderOperation(
         // The options a value at run time, their brdf a URL generation
         // knows and packages.
         case "loadProceduralSkyEnvironment": {
-            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
+            loadReachedEnvironment(state, call, args[0]);
             const options = argument(call, 1);
             const brdf = options && finalObjectField(options, "brdfUrl");
             const url = brdf && generationValue(brdf);
@@ -6278,7 +6278,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadEnvironment": {
-            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
+            loadReachedEnvironment(state, call, args[0]);
             const urlArg = argument(call, 1);
             let knownUrl:
                 GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined;
@@ -6944,17 +6944,11 @@ export function reachRenderOperation(
                 });
             } else state.sceneRegistrations.push(call);
             if (!atRunTime) state.registered = true;
-            registerSceneTopology(
-                state.registeredTopologies,
-                sceneValue(args[0]),
-            );
+            registerReachedScene(state, call, args[0]);
             return undefined;
         case "registerSceneWithShadowSupport":
             if (!atRunTime) state.registered = true;
-            registerSceneTopology(
-                state.registeredTopologies,
-                sceneValue(args[0]),
-            );
+            registerReachedScene(state, call, args[0]);
             return undefined;
         case "startEngine":
             state.started = true;

@@ -906,6 +906,8 @@ export function recordMeshMaterialStore(
         context.sceneManifest.recordUnknownSceneMeshMaterial(
             material.scenePbrMaterialIndex,
         );
+    if (meshProfile === undefined && material.assetPbrMaterial)
+        context.sceneManifest.recordLoadedMaterialReassigned();
     if (meshProfile === undefined && material.standardMaterial)
         context.sceneManifest.recordUnknownStandardMeshMaterial();
     recordMaterialDraw(

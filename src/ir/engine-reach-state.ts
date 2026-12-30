@@ -2,6 +2,7 @@
  * Shared state (`ReachState`), reached value types, and core helpers for
  * engine reach (`src/ir/engine-reach*.ts`).
  */
+import { registerSceneTopology } from "../compiler/admissions.js";
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
@@ -123,6 +124,7 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
+import type { SceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
@@ -1712,6 +1714,15 @@ export class ReachState {
     propertyGroups: boolean;
     /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
     readonly registeredTopologies: Array<ObjectFacts["sceneTopologyState"]>;
+    /** Each registration's scenes, one per walk of its call: its topology, or none where the reach knows no scene. */
+    readonly sceneRegistrationTopologies: Map<
+        IrExpression,
+        ObjectFacts["sceneTopologyState"][]
+    >;
+    /** The calls that load a scene's environment. */
+    readonly environmentLoads: Set<IrExpression>;
+    /** What each `addToScene` call adds. */
+    readonly sceneAdditions: Map<IrExpression, SceneAddition>;
     /**
      * How deep the reach walks code out of run order (`reachUnordered`):
      * there a record may be one of several the run makes (a mesh's
@@ -2154,6 +2165,9 @@ export class ReachState {
         this.started = false;
         this.propertyGroups = false;
         this.registeredTopologies = [];
+        this.sceneRegistrationTopologies = new Map();
+        this.environmentLoads = new Set();
+        this.sceneAdditions = new Map();
         this.unorderedDepth = 0;
         this.walkedFunctions = [];
         this.sceneManifest = new SceneManifestRecorder({
@@ -2493,6 +2507,32 @@ export function reachFeature(
         feature,
         site,
     );
+}
+
+/** Records that `call` registers `scene`. */
+export function registerReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const value = sceneValue(scene);
+    registerSceneTopology(state.registeredTopologies, value);
+    const topologies = state.sceneRegistrationTopologies.get(call);
+    if (topologies) topologies.push(value?.sceneTopologyState);
+    else
+        state.sceneRegistrationTopologies.set(call, [
+            value?.sceneTopologyState,
+        ]);
+}
+
+/** Records that `call` loads the environment of `scene`. */
+export function loadReachedEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    state.environmentLoads.add(call);
+    state.sceneManifest.recordSceneEnvironment(sceneValue(scene));
 }
 
 /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */

@@ -3273,8 +3273,8 @@ main().catch(console.error);
     ]);
 });
 
-test("composes with and without an environment once a registered scene loads none", () => {
-    const optional = (loads: string): boolean | undefined =>
+test("records what the registered scenes that load no environment draw", () => {
+    const without = (loads: string): unknown =>
         compileIrSource(
             `import { createEngine, createOverlayScene, createSceneContext, loadEnvironment, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -3291,11 +3291,17 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `,
             { fileName: "layered-environments.ts" },
-        ).manifest.optionalEnvironment;
+        ).manifest.environmentlessScenes;
     const load = (scene: string): string =>
         `await loadEnvironment(${scene}, "https://assets.babylonjs.com/environments/environmentSpecular.env", options);`;
-    assert.equal(optional(load("root")), true);
-    assert.equal(optional(load("root") + load("layer")), undefined);
+    assert.deepEqual(without(load("root")), {
+        meshes: [],
+        assets: [],
+        lightKinds: [],
+        registeredLightKinds: [[]],
+        clusteredLights: false,
+    });
+    assert.equal(without(load("root") + load("layer")), undefined);
 });
 
 test("registers a device recovery's option callbacks, each called with what the runtime passes it", () => {
