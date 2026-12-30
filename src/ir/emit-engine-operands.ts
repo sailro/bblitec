@@ -898,7 +898,10 @@ export function engineOperand(
                         !this.expressionHasEffects(expression) ||
                         (!bindings &&
                             !hasEffects(expression, false) &&
-                            !readsRunAccessor(expression, this.accessorNames))
+                            !readsRunAccessor(
+                                expression,
+                                this.unwritten.accessors,
+                            ))
                     )
                         return cpp;
                     if (!bindings) return undefined;

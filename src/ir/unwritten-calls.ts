@@ -6,7 +6,6 @@ import {
     unionMembers,
 } from "../compiler/type-facts.js";
 import {
-    accessorNames,
     convertedOperands,
     primitiveType,
     primitiveValue,
@@ -29,7 +28,7 @@ import { walkFunction } from "./walk.js";
  * and iterators (a generator's, `[Symbol.iterator]`'s).
  */
 export interface UnwrittenCalls {
-    /** The names of the properties with an accessor (`accessorNames`). */
+    /** The names the program's accessors run for: its classes' and its object literals'. */
     readonly accessors: ReadonlySet<string>;
     /** Whether an object has a getter, one its literal holds as a function included (`getterField`). */
     readonly getters: boolean;
@@ -52,8 +51,10 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
             ...cls.statics.keys(),
         ]),
     );
-    const accessors = accessorNames(program);
-    let getters = accessors.size > 0;
+    const accessors = new Set(
+        program.classes.flatMap((cls) => [...cls.accessors.keys()]),
+    );
+    let getters = false;
     // A key only the run knows may be `Symbol.iterator` or `Symbol.toPrimitive`.
     let keyed = program.classes.some((cls) => cls.keyedMethods.length > 0);
     let generators = false;
@@ -66,7 +67,11 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
                     getters ||= getterProperty(name) !== undefined;
                 }
             if (value.kind === "object-members")
-                keyed ||= value.members.some(({ kind }) => kind === "keyed");
+                for (const member of value.members) {
+                    keyed ||= member.kind === "keyed";
+                    if (member.kind === "accessor")
+                        accessors.add(value.layout.fields[member.field]!.name);
+                }
             if (value.kind !== "assign") return;
             const { target } = value;
             if (target.kind === "property") names.add(target.name);
@@ -78,7 +83,7 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
     }
     return {
         accessors,
-        getters,
+        getters: getters || accessors.size > 0,
         conversions: keyed || [...CONVERSIONS].some((name) => names.has(name)),
         iterators: generators || keyed || names.has(ITERATOR_FIELD),
     };
