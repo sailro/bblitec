@@ -23,6 +23,7 @@ import {
     csgSourceCall,
     csgSourceMesh,
 } from "../compiler/csg-sources.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { BAKED_VIDEO } from "../compiler/executed-video-function.js";
@@ -265,6 +266,7 @@ import {
     recordAnimationPaths,
     recordAnimationTargetCpp,
 } from "./record-animation.js";
+import { recordSceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
 import { walkFunction } from "./walk.js";
 
@@ -3913,11 +3915,15 @@ export function operation(
             // the reach knows none of: the scene composes its dynamic
             // light arms, as a light without an identity.
             const added = argument(call, 1);
-            const assetTyped =
-                added !== undefined &&
-                unionMembers(
-                    state.checker.getNonNullableType(added.type),
-                ).every((member) => pinnedHandleKind(member) === "asset");
+            const kinds = added
+                ? unionMembers(
+                      state.checker.getNonNullableType(added.type),
+                  ).map(pinnedHandleKind)
+                : [];
+            const typed = (kind: HandleKind): boolean =>
+                kinds.length > 0 && kinds.every((each) => each === kind);
+            recordSceneAddition(state, call, resource, kinds);
+            const assetTyped = typed("asset");
             if (assetTyped) {
                 const sceneExpr = argument(call, 0);
                 const sceneIsCall =
@@ -3965,14 +3971,9 @@ export function operation(
                     state.sceneManifest.addDynamicSceneLight();
                 return undefined;
             }
-            const lightTyped =
-                added !== undefined &&
-                unionMembers(
-                    state.checker.getNonNullableType(added.type),
-                ).every((member) => pinnedHandleKind(member) === "light");
             if (
                 (atRunTime && resource?.kind === "light") ||
-                (resource === undefined && lightTyped)
+                (resource === undefined && typed("light"))
             ) {
                 state.sceneManifest.addDynamicSceneLight();
                 if (resource?.kind === "light") {

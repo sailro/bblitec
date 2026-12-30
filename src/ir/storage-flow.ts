@@ -60,6 +60,7 @@ import { readsThis, returnedValues, walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
 import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
+import { CLUSTERED_LIGHT_FIELDS } from "../compiler/assignments.js";
 import { SCHEDULERS } from "../compiler/schedulers.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
@@ -81,6 +82,7 @@ import {
     isFunction,
     isHostType,
     dataLayout,
+    engineHandleKind,
     isDataType,
     isIteratorSite,
     hasLibraryProperty,
@@ -626,6 +628,12 @@ export interface StorageFlowResult {
     readonly numericLocals: ReadonlySet<IrLocal>;
     /** The locals the program reads. */
     readonly readLocals: ReadonlySet<IrLocal>;
+    /**
+     * The arrays an engine object keeps as the program's own (a clustered
+     * light's `position`): it writes their elements, and a read of the
+     * object gives them back dynamic.
+     */
+    readonly sharedArrays: ReadonlySet<ArraySite>;
     readonly emptySlots: EmptySlots;
     readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
     readonly fields: ReadonlyMap<string, FlowNode>;
@@ -2174,6 +2182,7 @@ export function solveStorageFlow(
                 markUnknown(node(parameter.local));
             markUnknown(receiver(value));
             read(returned(value));
+            if (value.generator) read(yielded(value));
         } else if (isLayout(value)) {
             eachField(value, (name) => open(field(value, name)));
             open(keyedCopy(value));
@@ -2195,6 +2204,12 @@ export function solveStorageFlow(
         opened.push(open);
         for (const held of [rest, ...named.values()]) open(held);
     };
+    /** `StorageFlowResult.sharedArrays`. */
+    const sharedArrays = new Set<ArraySite>();
+    const shareArrays = (place: FlowNode): void =>
+        rule(place, (value) => {
+            if (isArraySite(value)) sharedArrays.add(value);
+        });
     const released = new Set<Allocation>();
     // The names the program stores in objects not followed, which may be of
     // any released layout: a field its type declares and its literal leaves
@@ -2524,11 +2539,36 @@ export function solveStorageFlow(
         );
         return { kind: "iterator-site", node: at, element };
     };
+    /** What the program's own iterator of each layout gives (`programElement`). */
+    const iteratedLayouts = new Map<IrLayout, FlowNode>();
+    /** What the iterator a program's object makes gives: a generator's yields, or a container's elements. */
+    const programElement = (layout: IrLayout): FlowNode =>
+        memo(iteratedLayouts, layout, () => {
+            const element = new FlowNode();
+            const iterators = new FlowNode();
+            callMethod(layout, ITERATOR_FIELD, [], iterators);
+            rule(
+                iterators,
+                (iterator) => {
+                    if (isIteratorSite(iterator))
+                        flow(iterator.element, element);
+                    else markUnknown(element);
+                },
+                element,
+            );
+            return element;
+        });
+    /** What iterating `iterable` gives; undefined where it is no iterable the flow follows. */
+    const elementOf = (iterable: Allocation): FlowNode | undefined =>
+        iteratedElement(iterable) ??
+        (isLayout(iterable) && hasSlot(iterable, ITERATOR_FIELD)
+            ? programElement(iterable)
+            : undefined);
     /** Flows what a spread or a container's making reads of `iterable` into `into`. */
     const gives = (iterable: Allocation, into: FlowNode): void => {
-        const element = iteratedElement(iterable);
+        const element = elementOf(iterable);
         if (element) flow(element, into);
-        else if (isLayout(iterable) && !hasSlot(iterable, ITERATOR_FIELD))
+        else if (isLayout(iterable))
             // An array-like literal (`Array.from({ length, 0: value })`).
             eachField(iterable, (name) => {
                 if (keyIndex(name) !== undefined)
@@ -2826,6 +2866,11 @@ export function solveStorageFlow(
             case "property": {
                 const into = new FlowNode();
                 const object = owner(target.object, fn);
+                if (
+                    CLUSTERED_LIGHT_FIELDS[target.name]?.kind === "vector" &&
+                    engineHandleKind(target.object.type) === "clustered-light"
+                )
+                    shareArrays(into);
                 rule(object, (allocation) => {
                     if (isDictionarySite(allocation)) {
                         const held = memberOf(allocation, target.name);
@@ -3171,6 +3216,17 @@ export function solveStorageFlow(
                     value.arguments.forEach((arg, index) => {
                         if (arg.spread) return;
                         const param = op.parameters[index];
+                        if (
+                            param?.kind === "bag" &&
+                            param.sharesArrays &&
+                            argNodes[index]
+                        )
+                            rule(argNodes[index], (bag) => {
+                                if (isLayout(bag))
+                                    eachField(bag, (name) =>
+                                        shareArrays(field(bag, name)),
+                                    );
+                            });
                         if (
                             param?.kind === "event-callback" &&
                             param.typedElement &&
@@ -4629,7 +4685,7 @@ export function solveStorageFlow(
                 };
                 if (!iteration) whenUnknown(iterable, unfollowedMembers);
                 rule(iterable, (allocation) => {
-                    const element = iteratedElement(allocation);
+                    const element = elementOf(allocation);
                     if (element) {
                         flow(element, local);
                         if (entries)
@@ -4740,12 +4796,13 @@ export function solveStorageFlow(
             // It takes the steps of a program's own iterator, and may close it.
             if (name === ITERATOR_FIELD)
                 rule(field(layout, name), (iterate) => {
-                    if (isFunction(iterate))
-                        release(
-                            iterate.generator
-                                ? yielded(iterate)
-                                : returned(iterate),
-                        );
+                    if (!isFunction(iterate)) return;
+                    rule(returned(iterate), (iterator) => {
+                        if (!isLayout(iterator)) return;
+                        const held = new FlowNode();
+                        add(held, iterator);
+                        release(held);
+                    });
                 });
             if (read !== undefined && IMPLICIT_CALL_FIELDS.has(read))
                 rule(field(layout, name), (getter) => {
@@ -5014,11 +5071,12 @@ export function solveStorageFlow(
             numericOperands: lenient.operands,
             numericLocals: lenient.locals,
             readLocals: lenient.reads,
+            sharedArrays,
             emptySlots: emptySlots(
                 program,
                 nodes,
                 sites.values(),
-                [...released].filter(isArraySite),
+                [...[...released].filter(isArraySite), ...sharedArrays],
                 mappedElements,
                 lenient.locals,
             ),

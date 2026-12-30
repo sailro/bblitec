@@ -297,9 +297,11 @@ export interface CompileManifest {
      *  state and composition emits only that arm. */
     mutableToneMappingEnabled: boolean;
     /** True when `environment:ibl` is reached conditionally or in a multi-mode
-     *  program, or when one of several registered scenes loads no environment
-     *  generation knows, so scenes can draw both with and without one. */
+     *  program, so every scene can draw both with and without one. */
     optionalEnvironment?: boolean;
+    /** What the scenes that load no environment draw, in a program whose
+     *  several registered scenes are not all known to load one. */
+    environmentlessScenes?: EnvironmentlessScenes;
     /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
     volumetricFogPrograms?: VolumetricFogProgramManifest[];
     /** True when `enableVolumetricFogSelfShadowing(..., { surfaces: true })` is reached. */
@@ -1755,6 +1757,20 @@ interface LightIdentity {
     readonly shadowGeneratorIndex?: number;
     /** Candidate slots observed when this light is stored in an ordered data array. */
     readonly dataCollectionIndices?: Set<number>;
+}
+
+/** What the registered scenes that load no environment can draw; null stands for anything the program can. */
+export interface EnvironmentlessScenes {
+    /** The `sceneMeshes` entries added to one. */
+    readonly meshes: readonly number[] | null;
+    /** The outputs of the assets added to one. */
+    readonly assets: readonly string[] | null;
+    /** The kinds of the lights added to one. */
+    readonly lightKinds: readonly LightKind[] | null;
+    /** Each one's lights, null for a scene whose topology generation does not know. */
+    readonly registeredLightKinds: readonly (readonly LightKind[] | null)[];
+    /** Whether one may hold the program's clustered lights. */
+    readonly clusteredLights: boolean;
 }
 
 /**

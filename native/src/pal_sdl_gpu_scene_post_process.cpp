@@ -77,7 +77,7 @@ void encode_post_process_pass(GpuState& state, SDL_GPUCommandBuffer* command,
     if (prepared.readable) {
         SdlRenderPass present_pass{
             SDL_BeginGPURenderPass(command, &prepared.present_target, 1, nullptr)};
-        SDL_BindGPUGraphicsPipeline(present_pass, state.blit_pipeline);
+        SDL_BindGPUGraphicsPipeline(present_pass, prepared.present_pipeline);
         const SDL_GPUTextureSamplerBinding present_binding{
             prepared.readable->texture,
             state.background_sampler,

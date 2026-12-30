@@ -3273,8 +3273,8 @@ main().catch(console.error);
     ]);
 });
 
-test("composes with and without an environment once a registered scene loads none", () => {
-    const optional = (loads: string): boolean | undefined =>
+test("records what the registered scenes that load no environment draw", () => {
+    const without = (loads: string): unknown =>
         compileIrSource(
             `import { createEngine, createOverlayScene, createSceneContext, loadEnvironment, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -3291,11 +3291,17 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `,
             { fileName: "layered-environments.ts" },
-        ).manifest.optionalEnvironment;
+        ).manifest.environmentlessScenes;
     const load = (scene: string): string =>
         `await loadEnvironment(${scene}, "https://assets.babylonjs.com/environments/environmentSpecular.env", options);`;
-    assert.equal(optional(load("root")), true);
-    assert.equal(optional(load("root") + load("layer")), undefined);
+    assert.deepEqual(without(load("root")), {
+        meshes: [],
+        assets: [],
+        lightKinds: [],
+        registeredLightKinds: [[]],
+        clusteredLights: false,
+    });
+    assert.equal(without(load("root") + load("layer")), undefined);
 });
 
 test("registers a device recovery's option callbacks, each called with what the runtime passes it", () => {
@@ -12152,7 +12158,7 @@ main().catch(console.error);
         { fileName: "clustered-lights.ts" },
     );
     for (const pattern of [
-        /\{\.position = bbl::ir::clustered_vector\(l\d+_shared\), /,
+        /\{\.position = bbl::ir::clustered_vector\(bbl::ir::box_native\(l\d+_shared\)\), /,
         /\)\.position = bbl::ir::clustered_vector\(bbl::ir::box_native\(l\d+_place\)\);/,
         /\)\.diffuse\.set\(1, bbl::clustered_light_at\([^;]*\)\.diffuse\[1\] \+ \(0\.5\)\);/,
         /\.z_slices/,
@@ -19070,17 +19076,35 @@ main().catch(console.error);
         ],
     );
     // The factories are composed from the manifest's tasks, as the CLI composes them.
-    buildIrNative(t, "ir-engine-native/screen-space", cpp, manifest.features, {
-        emit: {
-            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
-            screenSpaceTasks: await Promise.all(
-                manifest.screenSpaceTasks.map(async (task) => ({
-                    manifest: task,
-                    composed: await composeScreenSpaceTask(task),
-                })),
-            ),
+    const built = buildIrNative(
+        t,
+        "ir-engine-native/screen-space",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                screenSpaceTasks: await Promise.all(
+                    manifest.screenSpaceTasks.map(async (task) => ({
+                        manifest: task,
+                        composed: await composeScreenSpaceTask(task),
+                    })),
+                ),
+            },
         },
-    });
+    );
+    // The factories' unit reads the light the contact producer follows.
+    if (built)
+        runNativeFixtureCompiler(built.tools, [
+            ...irRuntimeMacroFlags(manifest.features),
+            "/Zs",
+            "/I",
+            resolve(built.directory, "upstream/include"),
+            resolve(
+                built.directory,
+                "upstream/src/frame_graph_screen_space.cpp",
+            ),
+        ]);
 });
 
 test("a Lite engine tap adopts its audio context and disposes the stream without static sound playback", (t) => {
@@ -22537,4 +22561,48 @@ void main();
             published,
         ),
     );
+});
+
+test("records a mesh's material given by Object.assign as its store does", () => {
+    const records = (made: string, given: string): string => {
+        const { manifest } = compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createShaderMaterial, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const material = ${made};
+    ${given}
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "assigned-material.ts" },
+        );
+        return JSON.stringify([
+            manifest.features,
+            manifest.sceneMeshes,
+            manifest.scenePbrMaterials,
+        ]);
+    };
+    const later = (store: string): string =>
+        `canvas.addEventListener("click", () => { ${store} });`;
+    const stored = "box.material = material;";
+    const assigned = "Object.assign(box, { material });";
+    for (const made of [
+        "createPbrMaterial({ metallicFactor: 1, alpha: 0.5 })",
+        "createStandardMaterial()",
+        'createShaderMaterial({ name: "flat", vertexSource: "@vertex fn mainVertex(@location(0) position: vec3f) -> @builtin(position) vec4f { return vec4f(position, 1.0); }", fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4f { return vec4f(1.0); }", attributes: ["position"], uniforms: [] })',
+    ]) {
+        assert.equal(records(made, assigned), records(made, stored), made);
+        assert.equal(
+            records(made, later(assigned)),
+            records(made, later(stored)),
+            made,
+        );
+    }
 });

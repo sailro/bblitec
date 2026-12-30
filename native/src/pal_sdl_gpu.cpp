@@ -423,6 +423,7 @@ void set_task_camera_viewport(SDL_GPURenderPass* pass, const CameraRecord* camer
 
 void release(GpuState& state) {
     state.depth_copy_pipeline.reset();
+    state.blit_pipelines.clear();
 #if BBLITE_HAS_TEXT
     state.text.reset();
 #endif
@@ -672,12 +673,6 @@ void release(GpuState& state) {
             if (pipeline)
                 SDL_ReleaseGPUGraphicsPipeline(state.device, pipeline);
         }
-    }
-    if (state.blit_pipeline) {
-        SDL_ReleaseGPUGraphicsPipeline(state.device, state.blit_pipeline);
-    }
-    if (state.blit_msaa_pipeline) {
-        SDL_ReleaseGPUGraphicsPipeline(state.device, state.blit_msaa_pipeline);
     }
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
     if (state.image_processing_pipeline) {
@@ -3082,20 +3077,8 @@ public:
         }
         state.geometry_tasks.resize(engine.frame_tasks.size());
         if (scenes_run_frame_graphs(active_registered_scenes)) {
-            auto blit_vertex_shader = load_shader(state.device, "blit.vert",
-                                                  SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, "mainVertex");
-            auto blit_fragment_shader = load_shader(
-                state.device, "blit.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, "mainFragment");
-            const auto blit_pipeline = [&](SDL_GPUSampleCount samples, const char* what) {
-                return create_sdl_fullscreen_pipeline(state.device, blit_vertex_shader,
-                                                      blit_fragment_shader, {&swapchain_format, 1},
-                                                      what, {.samples = samples})
-                    .release();
-            };
-            state.blit_pipeline =
-                blit_pipeline(SDL_GPU_SAMPLECOUNT_1, "SDL_CreateGPUGraphicsPipeline blit");
-            state.blit_msaa_pipeline =
-                blit_pipeline(state.sample_count, "SDL_CreateGPUGraphicsPipeline blit MSAA");
+            for (const SDL_GPUSampleCount samples : {SDL_GPU_SAMPLECOUNT_1, state.sample_count})
+                static_cast<void>(blit_pipeline_for(state, swapchain_format, samples));
         }
         // One diagnostic pipeline per `DiagnosticPipeline`: back-culled at
         // either front face, or culling nothing. Load `diagnostic.vert` only
@@ -6646,7 +6629,8 @@ public:
                                 prepared.target.load_op =
                                     graph_layer == 0 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
                                 prepared.target.store_op = SDL_GPU_STOREOP_STORE;
-                                prepared.pipeline = state.blit_pipeline;
+                                prepared.pipeline = blit_pipeline_for(state, swapchain_format,
+                                                                      SDL_GPU_SAMPLECOUNT_1);
                                 prepared.viewport = surface_pane;
                                 if (whole_frame)
                                     prepared.capture = state.color;
@@ -6679,10 +6663,14 @@ public:
                                                               ? SDL_GPU_LOADOP_LOAD
                                                               : SDL_GPU_LOADOP_DONT_CARE;
                                 prepared.target.store_op = SDL_GPU_STOREOP_STORE;
-                                prepared.pipeline = target_sample_count(state, target_record) ==
-                                                            SDL_GPU_SAMPLECOUNT_1
-                                                        ? state.blit_pipeline
-                                                        : state.blit_msaa_pipeline;
+                                prepared.pipeline = blit_pipeline_for(
+                                    state,
+                                    target_record.swapchain
+                                        ? swapchain_format
+                                        : pal::resolve_gpu_target(engine, state.render_targets,
+                                                                  copy.target, target_user)
+                                              .color_format,
+                                    target_sample_count(state, target_record));
                                 if (force_full_viewport || copy.has_viewport) {
 #if BBLITE_HAS_GEOMETRY_OUTPUT
                                     const GpuRenderTarget& target = pal::resolve_gpu_target(

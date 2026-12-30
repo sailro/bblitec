@@ -220,6 +220,78 @@ pair([d, 0]); pair([e, 1]); pair([[1], 2]); pair([f, 3]);`,
     );
 });
 
+/** The places a program holds dynamically: its storage report's allocations and boxed values. */
+function heldDynamically(source: string, fileName: string): string[] {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve(fileName),
+    );
+    return analyzeStorage(lowerProgram(program, checker, sourceFile), checker)
+        .report()
+        .filter((line) => /^(?:allocation|boxed)\t/.test(line));
+}
+
+test("the rows a program's own iterator gives stay native, whatever makes the iterator", () => {
+    for (const [iterator, use] of [
+        ["", "each()"],
+        ["const view = { [Symbol.iterator]: each };", "view"],
+        ["const view = { [Symbol.iterator]: () => rows.values() };", "view"],
+    ] as const)
+        assert.deepEqual(
+            heldDynamically(
+                `interface Row { id: string; tint?: [number, number, number] | null }
+const rows: Row[] = [{ id: "p", tint: [1, 2, 3] }, { id: "q", tint: null }];
+const each = function* (): IterableIterator<Row> { for (const row of rows) yield row; };
+${iterator}
+let sum = 0;
+for (const row of ${use}) if (row.tint) sum += row.tint[0];
+for (const row of ${use}) row.tint = [sum, 0, 0];
+console.log(sum, rows.length);`,
+                "own-iterators.ts",
+            ).filter((line) => !line.endsWith("\ta generator closure")),
+            [],
+            iterator,
+        );
+});
+
+test("the arrays a clustered light shares with its program stay native", () => {
+    assert.deepEqual(
+        heldDynamically(
+            `import { createClusteredLightContainer, createClusteredPointLight, createClusteredSpotLight } from "babylon-lite";
+const glow: { diffuse: [number, number, number] }[] = [{ diffuse: [1, 0.5, 0.25] }, { diffuse: [0.25, 0.5, 1] }];
+const off: [number, number, number] = [0, -1000, 0];
+const container = createClusteredLightContainer({ horizontalTiles: 16 });
+const lamp = createClusteredPointLight(container, { position: [0, 1, 0], diffuse: glow[1]!.diffuse, range: 1 });
+const spot = createClusteredSpotLight(container, { position: off, diffuse: [1, 1, 1], direction: [0, -1, 0] });
+lamp.position[0] = 4;
+lamp.position = off;
+spot.range = glow[0]!.diffuse[1] + off[1];`,
+            "clustered-arrays.ts",
+        ),
+        [],
+    );
+});
+
+test("the lanes of an array a clustered light gives back may be empty", () => {
+    const loop = (position: string): string =>
+        compileIrSource(
+            `import { createClusteredLightContainer, createClusteredPointLight, createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const place: [number, number, number] = [1, 2, 3];
+    const lamp = createClusteredPointLight(createClusteredLightContainer({}), { position: ${position}, diffuse: [1, 1, 1] });
+    const whole = lamp.position as number[];
+    whole.length = 1;
+    lamp.position[2] = 4;
+    for (const each of place) console.log(each === undefined, engine !== null);
+}
+main().catch(console.error);`,
+            { fileName: "clustered-lanes.ts" },
+        ).cpp;
+    assert.match(loop("place"), /std::optional<double> l\d+_each = /);
+    assert.match(loop("[1, 2, 3]"), / double l\d+_each = /);
+});
+
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
     const { checker, type } = checked(`
         declare const primUnion: string | number;

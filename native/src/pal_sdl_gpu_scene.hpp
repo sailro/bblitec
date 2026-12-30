@@ -1308,8 +1308,8 @@ struct GpuState : SdlGpuDevice {
     // The id and cluster diagnostics, by `DiagnosticPipeline`.
     std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count> id_pipelines{};
     std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count> cluster_pipelines{};
-    SDL_GPUGraphicsPipeline* blit_pipeline = nullptr;
-    SDL_GPUGraphicsPipeline* blit_msaa_pipeline = nullptr;
+    /** The copy tasks' and the present pass's draw, by the target it writes (`blit_pipeline_for`). */
+    std::map<std::pair<SDL_GPUTextureFormat, SDL_GPUSampleCount>, OwnedSdlPipeline> blit_pipelines;
 #if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
     // The pin's image-processing resolve, shared by transmission and volumetric fog.
     SDL_GPUGraphicsPipeline* image_processing_pipeline = nullptr;
@@ -2792,6 +2792,10 @@ inline SDL_FColor geometry_clear_color(GeometryTextureType type) {
     return SDL_FColor{value, value, value, value};
 }
 
+// Fullscreen-triangle copy into a target of `format` at `samples`.
+SDL_GPUGraphicsPipeline* blit_pipeline_for(GpuState& state, SDL_GPUTextureFormat format,
+                                           SDL_GPUSampleCount samples);
+
 // Metal's float view of depth expands to (d,d,d,1). Material slots need
 // (d,0,0,1), matching the shared R32 depth-copy contract used by Dawn.
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device);
@@ -2899,7 +2903,7 @@ std::size_t post_process_program(GpuState& state, std::uint32_t module_index,
 struct PreparedSdlPostProcessPass {
     TaskHandle task{};
     std::size_t child = 0;
-    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    SDL_GPUGraphicsPipeline *pipeline = nullptr, *present_pipeline = nullptr;
     SDL_GPUColorTargetInfo target{}, present_target{};
     std::optional<PixelViewport> viewport{};
     /** The surface's readable image, when the pass presents through it. */
@@ -3016,6 +3020,8 @@ prepare_post_process_pass(GpuState& state, Engine& engine, TaskHandle handle,
     if (presents) {
         prepared.readable =
             SDL_GPUBlitRegion{state.post_process_present, 0, 0, 0, 0, width, height};
+        prepared.present_pipeline =
+            blit_pipeline_for(state, swapchain_format, SDL_GPU_SAMPLECOUNT_1);
         prepared.present_target.texture = swapchain;
         prepared.present_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
         prepared.present_target.store_op = SDL_GPU_STOREOP_STORE;

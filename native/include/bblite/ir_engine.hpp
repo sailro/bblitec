@@ -846,15 +846,24 @@ private:
     MethodCache set_cache_;
 };
 
-/** The array a program shares with an engine record. */
+/** The array a program shares with an engine record: a native one's lanes are read and written in place. */
 class ProgramArray final : public ProgramNumbers {
 public:
-    explicit ProgramArray(Value stored) : array(std::move(stored)) {}
-    [[nodiscard]] double read(std::size_t lane) const override { return tuple_number(array, lane); }
+    explicit ProgramArray(Value stored)
+        : array(std::move(stored)), numbers_(native_if<js::Array<double>>(array)) {}
+    [[nodiscard]] double read(std::size_t lane) const override {
+        return numbers_ && lane < numbers_->size() ? (*numbers_)[lane] : tuple_number(array, lane);
+    }
     void write(std::size_t lane, double value) override {
-        set_element(array, static_cast<double>(lane), Value(value));
+        if (numbers_)
+            js::array_index_write(*numbers_, lane) = value;
+        else
+            set_element(array, static_cast<double>(lane), Value(value));
     }
     const Value array;
+
+private:
+    std::optional<js::Array<double>> numbers_;
 };
 } // namespace detail
 

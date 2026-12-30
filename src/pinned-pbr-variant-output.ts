@@ -45,7 +45,7 @@ interface PinnedVariantSelector {
     lightMode: 0 | 1 | 2;
     singleLightType: string;
     toneMapping: boolean;
-    /** Whether the arm carries `PBR_HAS_ENV`; absent unless both states compose. */
+    /** Whether the arm carries `PBR_HAS_ENV`; absent unless scenes may draw with and without one. */
     environment?: boolean;
     /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
      *  program that never enables area lighting. */

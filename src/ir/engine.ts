@@ -1731,7 +1731,7 @@ function unchangedElements(
 }
 
 /** Whether every value of a type is a number, a string, a boolean, null or undefined. */
-function holdsPrimitives(type: ts.Type): boolean {
+export function holdsPrimitives(type: ts.Type): boolean {
     return holdsOnly(type, [
         "number",
         "string",
