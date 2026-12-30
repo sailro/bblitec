@@ -323,6 +323,19 @@ changes("an engine operation", {
     "a container's meshes": `${DEFS} const node = createTransformNode("a"); const child = createTransformNode("b"); child.metadata = defs; node.children.push(child); (node.children[0]!.metadata as Held).N = 8;`,
 });
 
+changes("a store to one of the literals a variable holds", {
+    "kept by one call, changed later": `const first = { N: 4 }; let kept: Held | undefined; function keep(h: Held): Held { kept = h; return h; } const defs = keep(first); keep({ N: 1 }); kept = defs; kept.N = 8;`,
+    "made by one literal, run twice": `function make(): Held { return { N: 4 }; } const defs = make(); make().N = 1; defs.N = 8;`,
+    "made by each turn of a loop": `const all: Held[] = []; for (let i = 0; i < 2; i++) { const h = { N: 4 }; all.push(h); } all[0]!.N = 8; const defs = all[0]!;`,
+    "given to a parameter by another record": `const first = { N: 4 }; function look(o: { h: Held }): number { const h = o.h; return h.N; } const one = { h: first }; const two = { h: { N: 1 } }; two.h = first; two.h.N = 8; const defs = { N: look(one) + look(two) - 8 };`,
+    "replaced by what another record holds": `const first = { N: 4 }; function look(o: { h: Held }): number { const h = o.h; return h.N; } const one = { h: first }; const two = { h: { N: 8 } }; const both = [one, two]; both[0]!.h = two.h; const defs = { N: look(one) + look(two) - 8 };`,
+    "chosen by a test": `const first = { N: 4 }; const pick = (one: boolean): Held => (one ? first : { N: 1 }); const defs = pick(true); pick(false).N = 2; pick(true).N = 8;`,
+    "a parameter's default": `const first = { N: 4 }; function f(h: Held = first): Held { return h; } f({ N: 1 }).N = 2; f().N = 8; const defs = f();`,
+    "a spread's child": `const first = { N: 4 }; const o = { h: first }; const p = { ...o }; p.h.N = 8; const defs = o.h;`,
+    "a frozen record's child": `const o = Object.freeze({ h: { N: 4 } }); o.h.N = 8; const defs = o.h;`,
+    "what a recursion answers": `const first = { N: 4 }; function walk(h: Held, deep: number): Held { if (deep > 0) return walk({ N: 4 }, deep - 1); return h; } const defs = walk(first, 0); walk(first, 1); defs.N = 8;`,
+});
+
 test("generation keeps what the engine wrote or kept of a constant", () => {
     for (const [source, mark] of [
         [
@@ -349,6 +362,7 @@ test("generation keeps a constant only read, copied or passed beside a change", 
         "a callback that reads": `${DEFS} console.log([defs, { N: 1 }].map((each) => each.N).length);`,
         "a class of the same shape": `${DEFS} class Box { N = 1; change() { this.N = 8; } } new Box().change();`,
         "a bound function that reads": `${DEFS} function f(this: Held) { return this.N; } console.log(f.bind(defs)());`,
+        "a parameter given another literal": `${DEFS} function look(o: { h: Held }): number { const h = o.h; return h.N; } const two = { h: { N: 1 } }; two.h.N = 8; console.log(look(two), look({ h: defs }));`,
         "a list beside": `${DEFS} const all = [[{ N: 1 }], [{ N: 2 }]]; all[1]![0]!.N = 8;`,
     })) {
         assert.equal(inNode(source), "4.0", title);
