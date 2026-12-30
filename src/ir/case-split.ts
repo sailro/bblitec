@@ -48,6 +48,7 @@ import {
     passedArguments,
     pathMember,
     leavesObjects,
+    stepsNoIterator,
     declaredPart,
     readsAsDeclared,
     reassignedByClosure,
@@ -3579,15 +3580,20 @@ function walkedLocals(
             return;
         }
         let leaves = true;
-        walker((expression) => {
-            leaves &&= leavesObjects(expression, reads);
-            if (
-                (expression.kind === "assign" ||
-                    expression.kind === "update") &&
-                expression.target.kind === "local"
-            )
-                drop(expression.target.local);
-        }).block({ statements: [statement] });
+        walker(
+            (expression) => {
+                leaves &&= leavesObjects(expression, reads);
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "update") &&
+                    expression.target.kind === "local"
+                )
+                    drop(expression.target.local);
+            },
+            (each) => {
+                leaves &&= stepsNoIterator(each);
+            },
+        ).block({ statements: [statement] });
         if (!leaves) settle();
     };
     // A value the statement evaluates before it holds or stores it.

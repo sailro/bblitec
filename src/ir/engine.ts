@@ -38,6 +38,11 @@ import {
     hasOwnEffect,
     type AccessorReads,
 } from "./effects.js";
+import {
+    runsUnwritten,
+    unwrittenCalls,
+    type UnwrittenCalls,
+} from "./unwritten-calls.js";
 import { splitCreationCases } from "./case-split.js";
 import {
     closedRunContext,
@@ -111,6 +116,7 @@ import { isSampleCount } from "../compiler/option-helpers.js";
 import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import { isSceneNodeHandle } from "./engine-dispatch.js";
 import {
+    isArrayOrTupleType,
     admitsUndefined,
     holdsOnly,
     presentMembers,
@@ -941,12 +947,14 @@ function engineObjectStore(object: IrExpression): boolean {
  * Whether evaluating the expression itself, once its operands are, leaves
  * every object of the program as it is: one without effects, a store to a
  * local or an engine object, or an engine operation or a library call that
- * writes none of its arguments and is given no function to call.
+ * writes none of its arguments and is given no function to call; none that
+ * runs code of the program where it is read (`runsUnwritten`).
  */
 export function leavesObjects(
     expression: IrExpression,
     reads: AccessorReads,
 ): boolean {
+    if (runsUnwritten(expression, unwritten)) return false;
     if (!hasOwnEffect(expression, reads)) return true;
     if (expression.kind === "assign" || expression.kind === "update")
         return (
@@ -971,6 +979,15 @@ export function leavesObjects(
                 value.kind === "closure" ||
                 value.type.getCallSignatures().length > 0,
         )
+    );
+}
+
+/** Whether a statement itself, once its expressions are evaluated, leaves every object of the program as it is: a loop over what is no list steps an iterator, which may be the program's. */
+export function stepsNoIterator(statement: IrStatement): boolean {
+    return (
+        statement.kind !== "for-of" ||
+        !unwritten.iterators ||
+        isArrayOrTupleType(statement.iterable.type)
     );
 }
 
@@ -2443,6 +2460,7 @@ function recordLocalInitializers(
     storedTypes = new Map();
     storedMembers = new Map();
     accessorReads = accessorNames(program);
+    unwritten = unwrittenCalls(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
 
@@ -3542,6 +3560,13 @@ let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
 
 /** The names a read of may run an accessor of the program (`accessorNames`), found with `storedMembers`. */
 let accessorReads: AccessorReads = false;
+
+/** The code of the program no call names, found with `storedMembers`. */
+let unwritten: UnwrittenCalls = {
+    accessors: false,
+    conversions: false,
+    iterators: false,
+};
 
 /**
  * A primitive member of the record a synchronous program helper returns,

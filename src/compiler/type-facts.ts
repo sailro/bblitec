@@ -367,6 +367,15 @@ export function tellsNothing(checker: ts.TypeChecker, type: ts.Type): boolean {
     );
 }
 
+/** Whether a value of a type may be a function. */
+export function mayBeFunction(type: ts.Type): boolean {
+    return unionMembers(type).some(
+        (member) =>
+            member.getCallSignatures().length > 0 ||
+            valueKindOf(member) === "unknown",
+    );
+}
+
 /**
  * The names of the properties a type says its objects have, where it says
  * every one: none of its members but null and undefined tells nothing of its
