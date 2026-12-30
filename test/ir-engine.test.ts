@@ -22293,6 +22293,18 @@ ${engineProgram(
         { fileName: "program-container.ts" },
     );
 
+test("a container the program makes with no entity is its own object", () => {
+    for (const body of [
+        "const own: AssetContainer = { entities: [] }; addToScene(scene, own); removeFromScene(scene, own);",
+        "addToScene(scene, { entities: [], clearColor: { r: 1, g: 0, b: 0, a: 1 } });",
+    ])
+        assert.match(
+            containerProgram("", body).cpp,
+            /add_to_scene\([^;]*bbl::ir::Container\(/,
+            body,
+        );
+});
+
 test("a container the program makes is taken where an AssetContainer is", () => {
     const hide =
         "function hide(container: AssetContainer): void { for (const mesh of getContainerMeshes(container)) mesh.visible = false; }";
