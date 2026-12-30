@@ -220,6 +220,40 @@ pair([d, 0]); pair([e, 1]); pair([[1], 2]); pair([f, 3]);`,
     );
 });
 
+/** The places a program holds dynamically: its storage report's allocations and boxed values. */
+function heldDynamically(source: string, fileName: string): string[] {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve(fileName),
+    );
+    return analyzeStorage(lowerProgram(program, checker, sourceFile), checker)
+        .report()
+        .filter((line) => /^(?:allocation|boxed)\t/.test(line));
+}
+
+test("the rows a program's own iterator gives stay native, whatever makes the iterator", () => {
+    for (const [iterator, use] of [
+        ["", "each()"],
+        ["const view = { [Symbol.iterator]: each };", "view"],
+        ["const view = { [Symbol.iterator]: () => rows.values() };", "view"],
+    ] as const)
+        assert.deepEqual(
+            heldDynamically(
+                `interface Row { id: string; tint?: [number, number, number] | null }
+const rows: Row[] = [{ id: "p", tint: [1, 2, 3] }, { id: "q", tint: null }];
+const each = function* (): IterableIterator<Row> { for (const row of rows) yield row; };
+${iterator}
+let sum = 0;
+for (const row of ${use}) if (row.tint) sum += row.tint[0];
+for (const row of ${use}) row.tint = [sum, 0, 0];
+console.log(sum, rows.length);`,
+                "own-iterators.ts",
+            ).filter((line) => !line.endsWith("\ta generator closure")),
+            [],
+            iterator,
+        );
+});
+
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
     const { checker, type } = checked(`
         declare const primUnion: string | number;
