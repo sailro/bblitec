@@ -16,7 +16,7 @@ Any value can be thrown; it and `Error` identity survive catches, rethrows, and 
 | Closures | Shared mutable cells, TDZ, recursive groups, platform events kept past dispatch ([ownership](architecture.md#runtime-and-memory)) | Captures without owned representation |
 | Data | Records, tagged/structural unions (key absent in one member and optional in another is absent in its empty slot, own once written `undefined`), arrays, tuples, dictionaries (fresh one read as key-union record spreads its entries; key-union record stored as struct of its keys becomes that struct), `Map`/`Set`, JSON documents (`Readonly` record alias stored as wrapped record), record accessors, `{}` identity tokens, phantom brands | Record conversions no single layout can hold; key absent in one union member while another may hold `null` or requires it and may hold `undefined`; mutation through erased native views |
 | Async | Promises, async functions, `all`/`allSettled`/`race` over tuples and sync iterables | `Promise.any`, custom thenables, async iterables in combinators, runtime-sized resource construction |
-| Generators | Sync and async generators, generator methods, `for...of`, `for await`, `yield*` over generators, iterators, and arrays | `next(value)`, `throw`, return payloads |
+| Generators | Sync and async generators, generator methods, `for...of`, `for await`, `yield*` over generators, iterators, and arrays | `next(value)`, a sync generator's `throw`, return payloads |
 | Workers | Module workers (`new Worker(new URL(path, import.meta.url), { type: "module" })`), each its own realm; `postMessage`, `message` listeners, `MessageChannel`/`MessagePort`, `transferControlToOffscreen` | Classic scripts, shared memory (`crossOriginIsolated` is false; `SharedArrayBuffer` is absent) |
 
 Rules:
@@ -31,17 +31,17 @@ Rules:
 | Area | Admitted |
 | --- | --- |
 | Numbers | `Math`, `Number` predicates, parsing, `toFixed`/`toPrecision`/`toExponential`/`toString`, `parseInt`/`parseFloat`/`isNaN`/`isFinite`, `**`, `BigInt` literals and arithmetic |
-| Arrays | `Array.from`/`isArray`; `at`, `concat`, `entries`, `every`, `fill`, `filter`, `find`/`findIndex`/`findLast`/`findLastIndex`, `flat`/`flatMap`, `forEach`, `includes`, `indexOf`/`lastIndexOf`, `join`, `keys`, `map`, `pop`/`push`/`shift`/`unshift`, `reduce`/`reduceRight`, `reverse`, `slice`, `some`, `sort`, `splice`, `values` |
+| Arrays | `Array.from`/`isArray`; `at`, `concat`, `copyWithin`, `entries`, `every`, `fill`, `filter`, `find`/`findIndex`/`findLast`/`findLastIndex`, `flat`/`flatMap`, `forEach`, `includes`, `indexOf`/`lastIndexOf`, `join`, `keys`, `map`, `pop`/`push`/`shift`/`unshift`, `reduce`/`reduceRight`, `reverse`, `slice`, `some`, `sort`, `splice`, `values` |
 | Collections | `Map`, `Set`, `WeakMap`, `WeakSet`: construction, `get`/`set`/`add`/`has`/`delete`/`clear`, `forEach`, live `keys`/`values`/`entries` |
 | Strings | `at`, `charAt`, `charCodeAt`, `concat`, `endsWith`/`startsWith`, `includes`, `indexOf`/`lastIndexOf`, `match`/`matchAll`, `padEnd`/`padStart`, `repeat`, `replace`/`replaceAll`, `slice`/`substr`/`substring`, `split`, case conversion, `trim`/`trimEnd`/`trimStart`, `String.fromCharCode`/`fromCodePoint` |
 | RegExp | Literals and `RegExp` construction, `test`, `exec`, `replace` with callbacks, captured `split`; flags `g`/`i`/`u` only, no match `index`/`groups` |
 | Intl | `Intl.NumberFormat(locale, options)` `format`, `toLocaleString` |
 | Encoding | UTF-8 `TextEncoder`, `TextDecoder` `decode` |
-| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, functions, typed arrays and named array properties, and of a plain value on an engine object's writable member; `Object.defineProperty(globalThis, ...)` |
+| Objects | `keys`, `values`, `entries`, `assign`, `fromEntries`, `hasOwn`, `hasOwnProperty`, `propertyIsEnumerable`, `is`, `freeze`/`isFrozen`, spread, rest, `delete`, `in`, `for...in`; `defineProperty`/`defineProperties` on ordinary objects, functions, typed arrays and named array properties, and of a plain value on an engine object's writable member; `Object.defineProperty(globalThis, ...)` |
 | JSON | `parse` (no reviver), `stringify` (`toJSON`, no replacer) |
 | Date | `Date.now`, `Date.UTC`, time-value construction, UTC getters/setters, `setTime`, `toISOString`, `valueOf`; no local getters, component construction, or `Date.parse` |
 | Functions | `call`, `apply`, `bind` |
-| Errors | `Error`, `TypeError`, `RangeError`, `AggregateError`, `DOMException`, `Error` subclasses |
+| Errors | `Error`, `TypeError`, `RangeError` and their subclasses, `AggregateError`, each with its `cause`; `DOMException` |
 | URL | `URL`, `URLSearchParams` (`get`/`has`/`set`/`delete`/`toString`), `URL.createObjectURL`/`revokeObjectURL`, `AbortController`, `AbortSignal.throwIfAborted` |
 | Reflection | `Proxy` (`get`, `set`, `has`, `deleteProperty`, `defineProperty` traps; a handler with another refuses), `WeakRef` |
 | Binary | `structuredClone` and message copies preserve cycles, aliases and view ranges; transferring an `ArrayBuffer` detaches the sender and its views. `ArrayBuffer` (`slice`, `isView`, `detached`), `DataView`, 8/16/32-bit integer/float/clamped typed arrays (`from`, `of`, array iteration and search methods, `copyWithin`, `fill`, `join`, `reverse`, `set`, `slice`, `sort`, `subarray`) |
