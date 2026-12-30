@@ -79,11 +79,19 @@ struct UiRgba {
 
 enum class UiControlState : std::uint8_t { Normal, Hovered, Pressed, Disabled };
 
+/**
+ * The state of a part of a control that is `disabled` or not. RmlUi marks the parts of a
+ * disabled slider and leaves them marked once it is enabled: only the control tells.
+ */
+inline UiControlState ui_control_part_state(const Rml::Element& part, bool disabled) {
+    return disabled                          ? UiControlState::Disabled
+           : part.IsPseudoClassSet("active") ? UiControlState::Pressed
+           : part.IsPseudoClassSet("hover")  ? UiControlState::Hovered
+                                             : UiControlState::Normal;
+}
+
 inline UiControlState ui_control_state(const Rml::Element& element) {
-    return element.IsPseudoClassSet("disabled") ? UiControlState::Disabled
-           : element.IsPseudoClassSet("active") ? UiControlState::Pressed
-           : element.IsPseudoClassSet("hover")  ? UiControlState::Hovered
-                                                : UiControlState::Normal;
+    return ui_control_part_state(element, element.IsPseudoClassSet("disabled"));
 }
 
 /** One scheme's control colors, indexed by UiControlState. */

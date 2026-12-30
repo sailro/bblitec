@@ -166,7 +166,7 @@ public:
                             bar->GetBox().GetSize(Rml::BoxArea::Border).x * .5f;
         const auto track = ui_control_state(*element);
         const bool disabled = track == UiControlState::Disabled;
-        const auto grip = disabled ? track : ui_control_state(*bar);
+        const auto grip = ui_control_part_state(*bar, disabled);
         const auto colors = ui_control_colors(*element, properties, disabled);
         const auto index = static_cast<std::size_t>(track);
         const Paint paint{colors.palette->fill[index], colors.palette->border[index],
