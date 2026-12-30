@@ -4981,6 +4981,7 @@ export function solveStorageFlow(
                 program,
                 nodes,
                 sites.values(),
+                [...released].filter(isArraySite),
                 mappedElements,
                 lenient.locals,
             ),

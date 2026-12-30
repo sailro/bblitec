@@ -6796,19 +6796,22 @@ function withOwnNames(source: string, suffix: string): string {
 test("no array Node leaves a hole in is proved to have none", async () => {
     const wrong: string[] = [];
     for (const [name, trap] of holeTraps) {
-        if (REFUSED_HOLE_TRAPS.has(name)) continue;
         const { stdout, uncaught } = await nodeSettled(
             `(async () => {\n${trap}\nlet holes = 0;\nfor (let at = 0; at < rows.length; at++) if (!(at in rows)) holes++;\nconsole.log(holes);\n})();`,
         );
         assert.equal(uncaught, undefined, name);
         assert.match(stdout, /^\d+\n$/, name);
-        if (
-            stdout !== "0\n" &&
-            provedFull(
+        let full = false;
+        try {
+            full = provedFull(
                 `${ROW}\n${trap}\nrows.map((row) => row.id);\nexport {};`,
-            )
-        )
-            wrong.push(name);
+            );
+        } catch (error) {
+            // Refused before its storage is analysed.
+            assert.ok(error instanceof CompileError);
+            assert.ok(REFUSED_HOLE_TRAPS.has(name), name);
+        }
+        if (full && stdout !== "0\n") wrong.push(name);
     }
     assert.deepEqual(wrong, []);
 });

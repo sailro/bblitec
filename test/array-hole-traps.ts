@@ -469,6 +469,12 @@ const fixed = [r(1), r(2), r(3)]; [1, 2].forEach(fixed.pop, fixed); fixed[3] = r
 const fixed = [r(1), r(2), r(3)]; const { pop } = fixed; const go = pop.call.bind(pop) as (list: Row[]) => void; go(fixed); go(fixed); fixed[3] = r(3); rows = fixed;`,
     "const, popped by a held method of a tool": `
 const fixed = [r(1), r(2), r(3)]; const tool = { run: fixed.pop }; tool.run.apply(fixed, []); tool.run.apply(fixed, []); fixed[3] = r(3); rows = fixed;`,
+    "const, shortened through a property of unknown data": `
+const fixed = [r(1), r(2), r(3)]; const keep = JSON.parse("{}"); keep.list = fixed; keep.list.pop(); keep.list.pop(); fixed[3] = r(3); rows = fixed;`,
+    "const, popped on a property of unknown data": `
+const fixed = [r(1), r(2), r(3)]; const keep = JSON.parse("{}"); keep.list = fixed; const { pop } = fixed; pop.call(keep.list); pop.call(keep.list); fixed[3] = r(3); rows = fixed;`,
+    "const, shortened once awaited": `
+const fixed = [r(1), r(2), r(3)]; const got: any = await Promise.resolve(fixed); got.length = 0; fixed[3] = r(3); rows = fixed;`,
 };
 
 /** What every trap starts from. */

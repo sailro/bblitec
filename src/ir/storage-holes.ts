@@ -17,6 +17,7 @@ import {
     assertedPresent,
     isNullishConstant,
     unview,
+    type IrArgument,
     type IrExpression,
     type IrFunction,
     type IrLocal,
@@ -122,31 +123,33 @@ const CALLS_ON: ReadonlySet<string> = new Set(["call", "apply", "bind"]);
 const CALLS_BACK_ON =
     /^(?:\w+\.prototype\.(?:forEach|map|flatMap|filter|some|every|find|findIndex|findLast|findLastIndex)|\w+\.from)$/;
 
-/** The function a call calls on a `this` it is given: `f` of `f.call(self)`, and of `xs.map(f, self)`. */
-function calledOnGiven(
+/** The function a call calls on a `this` it is given, and that `this`: `f` and `self` of `f.call(self)`, and of `xs.map(f, self)`. */
+function calledOn(
     value: IrExpression & { readonly kind: "call" },
-): IrExpression | undefined {
-    const { callee } = value;
+): readonly [IrExpression, IrArgument | undefined] | undefined {
+    const { callee, arguments: given } = value;
     switch (callee.kind) {
         case "method":
-            return CALLS_ON.has(callee.name) ? callee.receiver : undefined;
+            return CALLS_ON.has(callee.name)
+                ? [callee.receiver, given[0]]
+                : undefined;
         case "keyed-method":
             return unionMembers(callee.receiver.type).some(mayBeCalled)
-                ? callee.receiver
+                ? [callee.receiver, given[0]]
                 : undefined;
         case "intrinsic": {
             const { name, receiver } = callee;
             if (receiver && CALLS_ON.has(name.slice(name.lastIndexOf(".") + 1)))
-                return receiver;
+                return [receiver, given[0]];
+            if (name === "Reflect.apply" && given[0])
+                return [given[0].value, given[1]];
             if (!CALLS_BACK_ON.test(name)) return undefined;
             const at = name.endsWith(".from") ? 1 : 0;
-            const given = value.arguments;
             const spread = given.find((each) => each.spread);
-            return spread
-                ? spread.value
-                : given.length > at + 1
-                  ? given[at]!.value
-                  : undefined;
+            if (spread) return [spread.value, spread];
+            return given.length > at + 1
+                ? [given[at]!.value, given[at + 1]]
+                : undefined;
         }
         default:
             return undefined;
@@ -275,13 +278,16 @@ function localUses(program: IrProgram): LocalUses {
 
 /**
  * What the program does with the empty slots its arrays give.
- * `mapped`: the elements of each array `map` reads, with those of the array
- * it makes; `numericLocals`: those read as numbers alone, undefined as NaN.
+ * `released`: the arrays given to code or to values the flow does not
+ * follow; `mapped`: the elements of each array `map` reads, with those of the
+ * array it makes; `numericLocals`: those read as numbers alone, undefined as
+ * NaN.
  */
 export function emptySlots(
     program: IrProgram,
     nodes: ReadonlyMap<object, FlowNode>,
     sites: Iterable<ArraySite>,
+    released: readonly ArraySite[],
     mapped: readonly (readonly [FlowNode, FlowNode])[],
     numericLocals: ReadonlySet<IrLocal>,
 ): EmptySlots {
@@ -303,13 +309,14 @@ export function emptySlots(
     const unproved = new Set<ArraySite>();
     const arraysOf = (value: IrExpression): readonly ArraySite[] =>
         nodes.get(value)?.values.filter(isArraySite) ?? [];
-    /** What is done to the array may leave any of its slots empty. */
-    const unfollowed = (array: IrExpression): void => {
-        for (const each of arraysOf(array)) {
+    /** What is done to the arrays may leave any of its slots empty. */
+    const unfollowed = (arrays: readonly ArraySite[]): void => {
+        for (const each of arrays) {
             unproved.add(each);
             give(each.element, HOLE << UNLIKELY);
         }
     };
+    unfollowed(released);
     /** The element stores, which leave slots empty by what may shorten their array. */
     const stores: (readonly [IrExpression, readonly ArraySite[]])[] = [];
     /** Whether `value` reads a method that removes slots, by its name or by one the run time chooses, of what may be an array. */
@@ -336,29 +343,9 @@ export function emptySlots(
         nodes.get(value)?.values.filter(isFunction) ?? [];
     /** The places a method that removes slots is read into, as a value (`const { pop } = xs`). */
     const removals: FlowNode[] = [];
-    /** What the program calls with a `this` of its choice. */
-    const calledOn: IrExpression[] = [];
-    /**
-     * Whether a call that chooses its `this` may be given a method that
-     * removes slots, which any array may then be given to: only calls whose
-     * function is known to be the program's are not.
-     */
-    const removalRun = (): boolean => {
-        const holding = new Set(removals);
-        for (const place of holding)
-            for (const into of place.targets ?? []) holding.add(into);
-        return calledOn.some((called) => {
-            const place = nodes.get(called);
-            return (
-                !place ||
-                holding.has(place) ||
-                place.unknown !== undefined ||
-                place.foreign === true ||
-                place.values.length === 0 ||
-                !place.values.every(isFunction)
-            );
-        });
-    };
+    /** The calls that choose their function's `this` (`calledOn`). */
+    const choosing: (readonly [IrExpression, IrArgument | undefined])[] = [];
+    /** Whether a method that removes slots may be called on any array. */
     let anyShortened = false;
     /** Whether something in the program may take slots from an array of `site`. */
     const mayShorten = (site: ArraySite): boolean =>
@@ -439,18 +426,18 @@ export function emptySlots(
                     if (place) removals.push(place);
                 }
                 if (value.kind !== "call") return;
-                const called = calledOnGiven(value);
-                if (called) calledOn.push(called);
+                const called = calledOn(value);
+                if (called) choosing.push(called);
                 if (value.callee.kind !== "intrinsic") {
                     if ("receiver" in value.callee && value.callee.receiver)
-                        unfollowed(value.callee.receiver);
+                        unfollowed(arraysOf(value.callee.receiver));
                     return;
                 }
                 const { name, receiver } = value.callee;
                 if (REMOVALS.has(name) && receiver)
                     arraysOf(receiver).forEach((each) => shortened.add(each));
                 if (PROPERTY_WRITES.test(name) && value.arguments[0])
-                    unfollowed(value.arguments[0].value);
+                    unfollowed(arraysOf(value.arguments[0].value));
                 // `Array.from` of an object of a length alone.
                 if (name === "Array.from" && value.arguments.length === 1) {
                     const from = value.arguments[0]!.value;
@@ -483,7 +470,32 @@ export function emptySlots(
                     takes(statement.local, LIKELY_SLOTS, statement.iterable);
             },
         );
-    anyShortened = removalRun();
+    // A method that removes slots taken as a value takes them from the array
+    // it is then called on: any call may be given one but those whose
+    // function is known to be the program's.
+    const holding = new Set(removals);
+    for (const place of holding)
+        for (const into of place.targets ?? []) holding.add(into);
+    for (const [called, self] of choosing) {
+        const place = nodes.get(called);
+        // One no value reaches is never called.
+        if (
+            !place ||
+            (!holding.has(place) &&
+                place.unknown === undefined &&
+                !place.foreign &&
+                place.values.every(
+                    (each) => isFunction(each) || isLayout(each),
+                ))
+        )
+            continue;
+        if (!self || isNullishConstant(self.value)) continue;
+        const on = nodes.get(self.value);
+        arraysOf(self.value).forEach((each) => shortened.add(each));
+        // One the flow does not follow is of the arrays `released`.
+        anyShortened ||=
+            self.spread || !on || on.values.some(isFunction) || holding.has(on);
+    }
     const bounded = boundedStores(program);
     for (const [index, arrays] of stores)
         for (const each of arrays)
