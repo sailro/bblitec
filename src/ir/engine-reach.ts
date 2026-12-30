@@ -95,7 +95,11 @@ import {
     refuse,
     trialRefusals,
 } from "./refusal.js";
-import { recordEnvironmentlessScenes } from "./scene-environments.js";
+import {
+    recordEnvironmentlessScenes,
+    recordToneMappingCurves,
+    settleLateChanges,
+} from "./scene-environments.js";
 import { childPush, childrenMutation } from "./scene-node-reads.js";
 import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import { someExpression, walkFunction } from "./walk.js";
@@ -821,7 +825,9 @@ function reachOnce(
             });
     // A trial `engineReach` runs again leaves the program as it found it.
     if (state.mixed.length === 0) eraseGenerated(state);
+    settleLateChanges(state);
     recordEnvironmentlessScenes(state);
+    recordToneMappingCurves(state);
     state.sceneManifest.settle();
     // The KTX2 images the program's packaged bytes hold, where a load
     // selects one by content (`demandContentImages`), packaged once the

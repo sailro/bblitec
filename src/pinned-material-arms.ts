@@ -38,7 +38,11 @@ import {
 } from "./pinned-pbr-variants.js";
 import type { PinnedClusteredMarker } from "./pinned-clustered-lights.js";
 import { applyPinnedLocalCubemap } from "./pinned-local-cubemap.js";
-import type { PinnedSceneArm } from "./pinned-scene-arms.js";
+import {
+    sceneArmKey,
+    type PinnedSceneArm,
+    type PinnedSceneArmKey,
+} from "./pinned-scene-arms.js";
 import { rectAreaLayeredRefusal } from "./pinned-rect-area-lights.js";
 import { pinnedReceiverReachesArm } from "./pinned-light-mode.js";
 import {
@@ -802,7 +806,7 @@ export function unionArms(
  * material on a skinned mesh and on a static one composes two fragments, and so
  * does the same mesh under one light and under three.
  */
-export interface PinnedRenderableVariant {
+export interface PinnedRenderableVariant extends PinnedSceneArmKey {
     materialIndex: number;
     materialName: string;
     /** The source record's render view; absent is its ordinary colour view. */
@@ -811,13 +815,6 @@ export interface PinnedRenderableVariant {
     meshFeatures: number;
     /** The material's `_computePbrMaterialFeatures` word, which `_lazyPbrCaps` reads. */
     materialFeatures: number;
-    lightMode: 0 | 1 | 2;
-    singleLightType: string;
-    toneMapping: boolean;
-    /** The arm's IBL environment key (`PinnedSceneArm.environment`). */
-    environment?: boolean;
-    /** The arm's area lighting key (`PinnedSceneArm.areaLighting`). */
-    areaLighting?: number;
     /** Active shadow-filter signature (`shadowFilterSignature`) when the
      *  scene swaps receiver filters at runtime; absent for single-filter scenes. */
     shadowFilter?: number;
@@ -1043,15 +1040,7 @@ export async function composeRenderableVariants(
                             : {}),
                         meshFeatures,
                         materialFeatures: variant.features,
-                        lightMode: arm.lightMode,
-                        singleLightType: arm.singleLightType,
-                        toneMapping: arm.toneMapping,
-                        ...(arm.environment !== undefined
-                            ? { environment: arm.environment }
-                            : {}),
-                        ...(arm.areaLighting !== undefined
-                            ? { areaLighting: arm.areaLighting }
-                            : {}),
+                        ...sceneArmKey(arm),
                         ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                         ...(await areaSelectedRefusal(
                             state.input,
@@ -1169,15 +1158,7 @@ async function composeGeometryTaskVariants(
                 materialName,
                 meshFeatures,
                 materialFeatures: geometry.features,
-                lightMode: arm.lightMode,
-                singleLightType: arm.singleLightType,
-                toneMapping: arm.toneMapping,
-                ...(arm.environment !== undefined
-                    ? { environment: arm.environment }
-                    : {}),
-                ...(arm.areaLighting !== undefined
-                    ? { areaLighting: arm.areaLighting }
-                    : {}),
+                ...sceneArmKey(arm),
                 ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                 geometryTask: task.index,
                 armLabel:
@@ -1768,15 +1749,7 @@ export async function composeScenePbrVariants(
                               : {}),
                         meshFeatures,
                         materialFeatures: variant.features,
-                        lightMode: arm.lightMode,
-                        singleLightType: arm.singleLightType,
-                        toneMapping: arm.toneMapping,
-                        ...(arm.environment !== undefined
-                            ? { environment: arm.environment }
-                            : {}),
-                        ...(arm.areaLighting !== undefined
-                            ? { areaLighting: arm.areaLighting }
-                            : {}),
+                        ...sceneArmKey(arm),
                         ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                         ...(await areaSelectedRefusal(
                             state.input,

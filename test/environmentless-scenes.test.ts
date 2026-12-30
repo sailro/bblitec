@@ -416,3 +416,228 @@ test("composes the lights of each scene a registration may take", async () => {
     assert.ok(materials.includes(1));
     assert.ok(arms.includes("1 hemispheric"));
 });
+
+/** One scene drawing a box, `before` its registration and `after` it. */
+const oneScene = (before: string, after: string): string =>
+    `${IMPORTS.replace("import {", "import { AcesToneMapping, NeutralToneMapping, setFog,")}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    const box = createBox(engine, 1);
+    box.material = createPbrMaterial({ metallicFactor: 0, roughnessFactor: 0.5 });
+    addToScene(scene, box);
+    ${before}
+    await registerScene(scene);
+    ${after}
+}
+main().catch(console.error);
+`;
+
+const LOAD =
+    'await loadEnvironment(scene, "https://assets.babylonjs.com/environments/environmentSpecular.env", { skipSkybox: true, skipGround: true, brdfUrl: "/brdf-lut.png" });';
+const START = 'await startEngine(engine); canvas.dataset.ready = "true";';
+const FOG =
+    "setFog(scene, { mode: 3, density: 0, start: 4, end: 10, color: [0, 0, 1] });";
+const ACES = "scene.imageProcessing.toneMapping = AcesToneMapping;";
+const MAPPED = "scene.imageProcessing.toneMappingEnabled = true;";
+
+const LATE_FEATURES: readonly string[] = [
+    "scene:late-environment",
+    "renderer:late-fog",
+    "renderer:tone-mapping-curves",
+];
+
+/** The features of a program that changes what a built scene composes with. */
+const lateFeatures = (source: string, fileName: string): readonly string[] =>
+    compileIrSource(source, { fileName }).manifest.features.filter((feature) =>
+        LATE_FEATURES.includes(feature),
+    );
+
+test("composes a scene both ways where its environment comes once it is registered", async () => {
+    const early = await composed(oneScene(LOAD, START), "load-early.ts");
+    assert.deepEqual(early.without, []);
+    for (const [name, after] of [
+        ["registered", `${LOAD} ${START}`],
+        ["started", `${START} ${LOAD}`],
+        [
+            "callback",
+            `document.addEventListener("click", () => { void (async () => { ${LOAD} })(); }); ${START}`,
+        ],
+    ] as const) {
+        const source = oneScene("", after);
+        const late = await composed(source, `load-${name}.ts`);
+        assert.deepEqual(late.without, [0], name);
+        assert.ok(late.pipelines > early.pipelines, name);
+        assert.deepEqual(
+            lateFeatures(source, `load-${name}.ts`),
+            ["scene:late-environment"],
+            name,
+        );
+    }
+    // A scene that has one is never drawn without.
+    const replaced = await composed(
+        oneScene(LOAD, `${START} ${LOAD}`),
+        "load-replaced.ts",
+    );
+    assert.deepEqual(replaced.without, []);
+    assert.equal(replaced.pipelines, early.pipelines);
+});
+
+test("keeps to one fog state unless the fog may come once its scene is registered", async () => {
+    const early = oneScene(FOG, START);
+    assert.deepEqual(lateFeatures(early, "fog-early.ts"), []);
+    // The fog of a scene that has one only changes its values.
+    assert.deepEqual(
+        lateFeatures(oneScene(FOG, `${FOG} ${START}`), "fog-again.ts"),
+        [],
+    );
+    const late = oneScene("", `${FOG} ${START}`);
+    assert.deepEqual(lateFeatures(late, "fog-late.ts"), ["renderer:late-fog"]);
+    assert.equal(
+        (await composed(late, "fog-late.ts")).pipelines,
+        2 * (await composed(early, "fog-early.ts")).pipelines,
+    );
+});
+
+test("composes the curves a scene's tone mapping may be built with", () => {
+    const curves = (before: string, after: string, name: string) =>
+        compileIrSource(oneScene(before, `${after} ${START}`), {
+            fileName: `curve-${name}.ts`,
+        }).manifest.toneMappings;
+    const aces = ["AcesToneMapping"];
+    const either = ["AcesToneMapping", "StandardToneMapping"];
+    assert.equal(curves(MAPPED, "", "unset"), undefined);
+    assert.deepEqual(curves(`${MAPPED} ${ACES}`, "", "beside"), aces);
+    assert.deepEqual(curves(`${ACES} ${LOAD} ${MAPPED}`, "", "above"), aces);
+    assert.deepEqual(curves("", `${MAPPED} ${ACES}`, "both-late"), aces);
+    assert.deepEqual(curves(MAPPED, ACES, "late"), either);
+    assert.deepEqual(
+        curves(`${MAPPED} if (performance.now() > 5) ${ACES}`, "", "branch"),
+        either,
+    );
+    assert.deepEqual(
+        curves(
+            `${MAPPED} ${ACES}`,
+            "scene.imageProcessing.toneMapping = NeutralToneMapping;",
+            "changed",
+        ),
+        ["AcesToneMapping", "NeutralToneMapping"],
+    );
+});
+
+test("takes a scene made and filled in one callback in its own order", () => {
+    const made = (body: string): string =>
+        oneScene(
+            "",
+            `document.addEventListener("click", () => { void (async () => { const scene = createSceneContext(engine); ${body} })(); }); ${START}`,
+        );
+    assert.deepEqual(
+        lateFeatures(
+            made(`${FOG} ${LOAD} await registerScene(scene);`),
+            "made-early.ts",
+        ),
+        [],
+    );
+    assert.deepEqual(
+        lateFeatures(
+            made(`await registerScene(scene); ${FOG} ${LOAD}`),
+            "made-late.ts",
+        ),
+        ["scene:late-environment", "renderer:late-fog"],
+    );
+    // What an asynchronous function does once it waited comes after what
+    // follows a call nothing awaits.
+    const helped = (call: string): string =>
+        made(
+            `const fog = async (scene: SceneContext) => { await new Promise((done) => setTimeout(done, 100)); ${FOG} }; ${call} fog(scene); await registerScene(scene);`,
+        );
+    assert.deepEqual(lateFeatures(helped("await"), "made-awaited.ts"), []);
+    assert.deepEqual(lateFeatures(helped("void"), "made-left.ts"), [
+        "renderer:late-fog",
+    ]);
+});
+
+test("follows the scenes a program keeps in a list to where they are registered", () => {
+    const FILL = `async function fill(scene: SceneContext): Promise<void> { ${LOAD} scene.imageProcessing.toneMappingEnabled = false; ${FOG} }`;
+    /** A run of one or two scenes the menu makes again, `listed` giving each what it draws with. */
+    const runs = (listed: string, after = ""): string =>
+        `${IMPORTS.replace("import {", "import { setFog,")}
+${FILL}
+async function run(engine: EngineContext, panes: number): Promise<void> {
+    const scenes: SceneContext[] = [];
+    const first = createSceneContext(engine);
+    scenes.push(first);
+    if (panes === 2) {
+        const second = createSceneContext(engine);
+        scenes.push(second);
+    }
+    ${listed}
+    for (const scene of scenes) {
+        const box = createBox(engine, 1);
+        box.material = createPbrMaterial({ metallicFactor: 0, roughnessFactor: 0.5 });
+        addToScene(scene, box);
+        await registerScene(scene);
+    }
+    ${after}
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await run(engine, 1);
+    canvas.addEventListener("click", () => { void run(engine, 2); });
+    ${START}
+}
+main().catch(console.error);
+`;
+    const each = "await Promise.all(scenes.map(fill));";
+    assert.deepEqual(lateFeatures(runs(each), "listed.ts"), []);
+    assert.deepEqual(
+        lateFeatures(
+            runs("for (const scene of scenes) await fill(scene);"),
+            "listed-loop.ts",
+        ),
+        [],
+    );
+    const late = ["scene:late-environment", "renderer:late-fog"];
+    assert.deepEqual(lateFeatures(runs("", each), "listed-late.ts"), late);
+    // One more function holds the list, or the scene, the program registers.
+    assert.deepEqual(
+        lateFeatures(
+            runs(
+                `const register = async () => { for (const scene of scenes) await registerScene(scene); }; await register(); ${each}`,
+            ),
+            "listed-captured.ts",
+        ),
+        late,
+    );
+    assert.deepEqual(
+        lateFeatures(
+            runs(
+                "for (const scene of scenes) { await registerScene(scene); unregisterScene(scene); await fill(scene); }",
+            ),
+            "listed-same-turn.ts",
+        ),
+        late,
+    );
+    // The registration takes either scene of the list, the first one too.
+    assert.deepEqual(
+        lateFeatures(runs("", "await fill(first);"), "listed-first.ts"),
+        late,
+    );
+});
+
+test("takes a branch that leaves the function for another way than what follows it", () => {
+    const branch = (left: string): string =>
+        oneScene(
+            `if (performance.now() > 5) { await registerScene(scene); ${left} } ${LOAD} ${FOG}`,
+            START,
+        );
+    assert.deepEqual(lateFeatures(branch("return;"), "branch-left.ts"), []);
+    assert.deepEqual(lateFeatures(branch(""), "branch-kept.ts"), [
+        "scene:late-environment",
+        "renderer:late-fog",
+    ]);
+});

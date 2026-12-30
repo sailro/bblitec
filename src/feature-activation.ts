@@ -1059,6 +1059,13 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance: "src/scene/overlay-scene.ts",
         consumers: GENERATOR,
     },
+    // An environment or a tone-mapping write that may come once its scene is
+    // built, which the PBR group takes when it builds again.
+    "scene:late-environment": {
+        provenance:
+            "src/material/pbr/pbr-renderable.ts#buildPbrRenderables + src/scene/scene-rebuild.ts",
+        consumers: GENERATOR,
+    },
     // The display-gizmo family. The layer is an overlay scene of its main
     // scene, and each gizmo adds its own generated builder over it.
     "gizmo:utility-layer": {
@@ -1758,6 +1765,20 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     },
     "renderer:fog": {
         provenance: "src/shader/wgsl-fog.ts (scene fog state in scene-core.ts)",
+        consumers: ["variant table"],
+    },
+    // A fog that may come once its scene is built without one: each PBR and
+    // Standard group composes under the fog its build found.
+    "renderer:late-fog": {
+        provenance:
+            "src/material/pbr/pbr-renderable.ts#buildPbrRenderables + src/material/standard/standard-group-builder.ts",
+        consumers: ["variant table"],
+    },
+    // Several curves its scenes' PBR groups may compose with, one a scene
+    // selects none of among them.
+    "renderer:tone-mapping-curves": {
+        provenance:
+            "src/material/pbr/pbr-renderable.ts#buildPbrRenderables + src/material/pbr/tone-mapping.ts",
         consumers: ["variant table"],
     },
     "renderer:clip-plane": {

@@ -157,6 +157,51 @@ test("the composed renderable variants carry every arm the materials compose", a
     );
 });
 
+test("a scene that may be built with several fogs or curves keys an arm for each", async () => {
+    const request = {
+        lightKinds: [],
+        multiLight: false,
+        noLight: true,
+        toneMapping: [false, true],
+        environment: false,
+    } as const;
+    const several = await pinnedSceneArms({
+        ...request,
+        toneMappings: ["AcesToneMapping", "StandardToneMapping"],
+        fog: [false, true],
+    });
+    assert.deepEqual(
+        several.map(({ fog, toneMapping, toneCurve }) => [
+            fog,
+            toneMapping,
+            toneCurve,
+        ]),
+        [false, true].flatMap((fog) => [
+            [fog, false, 0],
+            [fog, true, 1],
+            [fog, true, 0],
+        ]),
+    );
+    assert.equal(new Set(several.map(({ label }) => label)).size, 6);
+    const [, aces, standard] = several;
+    assert.notDeepEqual(
+        aces!.options.toneMapping,
+        standard!.options.toneMapping,
+    );
+    // One curve and one fog state leave the keys as they are.
+    const single = await pinnedSceneArms({
+        ...request,
+        toneMappings: ["AcesToneMapping"],
+        fog: true,
+    });
+    assert.ok(
+        single.every(
+            (arm) => arm.fog === undefined && arm.toneCurve === undefined,
+        ),
+    );
+    assert.deepEqual(single[1]!.options.toneMapping, aces!.options.toneMapping);
+});
+
 test("scene-code occlusion strength controls the pin's ORM arm", async () => {
     const material = {
         materialsBefore: 0,

@@ -57,7 +57,7 @@ export function gltfIblLoadingCpp(): string {
                     const auto index = unsigned_value(required(write, "index"));
                     const auto& resource = textures.at(index);
                     const auto& source = resource.environment;
-                    auto& target = scene.environment;
+                    EnvironmentState target = scene.environment;
                     target.has_irradiance = source.has_irradiance;
                     target.spherical_harmonics = source.spherical_harmonics;
                     target.specular_width = source.specular_width;
@@ -68,7 +68,7 @@ export function gltfIblLoadingCpp(): string {
                     target.brdf_lut = source.brdf_lut;
                     target.brdf_lut_width = source.brdf_lut_width;
                     target.brdf_lut_rgba16f = source.brdf_lut_rgba16f;
-                    scene.state->environment_identity = resource.identity;
+                    set_scene_environment(*scene.state, std::move(target), resource.identity);
                 } else if (kind == "toneMappingEnabled") {
                     scene.environment.tone_mapping_enabled = required(write, "value").as_boolean();
                 } else {

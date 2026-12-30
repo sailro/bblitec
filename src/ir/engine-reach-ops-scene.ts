@@ -223,6 +223,7 @@ import {
     sceneNodeKind,
     spelledHandle,
     spelledOperand,
+    noteLateEnvironment,
 } from "./engine-reach-state.js";
 import {
     generationUrl,
@@ -3902,6 +3903,9 @@ export function operation(
                 kinds.length > 0 && kinds.every((each) => each === kind);
             recordSceneAddition(state, call, resource, kinds);
             const assetTyped = typed("asset");
+            // A glTF asset may bring an environment (EXT_lights_image_based).
+            if (assetTyped || resource?.kind === "asset")
+                noteLateEnvironment(state, call, scene);
             if (assetTyped) {
                 const sceneExpr = argument(call, 0);
                 const sceneIsCall =

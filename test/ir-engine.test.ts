@@ -11097,7 +11097,7 @@ test("records a scene's tone-mapping enable write for composition", () => {
             { fileName: "tone-mapping-curve.ts" },
         ).manifest,
     );
-    assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
+    assert.ok(curve.includes('"toneMappings":["StandardToneMapping"]'), curve);
 });
 
 test("reads a scene's animation groups as an array of their handles", () => {

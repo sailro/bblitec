@@ -11,6 +11,7 @@
  */
 import type { GeneratedTree } from "./generated-tree.js";
 import type { PinnedRenderableVariant } from "./pinned-material-arms.js";
+import { sceneArmKey, type PinnedSceneArmKey } from "./pinned-scene-arms.js";
 import { createHash } from "node:crypto";
 
 /** Stable stage identity: the file exists exactly once for these bytes. */
@@ -36,20 +37,12 @@ function pipelineDigest(
 }
 
 /** How a renderable selects this variant, as the pin's own composition key. */
-interface PinnedVariantSelector {
+interface PinnedVariantSelector extends PinnedSceneArmKey {
     materialIndex: number;
     materialName: string;
     materialView?: "no-color" | "esm-shadow";
     meshFeatures: number;
     materialFeatures: number;
-    lightMode: 0 | 1 | 2;
-    singleLightType: string;
-    toneMapping: boolean;
-    /** Whether the arm carries `PBR_HAS_ENV`; absent unless scenes may draw with and without one. */
-    environment?: boolean;
-    /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
-     *  program that never enables area lighting. */
-    areaLighting?: number;
     /** Active shadow-filter signature (`shadowFilterSignature`) when a scene
      *  swaps receiver filters at runtime; absent for single-filter scenes. */
     shadowFilter?: number;
@@ -121,15 +114,7 @@ export function writePinnedPbrVariants(
                 : {}),
             meshFeatures: variant.meshFeatures,
             materialFeatures: variant.materialFeatures,
-            lightMode: variant.lightMode,
-            singleLightType: variant.singleLightType,
-            toneMapping: variant.toneMapping,
-            ...(variant.environment !== undefined
-                ? { environment: variant.environment }
-                : {}),
-            ...(variant.areaLighting !== undefined
-                ? { areaLighting: variant.areaLighting }
-                : {}),
+            ...sceneArmKey(variant),
             ...(variant.shadowFilter !== undefined
                 ? { shadowFilter: variant.shadowFilter }
                 : {}),

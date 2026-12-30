@@ -3,6 +3,7 @@
  * engine reach (`src/ir/engine-reach*.ts`).
  */
 import { registerSceneTopology } from "../compiler/admissions.js";
+import { writable } from "../compiler/writable.js";
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
@@ -475,6 +476,12 @@ export interface CountedLoop {
 /** What tells the texture of one fog volume's density mask from another's: the value the reach tracks, or where it comes from. */
 export type FogMaskKey = Reached | IrLocal | IrExpression;
 
+/** What the reach knows a scene by. */
+type SceneTopology = NonNullable<ObjectFacts["sceneTopologyState"]>;
+
+/** The calls and stores that change a scene, each with the scenes it changes, undefined for one the reach does not know. */
+type LateChanges = Map<IrExpression, Set<SceneTopology | undefined>>;
+
 /** What the reach knows of a value an engine operation made. */
 export type Reached =
     | { readonly kind: "engine"; readonly samples?: 1 | 4 }
@@ -660,8 +667,8 @@ export type Reached =
     | { readonly kind: "render-task"; readonly singleSample: boolean }
     /** An effect render task's or a copy task's, which `buildFrameGraphTask` records again. */
     | { readonly kind: "effect-task" | "copy-task" }
-    /** A scene's `imageProcessing`. */
-    | { readonly kind: "image-processing" }
+    /** A scene's `imageProcessing`, `scene` where the reach knows it. */
+    | { readonly kind: "image-processing"; readonly scene?: Reached }
     /** A node-particle graph, a set generation builds, its systems, one of them. */
     | {
           readonly kind: "particle-graph";
@@ -1723,6 +1730,18 @@ export class ReachState {
     readonly followedAssigns: Set<IrExpression>;
     /** The calls that load a scene's environment. */
     readonly environmentLoads: Set<IrExpression>;
+    /** The calls that give a scene an environment, or an asset that may hold one, once it may be registered, with the scenes that had none. */
+    readonly lateEnvironments: LateChanges;
+    /** The calls that give one its fog then. */
+    readonly lateFogs: LateChanges;
+    /** The stores that change the tone mapping of one then. */
+    readonly lateToneMappings: LateChanges;
+    /** The stores that turn a scene's tone mapping on. */
+    readonly toneMappingEnables: Set<IrExpression>;
+    /** The stores that select a scene's tone-mapping curve. */
+    readonly toneMappingCurves: Set<IrExpression>;
+    /** The callbacks each scene is made in (`walkedCallbacks`). */
+    readonly sceneCallbacks: Map<SceneTopology, ReadonlySet<IrFunction>>;
     /** What each `addToScene` call adds. */
     readonly sceneAdditions: Map<IrExpression, SceneAddition>;
     /** Each `Object.assign` giving a mesh its material, and whether every walk of it knew both (`recordAssignedMaterial`). */
@@ -2172,6 +2191,12 @@ export class ReachState {
         this.sceneRegistrationTopologies = new Map();
         this.followedAssigns = new Set();
         this.environmentLoads = new Set();
+        this.lateEnvironments = new Map();
+        this.lateFogs = new Map();
+        this.lateToneMappings = new Map();
+        this.toneMappingEnables = new Set();
+        this.toneMappingCurves = new Set();
+        this.sceneCallbacks = new Map();
         this.sceneAdditions = new Map();
         this.assignedMaterials = new Map();
         this.unorderedDepth = 0;
@@ -2473,19 +2498,23 @@ export function sceneValue(
 }
 
 /**
- * Whether the reach walks a callback the engine calls (`callbacks`) or
- * a function one calls, directly or through others (`callers`).
+ * The callbacks the engine calls (`callbacks`) that the reach walks, or that
+ * call a function it walks, directly or through others (`callers`).
  */
-function inCallback(state: ReachState): boolean {
+function* walkedCallbacks(state: ReachState): Generator<IrFunction> {
     const seen = new Set<IrFunction>();
     const pending = [...state.walkedFunctions];
     for (let fn = pending.pop(); fn; fn = pending.pop()) {
-        if (state.callbacks.has(fn)) return true;
         if (seen.has(fn)) continue;
         seen.add(fn);
-        pending.push(...(state.callers.get(fn) ?? []));
+        if (state.callbacks.has(fn)) yield fn;
+        else pending.push(...(state.callers.get(fn) ?? []));
     }
-    return false;
+}
+
+/** Whether what the reach walks runs in a callback the engine calls. */
+function inCallback(state: ReachState): boolean {
+    return !walkedCallbacks(state).next().done;
 }
 
 export function reachFeature(
@@ -2538,7 +2567,68 @@ export function loadReachedEnvironment(
     scene: Reached | undefined,
 ): void {
     state.environmentLoads.add(call);
+    noteLateEnvironment(state, call, scene);
     state.sceneManifest.recordSceneEnvironment(sceneValue(scene));
+}
+
+/**
+ * Notes that `call` may give `scene` an environment once it is registered
+ * (`noteLateChange`); a scene that has one is never drawn without.
+ */
+export function noteLateEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    noteLateChange(state, state.lateEnvironments, call, scene);
+    if (topology?.loadsEnvironment)
+        state.lateEnvironments.get(call)?.delete(topology);
+}
+
+/**
+ * Notes in `changes` that `site` changes what `scene` composes with, where
+ * run order does not tell that nothing registered the scene yet
+ * (`settleLateChanges`); whether it does not.
+ */
+export function noteLateChange(
+    state: ReachState,
+    changes: LateChanges,
+    site: IrExpression,
+    scene: Reached | undefined,
+): boolean {
+    const { registeredTopologies } = state;
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    // A callback that makes the scene runs in order from there.
+    const madeIn = topology && state.sceneCallbacks.get(topology);
+    const late =
+        state.unorderedDepth > 0 ||
+        [...walkedCallbacks(state)].some(
+            (callback) => !madeIn?.has(callback),
+        ) ||
+        registeredTopologies.some(
+            (registered) => !registered || !topology || registered === topology,
+        );
+    if (!late) return false;
+    const scenes = changes.get(site);
+    if (scenes) scenes.add(topology);
+    else changes.set(site, new Set([topology]));
+    return true;
+}
+
+/**
+ * Records that `call` gives `scene` a fog. One that may first come once the
+ * scene is registered finds groups built without its WGSL.
+ */
+export function fogReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    if (topology?.fogged) return;
+    if (!noteLateChange(state, state.lateFogs, call, scene) && topology)
+        writable(topology).fogged = true;
 }
 
 /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
@@ -2551,6 +2641,9 @@ export function newScene(state: ReachState, surface = false): Reached {
         ...(surface ? { surface: true as const } : {}),
     };
     state.scenes.push(scene);
+    const topology = scene.value.sceneTopologyState;
+    if (topology)
+        state.sceneCallbacks.set(topology, new Set(walkedCallbacks(state)));
     return scene;
 }
 

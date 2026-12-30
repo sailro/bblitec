@@ -145,14 +145,14 @@ test("lowers each arm's builders into the backgrounds header", async () => {
         /PinnedBackgroundGeometry\{\{pinned_background_bytes\(positions\), pinned_background_bytes\(normals\), pinned_background_bytes\(uvs\)\}, pinned_background_bytes\(indices\)\}/,
     );
     // The factories' own arguments: the entry points halve the skybox size,
-    // and the .env arm passes the scene's clear colour through whole.
+    // and the HDR arm passes the clear colour its background recorded whole.
     assert.match(
         header,
-        /pinned_cubemap_skybox_material_create_skybox_buffers\(\(scene\.environment\.skybox_size \/ 2\.0\)\)/,
+        /pinned_cubemap_skybox_material_create_skybox_buffers\(\(background\.skybox_size \/ 2\.0\)\)/,
     );
     assert.match(
         header,
-        /pinned_background_hdr_skybox_create_sky_hdr_mesh_ubo\([^;]*scene\.clear_color,/,
+        /pinned_background_hdr_skybox_create_sky_hdr_mesh_ubo\([^;]*background\.clear_color,/,
     );
     // The DDS and HDR skyboxes share one createSkyboxBuffers, lowered once.
     assert.equal(
@@ -187,7 +187,7 @@ test("background size arguments derive from the loader expressions", async () =>
     );
     assert.match(
         pinnedBackgroundsHeader(context, arms),
-        /pinned_cubemap_skybox_material_create_skybox_buffers\(\(scene\.environment\.skybox_size \* 0\.25\)\)/,
+        /pinned_cubemap_skybox_material_create_skybox_buffers\(\(background\.skybox_size \* 0\.25\)\)/,
     );
     assert.throws(
         () =>

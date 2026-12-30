@@ -66,7 +66,7 @@ function lowerLibrary(): Promise<{ include: string; sources: string[] }> {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             meshLoDShaders: await meshLoDShaderVariants(
                 manifest.features,
-                manifest.toneMapping,
+                manifest.toneMappings,
             ),
         });
         return {

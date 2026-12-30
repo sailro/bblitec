@@ -151,9 +151,9 @@ geometry_color_target_formats(const FrameTaskRecord& task, std::size_t entry_col
 
 #if BBLITE_PINNED_BACKGROUNDS
 /**
- * The background arms a scene draws, in draw order: load-env.ts pushes the
- * solid cube before the DDS and .env arms, the image-skybox cube draws after
- * the environment arm, and the ground, the one transparent arm, closes the pass.
+ * The arms one loader call draws, in draw order: load-env.ts pushes the solid
+ * cube before the DDS and .env arms, and the ground, the one transparent arm,
+ * closes the pass.
  *
  * The entry points push one renderable per arm, and the pin keys each
  * arm's pipeline on its own flags: the ground and the DDS skybox compose
@@ -161,7 +161,7 @@ geometry_color_target_formats(const FrameTaskRecord& task, std::size_t entry_col
  * skybox is the .env arm when it samples the environment's own cube.
  */
 std::vector<upstream::PinnedBackgroundArmKind>
-select_pinned_backgrounds(const FrameOptions& options, const EnvironmentState& environment);
+select_pinned_backgrounds(const FrameOptions& options, const SceneBackground& background);
 
 /** Whether an arm draws after the transparent meshes, where every other one opens the pass. */
 inline bool is_ground_arm(upstream::PinnedBackgroundArmKind kind) {
@@ -169,9 +169,10 @@ inline bool is_ground_arm(upstream::PinnedBackgroundArmKind kind) {
            kind == upstream::PinnedBackgroundArmKind::ground_dither;
 }
 
-/** One drawn arm and the buffers its lowered builders read from the scene. */
+/** One drawn arm, what it draws and the buffers its lowered builders fill from that. */
 struct PinnedBackgroundArmBuffers {
     upstream::PinnedBackgroundArmKind kind{};
+    std::shared_ptr<const SceneBackground> background;
     upstream::PinnedBackgroundBuffers buffers;
 };
 
