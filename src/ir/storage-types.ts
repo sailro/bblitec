@@ -28,6 +28,7 @@ import {
     localInitializer,
     unview,
     ITERATOR_FIELD,
+    isSymbolKey,
 } from "./model.js";
 import { primitiveType } from "./effects.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
@@ -502,7 +503,7 @@ export function parsedNames(
             checker
                 .getPropertiesOfType(member)
                 .map((each) => each.name)
-                .filter((name) => !name.startsWith("__@")),
+                .filter((name) => !isSymbolKey(name)),
         ),
     );
 }
@@ -1420,7 +1421,7 @@ export function objectDemand(
             .filter((each) => !(each.flags & ts.SymbolFlags.Optional))
             .map((each) => each.name)
             // A brand no value has is one a cast gives any object.
-            .filter((name) => !name.startsWith("__@"));
+            .filter((name) => !isSymbolKey(name));
         if (!callable && required.length === 0) return undefined;
         demand.push({ callable, required });
     }

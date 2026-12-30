@@ -9,7 +9,7 @@ import {
 import { declaredInDefaultLibrary, libraryName } from "../compiler/symbols.js";
 import { keyIndex } from "../compiler/syntax.js";
 import { writable } from "../compiler/writable.js";
-import { namedFields } from "./literals.js";
+import { namedFields, typeProperties } from "./literals.js";
 import { memo } from "./memo.js";
 import { site } from "./site.js";
 import {
@@ -1096,9 +1096,8 @@ export function solveStorageFlow(
         if (found) return found;
         const type = declaredType(layout);
         found = type
-            ? checker
-                  .getPropertiesOfType(type)
-                  .map((property) => property.getName())
+            ? typeProperties(checker, type)
+                  .map(({ name }) => name)
                   .filter(
                       (name) =>
                           !layout.fields.some((each) => each.name === name),
@@ -1241,8 +1240,8 @@ export function solveStorageFlow(
                     ...fieldsOf(layout),
                     // A spread of a union makes one: each has its own.
                     ...unionMembers(layout.data ?? ownTypeAt(checker, site))
-                        .flatMap((type) => checker.getPropertiesOfType(type))
-                        .map((each) => each.getName()),
+                        .flatMap((type) => typeProperties(checker, type))
+                        .map(({ name }) => name),
                 ]),
         );
     };
@@ -1267,8 +1266,8 @@ export function solveStorageFlow(
         const known = propertiesOf(layout);
         if (!known) return;
         const names = presentMembers(type)
-            .flatMap((each) => checker.getPropertiesOfType(each))
-            .map((each) => each.getName())
+            .flatMap((each) => typeProperties(checker, each))
+            .map(({ name }) => name)
             .filter((name) => !known.has(name));
         if (names.length === 0) return;
         properties.set(layout, new Set([...known, ...names]));
@@ -1351,10 +1350,10 @@ export function solveStorageFlow(
             if (!isPlainLiteral(made)) return;
             if (!meetsDemand(made, demand, propertiesOf)) alsoOf(made, type);
             for (const each of presentMembers(type))
-                for (const property of checker.getPropertiesOfType(each))
-                    if (hasSlot(made, property.name))
+                for (const { name, property } of typeProperties(checker, each))
+                    if (hasSlot(made, name))
                         assertedAs(
-                            field(made, property.name),
+                            field(made, name),
                             checker.getTypeOfSymbol(property),
                         );
         });
@@ -2927,9 +2926,7 @@ export function solveStorageFlow(
                 // literal's, made for any type, does not.
                 if (type && !isRecord(layout))
                     for (const member of presentMembers(type))
-                        for (const { name } of checker.getPropertiesOfType(
-                            member,
-                        ))
+                        for (const { name } of typeProperties(checker, member))
                             if (
                                 !excluded.includes(name) &&
                                 !hasSlot(layout, name)
@@ -3247,10 +3244,11 @@ export function solveStorageFlow(
                     if (isCopy(member)) {
                         const branches = spreadBranches(member.value);
                         for (const { type } of branches)
-                            for (const property of checker.getPropertiesOfType(
+                            for (const { name } of typeProperties(
+                                checker,
                                 checker.getNonNullableType(type),
                             ))
-                                made.add(property.getName());
+                                made.add(name);
                         // The first field a later member makes.
                         const before = value.layout.fields.find(
                             (each) => !made.has(each.name),

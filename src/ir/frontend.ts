@@ -4166,7 +4166,9 @@ class Frontend {
     /** The member an access names: none by a symbol the program makes, whose key only the run time knows. */
     private namedMember(node: ts.Node): NamedMember | undefined {
         const member = namedMember(this.checker, node);
-        return member && isProgramSymbolKey(member.name) ? undefined : member;
+        return member && !isProgramSymbolKey(member.name)
+            ? { ...member, name: fieldNameOf(member.name) }
+            : undefined;
     }
 
     private access(

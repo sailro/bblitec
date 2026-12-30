@@ -4517,12 +4517,18 @@ inline constexpr std::array<std::string_view, 8> function_members{
  */
 [[nodiscard]] inline Value object_prototype_member(std::string_view key);
 
+/** `String.prototype[Symbol.iterator]`. */
+[[nodiscard]] inline Value string_iterator_function();
+
 /** A key none of an array's own properties holds: `Array.prototype`'s function, or as `prototype_read`. */
 [[nodiscard]] inline Value array_prototype_read(std::string_view key);
+/** The method `key` names of a native map's or set's class; null where it has none. */
+[[nodiscard]] inline const Method* collection_method(NativeKind kind, std::string_view key);
 
 /**
- * A read its own members do not answer: the engine's of an engine handle; for a native array, its
- * prototype's; for a native object, which knows its members, `Object.prototype`'s, or undefined.
+ * A read its own members do not answer: the engine's of an engine handle; for a native array, map
+ * or set, its prototype's; for a native object, which knows its members, `Object.prototype`'s, or
+ * undefined.
  */
 [[nodiscard]] inline Value inherited_member(const EngineObject& object, std::string_view key) {
     if (const auto read = engine_object_reads().get)
@@ -4530,6 +4536,9 @@ inline constexpr std::array<std::string_view, 8> function_members{
             return *std::move(answered);
     if (object.is_array())
         return array_prototype_read(key);
+    if (object.is_collection())
+        if (const auto* method = collection_method(object.kind(), key))
+            return method_value(*method);
     if (const auto has = object.has_member(key))
         return *has ? object_prototype_member(key) : Value();
     dynamic_engine_object("property read of '" + std::string(key) + "'");
@@ -4778,6 +4787,8 @@ namespace detail {
             const auto unit = js::string_index(*text, static_cast<double>(*index));
             return unit.has_value() ? Value(*unit) : Value();
         }
+        if (key == "@@iterator")
+            return detail::string_iterator_function();
         return detail::prototype_read("a string",
                                       {"at",
                                        "charAt",
@@ -6418,11 +6429,6 @@ template <typename... Arguments>
         if ((name == "name" || name == "message") &&
             detail::library_error_class(target.shape->owner()))
             return true;
-        if (name == "@@iterator") {
-            const auto* collection = std::get_if<Collection>(&target.internal);
-            if ((collection && !collection->weak()) || detail::typed_numbers_of(target.internal))
-                return true;
-        }
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
                find_unrepresented(target.shape->owner(), name) ||
@@ -6458,6 +6464,9 @@ template <typename... Arguments>
         if (const auto has = engine_object_reads().worker_has)
             if (const auto answered = has(*engine_object, name))
                 return *answered;
+        if (engine_object->is_collection() &&
+            detail::collection_method(engine_object->kind(), name))
+            return true;
         detail::dynamic_engine_object("`in` test");
     }
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
@@ -6803,6 +6812,10 @@ namespace detail {
 [[nodiscard]] inline Value collection_keys_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value collection_values_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value collection_entries_method(const Value& self, Args arguments);
+/** `typed[Symbol.iterator]()`: an iterator of its elements. */
+[[nodiscard]] inline Value typed_iterator_method(const Value& self, Args arguments);
+/** `iterator[Symbol.iterator]()`: the iterator. */
+[[nodiscard]] inline Value iterator_self_method(const Value& self, Args) { return self; }
 } // namespace detail
 
 inline const Class map_class{"Map",
@@ -6815,7 +6828,8 @@ inline const Class map_class{"Map",
                               {"forEach", &detail::collection_for_each_method},
                               {"keys", &detail::collection_keys_method},
                               {"values", &detail::collection_values_method},
-                              {"entries", &detail::collection_entries_method}},
+                              {"entries", &detail::collection_entries_method},
+                              {"@@iterator", &detail::collection_entries_method}},
                              {},
                              &detail::construct_map,
                              {}};
@@ -6828,12 +6842,18 @@ inline const Class set_class{"Set",
                               {"forEach", &detail::collection_for_each_method},
                               {"keys", &detail::collection_keys_method},
                               {"values", &detail::collection_values_method},
-                              {"entries", &detail::collection_entries_method}},
+                              {"entries", &detail::collection_entries_method},
+                              {"@@iterator", &detail::collection_values_method}},
                              {},
                              &detail::construct_set,
                              {},
                              {"union", "intersection", "difference", "symmetricDifference",
                               "isSubsetOf", "isSupersetOf", "isDisjointFrom"}};
+namespace detail {
+inline const Method* collection_method(NativeKind kind, std::string_view key) {
+    return find_method(kind == NativeKind::map ? &map_class : &set_class, key);
+}
+} // namespace detail
 inline const Class weak_map_class{"WeakMap",
                                   nullptr,
                                   {{"get", &detail::collection_get_method},
@@ -6937,7 +6957,7 @@ template <typename T> struct TypedClass;
         static inline const Class table{                                                           \
             NAME,                                                                                  \
             nullptr,                                                                               \
-            {},                                                                                    \
+            {{"@@iterator", &typed_iterator_method}},                                              \
             {},                                                                                    \
             &construct_typed<TYPE>,                                                                \
             {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}},                  \
@@ -7488,14 +7508,15 @@ inline Value iterator_next(const Value& self, Args) {
 }
 } // namespace detail
 
-inline const Class iterator_class{"Iterator",
-                                  nullptr,
-                                  {{"next", &detail::iterator_next}},
-                                  {},
-                                  nullptr,
-                                  {},
-                                  {"map", "filter", "take", "drop", "flatMap", "reduce", "toArray",
-                                   "forEach", "some", "every", "find"}};
+inline const Class iterator_class{
+    "Iterator",
+    nullptr,
+    {{"next", &detail::iterator_next}, {"@@iterator", &detail::iterator_self_method}},
+    {},
+    nullptr,
+    {},
+    {"map", "filter", "take", "drop", "flatMap", "reduce", "toArray", "forEach", "some", "every",
+     "find"}};
 
 /** An iterator object over `source`: `map.keys()`, `set.entries()`, `array.values()`. */
 [[nodiscard]] inline Value make_iterator(const Value& source, IteratorState::Kind kind) {
@@ -7503,10 +7524,34 @@ inline const Class iterator_class{"Iterator",
 }
 
 namespace detail {
+inline Value typed_iterator_method(const Value& self, Args) {
+    if (!typed_values(self))
+        throw js::NamedError("TypeError", "this is not a typed array.");
+    return make_iterator(self, IteratorState::Kind::values);
+}
+/** A string's code points, each a string: what its iteration gives. */
+[[nodiscard]] inline Array<Value> string_points(const std::string& text) {
+    Array<Value> points;
+    for (const auto& point : js::string_characters(text))
+        points.push_back(Value(point));
+    return points;
+}
+inline Value string_iterator_function() {
+    struct Slot {
+        Value function = Value(Function([](const Value& self, Args) {
+            if (is_nullish(self))
+                throw js::NamedError(
+                    "TypeError", "String.prototype[Symbol.iterator] called on null or undefined");
+            return make_iterator(Value(string_points(to_string(self))),
+                                 IteratorState::Kind::values);
+        }));
+    };
+    return js::realm_scratch<Slot>().function;
+}
+
 /** What every `arguments` object of a realm holds beside its values: one function each. */
 struct ArgumentsMembers {
-    Value iterator = Value(Function(
-        [](const Value& self, Args) { return make_iterator(self, IteratorState::Kind::values); }));
+    Value iterator = array_prototype_read("@@iterator");
     Value callee = [] {
         const Value poison(Function([](const Value&, Args) -> Value {
             throw js::NamedError("TypeError",
@@ -7550,15 +7595,16 @@ inline Value generator_return(const Value& self, Args arguments) {
 }
 } // namespace detail
 
-inline const Class generator_class{
-    "Generator",
-    nullptr,
-    {{"next", &detail::generator_next}, {"return", &detail::generator_return}},
-    {},
-    nullptr,
-    {},
-    {"throw", "map", "filter", "take", "drop", "flatMap", "reduce", "toArray", "forEach", "some",
-     "every", "find"}};
+inline const Class generator_class{"Generator",
+                                   nullptr,
+                                   {{"next", &detail::generator_next},
+                                    {"return", &detail::generator_return},
+                                    {"@@iterator", &detail::iterator_self_method}},
+                                   {},
+                                   nullptr,
+                                   {},
+                                   {"throw", "map", "filter", "take", "drop", "flatMap", "reduce",
+                                    "toArray", "forEach", "some", "every", "find"}};
 
 /** A generator function's call: the object of its coroutine's iterator, which has run nothing yet. */
 [[nodiscard]] inline Value make_generator(js::Iterator<Value> iterator) {
@@ -7623,10 +7669,7 @@ public:
                                          ? IteratorState::Kind::entries
                                          : IteratorState::Kind::values);
         } else if (const auto* text = iterable.get_if<std::string>()) {
-            Array<Value> points;
-            for (const auto& point : js::string_characters(*text))
-                points.push_back(Value(point));
-            fast_array_.emplace(std::move(points));
+            fast_array_.emplace(detail::string_points(*text));
         } else if (const auto* collection = detail::internal_of<Collection>(iterable)) {
             if (collection->weak())
                 detail::throw_not_iterable(iterable);
@@ -9181,8 +9224,8 @@ inline Value collection_entries_method(const Value& self, Args) {
     return make_iterator(self, IteratorState::Kind::entries);
 }
 inline Value construct_set(Args arguments) { return make_set(argument(arguments, 0)); }
-inline Value construct_weak_map(Args) { return make_weak_map(); }
-inline Value construct_weak_set(Args) { return make_weak_set(); }
+inline Value construct_weak_map(Args arguments) { return make_weak_map(argument(arguments, 0)); }
+inline Value construct_weak_set(Args arguments) { return make_weak_set(argument(arguments, 0)); }
 inline Value construct_array_buffer(Args arguments) {
     return make_array_buffer(to_number(argument(arguments, 0)));
 }
@@ -10897,7 +10940,9 @@ template <typename Fn>
 
 /** `entries`, `keys`, `values`: an iterator over the array (its live length). */
 [[nodiscard]] inline Value array_iterator(const Value& array, IteratorState::Kind kind) {
-    static_cast<void>(detail::list_view(array));
+    const auto* object = array.get_if<ObjectRef>();
+    if (!object || !is_arguments(**object))
+        static_cast<void>(detail::list_view(array));
     return make_iterator(array, kind);
 }
 
@@ -11084,6 +11129,9 @@ inline constexpr std::array array_prototype_methods{
     struct ArrayPrototypeMemberTable {
         std::map<std::string, Value, std::less<>> made;
     };
+    // `Array.prototype[Symbol.iterator]` is `Array.prototype.values`.
+    if (key == "@@iterator")
+        key = "values";
     if (!array_prototype_method(key))
         return prototype_read("an array", array_prototype_members, key);
     return prototype_function<ArrayPrototypeMemberTable>(
