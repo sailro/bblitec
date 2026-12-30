@@ -2675,7 +2675,7 @@ export function operation(
                     },
                 ),
             );
-            return { kind: "particle-2d-binding", request, live };
+            return { kind: "particle-2d-binding", request };
         }
         case "createParticleBillboard": {
             const [system] = args;

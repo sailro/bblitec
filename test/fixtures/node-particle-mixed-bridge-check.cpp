@@ -18,7 +18,8 @@ DecodedImage decode_image(std::span<const std::uint8_t>) { return {128, 128, {}}
 } // namespace pal
 } // namespace bbl
 
-// Prints every layer of the binding after each frame: its count, then its instances.
+// Moves both bridges' origins, then prints every layer of the binding, each
+// frame: its count, then its instances.
 int main(int argc, char** argv) {
     using namespace bbl;
     using namespace bbl::upstream;
@@ -42,6 +43,8 @@ int main(int argc, char** argv) {
     register_node_particle_set_2d(engine, renderer, 0);
     auto& record = engine.sprite_renderers[renderer.value];
     for (int frame = 0; frame < std::atoi(argv[1]); ++frame) {
+        for (int bridge = 0; bridge < 2; ++bridge)
+            set_node_particle_2d_origin(0, bridge, bridge, frame);
         for (const auto& hook : record.before_update)
             hook(1000.0 / 60.0);
         const char* separator = "";

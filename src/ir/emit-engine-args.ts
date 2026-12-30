@@ -110,7 +110,7 @@ export interface EngineEmission {
         site: IrExpression,
     ): EngineSpelled;
     /**
-     * A read the engine reach spelled whole (a live pure-2D bridge's
+     * A read the engine reach spelled whole (a pure-2D bridge's
      * `system.buffer.alive`, a frozen buffer's count or column element,
      * `index` its element's index), its object never evaluated; undefined
      * for another read.

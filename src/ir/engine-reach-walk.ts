@@ -228,7 +228,7 @@ function recordMaterialExprVariants(
 
 /** Walks an argument expression and records any reached material shader variants on it. */
 /**
- * One system of a built set, or one bridge of a live binding (the generated
+ * One system of a built set, or one bridge of a pure-2D binding (the generated
  * registrar throws for an index it has no mapping for).
  */
 function particleElement(
@@ -823,7 +823,7 @@ function expression(
                 frameGraphTransmission(state, value);
                 return undefined;
             }
-            // A live pure-2D bridge's origin lane, spelled at run time.
+            // A pure-2D bridge's origin lane, spelled at run time.
             if (particle2DOriginStore(state, value, state.walk.expression)) {
                 expression(state, value.value);
                 return undefined;

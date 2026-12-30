@@ -12872,6 +12872,33 @@ main().catch(console.error);
     );
 });
 
+test("moves a frozen pure-2D binding's bridge at run time, and keeps no bridge a scene leaves alone", () => {
+    const compile = (frame: string) =>
+        compileIrSource(
+            generationHeldSource(
+                "",
+                `${BUILT_SET}
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+    const binding = registerNodeParticleSet2D(createSpriteRenderer(engine, { layers: [] }), set, { autoStart: false, pixelsPerUnit: 190 });
+    let x = 0;
+    onBeforeRender(scene, () => { x++; ${frame} });`,
+            ),
+            { fileName: "node-particles-frozen-bridge.ts" },
+        );
+    const moved = compile("binding.bridges[0]!.originPx[1] = x;");
+    assert.match(
+        moved.cpp,
+        /bbl::upstream::set_node_particle_2d_origin\(0, 0, 1, /,
+    );
+    assert.equal(moved.nodeParticles?.sprite2d[0]?.live, undefined);
+    assert.equal(moved.nodeParticles?.sprite2d[0]?.bridges, true);
+    assert.equal(
+        compile("console.log(x);").nodeParticles?.sprite2d[0]?.bridges,
+        undefined,
+    );
+});
+
 test("packs a sprite atlas from frame records the run builds, out of run order, each frame's pixels a view the call keeps", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSpriteAtlasFromFrames, createSpriteRenderer, registerSpriteRenderer, startEngine, type SpriteAtlasFrameSource } from "babylon-lite";

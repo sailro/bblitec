@@ -113,8 +113,8 @@ export interface NodeParticleSprite2DEmit extends NodeParticleRegistrationEmit {
     exact: boolean;
     /** Frozen simulation whose shared sprite-sheet cells remain live. */
     retainFrozen?: true;
-    /** Scene code may read the binding's bridges. */
-    live?: true;
+    /** Scene code reaches the binding's bridges. */
+    bridges?: true;
     /**
      * `options.autoStart ?? true`: whether the registrar starts each
      * system. The frozen registrar replays it in the driver; the live one

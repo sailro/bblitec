@@ -674,7 +674,7 @@ export async function bakeNodeParticleSystems(
             pixelsPerUnit: request.pixelsPerUnit,
             originPx: request.originPx,
             invertY: request.invertY,
-            ...(request.live ? { live: true as const } : {}),
+            ...(request.bridges ? { bridges: true as const } : {}),
             ...(request.retainFrozen ||
             expansion.systems.some((entry) =>
                 systems.some(

@@ -705,13 +705,12 @@ export type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
-    /** A pure-2D binding (`recordParticleSprite2D`), its request; a live one's bridges the scene names. */
+    /** A pure-2D binding (`recordParticleSprite2D`), its request. */
     | {
           readonly kind: "particle-2d-binding";
           readonly request: number;
-          readonly live: boolean;
       }
-    /** A live binding's `bridges`, and one of them by index. */
+    /** A binding's `bridges`, and one of them by index. */
     | { readonly kind: "particle-2d-bridges"; readonly request: number }
     | {
           readonly kind: "particle-2d-bridge";
@@ -2405,7 +2404,7 @@ export class ReachState {
 
 /**
  * Whether a value is one only generation holds (a parsed graph, a set a
- * bake built, a CSG2 solid, a live binding and its bridges): a local
+ * bake built, a CSG2 solid, a pure-2D binding and its bridges): a local
  * holding it, declared with it, written with it or a parameter passed it,
  * is generation's alone (`generationLocals`).
  */
@@ -2420,7 +2419,7 @@ export function heldByGeneration(reached: Reached | undefined): boolean {
         reached?.kind === "node-block-loader" ||
         reached?.kind === "csg-solid" ||
         reached?.kind === "csg2-solid" ||
-        (reached?.kind === "particle-2d-binding" && reached.live) ||
+        reached?.kind === "particle-2d-binding" ||
         reached?.kind === "particle-2d-bridge"
     );
 }

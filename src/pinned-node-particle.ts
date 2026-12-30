@@ -210,9 +210,11 @@ export interface NodeParticleSprite2DRequest {
      * The set holds a system the scene never stepped or froze: the
      * renderer's own hook animates it every frame, so the bake reports its
      * built graph and build facts for the live lowering instead of a frozen
-     * state, and scene code reads the binding's bridges.
+     * state.
      */
     live?: true;
+    /** Scene code reaches the binding's bridges at run time: their origin, their live count. */
+    bridges?: true;
     /** Retain the frozen bridge so shared sprite-sheet indices sync each frame. */
     retainFrozen?: true;
 }

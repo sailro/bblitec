@@ -274,8 +274,13 @@ function getterField(owner: IrClass, name: string): string | undefined {
     return undefined;
 }
 
+/** Marks a pure-2D binding's bridges as reached at run time: the registrar keeps them. */
+function bridgesReached(state: ReachState, request: number): void {
+    state.sceneManifest.reachedNodeParticles.sprite2d[request]!.bridges = true;
+}
+
 /**
- * `bridge.originPx[axis] = value` on a live binding's bridge, wherever
+ * `bridge.originPx[axis] = value` on a pure-2D binding's bridge, wherever
  * it runs: the mapping the generated registrar's per-frame sync reads
  * (`particleSprite2DOriginCpp`), its bridge read at generation alone.
  * Whether the store is one.
@@ -298,6 +303,7 @@ export function particle2DOriginStore(
             stored.target.index.node,
             PARTICLE_2D_BRIDGE_REFUSALS.axis,
         );
+    bridgesReached(state, bridge.request);
     state.runtimeConsumed.add(stored.target.object);
     state.storeSpellings.set(stored, {
         kind: STORE_SPELLING_KIND.particle2dOrigin,
@@ -313,7 +319,7 @@ export function particle2DOriginStore(
  * whole off what generation alone holds: a frozen system's live count
  * or capacity (`observeFrozenParticleCount`) or a column's element
  * (`observeFrozenParticleColumn`), its index read at run time; or
- * `bridge.system.buffer.alive` on a live binding's bridge, the
+ * `bridge.system.buffer.alive` on a pure-2D binding's bridge, the
  * simulated count the generated registrar keeps
  * (`particleSprite2DAliveCpp`). Whether the read is one.
  */
@@ -385,6 +391,7 @@ export function particleBufferRead(
     if (system.kind !== "property" || system.name !== "system") return false;
     const bridge = reachedOwner(system.object);
     if (bridge?.kind !== "particle-2d-bridge") return false;
+    bridgesReached(state, bridge.request);
     state.runtimeConsumed.add(read.object);
     state.storeSpellings.set(read, {
         kind: STORE_SPELLING_KIND.particle2dAlive,
@@ -2013,7 +2020,6 @@ function member(
                                 system: owner.system,
                             }
                           : owner?.kind === "particle-2d-binding" &&
-                              owner.live &&
                               name === "bridges"
                             ? {
                                   kind: "particle-2d-bridges",

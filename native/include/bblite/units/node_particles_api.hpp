@@ -77,12 +77,12 @@ void register_node_particle_set_2d(Engine& engine, SpriteRendererHandle renderer
                                    std::optional<std::array<double, 2>> origin = {});
 
 /**
- * `bridge.originPx[axis] = value` on a live pure-2D binding's bridge: the
+ * `bridge.originPx[axis] = value` on a pure-2D binding's bridge: the
  * mapping the per-frame sync reads, moved by scene code.
  */
 void set_node_particle_2d_origin(int request, int bridge, int axis, double value);
 
-/** `bridge.system.buffer.alive` on a live pure-2D binding's bridge. */
+/** `bridge.system.buffer.alive` on a pure-2D binding's bridge. */
 double node_particle_2d_alive(int request, int bridge);
 
 } // namespace bbl::upstream

@@ -911,7 +911,7 @@ test(
                 ...mapping,
                 systems: [{ set: 2, system: 0 }],
                 autoStart: true,
-                live: true,
+                bridges: true,
             },
         ]);
         const sprite = new SpriteLowerer(context).lowerCore();
@@ -1055,7 +1055,8 @@ for (const state of ["baked", "continued"] as const)
             const context = new LoweringContext();
             const particle = new NodeParticleLowerer(context).lower(
                 systems,
-                sprite2d,
+                // The fixture moves each bridge's origin every frame.
+                sprite2d.map((binding) => ({ ...binding, bridges: true })),
             );
             const sprite = new SpriteLowerer(context).lowerCore();
             const output = runNativeFixture(
@@ -1141,7 +1142,7 @@ async function pinnedMixedBridges(
                 renderer: object,
                 set: { systems: MixedSystem[] },
                 options: object,
-            ): { bridges: { layers: Layer[] }[] };
+            ): { bridges: { layers: Layer[]; originPx: number[] }[] };
         }>("particle/particle-sprite-2d-blend-modes.js");
     const build = async (blendMode: number) => {
         const set = await buildNodeParticleSet(
@@ -1205,7 +1206,10 @@ async function pinnedMixedBridges(
             set,
             { invertY: false, layer: { opacity: 0.75, order: 10 } },
         );
-        return Array.from({ length: frames }, () => {
+        return Array.from({ length: frames }, (_, frame) => {
+            bridges.forEach((bridge, index) => {
+                bridge.originPx[index] = frame;
+            });
             for (const hook of hooks) hook(1000 / 60);
             return bridges
                 .flatMap((bridge) => bridge.layers)

@@ -429,7 +429,7 @@ export function particleSprite2DCpp(
 }
 
 /**
- * `bridge.originPx[axis] = value` on bridge `bridge` of a live pure-2D
+ * `bridge.originPx[axis] = value` on bridge `bridge` of a pure-2D
  * binding's request: the mapping the generated registrar's per-frame sync
  * reads, which upstream keeps as a mutable pair on the bridge record.
  */
@@ -442,14 +442,14 @@ export function particleSprite2DOriginCpp(
     return `bbl::upstream::set_node_particle_2d_origin(${request}, ${bridge}, ${axis}, ${value})`;
 }
 
-/** Why a live binding's bridge read, or its origin store (`particleSprite2DOriginCpp`), refuses. */
+/** Why a pure-2D binding's bridge read, or its origin store (`particleSprite2DOriginCpp`), refuses. */
 export const PARTICLE_2D_BRIDGE_REFUSALS = {
     index: "A pure-2D binding's bridges are indexed by a static non-negative integer.",
     operator: "A bridge origin takes a plain assignment.",
     axis: "A bridge origin has two components, indexed 0 and 1.",
 } as const;
 
-/** `bridge.system.buffer.alive` on a live pure-2D binding's bridge: the simulated count the generated registrar keeps. */
+/** `bridge.system.buffer.alive` on a pure-2D binding's bridge: the simulated count the generated registrar keeps. */
 export function particleSprite2DAliveCpp(
     request: number,
     bridge: number,
