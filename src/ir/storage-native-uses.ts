@@ -803,7 +803,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     // The arrays a use reads or writes other than at a constant index
     // (an array method, a loop over it, a computed index, a length
     // set), which are no tuples; the ones whose length a use reads.
-    const notTuples = new Set<ArraySite>();
+    const notTuples = new Set(flow.sharedArrays);
     const lengthReads = new Set<ArraySite>();
     const breakTuple = (value: IrExpression | undefined): void => {
         for (const held of value ? holds(value) : [])

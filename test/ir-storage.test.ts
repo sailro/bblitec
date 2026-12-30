@@ -254,6 +254,44 @@ console.log(sum, rows.length);`,
         );
 });
 
+test("the arrays a clustered light shares with its program stay native", () => {
+    assert.deepEqual(
+        heldDynamically(
+            `import { createClusteredLightContainer, createClusteredPointLight, createClusteredSpotLight } from "babylon-lite";
+const glow: { diffuse: [number, number, number] }[] = [{ diffuse: [1, 0.5, 0.25] }, { diffuse: [0.25, 0.5, 1] }];
+const off: [number, number, number] = [0, -1000, 0];
+const container = createClusteredLightContainer({ horizontalTiles: 16 });
+const lamp = createClusteredPointLight(container, { position: [0, 1, 0], diffuse: glow[1]!.diffuse, range: 1 });
+const spot = createClusteredSpotLight(container, { position: off, diffuse: [1, 1, 1], direction: [0, -1, 0] });
+lamp.position[0] = 4;
+lamp.position = off;
+spot.range = glow[0]!.diffuse[1] + off[1];`,
+            "clustered-arrays.ts",
+        ),
+        [],
+    );
+});
+
+test("the lanes of an array a clustered light gives back may be empty", () => {
+    const loop = (position: string): string =>
+        compileIrSource(
+            `import { createClusteredLightContainer, createClusteredPointLight, createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const place: [number, number, number] = [1, 2, 3];
+    const lamp = createClusteredPointLight(createClusteredLightContainer({}), { position: ${position}, diffuse: [1, 1, 1] });
+    const whole = lamp.position as number[];
+    whole.length = 1;
+    lamp.position[2] = 4;
+    for (const each of place) console.log(each === undefined, engine !== null);
+}
+main().catch(console.error);`,
+            { fileName: "clustered-lanes.ts" },
+        ).cpp;
+    assert.match(loop("place"), /std::optional<double> l\d+_each = /);
+    assert.match(loop("[1, 2, 3]"), / double l\d+_each = /);
+});
+
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
     const { checker, type } = checked(`
         declare const primUnion: string | number;

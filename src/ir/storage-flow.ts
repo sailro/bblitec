@@ -59,6 +59,7 @@ import { readsThis, returnedValues, walker, walkFunction } from "./walk.js";
 // Read at call time only: intrinsics.ts reaches storage.ts through its imports.
 import { typedArrayMethod } from "./intrinsics.js";
 import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
+import { CLUSTERED_LIGHT_FIELDS } from "../compiler/assignments.js";
 import { SCHEDULERS } from "../compiler/schedulers.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import {
@@ -80,6 +81,7 @@ import {
     isFunction,
     isHostType,
     dataLayout,
+    engineHandleKind,
     isDataType,
     isIteratorSite,
     hasLibraryProperty,
@@ -632,6 +634,12 @@ export interface StorageFlowResult {
     readonly numericLocals: ReadonlySet<IrLocal>;
     /** The locals the program reads. */
     readonly readLocals: ReadonlySet<IrLocal>;
+    /**
+     * The arrays an engine object keeps as the program's own (a clustered
+     * light's `position`): it writes their elements, and a read of the
+     * object gives them back dynamic.
+     */
+    readonly sharedArrays: ReadonlySet<ArraySite>;
     readonly emptySlots: EmptySlots;
     readonly nodes: ReadonlyMap<FlowKey, FlowNode>;
     readonly fields: ReadonlyMap<string, FlowNode>;
@@ -2202,6 +2210,12 @@ export function solveStorageFlow(
         opened.push(open);
         for (const held of [rest, ...named.values()]) open(held);
     };
+    /** `StorageFlowResult.sharedArrays`. */
+    const sharedArrays = new Set<ArraySite>();
+    const shareArrays = (place: FlowNode): void =>
+        rule(place, (value) => {
+            if (isArraySite(value)) sharedArrays.add(value);
+        });
     const released = new Set<Allocation>();
     // The names the program stores in objects not followed, which may be of
     // any released layout: a field its type declares and its literal leaves
@@ -2858,6 +2872,11 @@ export function solveStorageFlow(
             case "property": {
                 const into = new FlowNode();
                 const object = owner(target.object, fn);
+                if (
+                    CLUSTERED_LIGHT_FIELDS[target.name]?.kind === "vector" &&
+                    engineHandleKind(target.object.type) === "clustered-light"
+                )
+                    shareArrays(into);
                 rule(object, (allocation) => {
                     if (isDictionarySite(allocation)) {
                         const held = memberOf(allocation, target.name);
@@ -3203,6 +3222,17 @@ export function solveStorageFlow(
                     value.arguments.forEach((arg, index) => {
                         if (arg.spread) return;
                         const param = op.parameters[index];
+                        if (
+                            param?.kind === "bag" &&
+                            param.sharesArrays &&
+                            argNodes[index]
+                        )
+                            rule(argNodes[index], (bag) => {
+                                if (isLayout(bag))
+                                    eachField(bag, (name) =>
+                                        shareArrays(field(bag, name)),
+                                    );
+                            });
                         if (
                             param?.kind === "event-callback" &&
                             param.typedElement &&
@@ -5047,11 +5077,12 @@ export function solveStorageFlow(
             numericOperands: lenient.operands,
             numericLocals: lenient.locals,
             readLocals: lenient.reads,
+            sharedArrays,
             emptySlots: emptySlots(
                 program,
                 nodes,
                 sites.values(),
-                [...released].filter(isArraySite),
+                [...[...released].filter(isArraySite), ...sharedArrays],
                 mappedElements,
                 lenient.locals,
             ),

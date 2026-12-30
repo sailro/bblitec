@@ -1739,6 +1739,8 @@ export type EngineArgument =
           readonly writesFields?: readonly string[];
           /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
           readonly boxedFields?: readonly string[];
+          /** The engine keeps the arrays its fields hold as the program's own, and gives them back (`StorageFlowResult.sharedArrays`). */
+          readonly sharesArrays?: true;
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
           readonly spell: (bag: SpelledField, engine: () => string) => string;
       }
@@ -9086,7 +9088,7 @@ export const ENGINE_OPERATIONS = operations({
                         handle("clustered-light-container"),
                         {
                             kind: "bag",
-                            boxedFields: ["position", "direction", "diffuse"],
+                            sharesArrays: true,
                             spell: (options) =>
                                 clusteredOptionsFromBag(
                                     CLUSTERED_LIGHTS.options[kind],

@@ -6423,6 +6423,10 @@ template <typename T>
     if (const auto* values = object.get_if<Array<Value>>();
         values && js::array_has_index(*values, index))
         return number_or_nan((*values)[js::accepted_index(index)]);
+    if (const auto* boxed = object.get_if<EngineObject>())
+        if (const auto* numbers = boxed->get_if<js::Array<double>>();
+            numbers && js::array_has_index(*numbers, index))
+            return (*numbers)[js::accepted_index(index)];
     return number_or_nan(element(object, index));
 }
 
