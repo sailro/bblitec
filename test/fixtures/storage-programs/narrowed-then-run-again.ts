@@ -85,6 +85,55 @@ function look(n: number): void {
     out.push(`kept ${holder.value + value} ${kept}`);
 }
 
+// A conversion of an object to a text or a number.
+class Shown {
+    constructor(private readonly clear: () => void) {}
+    toString(): string {
+        this.clear();
+        return "S";
+    }
+}
+class Counted {
+    constructor(private readonly clear: () => void) {}
+    valueOf(): number {
+        this.clear();
+        return 3;
+    }
+}
+let said: string | undefined = "said";
+const shown = new Shown(() => say(0));
+const counted = new Counted(() => say(0));
+function say(n: number): void {
+    if (said === undefined) return;
+    switch (n) {
+        case 0:
+            said = undefined;
+            return;
+        case 1:
+            out.push(`${shown} ${said}`);
+            return;
+        case 2:
+            out.push("" + shown, String(said));
+            return;
+        case 3:
+            out.push(String(shown), String(said));
+            return;
+        case 4:
+            out.push([shown].join(), String(said));
+            return;
+        case 5:
+            out.push(String(+counted), String(said));
+            return;
+        case 6:
+            out.push(String(counted > counted), String(said));
+            return;
+        case 7: {
+            const held: unknown = shown;
+            out.push(`${held}`, String(said));
+        }
+    }
+}
+
 // Another turn of a loop, and a variable of the function around.
 let left: number | undefined = 2;
 function turns(n: number): void {
@@ -149,6 +198,10 @@ async function main(): Promise<void> {
     walk([1]);
     look(1);
     turns(1);
+    for (let n = 1; n < 8; n++) {
+        said = "said";
+        say(n);
+    }
     out.push(around(), restart(2), restart(0));
     try {
         out.push(String(need(1)));

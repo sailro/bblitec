@@ -45,6 +45,7 @@ import {
 import { constantOf } from "./constant-folding.js";
 import { namesStorage, readOften, type InPlace } from "../cpp-in-place.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
+import { convertsByCode } from "./unwritten-calls.js";
 import {
     unboxedTypes,
     isSceneNodeBridge,
@@ -1496,13 +1497,24 @@ export function template(
     scope: Scope,
 ): Spelled {
     // Nothing checks a value asserted present (`x!`): its absence is text.
-    const operands = expression.values.map((value) =>
-        exactOperand(
+    const operands = expression.values.map((value) => {
+        const operand = exactOperand(
             assertedPresent(value)
                 ? this.unconverted(value, scope)
                 : this.operand(value, scope),
-        ),
-    );
+        );
+        // Each is made a text before the next is evaluated.
+        return convertsByCode(value, this.unwritten)
+            ? {
+                  ...operand,
+                  cpp: this.concatPart(operand.cpp, operand.held, operand.node),
+                  held: "string" as const,
+                  effects: true,
+                  onlyThrows: false,
+                  constant: false,
+              }
+            : operand;
+    });
     return this.sequenced(operands, (values) => {
         const parts = expression.strings.flatMap((text, index) => {
             const value = values[index];

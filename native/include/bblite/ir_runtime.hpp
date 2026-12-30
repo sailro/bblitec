@@ -3385,7 +3385,8 @@ template <typename T, typename U>
 namespace detail {
 /**
  * OrdinaryToPrimitive of the methods the program gives `value`, an object:
- * its first of `names` returning a primitive; none where it has none such.
+ * its first of `names` returning a primitive; none where it has none such, or
+ * where `Object.prototype.toString` answers before it.
  */
 [[nodiscard]] std::optional<Value> own_primitive(const Value& value,
                                                  std::array<std::string_view, 2> names);
@@ -3450,14 +3451,18 @@ inline std::optional<Value> own_primitive(const Value& value,
                 find_method(reference ? (*reference)->shape->owner() : native->class_of(), name))
             given = method->thunk(value, Args{});
         else if (native) {
-            if (const auto member = native->member(name); member && member->is<Function>())
+            const auto member = native->member(name);
+            if (member && member->is<Function>())
                 given = call(*member, value, Args{});
+            else if (!member && name == "toString")
+                return std::nullopt;
         } else if (const auto slot = own_slot(**reference, name)) {
             // The method may replace itself.
             const Value member = (*reference)->slots[*slot];
             if (member.is<Function>())
                 given = call(member, value, Args{});
-        }
+        } else if (name == "toString")
+            return std::nullopt; // `Object.prototype.toString`, which gives a string.
         if (given && !given->is<ObjectRef>() && !given->is<EngineObject>() &&
             !given->is<Array<Value>>() && !given->is<Function>())
             return given;

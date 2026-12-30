@@ -237,7 +237,7 @@ export function isArrayOrTupleType(type: ts.Type): boolean {
 }
 
 /** Whether a type is declared by a library: a declaration file declares its symbol. */
-function libraryDeclaredType(type: ts.Type): boolean {
+export function libraryDeclaredType(type: ts.Type): boolean {
     return (type.getSymbol()?.declarations ?? []).some(
         (declaration) => declaration.getSourceFile().isDeclarationFile,
     );
@@ -251,7 +251,7 @@ function libraryDeclaredType(type: ts.Type): boolean {
  * program declares. A library type's members are not followed: it holds a
  * program's values only through its type arguments.
  */
-function reachedTypes(
+export function reachedTypes(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): readonly ts.Type[] {

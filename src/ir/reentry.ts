@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { forEachAnalysisNode } from "../compiler/analysis-walk.js";
 import { ClassHierarchy } from "../compiler/class-members.js";
+import { convertedOperands } from "../compiler/conversions.js";
 import { engineBodies } from "../compiler/engine-bodies.js";
 import { EvaluationOrder } from "../compiler/evaluation-order.js";
 import {
@@ -13,9 +14,11 @@ import {
 } from "../compiler/syntax.js";
 import { memo } from "./memo.js";
 
-/** The place in the source at which what `node` does is done; a loop's own work is done before its body. */
+/** The place in the source at which what `node` does is done; a loop's own work is done before its body, a template's value is made a text before the next. */
 const doneAt = (node: ts.Node): number =>
-    ts.isForOfStatement(node) ? node.expression.end : node.end;
+    ts.isForOfStatement(node) || ts.isTemplateSpan(node)
+        ? node.expression.end
+        : node.end;
 
 /** Whether a write leaves a variable with what its right side gives, or with what a test of the variable found. */
 const setsWhole = ({ kind, node }: WriteSite): boolean =>
@@ -139,6 +142,7 @@ export class Reentry {
             isMemberAccess(node) ||
             ts.isSpreadElement(node) ||
             ts.isForOfStatement(node) ||
+            convertedOperands(node).length > 0 ||
             // A setter.
             (ts.isBinaryExpression(node) &&
                 isMemberAccess(unwrapExpression(node.left)) &&

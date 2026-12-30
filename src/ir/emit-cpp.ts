@@ -49,7 +49,8 @@ import {
     STORED_ENGINE_HANDLE_CPP,
     type StoreSpelling,
 } from "./engine-dispatch.js";
-import { accessorNames } from "./effects.js";
+import { accessorNames, type PlainObject } from "./effects.js";
+import { unwrittenCalls, type UnwrittenCalls } from "./unwritten-calls.js";
 import { mayFallThrough, walker, walkFunction } from "./walk.js";
 import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import { presentEngineHandleKind } from "./storage.js";
@@ -353,6 +354,8 @@ export class ProgramEmitter {
     public readonly usedClosureEnvs = new Set<number>();
     /** The names the program's accessors run for (`accessorNames`). */
     public readonly accessorNames: ReadonlySet<string>;
+    /** The program's code the language runs where nothing calls it. */
+    public readonly unwritten: UnwrittenCalls;
     /** In multi-module programs a body edit must not renumber the next module. */
     private readonly bindingIds = new Map<IrLocal, string>();
     public scopePrefix = "";
@@ -615,7 +618,7 @@ export class ProgramEmitter {
     public readonly natural = emitExpressions.natural;
     public readonly spellNatural = emitExpressions.spellNatural;
     public readonly constant = emitExpressions.constant;
-    public readonly isPlainRead = emitExpressions.isPlainRead;
+    public readonly isPlainObject = emitExpressions.isPlainObject;
     public readonly expressionHasEffects = emitExpressions.expressionHasEffects;
 
     public readonly propertyRead = emitPlaces.propertyRead;
@@ -840,6 +843,7 @@ export class ProgramEmitter {
         // binding to check: a plain global, or, where generation knows its
         // value and storage holds it as that number or boolean, no global.
         this.accessorNames = accessorNames(program);
+        this.unwritten = unwrittenCalls(program);
         const constants = initializedConstants(program, this.accessorNames);
         for (const local of constants.initialized) {
             if (!this.globals.has(local)) continue;
@@ -1210,10 +1214,9 @@ export class ProgramEmitter {
 
     public readonly probeHandleLocals = new Set<IrLocal>();
 
-    /** `isPlainRead` as the one predicate `hasEffects` is given. */
-    public readonly plainRead = (
-        read: IrExpression & { kind: "property" | "element" },
-    ): boolean => this.isPlainRead(read);
+    /** `isPlainObject` as the one predicate `hasEffects` is given. */
+    public readonly plainObject: PlainObject = (object, name) =>
+        this.isPlainObject(object, name);
 
     public parameterCallArgs:
         Map<IrLocal, readonly GenerationValue[] | null> | undefined;

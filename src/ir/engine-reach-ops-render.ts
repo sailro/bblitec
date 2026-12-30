@@ -213,7 +213,8 @@ import {
     staticMaterialValueRefusal,
 } from "../pbr-layer-setters.js";
 import { areaLightImageSource } from "../pinned-rect-area-lights.js";
-import { definesAccessors, hasEffects } from "./effects.js";
+import { hasEffects } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
     createdPbrMaterialCpp,
@@ -3157,7 +3158,7 @@ export function reachRenderOperation(
                 );
                 return undefined;
             }
-            const reads = definesAccessors(state.program);
+            const reads = unwrittenCalls(state.program);
             if (
                 call.kind !== "call" ||
                 call.arguments.some((each) => hasEffects(each.value, reads))

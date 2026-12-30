@@ -31,13 +31,7 @@ import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
 import { moduleRelativeAssetHelper } from "../compiler/module-relative-assets.js";
-import {
-    accessorNames,
-    definesAccessors,
-    hasEffects,
-    hasOwnEffect,
-    type AccessorReads,
-} from "./effects.js";
+import { hasEffects, hasOwnEffect, type AccessorReads } from "./effects.js";
 import {
     runsUnwritten,
     unwrittenCalls,
@@ -2472,7 +2466,6 @@ function recordLocalInitializers(
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
     storedMembers = new Map();
-    accessorReads = accessorNames(program);
     unwritten = unwrittenCalls(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
@@ -3571,12 +3564,10 @@ export function pinnedWgslTemplate(
  */
 let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
 
-/** The names a read of may run an accessor of the program (`accessorNames`), found with `storedMembers`. */
-let accessorReads: AccessorReads = false;
-
 /** The code of the program no call names, found with `storedMembers`. */
 let unwritten: UnwrittenCalls = {
-    accessors: false,
+    accessors: new Set(),
+    getters: false,
     conversions: false,
     iterators: false,
 };
@@ -3626,12 +3617,12 @@ function returnedRecordMember(
     const last = returnedLast(fn);
     if (
         !held &&
-        (read.arguments.some((each) => hasEffects(each.value, accessorReads)) ||
+        (read.arguments.some((each) => hasEffects(each.value, unwritten)) ||
             last?.before.some(
                 (each) =>
                     each.kind !== "declare" ||
                     (each.initializer &&
-                        hasEffects(each.initializer, accessorReads)),
+                        hasEffects(each.initializer, unwritten)),
             ))
     )
         return UNKNOWN_AT_GENERATION;
@@ -3824,7 +3815,7 @@ function bodyValue(
             if (!initializer) return false;
             const value = known(initializer);
             if (value === UNKNOWN_AT_GENERATION)
-                return !hasEffects(initializer, accessorReads);
+                return !hasEffects(initializer, unwritten);
             bound.set(local, value);
             return true;
         },
@@ -4020,7 +4011,7 @@ function queryReads(expression: IrExpression): IrExpression[] {
 }
 
 /** Whether a call's receiver and arguments run no code (`hasEffects`). */
-function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
+function operandsRunNoCode(call: IrExpression, reads: AccessorReads): boolean {
     if (call.kind !== "call") return false;
     const receiver =
         call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
@@ -4041,7 +4032,7 @@ function foldModuleRelativeAssets(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): boolean {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     let changed = false;
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
@@ -4517,7 +4508,7 @@ function foldCompressedJson(
     if (folded.length === 0) return false;
     dropUnreachedFunctions(program, folded);
     const readAfter = localReads(program);
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     const dropped = new Map<IrLocal, IrExpression | undefined>();
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
@@ -4865,7 +4856,7 @@ function unrollDocumentLoops(
         });
     if (!unrolled) return false;
     const readAfter = localReads(program);
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) =>
             statement.kind === "declare" &&
@@ -5397,7 +5388,7 @@ function unrollLiteralMap(program: IrProgram): boolean {
  */
 function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
     let nextId = freshLocalId(program);
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const inlined: { call: IrExpression; from: IrFunction }[] = [];
     for (let pass = 0, grew = true; grew && pass < MAX_INLINE_PASSES; pass++) {
         grew = false;
@@ -5925,7 +5916,7 @@ function hoistCalls(
     fn: IrFunction,
     hoists: (call: IrExpression) => boolean,
     nextId: () => number,
-    reads: boolean,
+    reads: AccessorReads,
 ): boolean {
     let any = false;
     rewriteBlocks(fn.body, (statement) => {
@@ -6641,7 +6632,7 @@ function foldPackagedFetches(
     program: IrProgram,
     compileOptions?: ResolvedCompileOptions,
 ): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const isReadablePackaged = (url: string): boolean => {
         if (!compileOptions) return false;
         const logical = packagedModuleUrl(url);
@@ -7827,7 +7818,7 @@ function settleLoader(
     program: IrProgram,
     loader: NonNullable<IrProgram["loader"]>,
 ): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const dropped: (IrExpression | IrBlock)[] = [];
     pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
     dropUnreachedFunctions(program, dropped);
@@ -7869,7 +7860,7 @@ function settleLoader(
  * nothing reads any more: building one runs no code.
  */
 function foldQueries(program: IrProgram): void {
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "declare" || !statement.initializer)
@@ -7916,9 +7907,7 @@ export function settledTest(
     reads: AccessorReads,
     known?: KnownTruthiness,
 ): boolean | undefined {
-    if (
-        hasEffects(test, reads, (prop) => pathMember(prop.object) !== undefined)
-    )
+    if (hasEffects(test, reads, (object) => pathMember(object) !== undefined))
         return undefined;
     return settledTruthiness(test, new Set(), known);
 }
@@ -8026,7 +8015,7 @@ function settledTruthiness(
  */
 export function settledNullish(
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
 ): boolean | undefined {
     if (hasEffects(value, reads)) return undefined;
     const known = generationValue(value);
@@ -8145,7 +8134,7 @@ function inert(value: IrExpression): boolean {
  * of the page's canvas holds (`pageCanvasRead`).
  */
 function pruneSettledBranches(program: IrProgram): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const settled = (test: IrExpression): boolean | undefined =>
         settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
     // The branches not taken, whose functions go once nothing else reaches them.
@@ -10749,7 +10738,7 @@ function eraseBrowserHost(
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
     const gone = new Set<IrLocal>();
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (let erasing = true; erasing;) {
         erasing = false;
         const reads = localReads(program);
@@ -12211,7 +12200,7 @@ function eraseUnreadHandleExpandos(
             }
         });
     if (keyedHandleRead) return;
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "expression") return undefined;

@@ -96,7 +96,8 @@ import {
     type IrStatement,
     isCopy,
 } from "./model.js";
-import { accessorNames, hasEffects, type AccessorReads } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
     argumentAt,
     bindsByPosition,
@@ -211,7 +212,7 @@ export function splitCreationCases(
     activeProgramLayouts = program.layouts;
     try {
         splitCallSites(program, checker, "direct");
-        const reads = accessorNames(program);
+        const reads = unwrittenCalls(program);
         const storedThrough = localsStoredThrough(
             program.functions.map((fn) => fn.body),
         );

@@ -5,7 +5,13 @@ import {
     mayBeFunction,
     unionMembers,
 } from "../compiler/type-facts.js";
-import { accessorNames, primitiveType, primitiveValue } from "./effects.js";
+import {
+    accessorNames,
+    convertedOperands,
+    primitiveType,
+    primitiveValue,
+    type PlainObject,
+} from "./effects.js";
 import {
     ITERATOR_FIELD,
     getterProperty,
@@ -23,7 +29,10 @@ import { walkFunction } from "./walk.js";
  * and iterators (a generator's, `[Symbol.iterator]`'s).
  */
 export interface UnwrittenCalls {
-    readonly accessors: boolean;
+    /** The names of the properties with an accessor (`accessorNames`). */
+    readonly accessors: ReadonlySet<string>;
+    /** Whether an object has a getter, one its literal holds as a function included (`getterField`). */
+    readonly getters: boolean;
     readonly conversions: boolean;
     readonly iterators: boolean;
 }
@@ -43,7 +52,8 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
             ...cls.statics.keys(),
         ]),
     );
-    let accessors = accessorNames(program).size > 0;
+    const accessors = accessorNames(program);
+    let getters = accessors.size > 0;
     // A key only the run knows may be `Symbol.iterator` or `Symbol.toPrimitive`.
     let keyed = program.classes.some((cls) => cls.keyedMethods.length > 0);
     let generators = false;
@@ -53,7 +63,7 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
             if (value.kind === "object" || value.kind === "object-members")
                 for (const { name } of value.layout.fields) {
                     names.add(name);
-                    accessors ||= getterProperty(name) !== undefined;
+                    getters ||= getterProperty(name) !== undefined;
                 }
             if (value.kind === "object-members")
                 keyed ||= value.members.some(({ kind }) => kind === "keyed");
@@ -68,6 +78,7 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
     }
     return {
         accessors,
+        getters,
         conversions: keyed || [...CONVERSIONS].some((name) => names.has(name)),
         iterators: generators || keyed || names.has(ITERATOR_FIELD),
     };
@@ -94,6 +105,12 @@ function holdsCode(value: IrExpression): boolean {
     );
 }
 
+/** Whether making a primitive of a value may run code of the program. */
+export const convertsByCode = (
+    value: IrExpression,
+    { conversions }: Pick<UnwrittenCalls, "conversions">,
+): boolean => conversions && holdsCode(value);
+
 /**
  * Whether evaluating the expression itself, once its operands are, may run
  * code of the program no call of it names (`UnwrittenCalls`): it converts
@@ -102,30 +119,21 @@ function holdsCode(value: IrExpression): boolean {
  */
 export function runsUnwritten(
     value: IrExpression,
-    { accessors, conversions, iterators }: UnwrittenCalls,
+    { getters, conversions, iterators }: UnwrittenCalls,
+    isPlain?: PlainObject,
 ): boolean {
-    if (!accessors && !conversions && !iterators) return false;
+    if (!getters && !conversions && !iterators) return false;
+    if (
+        convertedOperands(value).some((each) =>
+            convertsByCode(each, { conversions }),
+        )
+    )
+        return true;
     switch (value.kind) {
-        case "template":
-            return conversions && value.values.some(holdsCode);
-        case "unary":
-            return (
-                conversions &&
-                ["-", "+", "~"].includes(value.operator) &&
-                holdsCode(value.operand)
-            );
-        case "binary":
-            return (
-                conversions &&
-                !["===", "!=="].includes(value.operator) &&
-                (holdsCode(value.left) || holdsCode(value.right))
-            );
-        case "element":
-            return conversions && holdsCode(value.index);
         case "assign":
         case "update":
             return (
-                (accessors && value.target.kind !== "local") ||
+                (getters && value.target.kind !== "local") ||
                 (conversions && value.kind === "update") ||
                 (conversions &&
                     value.kind === "assign" &&
@@ -144,9 +152,12 @@ export function runsUnwritten(
             );
         case "object-members":
             return (
-                accessors &&
+                getters &&
                 value.members.some(
-                    (member) => isCopy(member) && holdsCode(member.value),
+                    (member) =>
+                        isCopy(member) &&
+                        holdsCode(member.value) &&
+                        !isPlain?.(member.value, undefined),
                 )
             );
         case "call":

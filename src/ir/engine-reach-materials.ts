@@ -203,7 +203,7 @@ import {
     postProcessEffect,
 } from "../post-process-effects.js";
 import { callSiteArgument } from "./case-split.js";
-import { hasEffects } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
 import { storedTextureOperandCpp } from "./emit-engine-args.js";
 import { evaluatedOnceCpp, STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
@@ -327,7 +327,7 @@ function refuseChangedOptions(
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
     checker: ts.TypeChecker,
     call?: IrExpression,
 ): {

@@ -26,7 +26,7 @@ import {
     type Held,
     type IntrinsicConstant,
 } from "./intrinsics.js";
-import type { IrExpression, IrLocal } from "./model.js";
+import { getterProperty, type IrExpression, type IrLocal } from "./model.js";
 import { refuse } from "./refusal.js";
 import {
     containerLiteralEntity,
@@ -1625,17 +1625,21 @@ export function constant(
     }
 }
 
-/** Whether a property or element read targets a native data value that cannot run a JS getter. */
-export function isPlainRead(
+/** Whether `object` is a native data value that runs no getter where its property `name` is read, or any where it has none. */
+export function isPlainObject(
     this: ProgramEmitter,
-    read: IrExpression & { kind: "property" | "element" },
+    object: IrExpression,
+    name: string | undefined,
 ): boolean {
-    const receiver = this.unwrapNativeHeld(this.heldOf(read.object));
+    const receiver = this.unwrapNativeHeld(this.heldOf(object));
     const struct = structOf(receiver);
     if (struct !== undefined)
-        return read.kind === "property"
-            ? this.nativeAccessor(struct, read.name) === undefined
-            : (this.structClass(struct)?.accessors.size ?? 0) === 0;
+        return name === undefined
+            ? (this.structClass(struct)?.accessors.size ?? 0) === 0 &&
+                  !this.nativeStruct(struct).fields.some(
+                      (field) => getterProperty(field.name) !== undefined,
+                  )
+            : this.nativeAccessor(struct, name) === undefined;
     return (
         receiver === "string" ||
         receiver === "number" ||
@@ -1651,5 +1655,5 @@ export function expressionHasEffects(
     this: ProgramEmitter,
     expression: IrExpression,
 ): boolean {
-    return hasEffects(expression, this.accessorNames, this.plainRead);
+    return hasEffects(expression, this.unwritten, this.plainObject);
 }
