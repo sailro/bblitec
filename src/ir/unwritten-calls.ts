@@ -38,7 +38,10 @@ const CONVERSIONS: ReadonlySet<string> = new Set([
 
 export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
     const names = new Set(
-        program.classes.flatMap((cls) => [...cls.methods.keys()]),
+        program.classes.flatMap((cls) => [
+            ...cls.methods.keys(),
+            ...cls.statics.keys(),
+        ]),
     );
     let accessors = accessorNames(program).size > 0;
     // A key only the run knows may be `Symbol.iterator` or `Symbol.toPrimitive`.

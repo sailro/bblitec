@@ -247,7 +247,7 @@ function nativeAsyncCandidates(
     // its unread binding of a class read only as static calls' receiver.
     for (const closure of closures) {
         const local = staticClosures.get(closure);
-        if (!local || read.has(local) || access.held.has(statics.get(local)!))
+        if (!local || read.has(local) || access.read.has(statics.get(local)!))
             closureHeld.add(closure.function);
     }
     // An optional call or a call no `await` takes directly.
