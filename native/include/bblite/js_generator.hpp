@@ -17,8 +17,9 @@ template <typename T> class AsyncIterator {
 public:
     using promise_type = AsyncGeneratorPromise<T>;
     using Result = typename Iterator<T>::Result;
-    /** Settles a request's promise: by its result, or by the error where there is one. */
-    using Settle = Callback<void(const Result&, const std::exception_ptr&)>;
+    /** What a request settles, by its result or by the error where there is one: a promise, or its caller's. */
+    using Settle =
+        std::variant<Promise<Result>, Callback<void(const Result&, const std::exception_ptr&)>>;
     AsyncIterator() = default;
     explicit AsyncIterator(std::shared_ptr<AsyncGeneratorFrame<T>> state)
         : state_(std::move(state)) {}
@@ -28,14 +29,7 @@ public:
     }
     [[nodiscard]] Promise<Result> resumed(AsyncResumption<T> resumption) const {
         Promise<Result> promise;
-        request(std::move(resumption),
-                make_closure(std::tuple{promise}, [](auto& environment, const Result& result,
-                                                     const std::exception_ptr& error) {
-                    if (error)
-                        std::get<0>(environment).reject(error);
-                    else
-                        std::get<0>(environment).resolve(result);
-                }));
+        request(std::move(resumption), Settle(promise));
         return promise;
     }
     /** A request whose settlement the caller gives, in the turn the generator settles it. */
@@ -205,7 +199,8 @@ template <typename T> struct AsyncGeneratorFrame {
     bool suspends() {
         if (requests.empty()) {
             running = false;
-            release();
+            // The coroutine, still running this, no longer keeps its frame.
+            loop->release_after_resume(std::move(keepAlive));
             return true;
         }
         auto& resumption = requests.front().resumption;
@@ -226,10 +221,15 @@ template <typename T> struct AsyncGeneratorFrame {
         release();
     }
     /** Settles the first request. */
-    void answer(const Result& result, const std::exception_ptr& error) {
+    void answer(Result result, const std::exception_ptr& error) {
         const auto settle = std::move(requests.front().settle);
         requests.pop_front();
-        settle(result, error);
+        if (const auto* called = std::get_if<1>(&settle))
+            (*called)(result, error);
+        else if (error)
+            std::get<0>(settle).reject(error);
+        else
+            std::get<0>(settle).resolve(std::move(result));
     }
 
 private:
@@ -276,18 +276,15 @@ private:
         run_requests();
     }
     /**
-     * After a yield or the body's end, which both still run the coroutine:
-     * a later microtask releases the activation, unless a request runs it.
+     * After the body's end, which still runs the coroutine: a later microtask destroys it.
      * A realm that ends drops the frame itself (`EventLoop::discard`).
      */
     void release() {
         if (loop->aborting())
             return;
         loop->queue_microtask([owner = self.lock()] {
-            if (owner->complete)
-                owner->destroy_handle();
-            if (owner->complete || owner->requests.empty())
-                owner->keepAlive.reset();
+            owner->destroy_handle();
+            owner->keepAlive.reset();
         });
     }
 };

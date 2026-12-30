@@ -417,10 +417,9 @@ inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value&
                         static const Shape& error = Shape::literal({"message"});
                         static const Shape& shape =
                             detail::event_shape({"error", "type", "target"});
-                        const Value target = box_engine(device);
-                        return detail::event_object(shape, event, detail::event_path({target}),
-                                                    make_object(error, {box(event.message)}),
-                                                    Value(std::string("uncapturederror")), target);
+                        return detail::event_object(
+                            shape, event, make_object(error, {box(event.message)}),
+                            Value(std::string("uncapturederror")), box_engine(device));
                     }),
                 listener_option_once(options));
         },

@@ -21,16 +21,19 @@ struct IdbEventObject {
     Value object;
 };
 
-/** What an event of `target` crosses: a request, its transaction, their database. */
-inline Array<Value> idb_event_path(const Value& target) {
-    Array<Value> path;
-    for (Value node = target; !is_nullish(node);) {
-        path.push_back(node);
-        const Value transaction = get(node, "transaction");
-        node = is_nullish(transaction) ? get(node, "db") : transaction;
+/** What an event crosses from its target: a request, its transaction, their database. */
+struct IdbPath {
+    template <typename Event>
+    [[nodiscard]] static Array<Value> of(const Event&, const Value& object) {
+        Array<Value> path;
+        for (Value node = get(object, "target"); !is_nullish(node);) {
+            path.push_back(node);
+            const Value transaction = get(node, "transaction");
+            node = is_nullish(transaction) ? get(node, "db") : transaction;
+        }
+        return path;
     }
-    return path;
-}
+};
 
 inline void idb_fire(const Value& target, std::string_view handler, const js::IdbEvent& event) {
     if (!event.object)
@@ -41,9 +44,8 @@ inline void idb_fire(const Value& target, std::string_view handler, const js::Id
         return;
     if (is_nullish(made.object)) {
         static const Shape& shape = event_shape({"type", "target"});
-        made.object = event_object(
+        made.object = event_object<IdbPath>(
             shape, static_cast<const TargetEventFlags&>(event),
-            event_path(idb_event_path(made.target)),
             Value(std::string(handler.substr(std::string_view("on").size()))), made.target);
     }
     static_cast<void>(call(listener, target, Args{made.object}));

@@ -4000,17 +4000,32 @@ template <typename... Args> using ProgramCallback = ProgramCallable<void(Args...
 
 namespace detail {
 inline thread_local std::uint64_t next_event_dispatch_generation = 0;
-inline thread_local std::vector<std::uint64_t> active_event_dispatch_generations;
+/** What the methods of an event object do to the native event it stands for. */
+struct EventOperations {
+    void (*prevent_default)(const void* event);
+    void (*stop_propagation)(const void* event);
+    void (*stop_immediate_propagation)(const void* event);
+    Value (*path)(const void* event, const Value& object);
+};
+/** A dispatch under way, and the event object made for it (`event_object`), if any. */
+struct ActiveEventDispatch {
+    std::uint64_t generation;
+    Value object{};
+    const void* event = nullptr;
+    const EventOperations* operations = nullptr;
+};
+inline thread_local std::vector<ActiveEventDispatch> active_event_dispatches;
+/** The innermost dispatch's generation; 0 outside any. */
+[[nodiscard]] inline std::uint64_t current_event_dispatch() {
+    return active_event_dispatches.empty() ? 0 : active_event_dispatches.back().generation;
+}
 
 [[nodiscard]] inline bool event_dispatch_is_active(std::uint64_t generation) {
     if (generation == 0)
         return true;
-    for (auto it = active_event_dispatch_generations.rbegin();
-         it != active_event_dispatch_generations.rend(); ++it) {
-        if (*it == generation)
-            return true;
-    }
-    return false;
+    return std::ranges::any_of(active_event_dispatches, [&](const ActiveEventDispatch& dispatch) {
+        return dispatch.generation == generation;
+    });
 }
 
 #if BBLITE_WEB_OBJECTS
@@ -4033,15 +4048,17 @@ template <typename Event, typename Convert>
 struct EventDispatchScope {
     std::uint64_t generation;
     EventDispatchScope() : generation(++next_event_dispatch_generation) {
-        active_event_dispatch_generations.push_back(generation);
+        active_event_dispatches.push_back({generation});
     }
     ~EventDispatchScope() {
-        if (!active_event_dispatch_generations.empty() &&
-            active_event_dispatch_generations.back() == generation) {
-            active_event_dispatch_generations.pop_back();
-        } else {
-            std::erase(active_event_dispatch_generations, generation);
-        }
+        const auto ended =
+            std::ranges::find(active_event_dispatches.rbegin(), active_event_dispatches.rend(),
+                              generation, &ActiveEventDispatch::generation);
+        if (ended == active_event_dispatches.rend())
+            return;
+        // Released once the list no longer holds it.
+        const Value object = std::move(ended->object);
+        active_event_dispatches.erase(std::next(ended).base());
     }
 };
 inline bool (*abort_signal_hook)(const Value& signal, std::function<void()> on_abort) = nullptr;
@@ -4238,11 +4255,9 @@ native_event_callback(js::Callback<void(Value)> callback, Convert convert) {
  */
 template <typename Event>
 [[nodiscard]] Value event_method(const Event& event, void (*method)(const Event&)) {
-    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
-                                         ? 0
-                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, void (*)(const Event&), std::uint64_t>{&event, method, generation},
+        std::tuple<const Event*, void (*)(const Event&), std::uint64_t>{
+            &event, method, detail::current_event_dispatch()},
         [](auto& environment, Value, Args) -> Value {
             if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 std::get<1>(environment)(*std::get<0>(environment));
@@ -4252,12 +4267,9 @@ template <typename Event>
 
 template <typename Event>
 [[nodiscard]] Value event_value_method(const Event& event, Value (*method)(const Event&)) {
-    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
-                                         ? 0
-                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, Value (*)(const Event&), std::uint64_t>{&event, method,
-                                                                         generation},
+        std::tuple<const Event*, Value (*)(const Event&), std::uint64_t>{
+            &event, method, detail::current_event_dispatch()},
         [](auto& environment, Value, Args) -> Value {
             if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 return std::get<1>(environment)(*std::get<0>(environment));
@@ -4266,62 +4278,104 @@ template <typename Event>
 }
 
 template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event);
+[[nodiscard]] inline Value get(const Value& object, std::string_view key);
 [[nodiscard]] inline const Value& window_object();
 [[nodiscard]] Value caught(const std::exception_ptr& error);
 
 namespace detail {
 [[nodiscard]] inline Value from_json(const js::JsonValue& json);
 
-/** The shape of an event object made here: its own members, then the methods of `event_object`. */
-[[nodiscard]] inline const Shape& event_shape(std::initializer_list<std::string_view> own) {
-    std::vector<std::string_view> keys(own);
-    keys.insert(keys.end(),
-                {"preventDefault", "stopPropagation", "stopImmediatePropagation", "composedPath"});
-    return Shape::literal(std::span<const std::string_view>(keys));
+/** The dispatch under way of the event object a method is called on; null once it has ended. */
+[[nodiscard]] inline const ActiveEventDispatch* dispatch_of(const Value& self);
+template <auto Operation> Value event_operation(const Value& self, Args) {
+    if (const auto* dispatch = dispatch_of(self))
+        (dispatch->operations->*Operation)(dispatch->event);
+    return Value();
 }
+inline Value event_operation_path(const Value& self, Args) {
+    const auto* dispatch = dispatch_of(self);
+    return dispatch ? dispatch->operations->path(dispatch->event, self) : Value(Array<Value>{});
+}
+/** The class of the event objects made for a dispatch (`event_object`): Event's methods. */
+inline const Class dispatched_event_class{
+    "Event",
+    nullptr,
+    {{"preventDefault", &event_operation<&EventOperations::prevent_default>},
+     {"stopPropagation", &event_operation<&EventOperations::stop_propagation>},
+     {"stopImmediatePropagation", &event_operation<&EventOperations::stop_immediate_propagation>},
+     {"composedPath", &event_operation_path}},
+    {},
+    nullptr,
+    {}};
+inline const ActiveEventDispatch* dispatch_of(const Value& self) {
+    if (class_of(self) != &dispatched_event_class)
+        throw js::NamedError("TypeError", "Illegal invocation");
+    const auto dispatch =
+        std::ranges::find(active_event_dispatches.rbegin(), active_event_dispatches.rend(), self,
+                          &ActiveEventDispatch::object);
+    return dispatch == active_event_dispatches.rend() ? nullptr : &*dispatch;
+}
+
+/** The shape of an event object made here: its own members, over Event's methods. */
+[[nodiscard]] inline const Shape& event_shape(std::initializer_list<std::string_view> own) {
+    const Shape* shape = &Shape::root(&dispatched_event_class);
+    for (const auto key : own)
+        shape = &shape->with(key);
+    return *shape;
+}
+
+/** `composedPath` of an event whose dispatch crosses its target alone. */
+struct TargetPath {
+    template <typename Event>
+    [[nodiscard]] static Array<Value> of(const Event&, const Value& object) {
+        return Array<Value>{get(object, "target")};
+    }
+};
+/** `composedPath` of an event that has its DOM state. */
+struct DomPath {
+    template <typename Event> [[nodiscard]] static Value of(const Event& event, const Value&) {
+        return event_composed_path_value(event);
+    }
+};
+/** `composedPath` of an event of the window. */
+struct WindowPath {
+    template <typename Event> [[nodiscard]] static Array<Value> of(const Event&, const Value&) {
+        return Array<Value>{window_object()};
+    }
+};
+
+template <typename Path, typename Event>
+inline constexpr EventOperations event_operations{
+    [](const void* event) { static_cast<const Event*>(event)->prevent_default(); },
+    [](const void* event) { static_cast<const Event*>(event)->stop_propagation(); },
+    [](const void* event) { static_cast<const Event*>(event)->stop_immediate_propagation(); },
+    [](const void* event, const Value& object) {
+        return Value(Path::of(*static_cast<const Event*>(event), object));
+    }};
 
 /**
- * An event object of `shape` (`event_shape`): `own`, its members, and Event's methods, which
- * act on `event` while it is dispatched; `path` is its `composedPath`.
+ * The event object of the innermost dispatch, of `shape` (`event_shape`) and its members
+ * `own`: Event's methods act on `event` until the dispatch ends; `Path` is its
+ * `composedPath`.
  */
-template <typename Event, typename... Own>
-[[nodiscard]] Value event_object(const Shape& shape, const Event& event, Value path, Own&&... own) {
-    return make_object(
-        shape,
-        {std::forward<Own>(own)...,
-         event_method(
-             event, +[](const Event& dispatched) { dispatched.prevent_default(); }),
-         event_method(
-             event, +[](const Event& dispatched) { dispatched.stop_propagation(); }),
-         event_method(
-             event, +[](const Event& dispatched) { dispatched.stop_immediate_propagation(); }),
-         std::move(path)});
-}
-
-/** `composedPath` of an event whose dispatch crosses `targets` alone: none once it has ended. */
-[[nodiscard]] inline Value event_path(Array<Value> targets) {
-    const std::uint64_t generation =
-        active_event_dispatch_generations.empty() ? 0 : active_event_dispatch_generations.back();
-    return Value(Function(js::make_closure(
-        std::tuple{std::move(targets), generation}, [](auto& environment, Value, Args) {
-            const auto& [path, dispatch] = environment;
-            return Value(event_dispatch_is_active(dispatch) ? Array<Value>(path.begin(), path.end())
-                                                            : Array<Value>{});
-        })));
-}
-
-/** `event_path` of an event that has its DOM state. */
-template <typename Event> [[nodiscard]] Value dom_event_path(const Event& event) {
-    return event_value_method(
-        event, +[](const Event& dispatched) { return event_composed_path_value(dispatched); });
+template <typename Path = TargetPath, typename Event, typename... Own>
+[[nodiscard]] Value event_object(const Shape& shape, const Event& event, Own&&... own) {
+    if (active_event_dispatches.empty())
+        throw std::logic_error("An event object is made during its event's dispatch.");
+    Value object = make_object(shape, {std::forward<Own>(own)...});
+    auto& dispatch = active_event_dispatches.back();
+    dispatch.object = object;
+    dispatch.event = &event;
+    dispatch.operations = &event_operations<Path, Event>;
+    return object;
 }
 } // namespace detail
 
 /** A custom event (`CustomEvent`) as the program reads it: its type and its detail. */
 template <typename Event> [[nodiscard]] Value custom_event_value(const Event& event) {
     static const Shape& shape = detail::event_shape({"type", "detail"});
-    return detail::event_object(shape, event, detail::dom_event_path(event), Value(event.dom->type),
-                                detail::from_json(event.detail()));
+    return detail::event_object<detail::DomPath>(shape, event, Value(event.dom->type),
+                                                 detail::from_json(event.detail()));
 }
 
 /** `listener` as a custom event's callback, called with the event (`custom_event_value`). */
@@ -4347,17 +4401,16 @@ native_custom_event_listener(js::Callback<void(Value)> callback) {
  */
 template <typename Event>
 [[nodiscard]] Value application_error_value(const Event& event, bool rejection) {
-    Value path = detail::event_path({window_object()});
     if (rejection) {
         static const Shape& shape = detail::event_shape({"type", "reason"});
-        return detail::event_object(shape, event, std::move(path),
-                                    Value(std::string("unhandledrejection")), caught(event.error));
+        return detail::event_object<detail::WindowPath>(
+            shape, event, Value(std::string("unhandledrejection")), caught(event.error));
     }
     static const Shape& shape =
         detail::event_shape({"type", "message", "error", "filename", "lineno", "colno"});
-    return detail::event_object(shape, event, std::move(path), Value(std::string("error")),
-                                Value(event.message), caught(event.error), Value(std::string()),
-                                Value(0.0), Value(0.0));
+    return detail::event_object<detail::WindowPath>(shape, event, Value(std::string("error")),
+                                                    Value(event.message), caught(event.error),
+                                                    Value(std::string()), Value(0.0), Value(0.0));
 }
 
 /** `listener` as the window's error or rejection callback, called with the event (`application_error_value`). */
@@ -13319,9 +13372,12 @@ inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
     return promise_object(js::Promise<Value>::rejected(detail::rejection(reason)));
 }
 
-/** What `await value` waits for: the promise `value` is or settles as. */
-[[nodiscard]] inline js::Promise<Value> awaited(const Value& value) {
-    return detail::promise_of(value);
+/** What `await value` waits for: the promise `value` is, or its turn. */
+[[nodiscard]] inline js::Awaited<Value> awaited(const Value& value) {
+    if (const auto* promise = detail::internal_of<js::Promise<Value>>(value))
+        return js::Awaited<Value>(*promise);
+    detail::refuse_thenable(value);
+    return js::Awaited<Value>(value);
 }
 
 /** What an async function's `return value` settles its promise with: a promise is adopted. */
@@ -13356,7 +13412,7 @@ inline Value async_generator_next(const Value& self, Args) {
 inline Value async_generator_return(const Value& self, Args arguments) {
     return async_generator_step(
         self, "AsyncGenerator.prototype.return",
-        js::AsyncResumption<Value>(std::in_place_index<1>, awaited(argument(arguments, 0))));
+        js::AsyncResumption<Value>(std::in_place_index<1>, promise_of(argument(arguments, 0))));
 }
 inline Value async_generator_throw(const Value& self, Args arguments) {
     return async_generator_step(
@@ -13441,7 +13497,7 @@ public:
             if (thrown)
                 return generator->resumed(
                     js::AsyncResumption<Value>(std::in_place_index<2>, *thrown));
-            return generator->return_(awaited(std::get<1>(resumption)));
+            return generator->return_(detail::promise_of(std::get<1>(resumption)));
         }
         return closed(resumption);
     }
@@ -13492,7 +13548,7 @@ private:
         try {
             const Result step = take(source->iteration);
             done = step.done;
-            value = awaited(step.value ? *step.value : Value());
+            value = detail::promise_of(step.value ? *step.value : Value());
         } catch (...) {
             return failed();
         }

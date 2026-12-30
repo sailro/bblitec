@@ -660,9 +660,9 @@ struct AbortListener {
         const EventDispatchScope scope;
         static const Shape& shape = event_shape({"type", "target"});
         const auto& held = host_of<js::AbortSignal>(signal, "AbortSignal");
-        static_cast<void>(call(function, Value(),
-                               Args{event_object(shape, held.abort_event(), event_path({signal}),
-                                                 Value(std::string("abort")), signal)}));
+        static_cast<void>(call(
+            function, Value(),
+            Args{event_object(shape, held.abort_event(), Value(std::string("abort")), signal)}));
     }
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(function);

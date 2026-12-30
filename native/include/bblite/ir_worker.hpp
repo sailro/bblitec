@@ -128,9 +128,8 @@ template <typename Target>
     return event_reading_listener<pal::WorkerMessage>(
         std::move(listener), [target = std::move(target)](const pal::WorkerMessage& message) {
             static const Shape& shape = event_shape({"data", "type", "target"});
-            const Value receiver = target();
-            return event_object(shape, *message, event_path({receiver}), message->data<Value>(),
-                                Value(std::string("message")), receiver);
+            return event_object(shape, *message, message->data<Value>(),
+                                Value(std::string("message")), target());
         });
 }
 } // namespace detail
@@ -172,11 +171,10 @@ inline void add_worker_error_listener(const Value& target, Value listener) {
                               detail::weak_target(worker)](const pal::WorkerErrorEvent& event) {
         static const Shape& shape =
             detail::event_shape({"message", "filename", "lineno", "colno", "type", "target"});
-        const Value receiver = target();
-        return detail::event_object(
-            shape, event, detail::event_path({receiver}), Value(event.message),
-            Value(event.filename), Value(static_cast<double>(event.line)),
-            Value(static_cast<double>(event.column)), Value(std::string("error")), receiver);
+        return detail::event_object(shape, event, Value(event.message), Value(event.filename),
+                                    Value(static_cast<double>(event.line)),
+                                    Value(static_cast<double>(event.column)),
+                                    Value(std::string("error")), target());
     };
     worker->add_error_listener(
         pal::Worker::ErrorCallback(EventReadingListener<pal::WorkerErrorEvent, decltype(convert)>{

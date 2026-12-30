@@ -64,6 +64,13 @@ void check_worker_errors() {
     // Past its dispatch, an event has no path, and its methods do nothing.
     assert(array_of(call_named_method(kept, "composedPath")).empty());
     call_event_method(kept, "stopPropagation");
+    // Its methods are the class's: called on another object, they refuse it.
+    try {
+        static_cast<void>(call(get(kept, "preventDefault"), make_literal(), Args{}));
+        assert(false);
+    } catch (const js::NamedError& error) {
+        assert(error.name == "TypeError");
+    }
     const auto uncaught = uncaught_worker_error([&](const Value& worker) {
         add_worker_error_listener(worker, listener([&](const Value& event) {
                                       call_event_method(event, "stopPropagation");
