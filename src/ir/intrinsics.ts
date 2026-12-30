@@ -7055,14 +7055,37 @@ function typedArrayRows(): [string, Speller][] {
     );
 }
 
+/**
+ * An error constructor's call on `leading`, its message and its options:
+ * `helper` of a message held as text, `helper_of` of another, which may be
+ * a null or an undefined its type does not say.
+ */
+function errorCpp(
+    helper: "make_error" | "make_aggregate_error",
+    leading: string,
+    message: IntrinsicOperand | undefined,
+    options: IntrinsicOperand | undefined,
+    spelling: IntrinsicSpelling,
+): SpelledIntrinsic {
+    const text = message?.held === "string";
+    const args = [
+        leading,
+        text
+            ? spelling.convert(message, "string")
+            : optionalValue(spelling, message),
+        ...(options ? [spelling.convert(options, "value")] : []),
+    ].join(", ");
+    return {
+        cpp: `bbl::ir::${helper}${text ? "" : "_of"}(${args})`,
+        held: "value",
+    };
+}
+
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
 function errorConstructor(name: string): Speller {
     return (call, spelling) => {
         const [message, options] = plainArguments(call, spelling, 0, 2);
-        return {
-            cpp: `bbl::ir::make_error("${name}", ${message ? spelling.convert(message, "string") : "std::string()"}${options ? `, ${spelling.convert(options, "value")}` : ""})`,
-            held: "value",
-        };
+        return errorCpp("make_error", `"${name}"`, message, options, spelling);
     };
 }
 
@@ -9012,8 +9035,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "DOMException",
         (call, spelling) => {
             const [message, name] = plainArguments(call, spelling, 0, 2);
+            const text = [message, name].every(
+                (each) => each?.held === "string",
+            );
             return {
-                cpp: `bbl::ir::make_named_error(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
+                cpp: text
+                    ? `bbl::ir::make_named_error(${spelling.convert(message!, "string")}, ${spelling.convert(name!, "string")})`
+                    : `bbl::ir::make_dom_exception(${optionalValue(spelling, message)}, ${optionalValue(spelling, name)})`,
                 held: "value",
             };
         },
@@ -9027,10 +9055,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 1,
                 3,
             );
-            return {
-                cpp: `bbl::ir::make_aggregate_error(${spelling.convert(errors!, "value")}, ${message ? spelling.convert(message, "string") : "std::string()"}${options ? `, ${spelling.convert(options, "value")}` : ""})`,
-                held: "value",
-            };
+            return errorCpp(
+                "make_aggregate_error",
+                spelling.convert(errors!, "value"),
+                message,
+                options,
+                spelling,
+            );
         },
     ],
     [

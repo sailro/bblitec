@@ -4902,7 +4902,8 @@ class Frontend {
     /**
      * The parameters of the constructor `super(...)` runs: a program base's
      * (its own constructor, lowered before its derived classes'), or a
-     * library base's longest construct signature's.
+     * library base's longest construct signature's, each of any type: the
+     * library converts what it is given itself.
      */
     private baseParameters(
         irClass: IrClass,
@@ -4940,7 +4941,7 @@ class Frontend {
             const declared = parameter.valueDeclaration;
             return {
                 name: parameter.name,
-                type: this.checker.getTypeOfSymbol(parameter),
+                type: this.checker.getAnyType(),
                 rest:
                     declared !== undefined &&
                     ts.isParameter(declared) &&

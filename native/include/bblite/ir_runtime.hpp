@@ -2576,14 +2576,16 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
 }
 
 /**
- * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
- * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
+ * `new Error(message)` and its subclasses: own `message`, not enumerable, none where none is
+ * given; a native error of a name no class here is (a DOMException's `AbortError`) holds its name as
  * its own property (`make_named_error`).
  */
-[[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
+[[nodiscard]] inline Value make_error(std::string_view name, std::optional<std::string> message) {
     const auto make_with_message = [&](const Shape& shape) {
+        if (!message)
+            return Value(js::make_ref<Object>(Shape::root(shape.owner())));
         ObjectSlots slots;
-        slots.emplace_back(std::move(message));
+        slots.emplace_back(std::move(*message));
         return Value(js::make_ref<Object>(shape, std::move(slots)));
     };
     if (name == "TypeError") {
@@ -2599,7 +2601,7 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
         return make_with_message(shape);
     }
     if (name != "Error")
-        return make_named_error(std::move(message), std::string(name));
+        return make_named_error(std::move(message).value_or(""), std::string(name));
     static const Shape& shape = Shape::root(&error_class).with("message", false);
     return make_with_message(shape);
 }
@@ -6524,21 +6526,40 @@ template <typename... Arguments>
 }
 
 /**
- * `new Error(message, options)`: an options object having `cause` gives
- * the error an own non-enumerable `cause`, read once; another options
- * value gives none.
+ * What an error constructor's `options` gives `error`: an object having
+ * `cause` an own non-enumerable `cause`, read once; another value none.
  */
-[[nodiscard]] inline Value make_error(std::string_view name, std::string message,
+inline void define_error_cause(const Value& error, const Value& options) {
+    if (!is_object_like(options) || !has_property(options, Value(std::string("cause"))))
+        return;
+    PropertyCache cache;
+    const Value cause = get(options, "cause", cache);
+    detail::add_property(**error.get_if<ObjectRef>(), "cause", cause, false, nullptr, false);
+}
+
+/** `new Error(message, options)`. */
+[[nodiscard]] inline Value make_error(std::string_view name, std::optional<std::string> message,
                                       const Value& options) {
     Value error = make_error(name, std::move(message));
-    if (!is_object_like(options) || !has_property(options, Value(std::string("cause"))))
-        return error;
-    PropertyCache cache;
-    Value cause = get(options, "cause", cache);
-    Object& target = **error.get_if<ObjectRef>();
-    target.shape = &target.shape->with("cause", false);
-    target.slots.push_back(std::move(cause));
+    define_error_cause(error, options);
     return error;
+}
+
+/** The text of an error constructor's string argument: none for undefined, else its ToString. */
+[[nodiscard]] inline std::optional<std::string> error_text(const Value& argument) {
+    return argument.is<Undefined>() ? std::nullopt : std::optional(to_string(argument));
+}
+
+/** `make_error` of a message held as a value. */
+[[nodiscard]] inline Value make_error_of(std::string_view name, const Value& message,
+                                         const Value& options = Value()) {
+    return make_error(name, error_text(message), options);
+}
+
+/** `new DOMException(message, name)` of arguments held as values. */
+[[nodiscard]] inline Value make_dom_exception(const Value& message, const Value& name) {
+    std::string text = error_text(message).value_or("");
+    return make_named_error(std::move(text), error_text(name).value_or("Error"));
 }
 
 /**
@@ -7907,8 +7928,10 @@ private:
 namespace detail {
 /** Whether `value` is one an `Iteration` takes, its own iteration's values. */
 [[nodiscard]] inline bool iterable(const Value& value) {
-    if (const auto* object = value.get_if<EngineObject>())
-        return object->is_array() || object->is_collection() || object->kind() == NativeKind::typed;
+    if (const auto* object = value.get_if<EngineObject>();
+        object &&
+        (object->is_array() || object->is_collection() || object->kind() == NativeKind::typed))
+        return true;
     if (const auto* collection = internal_of<Collection>(value))
         return !collection->weak();
     if (internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
@@ -9197,7 +9220,8 @@ template <typename T, typename Project>
  * `message` and `cause` as `make_error` gives, then its own non-enumerable
  * `errors`, the array of what the iterable yields.
  */
-[[nodiscard]] inline Value make_aggregate_error(const Value& errors, std::string message,
+[[nodiscard]] inline Value make_aggregate_error(const Value& errors,
+                                                std::optional<std::string> message,
                                                 const Value& options = Value()) {
     Value error = make_error("AggregateError", std::move(message), options);
     if (!detail::iterable(errors))
@@ -9207,6 +9231,12 @@ template <typename T, typename Project>
     target.shape = &target.shape->with("errors", false);
     target.slots.push_back(std::move(list));
     return error;
+}
+
+/** `make_aggregate_error` of a message held as a value. */
+[[nodiscard]] inline Value make_aggregate_error_of(const Value& errors, const Value& message,
+                                                   const Value& options = Value()) {
+    return make_aggregate_error(errors, error_text(message), options);
 }
 namespace detail {
 inline Value construct_map(Args arguments) { return make_map(argument(arguments, 0)); }
@@ -10229,24 +10259,18 @@ inline Value private_call(const Value& object, const PrivateName& name, Args arg
 }
 
 /**
- * `super(message)` of a class extending a library error class: the
- * instance's own `message`, not enumerable, as the error constructor
- * defines it, none for undefined; its `name` is the prototype's.
+ * `super(message, options)` of a class extending a library error class:
+ * the instance's own `message`, not enumerable, as the error constructor
+ * defines it, none for undefined, then its `cause`; its `name` is the
+ * prototype's.
  */
-inline void construct_error(const Value& self, const Value& message) {
-    if (message.is<Undefined>())
-        return;
+inline void construct_error(const Value& self, const Value& message,
+                            const Value& options = Value()) {
     // Its conversion may run program code.
-    Value text(to_string(message));
-    Object& target = **self.get_if<ObjectRef>();
-    if (target.dictionary) {
-        target.push_dictionary_property({"message", false, false});
-    } else if (const Shape* next = target.shape->try_with("message", false)) {
-        target.shape = next;
-    } else {
-        target.push_dictionary_property({"message", false, false});
-    }
-    target.slots.push_back(std::move(text));
+    if (auto text = error_text(message))
+        detail::add_property(**self.get_if<ObjectRef>(), "message", Value(std::move(*text)), false,
+                             nullptr, false);
+    define_error_cause(self, options);
 }
 
 /**

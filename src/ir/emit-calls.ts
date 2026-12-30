@@ -335,23 +335,19 @@ export function call(
                     node,
                     `super() of the library's ${callee.name} is not spelled yet.`,
                 );
-            if (expression.arguments.length > 1)
-                return refuse(
-                    node,
-                    "An error's options (its cause) are not spelled yet.",
-                );
             if (expression.arguments.some((argument) => argument.spread))
                 return refuse(
                     node,
                     "A spread argument of super() of a library error is not spelled.",
                 );
-            const [message] = this.dynamicCallArguments(
+            const { operands } = this.dynamicCallArguments(
                 expression.arguments,
                 scope,
                 node,
-            ).operands;
+            );
+            const given = operands.map(({ cpp }) => cpp);
             return {
-                cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? UNDEFINED_VALUE_CPP})`,
+                cpp: `bbl::ir::construct_error(${["self", ...(given.length > 0 ? given : [UNDEFINED_VALUE_CPP])].join(", ")})`,
                 held: "void",
             };
         }
