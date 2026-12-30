@@ -305,6 +305,28 @@ void check_clustered_lights(Engine& engine) {
     set_element(place, 0.0, Value(1.0));
     assert(read(point, "position") == moved);
     assert(lamp.position[0] == 4.0 && lamp.position[2] == 0.1);
+
+    // A native array is shared as it is, one lane or whole.
+    js::Array<double> held{1.0, 2.0, 3.0};
+    lamp.diffuse = clustered_vector(box_native(held));
+    assert(read(point, "diffuse") == box_native(held));
+    lamp.diffuse.set(0, 5.0);
+    held[1] = 6.0;
+    set_element(read(point, "diffuse"), 2.0, Value(7.0));
+    assert(held[0] == 5.0 && lamp.diffuse[1] == 6.0 && held[2] == 7.0);
+    // A lane the light writes is no longer one the program deleted.
+    assert(remove_element(box_native(held), Value(1.0)) && !js::array_holds(held, 1.0));
+    lamp.diffuse.set(1, 8.0);
+    assert(js::array_holds(held, 1.0) && held[1] == 8.0);
+    // Past the end of an array made shorter, it leaves the lanes between empty.
+    js::array_set_length(held, 1.0);
+    lamp.diffuse.set(2, 9.0);
+    assert(held.size() == 3 && !js::array_holds(held, 1.0) && js::array_holds(held, 2.0));
+    assert(held[2] == 9.0);
+    // Read as numbers, an empty lane and one past the end are NaN.
+    const Value whole = clustered_vector_value(lamp.diffuse);
+    assert(element_number(whole, 2.0) == 9.0);
+    assert(std::isnan(element_number(whole, 1.0)) && std::isnan(element_number(whole, 3.0)));
 }
 
 /** A task's gates are its typed ones. */

@@ -12156,7 +12156,7 @@ main().catch(console.error);
         { fileName: "clustered-lights.ts" },
     );
     for (const pattern of [
-        /\{\.position = bbl::ir::clustered_vector\(l\d+_shared\), /,
+        /\{\.position = bbl::ir::clustered_vector\(bbl::ir::box_native\(l\d+_shared\)\), /,
         /\)\.position = bbl::ir::clustered_vector\(bbl::ir::box_native\(l\d+_place\)\);/,
         /\)\.diffuse\.set\(1, bbl::clustered_light_at\([^;]*\)\.diffuse\[1\] \+ \(0\.5\)\);/,
         /\.z_slices/,
