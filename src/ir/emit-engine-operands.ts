@@ -373,6 +373,18 @@ export function recordShape(
     return first.fields;
 }
 
+/** An operand of an engine operation where the program writes it. */
+interface OperandSite {
+    readonly expression: IrExpression;
+    /** The expression under its views. */
+    readonly object: IrExpression;
+    readonly scope: Scope;
+    /** What the call binds before it; undefined where it binds nothing. */
+    readonly bindings: EngineBinding[] | undefined;
+    /** Whether what runs code is bound before the call. */
+    readonly bindEffects: boolean;
+}
+
 /**
  * An operand of an engine operation: its C++ as held, its IR, its
  * handle. An object or array literal's (an options bag, a tuple) is
@@ -387,41 +399,75 @@ export function engineOperand(
     bindEffects = false,
     propertyObject = false,
 ): EngineOperand {
-    const object = unview(expression);
+    const site: OperandSite = {
+        expression,
+        object: unview(expression),
+        scope,
+        bindings,
+        bindEffects,
+    };
+    const parted = partedOperand.call(this, site);
+    if (parted) return parted;
+    const value = operandValue.call(this, site);
+    const handle = this.engineTypeOf(expression, propertyObject);
+    return handle
+        ? handleOperand.call(this, site, value, handle)
+        : valueOperand.call(this, site, value);
+}
+
+/** An operand's list as a native array of the handles of a kind (`EngineOperand.handleList`). */
+function handleList(
+    this: ProgramEmitter,
+    { expression }: OperandSite,
+    getSpelled: () => Spelled,
+): NonNullable<EngineOperand["handleList"]> {
+    return (kind) => {
+        const spelled = this.presentNativeSpelled(
+            getSpelled(),
+            expression.node,
+        );
+        const elem = elementsOf(spelled.held);
+        const elemHandle = elem && handleOf(elem);
+        if (
+            elemHandle !== undefined &&
+            (elemHandle === kind ||
+                (kind === "scene-node" &&
+                    SCENE_NODE_HANDLES.includes(elemHandle)))
+        )
+            return spelled.cpp;
+        return undefined;
+    };
+}
+
+/** An array literal's elements, each an operand spelled when asked; undefined for another operand. */
+function elementAt(
+    this: ProgramEmitter,
+    { object, scope, bindings, bindEffects }: OperandSite,
+): EngineOperand["elementAt"] {
+    if (object.kind !== "array") return undefined;
+    return (index) => {
+        const element = object.elements[index];
+        return (
+            element &&
+            this.engineOperand(element.value, scope, bindings, bindEffects)
+        );
+    };
+}
+
+/**
+ * An operand spelled part by part: a literal, by its fields or elements, or
+ * an engine object's vector, by its lanes; undefined for another.
+ */
+function partedOperand(
+    this: ProgramEmitter,
+    site: OperandSite,
+): EngineOperand | undefined {
+    const { expression, object, scope, bindings, bindEffects } = site;
     const spell = () => this.spell(expression, scope).cpp;
     const boxed = () =>
         this.boxed(this.spell(expression, scope), expression.node);
-    const handleList =
-        (getSpelled: () => Spelled) => (kind: EngineObjectKind) => {
-            const spelled = this.presentNativeSpelled(
-                getSpelled(),
-                expression.node,
-            );
-            const elem = elementsOf(spelled.held);
-            const elemHandle = elem && handleOf(elem);
-            if (
-                elemHandle !== undefined &&
-                (elemHandle === kind ||
-                    (kind === "scene-node" &&
-                        SCENE_NODE_HANDLES.includes(elemHandle)))
-            )
-                return spelled.cpp;
-            return undefined;
-        };
-    const arrayElementAt =
-        object.kind === "array"
-            ? (index: number) => {
-                  const element = object.elements[index];
-                  return element
-                      ? this.engineOperand(
-                            element.value,
-                            scope,
-                            bindings,
-                            bindEffects,
-                        )
-                      : undefined;
-              }
-            : undefined;
+    const part = (value: IrExpression): EngineOperand =>
+        this.engineOperand(value, scope, bindings, bindEffects);
     if (object.kind === "array" && !object.elements.some((e) => e.spread))
         return {
             get cpp() {
@@ -429,17 +475,12 @@ export function engineOperand(
             },
             expression,
             boxed,
-            handleList: handleList(() => this.spell(expression, scope)),
+            handleList: handleList.call(this, site, () =>
+                this.spell(expression, scope),
+            ),
             elements: () =>
-                object.elements.map((element) =>
-                    this.engineOperand(
-                        element.value,
-                        scope,
-                        bindings,
-                        bindEffects,
-                    ),
-                ),
-            ...(arrayElementAt ? { elementAt: arrayElementAt } : {}),
+                object.elements.map((element) => part(element.value)),
+            elementAt: elementAt.call(this, site)!,
         };
     // An options literal's conditional spread: its test and its arms.
     // The outermost operand still spells the whole JS object literal when
@@ -460,15 +501,7 @@ export function engineOperand(
                           names: [...literal.fields.keys()],
                           field: (name: string) => {
                               const value = literal.fields.get(name);
-                              return (
-                                  value &&
-                                  this.engineOperand(
-                                      value,
-                                      scope,
-                                      bindings,
-                                      bindEffects,
-                                  )
-                              );
+                              return value && part(value);
                           },
                       },
                   }
@@ -507,10 +540,7 @@ export function engineOperand(
             ...container,
             field: (name: string) => {
                 const value = fields.get(name);
-                return (
-                    value &&
-                    this.engineOperand(value, scope, bindings, bindEffects)
-                );
+                return value && part(value);
             },
         };
     }
@@ -531,8 +561,6 @@ export function engineOperand(
             boxed,
             ...container,
             field: (name: string) => {
-                const operand = (value: IrExpression): EngineOperand =>
-                    this.engineOperand(value, scope, bindings, bindEffects);
                 for (
                     let index = object.members.length - 1;
                     index >= 0;
@@ -541,7 +569,7 @@ export function engineOperand(
                     const member = object.members[index]!;
                     if (member.kind === "field") {
                         if (object.layout.fields[member.field]!.name === name)
-                            return operand(member.value);
+                            return part(member.value);
                         continue;
                     }
                     if (member.kind !== "spread") return undefined;
@@ -551,7 +579,7 @@ export function engineOperand(
                     const source =
                         !(given.flags & ts.SymbolFlags.Optional) &&
                         !this.expressionHasEffects(member.value)
-                            ? operand(member.value)
+                            ? part(member.value)
                             : undefined;
                     const read = (source?.field ?? source?.record?.field)?.(
                         name,
@@ -576,20 +604,11 @@ export function engineOperand(
             expression,
             boxed,
             copied: {
-                source: () =>
-                    this.engineOperand(
-                        copied.source,
-                        scope,
-                        bindings,
-                        bindEffects,
-                    ),
+                source: () => part(copied.source),
                 names: [...copied.fields.keys()],
                 field: (name: string) => {
                     const value = copied.fields.get(name);
-                    return (
-                        value &&
-                        this.engineOperand(value, scope, bindings, bindEffects)
-                    );
+                    return value && part(value);
                 },
             },
         };
@@ -627,36 +646,27 @@ export function engineOperand(
                 },
             };
     }
-    // A record a local holds (options a parameter takes), every object
-    // of which literals of one shape made: an options bag reads its
-    // fields off it.
-    const shape =
-        object.kind === "local" ? this.recordShape(expression) : undefined;
-    const record: EngineOperand["record"] = shape && {
-        names: shape.map((field) => field.name),
-        field: (name: string) => {
-            const field = shape.find((each) => each.name === name);
-            return (
-                field &&
-                this.engineOperand(
-                    {
-                        kind: "property",
-                        object: expression,
-                        name,
-                        optional: false,
-                        node: expression.node,
-                        type: field.type,
-                    },
-                    scope,
-                    bindings,
-                )
-            );
-        },
-    };
-    // Spelled once, where engine emission spells the operand: one it reads
-    // only at generation (a pinned constant's name) refuses nothing. With
-    // `bindEffects`, one that runs code is bound before the call, in
-    // source order with the tuples read lane by lane (`engineCall`).
+    return undefined;
+}
+
+/** What spells an operand's value. */
+interface OperandValue {
+    /** The value as held, or as a kind the first ask names: spelled once, however often asked. */
+    readonly spelledValue: (targetHeld?: Held) => Spelled;
+    /** What `spelled` spells of `target`, bound before the call where that runs code. */
+    readonly bindIfEffects: (target: IrExpression, spelled: Spelled) => Spelled;
+}
+
+/**
+ * Spelled once, where engine emission spells the operand: one it reads
+ * only at generation (a pinned constant's name) refuses nothing. With
+ * `bindEffects`, one that runs code is bound before the call, in
+ * source order with the tuples read lane by lane (`engineCall`).
+ */
+function operandValue(
+    this: ProgramEmitter,
+    { expression, scope, bindings, bindEffects }: OperandSite,
+): OperandValue {
     let spelledOnce: Spelled | undefined;
     const bindIfEffects = (target: IrExpression, spelled: Spelled): Spelled => {
         if (!bindEffects || !bindings || !this.expressionHasEffects(target))
@@ -688,16 +698,55 @@ export function engineOperand(
                 : raw;
         return (spelledOnce = bindIfEffects(expression, spelled));
     };
-    const handle = this.engineTypeOf(expression, propertyObject);
-    // A render texture a task publishes, read where a slot takes it.
-    const renderTexture = (): string | undefined => {
-        const read = unview(expression);
-        return read.kind === "property" && this.engineTypeOf(read.object)
-            ? this.engine(expression.node, scope).taskTexture(
-                  this.engineOperand(read.object, scope),
-                  read,
-              )
-            : undefined;
+    return { spelledValue, bindIfEffects };
+}
+
+/** The render texture a task publishes that an operand reads, for a slot that takes it; undefined for another. */
+function publishedTexture(
+    this: ProgramEmitter,
+    { object: read, expression, scope }: OperandSite,
+): string | undefined {
+    return read.kind === "property" && this.engineTypeOf(read.object)
+        ? this.engine(expression.node, scope).taskTexture(
+              this.engineOperand(read.object, scope),
+              read,
+          )
+        : undefined;
+}
+
+/** An operand that is no engine object: a value of the program's, in each form an operation may take it. */
+function valueOperand(
+    this: ProgramEmitter,
+    site: OperandSite,
+    value: OperandValue,
+): EngineOperand {
+    const { expression, object, scope, bindings } = site;
+    const { spelledValue } = value;
+    // A record a local holds (options a parameter takes), every object
+    // of which literals of one shape made: an options bag reads its
+    // fields off it.
+    const shape =
+        object.kind === "local" ? this.recordShape(expression) : undefined;
+    const record: EngineOperand["record"] = shape && {
+        names: shape.map((field) => field.name),
+        field: (name: string) => {
+            const field = shape.find((each) => each.name === name);
+            return (
+                field &&
+                this.engineOperand(
+                    {
+                        kind: "property",
+                        object: expression,
+                        name,
+                        optional: false,
+                        node: expression.node,
+                        type: field.type,
+                    },
+                    scope,
+                    bindings,
+                )
+            );
+        },
     };
     // A dictionary a local holds: its value at a key, read off it.
     const entryType =
@@ -719,521 +768,506 @@ export function engineOperand(
                 scope,
                 bindings,
             ));
-    if (!handle)
-        return {
-            get cpp() {
-                return spelledValue().cpp;
-            },
+    const elements = elementAt.call(this, site);
+    return {
+        get cpp() {
+            return spelledValue().cpp;
+        },
+        expression,
+        ...(record ? { record } : {}),
+        ...(entry ? { entry } : {}),
+        ...(elements ? { elementAt: elements } : {}),
+        // A dynamic value checked to be the typed array, or a native
+        // typed array of its elements (unwrapped if optional).
+        typedArray: (element, what) => {
+            const raw = spelledValue();
+            const cpp = typedArrayElementCpp(element);
+            if (
+                raw.held !== "value" &&
+                typedOf(this.unwrapNativeHeld(raw.held)) !== cpp
+            )
+                return undefined;
+            const spelled =
+                raw.held === "value"
+                    ? raw
+                    : this.presentNative(raw, expression.node);
+            const row = TYPED_ARRAY_ELEMENTS[element];
+            return "engineView" in row
+                ? `${row.engineView}(${spelled.cpp}, ${stringLiteral(what)})`
+                : spelled.held === "value"
+                  ? `bbl::ir::typed_array<${cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
+                  : spelled.cpp;
+        },
+        optionalTypedArray: (element) => {
+            const raw = spelledValue();
+            const optional = optionalOf(raw.held);
+            const present =
+                optional === undefined
+                    ? raw.held
+                    : optional.absent === "undefined"
+                      ? optional.value
+                      : undefined;
+            return present !== undefined &&
+                typedOf(present) === typedArrayElementCpp(element)
+                ? raw.cpp
+                : undefined;
+        },
+        arrayBuffer: (what) => {
+            const spelled = spelledValue();
+            return spelled.held === "value"
+                ? `bbl::ir::array_buffer_of(${spelled.cpp}, ${stringLiteral(what)})`
+                : undefined;
+        },
+        text: () => {
+            const spelled = spelledValue();
+            return this.convertSpelled(spelled, "string", expression.node);
+        },
+        stringified: () => this.stringOf(spelledValue(), expression.node),
+        asNumber: () => {
+            const spelled = spelledValue();
+            return this.convertSpelled(spelled, "number", expression.node);
+        },
+        // A number the spelling may read several times: an operand
+        // whose read runs code bound once, before the call, where
+        // the call binds.
+        onceNumber: () => {
+            const spelled = spelledValue();
+            const number = this.convertSpelled(
+                spelled,
+                "number",
+                expression.node,
+            );
+            if (
+                !this.expressionHasEffects(expression) ||
+                bindings?.some((binding) => binding.expression === expression)
+            )
+                return number;
+            if (!bindings) return undefined;
+            const bound = this.temporary();
+            bindings.push({
+                expression,
+                statements: [`const double ${bound} = ${number};`],
+            });
+            return bound;
+        },
+        color4: () => {
+            return object.kind === "property" &&
+                this.engineTypeOf(object.object)
+                ? this.engine(expression.node, scope).colorField(
+                      this.engineOperand(object.object, scope),
+                      object.name,
+                      "color4",
+                  )
+                : undefined;
+        },
+        renderTexture: () => publishedTexture.call(this, site),
+        owner: () => {
+            return object.kind === "property" &&
+                this.engineTypeOf(object.object)
+                ? this.engineOperand(object.object, scope)
+                : undefined;
+        },
+        boxed: () => this.boxed(spelledValue(), expression.node),
+        handleList: handleList.call(this, site, spelledValue),
+        numberList: (count) => numberList.call(this, site, value, count),
+        numberFields: (keys) => numberFields.call(this, site, value, keys),
+        // A value its type admits undefined for, read once: absent
+        // where it is nullish (the pin's `??`), else its lanes.
+        ...(admitsUndefined(expression.type)
+            ? {
+                  orAbsent: (present, absent, keys) =>
+                      this.orAbsent(
+                          this.boxed(spelledValue(), expression.node),
+                          present,
+                          absent,
+                          keys,
+                      ),
+              }
+            : {}),
+        readOnce: (spell) => readOnce.call(this, site, value, spell),
+        asBoolean: () => {
+            const spelled = spelledValue();
+            return this.convertSpelled(spelled, "boolean", expression.node);
+        },
+        asHandle: (kind) => {
+            const spelled = spelledValue();
+            // A container the program made stands for its entities
+            // where a scene takes a node.
+            const held =
+                kind === "scene-node" && expression.type.getProperty("entities")
+                    ? "asset"
+                    : kind;
+            return this.convertSpelled(
+                spelled,
+                heldHandle(held),
+                expression.node,
+            );
+        },
+        asEntity: () => {
+            const spelled = spelledValue();
+            return spelled.held === "value" &&
+                !expression.type.getProperty("entities")
+                ? `bbl::ir::SceneEntity{${spelled.cpp}}`
+                : undefined;
+        },
+        asOptionalHandle: (kind) => {
+            const spelled = spelledValue();
+            if (spelled.held === "value")
+                return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`;
+            const opt = optionalOf(spelled.held);
+            if (opt && opt.absent === "undefined") {
+                if (heldEquals(opt.value, heldHandle(kind)))
+                    return `(${spelled.cpp}).value_or(${this.heldType(heldHandle(kind))}{})`;
+                if (isSceneNodeBridge(handleOf(opt.value), kind))
+                    return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convertSpelled(spelled, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
+            }
+            return this.convertSpelled(
+                spelled,
+                heldHandle(kind),
+                expression.node,
+            );
+        },
+        ...(this.isNativeCallable(this.heldOf(expression))
+            ? {
+                  nativeCallback: (spec: NativeCallbackSpec) =>
+                      this.nativeCallbackOf(
+                          { ...spelledValue(), value: expression },
+                          spec,
+                          expression.node,
+                      ),
+              }
+            : {}),
+        // An array value read lane by lane: bound once, before the call.
+        ...(bindings
+            ? {
+                  tupleLength: () => {
+                      const id = structOf(
+                          this.unwrapNativeHeld(spelledValue().held),
+                      );
+                      return id === undefined
+                          ? undefined
+                          : this.nativeStruct(id).length;
+                  },
+                  lanes: (count: number, check?: (size: string) => string) =>
+                      tupleLanes.call(
+                          this,
+                          site,
+                          value,
+                          bindings,
+                          count,
+                          check,
+                      ),
+              }
+            : {}),
+    };
+}
+
+/** An operand's first `count` numbers (`EngineOperand.numberList`). */
+function numberList(
+    this: ProgramEmitter,
+    { expression, object: rawExpr, scope }: OperandSite,
+    { spelledValue, bindIfEffects }: OperandValue,
+    count: number,
+): string {
+    const singleSpread =
+        rawExpr.kind === "array" &&
+        rawExpr.elements.length === 1 &&
+        rawExpr.elements[0]!.spread
+            ? rawExpr.elements[0]!.value
+            : undefined;
+    const spreadHeld = singleSpread ? this.heldOf(singleSpread) : undefined;
+    const spreadUnwrapped =
+        spreadHeld !== undefined
+            ? this.unwrapNativeHeld(spreadHeld)
+            : undefined;
+    const spreadTupleId =
+        spreadUnwrapped !== undefined ? structOf(spreadUnwrapped) : undefined;
+    const canUnwrapSpread =
+        singleSpread !== undefined &&
+        optionalOf(spreadHeld!) === undefined &&
+        (elementsOf(spreadUnwrapped!) !== undefined ||
+            typedOf(spreadUnwrapped!) !== undefined ||
+            (spreadTupleId !== undefined &&
+                this.nativeStruct(spreadTupleId).length !== undefined) ||
+            isArrayOrTupleType(singleSpread.type));
+    const targetExpr = canUnwrapSpread ? singleSpread : expression;
+    const spelled = canUnwrapSpread
+        ? bindIfEffects(targetExpr, this.operand(targetExpr, scope))
+        : spelledValue();
+    const present = this.presentNativeSpelled(spelled, targetExpr.node);
+    if (elementsOf(present.held) === "number") {
+        const arr = this.temporary();
+        return `[&](const bbl::js::Array<double>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? ${arr}[i] : 0.0); return out; }(${present.cpp})`;
+    }
+    const typedElem = typedOf(present.held);
+    if (typedElem !== undefined) {
+        const arr = this.temporary();
+        return `[&](const bbl::js::TypedArray<${typedElem}>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? static_cast<double>(${arr}.load(i)) : 0.0); return out; }(${present.cpp})`;
+    }
+    const tupleId = structOf(present.held);
+    if (tupleId !== undefined && this.nativeStruct(tupleId).length === count) {
+        const struct = this.nativeStruct(tupleId);
+        return readOften(
+            present.cpp,
+            this.temporary(),
+            (tup) =>
+                `bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, targetExpr.node)).join(", ")}}`,
+        );
+    }
+    return `bbl::ir::tuple_numbers(${this.boxed(spelled, targetExpr.node)}, ${count})`;
+}
+
+/**
+ * An operand's fields as numbers (`EngineOperand.numberFields`), read once
+ * per field: one whose read runs code is bound once, before the call, where
+ * the call binds, and read in place elsewhere where no accessor runs for it
+ * (`readsRunAccessor`).
+ */
+function numberFields(
+    this: ProgramEmitter,
+    { expression, bindings }: OperandSite,
+    { spelledValue }: OperandValue,
+    keys: readonly (string | number)[],
+): readonly string[] | undefined {
+    const spelled = spelledValue();
+    const bindIfEffects = (cpp: string, type: string): string | undefined => {
+        if (
+            !this.expressionHasEffects(expression) ||
+            (!bindings &&
+                !hasEffects(expression, false) &&
+                !readsRunAccessor(expression, this.unwritten.accessors))
+        )
+            return cpp;
+        if (!bindings) return undefined;
+        const bound = this.temporary();
+        bindings.push({
             expression,
-            ...(record ? { record } : {}),
-            ...(entry ? { entry } : {}),
-            ...(arrayElementAt ? { elementAt: arrayElementAt } : {}),
-            // A dynamic value checked to be the typed array, or a native
-            // typed array of its elements (unwrapped if optional).
-            typedArray: (element, what) => {
-                const raw = spelledValue();
-                const cpp = typedArrayElementCpp(element);
-                if (
-                    raw.held !== "value" &&
-                    typedOf(this.unwrapNativeHeld(raw.held)) !== cpp
-                )
-                    return undefined;
-                const spelled =
-                    raw.held === "value"
-                        ? raw
-                        : this.presentNative(raw, expression.node);
-                const row = TYPED_ARRAY_ELEMENTS[element];
-                return "engineView" in row
-                    ? `${row.engineView}(${spelled.cpp}, ${stringLiteral(what)})`
-                    : spelled.held === "value"
-                      ? `bbl::ir::typed_array<${cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
-                      : spelled.cpp;
-            },
-            optionalTypedArray: (element) => {
-                const raw = spelledValue();
-                const optional = optionalOf(raw.held);
-                const present =
-                    optional === undefined
-                        ? raw.held
-                        : optional.absent === "undefined"
-                          ? optional.value
-                          : undefined;
-                return present !== undefined &&
-                    typedOf(present) === typedArrayElementCpp(element)
-                    ? raw.cpp
-                    : undefined;
-            },
-            arrayBuffer: (what) => {
-                const spelled = spelledValue();
-                return spelled.held === "value"
-                    ? `bbl::ir::array_buffer_of(${spelled.cpp}, ${stringLiteral(what)})`
-                    : undefined;
-            },
-            text: () => {
-                const spelled = spelledValue();
-                return this.convertSpelled(spelled, "string", expression.node);
-            },
-            stringified: () => this.stringOf(spelledValue(), expression.node),
-            asNumber: () => {
-                const spelled = spelledValue();
-                return this.convertSpelled(spelled, "number", expression.node);
-            },
-            // A number the spelling may read several times: an operand
-            // whose read runs code bound once, before the call, where
-            // the call binds.
-            onceNumber: () => {
-                const spelled = spelledValue();
-                const number = this.convertSpelled(
-                    spelled,
+            statements: [
+                this.evaluatedOnce(type, bound, cpp, {
+                    isConst: true,
+                }),
+            ],
+        });
+        return bound;
+    };
+    const unwrapped = this.unwrapNativeHeld(spelled.held);
+    const structId = structOf(unwrapped);
+    if (structId !== undefined) {
+        const struct = this.nativeStruct(structId);
+        const matched = keys.map((key) =>
+            this.structField(structId, String(key)),
+        );
+        if (matched.every((f) => f !== undefined)) {
+            const present = this.presentNative(spelled, expression.node);
+            const ref = bindIfEffects(present.cpp, this.heldType(present.held));
+            if (ref === undefined) return undefined;
+            return matched.map((entry) =>
+                isElidedNeverSetField(struct, entry.field)
+                    ? this.numeric(
+                          {
+                              cpp: UNDEFINED_VALUE_CPP,
+                              held: "value",
+                          },
+                          expression.node,
+                      )
+                    : this.numeric(
+                          {
+                              cpp: `${ref}->${entry.cpp}`,
+                              held: held(entry.field.representation),
+                          },
+                          expression.node,
+                      ),
+            );
+        }
+    }
+    const arrayElem = indexedElements(unwrapped);
+    if (
+        arrayElem === "number" &&
+        keys.every((key) => typeof key === "number")
+    ) {
+        const present = this.presentNative(spelled, expression.node);
+        const ref = bindIfEffects(present.cpp, this.heldType(present.held));
+        if (ref === undefined) return undefined;
+        return keys.map(
+            (key) =>
+                this.nativeElement(
+                    ref,
+                    `${key}.0`,
+                    arrayElem,
                     "number",
                     expression.node,
-                );
-                if (
-                    !this.expressionHasEffects(expression) ||
-                    bindings?.some(
-                        (binding) => binding.expression === expression,
-                    )
-                )
-                    return number;
-                if (!bindings) return undefined;
-                const bound = this.temporary();
-                bindings.push({
-                    expression,
-                    statements: [`const double ${bound} = ${number};`],
-                });
-                return bound;
-            },
-            color4: () => {
-                const read = unview(expression);
-                return read.kind === "property" &&
-                    this.engineTypeOf(read.object)
-                    ? this.engine(expression.node, scope).colorField(
-                          this.engineOperand(read.object, scope),
-                          read.name,
-                          "color4",
-                      )
-                    : undefined;
-            },
-            renderTexture,
-            owner: () => {
-                const read = unview(expression);
-                return read.kind === "property" &&
-                    this.engineTypeOf(read.object)
-                    ? this.engineOperand(read.object, scope)
-                    : undefined;
-            },
-            boxed: () => this.boxed(spelledValue(), expression.node),
-            handleList: handleList(spelledValue),
-            numberList: (count) => {
-                const rawExpr = unview(expression);
-                const singleSpread =
-                    rawExpr.kind === "array" &&
-                    rawExpr.elements.length === 1 &&
-                    rawExpr.elements[0]!.spread
-                        ? rawExpr.elements[0]!.value
-                        : undefined;
-                const spreadHeld = singleSpread
-                    ? this.heldOf(singleSpread)
-                    : undefined;
-                const spreadUnwrapped =
-                    spreadHeld !== undefined
-                        ? this.unwrapNativeHeld(spreadHeld)
-                        : undefined;
-                const spreadTupleId =
-                    spreadUnwrapped !== undefined
-                        ? structOf(spreadUnwrapped)
-                        : undefined;
-                const canUnwrapSpread =
-                    singleSpread !== undefined &&
-                    optionalOf(spreadHeld!) === undefined &&
-                    (elementsOf(spreadUnwrapped!) !== undefined ||
-                        typedOf(spreadUnwrapped!) !== undefined ||
-                        (spreadTupleId !== undefined &&
-                            this.nativeStruct(spreadTupleId).length !==
-                                undefined) ||
-                        isArrayOrTupleType(singleSpread.type));
-                const targetExpr = canUnwrapSpread ? singleSpread : expression;
-                const spelled = canUnwrapSpread
-                    ? bindIfEffects(targetExpr, this.operand(targetExpr, scope))
-                    : spelledValue();
-                const present = this.presentNativeSpelled(
-                    spelled,
-                    targetExpr.node,
-                );
-                if (elementsOf(present.held) === "number") {
-                    const arr = this.temporary();
-                    return `[&](const bbl::js::Array<double>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? ${arr}[i] : 0.0); return out; }(${present.cpp})`;
-                }
-                const typedElem = typedOf(present.held);
-                if (typedElem !== undefined) {
-                    const arr = this.temporary();
-                    return `[&](const bbl::js::TypedArray<${typedElem}>& ${arr}) { bbl::js::Array<double> out; out.reserve(${count}); for (std::size_t i = 0; i < ${count}; ++i) out.push_back(i < ${arr}.size() ? static_cast<double>(${arr}.load(i)) : 0.0); return out; }(${present.cpp})`;
-                }
-                const tupleId = structOf(present.held);
-                if (
-                    tupleId !== undefined &&
-                    this.nativeStruct(tupleId).length === count
-                ) {
-                    const struct = this.nativeStruct(tupleId);
-                    return readOften(
-                        present.cpp,
-                        this.temporary(),
-                        (tup) =>
-                            `bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, targetExpr.node)).join(", ")}}`,
-                    );
-                }
-                return `bbl::ir::tuple_numbers(${this.boxed(spelled, targetExpr.node)}, ${count})`;
-            },
-            // Read once per field; an operand whose read runs code is
-            // bound once, before the call, where the call binds, and
-            // read in place elsewhere where no accessor runs for it
-            // (`readsRunAccessor`).
-            numberFields: (keys) => {
-                const spelled = spelledValue();
-                const bindIfEffects = (
-                    cpp: string,
-                    type: string,
-                ): string | undefined => {
-                    if (
-                        !this.expressionHasEffects(expression) ||
-                        (!bindings &&
-                            !hasEffects(expression, false) &&
-                            !readsRunAccessor(
-                                expression,
-                                this.unwritten.accessors,
-                            ))
-                    )
-                        return cpp;
-                    if (!bindings) return undefined;
-                    const bound = this.temporary();
-                    bindings.push({
-                        expression,
-                        statements: [
-                            this.evaluatedOnce(type, bound, cpp, {
-                                isConst: true,
-                            }),
-                        ],
-                    });
-                    return bound;
+                ).cpp,
+        );
+    }
+    const object = bindIfEffects(
+        this.boxed(spelled, expression.node),
+        "bbl::ir::Value",
+    );
+    if (object === undefined) return undefined;
+    return keys.map(
+        (key) =>
+            `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,
+    );
+}
+
+/**
+ * A record held as a value, bound once, its properties read off it at run
+ * time, each absent where it is nullish (`EngineOperand.readOnce`).
+ */
+function readOnce(
+    this: ProgramEmitter,
+    { expression }: OperandSite,
+    { spelledValue }: OperandValue,
+    spell: Parameters<NonNullable<EngineOperand["readOnce"]>>[0],
+): string {
+    const spelled = spelledValue();
+    const structId = structOf(this.unwrapNativeHeld(spelled.held));
+    if (structId !== undefined) {
+        const present = this.presentNative(spelled, expression.node);
+        const reread = namesStorage(present.cpp);
+        const record = reread ? present.cpp : this.temporary();
+        const property = (name: string): SpelledField => {
+            const own = this.heldField(structId, name);
+            if (!own)
+                return {
+                    cpp: UNDEFINED_VALUE_CPP,
+                    orAbsent: (_p, absent) => absent,
+                    fail: (message) => refuse(expression.node, message),
                 };
-                const unwrapped = this.unwrapNativeHeld(spelled.held);
-                const structId = structOf(unwrapped);
-                if (structId !== undefined) {
-                    const struct = this.nativeStruct(structId);
-                    const matched = keys.map((key) =>
-                        this.structField(structId, String(key)),
-                    );
-                    if (matched.every((f) => f !== undefined)) {
-                        const present = this.presentNative(
-                            spelled,
-                            expression.node,
-                        );
-                        const ref = bindIfEffects(
-                            present.cpp,
-                            this.heldType(present.held),
-                        );
-                        if (ref === undefined) return undefined;
-                        return matched.map((entry) =>
-                            isElidedNeverSetField(struct, entry.field)
-                                ? this.numeric(
-                                      {
-                                          cpp: UNDEFINED_VALUE_CPP,
-                                          held: "value",
-                                      },
-                                      expression.node,
-                                  )
-                                : this.numeric(
-                                      {
-                                          cpp: `${ref}->${entry.cpp}`,
-                                          held: held(
-                                              entry.field.representation,
-                                          ),
-                                      },
-                                      expression.node,
-                                  ),
+            const read = `${record}->${own.cpp}`;
+            const fieldHeld = held(own.field.representation);
+            return {
+                cpp: read,
+                ...(fieldHeld === "number" ? { number: () => read } : {}),
+                ...(fieldHeld === "boolean" ? { boolean: () => read } : {}),
+                ...(fieldHeld === "string" ? { text: () => read } : {}),
+                ...(handleOf(fieldHeld)
+                    ? { handle: handleOf(fieldHeld)! }
+                    : {}),
+                orAbsent: (presentFn, absent, keys) => {
+                    const opt = optionalOf(fieldHeld);
+                    if (opt && !keys) {
+                        return readOften(
+                            read,
+                            this.temporary(),
+                            (v) =>
+                                `${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}`,
                         );
                     }
-                }
-                const arrayElem = indexedElements(unwrapped);
-                if (
-                    arrayElem === "number" &&
-                    keys.every((key) => typeof key === "number")
-                ) {
-                    const present = this.presentNative(
-                        spelled,
-                        expression.node,
-                    );
-                    const ref = bindIfEffects(
-                        present.cpp,
-                        this.heldType(present.held),
-                    );
-                    if (ref === undefined) return undefined;
-                    return keys.map(
-                        (key) =>
-                            this.nativeElement(
-                                ref,
-                                `${key}.0`,
-                                arrayElem,
-                                "number",
+                    if (!opt && !keys && fieldHeld === "number")
+                        return presentFn(
+                            [read],
+                            this.boxed(
+                                { cpp: read, held: fieldHeld },
                                 expression.node,
-                            ).cpp,
+                            ),
+                        );
+                    return this.orAbsent(
+                        this.boxed(
+                            { cpp: read, held: fieldHeld },
+                            expression.node,
+                        ),
+                        presentFn,
+                        absent,
+                        keys,
                     );
-                }
-                const object = bindIfEffects(
-                    this.boxed(spelled, expression.node),
-                    "bbl::ir::Value",
-                );
-                if (object === undefined) return undefined;
-                return keys.map(
-                    (key) =>
-                        `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,
-                );
-            },
-            // A value its type admits undefined for, read once: absent
-            // where it is nullish (the pin's `??`), else its lanes.
-            ...(admitsUndefined(expression.type)
-                ? {
-                      orAbsent: (present, absent, keys) =>
-                          this.orAbsent(
-                              this.boxed(spelledValue(), expression.node),
-                              present,
-                              absent,
-                              keys,
-                          ),
-                  }
-                : {}),
-            // A record held as a value, bound once, its properties read
-            // off it at run time, each absent where it is nullish.
-            readOnce: (spell) => {
-                const spelled = spelledValue();
-                const structId = structOf(this.unwrapNativeHeld(spelled.held));
-                if (structId !== undefined) {
-                    const present = this.presentNative(
-                        spelled,
-                        expression.node,
-                    );
-                    const reread = namesStorage(present.cpp);
-                    const record = reread ? present.cpp : this.temporary();
-                    const property = (name: string): SpelledField => {
-                        const own = this.heldField(structId, name);
-                        if (!own)
-                            return {
-                                cpp: UNDEFINED_VALUE_CPP,
-                                orAbsent: (_p, absent) => absent,
-                                fail: (message) =>
-                                    refuse(expression.node, message),
-                            };
-                        const read = `${record}->${own.cpp}`;
-                        const fieldHeld = held(own.field.representation);
-                        return {
-                            cpp: read,
-                            ...(fieldHeld === "number"
-                                ? { number: () => read }
-                                : {}),
-                            ...(fieldHeld === "boolean"
-                                ? { boolean: () => read }
-                                : {}),
-                            ...(fieldHeld === "string"
-                                ? { text: () => read }
-                                : {}),
-                            ...(handleOf(fieldHeld)
-                                ? { handle: handleOf(fieldHeld)! }
-                                : {}),
-                            orAbsent: (presentFn, absent, keys) => {
-                                const opt = optionalOf(fieldHeld);
-                                if (opt && !keys) {
-                                    return readOften(
-                                        read,
-                                        this.temporary(),
-                                        (v) =>
-                                            `${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}`,
-                                    );
-                                }
-                                if (!opt && !keys && fieldHeld === "number")
-                                    return presentFn(
-                                        [read],
-                                        this.boxed(
-                                            { cpp: read, held: fieldHeld },
-                                            expression.node,
-                                        ),
-                                    );
-                                return this.orAbsent(
-                                    this.boxed(
-                                        { cpp: read, held: fieldHeld },
-                                        expression.node,
-                                    ),
-                                    presentFn,
-                                    absent,
-                                    keys,
-                                );
-                            },
-                            fail: (message) => refuse(expression.node, message),
-                        };
-                    };
-                    return reread
-                        ? spell(property)
-                        : `[&](const auto& ${record}) { return ${spell(property)}; }(${present.cpp})`;
-                }
-                const record = this.temporary();
-                const property = (name: string): SpelledField => {
-                    const read = `bbl::ir::get(${record}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`;
-                    return {
-                        cpp: read,
-                        orAbsent: (present, absent, keys) =>
-                            this.orAbsent(read, present, absent, keys),
-                        fail: (message) => refuse(expression.node, message),
-                    };
-                };
-                return `[&](const bbl::ir::Value& ${record}) { return ${spell(property)}; }(${this.boxed(spelled, expression.node)})`;
-            },
-            asBoolean: () => {
-                const spelled = spelledValue();
-                return this.convertSpelled(spelled, "boolean", expression.node);
-            },
-            asHandle: (kind) => {
-                const spelled = spelledValue();
-                // A container the program made stands for its entities
-                // where a scene takes a node.
-                const held =
-                    kind === "scene-node" &&
-                    expression.type.getProperty("entities")
-                        ? "asset"
-                        : kind;
-                return this.convertSpelled(
-                    spelled,
-                    heldHandle(held),
-                    expression.node,
-                );
-            },
-            asEntity: () => {
-                const spelled = spelledValue();
-                return spelled.held === "value" &&
-                    !expression.type.getProperty("entities")
-                    ? `bbl::ir::SceneEntity{${spelled.cpp}}`
-                    : undefined;
-            },
-            asOptionalHandle: (kind) => {
-                const spelled = spelledValue();
-                if (spelled.held === "value")
-                    return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`;
-                const opt = optionalOf(spelled.held);
-                if (opt && opt.absent === "undefined") {
-                    if (heldEquals(opt.value, heldHandle(kind)))
-                        return `(${spelled.cpp}).value_or(${this.heldType(heldHandle(kind))}{})`;
-                    if (isSceneNodeBridge(handleOf(opt.value), kind))
-                        return `bbl::ir::unbox_engine_or_none<${this.heldType(heldHandle(kind))}>(${this.convertSpelled(spelled, "value", expression.node)}, ${stringLiteral(engineObjectLabel(kind))})`;
-                }
-                return this.convertSpelled(
-                    spelled,
-                    heldHandle(kind),
-                    expression.node,
-                );
-            },
-            ...(this.isNativeCallable(this.heldOf(expression))
-                ? {
-                      nativeCallback: (spec: NativeCallbackSpec) =>
-                          this.nativeCallbackOf(
-                              { ...spelledValue(), value: expression },
-                              spec,
-                              expression.node,
-                          ),
-                  }
-                : {}),
-            // An array value read lane by lane: bound once, before the call.
-            ...(bindings
-                ? {
-                      tupleLength: () => {
-                          const id = structOf(
-                              this.unwrapNativeHeld(spelledValue().held),
-                          );
-                          return id === undefined
-                              ? undefined
-                              : this.nativeStruct(id).length;
-                      },
-                      lanes: (
-                          count: number,
-                          check?: (size: string) => string,
-                      ) => {
-                          const spelled = this.presentNativeSpelled(
-                              spelledValue(),
-                              expression.node,
-                          );
-                          const bindTuple = (
-                              sizeOf: (tuple: string) => string,
-                          ): string => {
-                              const tuple = this.temporary();
-                              bindings.push({
-                                  expression,
-                                  statements: [
-                                      this.evaluatedOnce(
-                                          this.heldType(spelled.held),
-                                          tuple,
-                                          spelled.cpp,
-                                          { isConst: true },
-                                      ),
-                                      ...(check ? [check(sizeOf(tuple))] : []),
-                                  ],
-                                  ...(check
-                                      ? {}
-                                      : {
-                                            read: {
-                                                name: tuple,
-                                                cpp: spelled.cpp,
-                                            },
-                                        }),
-                              });
-                              return tuple;
-                          };
-                          const record = structOf(spelled.held);
-                          if (
-                              record !== undefined &&
-                              this.nativeStruct(record).length === count
-                          ) {
-                              const tuple = bindTuple(
-                                  () => `static_cast<std::size_t>(${count})`,
-                              );
-                              return Array.from(
-                                  { length: count },
-                                  (_, index) => {
-                                      const field = this.nativeField(
-                                          record,
-                                          String(index),
-                                          expression.node,
-                                      );
-                                      return this.convert(
-                                          `${tuple}->${field.cpp}`,
-                                          field.held,
-                                          "number",
-                                          expression.node,
-                                      );
-                                  },
-                              );
-                          }
-                          if (elementsOf(spelled.held) === "number") {
-                              const tuple = bindTuple(
-                                  (bound) => `${bound}.size()`,
-                              );
-                              return Array.from(
-                                  { length: count },
-                                  (_, index) =>
-                                      `(${tuple}.size() > ${index}u ? ${tuple}[${index}u] : std::numeric_limits<double>::quiet_NaN())`,
-                              );
-                          }
-                          if (spelled.held !== "value") return undefined;
-                          const tuple = bindTuple(
-                              (bound) => `bbl::ir::tuple_size(${bound})`,
-                          );
-                          return Array.from(
-                              { length: count },
-                              (_, index) =>
-                                  `bbl::ir::tuple_number(${tuple}, ${index})`,
-                          );
-                      },
-                  }
-                : {}),
+                },
+                fail: (message) => refuse(expression.node, message),
+            };
         };
+        return reread
+            ? spell(property)
+            : `[&](const auto& ${record}) { return ${spell(property)}; }(${present.cpp})`;
+    }
+    const record = this.temporary();
+    const property = (name: string): SpelledField => {
+        const read = `bbl::ir::get(${record}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`;
+        return {
+            cpp: read,
+            orAbsent: (present, absent, keys) =>
+                this.orAbsent(read, present, absent, keys),
+            fail: (message) => refuse(expression.node, message),
+        };
+    };
+    return `[&](const bbl::ir::Value& ${record}) { return ${spell(property)}; }(${this.boxed(spelled, expression.node)})`;
+}
+
+/** An array operand's first `count` numbers, bound once before the call (`EngineOperand.lanes`). */
+function tupleLanes(
+    this: ProgramEmitter,
+    { expression }: OperandSite,
+    { spelledValue }: OperandValue,
+    bindings: EngineBinding[],
+    count: number,
+    check?: (size: string) => string,
+): readonly string[] | undefined {
+    const spelled = this.presentNativeSpelled(spelledValue(), expression.node);
+    const bindTuple = (sizeOf: (tuple: string) => string): string => {
+        const tuple = this.temporary();
+        bindings.push({
+            expression,
+            statements: [
+                this.evaluatedOnce(
+                    this.heldType(spelled.held),
+                    tuple,
+                    spelled.cpp,
+                    { isConst: true },
+                ),
+                ...(check ? [check(sizeOf(tuple))] : []),
+            ],
+            ...(check
+                ? {}
+                : {
+                      read: {
+                          name: tuple,
+                          cpp: spelled.cpp,
+                      },
+                  }),
+        });
+        return tuple;
+    };
+    const record = structOf(spelled.held);
+    if (record !== undefined && this.nativeStruct(record).length === count) {
+        const tuple = bindTuple(() => `static_cast<std::size_t>(${count})`);
+        return Array.from({ length: count }, (_, index) => {
+            const field = this.nativeField(
+                record,
+                String(index),
+                expression.node,
+            );
+            return this.convert(
+                `${tuple}->${field.cpp}`,
+                field.held,
+                "number",
+                expression.node,
+            );
+        });
+    }
+    if (elementsOf(spelled.held) === "number") {
+        const tuple = bindTuple((bound) => `${bound}.size()`);
+        return Array.from(
+            { length: count },
+            (_, index) =>
+                `(${tuple}.size() > ${index}u ? ${tuple}[${index}u] : std::numeric_limits<double>::quiet_NaN())`,
+        );
+    }
+    if (spelled.held !== "value") return undefined;
+    const tuple = bindTuple((bound) => `bbl::ir::tuple_size(${bound})`);
+    return Array.from(
+        { length: count },
+        (_, index) => `bbl::ir::tuple_number(${tuple}, ${index})`,
+    );
+}
+
+/** An operand that is an engine object, as its handle. */
+function handleOperand(
+    this: ProgramEmitter,
+    site: OperandSite,
+    { spelledValue }: OperandValue,
+    handle: EngineObjectKind,
+): EngineOperand {
+    const { expression, object: read, scope } = site;
     // The program's engine itself: its local where it is created, else its stored engine.
-    const read = unview(expression);
     const engineLocal = this.engineProgram?.facts.engineLocal;
     if (read.kind === "local" && engineLocal && read.local === engineLocal)
         return {
@@ -1243,7 +1277,7 @@ export function engineOperand(
         };
     // A texture a task publishes has no handle of its own: only a slot
     // taking it spells it (`renderTexture`).
-    const texture = renderTexture();
+    const texture = publishedTexture.call(this, site);
     if (texture !== undefined)
         return {
             get cpp(): string {
@@ -1261,13 +1295,12 @@ export function engineOperand(
     // value as it is held (`heldTexture`).
     // So may one read off a dynamic container (an array's element),
     // which is read as the value it holds.
-    const read_ = unview(expression);
     const fromDynamic =
         handle === "render-target" &&
-        (read_.kind === "element" || read_.kind === "property") &&
-        this.heldOf(read_.object) === "value";
+        (read.kind === "element" || read.kind === "property") &&
+        this.heldOf(read.object) === "value";
     const spelled = fromDynamic
-        ? this.natural(read_, "value", scope)
+        ? this.natural(read, "value", scope)
         : handle === "render-target"
           ? this.unconverted(expression, scope)
           : spelledValue(
@@ -1303,10 +1336,10 @@ export function engineOperand(
         // canvas it stands for, too (`bbl::ir::pointer_dispatcher`),
         // read off a dynamic place as it is there.
         boxed: () =>
-            (read_.kind === "element" || read_.kind === "property") &&
-            this.heldOf(read_.object) === "value"
+            (read.kind === "element" || read.kind === "property") &&
+            this.heldOf(read.object) === "value"
                 ? this.boxed(
-                      this.natural(read_, "value", scope),
+                      this.natural(read, "value", scope),
                       expression.node,
                   )
                 : this.boxed(spelled, expression.node),
