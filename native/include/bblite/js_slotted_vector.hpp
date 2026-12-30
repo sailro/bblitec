@@ -256,7 +256,9 @@ public:
         if (count > capacity_ - size())
             grow_for(count);
         T *const place = data_ + at, *const end = data_ + size();
-        if constexpr (std::is_trivially_copyable_v<T>) {
+        if (moved == 0) {
+            std::uninitialized_copy(first, last, place);
+        } else if constexpr (std::is_trivially_copyable_v<T>) {
             std::memmove(place + count, place, moved * sizeof(T));
             std::uninitialized_copy(first, last, place);
         } else if (count > moved) {

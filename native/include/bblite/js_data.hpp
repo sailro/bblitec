@@ -1634,14 +1634,8 @@ public:
         if (items.empty())
             return;
         static_cast<void>(changed());
-        if (items.has_empty_slots()) [[unlikely]] {
+        if (items.has_empty_slots() || identity() == items.identity()) [[unlikely]] {
             append_slots(items, holes);
-            return;
-        }
-        if (identity() == items.identity()) {
-            const Storage copied(*items.values_);
-            reserve_additional(copied.size());
-            values_->insert(values_->end(), copied.begin(), copied.end());
             return;
         }
         reserve_additional(items.size());
@@ -1675,8 +1669,8 @@ public:
 
 private:
     static constexpr bool slotted = requires(Storage& storage) { storage.filled(); };
-    /** The slots of `items`, some of which are empty, one by one. */
-    void append_slots(const Array& items, Holes holes) {
+    /** The slots of `items`, which has empty ones or is this array itself, one by one. */
+    BBLITE_NOINLINE void append_slots(const Array& items, Holes holes) {
         const std::size_t count = items.size();
         for (std::size_t index = 0; index < count; ++index) {
             const Slot slot = items.slot(index);
