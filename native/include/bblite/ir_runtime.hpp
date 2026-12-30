@@ -6410,6 +6410,9 @@ template <typename... Arguments>
         return true;
     if (reference) {
         const Object& target = **reference;
+        // An index a typed array does not hold names nothing, its prototype's members included.
+        if (detail::typed_numbers_of(target.internal) && detail::index_key(name))
+            return false;
         if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
         if ((name == "name" || name == "message") &&
