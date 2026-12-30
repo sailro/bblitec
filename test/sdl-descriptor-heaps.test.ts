@@ -142,3 +142,18 @@ test(
         );
     },
 );
+
+// The hotplug thread adds the keyboards and mice it finds to lists quitting
+// frees: it has to stop first.
+test(
+    "SDL stops detecting keyboards and mice before it frees their lists",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-video-quit");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-video-quit-check")([]),
+            /8 runs quit during the first device detection/,
+        );
+    },
+);
