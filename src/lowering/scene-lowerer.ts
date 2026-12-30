@@ -2169,8 +2169,9 @@ MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
         lightChildren: boolean,
     ): string {
         return `${assetRootTransformSource(this.context, nodeHierarchy, lightChildren)}
-void add_container_entities(Scene& scene, AssetHandle asset, const AssetRecord& record) {
-    if (record.program) return record.program->add(scene, asset);
+${lowerAssetSceneAttachment(this.context)}
+
+void add_container_entities(Scene& scene, const AssetRecord& record) {
     if (record.source_mesh_walks && record.source_mesh_walks->scene) {
         for (const auto index : *record.source_mesh_walks->scene) {
             add_to_scene(scene, record.meshes.at(index));
@@ -2190,7 +2191,7 @@ void add_to_scene(Scene& scene, AssetHandle asset) {
     record.hierarchy_linked = true;`
                 : ""
         }
-${lowerAssetSceneAttachment(this.context)}
+    attach_container(scene, record, [&] { add_container_entities(scene, record); });
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }
@@ -2228,7 +2229,7 @@ ${lowerAssetSceneAttachment(this.context)}
     }
     const AssetRecord& record =
         asset_record(*scene.engine, asset.value);
-    add_container_entities(scene, asset, record);
+    add_container_entities(scene, record);
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }

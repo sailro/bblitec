@@ -7075,17 +7075,23 @@ export function containerLiteralEntity(
 
 /**
  * Whether an expression is a container the program makes as an object of its
- * own: an object literal whose `entities` are the engine's scene nodes and
- * lights.
+ * own: an object literal, or an instance of a class of its own, whose
+ * `entities` are the engine's scene nodes and lights.
  */
-export function isContainerLiteral(expression: IrExpression): boolean {
-    const literal = unview(expression);
-    if (literal.kind !== "object" && literal.kind !== "object-members")
-        return false;
-    const entities = literal.layout.fields.find(
-        ({ name }) => name === "entities",
-    );
-    const elements = entities?.type.getNumberIndexType();
+export function isOwnContainer(expression: IrExpression): boolean {
+    const made = unview(expression);
+    const layout =
+        made.kind === "object" || made.kind === "object-members"
+            ? made.layout
+            : made.kind === "new"
+              ? made.class.layout
+              : undefined;
+    const entities =
+        layout?.fields.find(({ name }) => name === "entities")?.type ??
+        (made.kind === "new"
+            ? made.class.accessors.get("entities")?.get?.returnType
+            : undefined);
+    const elements = entities?.getNumberIndexType();
     return (
         elements !== undefined &&
         unionMembers(elements).every((member) => {
@@ -7093,6 +7099,21 @@ export function isContainerLiteral(expression: IrExpression): boolean {
             return kind === "light" || isSceneNodeHandle(kind);
         })
     );
+}
+
+const ownContainersOf = new WeakMap<IrProgram, readonly IrExpression[]>();
+
+/** Every container the program makes (`isOwnContainer`). */
+export function ownContainers(program: IrProgram): readonly IrExpression[] {
+    const known = ownContainersOf.get(program);
+    if (known) return known;
+    const found: IrExpression[] = [];
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (isOwnContainer(value)) found.push(value);
+        });
+    ownContainersOf.set(program, found);
+    return found;
 }
 
 /**

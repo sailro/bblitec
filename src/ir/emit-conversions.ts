@@ -30,6 +30,7 @@ import type { IrExpression, IrRepresentation, IrStored } from "./model.js";
 import { getterProperty } from "./model.js";
 import { refuse, refuseEngine } from "./refusal.js";
 import { STORED_ENGINE_CPP } from "./engine-dispatch.js";
+import { ownContainers } from "./engine.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
@@ -697,8 +698,8 @@ export function conversion(
             `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
         );
     }
-    // An AssetContainer the program built as an object of its own: unboxed,
-    // the engine's asset over it, made once (`unbox_engine<AssetHandle>`).
+    // An AssetContainer the program built as an object of its own
+    // (`bbl::ir::Container`).
     if (
         handleOf(optionalOf(to)?.value ?? to) === "asset" &&
         structOf(optionalOf(from)?.value ?? from) !== undefined
@@ -929,6 +930,9 @@ export function conversion(
                 ? `bbl::ir::box_engine<bbl::StoredEngine>(bbl::StoredEngine(${cpp}))`
                 : `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
         if (toHandle && from === "value") {
+            // Loaded, or the program's own object: read for the operation alone.
+            if (toHandle === "asset" && ownContainers(this.program).length)
+                return `bbl::ir::Container(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             // A scene's operations take it by reference: the unboxed view
             // of its shared state as an lvalue (`as_lvalue`).

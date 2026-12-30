@@ -171,12 +171,13 @@ import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
     constructorField,
     containerLiteralEntity,
-    isContainerLiteral,
+    ownContainers,
+    heldValue,
+    isOwnContainer,
     engineCallName,
     engineConstantName,
     generationValue,
     type GenerationValue,
-    heldValue,
     isGenerationRecord,
     localInitializer,
     objectField,
@@ -223,7 +224,7 @@ import {
     helperReadHandle,
     presentEngineHandleKind,
 } from "./storage.js";
-import { walker, walkFunction } from "./walk.js";
+import { returnedValues, walker, walkFunction } from "./walk.js";
 
 /**
  * Whether an expression writes through a value typed as a camera: a store,
@@ -3727,7 +3728,8 @@ function followedEntitiesRead(
  * Each value a run-time choice may give, as the reach knows it out of
  * run order: the one it knows; a conditional's arms; a field of each
  * record its object may be; a local's initializer, or what every call
- * site passes a parameter (`passedArguments`); the pin's container of
+ * site passes a parameter (`passedArguments`); what a program function
+ * returns; the pin's container of
  * a clone (`containerLiteralEntity`), the clone's source container,
  * whose facts it shares. Undefined where one is unknown. `know` is
  * what the reach knows of one value: `runtimeValue` while it walks, or
@@ -3738,12 +3740,19 @@ function runtimeChoices(
     state: ReachState,
     value: IrExpression,
     know: (value: IrExpression) => Reached | undefined,
-    seen = new Set<IrLocal>(),
+    seen: ReadonlySet<IrLocal | IrFunction> = new Set(),
 ): readonly Reached[] | undefined {
     const read = unview(value);
-    if (isContainerLiteral(read)) return [{ kind: "asset", made: true }];
+    const made: readonly Reached[] = [{ kind: "asset", made: true }];
+    const clone = containerLiteralEntity(read);
+    if (!clone && isOwnContainer(read)) return made;
     const known = know(value);
-    if (known) return [known];
+    // A record where a container is typed is one the program makes.
+    if (known)
+        return known.kind === "record" &&
+            presentEngineHandleKind(value.type) === "asset"
+            ? made
+            : [known];
     const each = (
         values: readonly IrExpression[],
         within = seen,
@@ -3756,6 +3765,11 @@ function runtimeChoices(
             : undefined;
     };
     if (read.kind === "conditional") return each([read.then, read.otherwise]);
+    const callee = programCallee(read);
+    if (callee)
+        return callee.async || callee.generator || seen.has(callee)
+            ? undefined
+            : each(returnedValues(callee), new Set(seen).add(callee));
     if (read.kind === "property") {
         const fields = runtimeChoices(state, read.object, know, seen)?.map(
             (owner) => propertyMember(state, owner, read),
@@ -3764,9 +3778,8 @@ function runtimeChoices(
             ? fields.flatMap((field) => field ?? [])
             : undefined;
     }
-    const entity = containerLiteralEntity(read);
-    if (entity) {
-        const cloned = argument(unview(entity), 0);
+    if (clone) {
+        const cloned = argument(unview(clone), 0);
         const sources = cloned && runtimeChoices(state, cloned, know, seen);
         return sources?.every((source) => source.kind === "asset-entity")
             ? sources.flatMap((source): Reached[] =>
@@ -3784,7 +3797,7 @@ function runtimeChoices(
                         ]
                       : [],
               )
-            : undefined;
+            : made;
     }
     if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
         return undefined;
@@ -3810,6 +3823,26 @@ export function containerOwners(
                   choice.kind === "asset",
           )
         : [];
+}
+
+/**
+ * Whether a value may be a container the program makes (`isOwnContainer`):
+ * by the literal it is, or by its type, unless the reach knows it for a loaded one.
+ */
+export function mayBeOwnContainer(
+    state: ReachState,
+    value: IrExpression,
+    reached: Reached | undefined,
+): boolean {
+    if (ownContainers(state.program).length === 0) return false;
+    if (reached?.kind === "asset") return reached.made === true;
+    return (
+        isOwnContainer(heldValue(value)) ||
+        ((reached === undefined || reached.kind === "record") &&
+            unionMembers(state.checker.getNonNullableType(value.type)).some(
+                (member) => engineHandleKind(member) === "asset",
+            ))
+    );
 }
 
 /** What the reach knows of an element of what it reached, at a run-time index. */

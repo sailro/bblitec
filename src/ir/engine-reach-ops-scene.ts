@@ -198,6 +198,7 @@ import {
     reparentRoot,
     sceneNodeKinds,
     subtreeVisible,
+    mayBeOwnContainer,
 } from "./engine-reach-members.js";
 import {
     reachRenderOperation,
@@ -209,7 +210,9 @@ import {
     executedModule,
     isRuntimeGltfSource,
     knownFieldsBut,
+    makesOwnLights,
     makesOwnMeshes,
+    recordField,
     pinnedEnumArgument,
     preparedCall,
     preparedKey,
@@ -256,8 +259,6 @@ import {
     UNKNOWN_AT_GENERATION,
     unview,
     vectorLanes,
-    heldValue,
-    isContainerLiteral,
 } from "./engine.js";
 import type { IrExpression, IrLocal } from "./model.js";
 import {
@@ -265,7 +266,6 @@ import {
     recordAnimationTargetCpp,
 } from "./record-animation.js";
 import { refuse } from "./refusal.js";
-import { engineHandleKind } from "./storage-types.js";
 import { walkFunction } from "./walk.js";
 
 /**
@@ -1377,6 +1377,25 @@ function madeInSegment(mesh: IrExpression | undefined): boolean {
     const made = localInitializer(read.local);
     if (fn.async || fn.generator || !made) return false;
     return engineCallName(unview(made)) !== undefined;
+}
+
+/**
+ * The lights among the entities of a container the program makes, where run
+ * order knows every entity it holds; undefined where only the run does.
+ */
+function ownContainerLights(
+    state: ReachState,
+    container: Reached | undefined,
+    atRunTime: boolean,
+): readonly (Reached & { kind: "light" })[] | undefined {
+    const entities =
+        !atRunTime && container?.kind === "record"
+            ? recordField(state, container, "entities")
+            : undefined;
+    return entities?.kind === "tuple" &&
+        entities.values.every((entity) => entity !== undefined)
+        ? entities.values.filter((entity) => entity?.kind === "light")
+        : undefined;
 }
 
 /**
@@ -3933,6 +3952,19 @@ export function operation(
                     ),
                 );
             }
+            if (added && mayBeOwnContainer(state, added, resource)) {
+                const lights = ownContainerLights(state, resource, atRunTime);
+                if (scene?.kind === "scene" && lights)
+                    for (const light of lights)
+                        recordSceneLight(
+                            state.sceneManifest,
+                            scene.value,
+                            light.value,
+                        );
+                else if (makesOwnLights(state))
+                    state.sceneManifest.addDynamicSceneLight();
+                return undefined;
+            }
             const lightTyped =
                 added !== undefined &&
                 unionMembers(
@@ -3968,15 +4000,17 @@ export function operation(
         case "removeFromScene": {
             const [scene, resource] = args;
             const removed = argument(call, 1);
-            // A container the program makes is a record to the reach, its
-            // type an asset's or its own.
-            if (
-                resource?.kind === "record" &&
-                removed &&
-                (engineHandleKind(removed.type) === "asset" ||
-                    isContainerLiteral(heldValue(removed)))
-            ) {
+            if (removed && mayBeOwnContainer(state, removed, resource)) {
                 reachFeature(state, SCENE_REMOVAL.nodeFeature, call.node);
+                const lights = ownContainerLights(state, resource, atRunTime);
+                if (scene?.kind === "scene" && lights)
+                    for (const light of lights)
+                        state.sceneManifest.removeSceneLight(
+                            scene.value,
+                            light.value,
+                        );
+                else if (makesOwnLights(state))
+                    state.sceneManifest.addDynamicSceneLight();
                 return undefined;
             }
             const kinds =

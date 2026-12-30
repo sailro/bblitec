@@ -11,7 +11,8 @@
 
 namespace {
 std::optional<bbl::Scene> watched;
-}
+std::size_t ticks = 0;
+} // namespace
 
 namespace bbl {
 
@@ -27,6 +28,15 @@ Scene create_scene_context(Engine& engine) {
 MeshHandle create_box(Engine& engine, BoxOptions) {
     engine.meshes.emplace_back();
     return MeshHandle{static_cast<std::uint32_t>(engine.meshes.size() - 1)};
+}
+
+AssetHandle load_gltf(Engine& engine, const std::string&) {
+    const std::uint32_t asset = static_cast<std::uint32_t>(engine.assets.size());
+    engine.assets.emplace_back().has_synthetic_root = true;
+    engine.assets.back().animation_tick_group = [](std::size_t, double, bool) { ++ticks; };
+    engine.animation_groups.emplace_back().asset = asset;
+    engine.assets.back().animation_groups.push_back(AnimationGroupHandle{0});
+    return AssetHandle{asset};
 }
 
 LightHandle create_hemispheric_light(Engine& engine, Vec3, double) {
@@ -80,10 +90,20 @@ void set_scene_node_scaling_component(Engine&, const SceneNodeHandle&, std::size
 void set_scene_node_rotation_quaternion_component(Engine&, const SceneNodeHandle&, std::size_t,
                                                   float) {}
 
-void start_engine(Engine&) {
+std::string asset_path(const std::string& name) { return name; }
+
+void defer_start_continuation(Engine&, std::function<void()> callback) { callback(); }
+
+/** Runs frames, collecting what nothing keeps after each, and says what the scene shows. */
+void start_engine(Engine& engine) {
+    for (int frame = 0; frame < 5; ++frame) {
+        ticks = 0;
+        run_scene_before_render(*watched, 16.0);
+        js::collect_cycles();
+        std::cout << "ticks " << ticks << ", assets " << engine.assets.size() << '\n';
+    }
     const Color4& clear = watched->clear_color;
     std::cout << "clear " << clear.r << ' ' << clear.g << ' ' << clear.b << ' ' << clear.a << '\n';
-    watched.reset();
 }
 
 } // namespace bbl

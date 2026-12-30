@@ -313,6 +313,16 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return render_target_get(*engine, *rth, key);
         if (const auto* th = object.get_if<TaskHandle>())
             return task_get(*engine, *th, key);
+        // A loaded container's own; any other key is its root node's.
+        if (const auto* asset = object.get_if<AssetHandle>()) {
+            const AssetRecord& record = handle_at(engine->assets, *asset);
+            if (key == "entities")
+                return asset_entities(*engine, *asset);
+            if (key == "animationGroups")
+                return Value(engine_array(record.animation_groups));
+            if (key == "camera")
+                return record.has_camera ? box_engine(record.camera) : Value();
+        }
     }
     const auto node = scene_node_of(object);
     if (!engine || !node)

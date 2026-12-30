@@ -126,7 +126,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                         "addToScene(scene, e)",
                         "Container entity attachment",
                     );
-                    return [`${indent}add_container_entities(scene, asset, record);`];
+                    return [`${indent}add_entities();`];
                 }
                 if (
                     ts.isVariableStatement(statement) &&
@@ -243,7 +243,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                 return undefined;
             },
         },
-        "        ",
+        "    ",
     );
-    return `    if (record.program) record.program->read(*scene.engine, asset);\n    // ${context.provenance(module, "addToScene")}\n    [&] {\n${body}\n    }();`;
+    return `// ${context.provenance(module, "addToScene")}\nvoid attach_container(Scene& scene, AssetRecord& record, const std::function<void()>& add_entities) {\n${body}\n}`;
 }

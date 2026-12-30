@@ -146,16 +146,8 @@ void remove_from_scene(Scene& scene, const SceneNodeHandle& node) {
     require_scene_engine(scene);
     std::visit([&](const auto& concrete) {
         using Handle = std::decay_t<decltype(concrete)>;
-        if constexpr (std::is_same_v<Handle, MeshHandle>) {
-            remove_from_scene(scene, concrete);
-            return;
-        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
-            if (const ProgramContainer* program = scene.engine->assets.at(concrete.value).program) {
-                program->remove(scene, concrete);
-                return;
-            }
-        }
-        remove_scene_graph_node(scene, node);
+        if constexpr (std::is_same_v<Handle, MeshHandle>) remove_from_scene(scene, concrete);
+        else remove_scene_graph_node(scene, node);
     }, node);
 }
 `;

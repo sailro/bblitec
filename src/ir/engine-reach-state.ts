@@ -608,7 +608,7 @@ export type Reached =
           readonly asset?: CompileAsset;
           /** The container among its document's (`recordGltfContainerLoad`). */
           readonly container?: number;
-          /** Whether the program made it, as an object of its own (`isContainerLiteral`). */
+          /** Whether the program made it, as an object of its own (`isOwnContainer`). */
           readonly made?: true;
       }
     | {
@@ -1802,6 +1802,10 @@ export class ReachState {
     promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
+    /** Whether the program makes lights of its own (`makesOwnLights`). */
+    ownLights: boolean | undefined;
+    /** Whether the program loads containers (`loadsContainers`). */
+    loadedContainers: boolean | undefined;
     /**
      * Whether a sprite layer the program creates may have depth: its
      * options name a `depth` other than a known "none".
@@ -2259,6 +2263,8 @@ export class ReachState {
         this.awaited = undefined;
         this.promised = undefined;
         this.ownMeshes = undefined;
+        this.ownLights = undefined;
+        this.loadedContainers = undefined;
         this.depth = undefined;
         this.pools = undefined;
         this.runTimeClones = new Map<IrExpression, number>();
@@ -2649,16 +2655,42 @@ export function pinnedEnumArgument(
     return member ?? (read && pinnedEnumArgument(state, read, enumName));
 }
 
-export function makesOwnMeshes(state: ReachState): boolean {
-    return (state.ownMeshes ??= state.program.functions.some((fn) => {
-        let makes = false;
+/** Whether the program calls an engine operation `is` accepts. */
+function callsOperation(
+    state: ReachState,
+    is: (operation: EngineOperation) => boolean,
+): boolean {
+    return state.program.functions.some((fn) => {
+        let calls = false;
         walkFunction(fn, (each) => {
-            const made = engineOperation(engineCallName(each) ?? "");
-            if (made?.sceneMesh !== undefined || made?.result === "mesh")
-                makes = true;
+            const called = engineOperation(engineCallName(each) ?? "");
+            if (called && is(called)) calls = true;
         });
-        return makes;
-    }));
+        return calls;
+    });
+}
+
+export function makesOwnMeshes(state: ReachState): boolean {
+    return (state.ownMeshes ??= callsOperation(
+        state,
+        ({ sceneMesh, result }) => sceneMesh !== undefined || result === "mesh",
+    ));
+}
+
+/** Whether the program makes lights of its own. */
+export function makesOwnLights(state: ReachState): boolean {
+    return (state.ownLights ??= callsOperation(
+        state,
+        ({ lightKind }) => lightKind !== undefined,
+    ));
+}
+
+/** Whether the program loads containers. */
+export function loadsContainers(state: ReachState): boolean {
+    return (state.loadedContainers ??= callsOperation(
+        state,
+        ({ result }) => result === "asset",
+    ));
 }
 
 /**

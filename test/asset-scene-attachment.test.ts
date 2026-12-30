@@ -212,11 +212,15 @@ void add_to_scene(Scene& scene, LightHandle light) { scene.lights.push_back(ligh
 ${["void require_scene_engine(", "AssetRecord& asset_record(", "void add_container_entities("].map((signature) => cppFunction(sceneSource, signature)).join("\n")}
 ${contexts
     .map((context, variant) => {
-        const emitted = cppFunction(
-            new SceneLowerer(context).lowerCore().source,
+        const core = new SceneLowerer(context).lowerCore().source;
+        return [
+            "void attach_container(",
             "void add_to_scene(Scene& scene, AssetHandle asset)",
-        );
-        return emitted.replace("void add_to_scene(", `void attach_${variant}(`);
+        ]
+            .map((signature) => cppFunction(core, signature))
+            .join("\n")
+            .replace("void add_to_scene(", `void attach_${variant}(`)
+            .replaceAll("attach_container(", `attach_container_${variant}(`);
     })
     .join("\n")}
 nlohmann::json snapshot(const Scene& scene) {

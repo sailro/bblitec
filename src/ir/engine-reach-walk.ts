@@ -116,6 +116,7 @@ import {
     walkFilledElementOf,
     wholeWalkElement,
     writesCameraType,
+    mayBeOwnContainer,
 } from "./engine-reach-members.js";
 import {
     engineOptions,
@@ -157,6 +158,7 @@ import {
     ssrSettingField,
     storedThrough,
     THIN_INSTANCE_OPERATIONS,
+    loadsContainers,
 } from "./engine-reach-state.js";
 import { generationUrl, joinedStore, selectedUrls } from "./engine-reach-ui.js";
 import {
@@ -167,6 +169,7 @@ import {
     generationValue,
     type GenerationValue,
     heldValue,
+    isOwnContainer,
     holdsPathValue,
     isDecodedDocument,
     isDocumentPart,
@@ -3264,8 +3267,15 @@ function outOfOrderReach(
     const soleRoot = (asset: CompileAsset | undefined): boolean =>
         asset?.kind === "gltf" &&
         gltfEntitiesSoleRoot(state.gltf, call.node, asset) === true;
-    // A container, or a choice of one and the pin's container literal.
-    const soleRootContainers = (value: IrExpression): boolean => {
+    // A container the program makes, whose entities only the run goes over,
+    // or a loaded one of its root alone, or a choice of them.
+    const wholeContainers = (value: IrExpression): boolean => {
+        if (
+            isOwnContainer(heldValue(value)) ||
+            (!loadsContainers(state) &&
+                mayBeOwnContainer(state, value, boundValue(state, value)))
+        )
+            return true;
         const kinds = unionMembers(value.type).map(engineHandleKind);
         if (
             !kinds.includes("asset") ||
@@ -3274,7 +3284,8 @@ function outOfOrderReach(
             return false;
         const owners = containerOwners(state, value, state.walk.boundValue);
         return (
-            owners.length > 0 && owners.every((each) => soleRoot(each.asset))
+            owners.length > 0 &&
+            owners.every((each) => each.made || soleRoot(each.asset))
         );
     };
     // A lightmap a `scene.meshes` walk's every visit stamps records the
@@ -3354,7 +3365,7 @@ function outOfOrderReach(
             added !== undefined &&
             (addedNode ||
                 (entity?.kind === "asset-entity" && soleRoot(entity.asset)) ||
-                soleRootContainers(added) ||
+                wholeContainers(added) ||
                 (state.facts.realm && addedKinds.includes("asset"))))
     )
         return "whole";

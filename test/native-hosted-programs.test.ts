@@ -719,6 +719,40 @@ test(
     },
 );
 
+/** Runs a program that makes containers over the pin's lowered container operations. */
+function runContainers(program: string): string {
+    const context = new LoweringContext();
+    const core = new SceneLowerer(context).lowerCore().source;
+    const nodes = sceneNodeTraversalSource(context, {
+        transformNodes: false,
+        parenting: false,
+    });
+    const removal = lowerSceneNodeRemoval(context);
+    return runProgram("program-container-check", program, {
+        flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"],
+        files: {
+            "bblite/upstream/camera_math.hpp": "#pragma once\n",
+            "scene_container.hpp": `namespace bbl {
+${[
+    "void require_scene_engine(",
+    "AssetRecord& asset_record(",
+    "void attach_container(",
+    "void add_container_entities(",
+    "void add_to_scene(Scene& scene, AssetHandle asset)",
+    "void run_scene_before_render(",
+    "void on_before_render(",
+]
+    .map((signature) => cppFunction(core, signature))
+    .join("\n")}
+${cppFunction(nodes, "js::Array<MeshHandle> container_meshes(")}
+void remove_scene_graph_node(Scene&, const SceneNodeHandle&) {}
+${cppFunction(removal, "void remove_from_scene(Scene& scene, const SceneNodeHandle& node)")}
+}
+`,
+        },
+    });
+}
+
 const PROGRAM_CONTAINER = `
     import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight,
         createSceneContext, getContainerMeshes, removeFromScene, startEngine,
@@ -765,37 +799,95 @@ const PROGRAM_CONTAINER = `
     void main();
 `;
 
+const HELD_CONTAINERS = `
+    import { addToScene, createBox, createEngine, createSceneContext, getContainerMeshes, loadGltf,
+        onBeforeRender, removeFromScene, startEngine,
+        type AssetContainer, type Mesh, type SceneContext } from "@babylonjs/lite";
+    const made: WeakRef<AssetContainer>[] = [];
+    function check(what: string, value: number, expected: number): void {
+        if (value !== expected) throw new Error(what + ": " + value + " instead of " + expected);
+    }
+    function make(mesh: Mesh): AssetContainer {
+        const container: AssetContainer = { entities: [mesh] };
+        made.push(new WeakRef(container));
+        return container;
+    }
+    function many(scene: SceneContext, mesh: Mesh): void {
+        for (let index = 0; index < 100; index++) {
+            const container = make(mesh);
+            addToScene(scene, container);
+            removeFromScene(scene, container);
+            addToScene(scene, { entities: [mesh] });
+            removeFromScene(scene, { entities: [mesh] });
+        }
+    }
+    function alive(): number {
+        let count = 0;
+        for (const each of made) if (each.deref()) count++;
+        return count;
+    }
+    function entities(container: AssetContainer): number { return container.entities.length; }
+    function groupsOf(container: AssetContainer): number { return container.animationGroups?.length ?? 0; }
+    async function main() {
+        const engine = await createEngine({} as HTMLCanvasElement);
+        const scene = createSceneContext(engine);
+        const box = createBox(engine, 1);
+        const loaded = await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb");
+        const groups = [loaded.animationGroups![0]!];
+        const animated: AssetContainer = { entities: [], animationGroups: groups };
+        addToScene(scene, animated);
+        const held = make(createBox(engine, 2));
+        addToScene(scene, held);
+        many(scene, box);
+        check("entities", animated.entities.length + 2 * entities(loaded), 2);
+        check("groups", 2 * groupsOf(animated) + groupsOf(loaded), 3);
+        let frame = 0;
+        // What nothing keeps is collected after each frame.
+        onBeforeRender(scene, () => {
+            frame++;
+            if (frame <= 2) many(scene, box);
+            if (frame === 3) {
+                check("made", made.length, 301);
+                check("kept", alive(), 1);
+                check("in the scene", scene.meshes.length, 1);
+                check("still its own", getContainerMeshes(held).length, 1);
+                removeFromScene(scene, held);
+                check("removed", scene.meshes.length, 0);
+            }
+            // The scene ticks the array the container holds, until it is removed.
+            if (frame === 4) groups.push(groups[0]!);
+            if (frame === 5) removeFromScene(scene, animated);
+        });
+        await startEngine(engine);
+    }
+    void main();
+`;
+
+test(
+    "the engine keeps no container the program makes",
+    { skip: !tools },
+    () => {
+        const run = runContainers(HELD_CONTAINERS);
+        assert.deepEqual(
+            [...run.matchAll(/ticks (\d+), assets (\d+)/g)].map(
+                ([, ticks, assets]) => [Number(ticks), Number(assets)],
+            ),
+            [
+                [1, 1],
+                [1, 1],
+                [1, 1],
+                [2, 1],
+                [0, 1],
+            ],
+        );
+    },
+);
+
 test(
     "the engine reads a container the program makes as it is each time it is given it",
     { skip: !tools },
     () => {
-        const context = new LoweringContext();
-        const core = new SceneLowerer(context).lowerCore().source;
-        const nodes = sceneNodeTraversalSource(context, {
-            transformNodes: false,
-            parenting: false,
-        });
-        const removal = lowerSceneNodeRemoval(context);
-        const run = runProgram("program-container-check", PROGRAM_CONTAINER, {
-            flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"],
-            files: {
-                "bblite/upstream/camera_math.hpp": "#pragma once\n",
-                "scene_container.hpp": `namespace bbl {
-${[
-    "void require_scene_engine(",
-    "AssetRecord& asset_record(",
-    "void add_container_entities(",
-    "void add_to_scene(Scene& scene, AssetHandle asset)",
-]
-    .map((signature) => cppFunction(core, signature))
-    .join("\n")}
-${cppFunction(nodes, "js::Array<MeshHandle> container_meshes(")}
-void remove_scene_graph_node(Scene&, const SceneNodeHandle&) {}
-${cppFunction(removal, "void remove_from_scene(Scene& scene, const SceneNodeHandle& node)")}
-}
-`,
-            },
-        });
+        const run = runContainers(PROGRAM_CONTAINER);
         // The light is added and removed with the container each time.
         assert.equal(
             run.match(/[+-]light/g)?.join(" "),

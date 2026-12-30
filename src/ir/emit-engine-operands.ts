@@ -56,7 +56,7 @@ import {
     unview,
     engineCanvasRead,
     type OptionLiteral,
-    isContainerLiteral,
+    isOwnContainer,
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { childPush } from "./scene-node-reads.js";
@@ -480,9 +480,7 @@ export function engineOperand(
         return arm(conditional, true);
     }
     // A literal a scene takes as a container: the program's object, made here.
-    const container: Pick<EngineOperand, "asHandle"> = isContainerLiteral(
-        object,
-    )
+    const container: Pick<EngineOperand, "asHandle"> = isOwnContainer(object)
         ? {
               asHandle: () =>
                   this.convertSpelled(

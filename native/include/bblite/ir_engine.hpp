@@ -1167,29 +1167,47 @@ template <typename Event> [[nodiscard]] Value event_composed_path_value(const Ev
     };
 }
 
-#if BBLITE_SCENE_NODE_TRANSFORMS
-namespace detail {
-/** The containers the program made that the engine was given (`unbox_engine<AssetHandle>`). */
-struct ProgramContainers {
-    js::WeakMap<AssetHandle> handles;
-    std::unordered_map<std::uint32_t, Value> objects;
+/**
+ * An AssetContainer the program holds as a value: a loaded one's asset, or an
+ * object of its own (`{ entities, clearColor, camera, animationGroups }`).
+ * The engine reads the object each time it is given one and keeps nothing of
+ * it, as the pin does.
+ */
+class Container {
+public:
+    Container(Value value, const char* kind)
+        : value_(std::move(value)), loaded_(engine_handle_if<AssetHandle>(value_)) {
+        if (!loaded_ && !is_program_object(value_))
+            throw js::NamedError("TypeError", type_of(value_) + " is not " + kind);
+    }
+    [[nodiscard]] const std::optional<AssetHandle>& loaded() const noexcept { return loaded_; }
+    /** The loaded one's asset, for an operation of a loader's. */
+    [[nodiscard]] operator AssetHandle() const {
+        if (!loaded_)
+            throw js::NamedError("TypeError", "a container the program made is not a loaded one");
+        return *loaded_;
+    }
+    [[nodiscard]] js::WeakKey key() const { return weak_key_identity(value_); }
+    [[nodiscard]] Value field(std::string_view name) const {
+        PropertyCache cache;
+        return get(value_, name, cache);
+    }
+
+private:
+    Value value_;
+    std::optional<AssetHandle> loaded_;
 };
 
-[[nodiscard]] inline Value program_container_field(Engine& engine, AssetHandle asset,
-                                                   std::string_view name) {
-    PropertyCache cache;
-    return get(engine_ir_table<ProgramContainers>(engine).objects.at(asset.value), name, cache);
-}
-
-/** The array its object holds, the program's own. */
-[[nodiscard]] inline Value program_container_entities(Engine& engine, AssetHandle asset) {
-    return program_container_field(engine, asset, "entities");
-}
+#if BBLITE_SCENE_NODE_TRANSFORMS
+namespace detail {
+/** The hook each container the program made last gave a scene: the pin's `_beforeRenderHook`, on the container. */
+struct ContainerHooks {
+    js::WeakMap<js::Callback<void(double)>> of;
+};
 
 /** Has `visit` take each entity it holds now: a light, or a scene node. */
-template <typename Visit>
-void each_program_entity(Engine& engine, AssetHandle asset, const Visit& visit) {
-    const Array<Value> entities = array_of(program_container_entities(engine, asset));
+template <typename Visit> void each_entity(const Container& container, const Visit& visit) {
+    const Array<Value> entities = array_of(container.field("entities"));
     for (std::size_t index = 0; index < entities.size(); ++index) {
         const auto node = unbox_engine<SceneNodeHandle>(entities[index], "a scene entity");
         if (const auto* light = std::get_if<LightHandle>(&node))
@@ -1199,123 +1217,50 @@ void each_program_entity(Engine& engine, AssetHandle asset, const Visit& visit) 
     }
 }
 
-inline void read_program_container(Engine& engine, AssetHandle asset) {
-    AssetRecord& record = engine.assets.at(asset.value);
-    const Value clear_color = program_container_field(engine, asset, "clearColor");
+/** Gives a record the clear colour, the camera and the animation groups the program's object holds now. */
+inline void read_container(Engine& engine, const Container& container, AssetRecord& record) {
+    const Value clear_color = container.field("clearColor");
     record.has_clear_color = truthy(clear_color);
     if (record.has_clear_color)
         record.clear_color = color4_of(clear_color);
-    const Value camera = program_container_field(engine, asset, "camera");
+    const Value camera = container.field("camera");
     record.has_camera = truthy(camera);
-    record.camera =
-        record.has_camera ? unbox_engine<CameraHandle>(camera, "a camera") : CameraHandle{};
-    record.animation_groups.clear();
-    const Value groups = program_container_field(engine, asset, "animationGroups");
+    if (record.has_camera)
+        record.camera = unbox_engine<CameraHandle>(camera, "a camera");
+    const Value groups = container.field("animationGroups");
     if (is_nullish(groups))
         return;
     for (const Value& group : array_of(groups))
         record.animation_groups.push_back(
             unbox_engine<AnimationGroupHandle>(group, "an animation group"));
-    record.animation_tick = [&engine, groups = record.animation_groups](double delta_ms) {
-        for (const AnimationGroupHandle group : groups) {
-            const AnimationGroupRecord& clip = handle_at(engine.animation_groups, group);
+    // The pin's hook goes over the array the container held, as it is each frame.
+    record.animation_tick = [&engine, groups](double delta_ms) {
+        for (const Value& group : array_of(groups)) {
+            const AnimationGroupRecord& clip =
+                handle_at(engine.animation_groups,
+                          unbox_engine<AnimationGroupHandle>(group, "an animation group"));
             const auto& tick = engine.assets.at(clip.asset).animation_tick_group;
             if (tick)
                 tick(clip.clip, delta_ms, true);
         }
     };
 }
-
-/** scene-remove.ts `removeFromScene`'s container arm, over the program's object. */
-inline void remove_program_container(Scene& scene, AssetHandle asset) {
-    Engine& engine = *scene.engine;
-    each_program_entity(engine, asset,
-                        [&](const auto& entity) { bbl::remove_from_scene(scene, entity); });
-    read_program_container(engine, asset);
-    AssetRecord& record = engine.assets.at(asset.value);
-    if (record.has_camera && scene.camera == record.camera)
-        scene.camera = {};
-    for (const AnimationGroupHandle group : record.animation_groups) {
-        const auto found = std::ranges::find(scene.animation_groups, group);
-        if (found != scene.animation_groups.end())
-            scene.animation_groups.erase(found);
-    }
-    if (!record.before_render_hook)
-        return;
-    const auto hook =
-        std::ranges::find_if(scene.before_render, [&](const js::Callback<void(double)>& each) {
-            return each.identity() == record.before_render_hook.identity();
-        });
-    if (hook != scene.before_render.end())
-        scene.before_render.erase(hook, std::next(hook));
-    record.before_render_hook = {};
-}
-
-inline constexpr ProgramContainer program_container{
-    &read_program_container,
-    [](Scene& scene, AssetHandle asset) {
-        each_program_entity(*scene.engine, asset,
-                            [&](const auto& entity) { bbl::add_to_scene(scene, entity); });
-    },
-    &remove_program_container,
-};
 } // namespace detail
 #endif
 
-/**
- * An AssetContainer value as the engine's asset: the one it boxes, or, for
- * one the program built as an object of its own (`{ entities, clearColor,
- * camera, animationGroups }`), an asset made once per object that reads it
- * each time the engine does.
- */
-template <>
-[[nodiscard]] inline AssetHandle unbox_engine<AssetHandle>(const Value& value, const char* kind) {
-    if (const auto handle = engine_handle_if<AssetHandle>(value))
-        return *handle;
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    if (Engine* engine = detail::reads_engine().try_get(); engine && is_program_object(value)) {
-        auto& made = engine_ir_table<detail::ProgramContainers>(*engine);
-        const js::WeakKey key = weak_key_identity(value);
-        if (const auto found = made.handles.get(key))
-            return *found;
-        const AssetHandle handle{static_cast<std::uint32_t>(engine->assets.size())};
-        engine->assets.emplace_back().program = &detail::program_container;
-        made.handles.set(key, handle);
-        made.objects.emplace(handle.value, value);
-        return handle;
-    }
-#endif
-    throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
-}
-
-/** `getContainerMeshes(container)`: a loaded container's meshes, or those under the entities of one the program made. */
+/** `getContainerMeshes(container)` of a loaded container: its asset's. */
 [[nodiscard]] inline js::Array<MeshHandle> asset_container_meshes(Engine& engine,
                                                                   AssetHandle asset) {
-    const AssetRecord& record = engine.assets.at(asset.value);
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    if (record.program) {
-        js::Array<SceneNodeHandle> entities;
-        detail::each_program_entity(engine, asset, [&](const auto& entity) {
-            entities.push_back(SceneNodeHandle{entity});
-        });
-        return container_meshes(engine, entities);
-    }
-#endif
-    return js::array_from_iterable<MeshHandle>(record.meshes);
+    return js::array_from_iterable<MeshHandle>(engine.assets.at(asset.value).meshes);
 }
 
 /**
- * A container's `entities`, as the program's array: the one the program made
- * it with, or a loaded one's synthetic root, then each punctual light the
- * loader appended, in node order (load-gltf.ts,
- * gltf-feature-lights-punctual.ts).
+ * A loaded container's `entities`, as the program's array: its synthetic
+ * root, then each punctual light the loader appended, in node order
+ * (load-gltf.ts, gltf-feature-lights-punctual.ts).
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
     const AssetRecord& record = engine.assets.at(asset.value);
-#if BBLITE_SCENE_NODE_TRANSFORMS
-    if (record.program)
-        return detail::program_container_entities(engine, asset);
-#endif
     Array<Value> entities{};
     if (record.has_synthetic_root) {
         entities.push_back(box_engine(asset));
@@ -1340,6 +1285,24 @@ template <>
         entities.push_back(box_engine(light));
     return Value(std::move(entities));
 }
+
+#if BBLITE_SCENE_NODE_TRANSFORMS
+/** `getContainerMeshes(container)`, one the program made walked from its entities. */
+[[nodiscard]] inline js::Array<MeshHandle> asset_container_meshes(Engine& engine,
+                                                                  const Container& container) {
+    if (container.loaded())
+        return asset_container_meshes(engine, *container.loaded());
+    js::Array<SceneNodeHandle> entities;
+    detail::each_entity(container,
+                        [&](const auto& entity) { entities.push_back(SceneNodeHandle{entity}); });
+    return container_meshes(engine, entities);
+}
+
+[[nodiscard]] inline Value asset_entities(Engine& engine, const Container& container) {
+    return container.loaded() ? asset_entities(engine, *container.loaded())
+                              : container.field("entities");
+}
+#endif
 
 /**
  * A bake's `clips`: the pin's plain object of its clips by name, each
@@ -1705,6 +1668,55 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
 } // namespace bbl::ir
 
 namespace bbl {
+
+#if BBLITE_SCENE_NODE_TRANSFORMS
+/** scene-core.ts `addToScene`'s container arm, over a container the program holds. */
+inline void add_to_scene(Scene& scene, const ir::Container& container) {
+    if (container.loaded()) {
+        add_to_scene(scene, *container.loaded());
+        return;
+    }
+    AssetRecord record;
+    attach_container(scene, record, [&] {
+        ir::detail::each_entity(container,
+                                [&](const auto& entity) { add_to_scene(scene, entity); });
+        ir::detail::read_container(*scene.engine, container, record);
+    });
+    if (record.before_render_hook)
+        engine_ir_table<ir::detail::ContainerHooks>(*scene.engine)
+            .of.set(container.key(), record.before_render_hook);
+}
+
+/** scene-remove.ts `removeFromScene`'s container arm, over a container the program holds. */
+inline void remove_from_scene(Scene& scene, const ir::Container& container) {
+    if (container.loaded()) {
+        remove_from_scene(scene, SceneNodeHandle{*container.loaded()});
+        return;
+    }
+    ir::detail::each_entity(container,
+                            [&](const auto& entity) { remove_from_scene(scene, entity); });
+    AssetRecord record;
+    ir::detail::read_container(*scene.engine, container, record);
+    if (record.has_camera && scene.camera == record.camera)
+        scene.camera = {};
+    for (const AnimationGroupHandle group : record.animation_groups) {
+        const auto found = std::ranges::find(scene.animation_groups, group);
+        if (found != scene.animation_groups.end())
+            scene.animation_groups.erase(found);
+    }
+    auto& hooks = engine_ir_table<ir::detail::ContainerHooks>(*scene.engine).of;
+    const auto hook = hooks.get_owned(container.key());
+    if (!hook)
+        return;
+    const auto found =
+        std::ranges::find_if(scene.before_render, [&](const js::Callback<void(double)>& each) {
+            return each.identity() == hook.identity();
+        });
+    if (found != scene.before_render.end())
+        scene.before_render.erase(found, std::next(found));
+    hooks.erase(container.key());
+}
+#endif
 
 inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::Value& v) {
     if (ir::is_nullish(v)) {
