@@ -3465,11 +3465,61 @@ export function analyzeNativeAllocations(
             arraySiteElementType(checker, each);
         return element ? absentOf(element) : "none";
     };
+    const givenByRoot = new Map<
+        ElementSite,
+        {
+            readonly sites: readonly ElementSite[];
+            readonly held: readonly Allocation[];
+            readonly stores: readonly IrExpression[];
+            /** Each value a store may give. */
+            readonly parts: readonly IrExpression[];
+        }
+    >();
+    /** The containers of a group that say what its elements are, and what those are given. */
+    const elementsGiven = (root: ElementSite) =>
+        memo(givenByRoot, root, () => {
+            const every = members(root).filter(isElementSite);
+            // An empty literal nothing is stored in, whose type names no
+            // element, holds what the others do.
+            const typed = every.filter(
+                (each) =>
+                    !isArraySite(each) ||
+                    each.element.values.length > 0 ||
+                    each.element.primitive ||
+                    (placeStores.get(each.element)?.length ?? 0) > 0 ||
+                    ((arraySiteElementType(checker, each)?.flags ?? 0) &
+                        ts.TypeFlags.Never) ===
+                        0,
+            );
+            const sites = typed.length > 0 ? typed : every;
+            const stores = sites.flatMap(
+                (each) => placeStores.get(each.element) ?? [],
+            );
+            return {
+                sites,
+                held: sites.flatMap((each) => each.element.values),
+                stores,
+                parts: stores.flatMap(parts),
+            };
+        });
     /** Why a container's elements are of no one native kind, as last found. */
     const noElementKind = new Map<ElementSite, () => string>();
+    const elementKinds = new Map<ElementSite, NativeElement | null>();
+    /** What `elementKind` reads of the analysis, which only grows, when `elementKinds` were found. */
+    let elementKindsOf = -1;
+    /** `kindOfElements`, once for each group until what it reads changes. */
+    const elementKind = (root: ElementSite): NativeElement | undefined => {
+        const size = escaped.size + opaque.all.size + converted.size;
+        if (size !== elementKindsOf) elementKinds.clear();
+        elementKindsOf = size;
+        return (
+            memo(elementKinds, root, () => kindOfElements(root) ?? null) ??
+            undefined
+        );
+    };
     // An element container's elements are all one primitive (or handle for sets),
     // or all one native group, which its element type names too.
-    const elementKind = (
+    const kindOfElements = (
         root: ElementSite,
         visiting = new Set<ElementSite>(),
     ): NativeElement | undefined => {
@@ -3483,27 +3533,15 @@ export function analyzeNativeAllocations(
             );
             return undefined;
         };
-        const every = members(root).filter(isElementSite);
-        // An empty literal nothing is stored in, whose type names no
-        // element, holds what the others do.
-        const typed = every.filter(
-            (each) =>
-                !isArraySite(each) ||
-                each.element.values.length > 0 ||
-                each.element.primitive ||
-                (placeStores.get(each.element)?.length ?? 0) > 0 ||
-                ((arraySiteElementType(checker, each)?.flags ?? 0) &
-                    ts.TypeFlags.Never) ===
-                    0,
-        );
-        const sitesOf = typed.length > 0 ? typed : every;
+        const {
+            sites: sitesOf,
+            held,
+            stores,
+            parts: storedParts,
+        } = elementsGiven(root);
         const boxed = sitesOf.find((each) => holdsBoxes(each.element));
         if (boxed)
             return none(`boxed elements, ${opaque.all.get(boxed.element)!}`);
-        const held = sitesOf.flatMap((each) => each.element.values);
-        const stores = sitesOf.flatMap(
-            (each) => placeStores.get(each.element) ?? [],
-        );
         const spreadElems: NativeElement[] = [];
         const absences = new Set<Absent>(
             sitesOf.flatMap((each) => [
@@ -3556,7 +3594,7 @@ export function analyzeNativeAllocations(
             }
             const native = from && !escaped.has(from) && isElementSite(from);
             const given = native
-                ? elementKind(from, visiting)
+                ? kindOfElements(from, visiting)
                 : spreadPrimitive(value);
             if (given) spreadElems.push(given);
             // The objects a dynamic container the analysis follows gives are
@@ -3634,7 +3672,7 @@ export function analyzeNativeAllocations(
                             unspelled = ["never stored"];
                     }
             }
-            for (const part of stores.flatMap(parts)) {
+            for (const part of storedParts) {
                 if (objects && holds(part).length > 0) {
                     // Held dynamically, it may be any value its type
                     // does not name.
