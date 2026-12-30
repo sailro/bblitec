@@ -1270,11 +1270,16 @@ export function isGlobalObject(expression: IrExpression): boolean {
  * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
  */
 export function engineCallName(expression: IrExpression): string | undefined {
-    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
-        return undefined;
-    const [module, name] = expression.callee.name.split("#");
+    return expression.kind === "call" && expression.callee.kind === "intrinsic"
+        ? engineOperationName(expression.callee.name)
+        : undefined;
+}
+
+/** The engine operation a library function's qualified name names. */
+export function engineOperationName(qualified: string): string | undefined {
+    const [module, name] = qualified.split("#");
     return module === babylonPackages[0] ||
-        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        PINNED_SUBPATH_OPERATIONS.has(qualified)
         ? name
         : undefined;
 }

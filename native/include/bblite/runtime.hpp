@@ -12108,6 +12108,8 @@ void add_to_scene(Scene& scene, LightHandle light);
 void add_to_scene(Scene& scene, AssetHandle asset);
 void add_to_scene(Scene& scene, const SceneNodeHandle& node);
 void add_asset_entities(Scene& scene, AssetHandle asset);
+/** What adding a container does with its record, once `add_entities` added its entities. */
+void attach_container(Scene& scene, AssetRecord& record, const std::function<void()>& add_entities);
 AssetHandle clone_asset_root(Engine& engine, AssetHandle asset);
 MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh);
 SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node);

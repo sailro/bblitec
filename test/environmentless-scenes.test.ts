@@ -197,6 +197,17 @@ test("composes without an environment the materials and the lights of the scene 
     assert.ok(pipelines > empty.pipelines);
 });
 
+test("composes both ways where a container the program makes brings a scene without an environment its nodes", async () => {
+    const { without, clusteredWithout } = await composed(
+        twoScenes(
+            "addToScene(plain, { entities: [createHemisphericLight([0, 1, 0], 1), ball] });",
+        ),
+        "two-scenes-container.ts",
+    );
+    assert.deepEqual(without, [0, 1]);
+    assert.equal(clusteredWithout, false);
+});
+
 /** What generation records of the scenes without an environment. */
 const without = (source: string, fileName: string) =>
     compileIrSource(source, { fileName }).manifest.environmentlessScenes;

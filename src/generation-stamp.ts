@@ -311,7 +311,6 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
               ])}`,
               `CHROME_PATH=${process.env.CHROME_PATH ?? ""}`,
               `BBLITE_BAKE_CACHE=${process.env.BBLITE_BAKE_CACHE ?? ""}`,
-              `BBLITE_LITERAL_VISITS=${process.env.BBLITE_LITERAL_VISITS ?? ""}`,
               `browser ${browserIdentity() ?? "missing"}`,
           ])
         : undefined;

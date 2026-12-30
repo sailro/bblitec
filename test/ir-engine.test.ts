@@ -6507,10 +6507,7 @@ test("reads a loaded container's meshes through getContainerMeshes as its asset'
                 ),
         },
     );
-    assert.match(
-        cpp,
-        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.meshes\)/,
-    );
+    assert.match(cpp, /bbl::ir::asset_container_meshes\(\w+, \w+_kitchen\)/);
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
 });
 
@@ -9302,7 +9299,7 @@ test("places a container the run chooses, a clone's or a loaded one, in a loop o
                 nodes: [{ name, children: [1] }, { name: "child" }],
             }),
         );
-    const { cpp } = compileIrSource(
+    const { cpp, manifest } = compileIrSource(
         `import { addToScene, cloneTransformNode, createArcRotateCamera, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createSceneContext, getContainerMeshes, loadGltf, registerScene, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
 import type { AssetContainer, EngineContext, Mesh, SceneContext, TransformNode } from "babylon-lite";
 interface PlacementAsset { readonly container: AssetContainer; readonly root: TransformNode; placed: boolean }
@@ -9361,11 +9358,16 @@ main().catch(console.error);
     // A clone's container where the asset was placed, else the loaded one.
     assert.match(
         cpp,
-        /\? bbl::cloned_asset_container\(bbl::clone_scene_node\(/,
+        /f2_placed\) return bbl::ir::box_native\([^;]*bbl::clone_scene_node\([^;]*; return [^;]*f0_container/,
     );
-    assert.match(cpp, /bbl::add_to_scene\(\w+, \w+_container\)/);
+    assert.match(
+        cpp,
+        /bbl::add_to_scene\(\w+, bbl::ir::Container\(\w+_container, /,
+    );
     assert.match(cpp, /\.receives_shadows = true;/);
     assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+    // A clone is no light: the scene's own stays the only one.
+    assert.equal(manifest.dynamicSceneLights, false);
 });
 
 test("unrolls a map over a literal list into per-element loads of an async helper, each URL a module-relative helper's, an element read handing out a record no store writes", (t) => {
@@ -22211,6 +22213,268 @@ ${body}`,
             /->f0_entities/,
             container,
         );
+});
+
+/** A program over two boxes and `body`, which may make and load containers. */
+const containerProgram = (helpers: string, body: string) =>
+    compileIrSource(
+        `${helpers}
+${engineProgram(
+    `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 2);
+    ${body}`,
+    {
+        imports: [
+            "addToScene",
+            "createArcRotateCamera",
+            "createBox",
+            "createHemisphericLight",
+            "createPbrMaterial",
+            "createPointLight",
+            "getContainerMeshes",
+            "loadGltf",
+            "onBeforeRender",
+            "removeFromScene",
+            "type AssetContainer",
+            "type Mesh",
+            "type PointLight",
+            "type SceneContext",
+        ],
+    },
+)}`,
+        { fileName: "program-container.ts" },
+    );
+
+test("a container the program makes is taken where an AssetContainer is", () => {
+    const hide =
+        "function hide(container: AssetContainer): void { for (const mesh of getContainerMeshes(container)) mesh.visible = false; }";
+    const own =
+        "const own: AssetContainer = { entities: [first] }; own.entities.push(second);";
+    // An engine operation is given the object itself.
+    const taken = /bbl::ir::Container\(bbl::ir::box_native\(/;
+    for (const [helpers, body, spelled] of [
+        [hide, "hide({ entities: [first, second] });", taken],
+        [hide, `${own} hide(own);`, taken],
+        [
+            "function count(container: AssetContainer): number { return container.entities.length; }",
+            "console.log(count({ entities: [first, second] }));",
+            /->f0_entities/,
+        ],
+        [
+            "function add(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); }",
+            "add(scene, { entities: [first, second] });",
+            taken,
+        ],
+        [
+            "function remove(scene: SceneContext, container: AssetContainer): void { removeFromScene(scene, container); }",
+            `${own} addToScene(scene, own); remove(scene, own); removeFromScene(scene, own);`,
+            /remove_from_scene\([^;]*bbl::ir::Container\(/,
+        ],
+        ["", "addToScene(scene, { entities: [first, second] });", taken],
+        ["", `${own} addToScene(scene, own);`, taken],
+        [
+            "",
+            "const own = { entities: [first] }; own.entities.push(second); addToScene(scene, own);",
+            taken,
+        ],
+        [
+            hide,
+            "hide({ entities: [first, second] }); hide(await loadGltf(engine, 'https://playground.babylonjs.com/scenes/BoomBox.glb'));",
+            /asset_container_meshes/,
+        ],
+        [
+            `interface Held { container: AssetContainer }
+function hide(held: Held): void { for (const mesh of getContainerMeshes(held.container)) mesh.visible = false; }`,
+            "hide({ container: { entities: [first, second] } });",
+            taken,
+        ],
+        [
+            "function make(a: Mesh): AssetContainer { return { entities: [a], animationGroups: [] }; }",
+            "for (const mesh of getContainerMeshes(make(first))) mesh.visible = false;",
+            /container_meshes/,
+        ],
+        [
+            "class Own { constructor(readonly entities: Mesh[]) {} }",
+            "const own: AssetContainer = new Own([first]); addToScene(scene, own);",
+            taken,
+        ],
+        // Its properties are the object's, whatever type names it.
+        [
+            "",
+            `${own} for (const entity of own.entities) console.log(entity.name); console.log(own.animationGroups?.length ?? 0);`,
+            /l\d+_own[^;]*->f0_entities/,
+        ],
+    ] as const)
+        assert.match(containerProgram(helpers, body).cpp, spelled, body);
+});
+
+test("a place that may hold a container the program makes holds its object", () => {
+    const load =
+        "const loaded = await loadGltf(engine, 'https://playground.babylonjs.com/scenes/BoomBox.glb');";
+    const hide =
+        "for (const mesh of getContainerMeshes(container)) mesh.visible = false;";
+    for (const [helpers, body] of [
+        [
+            "function pick(own: AssetContainer, other: AssetContainer): AssetContainer { return Math.random() > 0.5 ? own : other; }",
+            `${load} const container = pick({ entities: [first] }, loaded); ${hide}`,
+        ],
+        [
+            "const kept: AssetContainer[] = [];",
+            `${load} kept.push({ entities: [first] }); kept.push(loaded); for (const container of kept) ${hide}`,
+        ],
+        [
+            "const kept: WeakRef<AssetContainer>[] = [];",
+            `kept.push(new WeakRef<AssetContainer>({ entities: [first] })); const container = kept[0]!.deref(); if (container) ${hide}`,
+        ],
+    ] as const) {
+        const { cpp } = containerProgram(helpers, body);
+        assert.match(cpp, /asset_container_meshes\([^;]*bbl::ir::Container\(/);
+        assert.doesNotMatch(cpp, /unbox\w*<bbl::AssetHandle>/);
+    }
+});
+
+test("a container the program makes gives a scene lights the run knows where it may hold one", () => {
+    for (const [held, own, dynamic] of [
+        ["Mesh", "{ entities: [first] }", false],
+        ["Mesh | PointLight", "{ entities: [first, lamp] }", true],
+        ["Mesh | PointLight", "{ entities: listed }", true],
+        [
+            "Mesh | PointLight",
+            "{ entities: [first] as (Mesh | PointLight)[] }",
+            true,
+        ],
+    ] as const)
+        assert.equal(
+            containerProgram(
+                "function put(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); }",
+                `const lamp = createPointLight([0, 1, 0], 1); addToScene(scene, lamp);
+    const listed: (${held})[] = [first];
+    canvas.addEventListener("click", () => { const own = ${own}; ${dynamic ? "own.entities.push(lamp); " : ""}put(scene, own); });
+    console.log(listed.length);`,
+            ).manifest.dynamicSceneLights,
+            dynamic,
+            own,
+        );
+});
+
+test("a color several materials take keeps its channels beside a glTF whose animations write the materials it loads", () => {
+    const color = "[number, number, number, number]";
+    const compiled = (body: string): string =>
+        containerProgram(
+            "",
+            `addToScene(scene, await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb"));
+    const black = performance.now() > 1;
+    ${body}`,
+        ).cpp;
+    const both =
+        "first.material = createPbrMaterial({ baseColorFactor: color }); second.material = createPbrMaterial({ baseColorFactor: color, metallicFactor: 0 });";
+    assert.equal(
+        compiled(
+            `const color: ${color} = [0.125, 0.25, 0.5, 1]; ${both}`,
+        ).split("bbl::Color4{0.125f, 0.25f, 0.5f, 1.0f}").length - 1,
+        2,
+    );
+    assert.match(
+        compiled(
+            `const color: ${color} = black ? [0.125, 0.25, 0.5, 1] : [1, 1, 1, 1]; ${both}`,
+        ),
+        /static_cast<float>\(pbr_props_1_baseColorFactor_3\)/,
+    );
+    // A store of the program to the color itself is not the engine's.
+    assert.throws(
+        () =>
+            compiled(
+                `const color: ${color} = [0.125, 0.25, 0.5, 1]; const other = [color]; other[0]![0] = black ? 1 : 0; ${both}`,
+            ),
+        /baseColorFactor is an array literal of four channels here/,
+    );
+});
+
+test("a container the program makes joins and leaves a scene wherever the run does it", () => {
+    const put =
+        "function put(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); removeFromScene(scene, container); }";
+    for (const [helpers, body] of [
+        [
+            "",
+            "for (let index = 0; index < 9; index++) addToScene(scene, { entities: [first] });",
+        ],
+        [
+            put,
+            "canvas.addEventListener('click', () => put(scene, { entities: [first] }));",
+        ],
+        [
+            "",
+            "onBeforeRender(scene, () => { const own = { entities: [first] }; addToScene(scene, own); removeFromScene(scene, own); });",
+        ],
+        [
+            "let last: AssetContainer | undefined;",
+            "last = { entities: [first] }; addToScene(scene, last); canvas.addEventListener('click', () => { if (last) removeFromScene(scene, last); last = undefined; });",
+        ],
+        // Beside a loaded one, by what a function of the program returns.
+        [
+            "function make(mesh: Mesh): AssetContainer { return { entities: [mesh] }; }",
+            `addToScene(scene, await loadGltf(engine, 'https://playground.babylonjs.com/scenes/BoomBox.glb'));
+             canvas.addEventListener('click', () => { const own = make(first); addToScene(scene, own); });`,
+        ],
+    ] as const)
+        assert.match(
+            containerProgram(helpers, body).cpp,
+            /_scene\([^;]*bbl::ir::Container\(/,
+            body,
+        );
+});
+
+test("the lights of a container the program makes join its scene's", () => {
+    const light = "const light = createHemisphericLight([0, 1, 0]);";
+    const point = "const point = createPointLight([0, 1, 0]);";
+    const lights = (helpers: string, body: string) => {
+        const { sceneLightKinds, dynamicSceneLights } = containerProgram(
+            helpers,
+            body,
+        ).manifest;
+        return [sceneLightKinds, dynamicSceneLights];
+    };
+    // Those run order knows, in their order.
+    assert.deepEqual(
+        lights(
+            "",
+            `${light} ${point} addToScene(scene, { entities: [first, light, point] });`,
+        ),
+        [["hemispheric", "point"], false],
+    );
+    assert.deepEqual(
+        lights(
+            "",
+            `${light} ${point} const own: AssetContainer = { entities: [light, first] };
+             addToScene(scene, point); addToScene(scene, own); removeFromScene(scene, own);`,
+        ),
+        [["point"], false],
+    );
+    // Those only the run knows.
+    for (const [helpers, body] of [
+        [
+            "",
+            `${light} const own: AssetContainer = { entities: [first] }; own.entities.push(light); addToScene(scene, own);`,
+        ],
+        [
+            "",
+            `${light} canvas.addEventListener('click', () => addToScene(scene, { entities: [light] }));`,
+        ],
+        [
+            "function put(scene: SceneContext, container: AssetContainer): void { addToScene(scene, container); }",
+            `${light} for (const entity of [first, light]) put(scene, { entities: [entity] });`,
+        ],
+    ] as const)
+        assert.equal(lights(helpers, body)[1], true, body);
+    // A program without lights composes none.
+    assert.deepEqual(
+        lights(
+            "",
+            "canvas.addEventListener('click', () => addToScene(scene, { entities: [first] }));",
+        ),
+        [[], false],
+    );
 });
 
 test("a program's own thin-instance upload is ordinary code: the pool's fields and the device queue's writeBuffer", () => {
