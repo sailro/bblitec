@@ -1417,7 +1417,9 @@ class Frontend {
             this.fail(name, "a declaration the checker binds no symbol to");
         const known = this.locals.get(key);
         if (known) return known;
-        const type = this.checker.getTypeAtLocation(name);
+        const own = this.checker.getTypeAtLocation(name);
+        const inferred = this.unforeseen.inferred(key);
+        const type = inferred ? this.withUnforeseen(own, inferred) : own;
         return this.newLocal(
             name.text,
             declaration,
@@ -3416,7 +3418,12 @@ class Frontend {
         const type = this.checker.getTypeAtLocation(node);
         if (!ts.isExpression(node)) return type;
         const unforeseen = this.unforeseen.of(node);
-        if (!unforeseen || !this.takes(node, unforeseen)) return type;
+        return unforeseen && this.takes(node, unforeseen)
+            ? this.withUnforeseen(type, unforeseen)
+            : type;
+    }
+
+    private withUnforeseen(type: ts.Type, unforeseen: Unforeseen): ts.Type {
         return (
             unforeseen.declared ??
             this.checker.getNullableType(

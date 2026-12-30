@@ -16,6 +16,7 @@ import {
     untyped,
 } from "../compiler/type-facts.js";
 import { memo } from "./memo.js";
+import { Reentry } from "./reentry.js";
 
 /** What the checker's type of an expression leaves out, which its value may be. */
 export interface Unforeseen {
@@ -48,6 +49,7 @@ const absentIn = (type: ts.Type): Unforeseen =>
 export class UnforeseenValues {
     private readonly writes = new Map<ts.Symbol, readonly WriteSite[]>();
     private readonly known = new Map<ts.Expression, Unforeseen>();
+    private readonly reentry: Reentry;
     /** The expressions being answered: one asked again adds nothing to its own answer. */
     private readonly asked = new Set<ts.Expression>();
 
@@ -56,13 +58,24 @@ export class UnforeseenValues {
         private readonly checker: ts.TypeChecker,
         /** Whether a read may find its variable unset, which its type leaves out. */
         private readonly unset: (read: ts.Identifier) => boolean,
-    ) {}
+    ) {
+        this.reentry = new Reentry(program, checker);
+    }
 
     /** What `node` may give and its type leaves out; undefined for nothing. */
     of(node: ts.Expression): Unforeseen | undefined {
         const found = this.unforeseen(node);
         return found.null || found.undefined || found.declared
             ? found
+            : undefined;
+    }
+
+    /** What the variable `declaration` declares holds and its type, its first value's, leaves out; undefined for nothing or a type of its own. */
+    inferred(declaration: ts.Declaration): Unforeseen | undefined {
+        return ts.isVariableDeclaration(declaration) &&
+            !declaration.type &&
+            declaration.initializer
+            ? this.of(declaration.initializer)
             : undefined;
     }
 
@@ -119,6 +132,8 @@ export class UnforeseenValues {
             )
         )
             return NONE;
+        const inferred = this.inferred(declaration);
+        if (inferred) return inferred;
         if (this.unset(node)) return { null: false, undefined: true };
         const declared = this.checker.getTypeOfSymbol(symbol);
         if (untyped(declared)) return NONE;
@@ -135,8 +150,23 @@ export class UnforeseenValues {
             ts.isVariableDeclaration(declaration) && declaration.initializer
                 ? this.unforeseen(skipParentheses(declaration.initializer))
                 : NONE;
-        for (const write of this.writesOf(symbol))
-            stored = both(stored, this.stores(write, declaration, node, type));
+        const writes = this.writesOf(symbol);
+        const reader = functionAround(node);
+        // Another run of the reader itself writes the variable too, one declared around it.
+        const again =
+            !isDeclaredInside(declaration, reader) &&
+            writes.some((write) => functionAround(write.node) === reader) &&
+            this.reentry.before(
+                node,
+                reader,
+                symbol,
+                this.narrowings(symbol, reader, left, kinds ? type : undefined),
+            );
+        for (const write of writes)
+            stored = both(
+                stored,
+                this.stores(write, declaration, node, type, again),
+            );
         return {
             null: left.null && stored.null,
             undefined: left.undefined && stored.undefined,
@@ -188,10 +218,16 @@ export class UnforeseenValues {
         variable: ts.Declaration,
         read: ts.Identifier,
         type: ts.Type,
+        again: boolean,
     ): Unforeseen {
         const { stored } = write;
         const hidden = stored ? this.unforeseen(stored) : NONE;
-        if (!this.runsMeanwhile(functionAround(write.node), variable, read))
+        const writer = functionAround(write.node);
+        if (
+            writer === functionAround(read)
+                ? !again
+                : !this.runsMeanwhile(writer, variable, read)
+        )
             return hidden;
         const given = this.checker.getTypeAtLocation(stored ?? write.target);
         return both(hidden, {
@@ -200,14 +236,38 @@ export class UnforeseenValues {
         });
     }
 
-    /** Whether `writer` may run between two statements of the function that reads `read`. */
+    /**
+     * The references of the variable `symbol` in the function `reader` that
+     * find it, or write it, with every value a read's type leaves out: the
+     * null and undefined of `left`, and the other kinds than `type`'s.
+     */
+    private narrowings(
+        symbol: ts.Symbol,
+        reader: ts.Node,
+        left: Unforeseen,
+        type: ts.Type | undefined,
+    ): readonly ts.Expression[] {
+        return bindingReferences(this.program, this.checker, symbol).filter(
+            (reference) => {
+                if (functionAround(reference) !== reader) return false;
+                const found = this.checker.getTypeAtLocation(reference);
+                const absent = absentIn(found);
+                return (
+                    (absent.null || !left.null) &&
+                    (absent.undefined || !left.undefined) &&
+                    (!type || this.kindsLeft(found, type))
+                );
+            },
+        );
+    }
+
+    /** Whether another function, `writer`, may run between two statements of the one that reads `read`. */
     private runsMeanwhile(
         writer: ts.Node,
         variable: ts.Declaration,
         read: ts.Identifier,
     ): boolean {
         const reader = functionAround(read);
-        if (writer === reader) return false;
         // The function a closure is in waits for it to return, unless the closure waits itself.
         return !(
             isDeclaredInside(reader, writer) &&
