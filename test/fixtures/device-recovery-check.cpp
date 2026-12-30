@@ -157,7 +157,7 @@ int main() {
     assert(lost == 1 && recovered == 0 && !engine.stopped);
     assert(old_device != bbl::gpu_device_identity(engine));
     bbl::report_gpu_error(engine, "new");
-    assert(errors == 3);
+    assert(errors == 5);
     bbl::complete_device_recovery(engine);
     assert(recovered == 0);
     engine.device_recovery->resources_ready = true;

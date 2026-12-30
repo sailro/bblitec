@@ -36,5 +36,5 @@ const chain = [5, 4, 3, 2, 1].copyWithin(0, 3).sort().map((x) => x * 2); console
 const big = Array.from({ length: 10 }, (_, i) => i); big.copyWithin(2, 0, 6); console.log(big.join()); big.copyWithin(0, 2, 8); console.log(big.join());
 const len = [1, 2, 3, 4]; len.copyWithin(0, ((): number => { len.length = 3; return 1; })()); console.log(len.join(), len.length);
 console.log(Object.prototype.hasOwnProperty.call(a, 0));
-const loose: any = { [sym]: 1 }; console.log(loose.toString(), loose.hasOwnProperty("x"), loose.valueOf() === loose);
+const loose = JSON.parse("{}"); loose[sym] = 1; console.log(loose.toString(), loose.hasOwnProperty("x"), loose.valueOf() === loose);
 t(() => { try { return loose.missing(); } catch (e) { return e instanceof TypeError; } });
