@@ -93,7 +93,7 @@ export const PRIMITIVE_KINDS: readonly ValueKind[] = [
 ];
 
 /** The kinds of value no callee shares: each copies into it. */
-const SCALAR_KINDS: readonly ValueKind[] = [...PRIMITIVE_KINDS, "void"];
+export const SCALAR_KINDS: readonly ValueKind[] = [...PRIMITIVE_KINDS, "void"];
 
 /** Scalars copy into callees; composites and unresolved types may alias. */
 export function typeCanCarryReference(type: ts.Type): boolean {
@@ -237,7 +237,7 @@ export function isArrayOrTupleType(type: ts.Type): boolean {
 }
 
 /** Whether a type is declared by a library: a declaration file declares its symbol. */
-function libraryDeclaredType(type: ts.Type): boolean {
+export function libraryDeclaredType(type: ts.Type): boolean {
     return (type.getSymbol()?.declarations ?? []).some(
         (declaration) => declaration.getSourceFile().isDeclarationFile,
     );
@@ -251,7 +251,7 @@ function libraryDeclaredType(type: ts.Type): boolean {
  * program declares. A library type's members are not followed: it holds a
  * program's values only through its type arguments.
  */
-function reachedTypes(
+export function reachedTypes(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): readonly ts.Type[] {
@@ -365,6 +365,49 @@ export function tellsNothing(checker: ts.TypeChecker, type: ts.Type): boolean {
                 0 &&
             checker.getIndexInfosOfType(type).length === 0)
     );
+}
+
+/** Whether a value of a type may be a function. */
+export function mayBeFunction(type: ts.Type): boolean {
+    return unionMembers(type).some(
+        (member) =>
+            member.getCallSignatures().length > 0 ||
+            valueKindOf(member) === "unknown",
+    );
+}
+
+/**
+ * The names of the properties a type says its objects have, where it says
+ * every one: none of its members but null and undefined tells nothing of its
+ * objects, is a list or a function, or is indexed. Undefined for another.
+ */
+export function closedPropertyNames(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly string[] | undefined {
+    const members = unionMembers(checker.getNonNullableType(type));
+    const closed = members.every(
+        (member) =>
+            (member.flags &
+                (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !==
+                0 &&
+            !checker.isArrayLikeType(member) &&
+            (checker.getPropertiesOfType(member).length > 0 ||
+                // The `{}` an expression makes, beside what others give.
+                member
+                    .getSymbol()
+                    ?.declarations?.every(ts.isObjectLiteralExpression) ===
+                    true) &&
+            checker.getSignaturesOfType(member, ts.SignatureKind.Call)
+                .length === 0 &&
+            checker.getIndexInfosOfType(member).length === 0,
+    );
+    const names = new Set(
+        members.flatMap((member) =>
+            checker.getPropertiesOfType(member).map(({ name }) => name),
+        ),
+    );
+    return closed && names.size > 0 ? [...names] : undefined;
 }
 
 /**

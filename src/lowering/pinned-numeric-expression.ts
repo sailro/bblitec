@@ -49,6 +49,8 @@ export function numericLogicalValueCpp(
     or: boolean,
     temporary: string,
 ): string {
+    if (or && /^-?[\d.]+$/.test(right))
+        return `bbl::js::number_or(static_cast<double>(${left}), ${right})`;
     return `([&]() { auto&& ${temporary} = ${left}; return bbl::js::number_truthy(static_cast<double>(${temporary})) ? static_cast<double>(${or ? temporary : right}) : static_cast<double>(${or ? right : temporary}); }())`;
 }
 

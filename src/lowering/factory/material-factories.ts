@@ -12,6 +12,7 @@ import {
 } from "../pbr-scene-hooks.js";
 import { materialGroupIdentity } from "../material-group-identity.js";
 import { recordAt } from "../../compiler/record-access.js";
+import { pinnedErrorCode, pinnedErrorMessage } from "../pinned-error.js";
 import { pbrMaterialRecordSeedCpp } from "../pinned-material-defaults.js";
 import { lowerNodeInputScalarSetter } from "../node-input-uniform-lowerer.js";
 import { lowerPixelsTextureWrites } from "../pixels-texture-writes.js";
@@ -283,6 +284,18 @@ export class FactoryLowerer extends MeshBuilderLowerer {
                 `NodeMaterial retained ${property}`,
             );
         }
+        const missingEnvironment = stringLiteral(
+            pinnedErrorMessage(
+                this.context,
+                pinnedErrorCode(
+                    this.context,
+                    this.context.functionDeclaration(
+                        "src/material/node/node-env.ts",
+                        "pushEnvBindGroupEntries",
+                    ).declaration,
+                ),
+            ),
+        );
         return {
             modulePath,
             symbolName: "parseNodeMaterialFromSnippet",
@@ -355,6 +368,16 @@ MaterialHandle create_node_material(
         owner.texture_slots.emplace_back(binding.name, std::move(handle));
     }
     return store_material_record(engine, std::move(material));
+}
+
+// ${this.context.provenance("src/material/node/node-env.ts", "pushEnvBindGroupEntries")}
+std::shared_ptr<const SampledEnvironment> sample_node_environment(SceneState& scene, const MaterialRecord& material) {
+    if (!upstream::node_variants.at(material.shader_variant).env.present) return nullptr;
+    if (!scene.environment.has_irradiance)
+        throw std::runtime_error(${missingEnvironment});
+    auto environment = hold_environment(scene);
+    sample_environment(scene, environment.get());
+    return environment;
 }
 
 } // namespace bbl

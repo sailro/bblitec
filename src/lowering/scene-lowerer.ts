@@ -17,13 +17,19 @@ import {
     sceneNodeTraversalSource,
 } from "./scene-node-transforms.js";
 import { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
-import { lowerAssetSceneAttachment } from "./asset-scene-attachment.js";
+import {
+    lowerAssetSceneAttachment,
+    lowerAssetSceneDetachment,
+} from "./asset-scene-attachment.js";
 import { lowerMeshMaterialSetter } from "./mesh-material-setter.js";
 import { lowerMeshGpuDisposal } from "./mesh-gpu-disposal.js";
 import { lowerPbrMaterialGroups } from "./pbr-material-groups.js";
 import { recordAt } from "../compiler/record-access.js";
 import { lowerMeshGeometryAccess } from "./mesh-geometry-access.js";
-import { lowerSceneNodeRemoval } from "./scene-node-removal.js";
+import {
+    lowerCameraMembership,
+    lowerSceneNodeRemoval,
+} from "./scene-node-removal.js";
 import {
     lowerAddMeshToScene,
     lowerAddTransformNodeToScene,
@@ -81,6 +87,8 @@ interface SceneCoreOptions {
     /** Node materials capture texture slots in deferred scene groups. */
     nodeMaterials?: boolean;
     pbrSceneHooks?: boolean;
+    /** `rebuildMaterial` may meet another environment than its PBR group's. */
+    pbrRebuilds?: boolean;
     /** Composed PBR variants supply material feature metadata. */
     pbrMaterials?: boolean;
     gltfSceneHooks?: boolean;
@@ -501,8 +509,6 @@ export class SceneLowerer {
                 );
             }
         }
-        const value = (input: number): string =>
-            this.context.floatLiteral(input);
         const meshDirtySource = this.meshDirtySource(
             options.lightChildren === true,
         );
@@ -576,6 +582,7 @@ ${options.visibility ? "#include <bblite/upstream/subtree_visibility.hpp>" : ""}
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/js_data.hpp>
 ${options.nodeMaterials ? "#include <bblite/node_material.hpp>" : ""}
+${options.pbrRebuilds ? "#include <bblite/material_rebuild.hpp>" : ""}
 ${
     options.mirroredMeshes ||
     options.geometryAccess ||
@@ -607,12 +614,12 @@ namespace bbl {
 using namespace scene_detail;
 
 ${lowerMeshMaterialSetter(this.context, options.meshOpacity === true)}
-${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials) : ""}${this.meshMembershipSource(options)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
+${this.sceneCreationSource(callbackDelta, clear, options)}${options.pbrSceneHooks ? lowerPbrMaterialGroups(this.context, options.gltfSceneHooks ?? options.pbrSceneHooks, options.thinBindings, options.pbrMaterials, options.nodeMaterials, options.pbrRebuilds) : ""}${this.meshMembershipSource(options)}${this.assetRootSource(nodeHierarchy, options.lightChildren === true)}${this.assetMembershipSource(options)}${this.eventRegistrationSource()}${this.sceneLifecycleSource(managerSeek, vatSeek, options)}${options.overlayScenes ? lowerOverlayScenes(this.context) : ""}void enable_scene_transmission(Scene& scene) {
     require_scene_engine(scene);
 ${options.sceneTransmission ? this.rejectSharedTransmissionRetarget() : ""}    scene.transmission_enabled = true;
 }
 ${meshDirtySource}${transformNodeSource}${parentingSource}${geometryAccessSource}
-${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) + lowerSceneNodeClones(this.context) : ""}
+${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) + lowerSceneNodeClones(this.context) + lowerAssetSceneDetachment(this.context) : ""}
 } // namespace bbl
 ${nativeBodies.map((name) => `#include <bblite/detail/${name}_impl.inl>\n`).join("")}`,
         };
@@ -895,7 +902,6 @@ js::F32Array transform_node_world_matrix_view(
 
     private sceneCreationSource(
         callbackDelta: string,
-        value: (input: number) => string,
         clear: (name: string) => number,
         options: SceneCoreOptions,
     ): string {
@@ -949,12 +955,7 @@ ${options.pbrSceneHooks ? "    scene.state->source_material_publication = true;\
 #if BBLITE_HAS_UI
     scene.surface_canvas = engine.surface_canvas;
 #endif
-    scene.clear_color = Color4{
-        ${value(clear("r"))},
-        ${value(clear("g"))},
-        ${value(clear("b"))},
-        ${value(clear("a"))},
-    };
+    scene.clear_color = ClearColor{${["r", "g", "b", "a"].map((lane) => this.context.doubleLiteral(clear(lane))).join(", ")}};
     return scene;
 }
 
@@ -1078,6 +1079,7 @@ void add_to_scene(Scene& scene, LightHandle light) {
     ++scene.render_topology_version;
 }
 
+${lowerCameraMembership(this.context)}
 `;
     }
 
@@ -1086,16 +1088,11 @@ void add_to_scene(Scene& scene, LightHandle light) {
         lightChildren: boolean,
     ): string {
         return `${assetRootTransformSource(this.context, nodeHierarchy, lightChildren)}
-void add_asset_meshes(Scene& scene, const AssetRecord& record) {${
-            nodeHierarchy
-                ? `
-    if (record.root_node.value != invalid_handle) {
-        add_to_scene(scene, record.root_node);
-        return;
-    }`
-                : ""
-        }
-    for (const MeshHandle mesh : flattened_root_meshes(*scene.engine, record)) add_to_scene(scene, mesh);
+${lowerAssetSceneAttachment(this.context)}
+
+void add_container_entities(Scene& scene, const AssetRecord& record) {
+    ${nodeHierarchy ? "if (record.root_node.value != invalid_handle) add_to_scene(scene, record.root_node);\n    else " : ""}for (const MeshHandle mesh : flattened_root_meshes(*scene.engine, record)) add_to_scene(scene, mesh);
+    for (const LightHandle light : record.lights) add_to_scene(scene, light);
 }
 
 void add_to_scene(Scene& scene, AssetHandle asset) {
@@ -1107,7 +1104,7 @@ void add_to_scene(Scene& scene, AssetHandle asset) {
     record.hierarchy_linked = true;`
                 : ""
         }
-${lowerAssetSceneAttachment(this.context)}
+    attach_container(scene, record, [&] { add_container_entities(scene, record); });
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }
@@ -1145,8 +1142,7 @@ ${lowerAssetSceneAttachment(this.context)}
     }
     const AssetRecord& record =
         asset_record(*scene.engine, asset.value);
-    add_asset_meshes(scene, record);
-    for (const LightHandle light : record.lights) add_to_scene(scene, light);
+    add_container_entities(scene, record);
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }
@@ -1296,6 +1292,8 @@ ${options.meshOpacity ? "        resolve_render_task_mesh_extras(*scene.engine, 
     if (found != scene.engine->scenes().end()) return;${managerSeek}${vatSeek}
 ${options.lightingValidation ? "    validate_scene_lighting(scene);\n" : ""}\
 ${options.rectAreaLighting ? "    refresh_rect_area_lighting(scene);\n" : ""}\
+    // The first build composes the scene's pipelines.
+    if (!scene.state->source_built) compose_scene_groups(*scene.state);
 ${options.pbrSceneHooks ? "    prepare_pbr_scene_build(scene);\n" : ""}\
     drain_scene_deferred_builders(scene);
 ${options.pbrSceneHooks ? "    finish_pbr_scene_build(scene);\n" : ""}\
@@ -1471,6 +1469,8 @@ void dispose_scene(Scene& scene) {
     // The published lists the renderers follow are empty now.
     ++scene.state->renderable_version;
     scene.splat_meshes.clear();
+    scene.state->backgrounds.clear();
+    scene.state->pbr_composition.environment.reset();
 ${options.text ? "    scene.state->text_members.reset();\n    scene.state->text_renderables.clear();\n" : ""}\
     scene.before_render.clear();
     scene.animation_seekers.clear();
@@ -1509,7 +1509,7 @@ ${
         }${options.deformedPosition ? `${lowerDeformedVertex(this.context)}\n` : ""}void rebuild_scene_renderables(Scene& scene) {
     require_scene_engine(scene);
 ${options.rectAreaLighting ? "    refresh_rect_area_lighting(scene);\n" : ""}\
-${options.pbrSceneHooks ? "    rebuild_pbr_material_group(scene, false, true);\n" : ""}\
+${options.pbrSceneHooks ? "    rebuild_pbr_material_group(scene, false, true);\n" : "    if (scene.state->source_built) compose_scene_groups(*scene.state);\n"}\
 #if BBLITE_HAS_SHADOWS
     retire_scene_shadow_states(scene);
 #endif

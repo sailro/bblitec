@@ -4,9 +4,10 @@
  * decide with.
  */
 import ts from "typescript";
-import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
+import { absentOf, unionMembers, valueKindOf } from "../compiler/type-facts.js";
 import {
     isNullishConstant,
+    unview,
     type IrBlock,
     type IrClass,
     type IrExpression,
@@ -15,6 +16,7 @@ import {
     type IrStatement,
 } from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
+import { runsUnwritten, type UnwrittenCalls } from "./unwritten-calls.js";
 import { containsReturn, walker, walkFunction } from "./walk.js";
 
 /** Whether a type holds primitives only: no conversion of its values runs program code. */
@@ -60,6 +62,42 @@ const PURE_NUMBER_FUNCTIONS: ReadonlySet<string> = new Set([
     "parseInt",
 ]);
 
+/** The digits each text of a number may ask for: outside, it throws a RangeError. */
+const NUMBER_TEXT_DIGITS: ReadonlyMap<string, readonly [number, number]> =
+    new Map([
+        ["Number.prototype.toFixed", [0, 100]],
+        ["Number.prototype.toExponential", [0, 100]],
+        ["Number.prototype.toPrecision", [1, 100]],
+        ["Number.prototype.toString", [2, 36]],
+    ]);
+
+/** The text of a primitive number (`NUMBER_TEXT_DIGITS`), its digits none or a constant it takes. */
+function pureNumberText(value: IrExpression): boolean {
+    if (value.kind !== "call" || value.callee.kind !== "intrinsic")
+        return false;
+    const digits = NUMBER_TEXT_DIGITS.get(value.callee.name);
+    const { receiver } = value.callee;
+    if (
+        !digits ||
+        !receiver ||
+        !unionMembers(receiver.type).every(
+            (member) => valueKindOf(member) === "number",
+        )
+    )
+        return false;
+    const [given, ...others] = value.arguments;
+    if (!given) return true;
+    const asked = !given.spread && unview(given.value);
+    return (
+        others.length === 0 &&
+        asked !== false &&
+        asked.kind === "constant" &&
+        typeof asked.value === "number" &&
+        asked.value >= digits[0] &&
+        asked.value <= digits[1]
+    );
+}
+
 /** A call of a pure number function (`PURE_NUMBER_FUNCTIONS`), its arguments primitives, whose conversions run no code. */
 function pureNumberCall(value: IrExpression): boolean {
     if (
@@ -95,26 +133,6 @@ function pureQueryOperation(value: IrExpression): boolean {
         value.arguments.every(
             (argument) => !argument.spread && primitiveValue(argument.value),
         )
-    );
-}
-
-/**
- * Whether the program defines accessors (an object literal's or a
- * class's): where it does, a property read may run a getter's code.
- */
-export function definesAccessors(program: IrProgram): boolean {
-    let literalAccessors = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind === "object-members" &&
-                expression.members.some((member) => member.kind === "accessor")
-            )
-                literalAccessors = true;
-        });
-    return (
-        literalAccessors ||
-        program.classes.some((cls) => cls.accessors.size > 0)
     );
 }
 
@@ -199,34 +217,44 @@ const OPERATOR_KINDS: ReadonlySet<string> = new Set([
     "template",
 ]);
 
-/** Whether an operator reads what an object it is given holds: its keys (`in`), or its text or number (`${list}`, `+list`). */
-function readsObject(value: IrExpression): boolean {
-    const converts = (operand: IrExpression): boolean =>
-        !primitiveValue(operand);
+/**
+ * The operands an operator makes a primitive of, each by its own
+ * `toString` or `valueOf` where it is an object: a template's values, a
+ * number's or a comparison's operands, a computed key.
+ */
+export function convertedOperands(
+    value: IrExpression,
+): readonly IrExpression[] {
     switch (value.kind) {
         case "template":
-            return value.values.some(converts);
+            return value.values;
         case "unary":
-            return (
-                ["+", "-", "~"].includes(value.operator) &&
-                converts(value.operand)
-            );
+            return ["+", "-", "~"].includes(value.operator)
+                ? [value.operand]
+                : [];
         case "binary": {
             const { operator, left, right } = value;
-            if (operator === "in") return true;
-            if (["===", "!==", "instanceof"].includes(operator)) return false;
+            if (operator === "in") return [left];
+            if (["===", "!==", "instanceof"].includes(operator)) return [];
             // An object loosely equals none by what it is, not by what it holds.
             if (
                 (operator === "==" || operator === "!=") &&
                 (isNullishConstant(left) || isNullishConstant(right))
             )
-                return false;
-            return converts(left) || converts(right);
+                return [];
+            return [left, right];
         }
+        case "element":
+            return [value.index];
         default:
-            return false;
+            return [];
     }
 }
+
+/** Whether an operator reads what an object it is given holds: its keys (`in`), or its text or number (`${list}`, `+list`). */
+const readsObject = (value: IrExpression): boolean =>
+    (value.kind === "binary" && value.operator === "in") ||
+    convertedOperands(value).some((operand) => !primitiveValue(operand));
 
 /**
  * Whether one expression, its operands aside, reads no state a write
@@ -238,7 +266,8 @@ function stateless(value: IrExpression, own?: IrFunction): boolean {
     if (OPERATOR_KINDS.has(value.kind)) return !readsObject(value);
     if (value.kind === "local")
         return !value.local.reassigned || value.local.function === own;
-    if (pureStringCall(value) || pureNumberCall(value)) return true;
+    if (pureStringCall(value) || pureNumberCall(value) || pureNumberText(value))
+        return true;
     if (value.kind === "call")
         return (
             value.callee.kind === "function" &&
@@ -286,12 +315,34 @@ export function statelessFunction(fn: IrFunction): boolean {
  * (`stateless` throughout): its value is the same before and after any
  * other operand runs.
  */
-export function readsNoState(expression: IrExpression): boolean {
+function readsNoState(expression: IrExpression): boolean {
     let result = true;
     walker((value) => {
         if (result && !stateless(value)) result = false;
     }).expression(expression);
     return result;
+}
+
+/**
+ * Whether evaluating the expression before or after any other operand is the
+ * same: it reads no state (`readsNoState`), or makes a new object, array or
+ * regular expression of such values.
+ */
+export function givesTheSameAnytime(expression: IrExpression): boolean {
+    const value = unview(expression);
+    switch (value.kind) {
+        case "regexp":
+            return true;
+        case "object":
+            return value.fields.every(givesTheSameAnytime);
+        case "array":
+            return value.elements.every(
+                (element) =>
+                    !element.spread && givesTheSameAnytime(element.value),
+            );
+        default:
+            return readsNoState(value);
+    }
 }
 
 /** The lookups of a collection, which compare what it holds and run nothing. */
@@ -332,6 +383,7 @@ function runsNothing(
             return (
                 pureStringCall(value) ||
                 pureNumberCall(value) ||
+                pureNumberText(value) ||
                 (value.callee.kind === "intrinsic" &&
                     LOOKUPS.has(value.callee.name))
             );
@@ -371,28 +423,44 @@ export function runsOnlyItself(
 }
 
 /**
- * Which property/element reads may run a getter: `false` (none), `true` (any),
- * or the exact set of accessor property names defined in the program (`accessorNames`).
+ * Which property and element reads may run a getter: `false` (none), `true`
+ * (any), or those of the accessors a program defines (`unwrittenCalls`).
  */
-export type AccessorReads = boolean | ReadonlySet<string>;
+export type AccessorReads = boolean | UnwrittenCalls;
+
+/** Whether an object is known to run no getter where its property `name` is read, or any where it has none. */
+export type PlainObject = (
+    object: IrExpression,
+    name: string | undefined,
+) => boolean;
+
+const readName = (
+    read: IrExpression & { kind: "property" | "element" },
+): string | undefined => (read.kind === "property" ? read.name : undefined);
+
+/** What an expression may run where nothing tells what its program defines, the accessors aside. */
+const ANY_UNWRITTEN: UnwrittenCalls = {
+    accessors: new Set(),
+    getters: false,
+    conversions: true,
+    iterators: true,
+};
 
 /**
  * Whether evaluating the expression may write state: a call, an
- * assignment, a construction; and, where `reads` names accessors
- * (`definesAccessors` / `accessorNames`), a property or element read
- * that may invoke one (unless `isPlainRead` certifies the receiver is a
- * plain data object with no getters).
+ * assignment, a construction, a conversion or an iteration that runs code of
+ * the program (`runsUnwritten`); and, where `reads` names accessors, a
+ * property or element read that may invoke one (unless `isPlain` certifies
+ * the receiver is a plain data object with no getters).
  */
 export function hasEffects(
     expression: IrExpression,
     reads: AccessorReads,
-    isPlainRead?: (
-        read: IrExpression & { kind: "property" | "element" },
-    ) => boolean,
+    isPlain?: PlainObject,
 ): boolean {
     let effects = false;
     walker((value) => {
-        effects ||= hasOwnEffect(value, reads, isPlainRead);
+        effects ||= hasOwnEffect(value, reads, isPlain);
     }).expression(expression);
     return effects;
 }
@@ -401,15 +469,21 @@ export function hasEffects(
 export function hasOwnEffect(
     value: IrExpression,
     reads: AccessorReads,
-    isPlainRead?: (
-        read: IrExpression & { kind: "property" | "element" },
-    ) => boolean,
+    isPlain?: PlainObject,
 ): boolean {
+    if (EFFECT_KINDS.has(value.kind))
+        return !(
+            pureStringCall(value) ||
+            pureNumberCall(value) ||
+            pureNumberText(value) ||
+            pureQueryOperation(value)
+        );
     if (
-        EFFECT_KINDS.has(value.kind) &&
-        !pureStringCall(value) &&
-        !pureNumberCall(value) &&
-        !pureQueryOperation(value)
+        runsUnwritten(
+            value,
+            typeof reads === "boolean" ? ANY_UNWRITTEN : reads,
+            isPlain,
+        )
     )
         return true;
     if (reads === false) return false;
@@ -417,18 +491,48 @@ export function hasOwnEffect(
         return (
             value.kind === "super-property" ||
             ((value.kind === "element" || value.kind === "property") &&
-                !isPlainRead?.(value))
+                !isPlain?.(value.object, readName(value)))
         );
-    if (reads.size === 0) return false;
+    const { accessors } = reads;
+    if (accessors.size === 0) return false;
     return (
         (value.kind === "property" &&
-            reads.has(value.name) &&
-            !isPlainRead?.(value)) ||
+            accessors.has(value.name) &&
+            !isPlain?.(value.object, readName(value))) ||
         value.kind === "super-property" ||
         (value.kind === "element" &&
-            keyMayRunAccessor(value.index, reads) &&
-            !isPlainRead?.(value))
+            keyMayRunAccessor(value.index, accessors) &&
+            !isPlain?.(value.object, readName(value)))
     );
+}
+
+/** Whether a value may be absent where a member of it is read: its type admits it, an assertion denies it, an array's end is before it, or a dictionary lacks it. */
+export function mayBeAbsent(value: IrExpression): boolean {
+    const read = unview(value);
+    return (
+        read.kind === "element" ||
+        absentOf(read.type) !== "none" ||
+        (read.kind === "property" &&
+            !read.object.type.getNonNullableType().getProperty(read.name))
+    );
+}
+
+/** Whether evaluating the expression, or reading a member of it where `object`, may read one of an absent value: JavaScript's TypeError. */
+export function mayReadAbsent(
+    expression: IrExpression,
+    object = false,
+): boolean {
+    let reads = object && mayBeAbsent(expression);
+    walker((value) => {
+        const from =
+            value.kind === "property" || value.kind === "element"
+                ? value.object
+                : value.kind === "call" && value.callee.kind === "intrinsic"
+                  ? value.callee.receiver
+                  : undefined;
+        reads ||= from !== undefined && mayBeAbsent(from);
+    }).expression(expression);
+    return reads;
 }
 
 /**

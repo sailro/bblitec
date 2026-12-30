@@ -71,17 +71,16 @@ import { spellLiteralProxies } from "./literal-proxies.js";
 import { mergeDefinedProperties } from "./defined-properties.js";
 import { spellEmptyMarkupTests } from "./empty-markup.js";
 import { refuseHostPropertyWrites } from "./host-properties.js";
+import { refuseSceneListWrites } from "./scene-lists.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
     engineCallName,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
-    takeAssumedLiterals,
     type EngineFacts,
     type IrEntryOptions,
 } from "./engine.js";
-import { sourceLocation } from "../source-location.js";
 import { lowerProgram } from "./frontend.js";
 import { walkFunction } from "./walk.js";
 import type { IrFunction, IrProgram, IrStorage } from "./model.js";
@@ -266,6 +265,7 @@ function lowerIr(
         ),
     );
     refusalOrigin("browser", () => refuseHostPropertyWrites(ir, checker));
+    refusalOrigin("engine", () => refuseSceneListWrites(ir));
     spellEmptyMarkupTests(ir, checker);
     spellPromises(ir, checker);
     const flow = buildStorageFlow(ir, checker);
@@ -464,21 +464,6 @@ function compileLowered(lowered: IrCompilation): CompileResult {
             };
         },
     });
-    // Emission asks after literals too.
-    const assumed = [
-        ...new Set(
-            takeAssumedLiterals().map(({ name, declaration }) => {
-                const { file, line } = sourceLocation(declaration);
-                return `assumed\t${name}\t${file.fileName}:${line}`;
-            }),
-        ),
-    ].sort();
-    if (report)
-        appendFileSync(report, assumed.map((each) => `${each}\n`).join(""));
-    if (assumed.length > 0)
-        console.warn(
-            `${assumed.length} literals are taken as declared: finding every store that reaches them takes too long (BBLITE_STORAGE_REPORT lists them as assumed).`,
-        );
     result.manifest.inputs = lowered.inputs;
     return result;
 }

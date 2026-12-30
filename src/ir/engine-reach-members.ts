@@ -166,16 +166,24 @@ import {
     volumetricFogSettingField,
     fogVolumeSettingField,
     storedThrough,
+    noteSceneChange,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
+    noteComposedContainer,
+    noteComposedOption,
+    noteMaterialChange,
+} from "./built-materials.js";
+import {
     constructorField,
     containerLiteralEntity,
+    ownContainers,
+    heldValue,
+    isOwnContainer,
     engineCallName,
     engineConstantName,
     generationValue,
     type GenerationValue,
-    heldValue,
     isGenerationRecord,
     localInitializer,
     objectFields,
@@ -220,14 +228,14 @@ import type {
     IrPlace,
 } from "./model.js";
 import { IrRefusal, refuse } from "./refusal.js";
-import { libraryArguments } from "./defined-properties.js";
+import { libraryArguments } from "./literals.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,
     helperReadHandle,
     presentEngineHandleKind,
 } from "./storage.js";
-import { walker, walkFunction } from "./walk.js";
+import { returnedValues, walker, walkFunction } from "./walk.js";
 
 /**
  * Whether an expression writes through a value typed as a camera: a store,
@@ -1172,6 +1180,7 @@ export function store(
         });
         return;
     }
+    const order = `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`;
     // A scene-code PBR material's ORM or base-colour slot written before
     // its first build (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
     // whatever made it (`set_pbr_texture`); its presence composes nothing.
@@ -1183,10 +1192,8 @@ export function store(
         materialValueFamily(owner.value) === "pbr"
     ) {
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        noteComposedOption(state, owner, site, order);
         if (value?.kind !== "texture")
             return refuse(
                 node,
@@ -1212,10 +1219,8 @@ export function store(
                 `A store to PBR ${name} is reached on the loaded material of each mesh a proven walk visits in run order; another is not reached yet.`,
             );
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        noteComposedContainer(state, walk, site, order);
         if (value?.kind !== "texture" || value.storage !== "file")
             return refuse(
                 node,
@@ -1257,6 +1262,9 @@ export function store(
     // Composition keeps both tone-mapping states once a scene writes it.
     if (owner?.kind === "image-processing" && name === "toneMappingEnabled") {
         state.sceneManifest.recordToneMappingEnabledMutation();
+        if (generationValue(stored) !== false)
+            state.toneMappingEnables.add(site);
+        noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         return;
     }
     // The curve is one of the pin's `ToneMapping` records, whose WGSL
@@ -1266,8 +1274,11 @@ export function store(
     // which the IR does not reach yet.)
     if (owner?.kind === "image-processing" && name === "toneMapping") {
         const curve = engineConstantName(stored);
-        if (curve !== undefined && toneMappingExportNames().includes(curve))
-            state.sceneManifest.selectToneMapping(curve, stored.node);
+        if (curve !== undefined && toneMappingExportNames().includes(curve)) {
+            state.sceneManifest.selectToneMapping(curve);
+            state.toneMappingCurves.add(site);
+            noteSceneChange(state, state.lateToneMappings, site, owner.scene);
+        }
         return;
     }
     if (
@@ -1482,6 +1493,27 @@ export function unorderedCameraWrite(state: ReachState, node: ts.Node): void {
             node,
             "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
         );
+}
+
+/**
+ * Records a scene's camera stored as `camera`, none where it takes it away:
+ * the run's where it stores it out of run order (`atRunTime`), on any scene
+ * the program made where the reach knows none.
+ */
+export function storeSceneCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+    camera: Reached | undefined,
+    atRunTime: boolean,
+    node: ts.Node,
+): void {
+    if (atRunTime) unorderedCameraWrite(state, node);
+    const known = scene?.kind === "scene" ? scene : undefined;
+    if (known && camera && !atRunTime) {
+        known.camera = camera;
+        return;
+    }
+    for (const each of known ? [known] : state.scenes) delete each.camera;
 }
 
 /** Whether a store replaces `Math.random` in a program of native sets. */
@@ -1723,6 +1755,7 @@ export function nodeInputStore(
     state: ReachState,
     store: IrExpression & { kind: "assign" },
     ordered: boolean,
+    material?: Reached,
 ): void {
     if (store.operator !== undefined)
         refuse(store.node, NODE_INPUT_REFUSALS.computed);
@@ -1734,6 +1767,8 @@ export function nodeInputStore(
             state.started)
     )
         refuse(store.node, NODE_INPUT_REFUSALS.order);
+    if (store.target.kind === "property" && store.target.name === "texture")
+        noteComposedOption(state, material, store, NODE_INPUT_REFUSALS.order);
     reachFeature(state, NODE_INPUTS_FEATURE, store.node);
 }
 
@@ -1856,11 +1891,7 @@ export function recordedStore(
         (reachedOwner?.kind === "scene" ||
             (!reachedOwner && engineHandleKind(object) === "scene"))
     ) {
-        unorderedCameraWrite(state, stored.node);
-        for (const scene of reachedOwner?.kind === "scene"
-            ? [reachedOwner]
-            : state.scenes)
-            delete scene.camera;
+        storeSceneCamera(state, reachedOwner, undefined, true, stored.node);
         return;
     }
     const owner =
@@ -1993,6 +2024,13 @@ export function recordedStore(
     // A mesh's material stored in run order is the one a read sees
     // (`meshMaterial`); stored out of it, none run order knows, and
     // one run order read already refuses.
+    if (name === "material")
+        noteMaterialChange(
+            state,
+            stored.node,
+            ordered,
+            owner?.kind === "mesh" ? owner.sceneMeshIndex : undefined,
+        );
     if (owner?.kind === "mesh" && name === "material") {
         if (ordered) {
             if (value?.kind === "material")
@@ -2113,7 +2151,10 @@ function member(
                                           : name === "camera"
                                             ? owner.camera
                                             : name === "imageProcessing"
-                                              ? { kind: "image-processing" }
+                                              ? {
+                                                    kind: "image-processing",
+                                                    scene: owner,
+                                                }
                                               : name === "meshes"
                                                 ? { kind: "runtime-meshes" }
                                                 : undefined;
@@ -3628,8 +3669,10 @@ export function recordMapSet(
 export function entitiesList(
     state: ReachState,
     owner: Reached & { kind: "asset" },
-    read: IrExpression,
+    read: IrExpression & { kind: "property" },
 ): void {
+    // Read off the program's own object, not off a container's handle.
+    if (owner.made && engineHandleKind(read.object.type) !== "asset") return;
     const owners = state.entitiesOwners.get(read.node) ?? [];
     if (!owners.includes(owner)) owners.push(owner);
     state.entitiesOwners.set(read.node, owners);
@@ -3649,17 +3692,21 @@ export function entitiesList(
         });
         return;
     }
-    if (owner.asset?.kind !== "gltf" && owner.asset?.kind !== "babylon")
+    if (
+        !owner.made &&
+        owner.asset?.kind !== "gltf" &&
+        owner.asset?.kind !== "babylon"
+    )
         refuse(read.node, ENTITIES_LIST_REFUSALS.container);
     const lights =
-        owner.asset?.kind === "babylon" ||
+        owner.asset?.kind !== "gltf" ||
         gltfEntitiesSoleRoot(state.gltf, read.node, owner.asset) !== true;
-    if (!followedEntitiesRead(state, read, lights))
+    if (!owner.made && !followedEntitiesRead(state, read, lights))
         refuse(
             read.node,
             "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
         );
-    reachFeature(state, "scene:node-hierarchy", read.node);
+    if (!owner.made) reachFeature(state, "scene:node-hierarchy", read.node);
     state.storeSpellings.set(read, { kind: STORE_SPELLING_KIND.assetEntities });
 }
 
@@ -3783,7 +3830,8 @@ function followedEntitiesRead(
  * Each value a run-time choice may give, as the reach knows it out of
  * run order: the one it knows; a conditional's arms; a field of each
  * record its object may be; a local's initializer, or what every call
- * site passes a parameter (`passedArguments`); the pin's container of
+ * site passes a parameter (`passedArguments`); what a program function
+ * returns; the pin's container of
  * a clone (`containerLiteralEntity`), the clone's source container,
  * whose facts it shares. Undefined where one is unknown. `know` is
  * what the reach knows of one value: `runtimeValue` while it walks, or
@@ -3794,11 +3842,19 @@ function runtimeChoices(
     state: ReachState,
     value: IrExpression,
     know: (value: IrExpression) => Reached | undefined,
-    seen = new Set<IrLocal>(),
+    seen: ReadonlySet<IrLocal | IrFunction> = new Set(),
 ): readonly Reached[] | undefined {
-    const known = know(value);
-    if (known) return [known];
     const read = unview(value);
+    const made: readonly Reached[] = [{ kind: "asset", made: true }];
+    const clone = containerLiteralEntity(read);
+    if (!clone && isOwnContainer(read)) return made;
+    const known = know(value);
+    // A record where a container is typed is one the program makes.
+    if (known)
+        return known.kind === "record" &&
+            presentEngineHandleKind(value.type) === "asset"
+            ? made
+            : [known];
     const each = (
         values: readonly IrExpression[],
         within = seen,
@@ -3811,6 +3867,11 @@ function runtimeChoices(
             : undefined;
     };
     if (read.kind === "conditional") return each([read.then, read.otherwise]);
+    const callee = programCallee(read);
+    if (callee)
+        return callee.async || callee.generator || seen.has(callee)
+            ? undefined
+            : each(returnedValues(callee), new Set(seen).add(callee));
     if (read.kind === "property") {
         const fields = runtimeChoices(state, read.object, know, seen)?.map(
             (owner) => propertyMember(state, owner, read),
@@ -3819,9 +3880,8 @@ function runtimeChoices(
             ? fields.flatMap((field) => field ?? [])
             : undefined;
     }
-    const entity = containerLiteralEntity(read);
-    if (entity) {
-        const cloned = argument(unview(entity), 0);
+    if (clone) {
+        const cloned = argument(unview(clone), 0);
         const sources = cloned && runtimeChoices(state, cloned, know, seen);
         return sources?.every((source) => source.kind === "asset-entity")
             ? sources.flatMap((source): Reached[] =>
@@ -3839,7 +3899,7 @@ function runtimeChoices(
                         ]
                       : [],
               )
-            : undefined;
+            : made;
     }
     if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
         return undefined;
@@ -3865,6 +3925,26 @@ export function containerOwners(
                   choice.kind === "asset",
           )
         : [];
+}
+
+/**
+ * Whether a value may be a container the program makes (`isOwnContainer`):
+ * by the literal it is, or by its type, unless the reach knows it for a loaded one.
+ */
+export function mayBeOwnContainer(
+    state: ReachState,
+    value: IrExpression,
+    reached: Reached | undefined,
+): boolean {
+    if (ownContainers(state.program).length === 0) return false;
+    if (reached?.kind === "asset") return reached.made === true;
+    return (
+        isOwnContainer(heldValue(value)) ||
+        ((reached === undefined || reached.kind === "record") &&
+            unionMembers(state.checker.getNonNullableType(value.type)).some(
+                (member) => engineHandleKind(member) === "asset",
+            ))
+    );
 }
 
 /** What the reach knows of an element of what it reached, at a run-time index. */

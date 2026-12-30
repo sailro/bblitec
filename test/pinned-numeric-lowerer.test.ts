@@ -767,11 +767,17 @@ test("nullable vector aliases retain presence in conditional expressions", () =>
 });
 
 test("lowers a JavaScript numeric or-else to lazy value selection", () => {
-    const emitted = lower("const length = value || 1;", [
-        ["value", { cpp: "value", type: "scalar" }],
-    ]);
+    const emitted = lower(
+        "const length = value || 1; const other = value || length / 2;",
+        [["value", { cpp: "value", type: "scalar" }]],
+    );
     // Not `(value || 1.0)`: that is a bool in C++, so every non-zero input
     // would collapse to 1.
+    assert.match(
+        emitted,
+        /length = bbl::js::number_or\(static_cast<double>\(value\), 1\.0\);/,
+    );
+    // What a constant is not is evaluated only where it is taken.
     assert.match(
         emitted,
         /number_truthy\(static_cast<double>\(pinned_0_\d+\)\) \? static_cast<double>/,

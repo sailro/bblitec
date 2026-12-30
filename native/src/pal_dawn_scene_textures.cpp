@@ -501,27 +501,27 @@ void prepare_area_lighting(DawnState& state, const Scene& scene, const Engine& e
 namespace bbl::pal {
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_BACKGROUNDS
-WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& environment) {
-    const TextureData& data = environment.skybox_texture;
-    require_dds_skybox(environment);
+WGPUTexture upload_dawn_dds_skybox(DawnState& state, const SceneBackground& background) {
+    const TextureData& data = background.skybox_texture;
+    require_dds_skybox(background);
     WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
     descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     descriptor.size = {
-        environment.skybox_width,
-        environment.skybox_width,
+        background.skybox_width,
+        background.skybox_width,
         6,
     };
     descriptor.format = WGPUTextureFormat_RGBA16Float;
-    descriptor.mipLevelCount = environment.skybox_mip_count;
+    descriptor.mipLevelCount = background.skybox_mip_count;
     DawnTexture texture{wgpuDeviceCreateTexture(state.device, &descriptor)};
     if (!texture) {
         dawn_error("wgpuDeviceCreateTexture DDS skybox");
     }
     // The face/mip/offset walk and its truncation guard are the shared half;
     // only the queue write below is this backend's.
-    for_each_dds_skybox_level(environment, [&](std::uint32_t face, std::uint32_t mip,
-                                               std::uint32_t mip_size, std::size_t offset,
-                                               std::size_t byte_size) {
+    for_each_dds_skybox_level(background, [&](std::uint32_t face, std::uint32_t mip,
+                                              std::uint32_t mip_size, std::size_t offset,
+                                              std::size_t byte_size) {
         WGPUTexelCopyTextureInfo destination = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         destination.texture = texture;
         destination.mipLevel = mip;
@@ -619,11 +619,11 @@ static const DawnRenderPipeline& background_arm_pipeline(DawnState& state,
     });
 }
 
-void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
-                                 const EnvironmentState& environment,
+void create_dawn_background_arms(DawnState& state, const SceneState& scene,
                                  std::vector<PinnedBackgroundArmBuffers> arms,
                                  const std::vector<DawnPassTarget>& targets) {
-    for (auto& [kind, data] : arms) {
+    SceneBackgrounds<DawnBackgroundArm>& drawn = state.environments.of(scene).backgrounds;
+    for (auto& [kind, background, data] : arms) {
         const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
         DawnBackgroundArm resources;
         resources.arm = &arm;
@@ -654,7 +654,7 @@ void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
         case upstream::PinnedBackgroundArmKind::ground:
         case upstream::PinnedBackgroundArmKind::ground_dither: {
             std::uint32_t ground_mips = 1;
-            resources.texture = upload_material_texture(state, environment.ground_texture, false,
+            resources.texture = upload_material_texture(state, background->ground_texture, false,
                                                         {255, 255, 255, 255}, ground_mips);
             resources.texture_view = create_dawn_texture_view(resources.texture, nullptr);
             view = resources.texture_view;
@@ -663,17 +663,17 @@ void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
         }
         case upstream::PinnedBackgroundArmKind::dds_skybox:
         case upstream::PinnedBackgroundArmKind::dds_skybox_no_dither:
-            resources.texture = upload_dawn_dds_skybox(state, environment);
+            resources.texture = upload_dawn_dds_skybox(state, *background);
             resources.texture_view = dawn_cube_view(resources.texture);
             view = resources.texture_view;
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::hdr_skybox:
-            view = scene.cube_view;
+            view = state.environments.of(scene, background->skybox_environment->identity).cube_view;
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::image_skybox:
-            resources.texture = upload_reflection_cube(state, environment.image_skybox_faces);
+            resources.texture = upload_reflection_cube(state, background->image_skybox_faces);
             resources.texture_view = dawn_cube_view(resources.texture);
             view = resources.texture_view;
             sampler = state.default_sampler;
@@ -711,7 +711,7 @@ void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
         }
         for (const DawnPassTarget& target : targets)
             static_cast<void>(background_arm_pipeline(state, resources, target));
-        scene.backgrounds.push_back(std::move(resources));
+        drawn.push_back(std::move(resources));
     }
 }
 

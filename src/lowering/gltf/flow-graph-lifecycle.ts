@@ -373,7 +373,9 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                             "[]",
                             "Initial flow attachment ownership",
                         );
-                        return [`${indent}state->active.clear();`];
+                        return [
+                            `${indent}state->active = FlowGraphRuntimes{};`,
+                        ];
                     }
                     if (variable.name.text === "runtimes") {
                         context.assertExpressionShape(
@@ -414,7 +416,7 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                     context.expressionMatchesShape(expression.left, "active") &&
                     context.expressionMatchesShape(expression.right, "[]")
                 )
-                    return [`${indent}state->active.clear();`];
+                    return [`${indent}state->active = FlowGraphRuntimes{};`];
                 const call = ts.isVoidExpression(expression)
                     ? context.unwrapExpression(expression.expression)
                     : expression;

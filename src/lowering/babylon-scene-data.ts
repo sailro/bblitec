@@ -108,7 +108,7 @@ export function lowerBabylonSceneData(
                             lowerer.expression(property.initializer),
                         );
                     }
-                    return `Color4{${["r", "g", "b", "a"]
+                    return `ClearColor{${["r", "g", "b", "a"]
                         .map((name) => {
                             const value = values.get(name);
                             if (!value)
@@ -116,7 +116,7 @@ export function lowerBabylonSceneData(
                                     node,
                                     `Missing clear-color channel '${name}'.`,
                                 );
-                            return `static_cast<float>(${value})`;
+                            return value;
                         })
                         .join(", ")}}`;
                 }
@@ -325,7 +325,9 @@ export function lowerBabylonSceneData(
                             [[name, { cpp: name, type: "opaque" }]],
                             statement,
                         );
-                        return [`${indent}std::optional<Color4> clearColor;`];
+                        return [
+                            `${indent}std::optional<ClearColor> clearColor;`,
+                        ];
                     }
                     if (
                         variable.initializer &&
@@ -462,7 +464,7 @@ ${lowerPinnedBody(
 }`
         : "";
     return `// ${context.provenance(module, "loadBabylon")}
-std::optional<Color4> babylon_clear_color(const Json& document) {
+std::optional<ClearColor> babylon_clear_color(const Json& document) {
 ${clearBody}
     return clearColor;
 }

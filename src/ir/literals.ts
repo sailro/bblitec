@@ -91,6 +91,105 @@ export function namedFields(
     return named;
 }
 
+/** The arguments of a call of the library function `name`. */
+export function libraryArguments(
+    value: IrExpression | undefined,
+    name: string,
+): readonly IrExpression[] | undefined {
+    const call = value && unview(value);
+    return call?.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === name &&
+        call.arguments.every((each) => !each.spread)
+        ? call.arguments.map((each) => each.value)
+        : undefined;
+}
+
+/** The object a call defines properties on, and the descriptor of each. */
+export function definedProperties(value: IrExpression):
+    | {
+          readonly object: IrExpression;
+          readonly descriptors: ReadonlyMap<string, IrExpression>;
+      }
+    | undefined {
+    const one = libraryArguments(value, "Object.defineProperty");
+    if (one) {
+        const [object, key, descriptor] = one;
+        const name = key && unview(key);
+        return object &&
+            descriptor &&
+            name?.kind === "constant" &&
+            typeof name.value === "string"
+            ? { object, descriptors: new Map([[name.value, descriptor]]) }
+            : undefined;
+    }
+    const [object, given] =
+        libraryArguments(value, "Object.defineProperties") ?? [];
+    const descriptors = given && namedFields(given);
+    return object && descriptors ? { object, descriptors } : undefined;
+}
+
+/** A store on an object: of a name, unless only the run time knows it, and what it stores, where that is known. */
+export interface NamedStore {
+    readonly name?: string;
+    readonly value?: IrExpression;
+}
+
+/** What copying a literal onto an object stores on it: anything where it is no literal. */
+function copiedStores(source: IrExpression): readonly NamedStore[] {
+    const literal = literalMembers(source);
+    return (
+        literal?.members.map((member) =>
+            member.kind === "field" || member.kind === "accessor"
+                ? {
+                      name: literal.layout.fields[member.field]!.name,
+                      ...(member.kind === "field" && { value: member.value }),
+                  }
+                : {},
+        ) ?? [{}]
+    );
+}
+
+/** The object a library call stores properties on, as an assignment to each would, and those stores; undefined for another expression. */
+export function libraryStores(value: IrExpression):
+    | {
+          readonly object: IrExpression;
+          readonly stores: readonly NamedStore[];
+      }
+    | undefined {
+    if (value.kind !== "call" || value.callee.kind !== "intrinsic")
+        return undefined;
+    const object = value.arguments[0]?.value;
+    if (!object) return undefined;
+    switch (value.callee.name) {
+        case "Object.assign":
+            return {
+                object,
+                stores: value.arguments
+                    .slice(1)
+                    .flatMap((source) =>
+                        source.spread ? [{}] : copiedStores(source.value),
+                    ),
+            };
+        case "Object.defineProperty":
+        case "Object.defineProperties":
+        case "Reflect.defineProperty": {
+            const defined = definedProperties(value);
+            return {
+                object,
+                stores: defined
+                    ? [...defined.descriptors].map(([name, descriptor]) => {
+                          const stored = namedFields(descriptor)?.get("value");
+                          return { name, ...(stored && { value: stored }) };
+                      })
+                    : [{}],
+            };
+        }
+        default:
+            return undefined;
+    }
+}
+
 /** Whether an expression is, through views, a read of `local`. */
 export function isReadOf(
     value: IrExpression | undefined,

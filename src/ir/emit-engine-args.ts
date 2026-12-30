@@ -379,6 +379,8 @@ export interface EngineOperand {
      * TypeError otherwise); refused where its form cannot hold one.
      */
     readonly asHandle?: (kind: EngineObjectKind) => string;
+    /** A value held dynamically as the scene entity the run finds in it (`bbl::ir::SceneEntity`); none for another. */
+    readonly asEntity?: () => string | undefined;
     /** As `asHandle`, undefined the handle that names none (`T | undefined`). */
     readonly asOptionalHandle?: (kind: EngineObjectKind) => string;
     /** Wraps a native closure operand (`heldClosure`) as a C++ callback without `bbl::ir::Function` boxing. */
@@ -787,6 +789,7 @@ export function spellArgument(
             // A boxed engine unboxes to its stored engine, which an
             // operation takes as the engine it names.
             const unboxed =
+                (parameter.entity ? operand.asEntity?.() : undefined) ??
                 operand.asHandle?.(parameter.handle) ??
                 refuse(
                     node,

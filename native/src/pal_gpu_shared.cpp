@@ -15,13 +15,16 @@
 #include <bblite/features/has_sprites.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/has_ui.hpp>
+#include <bblite/features/late_fog.hpp>
 #include <bblite/features/mesh_opacity.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/shadow_morph_bounds.hpp>
 #include <bblite/features/shadow_skeleton_bounds.hpp>
 #include <bblite/features/shadows_csm.hpp>
 #include <bblite/features/thin_instances.hpp>
+#include <bblite/features/tone_mapping_curves.hpp>
 
+#include <bblite/material_rebuild.hpp>
 #include "pal_composited_scenes.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
@@ -203,10 +206,10 @@ std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* 
     return images;
 }
 
-void require_dds_skybox(const EnvironmentState& environment) {
-    if (!environment.has_skybox || environment.skybox_width == 0 ||
-        environment.skybox_mip_count == 0 ||
-        environment.skybox_data_offset >= environment.skybox_texture.bytes.size())
+void require_dds_skybox(const SceneBackground& background) {
+    if (!background.has_skybox || background.skybox_width == 0 ||
+        background.skybox_mip_count == 0 ||
+        background.skybox_data_offset >= background.skybox_texture.bytes.size())
         throw std::runtime_error("DDS skybox metadata is incomplete.");
 }
 #endif
@@ -1195,12 +1198,23 @@ static std::uint32_t pinned_scene_shadow_filter(const Scene& scene, const Engine
 }
 #endif
 
+#if BBLITE_TONE_MAPPING_CURVES
+/** The curve lane of the keys of a scene's draws. */
+static std::uint32_t scene_tone_curve(const Scene& scene) {
+    const PbrComposition& composition = scene.state->pbr_composition;
+    return composition.tone_mapping ? upstream::pbr_tone_curve(composition.tone_curve) : 0u;
+}
+#endif
+
 PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
                                                              const Engine& engine) {
     PinnedSceneVariantContext ctx;
     ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
-    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
-    ctx.has_environment = scene.environment.has_irradiance;
+    ctx.tone_mapping = scene.state->pbr_composition.tone_mapping;
+#if BBLITE_TONE_MAPPING_CURVES
+    ctx.tone_curve = scene_tone_curve(scene);
+#endif
+    ctx.has_environment = scene.state->pbr_composition.has_environment;
 #if BBLITE_SHADOW_RECEIVERS
     ctx.shadow_filter = pinned_scene_shadow_filter(scene, engine);
 #endif
@@ -1311,9 +1325,12 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
     if (key.light_mode != 1)
         key.single_light_type = "";
     key.tone_mapping =
-        cached_ctx ? cached_ctx->tone_mapping : scene.environment.tone_mapping_enabled;
+        cached_ctx ? cached_ctx->tone_mapping : scene.state->pbr_composition.tone_mapping;
+#if BBLITE_TONE_MAPPING_CURVES
+    key.tone_curve = cached_ctx ? cached_ctx->tone_curve : scene_tone_curve(scene);
+#endif
     key.has_environment =
-        cached_ctx ? cached_ctx->has_environment : scene.environment.has_irradiance;
+        cached_ctx ? cached_ctx->has_environment : scene.state->pbr_composition.has_environment;
 #if BBLITE_SHADOW_RECEIVERS
     if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
         key.shadow_filter =
@@ -1323,6 +1340,9 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
 #if BBLITE_RECT_AREA_LIGHTS
     key.area_lighting =
         cached_ctx ? cached_ctx->area_lighting : upstream::scene_rect_area_lighting(scene);
+#endif
+#if BBLITE_LATE_FOG
+    key.fog = scene.state->pbr_composition.fog;
 #endif
     key.resolved = true;
     return key;
@@ -1355,9 +1375,16 @@ std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
     // the guard missing from the composed fragments, not pass structure.
     const std::size_t variant = upstream::pbr_variant_for(
         key.material_index, key.material_view, static_cast<std::uint32_t>(key.mesh_features),
-        key.light_mode, key.single_light_type, key.tone_mapping, key.has_environment,
+        key.light_mode, key.single_light_type, key.tone_mapping,
+#if BBLITE_TONE_MAPPING_CURVES
+        key.tone_curve,
+#endif
+        key.has_environment,
 #if BBLITE_RECT_AREA_LIGHTS
         key.area_lighting,
+#endif
+#if BBLITE_LATE_FOG
+        key.fog,
 #endif
         geometry_task, geometry_task == npos ? key.shadow_filter : 0u);
     if (variant == npos) {
@@ -1401,10 +1428,16 @@ std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geom
            std::to_string(key.material_view) + ", mesh features " +
            std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
            ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") + ", environment " +
-           (key.has_environment ? "on" : "off") +
+           (key.tone_mapping ? "on" : "off") +
+#if BBLITE_TONE_MAPPING_CURVES
+           ", curve " + std::to_string(key.tone_curve) +
+#endif
+           ", environment " + (key.has_environment ? "on" : "off") +
 #if BBLITE_RECT_AREA_LIGHTS
            ", area lighting " + std::to_string(key.area_lighting) +
+#endif
+#if BBLITE_LATE_FOG
+           ", fog " + (key.fog ? "on" : "off") +
 #endif
            (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
                                     : std::string()) +
@@ -1427,6 +1460,20 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     }
     const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, nullptr);
     return pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+}
+
+std::optional<std::size_t> composed_pbr_variant(const Scene& scene, MeshHandle mesh) {
+    const Engine& engine = *scene.engine;
+    const MeshRecord& record = handle_at(engine.meshes, mesh);
+    upstream::RenderDrawCommand draw;
+    draw.item.mesh = mesh;
+    draw.item.geometry = record.geometry;
+#if BBLITE_MESH_OPACITY
+    draw.item.mesh_feature_extra = upstream::pinned_mesh_feature_extra(record);
+#endif
+    draw.item = upstream::bind_render_item(draw.item, engine, record.material);
+    const std::size_t variant = pinned_variant_for_draw(scene, engine, draw);
+    return variant == npos ? std::nullopt : std::optional{variant};
 }
 
 std::size_t pinned_variant_for_draw_cached(PinnedVariantCache& cache, const Scene& scene,
@@ -1568,6 +1615,9 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
 #endif
     key.soft_transparent_shadow =
         (material.no_color || material.esm_shadow) && material.soft_transparent_shadow;
+#if BBLITE_LATE_FOG
+    key.fog = scene.state->standard_fog;
+#endif
     key.resolved = true;
     return key;
 }
@@ -1604,7 +1654,12 @@ standard_variant_for_draw(const Scene& scene, const Engine& engine,
     }
     return upstream::standard_variant_for(
         key.features, static_cast<std::uint32_t>(key.mesh_features), geometry_task,
-        key.plugin_index, key.soft_transparent_shadow);
+        key.plugin_index, key.soft_transparent_shadow
+#if BBLITE_LATE_FOG
+        ,
+        key.fog
+#endif
+    );
 }
 
 upstream::StandardMaterialUniforms standard_material_block(const MaterialRecord* material,
@@ -2617,31 +2672,36 @@ void require_geometry_target_count(const GeometryTargetClasses& classes,
 
 #if BBLITE_PINNED_BACKGROUNDS
 std::vector<upstream::PinnedBackgroundArmKind>
-select_pinned_backgrounds(const FrameOptions& options, const EnvironmentState& environment) {
+select_pinned_backgrounds(const FrameOptions& options, const SceneBackground& background) {
     using Kind = upstream::PinnedBackgroundArmKind;
     std::vector<Kind> kinds;
-    const bool background = options.background_enabled(environment);
-    if (background && environment.has_solid_skybox)
-        kinds.push_back(Kind::solid_skybox);
-    if (options.skybox_enabled(environment)) {
-        kinds.push_back(environment.skybox_uses_environment ? Kind::hdr_skybox
-                        : environment.enable_noise          ? Kind::dds_skybox
-                                                            : Kind::dds_skybox_no_dither);
+    if (options.skyboxes_enabled()) {
+        if (background.has_solid_skybox)
+            kinds.push_back(Kind::solid_skybox);
+        if (background.has_skybox)
+            kinds.push_back(background.skybox_environment ? Kind::hdr_skybox
+                            : background.enable_noise     ? Kind::dds_skybox
+                                                          : Kind::dds_skybox_no_dither);
+        if (background.has_image_skybox)
+            kinds.push_back(Kind::image_skybox);
     }
-    if (background && environment.has_image_skybox)
-        kinds.push_back(Kind::image_skybox);
-    if (options.ground_enabled(environment))
-        kinds.push_back(environment.enable_noise ? Kind::ground_dither : Kind::ground);
+    if (background.has_ground && options.ground_enabled())
+        kinds.push_back(background.enable_noise ? Kind::ground_dither : Kind::ground);
     return kinds;
 }
 
 std::vector<PinnedBackgroundArmBuffers> pinned_background_arm_buffers(const FrameOptions& options,
                                                                       const Scene& scene) {
     std::vector<PinnedBackgroundArmBuffers> arms;
-    for (const upstream::PinnedBackgroundArmKind kind :
-         select_pinned_backgrounds(options, scene.environment))
-        arms.push_back({kind, upstream::pinned_background_buffers(
-                                  upstream::pinned_background_arm(kind), scene)});
+    for (const std::shared_ptr<const SceneBackground>& background : scene.state->backgrounds) {
+        if (!background->uploaded())
+            continue;
+        for (const upstream::PinnedBackgroundArmKind kind :
+             select_pinned_backgrounds(options, *background))
+            arms.push_back({kind, background,
+                            upstream::pinned_background_buffers(
+                                upstream::pinned_background_arm(kind), *background)});
+    }
     return arms;
 }
 #endif

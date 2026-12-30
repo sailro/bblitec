@@ -31,11 +31,11 @@ const DDS_BACKGROUND_MODULE = "src/material/pbr/background-dds-environment.ts";
  * deferred builder does: the `Scene` a load takes may be a view that does
  * not outlive the call.
  */
-const DEFERRED_SCENE_SIZE_CPP = `    scene.deferred_builders.emplace_back(
-        [owner = std::weak_ptr<SceneState>(scene.state), requested_skybox_size]() {
+const DEFERRED_BACKGROUND_CPP = `    scene.deferred_builders.emplace_back(
+        [owner = std::weak_ptr<SceneState>(scene.state), background, requested_skybox_size]() {
             if (const auto state = owner.lock()) {
-                auto built = Scene::from_state(state);
-                apply_scene_size(built, requested_skybox_size);
+                apply_scene_size(Scene::from_state(state), *background, requested_skybox_size);
+                publish_scene_background(*state, background);
             }
         }, SceneDeferredFailure::promise_rejection);`;
 
@@ -91,7 +91,7 @@ export class EnvironmentLowerer {
             "src/loader-hdr/load-hdr.ts#loadHdrEnvironment, src/material/pbr/scene-size.ts#computeSceneSize",
         )}
 ${pinnedHeader(
-    ["<bblite/runtime.hpp>"],
+    ["<bblite/runtime.hpp>", "", "<memory>"],
     `
 struct EnvironmentDefaults {
     bool enable_noise = ${defaults.enableNoise ? "true" : "false"};
@@ -106,11 +106,14 @@ struct EnvironmentDefaults {
 
 inline constexpr EnvironmentDefaults environment_defaults{};
 
-inline void apply_environment_defaults(EnvironmentState& environment) {
-    environment.enable_noise = environment_defaults.enable_noise;
-    environment.ground_size = environment_defaults.ground_size;
-    environment.skybox_size = environment_defaults.skybox_size;
-    environment.primary_color = environment_defaults.primary_color;
+/** What a loader draws around its scene, with the pinned defaults. */
+[[nodiscard]] inline std::shared_ptr<SceneBackground> make_scene_background() {
+    auto background = std::make_shared<SceneBackground>();
+    background->enable_noise = environment_defaults.enable_noise;
+    background->ground_size = environment_defaults.ground_size;
+    background->skybox_size = environment_defaults.skybox_size;
+    background->primary_color = environment_defaults.primary_color;
+    return background;
 }
 `,
 )}`;
@@ -444,34 +447,31 @@ ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
 // it: src/material/pbr/background-dds-skybox.ts uploads the container's own
 // mip chain, so what the record keeps is the header that upload walks.
 void read_dds_skybox(
-    EnvironmentState& environment,
+    SceneBackground& background,
     const std::string& skybox_url) {
-    environment.skybox_texture.bytes =
+    background.skybox_texture.bytes =
         pal::read_binary_file(skybox_url);
-    const std::vector<std::uint8_t>& dds = environment.skybox_texture.bytes;
+    const std::vector<std::uint8_t>& dds = background.skybox_texture.bytes;
     const LittleEndianWords words{dds, "DDS header is truncated."};
     if (dds.size() < 128 || words.u32(0) != 0x20534444u)
         throw std::runtime_error("Background skybox is not a valid DDS file.");
 ${this.lowerDdsCubeHeader()}
     if (width < 1)
         throw std::runtime_error("Background skybox is not a valid DDS file.");
-    environment.skybox_width = static_cast<std::uint32_t>(width);
-    environment.skybox_mip_count = static_cast<std::uint32_t>(mipCount);
-    environment.skybox_data_offset = static_cast<std::uint32_t>(dataOffset);
-    environment.has_skybox = true;
-    environment.background_enabled_by_default = true;
-    environment.skybox_uses_environment = false;
+    background.skybox_width = static_cast<std::uint32_t>(width);
+    background.skybox_mip_count = static_cast<std::uint32_t>(mipCount);
+    background.skybox_data_offset = static_cast<std::uint32_t>(dataOffset);
+    background.has_skybox = true;
 }
 
 ${this.lowerSceneSize()}
 
-void apply_scene_size(Scene& scene, std::optional<double> requested_skybox_size) {
+void apply_scene_size(Scene scene, SceneBackground& background, std::optional<double> requested_skybox_size) {
     const auto size = compute_scene_size(scene, requested_skybox_size);
-    scene.environment.ground_size = size.ground_size;
-    scene.environment.skybox_size = size.skybox_size;
-    scene.environment.ground_position = Vec3d{
+    background.ground_size = size.ground_size;
+    background.skybox_size = size.skybox_size;
+    background.root_position = Vec3d{
         size.root_position[0], size.root_position[1], size.root_position[2]};
-    scene.environment.skybox_position = scene.environment.ground_position;
 }
 
 } // namespace
@@ -492,14 +492,14 @@ ${
 void add_dds_environment_background(
     Scene& scene,
     DdsEnvironmentBackgroundOptions options) {
-    upstream::apply_environment_defaults(scene.environment);
-    scene.environment.ground_texture.bytes =
+    const auto background = upstream::make_scene_background();
+    background->ground_texture.bytes =
         pal::read_binary_file(options.ground_texture_url);
-    scene.environment.has_ground = true;
-    read_dds_skybox(scene.environment, options.skybox_url);
-    scene.environment.enable_noise = options.enable_noise;
+    background->has_ground = true;
+    read_dds_skybox(*background, options.skybox_url);
+    background->enable_noise = options.enable_noise;
     const double requested_skybox_size = options.skybox_size;
-${DEFERRED_SCENE_SIZE_CPP}
+${DEFERRED_BACKGROUND_CPP}
 }
 `
         : ""
@@ -510,7 +510,6 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     upstream::ParsedEnvironment parsed =
         upstream::parse_env_file(pal::read_binary_file(options.environment_url));
     EnvironmentState environment = scene.environment;
-    upstream::apply_environment_defaults(environment);
     environment.has_irradiance = true;
     environment.lod_generation_scale = ${this.context.floatLiteral(lodGenerationScale)};
     environment.spherical_harmonics = parsed.spherical_harmonics;
@@ -522,39 +521,35 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     if (!options.brdf_url.empty()) {
         environment.brdf_lut.bytes = pal::read_binary_file(options.brdf_url);
     }
-    scene.environment = std::move(environment);
-    scene.state->environment_identity = next_scene_uniform_object_identity();
+    environment.exposure = ${this.context.floatLiteral(exposure)};
+    environment.contrast = ${this.context.floatLiteral(contrast)};
+    environment.tone_mapping_enabled = true;
+    set_scene_environment(*scene.state, std::move(environment), next_scene_uniform_object_identity());
+    const auto background = upstream::make_scene_background();
     if (!options.ground_texture_url.empty()) {
-        scene.environment.ground_texture.bytes =
+        background->ground_texture.bytes =
             pal::read_binary_file(options.ground_texture_url);
     }
     // buildGroundRenderable takes the texture URL as optional and uploads a
     // 1x1 white texel when it has none, so the ground follows skipGround
     // alone; the PAL already carries that same white fallback.
-    scene.environment.has_ground = options.ground;
+    background->has_ground = options.ground;
     // src/loader-env/load-env.ts, the !bgOptions.skipSkybox arm: the cube is
     // pushed before the DDS and .env arms and is the only background this
     // scene reaches when neither of those applies.
-    scene.environment.has_solid_skybox = options.solid_skybox;
-    if (options.solid_skybox) {
-        scene.environment.background_enabled_by_default = true;
-    }
+    background->has_solid_skybox = options.solid_skybox;
     if (options.skybox_uses_environment) {
         // src/loader-env/load-env.ts, the skyboxIsEnv branch: the skybox is
         // the environment's own cubemap, drawn through the same renderable
         // the HDR path builds, so nothing further is loaded.
-        scene.environment.has_skybox = true;
-        scene.environment.background_enabled_by_default = true;
-        scene.environment.skybox_uses_environment = true;
+        background->has_skybox = true;
+        background->skybox_environment = hold_environment(*scene.state);
     } else if (!options.skybox_url.empty()) {
-        read_dds_skybox(scene.environment, options.skybox_url);
+        read_dds_skybox(*background, options.skybox_url);
     }
     const std::optional<double> requested_skybox_size =
         options.skybox_size;
-${DEFERRED_SCENE_SIZE_CPP}
-    scene.environment.exposure = ${this.context.floatLiteral(exposure)};
-    scene.environment.contrast = ${this.context.floatLiteral(contrast)};
-    scene.environment.tone_mapping_enabled = true;
+${DEFERRED_BACKGROUND_CPP}
     return std::make_shared<const EnvironmentState>(scene.environment);
 }
 `
@@ -738,14 +733,11 @@ ${DEFERRED_SCENE_SIZE_CPP}
             pal::read_binary_file(options.brdf_url);
     }
 `,
-            tail: `    // A DDS environment creates no background of its own: the pinned loader
-    // takes a cubemap and nothing else.
-    scene.environment.has_ground = false;
-    scene.environment.has_skybox = false;
-    scene.environment.background_enabled_by_default = false;
-    scene.environment.lod_generation_scale =
+            state: `    environment.lod_generation_scale =
         ${this.context.floatLiteral(lodGenerationScale)};
 `,
+            // The pinned loader takes a cubemap and nothing else.
+            background: "",
         });
     }
 
@@ -831,19 +823,23 @@ ${DEFERRED_SCENE_SIZE_CPP}
         environment.brdf_lut_rgba16f = true;
     }
 `,
-            tail: `    scene.environment.has_ground = false;
-    scene.environment.has_skybox = options.use_cubemap_skybox;
-    scene.environment.background_enabled_by_default =
-        options.use_cubemap_skybox;
-    scene.environment.skybox_uses_environment =
-        options.use_cubemap_skybox;
-    scene.environment.skybox_size = options.skybox_size;
-    scene.environment.skybox_position = options.skybox_position;
-    scene.environment.exposure = ${this.context.floatLiteral(exposure)};
-    scene.environment.contrast = ${this.context.floatLiteral(contrast)};
-    scene.environment.lod_generation_scale =
+            state: `    environment.exposure = ${this.context.floatLiteral(exposure)};
+    environment.contrast = ${this.context.floatLiteral(contrast)};
+    environment.lod_generation_scale =
         ${this.context.floatLiteral(lodGenerationScale)};
-    scene.environment.tone_mapping_enabled = false;
+    environment.tone_mapping_enabled = false;
+`,
+            background: `    if (options.use_cubemap_skybox) {
+        const auto background = upstream::make_scene_background();
+        background->has_skybox = true;
+        background->skybox_environment = hold_environment(*scene.state);
+        background->skybox_size = options.skybox_size;
+        background->root_position = options.skybox_position;
+        scene.deferred_builders.emplace_back(
+            [owner = std::weak_ptr<SceneState>(scene.state), background]() {
+                if (const auto state = owner.lock()) publish_scene_background(*state, background);
+            }, SceneDeferredFailure::promise_rejection);
+    }
 `,
         });
     }
@@ -870,14 +866,13 @@ ${DEFERRED_SCENE_SIZE_CPP}
         beforeState: string;
         /** The BRDF lookup fill, before the state is stored. */
         brdf: string;
-        /** The state the loader leaves past the identity bump. */
-        tail: string;
+        /** The rest of the state the loader leaves on the scene. */
+        state: string;
+        /** What it queues to draw around the scene. */
+        background: string;
     }): LoweredSource {
         const defaultsInclude = spec.includeDefaults
             ? "#include <bblite/upstream/environment_defaults.hpp>\n"
-            : "";
-        const applyDefaults = spec.includeDefaults
-            ? "    upstream::apply_environment_defaults(environment);\n"
             : "";
         return {
             modulePath: spec.modulePath,
@@ -902,10 +897,9 @@ void ${spec.functionName}(
     const std::vector<std::uint8_t> bytes =
         pal::read_binary_file(options.environment_url);
 ${spec.beforeState}    EnvironmentState environment = scene.environment;
-${applyDefaults}    read_environment_package(bytes, "${spec.label}", environment);
-${spec.brdf}    scene.environment = std::move(environment);
-    scene.state->environment_identity = next_scene_uniform_object_identity();
-${spec.tail}}
+    read_environment_package(bytes, "${spec.label}", environment);
+${spec.brdf}${spec.state}    set_scene_environment(*scene.state, std::move(environment), next_scene_uniform_object_identity());
+${spec.background}}
 
 } // namespace bbl
 `,

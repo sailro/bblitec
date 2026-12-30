@@ -176,7 +176,8 @@ export interface NativeUsesResult {
     /** The literals asked for keys some of their group lack (`in`, `Object.values`). */
     readonly askedForKeys: ReadonlySet<IrLayout>;
     readonly notTuples: Set<ArraySite>;
-    readonly lengthReads: ReadonlySet<ArraySite>;
+    /** The arrays whose length must not be left to their elements to tell: a use reads it, or an element is written. */
+    readonly measured: Set<ArraySite>;
     readonly frozenTargets: readonly IrExpression[];
     /** What `Object.isFrozen` asks about. */
     readonly frozenQueries: readonly IrExpression[];
@@ -802,12 +803,26 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
     const indexedRecords = new Set<IrLayout>();
     // The arrays a use reads or writes other than at a constant index
     // (an array method, a loop over it, a computed index, a length
-    // set), which are no tuples; the ones whose length a use reads.
+    // set) or past the end of one, which are no tuples.
     const notTuples = new Set(flow.sharedArrays);
-    const lengthReads = new Set<ArraySite>();
+    const measured = new Set<ArraySite>();
     const breakTuple = (value: IrExpression | undefined): void => {
         for (const held of value ? holds(value) : [])
             if (isArraySite(held)) notTuples.add(held);
+    };
+    /** A store at `index` of `object`: one past the end of an array makes it longer, which no struct is. */
+    const writeLane = (object: IrExpression, index: IrExpression): void => {
+        const lane = constantIndex(index);
+        for (const held of holds(object)) {
+            if (!isArraySite(held)) continue;
+            measured.add(held);
+            if (
+                lane === undefined ||
+                (ts.isArrayLiteralExpression(held.node) &&
+                    lane >= held.node.elements.length)
+            )
+                notTuples.add(held);
+        }
     };
 
     /** Whether a call is `values.sort()` of strings or numbers, which orders them by their text. */
@@ -1008,7 +1023,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     );
                         if (value.name === "length")
                             for (const held of holds(value.object))
-                                if (isArraySite(held)) lengthReads.add(held);
+                                if (isArraySite(held)) measured.add(held);
                         return;
                     case "element": {
                         if (constantIndex(value.index) === undefined)
@@ -1093,11 +1108,11 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                             );
                             use(target.index, isJsonSite);
                         }
-                        if (
-                            (target.kind === "element" &&
-                                constantIndex(target.index) === undefined) ||
-                            (target.kind === "property" &&
-                                target.name === "length")
+                        if (target.kind === "element")
+                            writeLane(target.object, target.index);
+                        else if (
+                            target.kind === "property" &&
+                            target.name === "length"
                         )
                             breakTuple(target.object);
                         // A store into an object the analysis does not
@@ -1173,8 +1188,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
                                     dictionary(index)(native),
                             );
                             use(index, isJsonSite);
-                            if (constantIndex(target.index) === undefined)
-                                breakTuple(target.object);
+                            writeLane(target.object, index);
                         }
                         return;
                     }
@@ -2534,7 +2548,7 @@ export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
         indexedRecords,
         askedForKeys,
         notTuples,
-        lengthReads,
+        measured,
         frozenTargets,
         frozenQueries,
         mutatedAllocations,

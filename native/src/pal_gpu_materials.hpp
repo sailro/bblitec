@@ -7,7 +7,9 @@
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
+#include <bblite/features/late_fog.hpp>
 #include <bblite/features/mesh_opacity.hpp>
+#include <bblite/features/tone_mapping_curves.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
@@ -561,12 +563,20 @@ struct PinnedVariantKey {
     std::uint32_t light_mode = 0;
     std::string_view single_light_type;
     bool tone_mapping = false;
+#if BBLITE_TONE_MAPPING_CURVES
+    /** `pbr_tone_curve` of the curve the scene's PBR group was built with, 0 without tone mapping. */
+    std::uint32_t tone_curve = 0;
+#endif
     bool has_environment = false;
     /** Active receiver shadow-filter signature across `scene.lights` (0 when non-receiving). */
     std::uint32_t shadow_filter = 0;
 #if BBLITE_RECT_AREA_LIGHTS
     /** `scene_rect_area_lighting`: the area arm the scene draws under. */
     std::uint32_t area_lighting = 0;
+#endif
+#if BBLITE_LATE_FOG
+    /** The fog the scene's PBR group was built with. */
+    bool fog = false;
 #endif
     /** Why the key is unusable, when it is; empty once `resolved`. */
     std::string refusal;
@@ -602,6 +612,10 @@ struct PinnedSceneVariantContext {
     bool scene_has_shadows = false;
     std::uint32_t shadow_filter = 0;
     bool tone_mapping = false;
+#if BBLITE_TONE_MAPPING_CURVES
+    /** `pbr_tone_curve` of the curve the scene's PBR group was built with, 0 without tone mapping. */
+    std::uint32_t tone_curve = 0;
+#endif
     bool has_environment = false;
 #if BBLITE_RECT_AREA_LIGHTS
     std::uint32_t area_lighting = 0;
@@ -775,6 +789,10 @@ struct StandardVariantKey {
     std::uint32_t plugin_index = 0;
     std::size_t mesh_features = 0;
     bool soft_transparent_shadow = false;
+#if BBLITE_LATE_FOG
+    /** The fog the scene's Standard group was built with. */
+    bool fog = false;
+#endif
     bool resolved = false;
 };
 

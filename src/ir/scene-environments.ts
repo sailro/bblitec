@@ -12,14 +12,34 @@
  * does not follow leaves the draws unknown, which composes every one. So does,
  * for what it may touch, a material, a child or a value the reach has no
  * record of (`propertyWrites`, `SceneEnvironments.guesses`).
+ *
+ * It also tells the changes of a scene that may come once it is registered
+ * (`settleLateChanges`), which alone compose the variants they may need, and
+ * the tone-mapping curves its groups compose (`recordToneMappingCurves`).
  */
 import ts from "typescript";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import type { SceneManifestRecorder } from "../compiler/scene-manifest.js";
-import { presentMembers, unionMembers } from "../compiler/type-facts.js";
-import type { CompileAsset, LightKind } from "../compiler/types.js";
-import type { Reached, ReachState } from "./engine-reach-state.js";
-import { definedProperties, libraryArguments } from "./defined-properties.js";
+import {
+    arrayElementType,
+    presentMembers,
+    unionMembers,
+} from "../compiler/type-facts.js";
+import type {
+    CompileAsset,
+    LightKind,
+    ObjectFacts,
+} from "../compiler/types.js";
+import { defaultToneMappingName } from "../pinned-tone-mapping.js";
+import { pushCall } from "./engine-reach-members.js";
+import {
+    mayHoldScene,
+    reachFeature,
+    type Reached,
+    type ReachState,
+} from "./engine-reach-state.js";
+import { definedProperties, libraryArguments } from "./literals.js";
+import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import { isSceneNodeHandle } from "./engine-dispatch.js";
 import {
     engineCallName,
@@ -39,8 +59,20 @@ import type {
 import { isNullishConstant, isUndefinedConstant } from "./model.js";
 import { presentEngineHandleKind } from "./storage.js";
 import {
+    blockDoes,
+    leavesBlock,
+    type ProgramCode,
+    ProgramRuns,
+    ranBefore,
+    type Sought,
+    statementDoes,
+    waitedFor,
+    waits,
+    walkCode,
+} from "./program-runs.js";
+import {
     argumentAt,
-    containsReturn,
+    mayFallThrough,
     nestedBlocks,
     walker,
     walkFunction,
@@ -138,8 +170,10 @@ type SceneUse =
     /** It gives the scene nothing to draw. */
     | { readonly kind: "harmless" }
     | { readonly kind: "load" | "register" | "clusters" }
+    /** Another engine operation takes it, which registers nothing but may draw. */
+    | { readonly kind: "given" }
     | { readonly kind: "add"; readonly call: IrExpression }
-    /** Another local takes the scene. */
+    /** Another local takes the scene, or a list of them. */
     | { readonly kind: "alias"; readonly local: IrLocal };
 
 /** The properties of a node that change what adding it to a scene draws. */
@@ -211,6 +245,34 @@ function sceneLocal(value: IrExpression | undefined): IrLocal | undefined {
         : undefined;
 }
 
+/** The library operations that give each element of an array to a function, and keep none of them. */
+const passesElements = (name: string): boolean => {
+    const role = ELEMENT_CALLBACK_ROLES.get(name);
+    return (
+        role?.native === true &&
+        role.second === undefined &&
+        (role.returns === "void" ||
+            role.returns === "element" ||
+            role.returns === "list")
+    );
+};
+
+/** The operations that register a scene. */
+export const REGISTERS: ReadonlySet<string> = new Set([
+    "registerScene",
+    "registerSceneWithShadowSupport",
+]);
+
+/** The operations that make a scene. */
+const MAKES_SCENE: ReadonlySet<string> = new Set([
+    "createOverlayScene",
+    "createSceneContext",
+]);
+
+/** Whether `value` makes a scene. */
+const makesScene = (value: IrExpression): boolean =>
+    MAKES_SCENE.has(engineCallName(unview(value)) ?? "");
+
 const mayBeUndefined = (type: ts.Type): boolean =>
     unionMembers(type).some(
         ({ flags }) =>
@@ -221,6 +283,26 @@ const mayBeUndefined = (type: ts.Type): boolean =>
             0,
     );
 
+/** The list whose elements the library call `value` gives a program function, and that function. */
+function elementCall(
+    value: IrExpression,
+): { readonly list: IrExpression; readonly function: IrFunction } | undefined {
+    if (
+        value.kind !== "call" ||
+        value.callee.kind !== "intrinsic" ||
+        !value.callee.receiver ||
+        !passesElements(value.callee.name)
+    )
+        return undefined;
+    const given = argumentAt(value, 0);
+    const callback = given && unview(given);
+    // The third parameter is the list itself.
+    return callback?.kind === "closure" &&
+        callback.function.parameters.length < 3
+        ? { list: value.callee.receiver, function: callback.function }
+        : undefined;
+}
+
 /** Whether `call` passes nothing at `index`, no spread argument standing there. */
 function leavesOut(call: IrExpression, index: number): boolean {
     return (
@@ -230,23 +312,38 @@ function leavesOut(call: IrExpression, index: number): boolean {
     );
 }
 
-/** Whether a statement of a block may leave it before the next one. */
-function leavesBlock(statement: IrStatement): boolean {
-    const breaks = (each: IrStatement): boolean =>
-        each.kind === "break" ||
-        each.kind === "continue" ||
-        nestedBlocks(each).some((block) => block.statements.some(breaks));
-    return containsReturn(statement) || breaks(statement);
+/** Whether `statement` may run a function of the program, by a call or while it waits. */
+function runsProgram(statement: IrStatement): boolean {
+    let runs = waits(statement);
+    walker((value) => {
+        if (value.kind === "new") runs = true;
+        if (value.kind === "call" && value.callee.kind !== "intrinsic")
+            runs ||= engineCallName(value) === undefined;
+    }).block({ statements: [statement] });
+    return runs;
 }
 
-/** Whether `statement` waits, itself: a closure's awaits are its own. */
-function waits(statement: IrStatement): boolean {
-    let found = false;
-    walker((value) => {
-        if (value.kind === "await") found = true;
-    }).block({ statements: [statement] });
-    return found;
+/** The scene an expression gives what a registration is asked for, undefined for one that gives none. */
+type SceneGift = (
+    state: ReachState,
+    value: IrExpression,
+) => IrExpression | undefined;
+
+/** `loadEnvironment(scene, ...)` and the other loads of a scene's environment. */
+const environmentGift: SceneGift = (state, value) =>
+    state.environmentLoads.has(value) ? argumentAt(value, 0) : undefined;
+
+/** The scene whose `imageProcessing` the store `value` writes. */
+function processedScene(value: IrExpression): IrExpression | undefined {
+    if (value.kind !== "assign" || value.target.kind !== "property")
+        return undefined;
+    const processing = unview(value.target.object);
+    return processing.kind === "property" ? processing.object : undefined;
 }
+
+/** `scene.imageProcessing.toneMapping = curve`. */
+const curveGift: SceneGift = (state, value) =>
+    state.toneMappingCurves.has(value) ? processedScene(value) : undefined;
 
 class SceneEnvironments {
     /** The program function each call calls. */
@@ -258,11 +355,22 @@ class SceneEnvironments {
         { readonly fn: IrFunction; readonly value: IrExpression }[]
     >();
     private readonly declared = new Set<IrLocal>();
-    /** The function each call that takes a scene is in. */
+    /** What the program puts in each local list of scenes. */
+    private readonly listed = new Map<IrLocal, IrExpression[]>();
+    /** Whether a registration takes a scene from elsewhere than where the program makes it. */
+    private readBack: boolean | undefined;
+    /** What the program runs, and when. */
+    private readonly runs: ProgramRuns;
+    /** How many times the program holds each function as a value, and the calls giving it each element of a list. */
+    private readonly held = new Map<IrFunction, number>();
+    private readonly elementCalls = new Map<IrFunction, IrExpression[]>();
+    /** The function each call that takes a scene, and each store turning its tone mapping on, is in. */
     private readonly owners = new Map<IrExpression, IrFunction>();
     /** Whether the program puts a node under another, which an addition then adds too. */
     private readonly parents: boolean;
-    /** Whether it gives a mesh a material the reach did not record. */
+    /** The expressions that may give a mesh a material. */
+    public readonly materialWrites: readonly IrExpression[];
+    /** Whether one gives a mesh a material the reach did not record. */
     private readonly reassigned: boolean;
     /** The type of a mesh, where the program has one. */
     private mesh: ts.Type | undefined;
@@ -271,15 +379,24 @@ class SceneEnvironments {
     /** The writes that may be a node's `parent`, `children` or `material`, by the expression making them. */
     private readonly nodeWrites = new Map<IrExpression, PropertyWrites>();
     private readonly functionLoads = new Map<string, boolean>();
+    /** The functions that may give the scene a local holds to code that could draw it (`functionsRunning`). */
+    private readonly exposing = new Map<
+        IrLocal,
+        ReadonlySet<IrFunction> | undefined
+    >();
     /** How many values each local, and each field name, holding an engine object takes, and whether run order missed one of them. */
     private readonly values = new Map<
         IrLocal | string,
         { readonly scene: boolean; count: number; missed: boolean }
     >();
 
-    public constructor(private readonly state: ReachState) {
+    public constructor(
+        private readonly state: ReachState,
+        private readonly gift: SceneGift,
+    ) {
         for (const [fn, sites] of state.callSites)
             for (const site of sites) this.callees.set(site, fn);
+        this.runs = new ProgramRuns(state);
         for (const fn of state.program.functions) this.index(fn);
         const asserted = new Set<ts.Type>();
         for (const view of this.views)
@@ -297,7 +414,9 @@ class SceneEnvironments {
                     !names || sought.some((name) => names.includes(name)),
             );
         this.parents = writes("parent", "children").length > 0;
-        this.reassigned = writes("material").some(
+        const materials = writes("material");
+        this.materialWrites = materials.map(([value]) => value);
+        this.reassigned = materials.some(
             ([value, { object }]) =>
                 !(value.kind === "assign"
                     ? presentEngineHandleKind(unview(object).type) === "mesh"
@@ -418,6 +537,21 @@ class SceneEnvironments {
                     value.arguments.some((each) => sceneLocal(each.value))
                 )
                     this.owners.set(value, fn);
+                if (this.state.toneMappingEnables.has(value))
+                    this.owners.set(value, fn);
+                const pushed = pushCall(value);
+                if (pushed) this.lists(pushed.local, pushed.value);
+                const each = elementCall(value);
+                if (each) {
+                    const calls = this.elementCalls.get(each.function);
+                    if (calls) calls.push(value);
+                    else this.elementCalls.set(each.function, [value]);
+                }
+                if (value.kind === "closure")
+                    this.held.set(
+                        value.function,
+                        (this.held.get(value.function) ?? 0) + 1,
+                    );
             },
             (statement) => {
                 visit.statement(statement);
@@ -425,9 +559,41 @@ class SceneEnvironments {
                 this.declared.add(statement.local);
                 if (!statement.initializer) return;
                 write(statement.local, statement.initializer);
+                this.lists(statement.local, statement.initializer);
                 this.gives(statement.local, statement.initializer, false);
             },
         );
+    }
+
+    /** Whether `local` holds a list of scenes. */
+    private holdsScenes(local: IrLocal): boolean {
+        const element = arrayElementType(this.state.checker, local.type);
+        return (
+            element !== undefined &&
+            presentEngineHandleKind(element) === "scene"
+        );
+    }
+
+    /** The local holding the scene, or the list of scenes, `value` reads: a scene's own, or its list's. */
+    private holder(value: IrExpression | undefined): IrLocal | undefined {
+        const read = value && unview(value);
+        const list = read?.kind === "element" ? unview(read.object) : read;
+        return list?.kind === "local" && this.holdsScenes(list.local)
+            ? list.local
+            : sceneLocal(read);
+    }
+
+    /** Notes that the list of scenes `list` is `value`, or takes it. */
+    private lists(list: IrLocal, value: IrExpression): void {
+        if (!this.holdsScenes(list)) return;
+        const literal = unview(value);
+        const values =
+            literal.kind === "array"
+                ? literal.elements.map((each) => each.value)
+                : [value];
+        const known = this.listed.get(list);
+        if (known) known.push(...values);
+        else this.listed.set(list, values);
     }
 
     /** Counts a value given to `holder`, a local or a program object's field by its name, `missed` where run order did not follow it. */
@@ -470,13 +636,18 @@ class SceneEnvironments {
         readonly statement: (value: IrStatement) => void;
     } {
         const uses = (value: IrExpression | undefined, use: SceneUse): void => {
-            const local = sceneLocal(value);
+            const local = this.holder(value);
             if (local) report(local, use);
         };
         const harmless = (value: IrExpression | undefined): void =>
             uses(value, { kind: "harmless" });
         const takes = (local: IrLocal, value: IrExpression): void => {
-            if (holdsScene(local)) uses(value, { kind: "alias", local });
+            const alias: SceneUse = { kind: "alias", local };
+            if (holdsScene(local)) uses(value, alias);
+            if (!this.holdsScenes(local)) return;
+            const list = unview(value);
+            if (list.kind !== "array") uses(value, alias);
+            else for (const each of list.elements) uses(each.value, alias);
         };
         const call = (value: IrExpression & { kind: "call" | "new" }): void => {
             const fn = this.callees.get(value);
@@ -486,6 +657,17 @@ class SceneEnvironments {
                     if (passed && !rest) takes(local, passed);
                 });
                 return;
+            }
+            const pushed = pushCall(value);
+            if (pushed && this.holdsScenes(pushed.local)) {
+                report(pushed.local, { kind: "harmless" });
+                takes(pushed.local, pushed.value);
+            }
+            const each = elementCall(value);
+            if (each) {
+                const [element] = each.function.parameters;
+                if (element && !element.rest) takes(element.local, each.list);
+                else harmless(each.list);
             }
             const name = engineCallName(value);
             if (name === undefined) return;
@@ -498,18 +680,24 @@ class SceneEnvironments {
                 uses(scene, { kind: "add", call: value });
             else if (name === "addClusteredLightContainer")
                 uses(scene, { kind: "clusters" });
-            else if (DRAWS_NOTHING.has(name))
-                for (const each of value.arguments) harmless(each.value);
+            else if (!REGISTERS.has(name))
+                for (const { value: given } of value.arguments)
+                    uses(given, {
+                        kind: DRAWS_NOTHING.has(name) ? "harmless" : "given",
+                    });
         };
         return {
             expression: (value) => {
                 switch (value.kind) {
                     case "local":
-                        if (holdsScene(value.local))
+                        if (this.holder(value))
                             report(value.local, { kind: "read" });
                         break;
                     case "property": {
-                        if (HOLDS_NO_DRAW.has(value.name))
+                        if (
+                            HOLDS_NO_DRAW.has(value.name) ||
+                            value.name === "length"
+                        )
                             harmless(value.object);
                         // Its attachments, which another scene draws into too.
                         const task = unview(value.object);
@@ -550,6 +738,8 @@ class SceneEnvironments {
             statement: (statement) => {
                 if (statement.kind === "declare" && statement.initializer)
                     takes(statement.local, statement.initializer);
+                if (statement.kind === "for-of")
+                    takes(statement.local, statement.iterable);
                 if (statement.kind === "if" || statement.kind === "loop")
                     harmless(statement.test);
                 if (statement.kind !== "expression") return;
@@ -563,19 +753,73 @@ class SceneEnvironments {
 
     /**
      * Whether every scene the registration `call` registers has its
-     * environment: one the reach knows, where the program loads it; another,
-     * where the program gives it one before it. The runtime draws a scene with
-     * the environment it has then, and refuses a frame before a later load.
+     * environment: one the reach knows, where the program loads it and no
+     * load may come later; another, where the program gives it one before it.
+     * A scene is built with the environment it has then.
      */
     public loaded(call: IrExpression): boolean {
         const topologies = this.state.sceneRegistrationTopologies.get(call);
         if (
             !this.guesses(true) &&
-            topologies?.every((topology) => topology?.loadsEnvironment)
+            topologies?.every((topology) => this.given(topology))
         )
             return true;
+        return this.givenBefore(call);
+    }
+
+    /** Whether the program gives every scene the registration `call` registers what the gift is before it. */
+    public givenBefore(call: IrExpression): boolean {
         const local = sceneLocal(argumentAt(call, 0));
         return local !== undefined && this.loadedBefore(call, local, new Set());
+    }
+
+    /** Whether a scene has its environment before anything registers it. */
+    public given(topology: ObjectFacts["sceneTopologyState"]): boolean {
+        return (
+            topology?.loadsEnvironment === true &&
+            ![...this.state.lateEnvironments.values()].some(({ unlit }) =>
+                unlit.has(topology),
+            )
+        );
+    }
+
+    /**
+     * Whether the store `site` to a scene's `imageProcessing` stands beside
+     * one that gives that scene what the gift is, nothing else taking the
+     * scene between the two.
+     */
+    public paired(site: IrExpression): boolean {
+        const local = sceneLocal(processedScene(site));
+        const fn = this.owners.get(site);
+        const [at, ...outer] = (fn && this.runs.path(fn.body, site)) ?? [];
+        if (!local || !at) return false;
+        if (this.givenAbove([at, ...outer], local) === true) return true;
+        const rest = at.block.statements.slice(at.index + 1);
+        const gives = rest.findIndex((each) => this.loads(each, local));
+        // What took the scene earlier may register it from a function it runs.
+        const [given] = rest.slice(gives);
+        const between = rest.slice(
+            0,
+            given?.kind === "expression" ? gives : gives + 1,
+        );
+        return (
+            this.blockLoads({ statements: rest }, local, false) &&
+            !(this.escapes(local) && between.some(runsProgram))
+        );
+    }
+
+    /** Whether the last statement of `path` above its end that gives or stores `local` gives it; undefined where none does. */
+    private givenAbove(
+        path: readonly { readonly block: IrBlock; readonly index: number }[],
+        local: IrLocal,
+    ): boolean | undefined {
+        for (const { block, index } of path)
+            for (let before = index - 1; before >= 0; before--) {
+                const statement = block.statements[before]!;
+                if (this.loads(statement, local)) return true;
+                if (this.stores(statement, local)) return false;
+            }
+        return undefined;
     }
 
     /** Whether the scene `local` holds where `site` reads it has its environment. */
@@ -587,20 +831,18 @@ class SceneEnvironments {
         const fn = this.owners.get(site);
         if (!fn || seen.has(local)) return false;
         seen.add(local);
-        for (const { block, index } of this.path(fn.body, site) ?? [])
-            for (let before = index - 1; before >= 0; before--) {
-                const statement = block.statements[before]!;
-                if (this.loads(statement, local))
-                    return this.everyWriteLoads(local);
-                if (this.stores(statement, local)) return false;
-            }
+        const above = this.givenAbove(
+            this.runs.path(fn.body, site) ?? [],
+            local,
+        );
+        if (above !== undefined) return above && this.everyWriteLoads(local);
         const index = fn.parameters.findIndex((each) => each.local === local);
         // A call may leave a parameter its default value, another scene.
         return (
             index >= 0 &&
             !fn.parameters[index]!.initializer &&
             !local.reassigned &&
-            !!this.sitesOf(fn)?.every((each) => {
+            !!this.runs.sitesOf(fn)?.every((each) => {
                 const passed = sceneLocal(argumentAt(each, index));
                 return (
                     passed !== undefined &&
@@ -619,7 +861,7 @@ class SceneEnvironments {
             return false;
         return (this.writes.get(local) ?? []).every(({ fn, value }) => {
             if (isNullishConstant(value)) return true;
-            const [at] = this.path(fn.body, value) ?? [];
+            const [at] = this.runs.path(fn.body, value) ?? [];
             return (
                 at !== undefined &&
                 this.blockLoads(
@@ -631,34 +873,296 @@ class SceneEnvironments {
         });
     }
 
-    /** The calls of `fn`, where the program only calls it; undefined for one it also holds as a value or never calls. */
-    private sitesOf(fn: IrFunction): readonly IrExpression[] | undefined {
-        const sites = this.state.callSites.get(fn);
-        return sites?.length &&
-            (!this.state.referenced.has(fn) ||
-                this.state.calledDirectly.has(fn))
-            ? sites
-            : undefined;
+    /**
+     * Whether the scene `site` changes is one the program makes on its way
+     * there, nothing registering it on that way: it is built with the change.
+     */
+    public changedBeforeRegistered(site: IrExpression): boolean {
+        const local = this.holder(processedScene(site) ?? argumentAt(site, 0));
+        return (
+            local !== undefined &&
+            this.unregistered(local, site, new Set(), false)
+        );
     }
 
-    /** The blocks of `block` holding `sought`, the innermost first, each with the index of its statement. */
-    private path(
-        block: IrBlock,
-        sought: IrExpression,
-    ): { readonly block: IrBlock; readonly index: number }[] | undefined {
-        const index = block.statements.findIndex((statement) => {
-            let found = false;
-            walker((value) => {
-                if (value === sought) found = true;
-            }).block({ statements: [statement] });
-            return found;
-        });
-        if (index < 0) return undefined;
-        for (const nested of nestedBlocks(block.statements[index]!)) {
-            const inner = this.path(nested, sought);
-            if (inner) return [...inner, { block, index }];
+    /**
+     * Whether what `local` holds at `site`, a scene or a list of them, is made
+     * on the way there and registered by nothing on it, `followed` the locals
+     * it was already followed from, which the call `site` may pass it to, and
+     * `pending` whether what follows `site` in its function's caller may run
+     * before what the call `site` does.
+     */
+    private unregistered(
+        local: IrLocal,
+        site: IrExpression,
+        followed: ReadonlySet<IrLocal>,
+        pending: boolean,
+    ): boolean {
+        const fn = local.function;
+        const path = this.runs.path(fn.body, site);
+        if (!path || local.reassigned || followed.has(local)) return false;
+        const running = this.functionsRunning(
+            local,
+            (each) => this.risks(each, local, site, followed) > 0,
+        );
+        if (!running) return false;
+        const risks = (statements: readonly IrStatement[]): number =>
+            this.risks({ statements }, local, site, followed) +
+            this.runs.mentions(statements, running);
+        /** What `statement` does outside its blocks `inner`. */
+        const outside = (
+            statement: IrStatement,
+            inner: readonly IrBlock[],
+        ): number =>
+            inner.reduce(
+                (left, { statements }) => left - risks(statements),
+                risks([statement]),
+            );
+        const passes = (statement: IrStatement): boolean => {
+            // A branch that leaves the function does not lead to the site.
+            const branches =
+                statement.kind === "if" ? nestedBlocks(statement) : [];
+            return (
+                outside(statement, branches) === 0 &&
+                branches.every(
+                    (branch) =>
+                        !mayFallThrough(branch) ||
+                        branch.statements.every(passes),
+                )
+            );
+        };
+        const from = new Set([...followed, local]);
+        const at = path[0]!;
+        if (risks([at.block.statements[at.index]!]) > 0) return false;
+        for (const [level, { block, index }] of path.entries()) {
+            const before = block.statements.slice(0, index);
+            const made = before
+                .map((each) => each.kind === "declare" && each.local === local)
+                .lastIndexOf(true);
+            if (!before.slice(made + 1).every(passes)) return false;
+            const declared = before[made];
+            if (declared?.kind === "declare")
+                return this.madeUnregistered(
+                    local,
+                    declared.initializer,
+                    site,
+                    from,
+                    pending,
+                );
+            const outer = path[level + 1];
+            const around = outer?.block.statements[outer.index];
+            if (!around) continue;
+            if (around.kind === "for-of" && around.local === local) {
+                const list = this.holder(around.iterable);
+                return (
+                    list !== undefined &&
+                    this.unregistered(list, site, from, pending)
+                );
+            }
+            if (ranBefore(around, block, risks) > 0) return false;
         }
-        return [{ block, index }];
+        const index = fn.parameters.findIndex((each) => each.local === local);
+        const parameter = fn.parameters[index];
+        if (!parameter || parameter.rest || parameter.initializer) return false;
+        const elements = this.elementCalls.get(fn) ?? [];
+        const calls =
+            elements.length > 0 && this.held.get(fn) === elements.length
+                ? (this.state.callSites.get(fn) ?? [])
+                : this.runs.sitesOf(fn);
+        if (!calls || (index > 0 && elements.length > 0)) return false;
+        // What follows an await runs after what follows a call left alone.
+        const waited =
+            pending ||
+            (fn.async &&
+                path.some(({ block, index }) =>
+                    block.statements.slice(0, index + 1).some(waits),
+                ));
+        const to = new Set([local]);
+        return [...calls, ...elements].every((call) => {
+            const waiting = waitedFor(call);
+            if (waited && !waiting) return false;
+            const left = waited && waiting?.returned === true;
+            const passed = this.holder(
+                elementCall(call)?.list ?? argumentAt(call, index),
+            );
+            return (
+                passed !== undefined &&
+                this.unregistered(passed, call, to, left)
+            );
+        });
+    }
+
+    /** Whether `made`, which declares `local`, makes its scenes, none registered on the way to `site` (`unregistered`). */
+    private madeUnregistered(
+        local: IrLocal,
+        made: IrExpression | undefined,
+        site: IrExpression,
+        from: ReadonlySet<IrLocal>,
+        pending: boolean,
+    ): boolean {
+        if (!made) return false;
+        if (makesScene(made)) return true;
+        const source = this.holder(made);
+        if (source) return this.unregistered(source, site, from, pending);
+        const listed = this.listed.get(local);
+        if (unview(made).kind !== "array" || !listed) return false;
+        const scenes = listed.map((each) => sceneLocal(each));
+        return listed.every((value, index) => {
+            if (makesScene(value)) return true;
+            const scene = scenes[index];
+            const [write, ...others] = (scene && this.writes.get(scene)) ?? [];
+            // Listed once, beside where it is made: a scene of its own.
+            const [at] = this.runs.path(local.function.body, value) ?? [];
+            const declared = at?.block.statements.findIndex(
+                (each) => each.kind === "declare" && each.local === scene,
+            );
+            if (
+                !scene ||
+                !at ||
+                !write ||
+                others.length > 0 ||
+                !makesScene(write.value) ||
+                scenes.indexOf(scene) !== index ||
+                declared === undefined ||
+                declared < 0
+            )
+                return false;
+            return this.runs
+                .path(local.function.body, site)
+                ?.some(({ block }) => block === at.block)
+                ? this.unregistered(scene, site, from, pending)
+                : !this.exposesAny(
+                      at.block.statements.slice(declared + 1),
+                      scene,
+                      site,
+                      from,
+                  );
+        });
+    }
+
+    /**
+     * How many times `code` may register what `local` holds or give it
+     * to code this module does not follow; the call `site` passing it to a
+     * local of `followed` does neither, nor another statement taking it there.
+     */
+    private risks(
+        code: ProgramCode,
+        local: IrLocal,
+        site: IrExpression,
+        followed: ReadonlySet<IrLocal>,
+    ): number {
+        let risks = 0;
+        let call: IrExpression | undefined;
+        const visit = this.visitor((used, use) => {
+            if (used !== local) return;
+            if (use.kind === "read") risks++;
+            else if (
+                use.kind === "alias"
+                    ? followed.has(use.local)
+                        ? call === undefined || call === site
+                        : !this.mayRegister(use.local)
+                    : !this.registers(use)
+            )
+                risks--;
+        });
+        walkCode(
+            code,
+            (value) => {
+                call =
+                    (value.kind === "call" || value.kind === "new") &&
+                    !pushCall(value)
+                        ? value
+                        : undefined;
+                visit.expression(value);
+            },
+            (statement) => {
+                call = undefined;
+                visit.statement(statement);
+            },
+        );
+        return risks;
+    }
+
+    /** Whether `statements`, or a function they run, may register what `local` holds (`risks`). */
+    private exposesAny(
+        statements: readonly IrStatement[],
+        local: IrLocal,
+        site: IrExpression,
+        followed: ReadonlySet<IrLocal>,
+    ): boolean {
+        const running = this.functionsRunning(
+            local,
+            (each) => this.risks(each, local, site, followed) > 0,
+        );
+        return (
+            !running ||
+            this.risks({ statements }, local, site, followed) > 0 ||
+            this.runs.mentions(statements, running) > 0
+        );
+    }
+
+    /**
+     * The functions that do to what `local` holds what `test` looks for, the
+     * enclosing ones' local, and those holding or calling one; undefined where
+     * the program runs one this module does not see it call.
+     */
+    private functionsRunning(
+        local: IrLocal,
+        test: (fn: IrFunction) => boolean,
+    ): ReadonlySet<IrFunction> | undefined {
+        return this.runs.running(
+            this.state.program.functions.filter(
+                (each) =>
+                    each !== local.function &&
+                    each.captures.includes(local) &&
+                    test(each),
+            ),
+            (user) => user === local.function,
+        );
+    }
+
+    /**
+     * Whether `use` registers the scene, or gives it to an engine object the
+     * program may read it back from where it registers one.
+     */
+    private registers(use: SceneUse): boolean {
+        this.readBack ??= ![
+            ...this.state.sceneRegistrationTopologies.keys(),
+        ].every((call) => this.sources(argumentAt(call, 0), new Set()));
+        return (
+            use.kind === "register" || (use.kind === "given" && this.readBack)
+        );
+    }
+
+    /** Whether other code than what names `local` may register what it holds. */
+    private escapes(local: IrLocal): boolean {
+        let unknown = 0;
+        for (const use of this.uses.get(local) ?? []) {
+            unknown += use.kind === "read" ? 1 : -1;
+            if (
+                use.kind === "alias"
+                    ? this.mayRegister(use.local)
+                    : use.kind !== "register" && this.registers(use)
+            )
+                return true;
+        }
+        return unknown > 0;
+    }
+
+    /** Whether the program may register what `local` holds, wherever it gives it. */
+    private mayRegister(local: IrLocal): boolean {
+        const locals = new Set([local]);
+        for (const each of locals) {
+            if (each.reassigned || this.listed.has(each)) return true;
+            let unknown = 0;
+            for (const use of this.uses.get(each) ?? []) {
+                if (this.registers(use)) return true;
+                unknown += use.kind === "read" ? 1 : -1;
+                if (use.kind === "alias") locals.add(use.local);
+            }
+            if (unknown > 0) return true;
+        }
+        return false;
     }
 
     private stores(statement: IrStatement, local: IrLocal): boolean {
@@ -682,17 +1186,32 @@ class SceneEnvironments {
 
     /** Whether `statement` may give the scene `local` holds to code that could draw it. */
     private exposes(statement: IrStatement, local: IrLocal): boolean {
+        if (!this.exposing.has(local))
+            this.exposing.set(
+                local,
+                this.functionsRunning(local, (fn) =>
+                    this.exposesHere(fn, local),
+                ),
+            );
+        const running = this.exposing.get(local);
+        return (
+            !running ||
+            this.exposesHere({ statements: [statement] }, local) ||
+            this.runs.mentions([statement], running) > 0
+        );
+    }
+
+    /** Whether `code` itself does what `exposes` looks for. */
+    private exposesHere(code: ProgramCode, local: IrLocal): boolean {
         let unknown = 0;
         let exposed = false;
         const visit = this.visitor((used, use) => {
             if (used !== local) return;
             if (use.kind === "read") unknown++;
-            else unknown--;
+            else if (use.kind !== "given") unknown--;
             if (use.kind === "register" || use.kind === "alias") exposed = true;
         });
-        walker(visit.expression, visit.statement).block({
-            statements: [statement],
-        });
+        walkCode(code, visit.expression, visit.statement);
         return exposed || unknown > 0;
     }
 
@@ -706,95 +1225,40 @@ class SceneEnvironments {
         local: IrLocal,
         running: boolean,
     ): boolean {
-        for (const statement of block.statements) {
-            if (this.loads(statement, local)) return true;
-            if (
-                leavesBlock(statement) ||
-                this.stores(statement, local) ||
-                this.exposes(statement, local) ||
-                (running && waits(statement))
-            )
-                return false;
-        }
-        return false;
+        return blockDoes(block, this.load(local, running));
     }
 
     /** Whether running `statement` always gives the scene `local` holds its environment. */
     private loads(statement: IrStatement, local: IrLocal): boolean {
-        const value = (each: IrExpression | undefined): boolean =>
-            each !== undefined && this.evaluates(each, local, false);
-        const block = (each: IrBlock | undefined): boolean =>
-            each !== undefined && this.blockLoads(each, local, false);
-        switch (statement.kind) {
-            case "expression":
-            case "throw":
-            case "return":
-                return value(statement.value);
-            case "declare":
-                return value(statement.initializer);
-            case "block":
-            case "labeled":
-                return block(statement.body);
-            case "if":
-                return (
-                    value(statement.test) ||
-                    (block(statement.then) && block(statement.otherwise))
-                );
-            case "try":
-                return (
-                    block(statement.finalizer) ||
-                    (!statement.handler && block(statement.body))
-                );
-            case "for-of":
-                return value(statement.iterable);
-            case "for-in":
-                return value(statement.object);
-            case "switch":
-                return value(statement.discriminant);
-            default:
-                return false;
-        }
+        return statementDoes(statement, this.load(local, false));
     }
 
-    /** Whether evaluating `value` always gives the scene `local` holds its environment, `awaited` where its promise is. */
-    private evaluates(
-        value: IrExpression,
-        local: IrLocal,
-        awaited: boolean,
-    ): boolean {
-        const each = (inner: IrExpression): boolean =>
-            this.evaluates(inner, local, false);
-        switch (value.kind) {
-            case "await":
-                return this.evaluates(value.value, local, true);
-            case "view":
-                return this.evaluates(value.value, local, awaited);
-            case "assign":
-                return value.operator === undefined && each(value.value);
-            case "sequence":
-                return value.expressions.some(each);
-            case "array":
-                return value.elements.some((element) => each(element.value));
-            case "logical":
-                return each(value.left);
-            case "conditional":
-                return (
-                    each(value.test) ||
-                    (each(value.then) && each(value.otherwise))
-                );
-            case "call":
-                if (value.optional) return false;
-                if (value.arguments.some((argument) => each(argument.value)))
-                    return true;
-                if (this.state.environmentLoads.has(value))
-                    return sceneLocal(argumentAt(value, 0)) === local;
-                return this.callLoads(value, local, awaited);
-            default:
-                return false;
-        }
+    /** What gives the scene `local` holds its environment; one whose failure is handled may not. */
+    private load(local: IrLocal, running: boolean): Sought {
+        return {
+            does: (value, waiting) => {
+                const given = this.gift(this.state, value);
+                return given && !(value.kind === "call" && value.optional)
+                    ? sceneLocal(given) === local && !waiting?.handled
+                    : undefined;
+            },
+            called: (call, waiting) =>
+                !waiting?.handled &&
+                this.callLoads(
+                    call,
+                    local,
+                    waiting !== undefined && !(waiting.returned && running),
+                ),
+            stops: (statement) =>
+                leavesBlock(statement) ||
+                this.stores(statement, local) ||
+                this.exposes(statement, local) ||
+                (running && waits(statement)),
+            handles: false,
+        };
     }
 
-    /** Whether the program function `call` calls always gives the scene it passes from `local` its environment. */
+    /** Whether the program function `call` calls, its promise `awaited` or not, always gives the scene it passes from `local` its environment. */
     private callLoads(
         call: IrExpression,
         local: IrLocal,
@@ -840,8 +1304,12 @@ class SceneEnvironments {
             let unknown = 0;
             for (const use of this.uses.get(local) ?? []) {
                 if (use.kind === "read") unknown++;
-                else unknown--;
-                if (use.kind === "alias") locals.add(use.local);
+                else if (use.kind !== "given") unknown--;
+                if (use.kind === "alias") {
+                    // A list holds other scenes than the ones registered.
+                    if (!holdsScene(use.local)) return undefined;
+                    locals.add(use.local);
+                }
                 if (use.kind === "clusters") clusteredLights = true;
                 if (use.kind !== "add") continue;
                 const addition = this.state.sceneAdditions.get(use.call);
@@ -876,13 +1344,7 @@ class SceneEnvironments {
         locals: Set<IrLocal>,
     ): boolean {
         if (!value) return false;
-        const name = engineCallName(unview(value));
-        if (
-            name === "createSceneContext" ||
-            name === "createOverlayScene" ||
-            isNullishConstant(value)
-        )
-            return true;
+        if (makesScene(value) || isNullishConstant(value)) return true;
         const local = sceneLocal(value);
         if (!local) return false;
         if (locals.has(local)) return true;
@@ -898,7 +1360,7 @@ class SceneEnvironments {
         return (
             writes &&
             (!initializer || this.sources(initializer, locals)) &&
-            !!this.sitesOf(local.function)?.every((site) => {
+            !!this.runs.sitesOf(local.function)?.every((site) => {
                 const passed = argumentAt(site, index);
                 // Left out, it is the default value.
                 return passed || !initializer
@@ -909,31 +1371,80 @@ class SceneEnvironments {
     }
 }
 
+/** The expressions of the program that may give a mesh a material, however they are written. */
+export const materialWrites = (state: ReachState): readonly IrExpression[] =>
+    new SceneEnvironments(state, environmentGift).materialWrites;
+
 /**
- * Records, in a program that makes several scenes, what those it registers
- * without an environment draw. An asset may bring the environment the program
- * draws with.
+ * Leaves of the changes the walk noted (`noteSceneChange`) those that may
+ * come once their scene is registered. Run order tells the others where it
+ * walks every registration of the scene, each function's where it is called;
+ * else the program does, where it makes the scene on the way to the change
+ * (`SceneEnvironments.changedBeforeRegistered`).
+ */
+export function settleLateChanges(state: ReachState): void {
+    const { lateEnvironments, lateFogs, lateToneMappings } = state;
+    const changes = [lateEnvironments, lateFogs, lateToneMappings];
+    for (const late of changes)
+        for (const [site, { ordered, scenes }] of late)
+            if (
+                ordered &&
+                ![...scenes].some((scene) =>
+                    mayHoldScene(state.unorderedRegistrations, scene),
+                )
+            )
+                late.delete(site);
+    if (changes.every(({ size }) => size === 0)) return;
+    const scenes = new SceneEnvironments(state, environmentGift);
+    for (const late of changes)
+        for (const site of late.keys())
+            if (scenes.changedBeforeRegistered(site)) late.delete(site);
+    // An added asset's environment is its document's to tell.
+    const [environment] = [
+        ...[...lateEnvironments.keys()].filter((site) =>
+            state.environmentLoads.has(site),
+        ),
+        ...lateToneMappings.keys(),
+    ];
+    const [fog] = lateFogs.keys();
+    if (environment)
+        reachFeature(state, "scene:late-environment", environment.node);
+    if (fog) reachFeature(state, "renderer:late-fog", fog.node);
+}
+
+/**
+ * Records what the scenes a program registers without an environment draw:
+ * those of a program that makes several, or one whose environment comes once
+ * it is registered. An asset may bring the environment the program draws with.
  */
 export function recordEnvironmentlessScenes(state: ReachState): void {
     const registrations = [...state.sceneRegistrationTopologies];
     const { registeredTopologies } = state;
-    if (state.scenes.length < 2 || registeredTopologies.length === 0) return;
-    const scenes = new SceneEnvironments(state);
-    const guessed = scenes.guesses(true);
+    const several = state.scenes.length > 1;
+    const late = [...state.lateEnvironments.values()].some(
+        ({ unlit }) => unlit.size > 0,
+    );
+    if ((!several && !late) || registeredTopologies.length === 0) return;
+    const scenes = new SceneEnvironments(state, environmentGift);
+    const guessed = several && scenes.guesses(true);
     // The one scene registered may be any of them, whose lights differ.
-    if (guessed || registeredTopologies.every((topology) => !topology))
+    if (
+        several &&
+        (guessed || registeredTopologies.every((topology) => !topology))
+    )
         registeredTopologies.push(undefined);
     if (
-        registeredTopologies.length < 2 ||
+        (!late && registeredTopologies.length < 2) ||
         (!guessed &&
             registrations.every(([, topologies]) =>
-                topologies.every((topology) => topology?.loadsEnvironment),
+                topologies.every((topology) => scenes.given(topology)),
             ))
     )
         return;
     const without = registrations
         .map(([call]) => call)
         .filter((call) => !scenes.loaded(call));
+    if (!several && without.length === 0) return;
     state.sceneManifest.recordEnvironmentlessScenes(
         scenes.draws(without),
         without.flatMap((call) =>
@@ -942,4 +1453,34 @@ export function recordEnvironmentlessScenes(state: ReachState): void {
                 : (state.sceneRegistrationTopologies.get(call) ?? []),
         ),
     );
+}
+
+/**
+ * Records the pin's default curve among those the program selects where a
+ * scene may map its tones with none selected: its group composes with the
+ * default one. An asset may turn tone mapping on too (EXT_lights_image_based),
+ * which its packaged document tells.
+ */
+export function recordToneMappingCurves(state: ReachState): void {
+    const { sceneManifest } = state;
+    const { selectedToneMappings } = sceneManifest;
+    if (
+        [...selectedToneMappings].every(
+            (name) => name === defaultToneMappingName,
+        )
+    )
+        return;
+    const scenes = new SceneEnvironments(state, curveGift);
+    if ([...state.toneMappingEnables].some((store) => !scenes.paired(store)))
+        sceneManifest.selectToneMapping(defaultToneMappingName);
+    else if (state.features.has("loader:gltf")) {
+        const unset = [...state.sceneRegistrationTopologies.keys()].filter(
+            (call) => !scenes.givenBefore(call),
+        );
+        if (scenes.draws(unset)?.assets?.length !== 0)
+            sceneManifest.recordUnsetAssetToneMapping();
+    }
+    const [store] = state.toneMappingCurves;
+    if (selectedToneMappings.size > 1 && store)
+        reachFeature(state, "renderer:tone-mapping-curves", store.node);
 }

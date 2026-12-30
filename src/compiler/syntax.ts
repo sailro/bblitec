@@ -1474,8 +1474,32 @@ export function refuseProtoSetter(
 }
 
 /**
+ * `members` where V8 sets them: of a literal that starts with a spread, the
+ * accessors between it and the next spread or computed key come after the
+ * other members there.
+ */
+function accessorsLast(
+    members: readonly ts.ObjectLiteralElementLike[],
+): readonly ts.ObjectLiteralElementLike[] {
+    const [first, ...rest] = members;
+    if (!first || !ts.isSpreadAssignment(first)) return members;
+    const end = rest.findIndex(
+        (member) =>
+            ts.isSpreadAssignment(member) ||
+            ts.isComputedPropertyName(member.name),
+    );
+    const run = rest.slice(0, end < 0 ? rest.length : end);
+    return [
+        first,
+        ...run.filter((member) => !ts.isAccessor(member)),
+        ...run.filter(ts.isAccessor),
+        ...rest.slice(run.length),
+    ];
+}
+
+/**
  * The members of an object literal (or of its properties, spreads already
- * expanded), in evaluation order. `keyOf` reads a key: the syntax's by
+ * expanded), in the order they set it. `keyOf` reads a key: the syntax's by
  * default, a lowering's resolver where the checker or generation fixes a
  * computed key.
  */
@@ -1483,32 +1507,31 @@ export function objectLiteralMembers(
     object: ts.ObjectLiteralExpression | readonly ts.ObjectLiteralElementLike[],
     keyOf: (name: ts.PropertyName) => string | undefined = propertyKey,
 ): ObjectMember[] {
-    return ("properties" in object ? object.properties : object).map(
-        (node): ObjectMember => {
-            if (ts.isSpreadAssignment(node)) return { kind: "spread", node };
-            if (ts.isShorthandPropertyAssignment(node))
-                return {
-                    kind: "shorthand",
-                    node,
-                    key: node.name.text,
-                    value: node.name,
-                };
-            if (ts.isPropertyAssignment(node))
-                return isProtoSetter(node)
-                    ? { kind: "proto", node, value: node.initializer }
-                    : {
-                          kind: "property",
-                          node,
-                          key: keyOf(node.name),
-                          value: node.initializer,
-                      };
+    const members = "properties" in object ? object.properties : object;
+    return accessorsLast(members).map((node): ObjectMember => {
+        if (ts.isSpreadAssignment(node)) return { kind: "spread", node };
+        if (ts.isShorthandPropertyAssignment(node))
             return {
-                kind: ts.isMethodDeclaration(node) ? "method" : "accessor",
+                kind: "shorthand",
                 node,
-                key: keyOf(node.name),
+                key: node.name.text,
+                value: node.name,
             };
-        },
-    );
+        if (ts.isPropertyAssignment(node))
+            return isProtoSetter(node)
+                ? { kind: "proto", node, value: node.initializer }
+                : {
+                      kind: "property",
+                      node,
+                      key: keyOf(node.name),
+                      value: node.initializer,
+                  };
+        return {
+            kind: ts.isMethodDeclaration(node) ? "method" : "accessor",
+            node,
+            key: keyOf(node.name),
+        };
+    });
 }
 
 /** A member storing named data: a property or shorthand with a known key. */

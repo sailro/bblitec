@@ -9,11 +9,11 @@ using ComputeOffsets = js::Array<double>;
 using ComputeOffsetGroups = js::Array<std::optional<ComputeOffsets>>;
 struct ComputeDispatchSize {
     double x = 0;
-    std::optional<double> y, z;
+    std::optional<double> y{}, z{};
 };
 struct ComputeDispatchOptions {
-    ComputeDispatchSize size;
-    std::optional<bool> enabled;
+    ComputeDispatchSize size{};
+    std::optional<bool> enabled{};
 };
 struct ComputeDispatch {
     std::shared_ptr<ComputeShader> shader;

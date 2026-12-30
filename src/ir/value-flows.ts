@@ -1,29 +1,14 @@
 /**
- * Which objects of a program each of its places may hold, answered for the
- * objects and the places asked for alone: a value flows one way, from where
- * it is made to every place it is given to, and a property is one of the
- * objects its owner's place may hold.
+ * Which objects of a program each of its places may hold: a value flows one
+ * way, from where it is made to every place it is given to, and a property is
+ * one of the objects its owner's place may hold.
  *
- * An object is `followed` once every place holding it is asked for, a place
- * `wanted` once everything it holds is. Each asks for what it depends on:
- * a place, for those flowing to it; a followed object stored in a property,
- * for the owners of that property and, then, for the readers of theirs.
- *
- * What a question found serves the next ones. One reaching most of a large
- * program is given up (`SPARE_VISITS`): it leaves no trace but the object or
- * the place it was about, and gives up with it any other that comes to depend
- * on it.
+ * The first question finds the flows of the whole program, every object to
+ * every place it reaches (an inclusion analysis, `solve`): each object meets
+ * a place once, where it goes on to the places that one flows to and meets the
+ * reads, the stores and the writes of it. What they add reaches the objects
+ * that came before, so the answers are of all the program says.
  */
-
-/**
- * How many times the questions a program has given up may have had an object
- * meet a place. Each question may take a quarter of what is left of them, and
- * at least `LEAST_VISITS`; `BBLITE_LITERAL_VISITS` sets another number.
- */
-const SPARE_VISITS = 3_000_000;
-const LEAST_VISITS = 20_000;
-/** How many changes a question may make, whatever its visits: each is held to be taken back, and an array holds some 100 million at most. */
-const MOST_CHANGES = 2 ** 25;
 
 /** What an object holds as an element, or a collection as a value. */
 export const ELEMENTS = "@elements";
@@ -33,9 +18,20 @@ export const NAMES = "@names";
 export const INDEXED = "@indexed";
 /** All it holds under a name or as an element: what a read of a key only the run knows gives. */
 export const EVERY = "@every";
+/** The name a store writes that replaces only numbers it found not finite, whatever their names. */
+export const NOT_FINITE = "@notFinite";
+/** What begins the name of an element a host writes of what one of its own objects holds; alone, of whichever. */
+export const OF_HOST = "@host ";
+/** What a promise settles to, a WeakRef holds. */
+export const SETTLED = "@value";
+/** A map's keys. */
+export const KEYS = "@key";
 /** What a call gives a function and what it answers: an argument by its index (`argumentKey`), its receiver and its result. */
 export const RESULT = "@result";
 export const RECEIVER = "@this";
+/** What its calls give a function that it answers as it is given it: a read of `RESULT` gives it too, one of `MADE_RESULT` only the rest. */
+export const PASSED_ON = "@passed";
+export const MADE_RESULT = "@made";
 
 /** The key of a call's argument `index`; with `onwards`, of one that may be any from there on. */
 export const argumentKey = (index: number, onwards = false): string =>
@@ -54,153 +50,191 @@ export function argumentOf(
 
 const isGiven = (key: string): boolean =>
     key === RECEIVER || ARGUMENT_KEY.test(key);
+/** Whether a call gives or takes a key, which only a function holds. */
+const isOfCall = (key: string): boolean =>
+    key === RESULT || key === PASSED_ON || key === MADE_RESULT || isGiven(key);
 const isName = (key: string): boolean => !key.startsWith("@");
 /** Whether a copy of an object's properties takes a key: a name, a symbol's or one only the run knows. */
 const isCopied = (key: string): boolean =>
-    isName(key) || key.startsWith("@@") || key === ELEMENTS || key === NAMES;
+    isNamed(key) || key === ELEMENTS || key === NAMES;
+/** Whether a key is of one name or symbol the program says. */
+const isNamed = (key: string): boolean => isName(key) || key.startsWith("@@");
 const isIndex = (key: string): boolean => /^\d+$/.test(key);
+/** Whether a key is of an element: its index, or whichever. */
+export const isElementKey = (key: string): boolean =>
+    key === ELEMENTS || key === INDEXED || isIndex(key);
 /** What each read of a key only the run knows gathers. */
 const GATHERED = new Map<string, (key: string) => boolean>([
     [EVERY, isCopied],
     [INDEXED, (key) => key === ELEMENTS || key === NAMES || isIndex(key)],
 ]);
 
+/** Whether a copy finds a key by asking what it copies: what a host's object holds, no store tells. */
+const isDrawn = (key: string): boolean =>
+    GATHERED.has(key) || (isCopied(key) && key !== NAMES);
+
+/** The keys a read of `key` may find its value under. */
+function* keysRead(key: string): Generator<string> {
+    if (key === MADE_RESULT) {
+        yield RESULT;
+        return;
+    }
+    yield key;
+    if (key === RESULT) yield PASSED_ON;
+    if (!isName(key)) return;
+    yield NAMES;
+    if (isIndex(key)) yield ELEMENTS;
+}
+
+/** What the objects of the engine or the platform hold beside what the program stores in them. */
+export interface Host {
+    /** What a read of a key gives. */
+    readonly gives: (key: string) => Place | undefined;
+    /** Where a store of a key goes, for objects sharing what they hold; none where each holds its own. */
+    readonly takes?: (key: string) => Place | undefined;
+}
+
+/** What a copy holds under the names the type of what it copies hides (`ValueFlows.copy`). */
+interface Hidden {
+    /** The names it holds none of it under. */
+    readonly known: ReadonlySet<string>;
+    readonly gives: Host["gives"];
+}
+
+/** What is done with each property an object comes to hold. */
+interface Visitor {
+    readonly keep: (key: string, value: Place) => void;
+    readonly hide: (hidden: Hidden) => void;
+    readonly draw: (host: Host) => void;
+}
+
+/**
+ * What an object is, where the source says so: a collection of the library,
+ * a value of JSON (a record or an array), or a record, which is none (an
+ * object literal, a function, an instance of a class of its own).
+ */
+export type ObjectKind =
+    "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "json" | "record";
+
 /** An object the program or its host makes, or the ones one expression makes. */
-export interface MadeObject {
+export class MadeObject {
     /** What it holds, by key. */
-    readonly contents: Map<string, Place>;
-    /** What a question reads each key of it into (`everyContent`). */
-    readonly read: Map<string, Place>;
+    readonly contents = new Map<string, Place>();
+    /** What reads the keys it holds nothing under so far. */
+    asked: Map<string, Place[]> | undefined;
     /** The keys a store gives it a value under, or a copy of another. */
-    readonly kept: Set<string>;
-    /** The places found to hold it. */
-    readonly places: Set<Place>;
-    /** Whether `places` is every place that may. */
-    followed: boolean;
-    /** Whether what it holds was asked for, and so every store in what it copies. */
-    filled: boolean;
+    kept: Set<string> | undefined;
     /** The names a store writes. */
-    readonly written: Set<string>;
+    written: Set<string> | undefined;
     /** Whether a store may write any name, or code not followed any at any depth. */
-    writtenAny: boolean;
-    /** What a function does with what a call gives it (`givenBy`), by `flow`, `store` and `content` alone: a question given up takes these back. */
-    given?: (key: string, value: Place) => void;
-    /** The objects a call of which calls this one. */
-    readonly calledAs: MadeObject[];
-    readonly copiedTo: Copied[];
-    readonly copiedFrom: MadeObject[];
+    writtenAny = false;
+    /** What a function does with what a call gives it: called once for each key of it, with the place of all it is given there. An object with none is no function, and a call of it does nothing. */
+    given: ((key: string, value: Place) => void) | undefined;
+    visitor: Visitor | undefined;
+    copiedTo: Set<MadeObject> | undefined;
+    /** The hosts whose objects it copies, at any remove. */
+    draws: Set<Host> | undefined;
+    hides: Set<Hidden> | undefined;
+    /** What reads a name it hides no value under so far. */
+    askedHidden: { readonly key: string; readonly to: Place }[] | undefined;
+
+    /** `host`: whose object it is, where not the program's. */
+    constructor(
+        readonly kind?: ObjectKind,
+        readonly host?: Host,
+    ) {}
+
+    /** Keeps only what it holds, and what is written of it. */
+    settle(): void {
+        this.given = this.visitor = undefined;
+        this.asked = this.kept = this.copiedTo = this.hides = undefined;
+        this.askedHidden = undefined;
+    }
 }
 
-interface Copied {
-    readonly object: MadeObject;
-    readonly taking: Taking;
-}
-
-/** Which names a copy takes; any, where absent. */
-export type CopiedNames = (name: string) => boolean;
-
-/** What a copy takes of an object: its properties, or what each holds under a key. */
-interface Taking {
-    readonly named?: CopiedNames | undefined;
-    readonly of?: string;
-}
-const WHOLE: Taking = {};
+const NO_OBJECTS: ReadonlySet<MadeObject> = new Set();
 
 /** Whatever may hold an object: a variable, a property, what an expression gives. */
-export interface Place {
-    readonly from: Set<Place>;
-    readonly to: Set<Place>;
-    readonly holds: Set<MadeObject>;
-    /** Whether `holds` is everything it may. */
-    wanted: boolean;
-    /** Whether it holds a followed object. */
-    carries: boolean;
-    /** The object it is a property of, and its key. */
-    readonly owner?: { readonly object: MadeObject; readonly key: string };
-    /** The functions whose calls give it a value (`given`). */
-    readonly givenBy: MadeObject[];
-    /** What reads each key of what it holds. */
-    readonly reads: Map<string, Place>;
-    /** What it is a read of. */
-    readonly readFrom: { readonly owner: Place; readonly key: string }[];
-    /** What stores in what it holds. */
-    readonly stores: { readonly key: string; readonly value: Place }[];
-    /** What it is stored in. */
-    readonly storedIn: { readonly owner: Place; readonly key: string }[];
-    readonly writes: Set<string>;
-    writesAny: boolean;
-    /** The functions calling what it holds. */
-    readonly callers: MadeObject[];
-    readonly copies: Copy[];
-}
+export class Place {
+    held: Set<MadeObject> | undefined;
+    /** The objects it holds still to meet what is asked of it. */
+    arrived: MadeObject[] | undefined;
+    to: Set<Place> | undefined;
+    asked: Asked | undefined;
+    /** The place it is one with, each giving the other all it holds. */
+    is?: Place;
+    /** Its turn among the places that flow to one another, the first to give first. */
+    turn = 0;
 
-interface Copy {
-    readonly from: Place;
-    readonly to: Place;
-    readonly taking: Taking;
-}
+    /** `admits`: the objects it may hold; any, where absent. */
+    constructor(readonly admits?: (object: MadeObject) => boolean) {}
 
-/** What a question changed, to be taken back: the keys it gave sets and maps, by far the most, and the rest. */
-interface Changes {
-    readonly holders: { delete(key: unknown): boolean }[];
-    readonly keys: unknown[];
-    readonly others: (() => void)[];
-}
-
-export class ValueFlows {
-    private readonly wanting: Place[] = [];
-    private readonly following: MadeObject[] = [];
-    private readonly arrivals: [Place, MadeObject][] = [];
-    /** Whether objects met their places: until then each has an arrival to come. */
-    private solving = false;
-    /** What the question being answered changed. */
-    private changes: Changes | undefined;
-    /** What the questions given up were about. */
-    private readonly givenUp = new Set<Place | MadeObject>();
-    /** Whether the question being answered depends on one of them. */
-    private hopeless = false;
-    /** What is left of `SPARE_VISITS`. */
-    private spare = Number(process.env.BBLITE_LITERAL_VISITS ?? SPARE_VISITS);
-    /** Those of the last question. */
-    private visits = 0;
-    private readonly least = Math.min(LEAST_VISITS, this.spare);
-
-    constructor(private readonly mostChanges = MOST_CHANGES) {}
-
-    place(owner?: Place["owner"]): Place {
-        return {
-            from: new Set(),
-            to: new Set(),
-            holds: new Set(),
-            wanted: false,
-            carries: false,
-            ...(owner && { owner }),
-            reads: new Map(),
-            readFrom: [],
-            stores: [],
-            storedIn: [],
-            writes: new Set(),
-            writesAny: false,
-            givenBy: [],
-            callers: [],
-            copies: [],
-        };
+    get holds(): ReadonlySet<MadeObject> {
+        return placeOf(this).held ?? NO_OBJECTS;
     }
 
-    object(): MadeObject {
-        return {
-            contents: new Map(),
-            read: new Map(),
-            kept: new Set(),
-            places: new Set(),
-            followed: false,
-            filled: false,
-            written: new Set(),
-            writtenAny: false,
-            calledAs: [],
-            copiedTo: [],
-            copiedFrom: [],
-        };
+    /** Keeps only what it holds. */
+    settle(): void {
+        this.to = this.asked = this.arrived = undefined;
+    }
+}
+
+/** What is asked of whatever a place holds. */
+class Asked {
+    /** What reads each key of it. */
+    reads: Map<string, Place> | undefined;
+    /** What stores in it. */
+    stores: { readonly key: string; readonly value: Place }[] | undefined;
+    writes: Set<string> | undefined;
+    writesAny = false;
+    hides: Set<Hidden> | undefined;
+    /** The copies it is the source of, and those it takes. */
+    copiedTo: MadeObject[] | undefined;
+    copiedFrom: MadeObject[] | undefined;
+}
+/** A set with one more value, made where there is none: most places and objects have nothing of most kinds. */
+const withOne = <T>(all: Set<T> | undefined, value: T): Set<T> =>
+    (all ?? new Set<T>()).add(value);
+const askedOf = (place: Place): Asked => (place.asked ??= new Asked());
+
+/** The place that stands for all a place is one with. */
+function placeOf(place: Place): Place {
+    let one = place;
+    while (one.is) one = one.is;
+    for (let each = place; each !== one;) {
+        const next = each.is!;
+        each.is = one;
+        each = next;
+    }
+    return one;
+}
+
+/** The objects that arrive before places giving each other all they hold are looked for, at first. */
+const FIRST_UNITED = 1 << 18;
+
+export class ValueFlows {
+    /** The places objects arrived at since they were last visited. */
+    private waiting: Place[] = [];
+    /** The keys objects came to hold a value under, still to be given to their copies. */
+    private readonly keeping: { object: MadeObject; key: string }[] = [];
+    /** Every place that holds an object. */
+    private filled: Place[] = [];
+    private arrivals = 0;
+    private unitedAt = FIRST_UNITED;
+    /** Every place and object made until a question is asked. */
+    private made: { readonly places: Place[]; readonly objects: MadeObject[] } =
+        { places: [], objects: [] };
+
+    place(admits?: (object: MadeObject) => boolean): Place {
+        const place = new Place(admits);
+        this.made.places.push(place);
+        return place;
+    }
+
+    object(kind?: ObjectKind, host?: Host): MadeObject {
+        const object = new MadeObject(kind, host);
+        this.made.objects.push(object);
+        return object;
     }
 
     /** A place holding `object`. */
@@ -212,12 +246,12 @@ export class ValueFlows {
 
     /** What `from` holds, `to` may hold. */
     flow(from: Place | undefined, to: Place | undefined): void {
-        if (!from || !to || from === to || from.to.has(to)) return;
-        this.add(from.to, to);
-        this.add(to.from, from);
-        if (to.wanted) this.want(from);
-        for (const object of from.holds)
-            if (object.followed || to.wanted) this.arrive(to, object);
+        if (!from || !to) return;
+        const source = placeOf(from);
+        const target = placeOf(to);
+        if (source === target || source.to?.has(target)) return;
+        (source.to ??= new Set()).add(target);
+        for (const object of source.holds) this.arrive(target, object);
     }
 
     /** A place every one of `places` flows to; the only one given itself. */
@@ -231,11 +265,12 @@ export class ValueFlows {
 
     /** What the objects of a place hold under a key. */
     read(owner: Place, key: string): Place {
-        let read = owner.reads.get(key);
+        const place = placeOf(owner);
+        const asked = askedOf(place);
+        let read = asked.reads?.get(key);
         if (!read) {
-            this.put(owner.reads, key, (read = this.place()));
-            read.readFrom.push({ owner, key });
-            this.revisit(owner);
+            (asked.reads ??= new Map()).set(key, (read = this.place()));
+            for (const object of place.holds) this.give(object, key, read);
         }
         return read;
     }
@@ -243,50 +278,121 @@ export class ValueFlows {
     /** Has the objects of a place hold `value` under a key. */
     store(owner: Place, key: string, value: Place | undefined): void {
         if (!value) return;
-        this.push(owner.stores, { key, value });
-        this.push(value.storedIn, { owner, key });
-        if (value.carries) this.want(owner);
-        this.revisit(owner);
+        const place = placeOf(owner);
+        (askedOf(place).stores ??= []).push({ key, value });
+        for (const object of place.holds) this.keep(object, key, value);
     }
 
     /** Has a store write a name of the objects of a place, or any. */
     write(owner: Place | undefined, name?: string): void {
         if (!owner) return;
-        if (name === undefined) owner.writesAny = true;
-        else owner.writes.add(name);
-        this.revisit(owner);
+        const place = placeOf(owner);
+        const asked = askedOf(place);
+        if (name === undefined) asked.writesAny = true;
+        else asked.writes = withOne(asked.writes, name);
+        for (const object of place.holds)
+            if (name === undefined) object.writtenAny = true;
+            else object.written = withOne(object.written, name);
     }
 
-    /** Gives the objects of a place the properties of another's. */
-    copy(from: Place, to: Place, taking: Taking = WHOLE): void {
-        const copy = { from, to, taking };
-        from.copies.push(copy);
-        to.copies.push(copy);
-        this.revisit(from);
-        this.revisit(to);
+    /**
+     * Gives the objects of a place the properties of another's, through one
+     * that holds what they all give. `names`: those the source's type says
+     * its objects have, where it says all; what they hold under a name only
+     * the run knows is then of one of these, or of one it hides, which none
+     * of `after`, the names stored over what the copy gives, is.
+     */
+    copy(
+        from: Place,
+        to: Place,
+        names?: readonly string[],
+        after: readonly string[] = [],
+    ): void {
+        if (names) {
+            const known = new Set([...names, ...after]);
+            // An element is of an index, which a read of another name never gives.
+            const unnamed = this.place();
+            const unsaid = this.place();
+            this.flow(unnamed, unsaid);
+            const hide = (hidden: Hidden): void => {
+                const target = placeOf(to);
+                const asked = askedOf(target);
+                asked.hides = withOne(asked.hides, hidden);
+                for (const object of target.holds) this.hide(object, hidden);
+            };
+            hide({
+                known,
+                gives: (key) =>
+                    isName(key) && !isIndex(key) ? unnamed : unsaid,
+            });
+            this.visit(from, {
+                keep: (key, value) =>
+                    isNamed(key)
+                        ? this.store(to, key, value)
+                        : this.flow(value, key === NAMES ? unnamed : unsaid),
+                hide,
+                draw: ({ gives }) => hide({ known, gives }),
+            });
+            for (const name of names)
+                this.store(to, name, this.read(from, name));
+            return;
+        }
+        const between = this.object();
+        const source = placeOf(from);
+        const target = placeOf(to);
+        (askedOf(source).copiedTo ??= []).push(between);
+        (askedOf(target).copiedFrom ??= []).push(between);
+        for (const object of source.holds) this.link(object, between);
+        for (const object of target.holds) this.link(between, object);
     }
 
-    /** Has what a call gives the functions `caller` stands for reach those of `callee`. */
-    calls(callee: Place, caller: MadeObject): void {
-        callee.callers.push(caller);
-        this.revisit(callee);
+    /** Has `visit` meet every property of the objects of a place: once for each name, and once with none for those whose names only the run knows. */
+    each(
+        owner: Place,
+        visit: (name: string | undefined, value: Place) => void,
+    ): void {
+        const unnamed = ({ gives }: Pick<Host, "gives">): void => {
+            const value = gives(EVERY);
+            if (value) visit(undefined, value);
+        };
+        this.visit(owner, {
+            keep: (key, value) => visit(isNamed(key) ? key : undefined, value),
+            hide: unnamed,
+            draw: unnamed,
+        });
+    }
+
+    private visit(owner: Place, visitor: Visitor): void {
+        const all = this.object();
+        all.visitor = visitor;
+        this.copy(owner, this.holding(all));
     }
 
     /** What an object holds under a key. */
     content(object: MadeObject, key: string): Place {
-        const known = object.contents.get(key);
-        if (known) return known;
-        const place = this.place({ object, key });
-        this.put(object.contents, key, place);
         const { contents } = object;
+        const known = contents.get(key);
+        if (known) return known;
+        const place = this.place();
+        contents.set(key, place);
+        for (const reader of object.asked?.get(key) ?? [])
+            this.flow(place, reader);
+        object.asked?.delete(key);
         const gathers = GATHERED.get(key);
         if (gathers) {
             for (const [name, held] of contents)
                 if (gathers(name)) this.flow(held, place);
         } else
             for (const [reader, takes] of GATHERED)
-                if (takes(key)) this.flow(place, contents.get(reader));
+                if (
+                    takes(key) &&
+                    (contents.has(reader) || object.asked?.has(reader))
+                )
+                    this.flow(place, this.content(object, reader));
         if (isGiven(key)) object.given?.(key, place);
+        if (isDrawn(key))
+            for (const host of object.draws ?? [])
+                this.flow(host.gives(key), place);
         return place;
     }
 
@@ -296,18 +402,94 @@ export class ValueFlows {
         return this.content(object, key);
     }
 
-    /** The keys a read of `key` may find its value under. */
-    private *keysRead(key: string): Generator<string> {
-        yield key;
-        if (!isName(key)) return;
-        yield NAMES;
-        if (isIndex(key)) yield ELEMENTS;
+    /** Gives one object the properties of another. */
+    link(from: MadeObject, to: MadeObject): void {
+        if (from === to || from.copiedTo?.has(to)) return;
+        from.copiedTo = withOne(from.copiedTo, to);
+        for (const key of [...(from.kept ?? [])])
+            this.keep(to, key, this.content(from, key));
+        for (const hidden of from.hides ?? []) this.hide(to, hidden);
+        if (from.host) this.draw(to, from.host);
+        for (const host of [...(from.draws ?? [])]) this.draw(to, host);
+    }
+
+    /** Everything a place may hold. */
+    everyObject(place: Place): ReadonlySet<MadeObject> {
+        this.answer();
+        return place.holds;
+    }
+
+    /**
+     * Everything a read of a key of an object may give, of what its type
+     * declares: the literal generation reads there is one of these.
+     */
+    everyContent(object: MadeObject, key: string): ReadonlySet<MadeObject> {
+        this.answer();
+        const gathers = GATHERED.get(key);
+        const places = [object.host, ...(object.draws ?? [])].map((host) =>
+            host?.gives(key),
+        );
+        for (const each of gathers
+            ? [...object.contents.keys()].filter(gathers)
+            : keysRead(key))
+            places.push(object.contents.get(each));
+        this.answer();
+        return new Set(places.flatMap((place) => [...(place?.holds ?? [])]));
+    }
+
+    /** Whether a store may write a name of an object, or any where none is given: a name of `NOT_FINITE` is one of its own. */
+    isWritten(object: MadeObject, name?: string): boolean {
+        this.answer();
+        const { written, writtenAny } = object;
+        return (
+            writtenAny ||
+            (written !== undefined &&
+                (name === undefined
+                    ? written.size > Number(written.has(NOT_FINITE))
+                    : [name, OF_HOST + name, OF_HOST].some((each) =>
+                          written.has(each),
+                      )))
+        );
+    }
+
+    /** Whether a store writes an object other than a host's to what one of its own objects holds. */
+    isWrittenApart(object: MadeObject): boolean {
+        this.answer();
+        return (
+            object.writtenAny ||
+            [...(object.written ?? [])].some(
+                (name) => !name.startsWith(OF_HOST),
+            )
+        );
     }
 
     /** Has `to` give what an object holds under a key. */
     private give(object: MadeObject, key: string, to: Place): void {
-        for (const each of this.keysRead(key))
-            this.flow(this.content(object, each), to);
+        if (isOfCall(key) && !object.given) return;
+        this.flow(object.host?.gives(key), to);
+        if (isName(key) || key === NAMES || GATHERED.has(key)) {
+            (object.askedHidden ??= []).push({ key, to });
+            for (const hidden of object.hides ?? [])
+                this.giveHidden(hidden, key, to);
+        }
+        if (key === NAMES)
+            for (const host of [object.host, ...(object.draws ?? [])])
+                this.flow(host?.gives(EVERY), to);
+        for (const each of keysRead(key)) {
+            const gathers = GATHERED.get(each);
+            if (
+                object.contents.has(each) ||
+                isGiven(each) ||
+                object.draws !== undefined ||
+                (gathers && [...object.contents.keys()].some(gathers))
+            )
+                this.flow(this.content(object, each), to);
+            else {
+                const readers = object.asked?.get(each);
+                if (readers) readers.push(to);
+                else (object.asked ??= new Map()).set(each, [to]);
+            }
+        }
     }
 
     /** Has an object hold a value under a key, as does every copy of it. */
@@ -316,237 +498,226 @@ export class ValueFlows {
         key: string,
         value: Place | undefined,
     ): void {
+        if (isOfCall(key) && !object.given) return;
+        const shared = object.host?.takes?.(key);
+        if (shared) return this.flow(value, shared);
         this.flow(value, this.content(object, key));
-        if (!isCopied(key) || object.kept.has(key)) return;
-        this.add(object.kept, key);
-        for (const { object: to, taking } of object.copiedTo)
-            this.copyKey(object, to, key, taking);
+        if (!isCopied(key) || object.kept?.has(key)) return;
+        object.kept = withOne(object.kept, key);
+        object.visitor?.keep(key, this.content(object, key));
+        this.keeping.push({ object, key });
     }
 
-    private copyKey(
-        from: MadeObject,
-        to: MadeObject,
-        key: string,
-        taking: Taking,
-    ): void {
-        const { named, of } = taking;
-        if (named && isName(key) && !named(key)) return;
-        const held = this.content(from, key);
-        this.keep(to, key, of === undefined ? held : this.read(held, of));
+    /** Has an object, and every copy of it, hold what a type hides. */
+    private hide(object: MadeObject, hidden: Hidden): void {
+        if (object.hides?.has(hidden)) return;
+        object.hides = withOne(object.hides, hidden);
+        object.visitor?.hide(hidden);
+        for (const { key, to } of [...(object.askedHidden ?? [])])
+            this.giveHidden(hidden, key, to);
+        for (const copy of [...(object.copiedTo ?? [])])
+            this.hide(copy, hidden);
     }
 
-    /** Gives one object the properties of another. */
-    link(from: MadeObject, to: MadeObject, taking: Taking = WHOLE): void {
-        if (
-            from === to ||
-            from.copiedTo.some(
-                (known) => known.object === to && known.taking === taking,
-            )
-        )
-            return;
-        this.push(from.copiedTo, { object: to, taking });
-        this.push(to.copiedFrom, from);
-        if (to.filled) this.fill(from);
-        for (const key of [...from.kept]) this.copyKey(from, to, key, taking);
+    private giveHidden({ known, gives }: Hidden, key: string, to: Place): void {
+        if (!known.has(key)) this.flow(gives(key === NAMES ? EVERY : key), to);
     }
 
-    /** Everything a place may hold; undefined where the question is given up. */
-    everyObject(place: Place): ReadonlySet<MadeObject> | undefined {
-        return this.answers(place, () => this.want(place))
-            ? place.holds
-            : undefined;
-    }
-
-    /** Everything a read of a key of an object may give, as `everyObject`. */
-    everyContent(
-        object: MadeObject,
-        key: string,
-    ): ReadonlySet<MadeObject> | undefined {
-        const known = object.read.get(key);
-        if (known) return this.everyObject(known);
-        return this.answers(undefined, () => {
-            const read = this.place();
-            this.put(object.read, key, read);
-            this.give(object, key, read);
-            this.want(read);
-        })
-            ? object.read.get(key)!.holds
-            : undefined;
-    }
-
-    /** Finds every place that may hold an object, and so every store that writes it; false where the question is given up. */
-    everyPlace(object: MadeObject): boolean {
-        return this.answers(object, () => this.follow(object));
-    }
-
-    private answers(
-        about: Place | MadeObject | undefined,
-        ask: () => void,
-    ): boolean {
-        if (about && this.givenUp.has(about)) return false;
-        // The first question comes once every flow of the program is told.
-        if (!this.solving) this.solve(Infinity);
-        const changes: Changes = { holders: [], keys: [], others: [] };
-        this.changes = changes;
-        ask();
-        const visits = Math.max(this.least, this.spare / 4);
-        const answered = this.solve(visits);
-        this.changes = undefined;
-        if (answered) return true;
-        this.spare = Math.max(0, this.spare - this.visits);
-        for (const [index, holder] of changes.holders.entries())
-            holder.delete(changes.keys[index]);
-        for (const back of changes.others) back();
-        this.hopeless = false;
-        this.wanting.length = 0;
-        this.following.length = 0;
-        this.arrivals.length = 0;
-        if (about) this.givenUp.add(about);
-        return false;
-    }
-
-    private add<T>(set: Set<T>, value: T): void {
-        if (set.has(value)) return;
-        set.add(value);
-        this.gave(set, value);
-    }
-
-    private push<T>(list: T[], value: T): void {
-        list.push(value);
-        this.changes?.others.push(() => list.pop());
-    }
-
-    private put<T>(map: Map<string, T>, key: string, value: T): void {
-        map.set(key, value);
-        this.gave(map, key);
-    }
-
-    private gave(holder: Changes["holders"][number], key: unknown): void {
-        this.changes?.holders.push(holder);
-        this.changes?.keys.push(key);
-    }
-
-    private want(place: Place): void {
-        if (place.wanted) return;
-        if (this.givenUp.has(place)) this.hopeless = true;
-        place.wanted = true;
-        this.changes?.others.push(() => (place.wanted = false));
-        this.wanting.push(place);
-    }
-
-    private follow(object: MadeObject): void {
-        if (object.followed) return;
-        if (this.givenUp.has(object)) this.hopeless = true;
-        object.followed = true;
-        this.changes?.others.push(() => (object.followed = false));
-        this.following.push(object);
-    }
-
-    /** Asks for every store that gives an object a value, or one it copies. */
-    private fill(object: MadeObject): void {
-        if (object.filled) return;
-        object.filled = true;
-        this.changes?.others.push(() => (object.filled = false));
-        this.follow(object);
-        for (const from of object.copiedFrom) this.fill(from);
+    /** Has an object hold, under each key asked of it, what a host gives there. */
+    private draw(object: MadeObject, host: Host): void {
+        // What shares its contents holds already all its host gives.
+        if (object.host?.takes || object.draws?.has(host)) return;
+        object.draws = withOne(object.draws, host);
+        object.visitor?.draw(host);
+        for (const key of [
+            ...object.contents.keys(),
+            ...(object.asked?.keys() ?? []),
+        ])
+            if (isDrawn(key))
+                this.flow(host.gives(key), this.content(object, key));
+        for (const copy of [...(object.copiedTo ?? [])]) this.draw(copy, host);
     }
 
     private arrive(place: Place, object: MadeObject): void {
-        if (place.holds.has(object)) return;
-        this.add(place.holds, object);
-        this.add(object.places, place);
-        this.arrivals.push([place, object]);
+        if (place.held?.has(object) || place.admits?.(object) === false) return;
+        if (place.held) place.held.add(object);
+        else {
+            place.held = new Set([object]);
+            this.filled.push(place);
+        }
+        this.arrivals++;
+        if (place.arrived) place.arrived.push(object);
+        else {
+            place.arrived = [object];
+            this.waiting.push(place);
+        }
     }
 
-    /** Has the objects of a place meet what was asked of it since. */
-    private revisit(place: Place): void {
-        if (!this.solving) return;
-        for (const object of place.holds) this.arrivals.push([place, object]);
+    /** Finds the flows, and lets go of all that only finding them takes: a program is analyzed long after with what is left. */
+    private answer(): void {
+        this.solve();
+        const { places, objects } = this.made;
+        if (places.length === 0) return;
+        // What a host gives under a key asked for later has flows of its own.
+        const hosts = new Set<Host>();
+        for (const { host } of objects) {
+            if (!host || hosts.has(host)) continue;
+            hosts.add(host);
+            host.gives(EVERY);
+            this.solve();
+        }
+        this.made = { places: [], objects: [] };
+        this.filled = [];
+        for (const place of places) place.settle();
+        for (const object of objects) object.settle();
     }
 
-    /** Whether everything asked for was found within a number of visits, counted in `visits`, and `mostChanges`. */
-    private solve(visits: number): boolean {
-        this.solving = true;
-        for (this.visits = 0; !this.hopeless && this.visits <= visits;) {
-            if (
-                Math.max(
-                    this.arrivals.length,
-                    this.changes?.holders.length ?? 0,
-                ) > this.mostChanges
-            )
-                return false;
-            const arrival = this.arrivals.pop();
-            if (arrival) {
-                this.visits++;
-                this.visit(...arrival);
-                continue;
+    /** Has every object meet every place it reaches, and every copy take what it copies. */
+    private solve(): void {
+        while (this.waiting.length > 0 || this.keeping.length > 0) {
+            for (let kept = this.keeping.pop(); kept; kept = this.keeping.pop())
+                for (const copy of kept.object.copiedTo ?? [])
+                    this.keep(
+                        copy,
+                        kept.key,
+                        this.content(kept.object, kept.key),
+                    );
+            if (this.arrivals > this.unitedAt) {
+                this.unite();
+                this.unitedAt = this.arrivals * 2;
             }
-            const object = this.following.pop();
-            if (object) {
-                this.visits += object.places.size;
-                for (const place of [...object.places])
-                    this.visit(place, object);
-                for (const each of object.calledAs) this.follow(each);
-                continue;
+            const places = this.waiting;
+            this.waiting = [];
+            places.sort((one, other) => one.turn - other.turn);
+            for (const waiting of places) {
+                const place = placeOf(waiting);
+                const { arrived } = place;
+                if (!arrived) continue;
+                place.arrived = undefined;
+                for (const to of place.to ?? []) {
+                    const target = placeOf(to);
+                    if (target !== place)
+                        for (const object of arrived)
+                            this.arrive(target, object);
+                }
+                if (place.asked) this.meet(place.asked, arrived);
             }
-            const place = this.wanting.pop();
-            if (!place) return true;
-            this.ask(place);
         }
-        return false;
     }
 
-    /** Asks for what a wanted place holds the objects of. */
-    private ask(place: Place): void {
-        for (const from of [...place.from]) {
-            this.want(from);
-            for (const object of [...from.holds]) this.arrive(place, object);
+    /** What the objects that arrived at a place do there. */
+    private meet(asked: Asked, objects: readonly MadeObject[]): void {
+        for (const object of objects) {
+            if (asked.writesAny) object.writtenAny = true;
+            for (const name of asked.writes ?? [])
+                object.written = withOne(object.written, name);
+            for (const hidden of asked.hides ?? []) this.hide(object, hidden);
         }
-        for (const { owner, key } of place.readFrom) {
-            this.want(owner);
-            for (const object of [...owner.holds])
-                this.give(object, key, place);
-        }
-        // Its stores are where its owner is, but for a result, its function's own.
-        if (place.owner && place.owner.key !== RESULT)
-            this.fill(place.owner.object);
-        for (const callee of place.givenBy) this.follow(callee);
+        // What an object gives here may ask more of the place itself, of every object it then holds.
+        for (const [key, read] of [...(asked.reads ?? [])])
+            for (const object of objects) this.give(object, key, read);
+        for (const { key, value } of [...(asked.stores ?? [])])
+            for (const object of objects) this.keep(object, key, value);
+        for (const copy of [...(asked.copiedTo ?? [])])
+            for (const object of objects) this.link(object, copy);
+        for (const from of [...(asked.copiedFrom ?? [])])
+            for (const object of objects) this.link(from, object);
     }
 
-    /** What an object does at a place holding it. */
-    private visit(place: Place, object: MadeObject): void {
-        const { followed } = object;
-        for (const to of [...place.to])
-            if (followed || to.wanted) this.arrive(to, object);
-        if (followed && !place.carries) {
-            place.carries = true;
-            this.changes?.others.push(() => (place.carries = false));
-            for (const { owner, key } of place.storedIn) {
-                this.want(owner);
-                for (const held of [...owner.holds])
-                    this.keep(held, key, place);
+    /**
+     * Makes one place of those that give each other all they hold (the
+     * strongly connected components of the flows, by Tarjan's algorithm),
+     * and gives each its turn, before the ones it flows to.
+     */
+    private unite(): void {
+        const numbers = new Map<Place, number>();
+        const lowest: number[] = [];
+        const open: Place[] = [];
+        const isOpen: boolean[] = [];
+        const groups: Place[][] = [];
+        const targets = (place: Place): Iterator<Place> =>
+            (place.admits ? [] : (place.to ?? []))[Symbol.iterator]();
+        this.filled = this.filled.filter((place) => !place.is);
+        for (const root of this.filled) {
+            if (numbers.has(root)) continue;
+            const path: {
+                place: Place;
+                number: number;
+                to: Iterator<Place>;
+            }[] = [];
+            const enter = (place: Place): void => {
+                const number = numbers.size;
+                numbers.set(place, number);
+                lowest[number] = number;
+                isOpen[number] = true;
+                open.push(place);
+                path.push({ place, number, to: targets(place) });
+            };
+            enter(root);
+            for (let at = path.at(-1); at; at = path.at(-1)) {
+                const next = at.to.next();
+                if (!next.done) {
+                    const target = placeOf(next.value);
+                    if (target.admits || !target.held) continue;
+                    const met = numbers.get(target);
+                    if (met === undefined) enter(target);
+                    else if (isOpen[met])
+                        lowest[at.number] = Math.min(lowest[at.number]!, met);
+                    continue;
+                }
+                path.pop();
+                const above = path.at(-1);
+                if (above)
+                    lowest[above.number] = Math.min(
+                        lowest[above.number]!,
+                        lowest[at.number]!,
+                    );
+                if (lowest[at.number] !== at.number) continue;
+                const group: Place[] = [];
+                while (isOpen[at.number]) {
+                    const place = open.pop()!;
+                    isOpen[numbers.get(place)!] = false;
+                    place.turn = -groups.length;
+                    group.push(place);
+                }
+                groups.push(group);
             }
-            // Its readers are where its owner is, but for an argument, its function's own.
-            if (place.owner && !isGiven(place.owner.key))
-                this.follow(place.owner.object);
         }
-        if (place.writesAny && !object.writtenAny) {
-            object.writtenAny = true;
-            this.changes?.others.push(() => (object.writtenAny = false));
+        for (const [one, ...others] of groups)
+            for (const other of others)
+                this.join(placeOf(other), placeOf(one!));
+    }
+
+    /** Makes a place one with another. */
+    private join(place: Place, one: Place): void {
+        if (place === one) return;
+        const { held, to, asked, arrived } = place;
+        // What was asked of each is still to be asked of what the other alone held.
+        const met = new Set(held);
+        for (const object of arrived ?? []) met.delete(object);
+        const unmet = [...one.holds].filter((object) => !met.has(object));
+        place.is = one;
+        place.held = place.to = place.asked = place.arrived = undefined;
+        for (const object of held ?? []) this.arrive(one, object);
+        for (const each of to ?? []) this.flow(one, each);
+        if (!asked) return;
+        const all = askedOf(one);
+        if (asked.writesAny) all.writesAny = true;
+        for (const name of asked.writes ?? [])
+            all.writes = withOne(all.writes, name);
+        for (const hidden of asked.hides ?? [])
+            all.hides = withOne(all.hides, hidden);
+        if (asked.stores) (all.stores ??= []).push(...asked.stores);
+        if (asked.copiedTo) (all.copiedTo ??= []).push(...asked.copiedTo);
+        if (asked.copiedFrom) (all.copiedFrom ??= []).push(...asked.copiedFrom);
+        const twice: [Place, Place][] = [];
+        for (const [key, read] of asked.reads ?? []) {
+            const same = all.reads?.get(key);
+            if (same) twice.push([read, same]);
+            else (all.reads ??= new Map()).set(key, read);
         }
-        for (const name of place.writes) this.add(object.written, name);
-        for (const [key, read] of place.reads)
-            if (followed || read.wanted) this.give(object, key, read);
-        for (const { key, value } of place.stores)
-            if (followed || value.carries) this.keep(object, key, value);
-        if (followed) for (const caller of place.callers) this.follow(caller);
-        for (const { from, to, taking } of place.copies) {
-            const other = place === from ? to : from;
-            if (followed) this.want(other);
-            for (const held of [...other.holds])
-                if (followed || held.followed)
-                    if (place === from) this.link(object, held, taking);
-                    else this.link(held, object, taking);
-        }
+        this.meet(asked, unmet);
+        for (const [read, same] of twice)
+            this.join(placeOf(read), placeOf(same));
     }
 }

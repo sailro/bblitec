@@ -84,6 +84,7 @@ void queue_node_material_group(Scene& scene, MeshHandle mesh) {
                 textures.push_back(bound_node_texture(*slot->texture));
             }
             record.shader_textures = std::move(textures);
+            static_cast<void>(sample_node_environment(*state, record));
             captured.push_back(current.value);
         }
         if (state->complete_material_group) {

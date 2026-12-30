@@ -1068,6 +1068,12 @@ class GeneratedSourceWriter {
         } = renderInputs;
         const pbrBindingNames = composedMaterials.pbrBindingNames;
         const nodeVariantList = options.nodeVariants ?? [];
+        // A PBR group's build closes over an environment or a fog that may be
+        // another when a material rebuilds.
+        const rebuildsPbrGroups =
+            (options.pinnedVariants ?? []).length > 0 &&
+            (features.includes("scene:late-environment") ||
+                features.includes("renderer:late-fog"));
         // A graph can contain MorphTargetsBlock even when no currently
         // attached mesh carries targets. The pin still binds its lazily
         // created zero-target pair, so the PAL buffer lifetime must compile
@@ -1493,7 +1499,12 @@ ${lowerThinInstanceSync(context)}
                 pbrSceneHooks:
                     features.includes("loader:gltf") ||
                     features.includes("material:shader") ||
-                    features.includes("mesh:thin-instances"),
+                    features.includes("mesh:thin-instances") ||
+                    features.includes("scene:late-environment") ||
+                    features.includes("renderer:late-fog"),
+                pbrRebuilds:
+                    rebuildsPbrGroups &&
+                    features.includes("material:runtime-rebuild"),
                 gltfSceneHooks: features.includes("loader:gltf"),
                 thinBindings: options.gpuInstancing,
                 meshGpuDisposal: features.includes("mesh:dispose-gpu"),
@@ -1529,7 +1540,7 @@ ${lowerThinInstanceSync(context)}
             "upstream/include/bblite/upstream/parallax_occlusion.hpp",
         );
         emitReached("upstream/src/material_rebuild.cpp", () =>
-            lowerMaterialRebuild(context),
+            lowerMaterialRebuild(context, rebuildsPbrGroups),
         );
         this.emitTextData(features, context, options, generated);
         emitReached("upstream/src/frame_graph_resources.cpp", () =>
@@ -3328,6 +3339,7 @@ ${wgsl}`,
                     // a node draw a task has no module for is a refusal
                     // both backends would have to make at the encode.
                     nodeGeometryViews: nodeGeometryViewList.length > 0,
+                    nodeMaterials: (options.nodeVariants ?? []).length > 0,
                     orthographicCamera: features.includes(
                         "camera:orthographic",
                     ),

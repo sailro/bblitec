@@ -18,6 +18,7 @@ import {
     functionRefOf,
     handleOf,
     heldEquals,
+    heldOptional,
     isPrimitiveVariant,
     membersOf,
     promiseOf,
@@ -30,7 +31,9 @@ import type { IrExpression, IrRepresentation, IrStored } from "./model.js";
 import { getterProperty } from "./model.js";
 import { refuse, refuseEngine } from "./refusal.js";
 import { STORED_ENGINE_CPP } from "./engine-dispatch.js";
+import { ownContainers } from "./engine.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
+import { inPlaceCpp, namesStorage, readOften } from "../cpp-in-place.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     unboxedTypes,
@@ -244,6 +247,8 @@ export function presentNativeOperand(
         cpp: this.convertSpelled(operand, inner, node),
         held: inner,
         effects: true,
+        // Finding none throws.
+        onlyThrows: !operand.effects || operand.onlyThrows === true,
         constant: false,
     };
 }
@@ -530,9 +535,16 @@ export function convertSpelled(
     to: Held,
     node: ts.Node,
 ): string {
+    // An empty slot boxes as what the pin's holds.
+    const slot =
+        spelled.emptySlot && to === "value"
+            ? heldOptional(spelled.emptySlot, spelled.held)
+            : undefined;
     return this.convert(
-        spelled.cpp,
-        spelled.held,
+        slot
+            ? this.convert(spelled.cpp, spelled.held, slot, node)
+            : spelled.cpp,
+        slot ?? spelled.held,
         to,
         node,
         spelled.absent,
@@ -620,7 +632,12 @@ export function conversion(
                         toVariant.absent === "undefined"
                             ? "bbl::ir::Undefined"
                             : "bbl::ir::Null";
-                    return `[&](const auto& r) -> ${this.heldType(to)} { return r ? ${this.heldType(to)}(std::in_place_type<${this.heldType(from)}>, r) : ${this.heldType(to)}(std::in_place_type<${noneTag}>); }(${cpp})`;
+                    return readOften(
+                        cpp,
+                        "r",
+                        (r) =>
+                            `${r} ? ${this.heldType(to)}(std::in_place_type<${this.heldType(from)}>, ${r}) : ${this.heldType(to)}(std::in_place_type<${noneTag}>)`,
+                    );
                 }
                 return `${this.heldType(to)}(std::in_place_type<${this.heldType(from)}>, ${cpp})`;
             }
@@ -637,7 +654,12 @@ export function conversion(
                         to,
                         node,
                     );
-                return `[&](const auto& outer) -> ${this.heldType(to)} { return outer.has_value() ? ${this.convert("*outer", fromOpt.value, to, node)} : ${this.heldType(to)}(std::in_place_type<${fromOpt.absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>); }(${cpp})`;
+                return readOften(
+                    cpp,
+                    "outer",
+                    (outer) =>
+                        `${outer}.has_value() ? ${this.convert(`*${outer}`, fromOpt.value, to, node)} : ${this.heldType(to)}(std::in_place_type<${fromOpt.absent === "null" ? "bbl::ir::Null" : "bbl::ir::Undefined"}>)`,
+                );
             }
             if (
                 fromOpt &&
@@ -648,7 +670,12 @@ export function conversion(
                         fromOpt.absent === "null"
                             ? "bbl::ir::Null"
                             : "bbl::ir::Undefined";
-                    return `[&](const auto& opt) -> ${this.heldType(to)} { return opt.has_value() ? ${this.heldType(to)}(std::in_place_type<${this.heldType(fromOpt.value)}>, *opt) : ${this.heldType(to)}(std::in_place_type<${noneTag}>); }(${cpp})`;
+                    return readOften(
+                        cpp,
+                        "opt",
+                        (opt) =>
+                            `${opt}.has_value() ? ${this.heldType(to)}(std::in_place_type<${this.heldType(fromOpt.value)}>, *${opt}) : ${this.heldType(to)}(std::in_place_type<${noneTag}>)`,
+                    );
                 }
                 return `${this.heldType(to)}(std::in_place_type<${this.heldType(fromOpt.value)}>, bbl::ir::present_optional(${cpp}, ${siteLiteral(node)}))`;
             }
@@ -697,6 +724,19 @@ export function conversion(
             `A ${formatHeld(from)} is used as a ${formatHeld(to)}; the IR states no conversion.`,
         );
     }
+    // An AssetContainer the program built as an object of its own
+    // (`bbl::ir::Container`).
+    if (
+        handleOf(optionalOf(to)?.value ?? to) === "asset" &&
+        structOf(optionalOf(from)?.value ?? from) !== undefined
+    )
+        return this.convert(
+            this.convert(cpp, from, "value", node, absent, element),
+            "value",
+            to,
+            node,
+            absent,
+        );
     // A primitive or native value that may be absent: a primitive boxed
     // as its value or its absent one, unboxed from undefined or null (the
     // one it stands for); its value where narrowing proved it present;
@@ -775,8 +815,20 @@ export function conversion(
         ) {
             const toInner = optionalOf(toOptional.value);
             if (toInner && heldEquals(fromOptional.value, toInner.value)) {
+                const type = this.heldType(to);
+                const inner = this.heldType(toOptional.value);
+                if (namesStorage(cpp))
+                    return `(${cpp}.has_value() ? ${type}(${inner}(*${cpp})) : ${type}())`;
                 const tmp = this.temporary();
-                return `[&]() -> ${this.heldType(to)} { auto ${tmp} = ${cpp}; if (!${tmp}.has_value()) return std::nullopt; return ${this.heldType(toOptional.value)}(std::move(*${tmp})); }()`;
+                return inPlaceCpp({
+                    type,
+                    body: {
+                        run: `auto ${tmp} = ${cpp};`,
+                        test: `${tmp}.has_value()`,
+                        then: { value: `${inner}(std::move(*${tmp}))` },
+                        otherwise: { value: `${type}()` },
+                    },
+                });
             }
             const fromInner = optionalOf(fromOptional.value);
             if (fromInner && heldEquals(fromInner.value, toOptional.value)) {
@@ -825,7 +877,12 @@ export function conversion(
             fromOptional.absent === toOptional.absent &&
             variantOf(fromOptional.value)
         )
-            return `[&](const auto& given) -> ${this.heldType(to)} { return given.has_value() ? ${this.heldType(to)}(${this.convert("*given", fromOptional.value, toOptional.value, node)}) : std::nullopt; }(${cpp})`;
+            return readOften(
+                cpp,
+                "given",
+                (given) =>
+                    `${given}.has_value() ? ${this.heldType(to)}(${this.convert(`*${given}`, fromOptional.value, toOptional.value, node)}) : ${this.heldType(to)}()`,
+            );
         // A scene node and a node handle it unites, when either or both
         // sides may be absent: checked through the union's handle or box.
         if (
@@ -916,6 +973,9 @@ export function conversion(
                 ? `bbl::ir::box_engine<bbl::StoredEngine>(bbl::StoredEngine(${cpp}))`
                 : `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
         if (toHandle && from === "value") {
+            // Loaded, or the program's own object: read for the operation alone.
+            if (toHandle === "asset" && ownContainers(this.program).length)
+                return `bbl::ir::Container(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             // A scene's operations take it by reference: the unboxed view
             // of its shared state as an lvalue (`as_lvalue`).

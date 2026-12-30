@@ -206,6 +206,7 @@ test("source lifecycle matches native publication, repeated attachment, scene cl
         file,
         `#include <bblite/checked_handles.hpp>
 #include <bblite/js_callback.hpp>
+#include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cassert>
@@ -234,7 +235,7 @@ struct SceneState {
 };
 struct AssetRecord {
     std::map<std::weak_ptr<SceneState>, js::Callback<void()>, std::owner_less<std::weak_ptr<SceneState>>> scene_cleanups;
-    std::vector<std::shared_ptr<FlowGraphRuntime>> flow_graph_runtimes;
+    js::Array<std::shared_ptr<FlowGraphRuntime>> flow_graph_runtimes;
 };
 struct Engine { std::vector<AssetRecord> assets{1}; };
 struct Scene {

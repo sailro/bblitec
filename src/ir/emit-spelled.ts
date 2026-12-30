@@ -306,6 +306,11 @@ export function holdsNull(kind: Held): boolean {
     return handle !== undefined && handleHoldsNull(handle);
 }
 
+/** Whether a value is never null or undefined: held as one that holds neither, read from no slot that may be empty. */
+export function alwaysPresent(spelled: Spelled): boolean {
+    return neverNullish(spelled.held) && spelled.emptySlot === undefined;
+}
+
 /** A C++ identifier fragment of a source name. */
 export function identifier(name: string): string {
     return sanitizeCppIdentifier(name) || "anonymous";
@@ -349,6 +354,8 @@ export interface Spelled {
     readonly nothing?: true;
     /** Whether `cpp` is a literal `null` or `undefined` constant (or empty optional standing for one). */
     readonly absent?: "null" | "undefined";
+    /** What the empty handle `cpp` may be stands for, where `held` holds no absence (`IrStorage.emptySlot`). */
+    readonly emptySlot?: "null" | "undefined";
     /**
      * A proven recursive fill's loop over `entities` (`mesh-walk-fill`): given
      * the target dynamic list's C++, returns the statement pushing the
@@ -388,14 +395,26 @@ export interface Spelled {
 /** A spelled value where a variable or an operation of its own, `cpp`, took it: what its first spelling told of it is gone. */
 export function rebound(spelled: Spelled, cpp: string): Spelled {
     if (cpp === spelled.cpp) return spelled;
-    const { held, absent, nothing, promise } = spelled;
+    const { held, absent, nothing, promise, emptySlot } = spelled;
     return {
         cpp,
         held,
         ...(absent ? { absent } : {}),
         ...(nothing ? { nothing } : {}),
         ...(promise ? { promise } : {}),
+        ...(emptySlot ? { emptySlot } : {}),
     };
+}
+
+/** Whether a C++ value of the kind is numbers alone: its copy is one of them, its end nothing. */
+export function copiesTrivially(kind: Held): boolean {
+    const value = optionalOf(kind)?.value ?? kind;
+    return value === "number" || value === "boolean";
+}
+
+/** Whether a variable holding the value may end later than the value would: its end does nothing. */
+export function endsSilently(value: Spelled): boolean {
+    return !value.promise && !value.stack && copiesTrivially(value.held);
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -454,6 +473,8 @@ export interface FinallyFrame {
 export interface EngineBinding {
     readonly expression: IrExpression;
     readonly statements: readonly string[];
+    /** The one name the statements declare, and the C++ it takes. */
+    readonly read?: { readonly name: string; readonly cpp: string };
 }
 
 /** A lazily cached pure property read hoisted to the top of a selector lambda. */
@@ -527,16 +548,10 @@ export interface SpelledPlace {
     readonly awaitNode?: ts.Node;
 }
 
-export const indentUnit = "    ";
-
 /** The absent constants, as dynamic values. */
 export const NULL_VALUE_CPP = "bbl::ir::Value(bbl::js::Null{})";
 
 export const UNDEFINED_VALUE_CPP = "bbl::ir::Value()";
-
-export function indent(lines: readonly string[]): string[] {
-    return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
-}
 
 /** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
 export function engineObjectLabel(kind: EngineObjectKind): string {

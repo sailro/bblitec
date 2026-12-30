@@ -97,7 +97,7 @@ template <class L, class F> decltype(auto) nullish_assign(L& slot, F make) {
 /** `new Array(length)` and friends: a JavaScript array length or index. */
 [[nodiscard]] inline std::size_t array_length(double value) {
     if (!(value >= 0.0 && value <= 4294967295.0) || std::trunc(value) != value)
-        throw std::runtime_error("RangeError: invalid array length.");
+        throw js::NamedError("RangeError", "Invalid array length");
     return static_cast<std::size_t>(value);
 }
 

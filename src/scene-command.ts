@@ -134,6 +134,12 @@ import {
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
 import { emissionReport } from "./emission-report.js";
+import {
+    claimBuildTrees,
+    compileCommands,
+    precompiledHeaderTargets,
+    SyntaxCheck,
+} from "./cpp-syntax.js";
 import { verifyStatus } from "./verify-status.js";
 import {
     canonicalCompiledBackend,
@@ -197,31 +203,35 @@ function runAsync(
     });
 }
 
+/** Runs a child through its caller's buffer (`runBuffered`). */
+type Run = (
+    command: string,
+    arguments_: string[],
+    environment?: NodeJS.ProcessEnv,
+) => Promise<void>;
+
 /**
  * The buffered-child-output stanza every concurrent spawn shares: the
  * body runs children through one buffer, and the finally prints the
  * block whole — label first — however the body ends, so interleaved
  * children stay readable and a failure keeps its own diagnostics
  * together. `buffer: false` inherits stdio instead (the single-child
- * case); `settleMs` waits after the flush, success or not — the settle
+ * case); `onlyFailures` prints the block of a body that failed alone;
+ * `settleMs` waits after the flush, success or not — the settle
  * that has always followed a measured run on Windows.
  */
 async function runBuffered(
     options: {
         buffer?: boolean;
         label?: string;
+        onlyFailures?: boolean;
         settleMs?: number;
     },
-    body: (
-        run: (
-            command: string,
-            arguments_: string[],
-            environment?: NodeJS.ProcessEnv,
-        ) => Promise<void>,
-    ) => Promise<void>,
+    body: (run: Run) => Promise<void>,
 ): Promise<void> {
     const buffered = options.buffer ?? true;
     const output: string[] = [];
+    let failed = true;
     try {
         await body((command, arguments_, environment = process.env) =>
             runAsync(
@@ -231,8 +241,9 @@ async function runBuffered(
                 buffered ? output : undefined,
             ),
         );
+        failed = false;
     } finally {
-        if (output.length > 0) {
+        if (output.length > 0 && (failed || !options.onlyFailures)) {
             process.stdout.write(`${options.label ?? ""}${output.join("")}`);
         }
         if (options.settleMs !== undefined) {
@@ -901,7 +912,7 @@ async function withColdBuild(
 
 /** Build/process/validate flags which shape the compiled tree, not the runtime. */
 async function withBuildOptions(
-    command: "build" | "process" | "validate",
+    command: "build" | "process" | "validate" | "syntax",
     parsed: ParsedFlags,
     body: () => Promise<void>,
 ): Promise<void> {
@@ -995,33 +1006,23 @@ function resetIncompatibleBuildTree(
     rmSync(target, { recursive: true, force: true });
 }
 
-async function runSceneBuild(
-    scene: (typeof scenes)[number],
-    jobsPerScene: number | undefined,
-    captureOutput: boolean,
-): Promise<void> {
-    const {
-        cmake,
-        environment,
-        sdkArguments,
-        generator,
-        windows,
-        backend,
-        tools,
-        vcpkg,
-    } = buildSetup();
-    scene = {
-        ...scene,
-        buildDirectory: compiledBuildDirectory(scene.buildDirectory),
-    };
-    refreshBuildStamp(scene.output);
+/**
+ * The CMake arguments that configure `buildDirectory` for the program
+ * generated in `output`.
+ */
+function configureArgumentsFor(
+    output: string,
+    buildDirectory: string,
+): string[] {
+    const { sdkArguments, generator, windows, backend, tools, vcpkg } =
+        buildSetup();
     const configureArguments = [
         "-S",
         "native",
         "-B",
-        scene.buildDirectory,
+        buildDirectory,
         "-DCMAKE_BUILD_TYPE=Release",
-        `-DBBLITE_GENERATED_DIR=${resolve(scene.output)}`,
+        `-DBBLITE_GENERATED_DIR=${resolve(output)}`,
         "-G",
         generator,
         ...sdkArguments,
@@ -1062,28 +1063,47 @@ async function runSceneBuild(
             "-DVCPKG_MANIFEST_INSTALL=OFF",
         );
     }
-    // Configure only when the cache does not already hold exactly what
-    // this invocation would set — or when a configure input
-    // (CMakeLists.txt, vcpkg.json, the scene's features.cmake) is newer
-    // than the cache. The generator would re-run CMake for the latter
-    // itself, inside the build; configuring it here keeps the output
-    // attributed to the step that ran.
+    return configureArguments;
+}
+
+/**
+ * Configures `buildDirectory` for the program in `output`, only when the cache
+ * does not already hold exactly what this invocation would set — or when a
+ * configure input (CMakeLists.txt, vcpkg.json, the scene's features.cmake) is
+ * newer than the cache. The generator would re-run CMake for the latter
+ * itself, inside the build; configuring it here keeps the output attributed to
+ * the step that ran.
+ */
+async function configureBuildTree(
+    output: string,
+    buildDirectory: string,
+    run: Run,
+): Promise<void> {
+    const { cmake, environment } = buildSetup();
+    refreshBuildStamp(output);
+    const configureArguments = configureArgumentsFor(output, buildDirectory);
+    resetIncompatibleBuildTree(buildDirectory, configureArguments);
+    if (
+        !cacheMatchesConfiguration(buildDirectory, configureArguments) ||
+        generatorWouldReconfigure(buildDirectory, output)
+    )
+        await run(cmake, configureArguments, environment);
+}
+
+async function runSceneBuild(
+    scene: (typeof scenes)[number],
+    jobsPerScene: number | undefined,
+    captureOutput: boolean,
+): Promise<void> {
+    const { cmake, environment } = buildSetup();
+    scene = {
+        ...scene,
+        buildDirectory: compiledBuildDirectory(scene.buildDirectory),
+    };
     await runBuffered(
         { buffer: captureOutput, label: `--- ${scene.id}\n` },
         async (run) => {
-            resetIncompatibleBuildTree(
-                scene.buildDirectory,
-                configureArguments,
-            );
-            if (
-                !cacheMatchesConfiguration(
-                    scene.buildDirectory,
-                    configureArguments,
-                ) ||
-                generatorWouldReconfigure(scene.buildDirectory, scene.output)
-            ) {
-                await run(cmake, configureArguments, environment);
-            }
+            await configureBuildTree(scene.output, scene.buildDirectory, run);
             prepareDeployment(scene);
             await run(
                 cmake,
@@ -1102,6 +1122,79 @@ async function runSceneBuild(
                 environment,
             );
         },
+    );
+}
+
+/**
+ * `scene -- syntax <id|generated|all>`: the generated C++ checked by the
+ * build's compiler (`SyntaxCheck`), each program configured in one of the few
+ * build trees the command keeps, `native/build-syntax-*`.
+ */
+async function runSyntax(target: string): Promise<void> {
+    const outputs =
+        target === "all"
+            ? scenes.map(({ output }) => output)
+            : [
+                  existsSync(join(target, "features.cmake"))
+                      ? target
+                      : resolveScene(target).output,
+              ];
+    requireDevelopmentPreflight({
+        browser: false,
+        labSound: true,
+        rmlUi: true,
+        shaders: false,
+    });
+    const { cmake, environment, vcpkg, tools } = buildSetup();
+    if (vcpkg) installVcpkgManifest(tools.vcpkg!, vcpkg.install, environment);
+    const { scenes: inFlight } = buildConcurrency();
+    const check = new SyntaxCheck(environment);
+    const { trees, release } = claimBuildTrees(
+        Math.min(inFlight, outputs.length),
+        (index) =>
+            compiledBuildDirectory(join("native", `build-syntax-${index}`)),
+    );
+    process.on("exit", release);
+    const free = [...trees];
+    await runConcurrently(
+        outputs,
+        trees.length,
+        (output) => output,
+        async (output) => {
+            const buildDirectory = free.pop()!;
+            try {
+                await runBuffered(
+                    { label: `--- ${output}\n`, onlyFailures: true },
+                    async (run) => {
+                        await configureBuildTree(output, buildDirectory, run);
+                        const headers = precompiledHeaderTargets(
+                            compileCommands(buildDirectory),
+                        );
+                        if (headers.length > 0)
+                            await run(
+                                cmake,
+                                [
+                                    "--build",
+                                    buildDirectory,
+                                    "--target",
+                                    ...headers,
+                                ],
+                                environment,
+                            );
+                    },
+                );
+                await check.run(
+                    output,
+                    buildDirectory,
+                    outputs.length === 1 ? inFlight : 1,
+                );
+            } finally {
+                free.push(buildDirectory);
+            }
+        },
+    );
+    console.log(
+        `syntax: ${check.units} generated units of ${outputs.length} program(s) compile.`,
     );
 }
 
@@ -1683,6 +1776,14 @@ const COMMANDS: readonly CommandSpec[] = [
         lock: false,
     },
     {
+        name: "syntax",
+        argument: "<id|generated|all>",
+        flags: { value: ["--backend", "--compiler"], boolean: ["--cold"] },
+        summary:
+            "check the generated C++ with the build's compiler, flags and warnings, linking and running nothing (BBLITE_PARALLEL_SCENES compilers at once)",
+        lock: true,
+    },
+    {
         name: "survey",
         argument: "<id|source.ts|page.html|all>",
         flags: { value: ["--previous", ...AD_HOC_SOURCE_FLAGS] },
@@ -1891,6 +1992,9 @@ async function main(args: readonly string[]): Promise<void> {
             for (const line of emissionReport(previous, id!)) console.log(line);
             return;
         }
+        case "syntax":
+            await withBuildOptions(command, parsed, () => runSyntax(id!));
+            return;
         case "survey":
             await runSurvey(id!, parsed);
             return;

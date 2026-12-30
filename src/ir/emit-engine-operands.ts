@@ -19,6 +19,12 @@ import {
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementCpp,
 } from "../engine-operations.js";
+import {
+    inPlaceCpp,
+    namesStorage,
+    readOften,
+    renamed,
+} from "../cpp-in-place.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
 import { jsConcat } from "../compiler/js-cpp-spelling.js";
@@ -56,6 +62,7 @@ import {
     unview,
     engineCanvasRead,
     type OptionLiteral,
+    isOwnContainer,
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { childPush } from "./scene-node-reads.js";
@@ -478,6 +485,17 @@ export function engineOperand(
         });
         return arm(conditional, true);
     }
+    // A literal a scene takes as a container: the program's object, made here.
+    const container: Pick<EngineOperand, "asHandle"> = isOwnContainer(object)
+        ? {
+              asHandle: () =>
+                  this.convertSpelled(
+                      this.unboxedSource(this.spell(expression, scope)),
+                      heldHandle("asset"),
+                      expression.node,
+                  ),
+          }
+        : {};
     const fields = objectFields(object);
     if (fields) {
         return {
@@ -486,6 +504,7 @@ export function engineOperand(
             },
             expression,
             boxed,
+            ...container,
             field: (name: string) => {
                 const value = fields.get(name);
                 return (
@@ -510,6 +529,7 @@ export function engineOperand(
             },
             expression,
             boxed,
+            ...container,
             field: (name: string) => {
                 const operand = (value: IrExpression): EngineOperand =>
                     this.engineOperand(value, scope, bindings, bindEffects);
@@ -855,8 +875,12 @@ export function engineOperand(
                     this.nativeStruct(tupleId).length === count
                 ) {
                     const struct = this.nativeStruct(tupleId);
-                    const tup = this.temporary();
-                    return `[&](const auto& ${tup}) { return bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, targetExpr.node)).join(", ")}}; }(${present.cpp})`;
+                    return readOften(
+                        present.cpp,
+                        this.temporary(),
+                        (tup) =>
+                            `bbl::js::Array<double>{${struct.fields.map((f, i) => this.numeric({ cpp: `${tup}->${nativeFieldName(f.name, i)}`, held: held(f.representation) }, targetExpr.node)).join(", ")}}`,
+                    );
                 }
                 return `bbl::ir::tuple_numbers(${this.boxed(spelled, targetExpr.node)}, ${count})`;
             },
@@ -985,7 +1009,8 @@ export function engineOperand(
                         spelled,
                         expression.node,
                     );
-                    const record = this.temporary();
+                    const reread = namesStorage(present.cpp);
+                    const record = reread ? present.cpp : this.temporary();
                     const property = (name: string): SpelledField => {
                         const own = this.heldField(structId, name);
                         if (!own)
@@ -1014,8 +1039,12 @@ export function engineOperand(
                             orAbsent: (presentFn, absent, keys) => {
                                 const opt = optionalOf(fieldHeld);
                                 if (opt && !keys) {
-                                    const v = this.temporary();
-                                    return `[&](const auto& ${v}) { return ${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}; }(${read})`;
+                                    return readOften(
+                                        read,
+                                        this.temporary(),
+                                        (v) =>
+                                            `${v}.has_value() ? ${presentFn([this.convert(`*${v}`, opt.value, "number", expression.node)], this.boxed({ cpp: `*${v}`, held: opt.value }, expression.node))} : ${absent}`,
+                                    );
                                 }
                                 if (!opt && !keys && fieldHeld === "number")
                                     return presentFn(
@@ -1038,7 +1067,9 @@ export function engineOperand(
                             fail: (message) => refuse(expression.node, message),
                         };
                     };
-                    return `[&](const auto& ${record}) { return ${spell(property)}; }(${present.cpp})`;
+                    return reread
+                        ? spell(property)
+                        : `[&](const auto& ${record}) { return ${spell(property)}; }(${present.cpp})`;
                 }
                 const record = this.temporary();
                 const property = (name: string): SpelledField => {
@@ -1058,11 +1089,25 @@ export function engineOperand(
             },
             asHandle: (kind) => {
                 const spelled = spelledValue();
+                // A container the program made stands for its entities
+                // where a scene takes a node.
+                const held =
+                    kind === "scene-node" &&
+                    expression.type.getProperty("entities")
+                        ? "asset"
+                        : kind;
                 return this.convertSpelled(
                     spelled,
-                    heldHandle(kind),
+                    heldHandle(held),
                     expression.node,
                 );
+            },
+            asEntity: () => {
+                const spelled = spelledValue();
+                return spelled.held === "value" &&
+                    !expression.type.getProperty("entities")
+                    ? `bbl::ir::SceneEntity{${spelled.cpp}}`
+                    : undefined;
             },
             asOptionalHandle: (kind) => {
                 const spelled = spelledValue();
@@ -1125,6 +1170,14 @@ export function engineOperand(
                                       ),
                                       ...(check ? [check(sizeOf(tuple))] : []),
                                   ],
+                                  ...(check
+                                      ? {}
+                                      : {
+                                            read: {
+                                                name: tuple,
+                                                cpp: spelled.cpp,
+                                            },
+                                        }),
                               });
                               return tuple;
                           };
@@ -1376,6 +1429,13 @@ export function engineTypeOf(
         typed !== "sprite-atlas"
     )
         return undefined;
+    // A container the program makes, held as its own object: its
+    // properties are that object's.
+    if (propertyObject && typed === "asset") {
+        const held = this.heldOf(read);
+        if (structOf(optionalOf(held)?.value ?? held) !== undefined)
+            return undefined;
+    }
     // An engine object's property a helper reads as another engine
     // object (`engine._device`, the GPU device).
     const owner =
@@ -1497,8 +1557,14 @@ export function optionalRetagLink(
     name: string,
     scope: Scope,
     node: ts.Node,
-    statements: string[],
-): { cpp: string; held: Held; found: string } | undefined {
+):
+    | {
+          owner: { name: string; cpp: string };
+          cpp: string;
+          held: Held;
+          found: string;
+      }
+    | undefined {
     const read = unview(object);
     if (read.kind !== "property" || read.optional) return undefined;
     const owner = this.engineTypeOf(read.object);
@@ -1512,9 +1578,6 @@ export function optionalRetagLink(
               "A pick's node read in a program without its engine is not spelled.",
           );
     const ownerCpp = this.temporary();
-    statements.push(
-        `const auto ${ownerCpp} = ${this.engineOperand(read.object, scope).cpp};`,
-    );
     const data = helperDataRead(retag.kind, name, ownerCpp, engine);
     const primitive =
         data?.dataType.kind === "string"
@@ -1530,6 +1593,10 @@ export function optionalRetagLink(
             `The property ${name} of a ${retag.kind} read through an optional chain is not spelled yet.`,
         );
     return {
+        owner: {
+            name: ownerCpp,
+            cpp: this.engineOperand(read.object, scope).cpp,
+        },
         cpp: data.cpp,
         held: primitive,
         found: retag.found(ownerCpp, engine),
@@ -1758,6 +1825,17 @@ export function engineResult(
     };
 }
 
+/** A read of an engine object as spelled, with what it is where its slot is empty (`Spelled.emptySlot`). */
+export function slotRead(
+    this: ProgramEmitter,
+    expression: IrExpression,
+    spelled: Spelled,
+): Spelled {
+    const emptySlot =
+        handleOf(spelled.held) && this.storage.emptySlot(expression);
+    return emptySlot ? { ...spelled, emptySlot } : spelled;
+}
+
 /**
  * Expands an engine call's or engine method's arguments, reading any
  * fixed-length tuple spread lane by lane through `EngineOperand.lanes`.
@@ -1878,6 +1956,28 @@ export function engineCall(
         spelled.primitive ? this.heldOf(expression) : "void";
     if (bindings.length === 0)
         return this.engineResult(call, resultHeld(call), node);
+    // Names of storage no argument writes: the call reads it itself, unless
+    // each read checks it (`Binding::ref`).
+    if (
+        bindings.every(
+            ({ read }) =>
+                read && namesStorage(read.cpp) && !read.cpp.includes(".ref("),
+        ) &&
+        !expression.arguments.some((argument) =>
+            this.expressionHasEffects(argument.value),
+        )
+    )
+        return this.engineResult(
+            {
+                ...call,
+                cpp: bindings.reduceRight(
+                    (cpp, { read }) => renamed(cpp, read!.name, read!.cpp),
+                    call.cpp,
+                ),
+            },
+            resultHeld(call),
+            node,
+        );
     // The tuples read lane by lane run first, in source order: any other
     // argument part that runs code is bound with them, in source order,
     // where the spelling allows (`bindEffects`); else it would run
@@ -1933,7 +2033,9 @@ export function engineCall(
     return this.engineResult(
         {
             ...call,
-            cpp: `[&]() { ${statements.join(" ")} return ${call.cpp}; }()`,
+            cpp: inPlaceCpp({
+                body: { run: statements.join(" "), value: call.cpp },
+            }),
         },
         resultHeld(call),
         node,
@@ -2600,7 +2702,20 @@ export function engineObjectAssign(
         ...stores,
     ];
     return {
-        cpp: `[&]() -> bbl::ir::Value { ${statements.join(" ")} return ${this.boxed({ cpp: object.cpp, held: heldHandle(this.engineTypeOf(target.value)!) }, node)}; }()`,
+        cpp: inPlaceCpp({
+            type: "bbl::ir::Value",
+            body: {
+                run: statements.join(" "),
+                value: this.boxed(
+                    {
+                        cpp: object.cpp,
+                        held: heldHandle(this.engineTypeOf(target.value)!),
+                    },
+                    node,
+                ),
+                nothing: true,
+            },
+        }),
         held: "value",
     };
 }
@@ -2718,7 +2833,7 @@ export function engineTimer(
                 const number = spelling.number(id!);
                 return {
                     cpp: this.engineProgram?.facts.realm
-                        ? `[&](bbl::Engine* engine, double id) { if (!engine || engine->stopped || !engine->render_function) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("(*engine)", "id")}; }(${this.realmFrameEngine(engineLocal, scope, node)}, ${number})`
+                        ? `bbl::ir::cancel_engine_frame(${this.realmFrameEngine(engineLocal, scope, node)}, ${number})`
                         : engineCancelAnimationFrameCpp(engine, number),
                     held: "void",
                 };
@@ -2747,7 +2862,7 @@ export function engineTimer(
                     });
                     return {
                         cpp: this.engineProgram?.facts.realm
-                            ? `[&](bbl::Engine* engine, bbl::js::Callback<void(double)> callback) { return !engine || engine->stopped || !engine->render_function ? bbl::ir::request_animation_frame_callback(std::move(callback)) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "std::move(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${nativeCb})`
+                            ? `bbl::ir::request_engine_frame_callback(${this.realmFrameEngine(engineLocal, scope, node)}, ${nativeCb})`
                             : `static_cast<double>(${engineAnimationFrameCpp(engine, nativeCb)})`,
                         held: "number",
                     };
@@ -2755,7 +2870,7 @@ export function engineTimer(
                 const value = spelling.convert(callback!, "value");
                 return {
                     cpp: this.engineProgram?.facts.realm
-                        ? `[&](bbl::Engine* engine, bbl::ir::Value callback) { return !engine || engine->stopped || !engine->render_function ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "bbl::ir::frame_callback(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${value})`
+                        ? `bbl::ir::request_engine_frame(${this.realmFrameEngine(engineLocal, scope, node)}, ${value})`
                         : `static_cast<double>(${engineAnimationFrameCpp(engine, `bbl::ir::frame_callback(${value})`)})`,
                     held: "number",
                 };

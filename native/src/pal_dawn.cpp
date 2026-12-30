@@ -1240,18 +1240,12 @@ public:
         const bool native_preparation =
             wgpuDeviceHasFeature(state.device, WGPUFeatureName_ImplicitDeviceSynchronization);
         {
-            std::vector<EnvironmentState> environments;
-            for (const std::shared_ptr<Scene>& composited : active_registered_scenes) {
-                environments.push_back(composited->environment);
-                state.environments.add(*composited);
-            }
+            const auto environments = state.environments.plan(active_registered_scenes);
             const auto reflection_cubes = engine.reflection_cubes;
             std::vector<std::function<void()>> environment_jobs;
             environment_jobs.emplace_back([&] {
-                for (std::size_t index = 0; index < environments.size(); ++index)
-                    upload_environment(state,
-                                       state.environments.of(*active_registered_scenes[index]),
-                                       environments[index]);
+                for (const auto& [source, record] : environments)
+                    upload_environment(state, *record, source);
 #if BBLITE_RECT_AREA_LIGHTS
                 // The startup scene's area resources, read and uploaded
                 // here rather than on its first frame.
@@ -1345,16 +1339,14 @@ public:
                 if (arms.empty())
                     continue;
                 background_jobs.emplace_back(
-                    [&state, &record = state.environments.of(*composited),
-                     environment = composited->environment, arms = std::move(arms),
+                    [&state, composited = composited->state, arms = std::move(arms),
                      targets = renderable_targets(
                          engine, *composited, frame_pass_target(state),
                          [&](const FrameTaskRecord& task) {
                              return task_pass_target(state, engine, task);
                          },
                          [](const FrameTaskRecord&) { return true; })]() mutable {
-                        create_dawn_background_arms(state, record, environment, std::move(arms),
-                                                    targets);
+                        create_dawn_background_arms(state, *composited, std::move(arms), targets);
                     });
             }
 #endif
@@ -2399,9 +2391,9 @@ public:
                         if (node_state.group) {
                             wgpuBindGroupRelease(node_state.group);
                         }
-                        node_state.group = build_node_draw_group(
-                            state, *pass_scene, engine, mesh, node_state, draw.item.shader_variant,
-                            node_caster, node_material);
+                        node_state.group =
+                            build_node_draw_group(state, *pass_scene, engine, mesh, node_state,
+                                                  draw.item, node_caster, node_material);
                         node_state.group_key = node_slot;
                     }
 #if BBLITE_THIN_INSTANCES

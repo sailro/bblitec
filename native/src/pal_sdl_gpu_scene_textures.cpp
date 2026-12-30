@@ -814,17 +814,17 @@ SDL_GPUTexture* upload_environment(SDL_GPUDevice* device, const EnvironmentState
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_BACKGROUNDS
-SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState& environment) {
-    const TextureData& data = environment.skybox_texture;
-    require_dds_skybox(environment);
+SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const SceneBackground& background) {
+    const TextureData& data = background.skybox_texture;
+    require_dds_skybox(background);
     SDL_GPUTextureCreateInfo texture_info{};
     texture_info.type = SDL_GPU_TEXTURETYPE_CUBE;
     texture_info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texture_info.width = environment.skybox_width;
-    texture_info.height = environment.skybox_width;
+    texture_info.width = background.skybox_width;
+    texture_info.height = background.skybox_width;
     texture_info.layer_count_or_depth = 6;
-    texture_info.num_levels = environment.skybox_mip_count;
+    texture_info.num_levels = background.skybox_mip_count;
     texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
     OwnedSdlTexture texture_owner{SDL_CreateGPUTexture(device, &texture_info), {device}};
     auto* texture = texture_owner.get();
@@ -836,12 +836,12 @@ SDL_GPUTexture* upload_dds_skybox(SDL_GPUDevice* device, const EnvironmentState&
         gpu_error("SDL_AcquireGPUCommandBuffer DDS skybox");
     SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
     std::vector<OwnedSdlTransfer> transfers;
-    transfers.reserve(static_cast<std::size_t>(environment.skybox_mip_count) * 6);
+    transfers.reserve(static_cast<std::size_t>(background.skybox_mip_count) * 6);
     // The face/mip/offset walk and its truncation guard are the shared
     // half; only the upload below is this backend's.
-    for_each_dds_skybox_level(environment, [&](std::uint32_t face, std::uint32_t mip,
-                                               std::uint32_t size, std::size_t offset,
-                                               std::size_t byte_size) {
+    for_each_dds_skybox_level(background, [&](std::uint32_t face, std::uint32_t mip,
+                                              std::uint32_t size, std::size_t offset,
+                                              std::size_t byte_size) {
         const SDL_GPUTextureRegion region{texture, mip, face, 0, 0, 0, 0, 0, 1};
         SdlCopyTextureDestination destination{device, copy, region, transfers};
         SdlGpuWriteDevice{device}.write_texture(
@@ -927,11 +927,11 @@ static const OwnedSdlPipeline& background_arm_pipeline(SDL_GPUDevice* device,
     });
 }
 
-void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
-                            const EnvironmentState& environment,
+void create_background_arms(GpuState& state, const SceneState& scene,
                             std::vector<PinnedBackgroundArmBuffers> arms,
                             const std::vector<SdlPassTarget>& targets) {
-    for (auto& [kind, data] : arms) {
+    SceneBackgrounds<GpuBackgroundArm>& drawn = state.environments.of(scene).backgrounds;
+    for (auto& [kind, background, data] : arms) {
         const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
         GpuBackgroundArm resources;
         resources.arm = &arm;
@@ -954,21 +954,22 @@ void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
         switch (kind) {
         case upstream::PinnedBackgroundArmKind::ground:
         case upstream::PinnedBackgroundArmKind::ground_dither:
-            own(upload_texture(state.device, environment.ground_texture, false,
+            own(upload_texture(state.device, background->ground_texture, false,
                                {255, 255, 255, 255}));
             resources.sampler = state.ground_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::dds_skybox:
         case upstream::PinnedBackgroundArmKind::dds_skybox_no_dither:
-            own(upload_dds_skybox(state.device, environment));
+            own(upload_dds_skybox(state.device, *background));
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::hdr_skybox:
-            resources.texture = scene.cube;
+            resources.texture =
+                state.environments.of(scene, background->skybox_environment->identity).cube;
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::image_skybox:
-            own(upload_cube_texture(state.device, &environment.image_skybox_faces));
+            own(upload_cube_texture(state.device, &background->image_skybox_faces));
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::solid_skybox:
@@ -976,7 +977,7 @@ void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
         }
         for (const SdlPassTarget& target : targets)
             static_cast<void>(background_arm_pipeline(state.device, resources, target));
-        scene.backgrounds.push_back(std::move(resources));
+        drawn.push_back(std::move(resources));
     }
 }
 

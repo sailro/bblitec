@@ -24,11 +24,12 @@ import ts from "typescript";
 import { CONTAINER_METHOD_FACTS } from "../compiler/library-call-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import {
+    closedPropertyNames,
     finiteScalarValues,
     nullability,
     recordObjectType,
 } from "../compiler/type-facts.js";
-import { isGenerationScalar } from "./fold.js";
+import { isGenerationScalar, madeAs, madeBy } from "./fold.js";
 import {
     directCalls,
     engineCallName,
@@ -47,6 +48,7 @@ import {
     passedArguments,
     pathMember,
     leavesObjects,
+    stepsNoIterator,
     declaredPart,
     readsAsDeclared,
     reassignedByClosure,
@@ -94,7 +96,8 @@ import {
     type IrStatement,
     isCopy,
 } from "./model.js";
-import { accessorNames, hasEffects, type AccessorReads } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
     argumentAt,
     bindsByPosition,
@@ -209,7 +212,7 @@ export function splitCreationCases(
     activeProgramLayouts = program.layouts;
     try {
         splitCallSites(program, checker, "direct");
-        const reads = accessorNames(program);
+        const reads = unwrittenCalls(program);
         const storedThrough = localsStoredThrough(
             program.functions.map((fn) => fn.body),
         );
@@ -3379,7 +3382,7 @@ function callSiteBounds(
     return calls.map((call) => {
         if (call.kind !== "call") return new Map<IrLocal, GenerationValue>();
         return (
-            bindCallArguments(fn, call.arguments, (expr, param) =>
+            bindCallArguments(checker, fn, call.arguments, (expr, param) =>
                 partialGenerationValue(expr, param.type, checker),
             ) ?? new Map<IrLocal, GenerationValue>()
         );
@@ -3562,7 +3565,7 @@ function walkedLocals(
             if (local === kept) continue;
             const part = reassignedByClosure(local)
                 ? UNKNOWN_AT_GENERATION
-                : declaredPart(local, value);
+                : declaredPart(local, value, checker);
             if (part === value) continue;
             drop(local);
             if (part !== UNKNOWN_AT_GENERATION) values.set(local, part);
@@ -3578,15 +3581,20 @@ function walkedLocals(
             return;
         }
         let leaves = true;
-        walker((expression) => {
-            leaves &&= leavesObjects(expression, reads);
-            if (
-                (expression.kind === "assign" ||
-                    expression.kind === "update") &&
-                expression.target.kind === "local"
-            )
-                drop(expression.target.local);
-        }).block({ statements: [statement] });
+        walker(
+            (expression) => {
+                leaves &&= leavesObjects(expression, reads);
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "update") &&
+                    expression.target.kind === "local"
+                )
+                    drop(expression.target.local);
+            },
+            (each) => {
+                leaves &&= stepsNoIterator(each);
+            },
+        ).block({ statements: [statement] });
         if (!leaves) settle();
     };
     // A value the statement evaluates before it holds or stores it.
@@ -3891,7 +3899,7 @@ function closedInterfaceCatalog(
                 );
                 if (!isGenerationRecord(val)) return;
                 // What the program changes of a record is no constant of its type.
-                const part = declaredPart(statement.local, val);
+                const part = declaredPart(statement.local, val, checker);
                 if (!isGenerationRecord(part)) return;
                 let list = candidates.get(sym);
                 if (!list) candidates.set(sym, (list = []));
@@ -4125,21 +4133,7 @@ function closedObjectKeys(
         }
         return [...new Set(keys)];
     }
-    const nonNull = checker.getNonNullableType(at.type);
-    if (
-        (nonNull.flags & ts.TypeFlags.Object) !== 0 &&
-        !checker.isArrayType(nonNull) &&
-        !checker.isTupleType(nonNull) &&
-        checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) ===
-            undefined &&
-        checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number) ===
-            undefined &&
-        checker.getSignaturesOfType(nonNull, ts.SignatureKind.Call).length === 0
-    ) {
-        const props = checker.getPropertiesOfType(nonNull);
-        if (props.length > 0) return props.map((p) => p.name);
-    }
-    return undefined;
+    return closedPropertyNames(checker, at.type);
 }
 
 /** Recursively merges two bound-local maps without dropping sibling fields of partial records. */
@@ -4152,7 +4146,7 @@ function mergeBoundMaps(
         b: GenerationValue,
     ): GenerationValue => {
         if (isGenerationRecord(a) && isGenerationRecord(b)) {
-            const out: Record<string, GenerationValue> = { ...a };
+            const out: Record<string, GenerationValue> = madeAs(a, { ...a });
             for (const [k, v] of Object.entries(b)) {
                 out[k] = Object.hasOwn(out, k) ? mergeValues(out[k], v) : v;
             }
@@ -4203,7 +4197,7 @@ function partialGenerationValue(
                 nextSeen,
             );
             if (resolved !== UNKNOWN_AT_GENERATION)
-                return declaredPart(at.local, resolved);
+                return declaredPart(at.local, resolved, checker);
         }
     }
     if (at.kind === "logical" && at.operator === "??") {
@@ -4290,6 +4284,7 @@ function partialGenerationValue(
             callee.body.statements.length <= 16
         ) {
             const callBound = bindCallArguments(
+                checker,
                 callee,
                 at.arguments,
                 (arg, param) =>
@@ -4359,7 +4354,7 @@ function partialGenerationValue(
         }
     };
     if (at.kind === "object") {
-        const out: Record<string, GenerationValue> = {};
+        const out: Record<string, GenerationValue> = madeBy(at.node, {});
         const presentKeys = new Set<string>();
         let hasUnknown = false;
         for (const [index, field] of at.layout.fields.entries()) {
@@ -4378,7 +4373,7 @@ function partialGenerationValue(
         return hasUnknown ? markPartialRecord(out) : out;
     }
     if (at.kind === "object-members") {
-        const out: Record<string, GenerationValue> = {};
+        const out: Record<string, GenerationValue> = madeBy(at.node, {});
         const maybeSetKeys = new Set<string>();
         let hasUnknownSpread = false;
         let hasUnknownField = false;

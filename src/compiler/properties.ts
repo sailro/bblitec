@@ -1,3 +1,4 @@
+import { readOften } from "../cpp-in-place.js";
 import { snakeCase } from "../cpp-literals.js";
 import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 import { MEDIA_QUERY } from "./canvas.js";
@@ -315,6 +316,12 @@ interface HandleCollectionRead {
      */
     field?: string;
     record?: readonly [collection: string, field: string];
+    /**
+     * What reads it whole where it is no array the program shares
+     * (`js::Array`): a scene's list its operations alone edit, or a walk's
+     * answer, a new array each time.
+     */
+    read?: "scene_list" | "engine_array";
 }
 
 const handleCollections: readonly HandleCollectionRead[] = [
@@ -322,6 +329,13 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "scene",
         property: "meshes",
         field: "meshes",
+        read: "scene_list",
+    },
+    {
+        owner: "scene",
+        property: "lights",
+        field: "lights",
+        read: "scene_list",
     },
     {
         owner: "scene",
@@ -359,6 +373,7 @@ const handleCollections: readonly HandleCollectionRead[] = [
         owner: "asset",
         property: "meshes",
         record: ["assets", "meshes"],
+        read: "engine_array",
     },
     {
         // `AssetContainer.cameras` — see AssetRecord::cameras.
@@ -555,7 +570,7 @@ export function enginePropertyReadRule(
         return {
             features: NO_FEATURES,
             spell: (ownerCpp, engineCpp) => ({
-                cpp: `bbl::ir::engine_array(${nativeLocation(collection, ownerCpp, engineCpp)})`,
+                cpp: `bbl::ir::${collection.read ?? "box_native"}(${nativeLocation(collection, ownerCpp, engineCpp)})`,
             }),
         };
     const helper = rules.find(
@@ -572,7 +587,12 @@ export function enginePropertyReadRule(
                 return {
                     features,
                     spell: (ownerCpp, engineCpp) => ({
-                        cpp: `[&](const auto& owner) -> bbl::ir::Value { if (!(${found("owner", engineCpp)})) return bbl::ir::Value(); return bbl::ir::box_engine(${helperCallCpp(helper, fn, "owner", engineCpp)}); }(${ownerCpp})`,
+                        cpp: readOften(
+                            ownerCpp,
+                            "owner",
+                            (read) =>
+                                `(${found(read, engineCpp)}) ? bbl::ir::box_engine(${helperCallCpp(helper, fn, read, engineCpp)}) : bbl::ir::Value()`,
+                        ),
                         value: true,
                     }),
                 };
@@ -983,22 +1003,6 @@ export function fieldPrimitive(
 /** A sprite renderer's native layer list (`renderer.layers`). */
 function spriteRendererLayersCpp(engine: string, renderer: string): string {
     return `${recordAt(`${engine}.sprite_renderers`, renderer)}.layers`;
-}
-
-/**
- * The native collection `owner.property` names where a handle collection
- * rule claims it (`scene.animationGroups`), for an owner held as
- * `ownerCpp` in the engine `engineCpp`; undefined where none does. IR
- * engine emission reads engine object collections through it.
- */
-export function handleCollectionLocation(
-    owner: PropertyOwner,
-    property: string,
-    ownerCpp: string,
-    engineCpp: string,
-): string | undefined {
-    const rule = ruleFor(handleCollectionsByKey, owner, property);
-    return rule && nativeLocation(rule, ownerCpp, engineCpp);
 }
 
 /**

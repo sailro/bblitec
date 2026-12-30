@@ -31,7 +31,8 @@ import {
 import { constantIndex } from "./storage-types.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { libraryName } from "../compiler/symbols.js";
-import { definesAccessors, hasEffects } from "./effects.js";
+import { hasEffects } from "./effects.js";
+import { unwrittenCalls, type UnwrittenCalls } from "./unwritten-calls.js";
 import {
     mayFallThrough,
     nestedBlocks,
@@ -169,7 +170,7 @@ export function loopOverEntries(
     checker: ts.TypeChecker,
 ): void {
     const created = new CreatedFunctions(program);
-    let accessors: boolean | undefined;
+    let accessors: UnwrittenCalls | undefined;
     let partLoops: ReturnType<typeof pairLoops> | undefined;
     /**
      * A call of a function that fills `result` with what `store` makes of
@@ -534,7 +535,7 @@ export function loopOverEntries(
         walkFunction(read.function, (value) => {
             computes &&= !hasEffects(
                 value,
-                (accessors ??= definesAccessors(program)),
+                (accessors ??= unwrittenCalls(program)),
             );
         });
         return computes;

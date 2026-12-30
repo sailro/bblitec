@@ -779,6 +779,8 @@ export class RendererLowerer {
              * with, so the list would carry a draw both PALs must refuse.
              */
             nodeGeometryViews?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
             orthographicCamera?: boolean;
             publicCameraMatrices?: boolean;
             shaderPrograms?: CompiledShaderProgram[];
@@ -1469,6 +1471,8 @@ ${
             publicCameraMatrices?: boolean;
             /** The scene reaches `setMeshOpacity`. */
             meshOpacity?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
         },
@@ -1538,6 +1542,7 @@ ${options.gpuInstancing ? "    ThinMaterialBindingOwner thin_binding{};\n" : ""}
     // The forward renderable the item was published from (SourceMaterialDraw::identity),
     // zero for an item no source output publishes.
     std::uint64_t source_identity = 0;
+${options.nodeMaterials ? "    // The environment a node renderable binds, zero for the scene's own.\n    std::uint64_t environment_identity = 0;\n" : ""}\
     // The material's \`build_generation\` the item was planned under: a
     // \`rebuildMaterial\` replaces the renderable, so the row uploads afresh.
     std::uint64_t material_build = 0;
@@ -1764,6 +1769,8 @@ ${options.gpuInstancing ? pinnedInstanceAttributesCpp(this.context) : ""}} // na
             transformNodes?: boolean;
             /** The scene composed a node-material geometry-output view. */
             nodeGeometryViews?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
         },
         inputs: {
             viewMatrixBody: string;
@@ -2167,6 +2174,7 @@ ${options.meshOpacity ? "        item.mesh_feature_extra = pinned_mesh_feature_e
             if (result.items.size() == previous_size) continue;
             auto& item = result.items.back();
             item.source_identity = output->identity;
+${options.nodeMaterials ? "            item.environment_identity = output->environment ? output->environment->identity : 0;\n" : ""}\
 ${options.gpuInstancing ? "            item.thin_binding = output->thin_binding;" : ""}
 ${
     options.publicCameraMatrices

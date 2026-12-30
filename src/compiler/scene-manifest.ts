@@ -146,7 +146,8 @@ export class SceneManifestRecorder {
     /** The clustered container this scene added, if it added one. */
     private clusteredContainer: ClusteredContainerState | undefined;
     /** The pinned tone-mapping export the scene selected, if any. */
-    private selectedToneMapping: string | undefined;
+    private readonly toneMappings = new Set<string>();
+    private unsetAssetToneMapping = false;
     private readonly effects: Readonly<EffectManifest>[] = [];
     private readonly sceneMaterials = new SceneMaterialRecorder();
     /** Recipe stores and the materials derived from them. */
@@ -288,8 +289,11 @@ export class SceneManifestRecorder {
                       ),
                   }
                 : {}),
-            ...(this.selectedToneMapping
-                ? { toneMapping: this.selectedToneMapping }
+            ...(this.toneMappings.size > 0
+                ? { toneMappings: [...this.toneMappings] }
+                : {}),
+            ...(this.unsetAssetToneMapping
+                ? { unsetAssetToneMapping: true as const }
                 : {}),
             geometryOutputTasks: this.geometryOutputTasks.map((task) => {
                 const previousDepth = this.geometryVelocity.get(
@@ -361,7 +365,10 @@ export class SceneManifestRecorder {
                       ],
                   }
                 : {}),
-            ...(this.profiledGltfLoads
+            ...(this.profiledGltfLoads ||
+            // A record's rank says nothing of when a function made its materials.
+            (this.runtimeMaterialProfiles.size > 0 &&
+                this.currentGltfAssetCount() > 0)
                 ? { profiledGltfLoads: true as const }
                 : {}),
             sceneMeshes: this.sceneMeshes,
@@ -741,16 +748,18 @@ export class SceneManifestRecorder {
         return this.effects.push(effect) - 1;
     }
 
-    public selectToneMapping(name: string, node: ts.Node): void {
-        if (this.selectedToneMapping && this.selectedToneMapping !== name) {
-            this.context.fail(
-                node,
-                "A scene selects one tone mapping; the composed arms are " +
-                    `closed at generation and '${this.selectedToneMapping}' ` +
-                    "was already selected.",
-            );
-        }
-        this.selectedToneMapping = name;
+    /** Records a pinned tone-mapping export a scene's PBR group may compose with. */
+    public selectToneMapping(name: string): void {
+        this.toneMappings.add(name);
+    }
+
+    /** Records that a scene may draw a glTF asset with no curve selected. */
+    public recordUnsetAssetToneMapping(): void {
+        this.unsetAssetToneMapping = true;
+    }
+
+    public get selectedToneMappings(): ReadonlySet<string> {
+        return this.toneMappings;
     }
 
     /**

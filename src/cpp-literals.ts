@@ -425,3 +425,9 @@ const cppKeywords: ReadonlySet<string> = new Set([
     "xor",
     "xor_eq",
 ]);
+
+export const indentUnit = "    ";
+
+export function indent(lines: readonly string[]): string[] {
+    return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}

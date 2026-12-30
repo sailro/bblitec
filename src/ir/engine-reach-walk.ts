@@ -119,7 +119,9 @@ import {
     walkFilledElementOf,
     wholeWalkElement,
     writesCameraType,
+    mayBeOwnContainer,
 } from "./engine-reach-members.js";
+import { noteBuilt, noteMade, noteSettled } from "./built-materials.js";
 import {
     engineOptions,
     recordsNothingPerCall,
@@ -163,6 +165,7 @@ import {
     ssrSettingField,
     storedThrough,
     THIN_INSTANCE_OPERATIONS,
+    loadsContainers,
 } from "./engine-reach-state.js";
 import { generationUrl, joinedStore, selectedUrls } from "./engine-reach-ui.js";
 import {
@@ -174,12 +177,15 @@ import {
     type GenerationValue,
     heldValue,
     hoistCalls,
+    isOwnContainer,
     holdsPathValue,
     isDecodedDocument,
     isDocumentPart,
     isGenerationRecord,
     iteratedList,
     knownLoopElements,
+    literalFieldValues,
+    type StoredValues,
     localInitializer,
     loopIterable,
     objectField,
@@ -196,7 +202,7 @@ import {
     withoutPathValues,
     withPathValues,
 } from "./engine.js";
-import { definesAccessors, hasEffects } from "./effects.js";
+import { hasEffects } from "./effects.js";
 import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     freshLocalId,
@@ -211,7 +217,14 @@ import {
 } from "./model.js";
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
-import { returnedValues, rewriter, walker, walkFunction } from "./walk.js";
+import {
+    containsThrow,
+    mayFallThrough,
+    returnedValues,
+    rewriter,
+    walker,
+    walkFunction,
+} from "./walk.js";
 
 /** Records any reached shader material variants on `value`. */
 function recordMaterialExprVariants(
@@ -307,6 +320,7 @@ function expression(
             }
         }
         case "local":
+            noteSettled(state, value);
             return bound(state, value.local);
         case "this":
             return thisInstance(state, value);
@@ -585,8 +599,10 @@ function expression(
                                     fn.body,
                                     parametersOf(fn),
                                 )))
-                    )
+                    ) {
+                        noteBuilt(state, value, fn, args, builtReads(state));
                         return bindAtRunTime(state, value, fn, args);
+                    }
                     state.followedCalls.add(value);
                     return returnedBy(
                         state,
@@ -603,6 +619,9 @@ function expression(
                 // Its callee runs no engine operation the reach follows.
                 // A program function's result is what its one `return`
                 // reached at run time (`runtimeReturn`).
+                const method = classMethodCallee(state, value);
+                if (method)
+                    noteBuilt(state, value, method, args, builtReads(state));
                 recordAssignedMaterial(state, value, true);
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
@@ -626,6 +645,7 @@ function expression(
                     value,
                 );
             const reached = operation(state, name, value, args);
+            noteMade(state, reached);
             recordMaterialExprVariants(state, value, reached);
             returnedBy(state, value, reached);
             // Walked on several paths (`walkIterations`, a function
@@ -1007,7 +1027,12 @@ function expression(
                 value.target.kind === "property" &&
                 isNodeInputStore(state, value.target)
             )
-                nodeInputStore(state, value, true);
+                nodeInputStore(
+                    state,
+                    value,
+                    true,
+                    nodeInputMaterial(state, value.target),
+                );
             else if (value.target.kind === "property")
                 store(
                     state,
@@ -2238,7 +2263,7 @@ function declareGenerationCalls(
     const calls = callsForSpellings(state);
     if (calls.size === 0) return;
     let nextId = freshLocalId(state.program);
-    const reads = definesAccessors(state.program);
+    const reads = state.accessorReads;
     for (const fn of state.program.functions) {
         const own = fn.locals.length;
         hoistCalls(
@@ -3087,6 +3112,11 @@ function statement(
     else if (each.kind === "try") {
         let result: { returned: Reached | undefined } | undefined;
         if (each.handler) state.handledTries++;
+        const leftByThrow =
+            each.handler !== undefined &&
+            mayFallThrough(each.handler) &&
+            each.body.statements.some(containsThrow);
+        if (leftByThrow) state.built.leftByThrow++;
         try {
             for (const inner of each.body.statements) {
                 result = statement(state, inner);
@@ -3094,6 +3124,7 @@ function statement(
             }
         } finally {
             if (each.handler) state.handledTries--;
+            if (leftByThrow) state.built.leftByThrow--;
         }
         const handler = each.handler;
         if (handler)
@@ -3463,15 +3494,16 @@ function bindAtRunTime(
 /**
  * The engine objects a value may be at run time: what the run holds
  * (`runtimeValue`: a method's return the walk does not follow), else
- * each arm of a conditional, each value a program function running no
- * engine operation returns, each a local's initializer may be, each
- * value pushed on the array an element is read of, or a parameter's
- * (`passedValues`).
+ * each arm of a conditional, each value the program gives a literal's
+ * field a store may change (`literalFieldValues`), each value a program
+ * function running no engine operation returns, each a local's initializer
+ * may be, each value pushed on the array an element is read of, or a
+ * parameter's (`passedValues`).
  */
 function valueChoices(
     state: ReachState,
     value: IrExpression,
-    seen = new Set<IrFunction | IrLocal>(),
+    seen = new Set<IrFunction | IrLocal | IrExpression | StoredValues>(),
 ): (Reached | undefined)[] {
     const known = runtimeValue(state, value);
     if (known) return [known];
@@ -3481,6 +3513,20 @@ function valueChoices(
             ...valueChoices(state, read.then, seen),
             ...valueChoices(state, read.otherwise, seen),
         ];
+    if (read.kind === "property") {
+        // A store of the field reading it adds nothing.
+        if (seen.has(read)) return [];
+        seen.add(read);
+        const field = literalFieldValues(state.program, read.object, read.name);
+        if (field && field.stored.values.length > 0) {
+            // What the stores of a name give is one set, whoever reads it.
+            const stored = seen.has(field.stored) ? [] : field.stored.values;
+            seen.add(field.stored);
+            return [field.made, ...stored].flatMap((each) =>
+                each ? valueChoices(state, each, seen) : [undefined],
+            );
+        }
+    }
     if (
         read.kind === "local" &&
         !read.local.reassigned &&
@@ -3907,8 +3953,15 @@ function outOfOrderReach(
     const soleRoot = (asset: CompileAsset | undefined): boolean =>
         asset?.kind === "gltf" &&
         gltfEntitiesSoleRoot(state.gltf, call.node, asset) === true;
-    // A container, or a choice of one and the pin's container literal.
-    const soleRootContainers = (value: IrExpression): boolean => {
+    // A container the program makes, whose entities only the run goes over,
+    // or a loaded one of its root alone, or a choice of them.
+    const wholeContainers = (value: IrExpression): boolean => {
+        if (
+            isOwnContainer(heldValue(value)) ||
+            (!loadsContainers(state) &&
+                mayBeOwnContainer(state, value, boundValue(state, value)))
+        )
+            return true;
         const kinds = unionMembers(value.type).map(engineHandleKind);
         if (
             !kinds.includes("asset") ||
@@ -3917,7 +3970,8 @@ function outOfOrderReach(
             return false;
         const owners = containerOwners(state, value, state.walk.boundValue);
         return (
-            owners.length > 0 && owners.every((each) => soleRoot(each.asset))
+            owners.length > 0 &&
+            owners.every((each) => each.made || soleRoot(each.asset))
         );
     };
     // A lightmap a `scene.meshes` walk's every visit stamps records the
@@ -3997,8 +4051,18 @@ function outOfOrderReach(
             added !== undefined &&
             (addedNode ||
                 (entity?.kind === "asset-entity" && soleRoot(entity.asset)) ||
-                soleRootContainers(added) ||
-                (state.facts.realm && addedKinds.includes("asset"))))
+                wholeContainers(added) ||
+                (state.facts.realm && addedKinds.includes("asset")))) ||
+        // What removing a container, a camera or a node undoes is the run's:
+        // a loaded one's lights are dynamic wherever one is loaded.
+        (name === "removeFromScene" &&
+            addedKinds.length > 0 &&
+            addedKinds.every(
+                (kind) =>
+                    kind === "asset" ||
+                    kind === "camera" ||
+                    isSceneNodeHandle(kind),
+            ))
     )
         return "whole";
     // A scene, a camera, a light, a shadow generator or a utility layer
@@ -4386,6 +4450,27 @@ function mappedElementOf(
     return last && runtimeValue(state, last.returned);
 }
 
+/** The material of an input a store names through it (`material.inputs.name.texture`). */
+function nodeInputMaterial(
+    state: ReachState,
+    target: IrPlace & { kind: "property" },
+): Reached | undefined {
+    const input = unview(target.object);
+    const inputs =
+        input.kind === "property" || input.kind === "element"
+            ? unview(input.object)
+            : undefined;
+    return inputs?.kind === "property" && inputs.name === "inputs"
+        ? runtimeValue(state, inputs.object)
+        : undefined;
+}
+
+/** How `noteBuilt` reads the program out of run order. */
+const builtReads = (state: ReachState): Parameters<typeof noteBuilt>[4] => ({
+    value: (value) => runtimeValue(state, value),
+    callee: (value) => programCallee(value) ?? classMethodCallee(state, value),
+});
+
 /** Guard recursive calls and callbacks while following out-of-order values. */
 const activeRuntimeValues = new Set<IrExpression>();
 
@@ -4417,7 +4502,47 @@ function runtimeValue(
         return reached;
     } finally {
         activeRuntimeValues.delete(read);
+        if (activeRuntimeValues.size === 0) storedFieldValues.clear();
     }
+}
+
+/**
+ * What the stores of each field's name give it, during one read of a value
+ * (`runtimeValue`): fields stored from one another are each read once, not
+ * once per path between them, and one read again while its stores are being
+ * read is unknown.
+ */
+const storedFieldValues = new Map<StoredValues, Reached | undefined>();
+
+/** The one value the literal making a field and the stores that may change it all give (`joinedArgument`). */
+function literalFieldValue(
+    state: ReachState,
+    object: IrExpression,
+    name: string,
+): Reached | undefined {
+    const field = literalFieldValues(state.program, object, name);
+    if (!field || field.stored.mixed) return undefined;
+    const made = runtimeValue(state, field.made);
+    if (!made || field.stored.values.length === 0) return made;
+    const { stored } = field;
+    if (!storedFieldValues.has(stored)) {
+        storedFieldValues.set(stored, undefined);
+        storedFieldValues.set(stored, joinedStores(state, stored));
+    }
+    return joinedArgument([made, storedFieldValues.get(stored)]);
+}
+
+/** What the stores all give, read no further than two that differ. */
+function joinedStores(
+    state: ReachState,
+    { values: [first, ...others] }: StoredValues,
+): Reached | undefined {
+    let joined = runtimeValue(state, first);
+    for (const each of others) {
+        if (!joined) return undefined;
+        joined = joinedArgument([joined, runtimeValue(state, each)]);
+    }
+    return joined;
 }
 
 function runtimeValueInner(
@@ -4450,20 +4575,8 @@ function runtimeValueInner(
             read,
         );
         if (field) return field;
-        // A field of an object literal the object holds, or a program
-        // function returns last (`const { sun } = createWorldLights()`),
-        // as its return holds it.
-        const returned = heldValue(read.object);
-        const called = programCallee(returned);
-        const last =
-            called && !called.async && !called.generator
-                ? returnedLast(called)
-                : undefined;
-        const value = objectField(last ? last.returned : returned, read.name);
-        if (value) {
-            const r = runtimeValue(state, value);
-            if (r) return r;
-        }
+        const held = literalFieldValue(state, read.object, read.name);
+        if (held) return held;
         const fetched = fetchedUrlOf(state, read);
         return fetched !== undefined
             ? { kind: "fetched-url", url: fetched }

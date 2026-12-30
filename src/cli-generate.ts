@@ -1521,7 +1521,7 @@ export async function generate(
             ? {
                   meshLoDShaders: await meshLoDShaderVariants(
                       result.manifest.features,
-                      result.manifest.toneMapping,
+                      result.manifest.toneMappings,
                   ),
               }
             : {}),

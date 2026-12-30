@@ -953,7 +953,10 @@ console.log(lookup("hello"), c.addAll([1, 2, 3]), mapMixed([1, null, "a"]).lengt
 
     const emitted = compileIrSource(source, { fileName });
     assert.match(emitted.cpp, /bbl::js::Dictionary<std::string, std::string>/);
-    assert.match(emitted.cpp, /\.reserve\(2u\)/);
+    assert.match(
+        emitted.cpp,
+        /bbl::js::DictionaryLiteral<std::string, [^>]*>\(2u\)/,
+    );
     assert.match(emitted.cpp, /bbl::ir::array_filter\([^;]*\[&\]\(/);
     assert.match(emitted.cpp, /bbl::ir::array_map\(/);
     assert.doesNotMatch(emitted.cpp, /make_closure/);

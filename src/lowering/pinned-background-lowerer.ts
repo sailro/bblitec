@@ -61,42 +61,39 @@ function declaredCpp(module: string, name: string): string {
 
 /**
  * The native value behind each scene path a factory passes on. These are
- * the records the pin's factories read -- the environment the loaders
- * size and colour, the scene's image processing and clear colour -- in the
- * native `Scene` that mirrors them. Entry-point arithmetic is lowered separately.
+ * the values the pin's factories read -- what the loaders size and colour,
+ * the scene's image processing and clear colour -- in the native
+ * `SceneBackground` that holds them. Entry-point arithmetic is lowered separately.
  */
 const nativeScenePaths: ReadonlyMap<string, string> = new Map([
-    ["groundSize", "scene.environment.ground_size"],
-    ["size", "scene.environment.image_skybox_size"],
+    ["groundSize", "background.ground_size"],
+    ["size", "background.image_skybox_size"],
     [
         "scene.imageProcessing.exposure",
-        "static_cast<double>(scene.environment.exposure)",
+        "static_cast<double>(background.exposure)",
     ],
     [
         "scene.imageProcessing.contrast",
-        "static_cast<double>(scene.environment.contrast)",
+        "static_cast<double>(background.contrast)",
     ],
-    ["scene.clearColor", "scene.clear_color"],
-    ["scene.clearColor.r", "static_cast<double>(scene.clear_color.r)"],
-    ["scene.clearColor.g", "static_cast<double>(scene.clear_color.g)"],
-    ["scene.clearColor.b", "static_cast<double>(scene.clear_color.b)"],
+    ["scene.clearColor", "background.clear_color"],
+    ["scene.clearColor.r", "background.clear_color[0]"],
+    ["scene.clearColor.g", "background.clear_color[1]"],
+    ["scene.clearColor.b", "background.clear_color[2]"],
 ]);
 
-/** The two tuples every factory receives, by the root the arm draws at. */
-function tupleArguments(arm: PinnedBackgroundArmName): Map<string, string> {
-    const position = arm.startsWith("ground")
-        ? "scene.environment.ground_position"
-        : "scene.environment.skybox_position";
+/** The two tuples every factory receives. */
+function tupleArguments(): Map<string, string> {
     return new Map([
         [
             "rootPosition",
-            `std::array<double, 3>{${position}.x, ${position}.y, ${position}.z}`,
+            "std::array<double, 3>{background.root_position.x, background.root_position.y, background.root_position.z}",
         ],
         [
             "primaryColor",
-            "std::array<double, 3>{static_cast<double>(scene.environment.primary_color.r), " +
-                "static_cast<double>(scene.environment.primary_color.g), " +
-                "static_cast<double>(scene.environment.primary_color.b)}",
+            "std::array<double, 3>{static_cast<double>(background.primary_color.r), " +
+                "static_cast<double>(background.primary_color.g), " +
+                "static_cast<double>(background.primary_color.b)}",
         ],
     ]);
 }
@@ -245,10 +242,7 @@ function lowerSkyHalfSize(context: LoweringContext): string {
         new PinnedNumericLowerer(expression.getSourceFile(), {
             calls: new Map(),
             bindings: new Map([
-                [
-                    size,
-                    { cpp: "scene.environment.skybox_size", type: "scalar" },
-                ],
+                [size, { cpp: "background.skybox_size", type: "scalar" }],
             ]),
         }).expression(expression);
     const environment = lower(halves[0]!.initializer!, "autoSkyboxSize");
@@ -309,9 +303,9 @@ function loweredParameter(
                 binding: { cpp, type: "f64-buffer" },
             };
         case "GPUColorDict":
-            for (const lane of ["r", "g", "b", "a"]) {
+            for (const [index, lane] of ["r", "g", "b", "a"].entries()) {
                 memberBindings.set(`${pinned}.${lane}`, {
-                    cpp: `static_cast<double>(${cpp}.${lane})`,
+                    cpp: `${cpp}[${index}]`,
                     type: "scalar",
                 });
             }
@@ -320,7 +314,7 @@ function loweredParameter(
                 kind: "record",
                 annotation,
                 cpp,
-                cppType: "Color4",
+                cppType: "std::array<double, 4>",
                 binding: { cpp, type: "opaque" },
             };
         default:
@@ -827,7 +821,7 @@ export function pinnedBackgroundsHeader(
             );
         }
         const factoryDeclaration = resolution.declaration;
-        const tuples = tupleArguments(arm.name);
+        const tuples = tupleArguments();
         if (skyHalfSize !== undefined) tuples.set("skyHalfSize", skyHalfSize);
         const geometry = nativeCall(
             context,
@@ -902,12 +896,12 @@ inline const PinnedBackgroundArm& pinned_background_arm(PinnedBackgroundArmKind 
 ${lowered.join("\n\n")}
 
 /**
- * The buffers an arm uploads, built once from the scene's values where the
- * pin's deferred builder builds them: each factory snapshots its sizes,
- * colours and image processing into buffers it never rewrites.
+ * The buffers an arm uploads. Each pinned factory snapshots its sizes, colours
+ * and image processing into buffers it never rewrites; \`SceneBackground\`
+ * holds those values as they were when the scene built it.
  */
 inline PinnedBackgroundBuffers pinned_background_buffers(const PinnedBackgroundArm& arm,
-                                                         const Scene& scene) {
+                                                         const SceneBackground& background) {
     switch (arm.kind) {
 ${cases.join("\n")}
     default:

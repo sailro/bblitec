@@ -147,6 +147,7 @@ import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
 } from "../conditional-options.js";
+import { readOften } from "../cpp-in-place.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     clearColorCpp,
@@ -201,8 +202,9 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "../post-process-effects.js";
+import { noteComposedOption } from "./built-materials.js";
 import { callSiteArgument } from "./case-split.js";
-import { hasEffects } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
 import { storedTextureOperandCpp } from "./emit-engine-args.js";
 import { evaluatedOnceCpp, STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
@@ -239,7 +241,7 @@ import {
     type GenerationValue,
     isGenerationList,
     isGenerationRecord,
-    isReadOnlyLiteral,
+    givesDeclared,
     knownOptionRecord,
     literalOf,
     keepsDeclaredElements,
@@ -326,7 +328,7 @@ function refuseChangedOptions(
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
     checker: ts.TypeChecker,
     call?: IrExpression,
 ): {
@@ -1757,11 +1759,11 @@ function pbrBaseColorFactor(
     };
     const chosen = unview(factor);
     // A local never reassigned declared with one, which no read changes
-    // (`isReadOnlyLiteral`): the array the pin keeps holds its channels.
+    // (`givesDeclared`): the array the pin keeps holds its channels.
     const declared =
         chosen.kind === "local" &&
         !chosen.local.reassigned &&
-        isReadOnlyLiteral(chosen.local)
+        givesDeclared(chosen.local)
             ? localInitializer(chosen.local)
             : undefined;
     const literal = declared ? unview(declared) : chosen;
@@ -1779,7 +1781,7 @@ function pbrBaseColorFactor(
         );
     const color = (channels: readonly string[]) =>
         `bbl::Color4{${channels.join(", ")}}`;
-    const value = generationValue(factor);
+    const value = generationValue(declared ?? factor);
     const known =
         value === UNKNOWN_AT_GENERATION ? undefined : numberLanes(value, 4);
     if (known && isFourChannels(known) && known.every(Number.isFinite))
@@ -4192,6 +4194,7 @@ export function localCubemapCall(
 ): Reached | undefined {
     if (atRunTime || state.registered || state.started)
         return refuse(call.node, LOCAL_CUBEMAP.order);
+    noteComposedOption(state, args[0], call, LOCAL_CUBEMAP.order);
     const failAt =
         (node: ts.Node) =>
         (message: string): never =>
@@ -4342,18 +4345,16 @@ function holdEnvironment(
         preparedCall(
             preparedKey("loadEnvironment-held", environment.initializer),
             (engine, [scene]) => {
-                const load = spellEngineOperation(
-                    ENGINE_OPERATIONS.loadEnvironment,
-                    engine,
-                    ["scene", environment.initializer],
-                );
-                return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                return readOften(
                     scene?.cpp ??
-                    refuse(
-                        environment.call.node,
-                        "loadEnvironment takes its scene.",
-                    )
-                })`;
+                        refuse(
+                            environment.call.node,
+                            "loadEnvironment takes its scene.",
+                        ),
+                    "scene",
+                    (read) =>
+                        `bbl::ir::hold_environment(${read}, ${spellEngineOperation(ENGINE_OPERATIONS.loadEnvironment, engine, [read, environment.initializer])})`,
+                );
             },
         ),
     );

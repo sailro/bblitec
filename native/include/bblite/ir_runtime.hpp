@@ -64,6 +64,10 @@ namespace bbl::pal {
 class WorkerRealm;
 } // namespace bbl::pal
 
+namespace bbl {
+struct AssetHandle;
+} // namespace bbl
+
 namespace bbl::ir {
 
 using js::Array;
@@ -314,7 +318,8 @@ private:
                 return std::hash<T>{}(handle);
             // An object hashes the identity its equality compares, not its bytes, which may have
             // padding, nor its type, one bucket for them all.
-            else if constexpr (js::is_ref_v<T> || requires { handle.identity(); })
+            else if constexpr (js::is_ref_v<T> || js::detail::is_variant_v<T> ||
+                               requires { handle.identity(); })
                 return js::ValueHash<T>{}(handle);
             else if constexpr (std::has_unique_object_representations_v<T>)
                 return std::hash<std::string_view>{}(std::string_view(
@@ -496,10 +501,13 @@ namespace detail {
 }
 } // namespace detail
 
-/** An array's elements, and whether `Object.freeze` froze it. */
+/** Who may write an array: anyone, no one once `Object.freeze` froze it, or the operations of the scene it is a list of. */
+enum class ArrayWrites : std::uint8_t { open, frozen, scene_meshes, scene_lights };
+
+/** An array's elements, and who may write it. */
 struct ArrayElements : js::TwinnedMembers<Value> {
     using js::TwinnedMembers<Value>::TwinnedMembers;
-    bool frozen = false;
+    ArrayWrites writes = ArrayWrites::open;
 };
 } // namespace bbl::ir
 
@@ -2357,6 +2365,13 @@ private:
     return Value(js::make_ref<Object>(Shape::root(&cls)));
 }
 
+/** `made`, a new instance, once its class's constructor ran over it. */
+template <typename Made, typename Construct, typename... Given>
+[[nodiscard]] Made constructed(Made made, Construct construct, Given&&... given) {
+    construct(made, std::forward<Given>(given)...);
+    return made;
+}
+
 /** The class an object was created as, or null for a literal or another value. */
 [[nodiscard]] inline const Class* class_of(const Value& value) {
     if (const auto* native = value.get_if<EngineObject>()) {
@@ -3085,15 +3100,26 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
  * undefined, or null as the handle says (`null_when_absent`).
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle);
+template <typename T> [[nodiscard]] bool truthy_engine(const T& handle);
 
 namespace detail {
-/** The handle a union holds, boxed: each alternative tested in turn. */
+/**
+ * The handle a union holds, boxed: each alternative tested in turn. A scene
+ * node that is an asset is its root, which is not the container a bare
+ * `AssetHandle` boxes: it is boxed as the node it is.
+ */
 template <typename... Handles>
 [[nodiscard]] Value box_engine_union(const std::variant<Handles...>& handle) {
     Value boxed;
-    static_cast<void>(((std::holds_alternative<Handles>(handle) &&
-                        (boxed = box_engine(*std::get_if<Handles>(&handle)), true)) ||
-                       ...));
+    const auto box = [&]<typename Handle>(const Handle& held) {
+        if constexpr (std::is_same_v<Handle, AssetHandle>)
+            boxed = truthy_engine(held) ? Value(EngineObject(handle)) : Value();
+        else
+            boxed = box_engine(held);
+        return true;
+    };
+    static_cast<void>(
+        ((std::holds_alternative<Handles>(handle) && box(*std::get_if<Handles>(&handle))) || ...));
     return boxed;
 }
 } // namespace detail
@@ -3302,6 +3328,11 @@ template <typename T, typename U>
     return null ? Value(js::Null{}) : Value();
 }
 
+/** The text a lookup found, else `none`. */
+[[nodiscard]] inline Value found_text(js::Nullable<std::string> found, Value none = Value()) {
+    return found.has_value() ? Value(std::move(*found)) : none;
+}
+
 /** A value as an optional engine handle: none for the absent value it stands for. */
 template <typename T>
 [[nodiscard]] std::optional<T> unbox_optional_engine(const Value& value, bool null,
@@ -3373,7 +3404,8 @@ template <typename T, typename U>
 namespace detail {
 /**
  * OrdinaryToPrimitive of the methods the program gives `value`, an object:
- * its first of `names` returning a primitive; none where it has none such.
+ * its first of `names` returning a primitive; none where it has none such, or
+ * where `Object.prototype.toString` answers before it.
  */
 [[nodiscard]] std::optional<Value> own_primitive(const Value& value,
                                                  std::array<std::string_view, 2> names);
@@ -3438,14 +3470,18 @@ inline std::optional<Value> own_primitive(const Value& value,
                 find_method(reference ? (*reference)->shape->owner() : native->class_of(), name))
             given = method->thunk(value, Args{});
         else if (native) {
-            if (const auto member = native->member(name); member && member->is<Function>())
+            const auto member = native->member(name);
+            if (member && member->is<Function>())
                 given = call(*member, value, Args{});
+            else if (!member && name == "toString")
+                return std::nullopt;
         } else if (const auto slot = own_slot(**reference, name)) {
             // The method may replace itself.
             const Value member = (*reference)->slots[*slot];
             if (member.is<Function>())
                 given = call(member, value, Args{});
-        }
+        } else if (name == "toString")
+            return std::nullopt; // `Object.prototype.toString`, which gives a string.
         if (given && !given->is<ObjectRef>() && !given->is<EngineObject>() &&
             !given->is<Array<Value>>() && !given->is<Function>())
             return given;
@@ -4569,9 +4605,16 @@ inline void failed_write(Strictness strictness, const std::string& message) {
         throw js::NamedError("TypeError", message);
 }
 
-/** Whether `Object.freeze` froze the array. */
+/** Whether an array about to be written is one `Object.freeze` froze; a TypeError for a scene's list, whose operations alone write it. */
 [[nodiscard]] inline bool frozen(const Array<Value>& values) {
-    return values.retained_storage()->frozen;
+    const ArrayWrites writes = values.retained_storage()->writes;
+    if (writes > ArrayWrites::frozen) [[unlikely]]
+        throw js::NamedError(
+            "TypeError",
+            std::string("Cannot write ") +
+                (writes == ArrayWrites::scene_meshes ? "scene.meshes" : "scene.lights") +
+                ": addToScene and removeFromScene alone change it");
+    return writes == ArrayWrites::frozen;
 }
 } // namespace detail
 
@@ -7155,10 +7198,10 @@ inline const Class date_class{
 namespace detail {
 /** A typed array class's table, by its element type. */
 template <typename T> struct TypedClass;
-#define BBL_IR_TYPED_CLASS(TYPE, NAME)                                                             \
+#define BBL_IR_TYPED_CLASS(TYPE)                                                                   \
     template <> struct TypedClass<TYPE> {                                                          \
         static inline const Class table{                                                           \
-            NAME,                                                                                  \
+            js::typed_array_name<TYPE>,                                                            \
             nullptr,                                                                               \
             {{"@@iterator", &typed_iterator_method}},                                              \
             {},                                                                                    \
@@ -7173,15 +7216,15 @@ template <typename T> struct TypedClass;
              "subarray", "toReversed",    "toLocaleString", "toSorted",                            \
              "toString", "values",        "with",           "BYTES_PER_ELEMENT"}};                 \
     };
-BBL_IR_TYPED_CLASS(std::int8_t, "Int8Array")
-BBL_IR_TYPED_CLASS(std::uint8_t, "Uint8Array")
-BBL_IR_TYPED_CLASS(js::ClampedByte, "Uint8ClampedArray")
-BBL_IR_TYPED_CLASS(std::int16_t, "Int16Array")
-BBL_IR_TYPED_CLASS(std::uint16_t, "Uint16Array")
-BBL_IR_TYPED_CLASS(std::int32_t, "Int32Array")
-BBL_IR_TYPED_CLASS(std::uint32_t, "Uint32Array")
-BBL_IR_TYPED_CLASS(float, "Float32Array")
-BBL_IR_TYPED_CLASS(double, "Float64Array")
+BBL_IR_TYPED_CLASS(std::int8_t)
+BBL_IR_TYPED_CLASS(std::uint8_t)
+BBL_IR_TYPED_CLASS(js::ClampedByte)
+BBL_IR_TYPED_CLASS(std::int16_t)
+BBL_IR_TYPED_CLASS(std::uint16_t)
+BBL_IR_TYPED_CLASS(std::int32_t)
+BBL_IR_TYPED_CLASS(std::uint32_t)
+BBL_IR_TYPED_CLASS(float)
+BBL_IR_TYPED_CLASS(double)
 #undef BBL_IR_TYPED_CLASS
 
 /** An object of a builtin class holding `internal`. */
@@ -9917,6 +9960,20 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
     detail::add_property(target, key, pair, true, nullptr);
 }
 
+/** A property key a template takes. */
+template <std::size_t Size> struct ShapeKey {
+    char text[Size];
+    // NOLINTNEXTLINE(google-explicit-constructor): a string literal is the argument.
+    consteval ShapeKey(const char (&key)[Size]) { std::copy_n(key, Size, text); }
+};
+
+/** The shape of a literal of `Keys`, found once. */
+template <ShapeKey... Keys> [[nodiscard]] const Shape& literal_shape() {
+    static const Shape& shape =
+        Shape::literal({std::string_view(Keys.text, sizeof(Keys.text) - 1)...});
+    return shape;
+}
+
 /** An empty object literal, its members defined after. */
 [[nodiscard]] inline Value make_literal() {
     return Value(js::make_ref<Object>(Shape::root(nullptr)));
@@ -10084,6 +10141,32 @@ inline void define_rest(const Value& rest, const Value& source,
         define(rest, key, value, cache);
     });
 }
+
+/** An object literal with spreads or accessors, its members defined in the order of the calls (`js::ArrayLiteral`). */
+class ObjectLiteral {
+public:
+    ObjectLiteral&& define(std::string_view key, const Value& value, PropertyCache& cache) && {
+        ir::define(object_, key, value, cache);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_accessor(std::string_view key, Value get, Value set) && {
+        ir::define_accessor(object_, key, std::move(get), std::move(set));
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_spread(const Value& source) && {
+        ir::define_spread(object_, source);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_rest(const Value& source,
+                                std::initializer_list<std::string_view> excluded) && {
+        ir::define_rest(object_, source, excluded);
+        return std::move(*this);
+    }
+    [[nodiscard]] Value made() && { return std::move(object_); }
+
+private:
+    Value object_ = make_literal();
+};
 
 /**
  * `delete object[key]`: the object's own property goes, its object to
@@ -12036,7 +12119,8 @@ inline Value object_freeze(const Value value) {
                 throw js::NamedError("TypeError", "Cannot freeze array buffer views with elements");
         target.freeze();
     } else if (const auto* values = value.get_if<Array<Value>>()) {
-        values->retained_storage()->frozen = true;
+        if (!detail::frozen(*values))
+            values->retained_storage()->writes = ArrayWrites::frozen;
         const Value own = detail::array_properties(*values);
         if (own.is<ObjectRef>())
             static_cast<void>(object_freeze(own));
@@ -12051,7 +12135,7 @@ inline Value object_freeze(const Value value) {
     if (const auto* reference = value.get_if<ObjectRef>())
         return (*reference)->frozen();
     if (const auto* values = value.get_if<Array<Value>>())
-        return detail::frozen(*values);
+        return values->retained_storage()->writes == ArrayWrites::frozen;
     if (const auto* function = value.get_if<Function>()) {
         const Value own = detail::function_properties(*function);
         const auto* properties = own.get_if<ObjectRef>();
@@ -13312,6 +13396,13 @@ private:
 
 /** `throw value`. */
 [[noreturn]] inline void throw_value(Value value) { throw Thrown(std::move(value)); }
+
+/** `object`, whose member the source reads; where it is absent, a TypeError saying `message`. */
+template <typename T> [[nodiscard]] const T& present_object(const T& object, const char* message) {
+    if (!object) [[unlikely]]
+        throw_value(make_error("TypeError", message));
+    return object;
+}
 
 /**
  * The value a source `catch` binds: a thrown value as it was thrown, a native

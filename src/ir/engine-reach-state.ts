@@ -3,6 +3,7 @@
  * engine reach (`src/ir/engine-reach*.ts`).
  */
 import { registerSceneTopology } from "../compiler/admissions.js";
+import { writable } from "../compiler/writable.js";
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
@@ -50,6 +51,7 @@ import type {
     VolumetricFogDepthMapping,
     VolumetricFogMediumTermManifest,
 } from "../compiler/types.js";
+import { unionMembers } from "../compiler/type-facts.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
@@ -82,9 +84,11 @@ import type {
 import type { AreaLightImageRequest } from "../pinned-rect-area-lights.js";
 import type { BakedTextureCalls } from "./browser-textures.js";
 import type { BakedReadbacks } from "./canvas-readbacks.js";
-import { definesAccessors } from "./effects.js";
+import type { AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
     ENGINE_MEMBER_DISPATCH,
+    isSceneNodeHandle,
     STORE_SPELLING_KIND,
     type StoreSpelling,
 } from "./engine-dispatch.js";
@@ -104,6 +108,7 @@ import {
     loopIterable,
     numberLanes,
     objectFields,
+    ownContainers,
     programRoots,
     reachedFunctions,
     rewriteBlocks,
@@ -126,6 +131,7 @@ import type {
 } from "./model.js";
 import type { SceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
+import { type BuiltMaterials, newBuiltMaterials } from "./built-materials.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
 import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
@@ -475,6 +481,22 @@ export interface CountedLoop {
 /** What tells the texture of one fog volume's density mask from another's: the value the reach tracks, or where it comes from. */
 export type FogMaskKey = Reached | IrLocal | IrExpression;
 
+/** What the reach knows a scene by. */
+export type SceneTopology = NonNullable<ObjectFacts["sceneTopologyState"]>;
+
+/** A call or a store that changes what a scene composes with. */
+interface SceneChange {
+    /** The scenes it changes, undefined for one the reach does not know. */
+    readonly scenes: Set<SceneTopology | undefined>;
+    /** Those that had no environment then. */
+    readonly unlit: Set<SceneTopology | undefined>;
+    /** Whether run order walked it each time, before any registration it walked of these scenes. */
+    ordered: boolean;
+}
+
+/** The changes of one kind, by their call or store. */
+type SceneChanges = Map<IrExpression, SceneChange>;
+
 /** What the reach knows of a value an engine operation made. */
 export type Reached =
     | { readonly kind: "engine"; readonly samples?: 1 | 4 }
@@ -610,6 +632,8 @@ export type Reached =
           readonly asset?: CompileAsset;
           /** The container among its document's (`recordGltfContainerLoad`). */
           readonly container?: number;
+          /** Whether the program made it, as an object of its own (`isOwnContainer`). */
+          readonly made?: true;
       }
     | {
           readonly kind: "texture";
@@ -660,8 +684,8 @@ export type Reached =
     | { readonly kind: "render-task"; readonly singleSample: boolean }
     /** An effect render task's or a copy task's, which `buildFrameGraphTask` records again. */
     | { readonly kind: "effect-task" | "copy-task" }
-    /** A scene's `imageProcessing`. */
-    | { readonly kind: "image-processing" }
+    /** A scene's `imageProcessing`, `scene` where the reach knows it. */
+    | { readonly kind: "image-processing"; readonly scene?: Reached }
     /** A node-particle graph, a set generation builds, its systems, one of them. */
     | {
           readonly kind: "particle-graph";
@@ -1730,6 +1754,20 @@ export class ReachState {
     readonly followedAssigns: Set<IrExpression>;
     /** The calls that load a scene's environment. */
     readonly environmentLoads: Set<IrExpression>;
+    /** The scenes a registration walked out of run order takes, undefined for one the reach does not know. */
+    readonly unorderedRegistrations: Set<SceneTopology | undefined>;
+    /** The scenes that have an environment, whichever way the run took. */
+    readonly litScenes: Set<SceneTopology>;
+    /** The calls that give a scene an environment, or an asset that may hold one; `settleLateChanges` leaves those that may come once it is registered. */
+    readonly lateEnvironments: SceneChanges;
+    /** The calls that give one its fog, as `lateEnvironments`. */
+    readonly lateFogs: SceneChanges;
+    /** The stores that change the tone mapping of one, as `lateEnvironments`. */
+    readonly lateToneMappings: SceneChanges;
+    /** The stores that turn a scene's tone mapping on. */
+    readonly toneMappingEnables: Set<IrExpression>;
+    /** The stores that select a scene's tone-mapping curve. */
+    readonly toneMappingCurves: Set<IrExpression>;
     /** What each `addToScene` call adds. */
     readonly sceneAdditions: Map<IrExpression, SceneAddition>;
     /** Each `Object.assign` giving a mesh its material, and whether every walk of it knew both (`recordAssignedMaterial`). */
@@ -1767,8 +1805,8 @@ export class ReachState {
     /** The retained UI's style lowering (`UiStyleLowering`). */
     readonly uiStyles: UiStyleLowering;
     readonly values: Map<IrLocal, Reached>;
-    /** Whether a property read may run a getter's code (`definesAccessors`). */
-    readonly accessorReads: boolean;
+    /** The program's code the language runs where nothing calls it (`unwrittenCalls`). */
+    readonly accessorReads: AccessorReads;
     /** The scenes the program creates, in run order. */
     readonly scenes: (Reached & { kind: "scene" })[];
     /** Volumetric fog builders collected during reach, finalized into manifest programs. */
@@ -1826,6 +1864,10 @@ export class ReachState {
     promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
+    /** Whether a container the program makes may hold a light (`ownContainersHoldLights`). */
+    containerLights: boolean | undefined;
+    /** Whether the program loads containers (`loadsContainers`). */
+    loadedContainers: boolean | undefined;
     /**
      * Whether a sprite layer the program creates may have depth: its
      * options name a `depth` other than a known "none".
@@ -1897,6 +1939,8 @@ export class ReachState {
     readonly unstoredAreaLightImages: Set<IrExpression>;
     /** The material run order last stored on each scene mesh. */
     readonly meshMaterials: Map<number, Reached>;
+    /** What scenes composed, and what may change it (`settleComposedOptions`). */
+    readonly built: BuiltMaterials;
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
     readonly unorderedMeshMaterials: Set<number>;
     /** The scene meshes whose material run order read. */
@@ -2185,6 +2229,13 @@ export class ReachState {
         this.sceneRegistrationTopologies = new Map();
         this.followedAssigns = new Set();
         this.environmentLoads = new Set();
+        this.unorderedRegistrations = new Set();
+        this.litScenes = new Set();
+        this.lateEnvironments = new Map();
+        this.lateFogs = new Map();
+        this.lateToneMappings = new Map();
+        this.toneMappingEnables = new Set();
+        this.toneMappingCurves = new Set();
         this.sceneAdditions = new Map();
         this.assignedMaterials = new Map();
         this.unorderedDepth = 0;
@@ -2263,7 +2314,7 @@ export class ReachState {
             sourceFile: this.sourceFile,
         });
         this.values = new Map<IrLocal, Reached>();
-        this.accessorReads = definesAccessors(this.program);
+        this.accessorReads = unwrittenCalls(this.program);
         this.scenes = [];
         this.volumetricFogs = [];
         this.lightCookieScenes = new Set();
@@ -2294,6 +2345,8 @@ export class ReachState {
         this.awaited = undefined;
         this.promised = undefined;
         this.ownMeshes = undefined;
+        this.containerLights = undefined;
+        this.loadedContainers = undefined;
         this.depth = undefined;
         this.pools = undefined;
         this.runTimeClones = new Map<IrExpression, number>();
@@ -2321,6 +2374,7 @@ export class ReachState {
         this.includeStores = [];
         this.unstoredAreaLightImages = new Set<IrExpression>();
         this.meshMaterials = new Map<number, Reached>();
+        this.built = newBuiltMaterials();
         this.unorderedMeshMaterials = new Set<number>();
         this.readMeshMaterials = new Set<number>();
         this.reparentedRoots = new Map<
@@ -2578,6 +2632,8 @@ export function registerReachedScene(
         state.sceneRegistrationTopologies.set(call, [
             value?.sceneTopologyState,
         ]);
+    if (state.unorderedDepth > 0)
+        state.unorderedRegistrations.add(value?.sceneTopologyState);
 }
 
 /** Records that `call` loads the environment of `scene`. */
@@ -2587,7 +2643,82 @@ export function loadReachedEnvironment(
     scene: Reached | undefined,
 ): void {
     state.environmentLoads.add(call);
+    noteEnvironment(state, call, scene);
     state.sceneManifest.recordSceneEnvironment(sceneValue(scene));
+}
+
+/** Notes that `call` may give `scene` an environment (`noteSceneChange`). */
+export function noteEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    noteSceneChange(state, state.lateEnvironments, call, scene);
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    // An asset may hold none.
+    if (topology && state.environmentLoads.has(call) && onEveryPath(state))
+        state.litScenes.add(topology);
+}
+
+/** Whether the run always comes where the walk is, whatever it knows then. */
+export function onEveryPath(state: ReachState): boolean {
+    return state.unorderedDepth === 0 && state.severalPaths === 0;
+}
+
+/**
+ * Notes in `changes` that `site` changes what `scene` composes with. Run
+ * order tells whether it comes before the registrations it walks, once every
+ * other is known (`settleLateChanges`); whether it does so far.
+ */
+export function noteSceneChange(
+    state: ReachState,
+    changes: SceneChanges,
+    site: IrExpression,
+    scene: Reached | undefined,
+): boolean {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    const ordered =
+        state.unorderedDepth === 0 &&
+        !mayHoldScene(state.registeredTopologies, topology);
+    const change = changes.get(site) ?? {
+        scenes: new Set(),
+        unlit: new Set(),
+        ordered: true,
+    };
+    changes.set(site, change);
+    change.scenes.add(topology);
+    if (!topology || !state.litScenes.has(topology)) change.unlit.add(topology);
+    change.ordered &&= ordered;
+    return ordered;
+}
+
+/** Whether `scene` may be one of `scenes`, undefined standing for any. */
+export function mayHoldScene(
+    scenes: Iterable<SceneTopology | undefined>,
+    scene: SceneTopology | undefined,
+): boolean {
+    for (const each of scenes)
+        if (!each || !scene || each === scene) return true;
+    return false;
+}
+
+/**
+ * Records that `call` gives `scene` a fog. One that may first come once the
+ * scene is registered finds groups built without its WGSL.
+ */
+export function fogReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    if (topology?.fogged) return;
+    if (
+        noteSceneChange(state, state.lateFogs, call, scene) &&
+        topology &&
+        onEveryPath(state)
+    )
+        writable(topology).fogged = true;
 }
 
 /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
@@ -2747,16 +2878,68 @@ export function pinnedEnumArgument(
     return member ?? (read && pinnedEnumArgument(state, read, enumName));
 }
 
-export function makesOwnMeshes(state: ReachState): boolean {
-    return (state.ownMeshes ??= state.program.functions.some((fn) => {
-        let makes = false;
+/** Whether the program calls an engine operation `is` accepts. */
+function callsOperation(
+    state: ReachState,
+    is: (operation: EngineOperation) => boolean,
+): boolean {
+    return state.program.functions.some((fn) => {
+        let calls = false;
         walkFunction(fn, (each) => {
-            const made = engineOperation(engineCallName(each) ?? "");
-            if (made?.sceneMesh !== undefined || made?.result === "mesh")
-                makes = true;
+            const called = engineOperation(engineCallName(each) ?? "");
+            if (called && is(called)) calls = true;
         });
-        return makes;
-    }));
+        return calls;
+    });
+}
+
+export function makesOwnMeshes(state: ReachState): boolean {
+    return (state.ownMeshes ??= callsOperation(
+        state,
+        ({ sceneMesh, result }) => sceneMesh !== undefined || result === "mesh",
+    ));
+}
+
+/**
+ * Whether a container the program makes (`ownContainers`) may hold a light:
+ * the program makes lights of its own, and a container's entities are not
+ * all nodes its literal lists, or change.
+ */
+export function ownContainersHoldLights(state: ReachState): boolean {
+    return (state.containerLights ??=
+        callsOperation(state, ({ lightKind }) => lightKind !== undefined) &&
+        (!unchangedField(state.program, "entities") ||
+            ownContainers(state.program).some(
+                (container) => !listsNodes(container),
+            )));
+}
+
+/** Whether a container is a literal listing its entities, none of them a light. */
+function listsNodes(container: IrExpression): boolean {
+    const literal = unview(container);
+    if (literal.kind !== "object") return false;
+    const entities = literal.layout.fields.findIndex(
+        ({ name }) => name === "entities",
+    );
+    const list = literal.fields[entities] && unview(literal.fields[entities]);
+    return (
+        list?.kind === "array" &&
+        list.elements.every(
+            ({ value, spread }) =>
+                !spread &&
+                unionMembers(value.type).every((member) =>
+                    isSceneNodeHandle(engineHandleKind(member)),
+                ),
+        )
+    );
+}
+
+/** Whether the program loads containers. */
+export function loadsContainers(state: ReachState): boolean {
+    return (state.loadedContainers ??= callsOperation(
+        state,
+        ({ result }) => result === "asset",
+    ));
 }
 
 /**

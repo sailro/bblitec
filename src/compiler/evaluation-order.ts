@@ -31,6 +31,7 @@ import {
     declaredInDefaultLibrary,
     declarationOrigin,
     declaredSymbol,
+    libraryCallName,
     libraryGlobal,
     libraryName,
     libraryStaticMember,
@@ -43,6 +44,14 @@ import {
     accessedPropertySymbol,
 } from "./symbols.js";
 import { collectionViews } from "./collection-views.js";
+import {
+    TO_JSON_METHODS,
+    TO_PRIMITIVE_METHODS,
+    conversionMethods,
+    convertedOperands,
+    mayHoldProgramObject,
+} from "./conversions.js";
+import { LIBRARY_CALL_FACTS } from "./library-call-facts.js";
 import { isRebound } from "./binding-rebinds.js";
 import {
     evaluationContainer,
@@ -89,7 +98,8 @@ import {
  * A library is seen through what it is handed and returns: it reads its
  * receiver and the objects it is handed, writes its receiver through a
  * mutating method and the argument it fills (`Object.assign`), runs the
- * callbacks it is handed, and a page method changes the page unless it
+ * callbacks it is handed and the program's methods that make a primitive or
+ * JSON of its objects (`conversions.ts`), and a page method changes the page unless it
  * only reads or creates nodes. Two things only the operand question sees:
  * the engine's own code, read from the pin's bodies behind its typing
  * (`engine-bodies.ts`), the engine's module state counting as object state,
@@ -1168,6 +1178,8 @@ export class EvaluationOrder {
             if (current === without) return "skip";
             for (const site of writeSites(current))
                 this.write(access, site.target, unit);
+            for (const operand of convertedOperands(current))
+                this.converts(access, operand, TO_PRIMITIVE_METHODS);
             if (ts.isAwaitExpression(current)) {
                 access.suspends = true;
             } else if (ts.isTaggedTemplateExpression(current)) {
@@ -1371,6 +1383,55 @@ export class EvaluationOrder {
             : undefined;
     }
 
+    /** Making a primitive, or JSON, of an object of the program runs its methods of those `names`. */
+    private converts(
+        access: DirectAccess,
+        converted: ts.Expression,
+        names: ReadonlySet<string>,
+    ): void {
+        const methods = conversionMethods(this.hierarchy.program).filter(
+            ({ name }) => names.has(name),
+        );
+        if (
+            methods.length === 0 ||
+            !mayHoldProgramObject(
+                this.checker,
+                this.checker.getTypeAtLocation(converted),
+            )
+        )
+            return;
+        for (const { body } of methods)
+            if (body) access.callees.add(body);
+            else cannotFollow(access);
+    }
+
+    /** What a library call makes primitives or JSON of: the arguments of a conversion, or its receiver's elements. */
+    private libraryConverts(
+        access: DirectAccess,
+        call: ts.CallExpression | ts.NewExpression,
+        receiver: ts.Expression | undefined,
+    ): void {
+        const name = libraryCallName(this.checker, call) ?? "";
+        const given = call.arguments ?? [];
+        if (name === "JSON.stringify" || LIBRARY_CALL_FACTS.get(name)?.converts)
+            for (const argument of given)
+                this.converts(
+                    access,
+                    argument,
+                    name === "JSON.stringify"
+                        ? TO_JSON_METHODS
+                        : TO_PRIMITIVE_METHODS,
+                );
+        else if (
+            receiver &&
+            (name === "join" ||
+                TO_PRIMITIVE_METHODS.has(name) ||
+                ((name === "sort" || name === "toSorted") &&
+                    given.length === 0))
+        )
+            this.converts(access, receiver, TO_PRIMITIVE_METHODS);
+    }
+
     /** Record that `access` runs `accessors`, or anything when they cannot be followed. */
     private runs(
         access: DirectAccess,
@@ -1507,6 +1568,7 @@ export class EvaluationOrder {
             : undefined;
         if (effect === "runs-code") touchEverything(access);
         const receiver = callee?.expression;
+        this.libraryConverts(access, call, receiver);
         // A library global (`Math`, `document`) is no object a program
         // reads; a lookup of the page reads the element it finds by id, or
         // the whole page.

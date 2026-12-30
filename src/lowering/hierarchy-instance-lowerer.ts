@@ -361,7 +361,7 @@ export function lowerHierarchyInstancePoolFactory(
                     ],
                     declaration.body!,
                 );
-                return [`${indent}std::vector<MeshHandle> meshes;`];
+                return [`${indent}js::Array<MeshHandle> meshes;`];
             }
             const storage = declared.initializer;
             if (

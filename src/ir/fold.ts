@@ -40,6 +40,17 @@ export function madeBy<T extends object>(node: ts.Node, value: T): T {
     return value;
 }
 
+/** The literal of the source making an array or object generation knows, where one does. */
+export const makerOf = (value: object): ts.Node | undefined =>
+    makers.get(value);
+
+/** What generation knows of the array or object `value` said otherwise: the literal making it is the same. */
+export function madeAs<T extends object>(value: object, part: T): T {
+    const maker = makers.get(value);
+    if (maker) makers.set(part, maker);
+    return part;
+}
+
 /**
  * Whether two arrays or objects generation knows are one: two literals never
  * make the same, and one makes a single object where the program runs it once.

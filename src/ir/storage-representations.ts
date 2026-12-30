@@ -31,6 +31,7 @@ import {
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import { ownContainers } from "./engine.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import { createValueKinds } from "./storage-kinds.js";
@@ -646,6 +647,17 @@ export function createRepresentationResolver(
         return voidOnly;
     };
 
+    /** Whether a place typed as a container may hold one the program makes, whose object is then what it holds. */
+    const mayBeOwnContainer = (
+        place: FlowNode | undefined,
+        type: ts.Type,
+    ): boolean =>
+        place !== undefined &&
+        engineHandleKind(checker.getNonNullableType(type)) === "asset" &&
+        (place.values.some(isLayout) ||
+            (nativeState?.opaque.has(place) === true &&
+                ownContainers(program).length > 0));
+
     const computeRepresentation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -689,7 +701,11 @@ export function createRepresentationResolver(
                                   }
                                 : { kind: "dynamic" }
                             : (result.kind === "handle" &&
-                                    returnsDynamicHandle(value)) ||
+                                    (returnsDynamicHandle(value) ||
+                                        mayBeOwnContainer(
+                                            storedNode(value),
+                                            value.returnType,
+                                        ))) ||
                                 (!value.async &&
                                     !value.generator &&
                                     isPrimitiveRep(result) &&
@@ -720,6 +736,9 @@ export function createRepresentationResolver(
             nativeState && groupRepresentationFn
                 ? storedNode(value)
                 : undefined;
+        // A container an operation gives back (`WeakRef.prototype.deref`).
+        if (place?.values.length === 0 && mayBeOwnContainer(place, value.type))
+            return { kind: "dynamic" };
         if (place && place.values.length > 0) {
             const valueLocal = !("kind" in value)
                 ? value
@@ -765,12 +784,16 @@ export function createRepresentationResolver(
                     (value.kind === "array" || value.kind === "object"),
             );
             if (native) return native;
-            // The program's own object, given for one of the browser's.
+            // The program's own object, given for one of the browser's or
+            // for a container the engine loads.
             if (
                 isHostType(value.type) &&
-                !engineHandleKind(checker.getNonNullableType(value.type)) &&
-                nativeState?.opaque.has(place) &&
-                place.values.some(isLayout)
+                (mayBeOwnContainer(place, value.type) ||
+                    (!engineHandleKind(
+                        checker.getNonNullableType(value.type),
+                    ) &&
+                        nativeState?.opaque.has(place) &&
+                        place.values.some(isLayout)))
             )
                 return { kind: "dynamic" };
         }

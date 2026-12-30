@@ -543,11 +543,14 @@ export async function composeScenePipeline({
                       : {}),
               })
             : undefined;
+    const fog = result.manifest.features.includes("renderer:late-fog")
+        ? [false, true]
+        : result.manifest.features.includes("renderer:fog");
     const armFacts = {
-        ...(result.manifest.toneMapping
-            ? { toneMappingName: result.manifest.toneMapping }
+        ...(result.manifest.toneMappings
+            ? { toneMappings: result.manifest.toneMappings }
             : {}),
-        fog: result.manifest.features.includes("renderer:fog"),
+        fog,
         ...(rectAreaLightings ? { rectAreaLightings } : {}),
         ...(pbrTaskExtensions?.opaque !== undefined
             ? { taskExtension: pbrTaskExtensions.opaque }
@@ -1385,7 +1388,7 @@ export async function composeScenePipeline({
             result.manifest.scenePbrMaterials.length;
         standardComposition = await composeSceneStandardVariants({
             babylonAssets: [...babylonAssets.values()],
-            fog: result.manifest.features.includes("renderer:fog"),
+            fog,
             linearOutput: result.manifest.features.includes(
                 "material:standard-linear",
             ),

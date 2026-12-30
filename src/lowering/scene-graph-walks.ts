@@ -661,7 +661,7 @@ export function lowerCollectMeshes(
         walksChildren: boolean,
     ): string => {
         const list = `${recordAt(kind === "mesh" ? "engine.meshes" : "engine.transform_nodes", "node")}.children`;
-        return `void collect_hierarchy_meshes(Engine& engine, const ${kind === "mesh" ? "MeshHandle" : "TransformNodeHandle"}& node, std::vector<MeshHandle>& meshes) {
+        return `void collect_hierarchy_meshes(Engine& engine, const ${kind === "mesh" ? "MeshHandle" : "TransformNodeHandle"}& node, js::Array<MeshHandle>& meshes) {
 ${lowerPinnedArms(context, declaration, declaration.body!.statements, {
     bindings: [
         ["node", opaque("node")],
@@ -714,13 +714,13 @@ ${lowerPinnedArms(context, declaration, declaration.body!.statements, {
     return `// ${context.provenance(POOL, "collectMeshes")}
 ${collect("mesh", options.parenting)}${
         options.nodeHierarchy
-            ? `void collect_hierarchy_meshes(Engine& engine, const TransformNodeHandle& node, std::vector<MeshHandle>& meshes);
-void collect_hierarchy_meshes(Engine& engine, const TransformNodeChild& node, std::vector<MeshHandle>& meshes) {
+            ? `void collect_hierarchy_meshes(Engine& engine, const TransformNodeHandle& node, js::Array<MeshHandle>& meshes);
+void collect_hierarchy_meshes(Engine& engine, const TransformNodeChild& node, js::Array<MeshHandle>& meshes) {
     std::visit([&](const auto& concrete) { collect_hierarchy_meshes(engine, concrete, meshes); }, node);
 }
 ${collect("transform-node", true)}`
             : ""
-    }void collect_hierarchy_meshes(Engine& engine, AssetHandle root, std::vector<MeshHandle>& meshes) {
+    }void collect_hierarchy_meshes(Engine& engine, AssetHandle root, js::Array<MeshHandle>& meshes) {
 ${
     options.nodeHierarchy
         ? `    if (const TransformNodeHandle node = ${recordAt("engine.assets", "root")}.root_node; node.value != invalid_handle) {

@@ -338,12 +338,14 @@ const GpuState::EsmBlur* esm_caster_params_for(const GpuState& state, const Engi
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_PINNED_MATERIALS
 PinnedResource state_resource_for(const GpuState& state, const Scene& scene,
-                                  upstream::MaterialTextureSource source) {
+                                  upstream::MaterialTextureSource source,
+                                  std::uint64_t environment) {
     switch (source) {
     case upstream::MaterialTextureSource::environment_cube:
-        return {state.environments.of(scene).cube, state.sampler};
+        return {state.environments.of(*scene.state, environment).cube, state.sampler};
     case upstream::MaterialTextureSource::brdf_lut:
-        return {state.environments.of(scene).brdf_lut.get(), state.background_sampler};
+        return {state.environments.of(*scene.state, environment).brdf_lut.get(),
+                state.background_sampler};
     case upstream::MaterialTextureSource::scene_color:
 #if BBLITE_RENDERER_TRANSMISSION
         // The pin's transmission grab: the 1024x1024 mip-chained scene
@@ -1827,8 +1829,8 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
             };
         }
 #endif
-        const PinnedResource resource =
-            state_resource_for(state, scene, upstream::node_binding_source(name));
+        const PinnedResource resource = state_resource_for(
+            state, scene, upstream::node_binding_source(name), draw.item.environment_identity);
         if (resource.texture == nullptr) {
             gpu_error(("node variant declares an unmapped resource '" + name + "'.").c_str());
         }

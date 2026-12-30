@@ -950,7 +950,7 @@ export interface IrNativeStruct {
         /** Whether nothing writes the field once its object is made. */
         readonly fixed?: true;
     }[];
-    /** A tuple's (its fields its indices): the length its literals share. */
+    /** A tuple's (its fields its indices): the length of its longest literal, a shorter one leaving the fields it lacks unset. */
     readonly length?: number;
     /**
      * Whether each object keeps its own keys in their order, where dynamic
@@ -1070,6 +1070,12 @@ export interface IrStorage {
     givesField(value: IrExpression, name: string): boolean;
     /** Whether an expression's type names the field `name` of the objects it holds, or says nothing of their fields. */
     namesField(value: IrExpression, name: string): boolean;
+    /**
+     * What an engine object's slot `value` reads holds where empty and the
+     * read's type, narrowed by an earlier store or test, leaves out
+     * (`scene.camera` past a store and a `removeFromScene`).
+     */
+    emptySlot(value: IrExpression): "null" | "undefined" | undefined;
     /** Whether no object the program makes is ever in field `name` of the literals and instances `value` holds. */
     holdsNoObject(value: IrStored, name: string): boolean;
     /** Whether `value`, whose type names only objects, is given none anywhere: null or undefined where it is read. */
@@ -1270,11 +1276,16 @@ export function isGlobalObject(expression: IrExpression): boolean {
  * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
  */
 export function engineCallName(expression: IrExpression): string | undefined {
-    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
-        return undefined;
-    const [module, name] = expression.callee.name.split("#");
+    return expression.kind === "call" && expression.callee.kind === "intrinsic"
+        ? engineOperationName(expression.callee.name)
+        : undefined;
+}
+
+/** The engine operation a library function's qualified name names. */
+export function engineOperationName(qualified: string): string | undefined {
+    const [module, name] = qualified.split("#");
     return module === babylonPackages[0] ||
-        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        PINNED_SUBPATH_OPERATIONS.has(qualified)
         ? name
         : undefined;
 }

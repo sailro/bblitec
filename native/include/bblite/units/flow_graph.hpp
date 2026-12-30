@@ -87,7 +87,7 @@ inline bool is_flow_graph_mesh_selectable(const Scene& scene, const FlowGraphMes
     return any && selectable;
 }
 
-using FlowGraphRuntimes = std::vector<std::shared_ptr<FlowGraphRuntime>>;
+using FlowGraphRuntimes = js::Array<std::shared_ptr<FlowGraphRuntime>>;
 
 struct FlowGraphAttachmentState {
     bool removed = false;
