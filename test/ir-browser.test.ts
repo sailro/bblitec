@@ -2737,6 +2737,47 @@ test(
     },
 );
 
+test("the idle callback functions are the Window's, however they are read", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `type Idle = Window & { requestIdleCallback?: typeof requestIdleCallback };
+const held = window as Idle;
+console.log("requestIdleCallback" in window, "cancelIdleCallback" in window);
+console.log(typeof (window as { requestIdleCallback?: unknown }).requestIdleCallback, typeof (window as any).requestIdleCallback, typeof held.requestIdleCallback);
+console.log(!!held.requestIdleCallback, typeof globalThis.requestIdleCallback);
+console.log(held.requestIdleCallback === requestIdleCallback);
+const run = held.requestIdleCallback;
+if (run) run(() => { console.log("ran"); globalThis.close(); });
+else console.log("no idle");`,
+        { fileName: "idle-functions.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-functions",
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "true true",
+                "function function function",
+                "true function",
+                "true",
+                "ran",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const open = indexedDB.open("records", 2);

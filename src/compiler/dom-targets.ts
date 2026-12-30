@@ -68,7 +68,8 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     ["performance", { kind: "platform", typeOf: "object" }],
     ["screen", { kind: "platform", typeOf: "object" }],
     ["window", { kind: "platform", typeOf: "object" }],
-    ["requestIdleCallback", { kind: "platform", typeOf: "undefined" }],
+    ["requestIdleCallback", { kind: "platform", typeOf: "function" }],
+    ["cancelIdleCallback", { kind: "platform", typeOf: "function" }],
     ["GPUAdapter", { kind: "platform", typeOf: "function" }],
     ["Request", { kind: "platform", typeOf: "undefined" }],
 ]);

@@ -4437,15 +4437,18 @@ class Frontend {
             });
         }
         const key = unwrapExpression(node.left);
-        if (
-            text === "in" &&
-            ts.isStringLiteralLike(key) &&
-            ABSENT_LIBRARY_GLOBALS.has(key.text) &&
-            GLOBAL_OBJECT_NAMES.has(
-                libraryGlobal(this.checker, node.right) ?? "",
+        if (text === "in" && ts.isStringLiteralLike(key)) {
+            const holder = libraryGlobal(this.checker, node.right) ?? "";
+            if (
+                ABSENT_LIBRARY_GLOBALS.has(key.text) &&
+                GLOBAL_OBJECT_NAMES.has(holder)
             )
-        )
-            return this.constant(node, false);
+                return this.constant(node, false);
+            // A member the Window has (`windowInterfaceTypeof`), as `typeof` answers it.
+            const type = windowInterfaceTypeof(key.text, undefined);
+            if (holder === "window" && type && type !== "undefined")
+                return this.constant(node, true);
+        }
         // `#x in o`: a brand check, not a property key.
         if (text === "in" && ts.isPrivateIdentifier(node.left))
             return this.at(node, {

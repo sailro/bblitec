@@ -3675,7 +3675,14 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         "Object.prototype",
         () => ({ cpp: "bbl::ir::object_prototype()", held: "value" }),
     ],
-    ["requestIdleCallback", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
+    [
+        "requestIdleCallback",
+        () => ({ cpp: "bbl::ir::idle_functions().request", held: "value" }),
+    ],
+    [
+        "cancelIdleCallback",
+        () => ({ cpp: "bbl::ir::idle_functions().cancel", held: "value" }),
+    ],
     [
         "Symbol.iterator",
         () => ({

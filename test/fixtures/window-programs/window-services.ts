@@ -100,7 +100,24 @@ requestIdleCallback(
 );
 const requested = Date.now();
 while (Date.now() - requested < 20);
-requestIdleCallback((deadline) => {
+// Read as values, the functions are the ones a call names.
+const idle =
+    typeof requestIdleCallback === "function"
+        ? requestIdleCallback
+        : fail("typeof requestIdleCallback");
+const cancelIdle = window.cancelIdleCallback;
+if (
+    !("requestIdleCallback" in window) ||
+    !("cancelIdleCallback" in window) ||
+    typeof window.cancelIdleCallback !== "function" ||
+    typeof idle !== "function" ||
+    !(window as { requestIdleCallback?: unknown }).requestIdleCallback ||
+    idle !== window.requestIdleCallback ||
+    cancelIdle !== cancelIdleCallback
+)
+    fail("idle functions as values");
+cancelIdle(idle(() => fail("an idle callback cancelled by value")));
+idle((deadline) => {
     const left = deadline.timeRemaining();
     if (deadline.didTimeout || !(left > 0 && left <= 50))
         fail("idle deadline " + left);

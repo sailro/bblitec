@@ -13905,6 +13905,28 @@ inline void cancel_idle_callback(const Value& id) {
     pal::EventLoop::current().cancel_idle_callback(js::to_uint32(to_number(id)));
 }
 
+/** `requestIdleCallback` and `cancelIdleCallback` read as values: a realm's one function of each. */
+struct IdleFunctions {
+    Value request;
+    Value cancel;
+};
+[[nodiscard]] inline const IdleFunctions& idle_functions() {
+    struct Slot {
+        IdleFunctions functions{
+            Value(Function(js::make_closure(std::tuple{},
+                                            [](auto&, Value, Args arguments) {
+                                                return Value(
+                                                    request_idle_callback(argument(arguments, 0),
+                                                                          argument(arguments, 1)));
+                                            }))),
+            Value(Function(js::make_closure(std::tuple{}, [](auto&, Value, Args arguments) {
+                cancel_idle_callback(argument(arguments, 0));
+                return Value();
+            })))};
+    };
+    return js::realm_scratch<Slot>().functions;
+}
+
 /** `queueMicrotask(callback)`. */
 inline void queue_microtask(const Value& callback) {
     if (!callback.is<Function>())
@@ -14121,6 +14143,13 @@ inline std::string& document_title() {
 [[nodiscard]] inline const Value& window_object() {
     struct Slot {
         Value window = make_literal();
+        Slot() {
+            Object& members = **window.get_if<ObjectRef>();
+            const auto& idle = idle_functions();
+            detail::add_property(members, "requestIdleCallback", idle.request, false, nullptr,
+                                 false);
+            detail::add_property(members, "cancelIdleCallback", idle.cancel, false, nullptr, false);
+        }
     };
     return js::realm_scratch<Slot>().window;
 }
