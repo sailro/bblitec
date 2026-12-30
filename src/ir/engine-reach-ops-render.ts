@@ -253,7 +253,7 @@ import {
 import {
     everySceneBuilt,
     noteBentNormals,
-    refuseComposedOption,
+    noteComposedOption,
     noteRegistered,
 } from "./built-materials.js";
 import { arcRotateProgram } from "./engine-reach-members.js";
@@ -1473,7 +1473,7 @@ export function reachRenderOperation(
                 state.started
             )
                 return refuse(call.node, order);
-            refuseComposedOption(state, args[0], call.node, order);
+            noteComposedOption(state, args[0], call, order);
             return undefined;
         }
         case "setNodeSoftTransparentShadow": {
@@ -1485,7 +1485,7 @@ export function reachRenderOperation(
                 state.started
             )
                 return refuse(call.node, order);
-            refuseComposedOption(state, args[0], call.node, order);
+            noteComposedOption(state, args[0], call, order);
             const index =
                 args[0]?.kind === "material"
                     ? args[0].value.nodeMaterialIndex
@@ -2569,7 +2569,7 @@ export function reachRenderOperation(
         case "setShadowOnly": {
             if (atRunTime || state.registered || state.started)
                 return refuse(call.node, SHADOW_ONLY.order);
-            refuseComposedOption(state, args[0], call.node, SHADOW_ONLY.order);
+            noteComposedOption(state, args[0], call, SHADOW_ONLY.order);
             const bag = argument(call, 1);
             const fields = bag
                 ? (objectFields(bag) ??
@@ -2814,10 +2814,10 @@ export function reachRenderOperation(
             const composed =
                 state.sceneManifest.scenePbrMaterials[index]?.alphaCutOff ?? 0;
             if (cutoff !== composed)
-                refuseComposedOption(
+                noteComposedOption(
                     state,
                     args[0],
-                    call.node,
+                    call,
                     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
                 );
             recordPbrAlphaCutoff(
@@ -3764,7 +3764,7 @@ export function reachRenderOperation(
             };
         }
         // Generation installs the hooks before it composes, or not at all
-        // (`settleBentNormals`); the call, unconditional, is erased.
+        // (`settleComposedOptions`); the call, unconditional, is erased.
         case "enableBentNormals":
             if (atRunTime) return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
             noteBentNormals(state, call);
@@ -3809,10 +3809,10 @@ export function reachRenderOperation(
                 state.started
             )
                 return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
-            refuseComposedOption(
+            noteComposedOption(
                 state,
                 args[0],
-                call.node,
+                call,
                 STANDARD_LIGHTMAP_REFUSALS.order,
             );
             const texture = argument(call, 1);

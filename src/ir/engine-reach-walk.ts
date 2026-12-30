@@ -120,7 +120,7 @@ import {
     writesCameraType,
     mayBeOwnContainer,
 } from "./engine-reach-members.js";
-import { noteBuilt, noteMade } from "./built-materials.js";
+import { noteBuilt, noteMade, noteSettled } from "./built-materials.js";
 import {
     engineOptions,
     recordsNothingPerCall,
@@ -208,6 +208,8 @@ import {
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import {
+    containsThrow,
+    mayFallThrough,
     returnedValues,
     rewriteFunction,
     walker,
@@ -264,6 +266,7 @@ function expression(
             }
         }
         case "local":
+            noteSettled(state, value);
             return bound(state, value.local);
         case "this":
             return thisInstance(state, value);
@@ -2503,6 +2506,11 @@ function statement(
     else if (each.kind === "try") {
         let result: { returned: Reached | undefined } | undefined;
         if (each.handler) state.handledTries++;
+        const leftByThrow =
+            each.handler !== undefined &&
+            mayFallThrough(each.handler) &&
+            each.body.statements.some(containsThrow);
+        if (leftByThrow) state.built.leftByThrow++;
         try {
             for (const inner of each.body.statements) {
                 result = statement(state, inner);
@@ -2510,6 +2518,7 @@ function statement(
             }
         } finally {
             if (each.handler) state.handledTries--;
+            if (leftByThrow) state.built.leftByThrow--;
         }
         const handler = each.handler;
         if (handler)

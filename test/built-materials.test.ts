@@ -10,7 +10,7 @@ import { compileIrSource } from "../src/ir/compile.js";
 const program = (
     body: string,
     outside = "",
-): string => `import { addToScene, clearPbrLocalEnvironment, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createHemisphericLight, createPbrMaterial, createSceneContext, createSolidTexture2D, createStandardMaterial, enableBentNormals, enableGeometryVelocity, enablePbrLocalCubemap, GeometryTextureType, loadGltf, loadTexture2D, parseNodeMaterialFromSnippet, rebuildMaterial, registerScene, removeFromScene, setNodeSoftTransparentShadow, setPbrAlphaCutoff, setShadowOnly, setStandardLightmapTexture, setStandardSoftTransparentShadow, startEngine, type AssetContainer, type Mesh, type PbrMaterialProps, type SceneContext } from "babylon-lite";
+): string => `import { addToScene, clearPbrLocalEnvironment, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createHemisphericLight, createPbrMaterial, createSceneContext, createSolidTexture2D, createStandardMaterial, disposeScene, enableBentNormals, enableGeometryVelocity, enablePbrLocalCubemap, GeometryTextureType, loadGltf, loadTexture2D, parseNodeMaterialFromSnippet, rebuildMaterial, registerScene, removeFromScene, setNodeSoftTransparentShadow, setPbrAlphaCutoff, setShadowOnly, setStandardLightmapTexture, setStandardSoftTransparentShadow, startEngine, type AssetContainer, type Mesh, type PbrMaterialProps, type SceneContext } from "babylon-lite";
 ${outside}
 async function main(): Promise<void> {
     const canvas = document.getElementById("c") as HTMLCanvasElement;
@@ -32,6 +32,8 @@ main().catch(console.error);
 const REGISTER =
     "const register = async () => { await registerScene(scene); };";
 const CUTOFF = "setPbrAlphaCutoff(material, 0.5);";
+const SWAP = "const swap = () => { box.material = createPbrMaterial({}); };";
+const DROP = "const drop = () => { removeFromScene(scene, box); };";
 
 const compile = (body: string, outside?: string) =>
     compileIrSource(program(body, outside), { fileName: "built.ts" });
@@ -48,6 +50,31 @@ test("refuses an option set once a function has registered its material's scene"
         ],
         ["listed", `${REGISTER} await Promise.all([register()]); ${CUTOFF}`],
         [
+            "settled",
+            `${REGISTER} await Promise.allSettled([register()]); ${CUTOFF}`,
+        ],
+        [
+            "caught",
+            `${REGISTER} await register().catch(console.error); ${CUTOFF}`,
+        ],
+        ["then", `${REGISTER} await register().then(() => {}); ${CUTOFF}`],
+        [
+            "awaited later",
+            `${REGISTER} const registered = register(); await registered; ${CUTOFF}`,
+        ],
+        [
+            "handled inside",
+            `const register = async () => { try { await registerScene(scene); } catch (error) { console.error(error); } }; await register(); ${CUTOFF}`,
+        ],
+        [
+            "after a loop",
+            `const register = async () => { for (let turn = 0; turn < 3; turn++) { if (turn === 1) break; } await registerScene(scene); }; await register(); ${CUTOFF}`,
+        ],
+        [
+            "set in a function",
+            `${REGISTER} await register(); const set = () => { ${CUTOFF} }; set();`,
+        ],
+        [
             "nested",
             `${REGISTER} const outer = async () => { await register(); }; await outer(); ${CUTOFF}`,
         ],
@@ -62,6 +89,26 @@ test("refuses an option set once a function has registered its material's scene"
         [
             "swapped later",
             `${REGISTER} await register(); ${CUTOFF} box.material = createPbrMaterial({});`,
+        ],
+        [
+            "swapped later by a function",
+            `${REGISTER} ${SWAP} await register(); ${CUTOFF} swap();`,
+        ],
+        [
+            "another mesh swapped before by a function",
+            `${REGISTER} const second = createBox(engine, 1); addToScene(scene, second); const swap = () => { second.material = createPbrMaterial({}); }; swap(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "another mesh removed before by a function",
+            `${REGISTER} const second = createBox(engine, 1); addToScene(scene, second); const drop = () => { removeFromScene(scene, second); }; drop(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "a light removed before",
+            `${REGISTER} const light = createHemisphericLight([0, 1, 0], 1); addToScene(scene, light); removeFromScene(scene, light); await register(); ${CUTOFF}`,
+        ],
+        [
+            "another scene disposed",
+            `${REGISTER} const other = createSceneContext(engine); await register(); disposeScene(other); ${CUTOFF}`,
         ],
         [
             "field",
@@ -182,6 +229,66 @@ test("keeps an option set where its material may not be composed", () => {
             `${REGISTER} const first = make(); const second = make(); box.material = first; await register(); setPbrAlphaCutoff(second, 0.5);`,
             "function make(): PbrMaterialProps { return createPbrMaterial({ roughnessFactor: 0.3 }); }",
         ],
+        [
+            "swapped by a function",
+            `${REGISTER} ${SWAP} swap(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped as a parameter",
+            `${REGISTER} const swap = (mesh: Mesh) => { mesh.material = createPbrMaterial({}); }; swap(box); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped in a branch",
+            `${REGISTER} if (performance.now() > 5) box.material = createPbrMaterial({}); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped by a function in a branch",
+            `${REGISTER} ${SWAP} if (performance.now() > 5) swap(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped through functions",
+            `${REGISTER} ${SWAP} const outer = () => { swap(); }; outer(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "assigned by a function",
+            `${REGISTER} const swap = () => { Object.assign(box, { material: createPbrMaterial({}) }); }; swap(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped by a listener",
+            `${REGISTER} canvas.addEventListener("click", () => { box.material = createPbrMaterial({}); }); await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped where it registers",
+            `const register = async () => { box.material = createPbrMaterial({}); await registerScene(scene); }; await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped by a function once registered",
+            `${REGISTER} ${SWAP} await register(); swap(); ${CUTOFF}`,
+        ],
+        [
+            "removed by a function",
+            `${REGISTER} ${DROP} drop(); await register(); ${CUTOFF}`,
+        ],
+        [
+            "removed in a branch",
+            `${REGISTER} if (performance.now() > 5) removeFromScene(scene, box); await register(); ${CUTOFF}`,
+        ],
+        [
+            "removed where it registers",
+            `const register = async () => { removeFromScene(scene, box); await registerScene(scene); }; await register(); ${CUTOFF}`,
+        ],
+        [
+            "swapped before the wait",
+            `${REGISTER} const registered = register(); box.material = createPbrMaterial({}); await registered; ${CUTOFF}`,
+        ],
+        [
+            "thrown before",
+            `${REGISTER} try { if (performance.now() > 5) throw new Error("late"); await register(); } catch (error) { console.error(error); } ${CUTOFF}`,
+        ],
+        [
+            "raced",
+            `${REGISTER} await Promise.race([register(), Promise.resolve()]); ${CUTOFF}`,
+        ],
         ["as it was", `${CUTOFF} ${REGISTER} await register(); ${CUTOFF}`],
     ] as const)
         assert.doesNotThrow(() => compile(body, outside), name);
@@ -251,9 +358,17 @@ test("composes no bent normals enabled once every scene is registered, wherever 
             name,
         );
     }
+    // What a function changed before the registration composes nothing again.
+    assert.equal(
+        enabled(
+            `${REGISTER} ${SWAP} swap(); await register(); enableBentNormals();`,
+        ),
+        false,
+    );
     const refusal = /enableBentNormals is lowered as an unconditional call/;
     for (const after of [
         "await rebuildMaterial(scene, material);",
+        'canvas.addEventListener("click", () => { box.material = createPbrMaterial({}); });',
         "const next = createSceneContext(engine); await registerScene(next);",
     ]) {
         for (const register of [

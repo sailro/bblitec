@@ -229,8 +229,6 @@ import {
     spelledHandle,
     spelledOperand,
     noteEnvironment,
-    onEveryPath,
-    sceneValue,
 } from "./engine-reach-state.js";
 import {
     generationUrl,
@@ -1423,7 +1421,7 @@ export function operation(
     const reached = engineOperation(name);
     if (!reached) return refuseUnknownOperation(name, call);
     libraryUrlSources(state, name, call, reached);
-    noteRecomposition(state, name, args, atRunTime);
+    noteRecomposition(state, call, name, args, atRunTime);
     // A group operation on a property group runs the property one in
     // place of the glTF one its row spells (`PROPERTY_GROUP_OPERATIONS`).
     const propertyVariant =
@@ -3940,14 +3938,6 @@ export function operation(
                 );
                 return undefined;
             }
-            const topology = sceneValue(scene)?.sceneTopologyState;
-            if (topology && resource?.kind === "mesh" && onEveryPath(state))
-                state.addedMeshes.set(
-                    topology,
-                    (state.addedMeshes.get(topology) ?? new Set()).add(
-                        resource.sceneMeshIndex,
-                    ),
-                );
             const assetTyped = typed("asset");
             // A glTF asset may bring an environment (EXT_lights_image_based).
             if (assetTyped || resource?.kind === "asset")

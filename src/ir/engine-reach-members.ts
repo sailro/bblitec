@@ -170,8 +170,8 @@ import {
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
-    refuseComposedAsset,
-    refuseComposedOption,
+    noteComposedContainer,
+    noteComposedOption,
     noteMaterialChange,
 } from "./built-materials.js";
 import {
@@ -1186,7 +1186,7 @@ export function store(
     ) {
         if (!plain || state.registered || state.started)
             return refuse(node, order);
-        refuseComposedOption(state, owner, node, order);
+        noteComposedOption(state, owner, site, order);
         if (value?.kind !== "texture")
             return refuse(
                 node,
@@ -1213,7 +1213,7 @@ export function store(
             );
         if (!plain || state.registered || state.started)
             return refuse(node, order);
-        refuseComposedAsset(state, walk.asset, node, order);
+        noteComposedContainer(state, walk, site, order);
         if (value?.kind !== "texture" || value.storage !== "file")
             return refuse(
                 node,
@@ -1761,12 +1761,7 @@ export function nodeInputStore(
     )
         refuse(store.node, NODE_INPUT_REFUSALS.order);
     if (store.target.kind === "property" && store.target.name === "texture")
-        refuseComposedOption(
-            state,
-            material,
-            store.node,
-            NODE_INPUT_REFUSALS.order,
-        );
+        noteComposedOption(state, material, store, NODE_INPUT_REFUSALS.order);
     reachFeature(state, NODE_INPUTS_FEATURE, store.node);
 }
 
@@ -2025,6 +2020,7 @@ export function recordedStore(
     if (name === "material")
         noteMaterialChange(
             state,
+            stored.node,
             ordered,
             owner?.kind === "mesh" ? owner.sceneMeshIndex : undefined,
         );

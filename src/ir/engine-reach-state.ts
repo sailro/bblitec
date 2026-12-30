@@ -1931,9 +1931,7 @@ export class ReachState {
     readonly unstoredAreaLightImages: Set<IrExpression>;
     /** The material run order last stored on each scene mesh. */
     readonly meshMaterials: Map<number, Reached>;
-    /** The scene meshes run order adds to each scene. */
-    readonly addedMeshes: Map<SceneTopology, Set<number>>;
-    /** What scenes built when registered by functions run order does not follow (`noteBuilt`). */
+    /** What scenes composed, and what may change it (`settleComposedOptions`). */
     readonly built: BuiltMaterials;
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
     readonly unorderedMeshMaterials: Set<number>;
@@ -2362,7 +2360,6 @@ export class ReachState {
         this.includeStores = [];
         this.unstoredAreaLightImages = new Set<IrExpression>();
         this.meshMaterials = new Map<number, Reached>();
-        this.addedMeshes = new Map();
         this.built = newBuiltMaterials();
         this.unorderedMeshMaterials = new Set<number>();
         this.readMeshMaterials = new Set<number>();
