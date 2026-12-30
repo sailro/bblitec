@@ -53,6 +53,7 @@ import {
     type IrCopy,
 } from "./model.js";
 import { primitiveType, primitiveValue } from "./effects.js";
+import { StaticAccess } from "./static-access.js";
 import { followAbsences } from "./storage-absences.js";
 import { emptySlots, type EmptySlots } from "./storage-holes.js";
 import { readsThis, returnedValues, walker, walkFunction } from "./walk.js";
@@ -205,28 +206,21 @@ function nativeAsyncCandidates(
     );
     const staticClosures = new Map<IrExpression, IrLocal>();
     const read = new Set<IrLocal>();
-    const classValues = new Set<IrClass>();
-    const receivers = new Set<IrExpression>();
+    const access = new StaticAccess(program);
     const closures: (IrExpression & { kind: "closure" })[] = [];
     for (const fn of program.functions) {
         walkFunction(
             fn,
             (value) => {
+                access.visit(value);
                 if (value.kind === "await") awaited.add(unview(value.value));
                 else if (value.kind === "closure") closures.push(value);
                 else if (value.kind === "local") read.add(value.local);
-                // A static call's receiver (visited after its call) is no
-                // read of its class.
-                else if (value.kind === "class" && !receivers.has(value))
-                    classValues.add(value.class);
                 else if (
                     value.kind === "call" &&
                     value.callee.kind === "function"
-                ) {
+                )
                     called.push([value, value.callee.function]);
-                    if (value.callee.receiver)
-                        receivers.add(value.callee.receiver);
-                }
             },
             (statement) => {
                 if (
@@ -253,7 +247,7 @@ function nativeAsyncCandidates(
     // its unread binding of a class read only as static calls' receiver.
     for (const closure of closures) {
         const local = staticClosures.get(closure);
-        if (!local || read.has(local) || classValues.has(statics.get(local)!))
+        if (!local || read.has(local) || access.held.has(statics.get(local)!))
             closureHeld.add(closure.function);
     }
     // An optional call or a call no `await` takes directly.

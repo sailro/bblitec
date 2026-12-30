@@ -49,6 +49,7 @@ import {
     liftShaderSourceBuilders,
 } from "./shader-builders.js";
 import { literalAliases, type LiteralAliases } from "./literal-aliases.js";
+import { StaticAccess } from "./static-access.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -1864,9 +1865,8 @@ export function localCalledFunctions(
  * The call sites of each function the program only calls directly, never
  * taking it as a value. A static method's definition, the class's static
  * local declared with it where the class is declared, takes no value where
- * nothing reads that local or writes it, and no member access names it (a
- * method call or a read of that name, any keyed call): `C.m()` calls the
- * function itself.
+ * nothing reads that local or writes it, and its class held as a value does
+ * not give it (`StaticAccess`): `C.m()` calls the function itself.
  */
 export function directCalls(
     program: IrProgram,
@@ -1874,27 +1874,17 @@ export function directCalls(
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const closures: (IrExpression & { kind: "closure" })[] = [];
-    const statics = staticLocals(program);
+    const statics = new Set(
+        program.classes.flatMap((each) => [...each.statics.values()]),
+    );
+    const access = new StaticAccess(program);
     const definitions = new Map<IrExpression, IrLocal>();
     const readStatics = new Set<IrLocal>();
-    // The member names any access may reach at run time; a keyed call any.
-    const named = new Set<string>();
-    let keyed = false;
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
-                if (expression.kind === "property") named.add(expression.name);
-                if (
-                    expression.kind === "call" &&
-                    expression.callee.kind === "method"
-                )
-                    named.add(expression.callee.name);
-                if (
-                    expression.kind === "call" &&
-                    expression.callee.kind === "keyed-method"
-                )
-                    keyed = true;
+                access.visit(expression);
                 if (expression.kind === "closure") closures.push(expression);
                 else if (
                     expression.kind === "local" &&
@@ -1928,19 +1918,10 @@ export function directCalls(
                     definitions.set(initializer, statement.local);
             },
         );
-    const staticNames = new Map(
-        program.classes.flatMap((each) =>
-            [...each.statics].map(([name, local]) => [local, name] as const),
-        ),
-    );
+    const given = access.given();
     for (const closure of closures) {
         const local = definitions.get(closure);
-        if (
-            !local ||
-            keyed ||
-            readStatics.has(local) ||
-            named.has(staticNames.get(local) ?? "")
-        )
+        if (!local || readStatics.has(local) || given.has(local))
             calls.delete(closure.function);
     }
     return calls;
@@ -10767,9 +10748,7 @@ function eraseBrowserHost(
     // alias of the canvas's dataset erased first frees the canvas; a
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
-    // A static member stands: its class held as a value gives it.
     const gone = new Set<IrLocal>();
-    const statics = staticLocals(program);
     const accessors = definesAccessors(program);
     for (let erasing = true; erasing;) {
         erasing = false;
@@ -10789,11 +10768,7 @@ function eraseBrowserHost(
                     erasing = true;
                     return null;
                 }
-                if (
-                    statement.kind !== "declare" ||
-                    reads.has(statement.local) ||
-                    statics.has(statement.local)
-                )
+                if (statement.kind !== "declare" || reads.has(statement.local))
                     return undefined;
                 if (canvases.has(statement.local)) {
                     if (statement.initializer)
@@ -12786,19 +12761,15 @@ export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
     return stored;
 }
 
-/** The locals holding the static members of the program's classes. */
-function staticLocals(program: IrProgram): Set<IrLocal> {
-    return new Set(
-        program.classes.flatMap((each) => [...each.statics.values()]),
-    );
-}
-
-/** Every local some expression of the program reads. */
+/** Every local some expression of the program reads, a static member its class held as a value gives (`StaticAccess`) included. */
 function localReads(program: IrProgram): Set<IrLocal> {
     const reads = new Set<IrLocal>();
+    const access = new StaticAccess(program);
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
+            access.visit(expression);
             if (expression.kind === "local") reads.add(expression.local);
         });
+    for (const local of access.given()) reads.add(local);
     return reads;
 }
