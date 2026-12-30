@@ -880,6 +880,11 @@ class Frontend {
         });
     }
     private readonly stoodModules = new Map<ts.Symbol, boolean>();
+    /** The `export default` each alias stands for, null for none (`defaultExport`). */
+    private readonly defaultExports = new Map<
+        ts.Symbol,
+        ts.ExportAssignment | null
+    >();
 
     /** The object literals, classes and type assertions of the lowered files. */
     private madeObjects(): readonly MadeObject[] {
@@ -3891,13 +3896,17 @@ class Frontend {
         symbol: ts.Symbol | undefined,
     ): IrLocal | undefined {
         if (!symbol) return undefined;
-        const declaration = (
-            (symbol.flags & ts.SymbolFlags.Alias) !== 0
-                ? aliasChain(this.checker, symbol)
-                : [symbol]
-        )
-            .flatMap((each) => each.declarations ?? [])
-            .find(ts.isExportAssignment);
+        const declaration =
+            (symbol.flags & ts.SymbolFlags.Alias) === 0
+                ? symbol.declarations?.find(ts.isExportAssignment)
+                : memo(
+                      this.defaultExports,
+                      symbol,
+                      () =>
+                          aliasChain(this.checker, symbol)
+                              .flatMap((each) => each.declarations ?? [])
+                              .find(ts.isExportAssignment) ?? null,
+                  );
         if (!declaration || !loweredSourceFile(declaration.getSourceFile()))
             return undefined;
         const local = this.locals.get(declaration);
