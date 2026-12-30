@@ -2074,15 +2074,20 @@ export function assignmentStatement(
     const node = expression.node;
     const operator = expression.operator;
     const place = this.assignedPlace(expression, scope);
-    if (storesItself(expression)) return [`static_cast<void>(${place.read});`];
+    const itself = `static_cast<void>(${place.read});`;
+    if (storesItself(expression)) return [itself];
     if (expression.overwritten && place.held !== "value") return [];
     const writeValue = (value: Spelled): string =>
         this.writePlace(place, value, node);
     if (operator === undefined) {
         const spelled = this.spell(expression.value, scope);
         const value = this.storedValue(spelled, place, node);
+        // One of its values may be the variable's own (`x = found ?? x`).
         const stored = placed(value.cpp, (cpp) =>
-            writeValue(rebound(value, cpp)),
+            (target.kind === "local" || target.kind === "static") &&
+            cpp === place.read
+                ? itself
+                : writeValue(rebound(value, cpp)),
         );
         return place.prelude.length === 0
             ? stored
