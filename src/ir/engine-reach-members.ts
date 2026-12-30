@@ -166,6 +166,7 @@ import {
     volumetricFogSettingField,
     fogVolumeSettingField,
     storedThrough,
+    noteSceneChange,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
@@ -1252,6 +1253,9 @@ export function store(
     // Composition keeps both tone-mapping states once a scene writes it.
     if (owner?.kind === "image-processing" && name === "toneMappingEnabled") {
         state.sceneManifest.recordToneMappingEnabledMutation();
+        if (generationValue(stored) !== false)
+            state.toneMappingEnables.add(site);
+        noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         return;
     }
     // The curve is one of the pin's `ToneMapping` records, whose WGSL
@@ -1261,8 +1265,11 @@ export function store(
     // which the IR does not reach yet.)
     if (owner?.kind === "image-processing" && name === "toneMapping") {
         const curve = engineConstantName(stored);
-        if (curve !== undefined && toneMappingExportNames().includes(curve))
-            state.sceneManifest.selectToneMapping(curve, stored.node);
+        if (curve !== undefined && toneMappingExportNames().includes(curve)) {
+            state.sceneManifest.selectToneMapping(curve);
+            state.toneMappingCurves.add(site);
+            noteSceneChange(state, state.lateToneMappings, site, owner.scene);
+        }
         return;
     }
     if (
@@ -2126,7 +2133,10 @@ function member(
                                           : name === "camera"
                                             ? owner.camera
                                             : name === "imageProcessing"
-                                              ? { kind: "image-processing" }
+                                              ? {
+                                                    kind: "image-processing",
+                                                    scene: owner,
+                                                }
                                               : name === "meshes"
                                                 ? { kind: "runtime-meshes" }
                                                 : undefined;

@@ -46,7 +46,7 @@ std::span<const std::uint8_t> compiled_cube_face_texels(const TextureData& face,
 std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* faces);
 
 /** Refuses an environment without a complete DDS skybox payload. */
-void require_dds_skybox(const EnvironmentState& environment);
+void require_dds_skybox(const SceneBackground& background);
 
 #endif
 
@@ -65,12 +65,12 @@ bool environment_cube_present(const EnvironmentState& environment);
  * own upload; rgba16f texels at 8 bytes each, as the parser promised.
  */
 template <typename Visit>
-inline void for_each_dds_skybox_level(const EnvironmentState& environment, const Visit& visit) {
-    const TextureData& data = environment.skybox_texture;
-    std::size_t offset = environment.skybox_data_offset;
+inline void for_each_dds_skybox_level(const SceneBackground& background, const Visit& visit) {
+    const TextureData& data = background.skybox_texture;
+    std::size_t offset = background.skybox_data_offset;
     for (std::uint32_t face = 0; face < 6; ++face) {
-        for (std::uint32_t mip = 0; mip < environment.skybox_mip_count; ++mip) {
-            const std::uint32_t size = std::max(environment.skybox_width >> mip, 1u);
+        for (std::uint32_t mip = 0; mip < background.skybox_mip_count; ++mip) {
+            const std::uint32_t size = std::max(background.skybox_width >> mip, 1u);
             const std::size_t byte_size = static_cast<std::size_t>(size) * size * 8;
             if (offset + byte_size > data.bytes.size()) {
                 throw std::runtime_error("DDS skybox pixel data is truncated.");

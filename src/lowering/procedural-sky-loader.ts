@@ -370,8 +370,7 @@ export function lowerProceduralSkyLoader(
                             )
                         )
                             return [
-                                `${indent}state->scene.environment=textures->value;`,
-                                `${indent}state->scene.state->environment_identity=textures->identity;`,
+                                `${indent}set_scene_environment(*state->scene.state, textures->value, textures->identity);`,
                             ];
                         context.assertExpressionShape(
                             expression.right,
@@ -379,8 +378,7 @@ export function lowerProceduralSkyLoader(
                             "Sky unpublication",
                         );
                         return [
-                            `${indent}state->scene.state->environment_identity=0;`,
-                            `${indent}state->scene.environment=EnvironmentState{};`,
+                            `${indent}set_scene_environment(*state->scene.state, EnvironmentState{}, 0);`,
                         ];
                     }
                     if (ts.isCallExpression(expression)) {

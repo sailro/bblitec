@@ -11,6 +11,7 @@ import { sameSource } from "../compiler/syntax.js";
 export function lowerMaterialPublication(
     context: LoweringContext,
     thinBindings = false,
+    nodeMaterials = false,
 ): string {
     const source = "src/scene/scene-material-swap.ts";
     const { file, declaration } = context.functionDeclaration(
@@ -511,6 +512,7 @@ SourceMaterialOutput capture_material_output(Scene& scene, MeshHandle mesh) {
     const auto output = std::make_shared<SourceMaterialDraw>(SourceMaterialDraw{mesh, material, guard});
     output->identity = ++scene.engine->source_output_identity;
     ++${recordAt("scene.engine->meshes", "mesh")}.renderable_generation;
+${nodeMaterials ? "    if (record.node_material) output->environment = sample_node_environment(*scene.state, record);\n" : ""}\
 ${thinBindings ? "    output->thin_binding = create_thin_material_binding(*scene.engine, mesh, material);" : ""}
     return output;
 }

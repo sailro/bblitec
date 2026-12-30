@@ -50,6 +50,10 @@ import {
     lowerPinnedUboWriter,
     type UboFieldSlot,
 } from "./lowering/pinned-ubo-writer-lowerer.js";
+import {
+    defaultToneMappingName,
+    toneMappingExportNames,
+} from "./pinned-tone-mapping.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
     runtimeGltfPbrProfilesCpp,
@@ -1641,7 +1645,13 @@ export function pinnedPbrVariantsHeader(
             (selector) => selector.environment !== undefined,
         ),
     );
+    const curveKeyed = variants.some((variant) =>
+        variant.selectors.some((selector) => selector.toneCurve !== undefined),
+    );
     const areaKeyed = rectAreaLightings !== undefined;
+    const fogKeyed = variants.some((variant) =>
+        variant.selectors.some((selector) => selector.fog !== undefined),
+    );
     const shadowFilterKeyed = variants.some((variant) =>
         variant.selectors.some(
             (selector) => selector.shadowFilter !== undefined,
@@ -1957,10 +1967,12 @@ export function pinnedPbrVariantsHeader(
                     `${selector.lightMode}, ` +
                     `"${selector.singleLightType}", ` +
                     `${selector.toneMapping ? "true" : "false"}, ` +
+                    (curveKeyed ? `${selector.toneCurve ?? 0}u, ` : "") +
                     (environmentKeyed
                         ? `${selector.environment ? "true" : "false"}, `
                         : "") +
                     (areaKeyed ? `${areaLightingKey(selector)}u, ` : "") +
+                    (fogKeyed ? `${selector.fog ? "true" : "false"}, ` : "") +
                     (shadowFilterKeyed
                         ? `${selector.shadowFilter ?? 0}u, `
                         : "") +
@@ -2233,9 +2245,15 @@ struct PbrVariantSelector {
     std::uint32_t light_mode;
     std::string_view single_light_type;
     bool tone_mapping;${
+        curveKeyed
+            ? `
+    /** The curve of a tone-mapped arm (\`pbr_tone_curve\`), 0 for another. */
+    std::uint32_t tone_curve;`
+            : ""
+    }${
         environmentKeyed
             ? `
-    /** Whether this arm carries \`PBR_HAS_ENV\` (\`scene.environment.has_irradiance\`). */
+    /** Whether this arm carries \`PBR_HAS_ENV\` (\`PbrComposition::has_environment\`). */
     bool environment;`
             : ""
     }${
@@ -2243,6 +2261,12 @@ struct PbrVariantSelector {
             ? `
     /** The scene's area lighting (\`scene_rect_area_lighting\`). */
     std::uint32_t area_lighting;`
+            : ""
+    }${
+        fogKeyed
+            ? `
+    /** Whether this arm carries \`PBR_HAS_FOG\` (\`PbrComposition::fog\`). */
+    bool fog;`
             : ""
     }${
         shadowFilterKeyed
@@ -2382,15 +2406,31 @@ ${variantMaterialCases.join("\n")}
     std::size_t bytes)`,
 )}
 
-/** The variant a renderable composes, or \`npos\` when none was emitted. */
+${
+    curveKeyed
+        ? `/** The key of the curve a scene selects by its pinned name, the pin's default while it selects none. */
+[[nodiscard]] inline std::uint32_t pbr_tone_curve(std::string_view name) {
+${toneMappingExportNames()
+    .map(
+        (name, index) =>
+            `    if (name == ${stringLiteral(name)}) return ${index}u;\n`,
+    )
+    .join(
+        "",
+    )}    return ${toneMappingExportNames().indexOf(defaultToneMappingName)}u;
+}
+
+`
+        : ""
+}/** The variant a renderable composes, or \`npos\` when none was emitted. */
 inline std::size_t pbr_variant_for(
     std::uint32_t material_index,
     std::uint32_t material_view,
     std::uint32_t mesh_features,
     std::uint32_t light_mode,
     std::string_view single_light_type,
-    bool tone_mapping,
-    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
+    bool tone_mapping,${curveKeyed ? "\n    std::uint32_t tone_curve," : ""}
+    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}${fogKeyed ? "\n    bool fog," : ""}
     std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
     std::uint32_t shadow_filter = 0u) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}${shadowFilterKeyed ? "" : "\n    static_cast<void>(shadow_filter);"}
     for (const PbrVariantSelector& selector : pbr_variant_selectors) {
@@ -2400,7 +2440,7 @@ inline std::size_t pbr_variant_for(
             selector.mesh_features == mesh_features &&
             selector.light_mode == light_mode &&
             selector.single_light_type == single_light_type &&
-            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
+            selector.tone_mapping == tone_mapping &&${curveKeyed ? "\n            selector.tone_curve == tone_curve &&" : ""}${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${fogKeyed ? "\n            selector.fog == fog &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
             selector.geometry_task == geometry_task) {
             return selector.variant;
         }

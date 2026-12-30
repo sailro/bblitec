@@ -272,6 +272,7 @@ import {
     reachFeature,
     type ReachState,
     runsInPlace,
+    fogReachedScene,
     loadReachedEnvironment,
     registerReachedScene,
     spelledOperand,
@@ -1296,6 +1297,9 @@ export function reachRenderOperation(
         // An overlay is a scene of its own, drawing over its base.
         case "createOverlayScene":
             return newScene(state);
+        case "setFog":
+            fogReachedScene(state, call, args[0]);
+            return undefined;
         // Its promise settles on an application realm's loop; the snapshot it holds is not represented.
         // The snapshot the native timing state holds, which only an
         // application realm's engine owns.

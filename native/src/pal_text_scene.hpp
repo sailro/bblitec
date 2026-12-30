@@ -27,8 +27,7 @@ inline void validate_text_scene(const Scene& scene) {
 #if BBLITE_HAS_SPRITES
         !scene.billboard_systems.empty() || !scene.depth_hosted_sprite_layers.empty() ||
 #endif
-        scene.environment.has_skybox || scene.environment.has_image_skybox ||
-        scene.environment.has_solid_skybox || scene.environment.has_ground) {
+        !scene.state->backgrounds.empty()) {
         throw std::runtime_error(
             "Text scene bindings require merged ordering for the attached non-text renderables.");
     }

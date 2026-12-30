@@ -972,6 +972,8 @@ export interface PinnedStandardSelector {
     geometryTask?: number;
     /** `setStandardSoftTransparentShadow`: caster-only dithered shadow arm. */
     softTransparentShadow?: boolean;
+    /** Whether the scene shader carries the fog; absent unless a built scene may be given one. */
+    fog?: boolean;
     /** Index into the emitted variant table. */
     variant: number;
 }
@@ -1084,7 +1086,8 @@ export interface StandardSceneCompositionInput {
     vertexAlpha?: boolean;
     /** Packaged `.babylon` material inputs, in load order. */
     babylonAssets: readonly BabylonCompositionAsset[];
-    fog: boolean;
+    /** Whether a scene has fog, or the states a build of the Standard group may find, which the selectors key on. */
+    fog: boolean | readonly boolean[];
     /** `material:standard-linear` reached (`enableLinearStandardMaterials`). */
     linearOutput?: boolean;
     /** The area lightings a scene can draw under
@@ -1551,7 +1554,26 @@ export async function composeSceneStandardVariants(
         options: PinnedStandardComposeOptions,
         geometryTask?: number,
     ): Promise<void> => {
-        const key = `${selectorFeatures}:${material.pluginIndex ?? 0}:${meshFeatures}:${
+        for (const fog of fogStates)
+            await addFogged(
+                material,
+                meshFeatures,
+                selectorFeatures,
+                { ...options, fog: options.fog === true && fog },
+                fog,
+                geometryTask,
+            );
+    };
+    const fogStates = typeof input.fog === "boolean" ? [input.fog] : input.fog;
+    const addFogged = async (
+        material: PinnedStandardMaterialInput,
+        meshFeatures: number,
+        selectorFeatures: number,
+        options: PinnedStandardComposeOptions,
+        fog: boolean,
+        geometryTask?: number,
+    ): Promise<void> => {
+        const key = `${fog}:${selectorFeatures}:${material.pluginIndex ?? 0}:${meshFeatures}:${
             geometryTask ?? "-"
         }:${material._softTransparentShadow ? 1 : 0}`;
         if (seenKeys.has(key)) return;
@@ -1593,6 +1615,7 @@ export async function composeSceneStandardVariants(
             ...(material._softTransparentShadow
                 ? { softTransparentShadow: true }
                 : {}),
+            ...(typeof input.fog === "boolean" ? {} : { fog }),
             variant: index,
         });
     };
@@ -1660,7 +1683,7 @@ export async function composeSceneStandardVariants(
                         ? { vertexColors: { vertexAlpha: false } }
                         : {};
                 const baseOptions = {
-                    fog: input.fog,
+                    fog: true,
                     linearOutput: input.linearOutput ?? false,
                     skeleton: input.skeleton ?? false,
                     ...(lighting ? { rectAreaLighting: lighting } : {}),
@@ -2236,6 +2259,7 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
     const parallaxBlock = options.parallax
         ? lowerStandardParallaxParams(context, options.uvOffset === true)
         : "";
+    const fogKeyed = options.selectors.some(({ fog }) => fog !== undefined);
     const selectorRows = options.selectors.map(
         (selector) =>
             `    {${selector.features >>> 0}u, ${selector.meshFeatures}u, ` +
@@ -2244,7 +2268,7 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
                 "std::numeric_limits<std::size_t>::max()"
             }, ${selector.variant}, ${selector.pluginIndex ?? 0}u, ${
                 selector.softTransparentShadow ? "true" : "false"
-            }},`,
+            }${fogKeyed ? `, ${selector.fog ? "true" : "false"}` : ""}},`,
     );
     const meshRows = options.renderableMeshFeatures.map(
         (bits) => `    ${bits},`,
@@ -2410,7 +2434,7 @@ struct StandardVariantSelector {
     std::size_t geometry_task;
     std::size_t variant;
     std::uint32_t plugin_index;
-    bool soft_transparent_shadow;
+    bool soft_transparent_shadow;${fogKeyed ? "\n    /** The fog the Standard group's build found (`SceneState::standard_fog`). */\n    bool fog;" : ""}
 };
 
 ${cpp.table("StandardVariantSelector", "standard_variant_selectors", selectorRows.length, `${selectorRows.join("\n")}`)}
@@ -2436,7 +2460,7 @@ inline std::size_t standard_variant_for(
     std::uint32_t mesh_features,
     std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
     std::uint32_t plugin_index = 0,
-    bool soft_transparent_shadow = false) {
+    bool soft_transparent_shadow = false${fogKeyed ? ",\n    bool fog = false" : ""}) {
     for (const StandardVariantSelector& selector :
          standard_variant_selectors) {
         if (
@@ -2444,7 +2468,7 @@ inline std::size_t standard_variant_for(
             selector.mesh_features == mesh_features &&
             selector.geometry_task == geometry_task &&
             selector.plugin_index == plugin_index &&
-            selector.soft_transparent_shadow == soft_transparent_shadow) {
+            selector.soft_transparent_shadow == soft_transparent_shadow${fogKeyed ? " &&\n            selector.fog == fog" : ""}) {
             return selector.variant;
         }
     }

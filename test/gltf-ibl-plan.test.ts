@@ -458,9 +458,9 @@ ${gltfIblLoadingCpp()}
     compose_gltf_scene_setup(asset, {ibl_scene_setup});
     assert(asset.scene_setup);
     Scene first; first.environment.rotation_y = 1.25f; first.environment.exposure = 4.0f;
-    first.environment.has_ground = true; first.environment.has_skybox = true;
-    first.environment.has_image_skybox = true; first.environment.image_skybox_size = 77.0f;
-    first.environment.ground_texture.bytes = {1, 2, 3}; first.environment.skybox_texture.bytes = {4, 5};
+    const auto ground = std::make_shared<SceneBackground>();
+    ground->has_ground = true; ground->ground_texture.bytes = {1, 2, 3};
+    first.state->backgrounds.push_back(ground);
     assert(first.environment.specular_faces.empty());
     asset.scene_setup(first);
     const auto identity = first.state->environment_identity;
@@ -474,10 +474,8 @@ ${gltfIblLoadingCpp()}
     assert(environment.rotation_y == (variant == 1 ? 0.75f : 1.25f));
     assert(environment.exposure == (variant == 3 ? 0.7f : 0.8f));
     assert(environment.contrast == 1.2f && environment.tone_mapping_enabled == (variant != 2));
-    assert(environment.has_ground && environment.has_skybox && environment.has_image_skybox && environment.image_skybox_size == 77.0f);
+    assert(first.state->backgrounds.size() == 1 && first.state->backgrounds.front() == ground);
     const auto bytes = [](const SharedTextureBytes& value) { return std::vector<std::uint8_t>(value.begin(), value.end()); };
-    assert((bytes(environment.ground_texture.bytes) == std::vector<std::uint8_t>{1, 2, 3}));
-    assert((bytes(environment.skybox_texture.bytes) == std::vector<std::uint8_t>{4, 5}));
     assert(environment.has_irradiance && environment.specular_width == 4 && environment.specular_mip_count == 2);
     assert(environment.lod_generation_scale == 0.5f && environment.brdf_lut_width == 256 && environment.brdf_lut_rgba16f);
     assert((bytes(environment.brdf_lut.bytes) == std::vector<std::uint8_t>{17, 18}));
