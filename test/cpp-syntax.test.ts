@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
     claimBuildTrees,
+    precompiledHeaderTargets,
     syntaxCommand,
     syntaxUnits,
 } from "../src/cpp-syntax.js";
@@ -44,6 +45,21 @@ test("the units checked are those generation wrote", () => {
             "cache",
         ).map(({ file }) => file),
         [program, shared],
+    );
+});
+
+test("every precompiled header a unit reads is made first, a large program's own too", () => {
+    const reading = (name: string) => ({
+        command: `clang-cl.exe -Xclang -include-pch -Xclang C:/t/CMakeFiles/${name}.dir/./C_/cache/pch/${name}-01.cxx.obj /FoCMakeFiles\\bblite_native.dir\\a.obj -c -- a.cpp`,
+    });
+    assert.deepEqual(
+        precompiledHeaderTargets([
+            reading("bblite_pch"),
+            reading("bblite_application_pch"),
+            reading("bblite_pch"),
+            { command: "clang++ -o CMakeFiles/bblite_native.dir/a.o -c a.cpp" },
+        ]),
+        ["bblite_application_pch_stamp", "bblite_pch_stamp"],
     );
 });
 

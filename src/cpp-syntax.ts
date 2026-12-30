@@ -67,6 +67,27 @@ export function syntaxUnits(
         }));
 }
 
+/** The compile commands of the configured `buildDirectory`. */
+export const compileCommands = (
+    buildDirectory: string,
+): readonly CompileCommand[] =>
+    JSON.parse(
+        readFileSync(join(buildDirectory, "compile_commands.json"), "utf8"),
+    ) as readonly CompileCommand[];
+
+/** The targets making the shared precompiled headers `units` read (`bblite_shared_pch`): a large program has one of its own. */
+export function precompiledHeaderTargets(
+    units: readonly { readonly command: string }[],
+): string[] {
+    const targets = new Set<string>();
+    for (const { command } of units)
+        for (const [, name] of command.matchAll(
+            /-include-pch .*?CMakeFiles[\\/](\w+)\.dir[\\/]/g,
+        ))
+            targets.add(`${name}_stamp`);
+    return [...targets].sort();
+}
+
 /**
  * `count` build trees no other command that runs uses, the first ones free
  * of `named(0)`, `named(1)`, …; `release` gives them back.
@@ -157,16 +178,13 @@ export class SyntaxCheck {
         buildDirectory: string,
         jobs: number,
     ): Promise<void> {
-        const commands = JSON.parse(
-            readFileSync(join(buildDirectory, "compile_commands.json"), "utf8"),
-        ) as readonly CompileCommand[];
         // The place of a build tree says nothing of what its units are.
         const place = new RegExp(
             slashed(resolve(buildDirectory)).replace(/[.+()[\]]/g, "\\$&"),
             "g",
         );
         const units = syntaxUnits(
-            commands,
+            compileCommands(buildDirectory),
             generated,
             "artifacts/native-cache",
         ).filter(({ command }) => {

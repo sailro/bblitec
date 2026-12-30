@@ -134,7 +134,12 @@ import {
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
 import { emissionReport } from "./emission-report.js";
-import { claimBuildTrees, SyntaxCheck } from "./cpp-syntax.js";
+import {
+    claimBuildTrees,
+    compileCommands,
+    precompiledHeaderTargets,
+    SyntaxCheck,
+} from "./cpp-syntax.js";
 import { verifyStatus } from "./verify-status.js";
 import {
     canonicalCompiledBackend,
@@ -1162,16 +1167,20 @@ async function runSyntax(target: string): Promise<void> {
                     { label: `--- ${output}\n`, onlyFailures: true },
                     async (run) => {
                         await configureBuildTree(output, buildDirectory, run);
-                        await run(
-                            cmake,
-                            [
-                                "--build",
-                                buildDirectory,
-                                "--target",
-                                "bblite_pch_stamp",
-                            ],
-                            environment,
+                        const headers = precompiledHeaderTargets(
+                            compileCommands(buildDirectory),
                         );
+                        if (headers.length > 0)
+                            await run(
+                                cmake,
+                                [
+                                    "--build",
+                                    buildDirectory,
+                                    "--target",
+                                    ...headers,
+                                ],
+                                environment,
+                            );
                     },
                 );
                 await check.run(
