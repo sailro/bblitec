@@ -270,7 +270,7 @@ export interface CompileManifest {
     /** These material rows are native call-site profiles, not physical counts. */
     runtimeMaterialProfiles?: number[];
     /**
-     * Some glTF load runs a generation-unknown number of times or after a
+     * Some glTF load runs a generation-unknown number of times, or beside a
      * runtime-profiled material, so creation order cannot place containers:
      * each distinct document composes once and its loaded materials and
      * meshes announce their profiles natively.

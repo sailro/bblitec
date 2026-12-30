@@ -22279,6 +22279,7 @@ ${engineProgram(
             "createHemisphericLight",
             "createPbrMaterial",
             "createPointLight",
+            "createStandardMaterial",
             "getContainerMeshes",
             "loadGltf",
             "onBeforeRender",
@@ -22292,6 +22293,23 @@ ${engineProgram(
 )}`,
         { fileName: "program-container.ts" },
     );
+
+test("a glTF loaded past materials a loop or a function makes names its composed materials, not the next handles", () => {
+    const make =
+        "const box = createBox(engine, 1); box.material = createStandardMaterial(); addToScene(scene, box);";
+    const loop = `for (let index = 0; index < 8; index++) { ${make} }`;
+    const called = `const post = () => { ${make} }; post(); post();`;
+    const load =
+        'addToScene(scene, await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb"));';
+    const one =
+        "first.material = createStandardMaterial(); addToScene(scene, first);";
+    const profiled = (body: string) =>
+        containerProgram("", body).manifest.profiledGltfLoads;
+    assert.equal(profiled(`${loop} ${load}`), true);
+    assert.equal(profiled(`${called} ${load}`), true);
+    assert.equal(profiled(loop), undefined);
+    assert.equal(profiled(`${one} ${load}`), undefined);
+});
 
 test("a container the program makes with no entity is its own object", () => {
     for (const body of [
