@@ -6733,8 +6733,8 @@ function collectionRows(): [string, Speller][] {
     const rows: [string, Speller][] = [
         ["Map", dynamicFunction("make_map", 0, 1, "value")],
         ["Set", dynamicFunction("make_set", 0, 1, "value")],
-        ["WeakMap", dynamicFunction("make_weak_map", 0, 0, "value")],
-        ["WeakSet", dynamicFunction("make_weak_set", 0, 0, "value")],
+        ["WeakMap", dynamicFunction("make_weak_map", 0, 1, "value")],
+        ["WeakSet", dynamicFunction("make_weak_set", 0, 1, "value")],
         [
             "Map.prototype.get",
             dynamicFunction("map_get", 1, 1, "value", "value"),

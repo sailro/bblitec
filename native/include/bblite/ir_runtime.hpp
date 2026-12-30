@@ -7572,7 +7572,7 @@ public:
             fast_array_.emplace(std::move(points));
         } else if (const auto* collection = detail::internal_of<Collection>(iterable)) {
             if (collection->weak())
-                throw js::NamedError("TypeError", "object is not iterable");
+                detail::throw_not_iterable(iterable);
             state_.emplace(iterable, collection->keyed() ? IteratorState::Kind::entries
                                                          : IteratorState::Kind::values);
         } else if (detail::internal_of<IteratorState>(iterable)) {
@@ -7597,7 +7597,7 @@ public:
                 exceptions_ = std::uncaught_exceptions();
             }
         } else {
-            throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
+            detail::throw_not_iterable(iterable);
         }
     }
 
@@ -7779,28 +7779,46 @@ namespace detail {
 
 // ── Map, Set, WeakMap, WeakSet ───────────────────────────────────────
 
+namespace detail {
+/** The key, then the value, of each entry an iterable gives: an entry that is no object throws. */
+template <typename Take> void each_entry(const Value& entries, Take&& take) {
+    Iteration iteration(entries);
+    while (const auto entry = iteration.next()) {
+        if (!is_object_like(*entry))
+            throw js::NamedError("TypeError", "Iterator value " + string_call(*entry) +
+                                                  " is not an entry object");
+        const Value key = get(*entry, "0");
+        take(key, get(*entry, "1"));
+    }
+}
+
+/** A new collection of `kind` and what `source`, where it is not nullish, gives it. */
+[[nodiscard]] inline Value make_collection(const Class& cls, Collection::Kind kind,
+                                           const Value& source) {
+    Value made = make_builtin(cls, Collection(kind));
+    if (is_nullish(source))
+        return made;
+    auto& collection = *internal_of<Collection>(made);
+    if (collection.keyed())
+        each_entry(source,
+                   [&](const Value& key, Value value) { collection.put(key, std::move(value)); });
+    else {
+        Iteration iteration(source);
+        while (auto value = iteration.next())
+            collection.put(*value, Value());
+    }
+    return made;
+}
+} // namespace detail
+
 /** `new Map(entries)`: each entry an array of a key and a value. */
 [[nodiscard]] inline Value make_map(const Value& entries = Value()) {
-    Value map = detail::make_builtin(map_class, Collection(Collection::Kind::map));
-    if (!is_nullish(entries)) {
-        auto& collection = *detail::internal_of<Collection>(map);
-        Iteration iteration(entries);
-        while (auto entry = iteration.next())
-            collection.put(get(*entry, "0"), get(*entry, "1"));
-    }
-    return map;
+    return detail::make_collection(map_class, Collection::Kind::map, entries);
 }
 
 /** `new Set(values)`. */
 [[nodiscard]] inline Value make_set(const Value& values = Value()) {
-    Value set = detail::make_builtin(set_class, Collection(Collection::Kind::set));
-    if (!is_nullish(values)) {
-        auto& collection = *detail::internal_of<Collection>(set);
-        Iteration iteration(values);
-        while (auto value = iteration.next())
-            collection.put(*value, Value());
-    }
-    return set;
+    return detail::make_collection(set_class, Collection::Kind::set, values);
 }
 
 /** Constructs a native `js::Set<T>` from any dynamic JS iterable (string, generator, dynamic collection, etc.). */
@@ -7825,11 +7843,11 @@ void native_append_iterable(js::Array<T>& out, const Value& source, Convert&& co
     out.append_range(items);
 }
 
-[[nodiscard]] inline Value make_weak_map() {
-    return detail::make_builtin(weak_map_class, Collection(Collection::Kind::weak_map));
+[[nodiscard]] inline Value make_weak_map(const Value& entries = Value()) {
+    return detail::make_collection(weak_map_class, Collection::Kind::weak_map, entries);
 }
-[[nodiscard]] inline Value make_weak_set() {
-    return detail::make_builtin(weak_set_class, Collection(Collection::Kind::weak_set));
+[[nodiscard]] inline Value make_weak_set(const Value& values = Value()) {
+    return detail::make_collection(weak_set_class, Collection::Kind::weak_set, values);
 }
 
 namespace detail {
@@ -9040,7 +9058,7 @@ template <typename T, typename Project>
                                                 const Value& options = Value()) {
     Value error = make_error("AggregateError", std::move(message), options);
     if (!detail::iterable(errors))
-        throw js::NamedError("TypeError", type_of(errors) + " is not iterable");
+        detail::throw_not_iterable(errors);
     Value list = array_from(errors);
     Object& target = **error.get_if<ObjectRef>();
     target.shape = &target.shape->with("errors", false);
@@ -11612,11 +11630,10 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
 /** `Object.fromEntries(entries)`: each entry's key (ToPropertyKey) and value, defined in order. */
 [[nodiscard]] inline Value object_from_entries(const Value& entries) {
     Value object = make_literal();
-    Iteration iteration(entries);
-    while (auto entry = iteration.next()) {
+    detail::each_entry(entries, [&](const Value& key, const Value& value) {
         PropertyCache cache;
-        set(object, property_key(element(*entry, 0.0)), element(*entry, 1.0), cache);
-    }
+        set(object, property_key(key), value, cache);
+    });
     return object;
 }
 
