@@ -246,7 +246,7 @@ struct Scene {
     static Scene from_state(std::shared_ptr<SceneState> shared) { return Scene(shared); }
 };
 using FlowGraphFactory = std::shared_ptr<FlowGraphRuntime> (*)(Engine&, AssetHandle);
-using FlowGraphRuntimes = std::vector<std::shared_ptr<FlowGraphRuntime>>;
+using FlowGraphRuntimes = js::Array<std::shared_ptr<FlowGraphRuntime>>;
 ${cppRecord(nativeUnitSource("units/flow_graph.hpp"), "struct FlowGraphAttachmentState {")}
 std::shared_ptr<FlowGraphRuntime> make_runtime(Engine&, AssetHandle) {
     const auto runtime = std::make_shared<FlowGraphRuntime>(FlowGraphRuntime{next_id++});

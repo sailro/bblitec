@@ -516,7 +516,7 @@ test(
     Scene flat_scene;
     flat_scene.engine = &flat;
     add_to_scene(flat_scene, AssetHandle{0});
-    if (flat_scene.meshes != std::vector<MeshHandle>{first, second})
+    if (!std::ranges::equal(flat_scene.meshes, std::array{first, second}))
         fail("a flattened import adds the tree setParent left it");`;
         runScripts(
             "add-to-scene",

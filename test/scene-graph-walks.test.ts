@@ -131,7 +131,7 @@ test("a hierarchy pool collects a mesh before the meshes under it, as the pin or
         POOL,
         "for (let i = 0; i < kids.length; i++) {\n        const child",
         "for (let i = 1; i < kids.length; i++) {\n        const child",
-        "void collect_hierarchy_meshes(Engine& engine, const MeshHandle& node, std::vector<MeshHandle>& meshes) {",
+        "void collect_hierarchy_meshes(Engine& engine, const MeshHandle& node, js::Array<MeshHandle>& meshes) {",
     );
     assert.ok(
         inOrder(

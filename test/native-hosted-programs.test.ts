@@ -10,7 +10,6 @@ import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { lowerAssetSceneDetachment } from "../src/lowering/asset-scene-attachment.js";
 import { lowerSceneNodeRemoval } from "../src/lowering/scene-node-removal.js";
-import { sceneNodeTraversalSource } from "../src/lowering/scene-node-transforms.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     cppFunction,
@@ -21,6 +20,7 @@ import {
     sharedGpuSource,
     type NativeFixtureOptions,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const tools = optionalNativeFixtureTools();
 
@@ -746,10 +746,6 @@ test(
 function runContainers(program: string): string {
     const context = new LoweringContext();
     const core = new SceneLowerer(context).lowerCore().source;
-    const nodes = sceneNodeTraversalSource(context, {
-        transformNodes: false,
-        parenting: false,
-    });
     const removal = lowerSceneNodeRemoval(context);
     const detachment = lowerAssetSceneDetachment(context);
     return runProgram("program-container-check", program, {
@@ -771,7 +767,7 @@ ${[
 ]
     .map((signature) => cppFunction(core, signature))
     .join("\n")}
-${cppFunction(nodes, "js::Array<MeshHandle> container_meshes(")}
+${cppFunction(nativeUnitSource("detail/scene_node_views_impl.inl"), "js::Array<MeshHandle> container_meshes(")}
 void remove_scene_graph_node(Scene& scene, const SceneNodeHandle& node) {
     for (const MeshHandle mesh : scene.engine->assets.at(std::get<AssetHandle>(node).value).meshes)
         remove_from_scene(scene, mesh);
