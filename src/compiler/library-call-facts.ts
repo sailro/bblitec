@@ -111,6 +111,30 @@ export const LIBRARY_CALL_FACTS: ReadonlyMap<string, LibraryCallFacts> =
         ["structuredClone", reads("computed")],
     ]);
 
+/** The platform's calls that take a structured clone of what they are given: what they give back later is no object of it, and none of its functions. */
+export const STRUCTURED_CLONE_CALLS: ReadonlySet<string> = new Set([
+    "BroadcastChannel.prototype.postMessage",
+    "DedicatedWorkerGlobalScope.prototype.postMessage",
+    "History.prototype.pushState",
+    "History.prototype.replaceState",
+    "IDBCursor.prototype.update",
+    "IDBObjectStore.prototype.add",
+    "IDBObjectStore.prototype.put",
+    "MessagePort.prototype.postMessage",
+    "Worker.prototype.postMessage",
+    "postMessage",
+]);
+
+/** The platform's properties that give a structured clone, by the interface declaring them. */
+export const STRUCTURED_CLONE_PROPERTIES: ReadonlySet<string> = new Set([
+    "History.state",
+    "IDBCursor.key",
+    "IDBCursor.primaryKey",
+    "IDBCursorWithValue.value",
+    "IDBRequest.result",
+    "MessageEvent.data",
+]);
+
 /** What a library container's method does to the container, and to what it is given. */
 export interface ContainerMethodFacts {
     /** Whether it leaves the elements as they are, adds what it is given, takes some away or moves them. */

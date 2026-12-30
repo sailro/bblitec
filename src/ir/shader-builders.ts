@@ -406,6 +406,7 @@ let valueOnly = false;
  * map using `evalArg`. Returns `undefined` when `fn` has a rest parameter.
  */
 export function bindCallArguments(
+    checker: ts.TypeChecker,
     fn: IrFunction,
     args: readonly {
         readonly value: IrExpression;
@@ -428,7 +429,9 @@ export function bindCallArguments(
         val: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     ): void => {
         const part =
-            val === UNKNOWN_AT_GENERATION ? val : declaredPart(local, val);
+            val === UNKNOWN_AT_GENERATION
+                ? val
+                : declaredPart(local, val, checker);
         if (part !== UNKNOWN_AT_GENERATION) bound.set(local, part);
     };
     for (let i = 0; i < fn.parameters.length; i++) {
@@ -604,11 +607,16 @@ function withClosedLiteral<T extends GenerationValue>(
             return UNKNOWN_AT_GENERATION;
         // An argument generation knows in part is read through its literal.
         const literals = new Map<IrLocal, IrExpression>();
-        const bound = bindCallArguments(fn, read.arguments, (expr, param) => {
-            const value = closedArgValue(expr, checker);
-            if (value === UNKNOWN_AT_GENERATION) literals.set(param, expr);
-            return value;
-        });
+        const bound = bindCallArguments(
+            checker,
+            fn,
+            read.arguments,
+            (expr, param) => {
+                const value = closedArgValue(expr, checker);
+                if (value === UNKNOWN_AT_GENERATION) literals.set(param, expr);
+                return value;
+            },
+        );
         if (!bound) return UNKNOWN_AT_GENERATION;
         return withPathValues(
             bound,
@@ -1028,8 +1036,11 @@ export function closedGenerationValue(
             read.arguments.every((a) => !hasEffects(a.value, false))
         ) {
             const returned = localFn.body.statements[0].value;
-            const bound = bindCallArguments(localFn, read.arguments, (expr) =>
-                closedGenerationValue(expr, checker),
+            const bound = bindCallArguments(
+                checker,
+                localFn,
+                read.arguments,
+                (expr) => closedGenerationValue(expr, checker),
             );
             const res = bound
                 ? withPathValues(bound, () =>
@@ -1471,6 +1482,7 @@ function returnedPropertyExpression(
             return undefined;
         const exprSubs = new Map<IrLocal, IrExpression>();
         const boundVals = bindCallArguments(
+            checker,
             fn,
             read.arguments,
             (expr) => closedArgValue(expr, checker),

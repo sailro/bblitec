@@ -105,6 +105,7 @@ import {
     foldLibraryCall,
     foldTemplate,
     foldUnary,
+    madeAs,
     madeBy,
     generationTruthy,
     isGenerationScalar,
@@ -117,6 +118,7 @@ import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import { isSceneNodeHandle } from "./engine-dispatch.js";
 import {
     isArrayOrTupleType,
+    closedPropertyNames,
     admitsUndefined,
     holdsOnly,
     presentMembers,
@@ -1284,11 +1286,11 @@ export function withPathValues<T>(
  */
 let readOnlyLiterals = new WeakSet<IrLocal>();
 /**
- * The read-only literals (`readOnlyLiterals`) only engine operations read,
- * as operands: no read hands a nested object of them out, so generation
- * knows the whole literal, nested records included.
+ * The read-only literals (`readOnlyLiterals`) an engine operation or object is
+ * given, or a local that takes them gives one: what the engine keeps or
+ * writes of them, the stores of the program tell (`LiteralAliases`).
  */
-let wholeLiterals = new WeakSet<IrLocal>();
+let givenLiterals = new WeakSet<IrLocal>();
 /**
  * The locals whose literal the program changes in place: a store, update
  * or delete through it, or a call of an array method that changes its
@@ -1306,86 +1308,71 @@ let literalWrites: () => LiteralAliases = () => {
  * generation does: `value`, the whole of it or what the names of `path` read
  * of it. A primitive, a decoded document (which no run reads, so none
  * changes), a literal of primitives, or of records of them, no read of the
- * local changes (`readOnlyLiterals`, `wholeLiterals`), or one no store of the
- * program can reach (`LiteralAliases`), or may, for all that is known
- * (`changesDirectly`).
+ * local changes (`readOnlyLiterals`) and the engine is not given, or one no store of the
+ * program can reach (`LiteralAliases`).
  */
 export function readsAsDeclared(
     local: IrLocal,
     value: GenerationValue,
     ...path: readonly string[]
 ): boolean {
-    return !(changesDeclared(local, value, path) ?? changesDirectly(local));
+    return !changesDeclared(local, value, path);
 }
 
 /**
  * What the run still reads of `value`, which a local holds from its start:
  * all of it (`readsAsDeclared`), or the members of a record that no store
- * changes, as a partial record.
+ * changes, as a partial record. A property its type names that a record
+ * known whole lacks is one of them: it reads undefined.
  */
 export function declaredPart(
     local: IrLocal,
     value: GenerationValue,
-    ...path: readonly string[]
+    checker: ts.TypeChecker,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (readsAsDeclared(local, value, ...path)) return value;
-    if (!isGenerationRecord(value)) return UNKNOWN_AT_GENERATION;
-    const part: Record<string, GenerationValue> = {};
-    for (const [name, member] of Object.entries(value)) {
-        // Another object may be there: not even its presence is known.
-        if (!readsAsDeclared(local, undefined, ...path, name)) continue;
-        const kept = declaredPart(local, member, ...path, name);
-        if (kept !== UNKNOWN_AT_GENERATION) part[name] = kept;
-    }
-    return markPartialRecord(part);
+    const partAt = (
+        held: GenerationValue,
+        type: ts.Type | undefined,
+        path: readonly string[],
+    ): GenerationValue | typeof UNKNOWN_AT_GENERATION => {
+        if (!changesDeclared(local, held, path, value)) return held;
+        if (!isGenerationRecord(held)) return UNKNOWN_AT_GENERATION;
+        const lacks = isPartialRecord(held)
+            ? []
+            : ((type && closedPropertyNames(checker, type)) ?? []).filter(
+                  (name) => !Object.hasOwn(held, name),
+              );
+        const part: Record<string, GenerationValue> = {};
+        for (const name of [...Object.keys(held), ...lacks]) {
+            // Another object may be there: not even its presence is known.
+            if (changesDeclared(local, undefined, [...path, name], value))
+                continue;
+            const property =
+                type && checker.getNonNullableType(type).getProperty(name);
+            const kept = partAt(
+                held[name],
+                property && checker.getTypeOfSymbol(property),
+                [...path, name],
+            );
+            if (kept !== UNKNOWN_AT_GENERATION) part[name] = kept;
+        }
+        return markPartialRecord(madeAs(held, part));
+    };
+    return partAt(value, local.type, []);
 }
 
-/** The locals taken to keep their literal because finding every store that reaches it takes too long. */
-const assumedLiterals = new Set<IrLocal>();
-
-/** The literals the program compiled since the last call is assumed to keep, by the local each is held in. */
-export function takeAssumedLiterals(): readonly IrLocal[] {
-    const taken = [...assumedLiterals];
-    assumedLiterals.clear();
-    return taken;
-}
-
-/** The questions of the aliases (`LiteralAliases`) each local was given up for: a later record of the same program gives them up too. */
-const givenUpQuestions = new WeakMap<IrLocal, Set<string>>();
-
-/** What the aliases answer for a local, `question` naming what is asked; undefined where finding it takes, or took, too long. */
-function askAliases(
-    local: IrLocal,
-    question: string,
-    ask: (aliases: LiteralAliases) => boolean | undefined,
-): boolean | undefined {
-    const givenUp = givenUpQuestions.get(local) ?? new Set();
-    if (givenUp.has(question)) return undefined;
-    const answer = ask(literalWrites());
-    if (answer === undefined)
-        givenUpQuestions.set(local, givenUp.add(question));
-    return answer;
-}
-
-/** Whether the program changes a local's literal through a read of the local itself, all there is to go by where the stores that reach it take too long to find. */
-function changesDirectly(local: IrLocal): boolean {
-    if (changedLiterals.has(local)) return true;
-    assumedLiterals.add(local);
-    return false;
-}
-
-/** Whether the run may change what `readsAsDeclared` reads; undefined where finding it takes too long. */
+/** Whether the run may change what `readsAsDeclared` reads, of `whole` where generation knows the literal. */
 function changesDeclared(
     local: IrLocal,
     value: GenerationValue,
     path: readonly string[],
-): boolean | undefined {
+    whole = path.length === 0 ? value : undefined,
+): boolean {
     const nested = typeof value === "object" && value !== null;
     if (path.length === 0 && !nested) return false;
     if (nested && documentObjects.has(value)) return false;
-    if (wholeLiterals.has(local)) return false;
     if (
-        readOnlyLiterals.has(local) &&
+        isOnlyRead(local) &&
         (path.length === 0
             ? holdsFields(value) ||
               (isGenerationList(value) &&
@@ -1394,11 +1381,7 @@ function changesDeclared(
             : path.length === 1 && !nested)
     )
         return false;
-    return askAliases(
-        local,
-        `${nested ? "all" : "one"} ${path.join(".")}`,
-        (aliases) => aliases.changes(local, value, path),
-    );
+    return literalWrites().changes(local, value, path, whole);
 }
 
 /** Whether a value generation knows is a primitive, or an array or a record of primitives. */
@@ -1429,14 +1412,7 @@ function writesElements(local: IrLocal): boolean {
 
 /** Whether the array literal a local holds from its start keeps its elements: `readsAsDeclared` of a list whose elements only the run knows. */
 export function keepsDeclaredElements(local: IrLocal): boolean {
-    return (
-        wholeLiterals.has(local) ||
-        readOnlyLiterals.has(local) ||
-        !(
-            askAliases(local, "own", (aliases) => aliases.changesOwn(local)) ??
-            changesDirectly(local)
-        )
-    );
+    return isOnlyRead(local) || !literalWrites().changesOwn(local);
 }
 
 /**
@@ -1459,28 +1435,49 @@ const declaredLocals = new WeakMap<ts.Node, IrLocal>();
  * Whether a store of the program may change the array or record the constant
  * `name` declares holds from its start: one `readsAsDeclared` answers for
  * where generation knows the whole, else one a store reaches at any depth
- * (`LiteralAliases`).
+ * (`LiteralAliases.changesAny`).
  */
-export function constantWritten(name: ts.Node): boolean {
+export function constantWritten(name: ts.Node): boolean | "not finite" {
     const local = declaredLocals.get(name);
     const initializer = local && localInitializer(local);
-    if (
-        !local ||
-        !initializer ||
-        wholeLiterals.has(local) ||
-        privateLiterals.has(local)
-    )
-        return false;
+    if (!local || !initializer || privateLiterals.has(local)) return false;
     const value = generationValue(initializer);
     return value === UNKNOWN_AT_GENERATION
-        ? (askAliases(local, "any", (aliases) => aliases.changesAny(local)) ??
-              changesDirectly(local))
+        ? literalWrites().changesAny(local)
         : !readsAsDeclared(local, value);
 }
 
-/** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
+/** Whether no read changes the array or object a local holds and the engine is not given it. */
+const isOnlyRead = (local: IrLocal): boolean =>
+    readOnlyLiterals.has(local) && !givenLiterals.has(local);
+
+/** Whether no read changes the array or object a local holds (`readOnlyLiterals`), nor what the engine does with it. */
 export function isReadOnlyLiteral(local: IrLocal): boolean {
-    return readOnlyLiterals.has(local);
+    if (!readOnlyLiterals.has(local)) return false;
+    if (!givenLiterals.has(local)) return true;
+    const declared = literalBound(local) ?? recordInitializer(local);
+    const shape = declared && literalShape(declared);
+    return typeof shape === "object"
+        ? !literalWrites().changes(local, shape, [])
+        : !literalWrites().changesOwn(local);
+}
+
+/** The arrays and records a literal writes, at any depth, 0 for each other value. */
+function literalShape(expression: IrExpression | undefined): object | 0 {
+    if (!expression) return 0;
+    const literal = unview(expression);
+    const frozen = frozenArgument(literal);
+    if (frozen) return literalShape(frozen);
+    if (literal.kind === "array")
+        return literal.elements.map(({ value }) => literalShape(value));
+    if (literal.kind === "object")
+        return Object.fromEntries(
+            literal.layout.fields.map(({ name }, index) => [
+                name,
+                literalShape(literal.fields[index]),
+            ]),
+        );
+    return 0;
 }
 
 /** Whether the program mutates the array or object a local holds in place (`changedLiterals`). */
@@ -1502,7 +1499,7 @@ function readOnlyValue(
     try {
         const value = generationValue(source);
         return value === UNKNOWN_AT_GENERATION ||
-            changesDeclared(local, value, []) === false
+            !changesDeclared(local, value, [])
             ? value
             : UNKNOWN_AT_GENERATION;
     } finally {
@@ -1524,7 +1521,7 @@ export function literalOf(
     const frozen = frozenArgument(read);
     if (frozen) return literalOf(frozen);
     if (read.kind === "local") {
-        if (!readOnlyLiterals.has(read.local) || readingLocals.has(read.local))
+        if (!isReadOnlyLiteral(read.local) || readingLocals.has(read.local))
             return undefined;
         const source =
             literalBound(read.local) ?? recordInitializer(read.local);
@@ -2482,8 +2479,8 @@ function recordLocalInitializers(
     // (`privateLiterals`), and the member reads one of them goes through.
     const privateReads = new Map<IrLocal, number>();
     const throughReads = new Set<IrExpression>();
-    // The reads that are an engine operation's operand (`wholeLiterals`).
-    const operandReads = new Map<IrLocal, number>();
+    // The locals an engine operation or object is given (`givenLiterals`).
+    const given = new Set<IrLocal>();
     // A store, an update or a delete through a property or an element of
     // a local, at any depth, changes its literal.
     const stores: LiteralStore[] = [];
@@ -2526,8 +2523,6 @@ function recordLocalInitializers(
     const count = <K>(counts: Map<K, number>, key: K) =>
         counts.set(key, (counts.get(key) ?? 0) + 1);
     const calls: (IrExpression & { kind: "call" })[] = [];
-    // A local stored whole to an engine object's property, by that name.
-    const engineStores: { local: IrLocal; name: string }[] = [];
     const unchanging = (value: IrExpression): void => {
         const read = unview(value);
         if (read.kind === "local") count(unchangingReads, read.local);
@@ -2720,7 +2715,7 @@ function recordLocalInitializers(
                             };
                             for (const local of operandLocals(argument.value)) {
                                 count(literalReads, local);
-                                count(operandReads, local);
+                                given.add(local);
                             }
                         }
                 } else if (taker) {
@@ -2741,11 +2736,10 @@ function recordLocalInitializers(
                     engineHandleKind(unview(expression.target.object).type)
                 ) {
                     const value = unview(expression.value);
-                    if (value.kind === "local")
-                        engineStores.push({
-                            local: value.local,
-                            name: expression.target.name,
-                        });
+                    if (value.kind === "local") {
+                        count(literalReads, value.local);
+                        given.add(value.local);
+                    }
                 }
                 // `list.push(...)`: an array method changing its receiver.
                 const callee =
@@ -2834,7 +2828,7 @@ function recordLocalInitializers(
         [...assigned].filter((local) => !assignedElsewhere.has(local)),
     );
     readOnlyLiterals = new WeakSet();
-    wholeLiterals = new WeakSet();
+    givenLiterals = new WeakSet();
     let aliases: LiteralAliases | undefined;
     literalWrites = () =>
         (aliases ??= literalAliases(program, checker, {
@@ -2903,14 +2897,6 @@ function recordLocalInitializers(
             ),
         ),
     });
-    // An engine object takes a stored value as an operation's operand
-    // does, where the program never reads that property back, so no read
-    // hands the stored literal out or writes through it.
-    for (const { local, name } of engineStores)
-        if (!fieldReads.has(name)) {
-            count(literalReads, local);
-            count(operandReads, local);
-        }
     // `Object.assign` copies its sources' fields, leaving them as they
     // are: an object literal of primitives, of which the target aliases
     // nothing, is read so.
@@ -3025,11 +3011,22 @@ function recordLocalInitializers(
                 reads.get(local) === privateReads.get(local),
         ),
     );
-    wholeLiterals = new WeakSet(
-        [...candidates].filter(
-            (local) => (reads.get(local) ?? 0) === operandReads.get(local),
-        ),
-    );
+    // One gives what the locals that take it or its elements do.
+    for (let grown = true; grown;) {
+        grown = false;
+        for (const local of candidates)
+            if (
+                !given.has(local) &&
+                [
+                    ...(literalTakers.get(local) ?? []),
+                    ...(foundElements.get(local) ?? []),
+                ].some((taker) => given.has(taker))
+            ) {
+                given.add(local);
+                grown = true;
+            }
+    }
+    givenLiterals = new WeakSet(given);
 }
 
 /**

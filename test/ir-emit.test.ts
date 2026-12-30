@@ -7057,3 +7057,35 @@ console.log(read());`;
         );
     });
 });
+
+test("a constant many aliases away from the store that changes it prints what Node prints", (t) => {
+    const steps = 120;
+    const source = `
+interface Row { id: number; tint: number[]; next?: Row }
+interface Box { readonly row: Row; readonly at: number }
+const defs: Row = { id: 4, tint: [1, 2] };
+const kept: Row = { id: 5, tint: [3] };
+const boxes: Box[] = [];
+const byName = new Map<string, Box>();
+class Shelf { constructor(readonly boxes: readonly Box[]) {} last(): Box { return this.boxes[this.boxes.length - 1]!; } }
+function step0(box: Box): Box { return { ...box }; }
+${Array.from({ length: steps }, (_, at) => `function step${at + 1}(box: Box): Box { return { ...step${at}(box), at: ${at} }; }`).join("\n")}
+for (let at = 0; at < 50; at++) boxes.push({ row: { id: at, tint: [at], next: at % 2 ? kept : undefined }, at });
+boxes.push({ row: defs, at: 1 });
+for (const box of boxes) byName.set(String(box.row.id), step${steps}(box));
+const far = step${steps}(new Shelf([...byName.values()]).last());
+const show = (): string => JSON.stringify([defs, kept, far.at]);
+console.log(show());
+far.row.id += 1;
+console.log(show());
+const { tint } = far.row;
+[tint, kept.tint].forEach((each) => each.push(9));
+console.log(show(), defs.tint.length);
+const swap = <T extends object>(of: T): T => Object.assign(of, { id: 7 });
+console.log(swap(new Shelf(boxes).last().row) === defs, show());
+byName.get("49")!.row.next!.tint[0] = -1;
+console.log(show(), "x".repeat(defs.id));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "far-aliases.ts" });
+    return expectNodeOutput(t, "far-aliases", cpp, source);
+});

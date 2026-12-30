@@ -138,31 +138,39 @@ function project(
                 ? finalObjectField(literal, field)
                 : objectFields(literal) && literal);
         if (fn && !fn.generator && selected) {
-            const bound = bindCallArguments(fn, value.arguments, (expr) => {
-                const known = closedGenerationValue(expr, state.checker);
-                if (
-                    known !== UNKNOWN_AT_GENERATION ||
-                    !(unview(expr).kind === "property" || objectFields(expr))
-                )
-                    return known;
-                // An incomplete factory argument never enters the bindings.
-                // Its runtime fields cannot affect the selected return member.
-                const reads = new Map<IrExpression, Set<string>>();
-                const projected = toGenerationValue(
-                    project(
-                        state,
-                        expr,
-                        undefined,
-                        depth + 1,
-                        "argument",
-                        reads,
-                    ),
-                );
-                if (projected !== UNKNOWN_AT_GENERATION)
-                    for (const [source, names] of reads)
-                        guard(inputs, source, names);
-                return projected;
-            });
+            const bound = bindCallArguments(
+                state.checker,
+                fn,
+                value.arguments,
+                (expr) => {
+                    const known = closedGenerationValue(expr, state.checker);
+                    if (
+                        known !== UNKNOWN_AT_GENERATION ||
+                        !(
+                            unview(expr).kind === "property" ||
+                            objectFields(expr)
+                        )
+                    )
+                        return known;
+                    // An incomplete factory argument never enters the bindings.
+                    // Its runtime fields cannot affect the selected return member.
+                    const reads = new Map<IrExpression, Set<string>>();
+                    const projected = toGenerationValue(
+                        project(
+                            state,
+                            expr,
+                            undefined,
+                            depth + 1,
+                            "argument",
+                            reads,
+                        ),
+                    );
+                    if (projected !== UNKNOWN_AT_GENERATION)
+                        for (const [source, names] of reads)
+                            guard(inputs, source, names);
+                    return projected;
+                },
+            );
             if (bound) return withPathValues(bound, () => next(selected));
         }
         // A closed loader can supply constants to a shader builder. Keep the

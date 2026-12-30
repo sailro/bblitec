@@ -230,7 +230,7 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 - `npm run sweep`: about 20 minutes warm, hours cold. A new worktree starts cold. Interaction checks are separate
   (`scene check <id>`).
 - A change of `src/ir` or `src/lowering` also needs a whole generation of CottageCore, the largest application compiled
-  here, from its own checkout: exit code 0, no `undecided` row in the storage report, and any new `assumed` row explained.
+  here, from its own checkout: exit code 0, no `undecided` row in the storage report.
 
   ```powershell
   $env:NODE_OPTIONS = "--max-old-space-size=32768"; $env:BBLITE_STORAGE_REPORT = "artifacts/cottagecore-storage.txt"
