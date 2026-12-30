@@ -203,6 +203,7 @@ import { defaultCubeFaceExtension } from "../lowering/cube-face-extension.js";
 import { gpuSamplerDescriptorMembers } from "../lowering/gpu-schema.js";
 import {
     PBR_LAYER_SETTERS,
+    type PbrLayerSetterName,
     PBR_METALLIC_REFLECTANCE,
     PBR_SUBSURFACE,
     pbrLayerArguments,
@@ -1200,6 +1201,19 @@ function renderTargetReachRuntime(
 /** Sentinel returned by `reachRenderOperation` when an operation belongs to scene reach. */
 export const UNHANDLED_OPERATION = Symbol("unhandled-operation");
 
+/** A program's call of an engine operation, as the reach meets it. */
+interface ReachedCall {
+    readonly state: ReachState;
+    /** The operation's name, and its row. */
+    readonly name: string;
+    readonly reached: EngineOperation;
+    readonly call: IrExpression;
+    /** What the reach knows of each argument. */
+    readonly args: readonly (Reached | undefined)[];
+    /** Whether the call is reached out of run order. */
+    readonly atRunTime: boolean;
+}
+
 /**
  * Engine, surface, scene, camera, render-target, frame-graph, compute,
  * material, shader, light, shadow, texture, and environment operations.
@@ -1212,6 +1226,7 @@ export function reachRenderOperation(
     reached: EngineOperation,
     atRunTime: boolean,
 ): Reached | undefined | typeof UNHANDLED_OPERATION {
+    const site: ReachedCall = { state, name, call, args, reached, atRunTime };
     switch (name) {
         case "createSurface":
             return {
@@ -1225,191 +1240,40 @@ export function reachRenderOperation(
         case "createFrameGraphContext":
             return { kind: "frame-graph-context" };
         case "installPbrTracking":
-            if (args[0]?.kind !== "material")
-                return refuse(
-                    call.node,
-                    "installPbrTracking takes a material the engine reach knows.",
-                );
-            state.trackedMaterials.set(
-                args[0],
-                new Set(state.materialLayers.get(args[0])),
-            );
-            return undefined;
-        case "createEngine": {
-            let samples: 1 | 4 | undefined;
-            const options = argument(call, 1);
-            if (options) {
-                const reached = engineOptions(options, state.facts.realm);
-                for (const feature of enginePrecisionFeatures(
-                    reached.precision,
-                ))
-                    reachFeature(state, feature, call.node);
-                samples = reached.samples;
-                state.engineMsaaSamples = reached.samples;
-                state.engineCreation = reached.creation;
-            }
-            return {
-                kind: "engine",
-                ...(samples !== undefined ? { samples } : {}),
-            };
-        }
-        case "createSceneContext": {
-            const choice = sceneDefaultRenderTask(argument(call, 1));
-            // An additional surface's samples are its own, the engine's not.
-            const samples =
-                args[0]?.kind === "surface"
-                    ? "4u"
-                    : `${args[0]?.kind === "engine" ? (args[0].samples ?? 4) : 4}u`;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, choice ?? null, samples),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const creation = spellEngineOperation(reached, engine, [
-                            at(0).cpp,
-                        ]);
-                        if (choice !== undefined)
-                            return sceneContextCreationCpp(
-                                creation,
-                                { cpp: String(choice), known: choice },
-                                samples,
-                            );
-                        const field = at(1).field?.("defaultRenderTask");
-                        const runtimeChoice =
-                            field?.boolean?.() ??
-                            (() => {
-                                const boxedOptions = at(1).boxed?.();
-                                return boxedOptions
-                                    ? `[&](const bbl::ir::Value& bbl_opts) { if (bbl::ir::is_nullish(bbl_opts)) return true; bbl::ir::PropertyCache bbl_cache; const auto bbl_v = bbl::ir::get(bbl_opts, "defaultRenderTask", bbl_cache); const auto* bbl_b = bbl_v.get_if<bool>(); return !(bbl_b && !*bbl_b); }(${boxedOptions})`
-                                    : at(1).fail(
-                                          "createSceneContext's defaultRenderTask is not spelled.",
-                                      );
-                            })();
-                        return sceneContextCreationCpp(
-                            creation,
-                            { cpp: runtimeChoice },
-                            samples,
-                        );
-                    },
-                ),
-            );
-            return newScene(state, args[0]?.kind === "surface");
-        }
+            return reachInstallPbrTracking(site);
+        case "createEngine":
+            return reachCreateEngine(site);
+        case "createSceneContext":
+            return reachCreateSceneContext(site);
         // An overlay is a scene of its own, drawing over its base.
         case "createOverlayScene":
             return newScene(state);
         case "setFog":
             fogReachedScene(state, call, args[0]);
             return undefined;
-        // Its promise settles on an application realm's loop; the snapshot it holds is not represented.
-        // The snapshot the native timing state holds, which only an
-        // application realm's engine owns.
         case "getRenderTaskGpuTimings":
-            if (!state.facts.realm)
-                refuse(
-                    call.node,
-                    "getRenderTaskGpuTimings outside an application realm is not reached.",
-                );
-            return undefined;
-        case "setRenderTaskGpuTimingEnabled": {
-            if (!state.facts.realm)
-                refuse(
-                    call.node,
-                    "setRenderTaskGpuTimingEnabled outside an application realm is not reached.",
-                );
-            return undefined;
-        }
+            return reachGetRenderTaskGpuTimings(site);
+        case "setRenderTaskGpuTimingEnabled":
+            return reachSetRenderTaskGpuTimingEnabled(site);
         case "setGpuTimingEnabled":
         case "measureRenderTaskOverdrawCost":
             return undefined;
         case "createArcRotateCamera":
         case "createFreeCamera":
         case "createDefaultCamera":
-        case "createGeospatialCamera": {
-            const camera: Reached = { kind: "camera", factory: name };
-            if (name === "createArcRotateCamera")
-                state.cameraPrograms.set(
-                    camera,
-                    arcRotateProgram(call) ?? null,
-                );
-            return camera;
-        }
+        case "createGeospatialCamera":
+            return reachCreateCamera(site);
         case "setGeospatialOrientation":
         case "attachGeospatialControls":
-        case "flyGeospatialCameraToAsync": {
-            // The camera the reach follows, else one its type names.
-            const [camera] = args;
-            const typed = argument(call, 0)?.type;
-            if (
-                camera
-                    ? camera.kind !== "camera" ||
-                      camera.factory !== "createGeospatialCamera"
-                    : !typed || !isPinnedType(typed, ["GeospatialCamera"])
-            )
-                return refuse(
-                    call.node,
-                    `${name} requires a GeospatialCamera.`,
-                );
-            return undefined;
-        }
+        case "flyGeospatialCameraToAsync":
+            return reachGeospatialCamera(site);
         case "createSolidTexture2D":
             return { kind: "texture", storage: "file" };
         case "createTexture2DFromPixels":
-        case "createTexture3DFromPixels": {
-            const pixels = pixelsTexture(
-                state,
-                call,
-                name === "createTexture3DFromPixels",
-            );
-            return {
-                kind: "texture",
-                storage: "pixels",
-                ...(pixels ? { pixels } : {}),
-            };
-        }
-        // The material the task draws the mesh with, recorded on the
-        // mesh's profile as a draw.
-        case "addMeshToTask": {
-            const mesh = args[1];
-            const override = argument(call, 2);
-            if (!override) return undefined;
-            const material =
-                unview(override).kind === "object"
-                    ? objectField(override, "material")
-                    : undefined;
-            const drawn = material
-                ? state.walk.runtimeValue(material)
-                : undefined;
-            if (mesh?.kind === "mesh" && drawn?.kind === "material") {
-                recordMaterialDraw(
-                    { sceneManifest: state.sceneManifest },
-                    drawn.value,
-                    [mesh.sceneMeshIndex],
-                    mesh.sceneMeshIndex,
-                );
-                if (drawn.value.scenePbrMaterialIndex !== undefined)
-                    state.sceneManifest.recordScenePbrMaterialMesh(
-                        drawn.value.scenePbrMaterialIndex,
-                        mesh.sceneMeshIndex,
-                    );
-            } else if (state.facts.realm) {
-                state.sceneManifest.recordUnknownSceneMaterialAssignment(
-                    mesh?.kind === "mesh" ? mesh.sceneMeshIndex : undefined,
-                );
-            } else {
-                return refuse(
-                    override.node,
-                    "addMeshToTask's mesh and material override are not ones the engine reach knows.",
-                );
-            }
-            reachFeature(
-                state,
-                "frame-graph:task-material-override",
-                call.node,
-            );
-            return undefined;
-        }
+        case "createTexture3DFromPixels":
+            return reachCreateTextureFromPixels(site);
+        case "addMeshToTask":
+            return reachAddMeshToTask(site);
         // A no-color view: a Standard material's a slot of its own, a
         // scene-code PBR material's a copy of its record (or a runtime
         // view in a realm when the source is dynamic), a Shader material's
@@ -1426,229 +1290,22 @@ export function reachRenderOperation(
                 kind: "material",
                 value: {},
             };
-        case "createPbrNoColorMaterialView": {
-            const [source] = args;
-            if (
-                state.facts.realm &&
-                (source?.kind !== "material" ||
-                    source.value.scenePbrMaterialIndex === undefined)
-            )
-                return {
-                    kind: "material",
-                    value: {},
-                };
-            return {
-                kind: "material",
-                value: {
-                    scenePbrMaterialIndex:
-                        state.sceneManifest.recordScenePbrNoColorView(
-                            scenePbrMaterialOf(state, name, call, args),
-                        ),
-                },
-            };
-        }
-        // A stamp on a created PBR material's composition row (the pin's
-        // skybox, gamma albedo and soft-transparent-shadow setters).
+        case "createPbrNoColorMaterialView":
+            return reachCreatePbrNoColorMaterialView(site);
         case "setPbrSkybox":
         case "setPbrGammaAlbedo":
-        case "setPbrSoftTransparentShadow": {
-            const index = scenePbrMaterialOf(state, name, call, args);
-            if (name === "setPbrSkybox")
-                state.sceneManifest.recordScenePbrSkybox(index);
-            else if (name === "setPbrGammaAlbedo")
-                state.sceneManifest.recordScenePbrGammaAlbedo(index);
-            else state.sceneManifest.recordScenePbrSoftTransparentShadow(index);
-            return undefined;
-        }
-        case "setStandardSoftTransparentShadow": {
-            const order =
-                "setStandardSoftTransparentShadow must run before scene registration.";
-            if (
-                (atRunTime && !runsInPlace(state, call)) ||
-                state.registered ||
-                state.started
-            )
-                return refuse(call.node, order);
-            noteComposedOption(state, args[0], call, order);
-            return undefined;
-        }
-        case "setNodeSoftTransparentShadow": {
-            const order =
-                "setNodeSoftTransparentShadow must run before scene registration.";
-            if (
-                (atRunTime && !runsInPlace(state, call)) ||
-                state.registered ||
-                state.started
-            )
-                return refuse(call.node, order);
-            noteComposedOption(state, args[0], call, order);
-            const index =
-                args[0]?.kind === "material"
-                    ? args[0].value.nodeMaterialIndex
-                    : undefined;
-            if (index === undefined)
-                return refuse(
-                    call.node,
-                    "setNodeSoftTransparentShadow takes a node material built by parseNodeMaterialFromSnippet.",
-                );
-            state.sceneManifest.recordNodeMaterialSoftTransparentShadow(index);
-            return undefined;
-        }
+        case "setPbrSoftTransparentShadow":
+            return reachPbrMaterialStamp(site);
+        case "setStandardSoftTransparentShadow":
+            return reachSetStandardSoftTransparentShadow(site);
+        case "setNodeSoftTransparentShadow":
+            return reachSetNodeSoftTransparentShadow(site);
         case "createRenderTarget":
-        case "createMipMappedRenderTarget": {
-            const mipmapped = name === "createMipMappedRenderTarget";
-            const options = argument(call, 0);
-            if (!options)
-                return refuse(call.node, `${name} takes its descriptor.`);
-            // An extent the run computes (`{ width: canvas.width * k }`):
-            // the whole call, its size's lanes read at run time.
-            const descriptor = renderTargetDescriptor(
-                state,
-                options,
-                renderTargetReachRuntime(state.facts.realm, true),
-                mipmapped,
-            );
-            if (!descriptor.runTimeDynamic)
-                state.prepared.set(options, descriptor.cpp);
-            else
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(
-                            name,
-                            descriptor.cpp,
-                            descriptor.signature.hasColor,
-                            descriptor.signature.depthFormat ?? null,
-                            descriptor.signature.samples,
-                        ),
-                        (engine, operands) => {
-                            const bag = spelledOperand(call, name, operands)(0);
-                            const runTime = renderTargetDescriptor(
-                                state,
-                                options,
-                                renderTargetRuntimeSpellings(
-                                    bag,
-                                    options.node,
-                                    true,
-                                ),
-                                mipmapped,
-                            );
-                            return spellEngineOperation(
-                                ENGINE_OPERATIONS.createRenderTarget,
-                                engine,
-                                [runTime.cpp],
-                            );
-                        },
-                    ),
-                );
-            return {
-                kind: "render-target",
-                signature: descriptor.signature,
-            };
-        }
+        case "createMipMappedRenderTarget":
+            return reachCreateRenderTarget(site);
         case "createRenderTargetTexture":
-        case "createSurfaceRenderTargetTexture": {
-            const options = argument(call, 1);
-            if (!options)
-                return refuse(call.node, `${name} takes its descriptor.`);
-            const surfaceSized = name === "createSurfaceRenderTargetTexture";
-            const descriptor = renderTargetDescriptor(
-                state,
-                options,
-                renderTargetReachRuntime(state.facts.realm, !surfaceSized),
-            );
-            if (descriptor.surfaceSized !== surfaceSized)
-                refuse(
-                    call.node,
-                    renderTargetTextureDimensionsRefusal(name, surfaceSized),
-                );
-            // The depth provider: `withSampledDepthTexture`, a conditional choosing it, or none.
-            const provider = argument(call, 2);
-            const providerValue = provider && generationValue(provider);
-            const providerExpr = provider && unview(provider);
-            const conditionalSampled =
-                providerExpr?.kind === "conditional" &&
-                ((engineConstantName(providerExpr.then) ===
-                    "withSampledDepthTexture" &&
-                    (generationValue(providerExpr.otherwise) === undefined ||
-                        generationValue(providerExpr.otherwise) === null)) ||
-                    (engineConstantName(providerExpr.otherwise) ===
-                        "withSampledDepthTexture" &&
-                        (generationValue(providerExpr.then) === undefined ||
-                            generationValue(providerExpr.then) === null)));
-            const sampled =
-                provider !== undefined &&
-                (engineConstantName(provider) === "withSampledDepthTexture" ||
-                    conditionalSampled);
-            if (
-                provider &&
-                !sampled &&
-                providerValue !== null &&
-                providerValue !== undefined
-            )
-                refuse(provider.node, RENDER_TARGET_DEPTH_SAMPLING.provider);
-            if (
-                sampled &&
-                !conditionalSampled &&
-                (!descriptor.signature.depthFormat ||
-                    descriptor.signature.samples !== 1)
-            )
-                refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.singleSample);
-            if (!descriptor.signature.hasColor && !sampled)
-                refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.colorless);
-            if (!descriptor.runTimeDynamic && !conditionalSampled)
-                state.prepared.set(
-                    options,
-                    sampled
-                        ? RENDER_TARGET_DEPTH_SAMPLING.cpp(descriptor.cpp)
-                        : descriptor.cpp,
-                );
-            else
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(
-                            name,
-                            descriptor.cpp,
-                            descriptor.signature.hasColor,
-                            descriptor.signature.depthFormat ?? null,
-                            descriptor.signature.samples,
-                            sampled,
-                            conditionalSampled,
-                        ),
-                        (engine, operands) => {
-                            const at = spelledOperand(call, name, operands);
-                            const bag = at(1);
-                            const runTime = renderTargetDescriptor(
-                                state,
-                                options,
-                                renderTargetRuntimeSpellings(
-                                    bag,
-                                    options.node,
-                                    !surfaceSized,
-                                ),
-                            );
-                            const optsCpp = sampled
-                                ? RENDER_TARGET_DEPTH_SAMPLING.cpp(
-                                      runTime.cpp,
-                                      conditionalSampled,
-                                  )
-                                : runTime.cpp;
-                            const targetOp = surfaceSized
-                                ? ENGINE_OPERATIONS.createSurfaceRenderTargetTexture
-                                : ENGINE_OPERATIONS.createRenderTargetTexture;
-                            return spellEngineOperation(targetOp, engine, [
-                                at(0).cpp,
-                                optsCpp,
-                            ]);
-                        },
-                    ),
-                );
-            return {
-                kind: "render-target-texture",
-                signature: descriptor.signature,
-            };
-        }
+        case "createSurfaceRenderTargetTexture":
+            return reachCreateRenderTargetTexture(site);
         case "setShaderUniform":
         case "setShaderFloat":
         case "setShaderVector3":
@@ -1658,976 +1315,40 @@ export function reachRenderOperation(
         case "setShaderTexture":
             textureSlotWrite(state, call, args[0]);
             return undefined;
-        // Its slot from the material's program (`shaderExternalTextureSlot`),
-        // bound before the engine starts; `null` unbinds it.
-        case "setShaderExternalTexture": {
-            const [material] = args;
-            const named = argument(call, 1);
-            const known = named && generationValue(named);
-            const variant =
-                material?.kind === "material"
-                    ? material.value.shaderVariant
-                    : undefined;
-            if (variant === undefined || typeof known !== "string")
-                return refuse(
-                    call.node,
-                    "setShaderExternalTexture takes a shader material the engine reach knows and a name generation knows.",
-                );
-            if (state.started)
-                return refuse(call.node, EXTERNAL_TEXTURE.lateBinding);
-            const slot = shaderExternalTextureSlot(
-                state.sceneManifest,
-                variant,
-                known,
-                call.node,
-                (message) => refuse(call.node, message),
-            );
-            const texture = argument(call, 2);
-            const unbound =
-                texture !== undefined && generationValue(texture) === null;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, slot, unbound),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return EXTERNAL_TEXTURE.bindCpp(
-                            engine,
-                            at(0).cpp,
-                            slot,
-                            unbound ? EXTERNAL_TEXTURE.unbound : at(2).cpp,
-                        );
-                    },
-                ),
-            );
-            return undefined;
-        }
-        // Its program from the WGSL and entry point generation knows of
-        // each options literal it may be passed (`possibleObjectFields`),
-        // recorded by `COMPUTE_SHADER.program`;
-        // the artifact the run's WGSL selects among them, its other
-        // options read at run time.
-        case "createComputeShader": {
-            if (!state.facts.realm)
-                return refuse(call.node, COMPUTE_SHADER.realmRefusal);
-            const options = argument(call, 1);
-            const literals = options && possibleObjectFields(options);
-            if (!options || !literals)
-                return refuse(
-                    call.node,
-                    "createComputeShader's options are object literals here.",
-                );
-            // Each walk of the call adds the programs its path passes.
-            const site = state.computeShaderSites.get(call) ?? {
-                keys: [...literals[0]!.keys()],
-                programs: [],
-            };
-            state.computeShaderSites.set(call, site);
-            const { keys, programs } = site;
-            for (const fields of literals) {
-                if (
-                    fields.size !== keys.length ||
-                    keys.some((key) => !fields.has(key))
-                )
-                    return refuse(
-                        options.node,
-                        "createComputeShader's options name the same fields at every call here.",
-                    );
-                for (const key of keys)
-                    if (
-                        key !== "bindings" &&
-                        !COMPUTE_SHADER.stringMembers.has(key)
-                    )
-                        return refuse(
-                            options.node,
-                            COMPUTE_SHADER.unrepresented(key),
-                        );
-                const source = fields.get("computeSource");
-                const entry = fields.get("entryPoint");
-                const knownSource = source && generationValue(source);
-                const knownEntry = entry
-                    ? generationValue(entry)
-                    : COMPUTE_SHADER.defaultEntryPoint();
-                if (
-                    typeof knownSource !== "string" ||
-                    typeof knownEntry !== "string"
-                )
-                    return refuse(options.node, COMPUTE_SHADER.knownRefusal);
-                const program = COMPUTE_SHADER.program(knownSource, knownEntry);
-                COMPUTE_SHADER.record(state.sceneManifest, program);
-                if (!programs.some((each) => each.name === program.name))
-                    programs.push(program);
-            }
-            // The run's WGSL selects among the programs every path
-            // records. Their set is exactly what the call may be passed:
-            // every walk reaching the call adds the literals it proves
-            // (its path's, or every call site's, `possibleObjectFields`),
-            // and one proving none refuses above; so the last one is the
-            // selection's exhaustive else.
-            const artifact = (): string =>
-                `[&]() -> std::string { const std::string compute_entry = compute_options.entry_point.value_or(${stringLiteral(COMPUTE_SHADER.defaultEntryPoint())}); static_cast<void>(compute_entry); ${programs
-                    .slice(0, -1)
-                    .map(
-                        (program) =>
-                            `if (compute_options.source == ${stringLiteral(program.source)} && compute_entry == ${stringLiteral(program.entryPoint)}) return ${COMPUTE_SHADER.artifactCpp(program)}; `,
-                    )
-                    .join(
-                        "",
-                    )}return ${COMPUTE_SHADER.artifactCpp(programs.at(-1)!)}; }()`;
-            preparedOnce(
-                state,
-                call,
-                preparedCall(preparedKey(name, keys), (_engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const writes = keys.map((key) => {
-                        const value =
-                            at(1).field?.(key) ??
-                            at(1).fail(`its ${key} is not spelled.`);
-                        const member = COMPUTE_SHADER.stringMembers.get(key);
-                        return member
-                            ? `compute_options.${member} = ${spelledText(value, key)}; `
-                            : `compute_options.bindings = bbl::ir::engine_handles<bbl::ComputeBindingDeclPtr>(${value.boxed?.() ?? value.fail("its bindings are an array value here.")}, "a compute binding declaration"); `;
-                    });
-                    return `[&]() { bbl::ComputeShaderOptions compute_options; ${writes.join("")}auto compute_shader = ${COMPUTE_SHADER.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, "compute_options")}; compute_shader->artifact = ${artifact()}; return compute_shader; }()`;
-                }),
-            );
-            return undefined;
-        }
+        case "setShaderExternalTexture":
+            return reachSetShaderExternalTexture(site);
+        case "createComputeShader":
+            return reachCreateComputeShader(site);
         case "createComputeTask":
             if (!state.facts.realm)
                 return refuse(call.node, COMPUTE_TASK.realmRefusal);
             return undefined;
-        // A realm engine's buffer: its source each kind its possible
-        // values' types prove (a byte length, or a typed array of a
-        // class the pin takes), selected at run time among those alone;
-        // its options records of the pin's names whose types prove
-        // each one's form (`COMPUTE_STORAGE_BUFFER`), read at run time.
-        case "createStorageBuffer": {
-            if (!state.facts.realm)
-                return refuse(call.node, COMPUTE_STORAGE_BUFFER.realmRefusal);
-            const source = argument(call, 1);
-            // Each walk of the call adds the kinds its path passes.
-            const site = state.storageBufferSites.get(call) ?? {
-                kinds: new Set<StorageDataKind>(),
-                optionKeys: new Set<string>(),
-            };
-            state.storageBufferSites.set(call, site);
-            const { kinds, optionKeys } = site;
-            if (source)
-                storageDataKinds(
-                    source,
-                    kinds,
-                    "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array, Uint16Array or Uint8Array here.",
-                );
-            if (!source || kinds.size === 0)
-                return refuse(
-                    call.node,
-                    "createStorageBuffer takes its source.",
-                );
-            // Its options: none, a label, or records of options.
-            const options = argument(call, 2);
-            const label =
-                options !== undefined && holdsOnly(options.type, ["string"]);
-            const literals =
-                options && !label ? possibleObjectFields(options) : [];
-            if (!literals)
-                return refuse(
-                    call.node,
-                    "createStorageBuffer takes options records generation knows here.",
-                );
-            for (const fields of literals)
-                for (const [key, value] of closedFields(
-                    fields,
-                    COMPUTE_STORAGE_BUFFER.optionNames,
-                    (key, value) =>
-                        refuse(
-                            value.node,
-                            COMPUTE_STORAGE_BUFFER.optionRefusal(key),
-                        ),
-                )) {
-                    if (
-                        !holdsOnly(value.type, [
-                            key === "label" ? "string" : "boolean",
-                        ])
-                    )
-                        return refuse(
-                            value.node,
-                            `createStorageBuffer's ${key} is a ${key === "label" ? "string" : "boolean"} here.`,
-                        );
-                    optionKeys.add(key);
-                }
-            const sourceCpp = (source: string): string => {
-                const typed = [...kinds].filter(
-                    (kind): kind is TypedArrayElement => kind !== "number",
-                );
-                const arrayCpp = (value: string): string =>
-                    `bbl::storage_buffer_source(${typedArrayOfCpp(typed, value, "createStorageBuffer's source")})`;
-                const numberCpp = (value: string): string =>
-                    `bbl::storage_buffer_source(bbl::ir::to_number(${value}))`;
-                // The kinds the types prove alone: a number, else the typed arrays.
-                return typed.length === 0
-                    ? numberCpp(source)
-                    : kinds.has("number")
-                      ? readOften(
-                            source,
-                            "compute_source",
-                            (value) =>
-                                `${value}.is<double>() ? ${numberCpp(value)} : ${arrayCpp(value)}`,
-                            "const bbl::ir::Value&",
-                        )
-                      : arrayCpp(source);
-            };
-            const optionsCpp = (value: string): string =>
-                label
-                    ? `[&] { bbl::StorageBufferOptions compute_options; compute_options.label = bbl::ir::to_string(${value}); return compute_options; }()`
-                    : `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
-                          ...optionKeys,
-                      ]
-                          .map(
-                              (key) =>
-                                  `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); if (!compute_value.is<bbl::ir::Undefined>()) compute_options.${key} = ${key === "label" ? "bbl::ir::to_string(compute_value)" : "bbl::ir::truthy(compute_value)"}; } `,
-                          )
-                          .join("")}return compute_options; }(${value})`;
-            preparedOnce(
-                state,
-                call,
-                preparedCall(
-                    preparedKey(name, label, options !== undefined),
-                    (_engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const boxed = (index: number) =>
-                            at(index).boxed?.() ??
-                            at(index).fail("it is not held as a value here.");
-                        return COMPUTE_STORAGE_BUFFER.createCpp(
-                            `bbl::pal::owned_engine(${at(0).cpp})`,
-                            sourceCpp(boxed(1)),
-                            options
-                                ? optionsCpp(boxed(2))
-                                : "bbl::StorageBufferOptions{}",
-                        );
-                    },
-                ),
-            );
-            return undefined;
-        }
-        // The family of the material the reach knows, or checked on the native
-        // material record at run time: its operand still evaluated.
+        case "createStorageBuffer":
+            return reachCreateStorageBuffer(site);
         case "isPbrMaterial":
         case "isStandardMaterial":
         case "isShaderMaterial":
-        case "isNodeMaterial": {
-            const expected: MaterialFamily =
-                name === "isPbrMaterial"
-                    ? "pbr"
-                    : name === "isStandardMaterial"
-                      ? "standard"
-                      : name === "isShaderMaterial"
-                        ? "shader"
-                        : "node";
-            const material = args[0];
-            const knownFamily =
-                material?.kind === "material"
-                    ? knownMaterialFamily(material.value)
-                    : undefined;
-            if (knownFamily !== undefined) {
-                const matched = knownFamily === expected;
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(name, matched),
-                        (_engine, [operand]) =>
-                            `(static_cast<void>(${operand?.cpp ?? ""}), bbl::ir::Value(${matched}))`,
-                    ),
-                );
-                return undefined;
-            }
-            const predicate =
-                expected === "pbr"
-                    ? "!m.standard_material && !m.shader_material && !m.node_material"
-                    : expected === "standard"
-                      ? "m.standard_material"
-                      : expected === "shader"
-                        ? "m.shader_material"
-                        : "m.node_material";
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, "runtime"),
-                    (engine, [operand]) => {
-                        if (operand?.handle === "material") {
-                            return `[&](const bbl::MaterialHandle h) -> bbl::ir::Value { if (h.value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h.value]; return bbl::ir::Value(${predicate}); }(${operand.cpp})`;
-                        }
-                        const boxed =
-                            operand?.boxed?.() ??
-                            operand?.cpp ??
-                            "bbl::ir::Value()";
-                        return `[&](const bbl::ir::Value& v) -> bbl::ir::Value { const auto h = bbl::ir::engine_handle_if<bbl::MaterialHandle>(v); if (!h || h->value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h->value]; return bbl::ir::Value(${predicate}); }(${boxed})`;
-                    },
-                ),
-            );
-            return undefined;
-        }
-        // Its data a typed array of the kinds its type proves, each
-        // update at run time as that one.
-        case "updateStorageBuffer": {
-            const data = argument(call, 2);
-            const kinds = new Set<StorageDataKind>();
-            const refusal =
-                "updateStorageBuffer's data is a Float32Array, Uint32Array, Uint16Array or Uint8Array here.";
-            if (data) storageDataKinds(data, kinds, refusal);
-            const typed = [...kinds].filter(
-                (kind): kind is TypedArrayElement => kind !== "number",
-            );
-            if (!data || kinds.has("number") || typed.length === 0)
-                return refuse(data?.node ?? call.node, refusal);
-            preparedOnce(
-                state,
-                call,
-                preparedCall(
-                    preparedKey(name, typed, argument(call, 3) !== undefined),
-                    (_engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const offset = optionCpp(
-                            operands[3],
-                            "number",
-                            "0.0",
-                            "A storage buffer update's byte offset",
-                        );
-                        const boxed =
-                            at(2).boxed?.() ??
-                            at(2).fail("Storage data is held as a value here.");
-                        return `std::visit([&](const auto& storage_data) { ${storageBufferUpdateCpp(at(0).cpp, at(1).cpp, "storage_data", offset)}; }, ${typedArrayOfCpp(typed, boxed, "updateStorageBuffer's data")})`;
-                    },
-                ),
-            );
-            return undefined;
-        }
-        // Its resources records whose every field's type proves the
-        // resource it is (`computeBindingResource`), the same at every
-        // literal it may be passed; each read at run time as that one.
-        case "createComputeBindingSet": {
-            const resources = argument(call, 1);
-            const literals = resources && possibleObjectFields(resources);
-            if (!resources || !literals)
-                return refuse(
-                    call.node,
-                    "createComputeBindingSet's resources are object literals here.",
-                );
-            // Each walk of the call adds the literals its path passes; a
-            // binding some literal does not name is read where the run's
-            // record has it.
-            const site = state.bindingSetSites.get(call) ?? {
-                shapes: new Map<string, ComputeBindingResource[]>(),
-                partial: new Set<string>(),
-                literals: 0,
-            };
-            state.bindingSetSites.set(call, site);
-            const { shapes, partial } = site;
-            for (const fields of literals) {
-                for (const key of shapes.keys())
-                    if (!fields.has(key)) partial.add(key);
-                for (const key of fields.keys())
-                    if (site.literals > 0 && !shapes.has(key)) partial.add(key);
-                site.literals++;
-                for (const [key, value] of fields) {
-                    const shape = computeBindingResource(value);
-                    if (!shape)
-                        return refuse(
-                            value.node,
-                            COMPUTE_BINDING_SET.resourceRefusal(key),
-                        );
-                    // Several kinds a key may be at its calls are engine
-                    // objects the run's value selects among.
-                    const known = shapes.get(key) ?? [];
-                    if (
-                        !known.some(
-                            (each) =>
-                                JSON.stringify(each) === JSON.stringify(shape),
-                        )
-                    )
-                        known.push(shape);
-                    if (
-                        known.length > 1 &&
-                        known.some((each) => each.kind !== "handle")
-                    )
-                        return refuse(
-                            value.node,
-                            `createComputeBindingSet's ${key} is one buffer range, or engine objects, at every call here.`,
-                        );
-                    shapes.set(key, known);
-                }
-            }
-            preparedOnce(
-                state,
-                call,
-                preparedCall(preparedKey(name), (_engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const record =
-                        at(1).boxed?.() ??
-                        at(1).fail(
-                            "its resources are not held as a value here.",
-                        );
-                    const assignments = [...shapes].map(([key, shape]) => {
-                        const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourcesCpp(shape, "compute_value")}; } `;
-                        return partial.has(key)
-                            ? `if (bbl::ir::has_own(compute_record, ${stringLiteral(key)})) ${assign}`
-                            : assign;
-                    });
-                    return COMPUTE_BINDING_SET.createCpp(
-                        at(0).cpp,
-                        `[&](const bbl::ir::Value& compute_record) { bbl::ComputeBindingResources compute_resources; ${assignments.join("")}return compute_resources; }(${record})`,
-                    );
-                }),
-            );
-            return undefined;
-        }
-        // Its options records generation knows the names of (each
-        // literal it may be passed, `possibleObjectFields`), as retained
-        // options (`COMPUTE_TEXTURE_OPTIONS`):
-        // each field read at run time, an undefined one left absent; an
-        // access a string generation knows.
-        case "createComputeStorageTexture": {
-            if (!state.facts.realm)
-                return refuse(call.node, COMPUTE_STORAGE_TEXTURE.realmRefusal);
-            const options = argument(call, 1);
-            const literals = options && possibleObjectFields(options);
-            if (!options || !literals)
-                return refuse(
-                    call.node,
-                    "createComputeStorageTexture's options are object literals here.",
-                );
-            const table = COMPUTE_TEXTURE_OPTIONS;
-            // Each walk of the call adds the fields its path passes.
-            const site = state.storageTextureSites.get(call) ?? {
-                keys: new Set<string>(),
-                samplerKeys: new Set<string>(),
-            };
-            state.storageTextureSites.set(call, site);
-            const { keys, samplerKeys } = site;
-            for (const fields of literals) {
-                for (const key of table.required)
-                    if (!fields.has(key))
-                        return refuse(options.node, table.requiredRefusal(key));
-                for (const [key, value] of fields) {
-                    keys.add(key);
-                    if (key === "sampler") {
-                        const sampler = objectFields(value);
-                        if (!sampler)
-                            return refuse(
-                                value.node,
-                                "A compute texture's sampler is an object literal here.",
-                            );
-                        for (const [mode, setting] of sampler) {
-                            if (
-                                !table.samplerModes.has(mode) &&
-                                mode !== "maxAnisotropy"
-                            )
-                                return refuse(
-                                    value.node,
-                                    table.samplerRefusal(mode),
-                                );
-                            if (
-                                !holdsOnly(setting.type, [
-                                    mode === "maxAnisotropy"
-                                        ? "number"
-                                        : "string",
-                                ])
-                            )
-                                return refuse(
-                                    setting.node,
-                                    `A compute sampler's ${mode} is a ${mode === "maxAnisotropy" ? "number" : "string"} here.`,
-                                );
-                            samplerKeys.add(mode);
-                        }
-                    } else if (key === "access") {
-                        if (typeof generationValue(value) !== "string")
-                            return refuse(
-                                value.node,
-                                "A compute texture's access is a string generation knows here.",
-                            );
-                    } else {
-                        const form = table.numbers.has(key)
-                            ? "number"
-                            : table.flags.has(key)
-                              ? "boolean"
-                              : table.strings.has(key)
-                                ? "string"
-                                : undefined;
-                        if (!form)
-                            return refuse(
-                                options.node,
-                                table.optionRefusal(key),
-                            );
-                        if (!holdsOnly(value.type, [form]))
-                            return refuse(
-                                value.node,
-                                `A compute texture's ${key} is a ${form} here.`,
-                            );
-                    }
-                }
-            }
-            // A field of `source` read into `value` (named for its depth), its assignment where it is not undefined.
-            const read = (
-                source: string,
-                key: string,
-                assign: (value: string) => string,
-                value = "compute_value",
-            ) =>
-                `{ bbl::ir::PropertyCache ${value}_cache; const bbl::ir::Value ${value} = bbl::ir::get(${source}, ${stringLiteral(key)}, ${value}_cache); if (!${value}.is<bbl::ir::Undefined>()) { ${assign(value)} } } `;
-            const assignments = (): string[] =>
-                [...keys].map((key) => {
-                    const number = table.numbers.get(key);
-                    const flag = table.flags.get(key);
-                    const text = table.strings.get(key);
-                    const source = "compute_record";
-                    const options = "compute_options";
-                    if (number)
-                        return read(
-                            source,
-                            key,
-                            (value) =>
-                                `${options}.${number} = bbl::ir::to_number(${value});`,
-                        );
-                    if (flag)
-                        return read(
-                            source,
-                            key,
-                            (value) =>
-                                `${options}.${flag} = bbl::ir::truthy(${value});`,
-                        );
-                    if (text)
-                        return read(
-                            source,
-                            key,
-                            (value) =>
-                                `${options}.${text} = bbl::ir::to_string(${value});`,
-                        );
-                    if (key === "access")
-                        return read(
-                            source,
-                            key,
-                            (value) =>
-                                `${table.accessCpp(options, `bbl::ir::to_string(${value})`)} ${table.accessSuppliedCpp(options)}`,
-                        );
-                    return read(source, key, (sampler) =>
-                        [...samplerKeys]
-                            .map((mode) => {
-                                const member = table.samplerModes.get(mode);
-                                return read(
-                                    sampler,
-                                    mode,
-                                    (value) =>
-                                        member
-                                            ? table.samplerModeCpp(
-                                                  options,
-                                                  member,
-                                                  `bbl::ir::to_string(${value})`,
-                                              )
-                                            : table.anisotropyCpp(
-                                                  options,
-                                                  `bbl::ir::to_number(${value})`,
-                                              ),
-                                    "compute_sampler_value",
-                                );
-                            })
-                            .join(""),
-                    );
-                });
-            preparedOnce(
-                state,
-                call,
-                preparedCall(preparedKey(name), (_engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const source =
-                        at(1).boxed?.() ??
-                        at(1).fail("its options are a value here.");
-                    const spelled = `[&](const bbl::ir::Value& compute_record) { bbl::ComputeStorageTextureOptions compute_options; ${assignments().join("")}return compute_options; }(${source})`;
-                    return `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
-                }),
-            );
-            return undefined;
-        }
-        // Its fields' names and types generation knows, laid out by
-        // `computeUniformLayoutCpp`.
-        case "createComputeUniformLayout": {
-            const list = argument(call, 0);
-            const known = list && generationValue(list);
-            const fields =
-                known !== undefined &&
-                known !== UNKNOWN_AT_GENERATION &&
-                isGenerationList(known)
-                    ? known.map((field) =>
-                          isGenerationRecord(field) &&
-                          typeof field.name === "string" &&
-                          typeof field.type === "string"
-                              ? { name: field.name, type: field.type }
-                              : undefined,
-                      )
-                    : undefined;
-            if (!list || !fields || fields.some((field) => !field))
-                return refuse(call.node, COMPUTE_UNIFORM_FIELDS_REFUSAL);
-            state.prepared.set(
-                list,
-                computeUniformLayoutCpp(
-                    fields.filter((field) => field !== undefined),
-                ),
-            );
-            return undefined;
-        }
-        // Its target by the object's pinned type: a billboard system, a
-        // Sprite2D layer, or a material of the family the reach knows
-        // (`alphaToCoverageTarget`); the call spelled for it.
-        case "setAlphaToCoverage": {
-            const object = argument(call, 0);
-            const held = object && pinnedHandleKind(object.type);
-            const [material] = args;
-            let target: Parameters<typeof alphaToCoverageCpp>[0];
-            if (held === "billboard-system") {
-                target = "billboard";
-                reachFeature(state, "sprite:billboard", call.node);
-            } else if (held === "text-renderable") {
-                // A text renderable's pipeline is settled before the
-                // first attachment and the engine's start.
-                if (state.textAttached || state.started)
-                    refuse(
-                        call.node,
-                        "Text pipeline/order changes require definite initialization before text attachment; live pipeline rebinding and list rebuilding are not represented.",
-                    );
-                target = "text";
-                reachFeature(state, "text:data", call.node);
-            } else if (held === "sprite-layer") {
-                target = "sprite-layer";
-                reachFeature(state, "sprite:2d", call.node);
-            } else if (material?.kind === "material") {
-                target = alphaToCoverageTarget(material.value, (message) =>
-                    refuse(call.node, message),
-                );
-                const programs = shaderVariantsOf(material.value);
-                for (const program of programs ??
-                    [material.value.shaderVariant].filter(
-                        (each) => each !== undefined,
-                    ))
-                    state.sceneManifest.reachedShaderProgram(
-                        program,
-                        call.node,
-                    );
-                if (target === "shader")
-                    state.sceneManifest.coverShaderPrograms(programs);
-            } else {
-                // One of several materials: the membership is the record's
-                // flag whatever its family.
-                const members = object
-                    ? unionMembers(
-                          state.checker.getNonNullableType(object.type),
-                      )
-                    : [];
-                const shader = members.filter((member) =>
-                    isPinnedType(member, ["ShaderMaterial"]),
-                );
-                if (
-                    members.length === 0 ||
-                    !members.every(
-                        (member) =>
-                            shader.includes(member) ||
-                            isPinnedType(member, [
-                                "PbrMaterialProps",
-                                "StandardMaterialProps",
-                            ]),
-                    )
-                )
-                    return refuse(
-                        call.node,
-                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
-                    );
-                target = shader.length === members.length ? "shader" : "record";
-                if (shader.length > 0)
-                    state.sceneManifest.coverShaderPrograms(undefined);
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, target),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return alphaToCoverageCpp(
-                            target,
-                            engine,
-                            at(0).cpp,
-                            at(1).boolean?.() ??
-                                at(1).fail(
-                                    "the enabled flag is not a boolean here.",
-                                ),
-                        );
-                    },
-                    target === "billboard"
-                        ? { features: ["sprite:billboard"] }
-                        : target === "text"
-                          ? { features: ["text:data"] }
-                          : target === "sprite-layer"
-                            ? { features: ["sprite:2d"] }
-                            : undefined,
-                ),
-            );
-            return undefined;
-        }
-        // A PBR layer (`PBR_LAYER_SETTERS`) on the scene-code PBR
-        // material the reach knows: its options an object literal, its
-        // switches known, what generation knows of the values recorded,
-        // the rest spelled at run time; its texture bound first.
+        case "isNodeMaterial":
+            return reachMaterialKindTest(site);
+        case "updateStorageBuffer":
+            return reachUpdateStorageBuffer(site);
+        case "createComputeBindingSet":
+            return reachCreateComputeBindingSet(site);
+        case "createComputeStorageTexture":
+            return reachCreateComputeStorageTexture(site);
+        case "createComputeUniformLayout":
+            return reachCreateComputeUniformLayout(site);
+        case "setAlphaToCoverage":
+            return reachSetAlphaToCoverage(site);
         case "setPbrClearCoat":
         case "setPbrIridescence":
         case "setPbrSheen":
-        case "setPbrAnisotropy": {
-            const setter = PBR_LAYER_SETTERS[name];
-            if (args[0])
-                state.materialLayers.set(
-                    args[0],
-                    new Set([
-                        ...(state.materialLayers.get(args[0]) ?? []),
-                        name,
-                    ]),
-                );
-            const index = scenePbrMaterialOf(state, name, call, args);
-            const options = argument(call, 1);
-            const object = options && unview(options);
-            if (object?.kind !== "object")
-                return refuse(
-                    options?.node ?? call.node,
-                    `${name}'s options are an object literal here.`,
-                );
-            const names = pbrLayerOptionNames(setter);
-            const fields = new Map(
-                object.layout.fields.flatMap((field, at) => {
-                    const value = object.fields[at];
-                    if (!names.includes(field.name))
-                        refuse(object.node, pbrLayerOptionRefusal(setter));
-                    return value ? [[field.name, value] as const] : [];
-                }),
-            );
-            const switched = new Set(
-                (setter.switches ?? []).flatMap((each) => {
-                    const value = fields.get(each.name);
-                    const known = value ? generationValue(value) : false;
-                    if (typeof known !== "boolean")
-                        refuse(value?.node ?? object.node, each.refusal);
-                    return known ? [each.name] : [];
-                }),
-            );
-            const texture = setter.texture && fields.get(setter.texture.name);
-            const textureCpp =
-                texture &&
-                storedTexture(
-                    state,
-                    texture,
-                    "file",
-                    `${name}'s texture is a texture loaded from a file here.`,
-                );
-            const flag = fields.get("isEnabled");
-            const flagKnown = flag && generationValue(flag);
-            const enabled = (spelled: () => string | undefined): string =>
-                flag === undefined
-                    ? "false"
-                    : typeof flagKnown === "boolean"
-                      ? String(flagKnown)
-                      : (spelled() ??
-                        refuse(
-                            flag.node,
-                            `${name}'s isEnabled is not a boolean here.`,
-                        ));
-            const layer = (field: (name: string) => SpelledField | undefined) =>
-                pbrLayerArguments(
-                    setter,
-                    () => enabled(() => field("isEnabled")?.boolean?.()),
-                    (option) => {
-                        const value = fields.get(option);
-                        const spec = setter.options.find(
-                            (each) => each.name === option,
-                        );
-                        if (!value || !spec) return undefined;
-                        const fail = (kind: string): never =>
-                            refuse(
-                                value.node,
-                                `${name}'s ${option} is not ${kind} here.`,
-                            );
-                        const count = spec.lanes;
-                        const lanes = count && knownLanes(value, count);
-                        const number = generationValue(value);
-                        const known =
-                            lanes ??
-                            (!count && typeof number === "number"
-                                ? number
-                                : undefined);
-                        if (known === undefined && spec.staticRefusal)
-                            refuse(value.node, spec.staticRefusal);
-                        if (!count)
-                            return {
-                                known,
-                                cpp: () =>
-                                    typeof known === "number"
-                                        ? floatLiteral(known)
-                                        : `static_cast<float>(${
-                                              field(option)?.number?.() ??
-                                              fail("a number")
-                                          })`,
-                            };
-                        return {
-                            known,
-                            cpp: () =>
-                                `bbl::${count === 3 ? "Color3" : "Vec2"}{${(
-                                    lanes?.map(floatLiteral) ??
-                                    (
-                                        field(option)?.lanes?.(count) ??
-                                        fail(`${count} numbers`)
-                                    ).map(
-                                        (lane) => `static_cast<float>(${lane})`,
-                                    )
-                                ).join(", ")}}`,
-                        };
-                    },
-                );
-            const known = layer(() => undefined);
-            setter.record(state.sceneManifest, index, {
-                isEnabled: flagKnown === true,
-                number: known.number,
-                color: known.color,
-                vec2: known.vec2,
-                hasTexture: texture !== undefined,
-                switched: (each) => switched.has(each),
-            });
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        flag === undefined
-                            ? "absent"
-                            : typeof flagKnown === "boolean"
-                              ? flagKnown
-                              : "runtime",
-                        [...switched],
-                        texture !== undefined,
-                        setter.options.map((spec) => [
-                            spec.name,
-                            spec.lanes === 3
-                                ? (known.color(spec.name) ?? null)
-                                : spec.lanes === 2
-                                  ? (known.vec2(spec.name) ?? null)
-                                  : (known.number(spec.name) ?? null),
-                        ]),
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const options = (option: string) =>
-                            at(1).field?.(option);
-                        const set = spellEngineOperation(reached, engine, [
-                            at(0).cpp,
-                            layer(options).arguments,
-                        ]);
-                        if (!setter.texture || !texture || !textureCpp)
-                            return set;
-                        const bound = options(setter.texture.name);
-                        return `(${setter.texture.spell(
-                            engine,
-                            at(0).cpp,
-                            textureCpp(
-                                bound?.cpp ??
-                                    refuse(
-                                        texture.node,
-                                        `${name}'s texture has no spelling here.`,
-                                    ),
-                            ),
-                        )}, ${set})`;
-                    },
-                    texture ? { textureStorage: "file" } : undefined,
-                ),
-            );
-            return undefined;
-        }
-        // The emissive channels generation knows, on the scene-code PBR
-        // material the reach knows.
-        case "setPbrEmissive": {
-            const target = args[0];
-            if (
-                (target?.kind !== "material" ||
-                    target.value.scenePbrMaterialIndex === undefined) &&
-                (state.facts.realm || state.features.has("loader:gltf"))
-            ) {
-                reachFeature(state, "material:pbr", call.node);
-                return undefined;
-            }
-            const index = scenePbrMaterialOf(state, name, call, args);
-            const color = argument(call, 1);
-            state.sceneManifest.recordScenePbrEmissive(
-                color && knownColor3(color),
-                index,
-            );
-            return undefined;
-        }
-        // The shadow-only composition of the scene-code PBR material the
-        // reach knows, its options generation knows, in run order before
-        // registration; the call writes the material's record.
-        case "setShadowOnly": {
-            if (atRunTime || state.registered || state.started)
-                return refuse(call.node, SHADOW_ONLY.order);
-            noteComposedOption(state, args[0], call, SHADOW_ONLY.order);
-            const bag = argument(call, 1);
-            const fields = bag
-                ? (objectFields(bag) ??
-                  refuse(
-                      bag.node,
-                      "setShadowOnly's options are reached as an object literal only.",
-                  ))
-                : new Map<string, IrExpression>();
-            const number = (key: string): number => {
-                const field = fields.get(key);
-                const value = field && generationValue(field);
-                if (!field) return 1;
-                return typeof value === "number"
-                    ? value
-                    : refuse(
-                          field.node,
-                          `Shadow-only ${key} is a number generation knows.`,
-                      );
-            };
-            closedFields(fields, SHADOW_ONLY.options, (key, value) =>
-                refuse(
-                    value.node,
-                    `setShadowOnly's option '${key}' is not reached.`,
-                ),
-            );
-            const colorField = fields.get("color");
-            const shadowOnly = {
-                color: colorField
-                    ? (knownColor3(colorField) ??
-                      refuse(
-                          colorField.node,
-                          "Shadow-only color is a colour generation knows.",
-                      ))
-                    : ([0, 0, 0] as const),
-                opacity: number("opacity"),
-                falloff: number("falloff"),
-            };
-            state.sceneManifest.recordScenePbrShadowOnly(
-                scenePbrMaterialOf(state, name, call, args),
-                shadowOnly,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        shadowOnly.color,
-                        shadowOnly.opacity,
-                        shadowOnly.falloff,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return `[&](const auto& material) { ${SHADOW_ONLY.statements(engine, "material", shadowOnly)}; }(${at(0).cpp})`;
-                    },
-                ),
-            );
-            return undefined;
-        }
+        case "setPbrAnisotropy":
+            return reachPbrLobe(name, site);
+        case "setPbrEmissive":
+            return reachSetPbrEmissive(site);
+        case "setShadowOnly":
+            return reachSetShadowOnly(site);
         case "enablePbrLocalCubemap":
         case "createPbrLocalEnvironmentProbeSet":
         case "setPbrEnvironment":
@@ -2640,583 +1361,22 @@ export function reachRenderOperation(
         case "enablePbrLightmap":
             state.pbrLightmapEnabled = true;
             return undefined;
-        // A lightmap's composition input on the scene-code PBR material
-        // the reach knows, or on each loaded material a `scene.meshes`
-        // walk's name filter selects (`foldedLightmapMeshWalk`); its
-        // level the run's.
-        case "setPbrLightmap": {
-            if (!state.pbrLightmapEnabled)
-                return refuse(call.node, PBR_LIGHTMAP_REFUSALS.order);
-            const [material, texture] = args;
-            const textureArgument = argument(call, 1);
-            if (
-                !textureArgument ||
-                texture?.kind !== "texture" ||
-                texture.storage !== "file"
-            )
-                return refuse(
-                    textureArgument?.node ?? call.node,
-                    PBR_LIGHTMAP_REFUSALS.texture,
-                );
-            const facts = state.textureObjectFacts.get(texture);
-            if (facts?.invertY === undefined || facts.uAng === null)
-                return refuse(
-                    textureArgument.node,
-                    "A lightmap texture whose invertY or uAng generation does not know is not reached: both pick the extension's V-flip arm.",
-                );
-            const bag = argument(call, 2);
-            const fields = bag
-                ? (objectFields(bag) ??
-                  refuse(bag.node, PBR_LIGHTMAP_REFUSALS.options))
-                : new Map<string, IrExpression>();
-            closedFields(
-                fields,
-                ["level", "coordIndex", "useAsShadowmap", "gamma"],
-                (_key, value) =>
-                    refuse(value.node, PBR_LIGHTMAP_REFUSALS.options),
-            );
-            const known = <T>(
-                key: string,
-                fallback: T,
-                test: (value: unknown) => value is T,
-            ): T => {
-                const field = fields.get(key);
-                if (!field) return fallback;
-                const value = generationValue(field);
-                return test(value)
-                    ? value
-                    : refuse(
-                          field.node,
-                          `A lightmap's ${key} is a value generation knows.`,
-                      );
-            };
-            const coordIndex = known(
-                "coordIndex",
-                1,
-                (value): value is number => typeof value === "number",
-            );
-            if (coordIndex !== 0 && coordIndex !== 1)
-                return refuse(
-                    fields.get("coordIndex")?.node ?? call.node,
-                    PBR_LIGHTMAP_REFUSALS.coordIndex,
-                );
-            const isBoolean = (value: unknown): value is boolean =>
-                typeof value === "boolean";
-            const lightmap: ScenePbrLightmapManifest = {
-                coordIndex,
-                useAsShadowmap: known("useAsShadowmap", false, isBoolean),
-                gamma: known("gamma", false, isBoolean),
-                textureInvertY: facts.invertY,
-                textureUAng: facts.uAng ?? 0,
-            };
-            // The material's record takes a copy of the texture.
-            state.boundTextures.add(texture);
-            if (
-                material?.kind === "material" &&
-                material.value.scenePbrMaterialIndex !== undefined
-            )
-                state.sceneManifest.recordScenePbrLightmap(
-                    lightmap,
-                    scenePbrMaterialOf(state, name, call, args),
-                );
-            else if (ts.isCallExpression(call.node))
-                state.sceneManifest.recordAssetSceneLightmap(
-                    foldedLightmapMeshWalk(
-                        {
-                            checker: state.checker,
-                            resolveStaticExpression: unwrapExpression,
-                            fail: refuse,
-                            holdsScene: (identifier) =>
-                                holdsScene(state, identifier),
-                        },
-                        call.node,
-                    ),
-                    lightmap,
-                    call.node,
-                );
-            const spellTexture = storedTexture(
-                state,
-                textureArgument,
-                "file",
-                PBR_LIGHTMAP_REFUSALS.texture,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, "file"),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return spellEngineOperation(reached, engine, [
-                            at(0).cpp,
-                            spellTexture(at(1).cpp),
-                            `static_cast<float>(${optionCpp(at(2).field?.("level"), "number", "1.0", "A lightmap's level")})`,
-                        ]);
-                    },
-                    { textureStorage: "file" },
-                ),
-            );
-            return undefined;
-        }
-        // The unlit stamp, its tint a colour generation knows: on the
-        // scene-code PBR material the reach knows, or on a loaded
-        // material each mesh of a proven walk holds, its container's
-        // fact (`walkedPbrContainer`), where the call runs for every
-        // mesh (`runsForEveryRenderable`).
-        case "setPbrUnlit": {
-            const tint = argument(call, 1);
-            const color = tint && knownColor3(tint);
-            if (tint && !color)
-                return refuse(tint.node, PBR_UNLIT_TINT_REFUSAL);
-            const [material] = args;
-            const walked =
-                material?.kind === "material"
-                    ? material.value.assetWholeMeshList
-                    : undefined;
-            const container =
-                material?.kind === "material"
-                    ? walkedPbrContainer(material.value)
-                    : undefined;
-            if (container) {
-                if (
-                    !walked ||
-                    !ts.isCallExpression(call.node) ||
-                    !runsForEveryRenderable(call.node, walked)
-                )
-                    return refuse(
-                        call.node,
-                        "setPbrUnlit on a loaded material stamps its container: a call each mesh of a proven walk in run order takes, directly in the walk's body, is reached; another is not.",
-                    );
-                state.assetRegistry.recordAssetSceneUnlit(
-                    container,
-                    color,
-                    call.node,
-                );
-                return undefined;
-            }
-            state.sceneManifest.recordScenePbrUnlit(
-                scenePbrMaterialOf(state, name, call, args),
-            );
-            return undefined;
-        }
-        // The alpha-test stamp, read when the scene first builds the
-        // material: once in run order, ahead of registration.
-        case "setPbrAlphaCutoff": {
-            if (atRunTime || state.registered || state.started)
-                return refuse(call.node, PBR_ALPHA_CUTOFF_ORDER_REFUSAL);
-            const index = scenePbrMaterialOf(state, name, call, args);
-            const value = argument(call, 1);
-            const cutoff = value && generationValue(value);
-            if (!value || typeof cutoff !== "number")
-                return refuse(
-                    value?.node ?? call.node,
-                    "setPbrAlphaCutoff's cutoff is a number generation knows here.",
-                );
-            const composed =
-                state.sceneManifest.scenePbrMaterials[index]?.alphaCutOff ?? 0;
-            if (cutoff !== composed)
-                noteComposedOption(
-                    state,
-                    args[0],
-                    call,
-                    PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
-                );
-            recordPbrAlphaCutoff(
-                state.sceneManifest,
-                index,
-                cutoff,
-                (message, at) =>
-                    refuse(at === "cutoff" ? value.node : call.node, message),
-            );
-            return undefined;
-        }
-        // Its options object literals (`PBR_SUBSURFACE`), every value
-        // known at generation, the thickness texture a file one.
-        case "setPbrSubsurface": {
-            const index = scenePbrMaterialOf(state, name, call, args);
-            const fieldsOf = (
-                value: IrExpression,
-                names: readonly string[],
-                refusal: string,
-            ): ReadonlyMap<string, IrExpression> => {
-                const object = unview(value);
-                if (object.kind !== "object")
-                    return refuse(value.node, refusal);
-                return new Map(
-                    object.layout.fields.flatMap((field, at) => {
-                        const each = object.fields[at];
-                        if (!names.includes(field.name))
-                            refuse(object.node, refusal);
-                        return each ? [[field.name, each] as const] : [];
-                    }),
-                );
-            };
-            const options = argument(call, 1);
-            if (!options) return refuse(call.node, PBR_SUBSURFACE.refusal);
-            const top = fieldsOf(
-                options,
-                Object.keys(PBR_SUBSURFACE.groups),
-                PBR_SUBSURFACE.refusal,
-            );
-            const groups = new Map(
-                Object.entries(PBR_SUBSURFACE.groups).flatMap(
-                    ([group, { names, refusal }]) => {
-                        const value = top.get(group);
-                        return value
-                            ? [
-                                  [
-                                      group,
-                                      fieldsOf(value, names, refusal),
-                                  ] as const,
-                              ]
-                            : [];
-                    },
-                ),
-            );
-            if (!groups.has("translucency"))
-                return refuse(
-                    options.node,
-                    PBR_SUBSURFACE.translucencyRequired,
-                );
-            const property = (field: PbrSubsurfaceField) =>
-                groups.get(field.group)?.get(field.name);
-            const texture = groups.get("thickness")?.get("texture");
-            const resolve = {
-                number: (field: PbrSubsurfaceField) => {
-                    const option = property(field);
-                    if (!option) return undefined;
-                    const value = generationValue(option);
-                    return typeof value === "number" && Number.isFinite(value)
-                        ? { value, cpp: floatLiteral(value) }
-                        : refuse(
-                              option.node,
-                              staticMaterialValueRefusal(field.label),
-                          );
-                },
-                color: (field: PbrSubsurfaceField) => {
-                    const option = property(field);
-                    if (!option) return undefined;
-                    const value = knownColor3(option);
-                    return value && value.every((lane) => Number.isFinite(lane))
-                        ? {
-                              value,
-                              cpp: `bbl::Color3{${value.map(floatLiteral).join(", ")}}`,
-                          }
-                        : refuse(
-                              option.node,
-                              staticMaterialValueRefusal(field.label, true),
-                          );
-                },
-            };
-            // The values refuse first, then the thickness map.
-            const subsurface = pbrSubsurfaceCall(
-                resolve,
-                texture !== undefined,
-            );
-            const textureCpp =
-                texture &&
-                storedTexture(
-                    state,
-                    texture,
-                    "file",
-                    PBR_SUBSURFACE.textureRefusal,
-                );
-            state.sceneManifest.recordScenePbrSubsurface(
-                subsurface.manifest,
-                index,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, index, { ...subsurface.manifest }),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const thickness = at(1)
-                            .field?.("thickness")
-                            ?.field?.("texture");
-                        return subsurface.spell(
-                            engine,
-                            at(0).cpp,
-                            textureCpp &&
-                                textureCpp(
-                                    thickness?.cpp ??
-                                        refuse(
-                                            call.node,
-                                            `${name}'s thickness texture has no spelling here.`,
-                                        ),
-                                ),
-                        );
-                    },
-                    texture ? { textureStorage: "file" } : undefined,
-                ),
-            );
-            return undefined;
-        }
-        // Its options an object literal (`PBR_METALLIC_REFLECTANCE`): an
-        // option undefined on this path is not passed; each map a file
-        // texture, the switch a boolean generation knows, the colour
-        // known, or spelled at run time beside a map.
-        case "setPbrMetallicReflectance": {
-            const index = scenePbrMaterialOf(state, name, call, args);
-            const options = argument(call, 1);
-            const fields =
-                (options && objectFields(options)) ??
-                refuse(
-                    options?.node ?? call.node,
-                    PBR_METALLIC_REFLECTANCE.refusal,
-                );
-            for (const [option, value] of fields)
-                if (
-                    !(
-                        PBR_METALLIC_REFLECTANCE.options as readonly string[]
-                    ).includes(option)
-                )
-                    refuse(value.node, PBR_METALLIC_REFLECTANCE.refusal);
-            const passed = (option: string): IrExpression | undefined => {
-                const value = fields.get(option);
-                return value && generationValue(value) !== undefined
-                    ? value
-                    : undefined;
-            };
-            const map = (option: string) => {
-                const value = passed(option);
-                return (
-                    value &&
-                    storedTexture(
-                        state,
-                        value,
-                        "file",
-                        PBR_METALLIC_REFLECTANCE.textureRefusal,
-                    )
-                );
-            };
-            const texture = map("texture");
-            const reflectanceTexture = map("reflectanceTexture");
-            const useOnly = passed("useOnlyMetallicFromTexture");
-            const useOnlyKnown = useOnly && generationValue(useOnly);
-            if (useOnly && typeof useOnlyKnown !== "boolean")
-                refuse(useOnly.node, PBR_METALLIC_REFLECTANCE.useOnlyRefusal);
-            const colorValue = passed("color");
-            const colorObject = colorValue && unview(colorValue);
-            if (
-                colorValue &&
-                (colorObject?.kind !== "array" ||
-                    colorObject.elements.length !== 3 ||
-                    colorObject.elements.some((element) => element.spread))
-            )
-                refuse(colorValue.node, PBR_METALLIC_REFLECTANCE.colorRefusal);
-            const color = colorValue && knownColor3(colorValue);
-            const knownColor =
-                color && color.every((lane) => Number.isFinite(lane))
-                    ? color
-                    : undefined;
-            if (colorValue && !knownColor && !texture && !reflectanceTexture)
-                refuse(
-                    colorValue.node,
-                    PBR_METALLIC_REFLECTANCE.colorOnlyRefusal,
-                );
-            // One spelling for the call: a second path deciding another
-            // is not reached.
-            if (state.preparedCalls.has(call))
-                refuse(
-                    call.node,
-                    "setPbrMetallicReflectance reached on several paths is not reached yet.",
-                );
-            state.sceneManifest.recordScenePbrMetallicReflectance(
-                {
-                    hasColor: colorValue !== undefined,
-                    ...(knownColor ? { color: knownColor } : {}),
-                    hasMetallicTexture: texture !== undefined,
-                    hasReflectanceTexture: reflectanceTexture !== undefined,
-                    ...(useOnly
-                        ? {
-                              useOnlyMetallicFromTexture: useOnlyKnown === true,
-                          }
-                        : {}),
-                },
-                index,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        colorValue !== undefined,
-                        knownColor ?? null,
-                        texture !== undefined,
-                        reflectanceTexture !== undefined,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const field = (option: string) =>
-                            at(1).field?.(option) ??
-                            refuse(
-                                call.node,
-                                `${name}'s ${option} has no spelling here.`,
-                            );
-                        const textureCpp = (
-                            option: string,
-                            stored: ((cpp: string) => string) | undefined,
-                        ): string | undefined => {
-                            if (!stored) return undefined;
-                            const spelled = field(option);
-                            return stored(
-                                spelled.optionalHandle?.("texture") ??
-                                    spelled.cpp,
-                            );
-                        };
-                        const colorCpp = !colorValue
-                            ? undefined
-                            : knownColor
-                              ? `bbl::Color3{${knownColor.map(floatLiteral).join(", ")}}`
-                              : `bbl::Color3{${runtimeColor3Lanes(
-                                    field("color"),
-                                    () =>
-                                        refuse(
-                                            colorValue.node,
-                                            PBR_METALLIC_REFLECTANCE.colorRefusal,
-                                        ),
-                                ).join(", ")}}`;
-                        return PBR_METALLIC_REFLECTANCE.spell(
-                            engine,
-                            at(0).cpp,
-                            colorCpp,
-                            textureCpp("texture", texture),
-                            textureCpp(
-                                "reflectanceTexture",
-                                reflectanceTexture,
-                            ),
-                        );
-                    },
-                    texture || reflectanceTexture
-                        ? { textureStorage: "file" }
-                        : undefined,
-                ),
-            );
-            return undefined;
-        }
-        // The arrays the material holds, stored again first
-        // (`materialArrayRestores`).
+        case "setPbrLightmap":
+            return reachSetPbrLightmap(site);
+        case "setPbrUnlit":
+            return reachSetPbrUnlit(site);
+        case "setPbrAlphaCutoff":
+            return reachSetPbrAlphaCutoff(site);
+        case "setPbrSubsurface":
+            return reachSetPbrSubsurface(site);
+        case "setPbrMetallicReflectance":
+            return reachSetPbrMetallicReflectance(site);
         case "markMaterialUboDirty":
-            if (materialArraysMayChange(state))
-                state.uboRestores.set(
-                    call,
-                    state.walk.materialArrayRestores(call, args[0]),
-                );
-            return undefined;
-        // Before the engine's start, nothing (the start builds from the
-        // final records); its operands run no
-        // code, its options are booleans generation knows. After it,
-        // or where it may run after it, the material's rows rebuilt
-        // (`RUNTIME_REBUILD_MATERIAL`), its completion a promise or
-        // undefined.
-        case "rebuildMaterial": {
-            const options = argument(call, 2);
-            const known = options ? generationValue(options) : {};
-            if (
-                !isGenerationRecord(known) ||
-                Object.entries(known).some(
-                    ([name, value]) =>
-                        !(
-                            REBUILD_MATERIAL_OPTIONS as readonly string[]
-                        ).includes(name) || typeof value !== "boolean",
-                )
-            )
-                return refuse(
-                    options?.node ?? call.node,
-                    REBUILD_MATERIAL_OPTIONS_REFUSAL,
-                );
-            if ((atRunTime && !runsInPlace(state, call)) || state.started) {
-                if (known.rebuildFrameGraph === true)
-                    return refuse(
-                        call.node,
-                        RUNTIME_REBUILD_MATERIAL.frameGraphRefusal,
-                    );
-                if (
-                    state.sceneRegistrations.length === 0 &&
-                    !state.registered &&
-                    !state.facts.realm
-                )
-                    return refuse(
-                        call.node,
-                        RUNTIME_REBUILD_MATERIAL.unregisteredRefusal,
-                    );
-                reachFeature(
-                    state,
-                    RUNTIME_REBUILD_MATERIAL.feature,
-                    call.node,
-                );
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(
-                            name,
-                            "runtime",
-                            known.rebuildViews !== false,
-                        ),
-                        (engine, operands) => {
-                            const at = spelledOperand(
-                                call,
-                                "rebuildMaterial",
-                                operands,
-                            );
-                            const completion = RUNTIME_REBUILD_MATERIAL.cpp(
-                                engine,
-                                at(0).cpp,
-                                at(1).cpp,
-                                known.rebuildViews !== false,
-                            );
-                            return `[&]() -> bbl::ir::Value { auto completion = ${completion}; return completion.has_value() ? bbl::ir::promise_void(completion.value()) : bbl::ir::Value(); }()`;
-                        },
-                        { features: [RUNTIME_REBUILD_MATERIAL.feature] },
-                    ),
-                );
-                return undefined;
-            }
-            if (
-                call.kind !== "call" ||
-                call.arguments.some((each) =>
-                    hasEffects(each.value, state.accessorReads),
-                )
-            )
-                return refuse(
-                    call.node,
-                    "A rebuildMaterial before startEngine whose operands run code is not reached yet.",
-                );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, "noop"),
-                    () => "bbl::ir::Value()",
-                ),
-            );
-            return undefined;
-        }
-        // An ArcRotate camera's limits, each a number; a limit typed
-        // optional is not spelled.
-        case "setCameraLimits": {
-            const [camera] = args;
-            if (
-                camera?.kind === "camera" &&
-                camera.factory === "createFreeCamera"
-            )
-                refuse(
-                    call.node,
-                    "setCameraLimits requires an ArcRotateCamera.",
-                );
-            const limits = argument(call, 1);
-            const fields = limits && unview(limits);
-            if (fields?.kind === "object")
-                for (const field of fields.fields)
-                    if (
-                        generationValue(field) !== undefined &&
-                        !holdsOnly(field.type, ["number"])
-                    )
-                        refuse(
-                            field.node,
-                            "A camera limit is reached as a number only.",
-                        );
-            return undefined;
-        }
+            return reachMarkMaterialUboDirty(site);
+        case "rebuildMaterial":
+            return reachRebuildMaterial(site);
+        case "setCameraLimits":
+            return reachSetCameraLimits(site);
         // A clustered light container, its lights and its addition to a
         // scene, in run order (`CLUSTERED_LIGHTS`).
         case "createClusteredLightContainer":
@@ -3226,544 +1386,37 @@ export function reachRenderOperation(
             };
         case "createClusteredPointLight":
         case "createClusteredSpotLight":
-        case "addClusteredLightContainer": {
-            const container =
-                name === "addClusteredLightContainer" ? args[1] : args[0];
-            if (container?.kind !== "clustered-light-container") {
-                if (state.facts.realm) {
-                    if (name === "addClusteredLightContainer")
-                        state.sceneManifest.reachClusteredContainer(
-                            { hasSpots: true, frozen: true },
-                            call.node,
-                        );
-                    return undefined;
-                }
-                return refuse(
-                    call.node,
-                    "A clustered light container must be a `createClusteredLightContainer` value.",
-                );
-            }
-            if (name !== "addClusteredLightContainer") {
-                if (container.state.frozen && !state.facts.realm)
-                    return refuse(call.node, CLUSTERED_LIGHTS.frozenRefusal);
-                if (name === "createClusteredSpotLight")
-                    container.state.hasSpots = true;
-                return undefined;
-            }
-            if (atRunTime && !state.facts.realm)
-                refuse(
-                    call.node,
-                    "addClusteredLightContainer out of run order is not reached yet: it bakes the layout the lights created before it decide.",
-                );
-            if (container.state.frozen && !state.facts.realm)
-                return refuse(call.node, CLUSTERED_LIGHTS.secondSceneRefusal);
-            container.state.frozen = true;
-            state.sceneManifest.reachClusteredContainer(
-                container.state,
-                call.node,
-            );
-            return undefined;
-        }
-        case "createPbrMaterial": {
-            const { options, runTime, plugins } = pbrMaterialValues(
-                state,
-                argument(call, 0),
-            );
-            const decided = decidePbrMaterialOptions(
-                state.sceneManifest,
-                options,
-            );
-            const material: ObjectFacts = {
-                scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
-            };
-            const attach =
-                plugins && pbrMaterialPlugins(state, call, plugins, material);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        decided.scenePbrMaterialIndex,
-                        runTime.bindings.map((binding) => binding.field),
-                        Object.keys(runTime.textures),
-                        plugins?.held ?? null,
-                    ),
-                    (engine, operands) =>
-                        createdPbrMaterialCpp(
-                            engine,
-                            decided,
-                            runTime,
-                            operands[0],
-                            (struct) =>
-                                spellEngineOperation(reached, engine, [struct]),
-                            attach,
-                        ),
-                ),
-            );
-            return { kind: "material", value: material };
-        }
-        // A shadow generator of its factory's row, on its light: the
-        // options a generated artifact or the record's flag takes are
-        // generation's, the rest spelled at run time.
+        case "addClusteredLightContainer":
+            return reachClusteredLight(site);
+        case "createPbrMaterial":
+            return reachCreatePbrMaterial(site);
         case "createPcfSpotlightShadowGenerator":
         case "createPcfDirectionalShadowGenerator":
         case "createCsmDirectionalShadowGenerator":
-        case "createEsmDirectionalShadowGenerator": {
-            const spec = SHADOW_GENERATOR_FACTORIES[name];
-            const light = args[1];
-            if (!spec || light?.kind !== "light")
-                return refuse(
-                    call.node,
-                    `${name} takes a light the engine reach knows.`,
-                );
-            if (light.value.lightKind !== spec.lightKind)
-                refuse(
-                    call.node,
-                    `${spec.article} takes a ${spec.lightKind} light, received a ${light.value.lightKind ?? "unknown"} light.`,
-                );
-            const options = shadowGeneratorOptions(spec, argument(call, 2));
-            // The row the generator's recorded resources sit at.
-            const esmIndex =
-                spec.kind === "esm-directional"
-                    ? `${state.sceneManifest.esmGeneratorOrdinal()}u`
-                    : undefined;
-            const { lightIdentity } = light.value;
-            const index = state.sceneManifest.recordShadowGenerator({
-                kind: spec.kind,
-                // A generator made before its light joins a scene is
-                // patched to the light's slot when it does.
-                lightIndex: lightIdentity?.sceneLightIndex ?? -1,
-                ...(lightIdentity ? { lightIdentity } : {}),
-                ...(spec.kind === "esm-directional"
-                    ? { esm: options.sizes }
-                    : {}),
-                site: call.node,
-            });
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        index,
-                        esmIndex ?? null,
-                        shadowOptionsKey(options),
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return shadowGeneratorCpp(
-                            spec,
-                            options,
-                            operands[2],
-                            esmIndex,
-                            `shadow_options_${index}`,
-                            (struct) =>
-                                spellEngineOperation(reached, engine, [
-                                    "",
-                                    at(1).cpp,
-                                    struct,
-                                ]),
-                            (message) => refuse(call.node, message),
-                        );
-                    },
-                ),
-            );
-            return { kind: "shadow-generator", index };
-        }
-        // The casters of a generator the reach knows, or of one the run
-        // selects (`recordShadowTaskCasters`): an array literal's
-        // meshes, or a list the run builds.
-        case "setShadowTaskCasterMeshes": {
-            const [generator, list] = args;
-            const generatorArgument = argument(call, 0);
-            const casters = argument(call, 1);
-            if (!generatorArgument || !casters)
-                return refuse(
-                    call.node,
-                    "setShadowTaskCasterMeshes takes its generator and its casters.",
-                );
-            if (
-                generator?.kind !== "shadow-generator" &&
-                pinnedHandleKind(generatorArgument.type) !== "shadow-generator"
-            )
-                refuse(
-                    generatorArgument.node,
-                    "A shadow generator the engine reach does not know.",
-                );
-            const literal = unview(casters);
-            if (literal.kind === "array")
-                for (const element of literal.elements)
-                    if (
-                        !element.spread &&
-                        engineHandleKind(element.value.type) !== "mesh"
-                    )
-                        refuse(
-                            element.value.node,
-                            "A shadow generator's caster is a mesh here.",
-                        );
-            recordShadowTaskCasters(
-                state.sceneManifest,
-                generator?.kind === "shadow-generator"
-                    ? generator.index
-                    : undefined,
-                literal.kind === "array" && list?.kind === "tuple"
-                    ? list.values.map((each) =>
-                          each?.kind === "mesh"
-                              ? each.sceneMeshIndex
-                              : undefined,
-                      )
-                    : undefined,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name), (engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const meshes = at(1);
-                    return spellEngineOperation(reached, engine, [
-                        at(0).cpp,
-                        meshes.elements
-                            ? `std::vector<bbl::MeshHandle>{${meshes
-                                  .elements()
-                                  .map((mesh) => mesh.cpp)
-                                  .join(", ")}}`
-                            : `std::function<std::vector<bbl::MeshHandle>()>([casters_list = (${meshes.cpp})]() { return bbl::ir::engine_handles<bbl::MeshHandle>(casters_list, "a mesh"); })`,
-                    ]);
-                }),
-            );
-            return undefined;
-        }
-        case "createEffectWrapper": {
-            const options = argument(call, 1);
-            if (!options)
-                return refuse(
-                    call.node,
-                    "createEffectWrapper takes its descriptor.",
-                );
-            const index = state.sceneManifest.recordEffect(
-                effectWrapperDescriptor(options, state.checker),
-            );
-            state.prepared.set(options, `${index}u`);
-            return undefined;
-        }
-        // One uniform binding over its fragment (`uniformEffectManifest`).
-        case "createUniformEffectWrapper": {
-            const options = argument(call, 1);
-            const known = options && generationValue(options);
-            if (
-                !options ||
-                !isGenerationRecord(known) ||
-                Object.keys(known).some(
-                    (key) =>
-                        !(UNIFORM_EFFECT.options as readonly string[]).includes(
-                            key,
-                        ),
-                )
-            )
-                return refuse(
-                    options?.node ?? call.node,
-                    UNIFORM_EFFECT.optionsRefusal,
-                );
-            const { name: effectName, fragmentWGSL, uniformByteLength } = known;
-            if (
-                typeof fragmentWGSL !== "string" ||
-                typeof uniformByteLength !== "number" ||
-                (effectName !== undefined && typeof effectName !== "string")
-            )
-                return refuse(options.node, UNIFORM_EFFECT.required);
-            const index = state.sceneManifest.recordEffect(
-                uniformEffectManifest(
-                    effectName,
-                    fragmentWGSL,
-                    uniformByteLength,
-                    (_option, message) => refuse(options.node, message),
-                ),
-            );
-            state.prepared.set(options, `${index}u`);
-            return undefined;
-        }
-        // The pool's sampler: its descriptor generation knows, each
-        // member a GPUSamplerDescriptor's.
-        case "getOrCreateSampler": {
-            const descriptor = argument(call, 1);
-            if (!descriptor) return undefined;
-            const known = generationValue(descriptor);
-            if (!isGenerationRecord(known))
-                return refuse(
-                    descriptor.node,
-                    SAMPLER_DESCRIPTOR_REFUSAL.unknown,
-                );
-            const given = new Map<string, string | number>();
-            for (const [member, value] of Object.entries(known)) {
-                if (value === undefined) continue;
-                const kind = gpuSamplerDescriptorMembers.get(member)?.kind;
-                if (!kind)
-                    return refuse(
-                        descriptor.node,
-                        SAMPLER_DESCRIPTOR_REFUSAL.member(member),
-                    );
-                if (typeof value !== kind)
-                    return refuse(
-                        descriptor.node,
-                        SAMPLER_DESCRIPTOR_REFUSAL.kind(member, kind),
-                    );
-                if (typeof value === "string" || typeof value === "number")
-                    given.set(member, value);
-            }
-            state.prepared.set(descriptor, pooledSamplerStateCpp(given));
-            return undefined;
-        }
+        case "createEsmDirectionalShadowGenerator":
+            return reachCreateShadowGenerator(site);
+        case "setShadowTaskCasterMeshes":
+            return reachSetShadowTaskCasterMeshes(site);
+        case "createEffectWrapper":
+            return reachCreateEffectWrapper(site);
+        case "createUniformEffectWrapper":
+            return reachCreateUniformEffectWrapper(site);
+        case "getOrCreateSampler":
+            return reachGetOrCreateSampler(site);
         case "createEffectRenderer": {
             const options = argument(call, 2);
             if (options)
                 state.prepared.set(options, effectRendererOptions(options));
             return undefined;
         }
-        case "createShaderMaterial": {
-            const options = argument(call, 0);
-            if (!options)
-                return refuse(
-                    call.node,
-                    "createShaderMaterial takes its options.",
-                );
-            const slot = state.sceneManifest.recordSceneMaterialSlot();
-            const {
-                name: variant,
-                id,
-                transmissive,
-                runtimeDefaults,
-            } = sceneShaderMaterial(
-                state.sceneManifest,
-                options,
-                state.accessorReads,
-                state.checker,
-                call,
-            );
-            const creation = (engine: string): string =>
-                sceneMaterialCreationCpp(
-                    engine,
-                    slot,
-                    shaderMaterialCreationCpp(engine, `${id}u`, transmissive),
-                    atRunTime,
-                );
-            if (runtimeDefaults.length === 0)
-                state.prepared.set(options, {
-                    key: sceneMaterialPreparedKey(
-                        name,
-                        slot,
-                        atRunTime,
-                        id,
-                        transmissive,
-                    ),
-                    spell: creation,
-                });
-            // A default only the run knows is written once the material
-            // is made, as the pin's creation stores it.
-            else {
-                const defaultSpec = runtimeDefaults.map((u) => [
-                    u.index,
-                    u.spreadIndex ?? -1,
-                    u.name,
-                    u.lifted,
-                ]);
-                reachFeature(
-                    state,
-                    "material:shader-uniform-creation-lanes",
-                    call.node,
-                );
-                const postCreate = (
-                    engine: string,
-                    target: string,
-                    operands: readonly SpelledField[],
-                ): string => {
-                    const uniforms = spelledOperand(
-                        call,
-                        name,
-                        operands,
-                    )(0).field?.("uniforms");
-                    const entries = uniforms?.elements?.();
-                    const spreadBindings = new Map<number, string>();
-                    const spreadDecls: string[] = [];
-                    const writes = runtimeDefaults.map((uniform) => {
-                        if (uniform.spreadIndex !== undefined) {
-                            let spreadVar = spreadBindings.get(uniform.index);
-                            if (!spreadVar) {
-                                const spread = uniforms?.elementAt?.(
-                                    uniform.index,
-                                );
-                                if (!spread?.boxed)
-                                    refuse(
-                                        options.node,
-                                        `Shader uniform default '${uniform.name}' is not spelled here.`,
-                                    );
-                                spreadVar = `spread_${target}_${uniform.index}`;
-                                spreadBindings.set(uniform.index, spreadVar);
-                                spreadDecls.push(
-                                    `const auto ${spreadVar} = ${spread.boxed()};`,
-                                );
-                            }
-                            return `${shaderUniformDefaultCpp(
-                                engine,
-                                target,
-                                uniform.name,
-                                `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`,
-                            )};`;
-                        }
-                        const entry =
-                            uniforms?.elementAt?.(uniform.index) ??
-                            entries?.[uniform.index];
-                        const value = (
-                            uniform.lifted
-                                ? entry
-                                : entry?.field?.("defaultValue")
-                        )?.boxed?.();
-                        return value
-                            ? `${shaderUniformDefaultCpp(engine, target, uniform.name, value)};`
-                            : refuse(
-                                  options.node,
-                                  `Shader uniform default '${uniform.name}' is not spelled here.`,
-                              );
-                    });
-                    return [...spreadDecls, ...writes].join(" ");
-                };
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        sceneMaterialPreparedKey(
-                            name,
-                            slot,
-                            atRunTime,
-                            id,
-                            transmissive,
-                            defaultSpec,
-                        ),
-                        (engine, operands) =>
-                            `[&]() { const auto material = ${creation(engine)}; ${postCreate(engine, "material", operands)} return material; }()`,
-                        {
-                            factored: {
-                                key: JSON.stringify([name, defaultSpec]),
-                                create: creation,
-                                postCreate,
-                            },
-                        },
-                    ),
-                );
-            }
-            return {
-                kind: "material",
-                value: {
-                    ...shaderVariantFacts([variant]),
-                    ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
-                },
-            };
-        }
-        // A material's shadow caster: its composition recorded.
-        case "setShadowCasterMaterial": {
-            const [material, caster] = args;
-            if (material?.kind !== "material" || caster?.kind !== "material") {
-                if (state.facts.realm) {
-                    state.sceneManifest.recordUnknownSceneMaterialAssignment(
-                        undefined,
-                    );
-                    return undefined;
-                }
-                return refuse(
-                    call.node,
-                    "setShadowCasterMaterial takes materials the engine reach knows.",
-                );
-            }
-            recordShadowCasterMaterial(
-                state.sceneManifest,
-                material.value,
-                caster.value,
-            );
-            return undefined;
-        }
-        case "createNodeMaterialBlockLoader": {
-            const selection = argument(call, 0);
-            const blocks = selection && unview(selection);
-            if (blocks?.kind !== "array")
-                return refuse(
-                    selection?.node ?? call.node,
-                    "A node block loader requires one selection array.",
-                );
-            const names = blocks.elements.map((element) => {
-                const name =
-                    !element.spread && engineConstantName(element.value);
-                return name
-                    ? name
-                    : refuse(
-                          element.value.node,
-                          "A node block selection must name an exported block descriptor.",
-                      );
-            });
-            return {
-                kind: "node-block-loader",
-                blockEmitters: selectedBlockEmitters(names, (message) =>
-                    refuse(call.node, message),
-                ),
-            };
-        }
-        case "parseNodeMaterialFromSnippet": {
-            state.sceneManifest.recordSceneMaterialSlot();
-            if (generationValue(argument(call, 1) ?? call) !== "")
-                refuse(
-                    call.node,
-                    "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
-                );
-            const material = nodeMaterialDocument(
-                state,
-                argument(call, 2),
-                call.node,
-            );
-            const index = registerNodeMaterial(state.sceneManifest, material);
-            // The textures travel under the names the call keyed them
-            // by, the join the pin performs.
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, index, material.textureNames),
-                    (engine, [owner, , options]) =>
-                        spellEngineOperation(reached, engine, [
-                            owner?.cpp ??
-                                refuse(call.node, `${name} takes its engine.`),
-                            undefined,
-                            nodeMaterialCreation(
-                                index,
-                                material.textureNames
-                                    .map(
-                                        (texture) =>
-                                            `bbl::node_material_texture(${stringLiteral(texture)}, ${
-                                                (() => {
-                                                    const textures =
-                                                        options?.field?.(
-                                                            "textures",
-                                                        );
-                                                    return (
-                                                        textures?.field?.(
-                                                            texture,
-                                                        ) ??
-                                                        textures?.entry?.(
-                                                            texture,
-                                                        )
-                                                    );
-                                                })()?.cpp ??
-                                                refuse(
-                                                    call.node,
-                                                    `${name}'s texture '${texture}' is not spelled.`,
-                                                )
-                                            })`,
-                                    )
-                                    .join(", "),
-                            ),
-                        ]),
-                ),
-            );
-            return {
-                kind: "material",
-                value: {
-                    nodeMaterialIndex: index,
-                },
-            };
-        }
+        case "createShaderMaterial":
+            return reachCreateShaderMaterial(site);
+        case "setShadowCasterMaterial":
+            return reachSetShadowCasterMaterial(site);
+        case "createNodeMaterialBlockLoader":
+            return reachCreateNodeMaterialBlockLoader(site);
+        case "parseNodeMaterialFromSnippet":
+            return reachParseNodeMaterialFromSnippet(site);
         // Generation installs the hooks before it composes, or not at all
         // (`settleComposedOptions`); the call, unconditional, is erased.
         case "enableBentNormals":
@@ -3780,3282 +1433,144 @@ export function reachRenderOperation(
                 { parallaxOcclusion: true },
             );
             return undefined;
-        // Nothing natively outside an application realm, where the call
-        // is erased; in one, the resize its realm engine installed
-        // (`resizeEngineCpp`).
         case "resizeEngine":
         case "resizeSurface":
-            if (!state.facts.realm) {
-                if (resizeEngineCpp("", false) === "")
-                    state.generated.add(call);
-                return undefined;
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name, "realm"), (_engine, operands) =>
-                    resizeEngineCpp(
-                        spelledOperand(call, name, operands)(0).cpp,
-                        true,
-                    ),
-                ),
-            );
-            return undefined;
-        // A Standard lightmap, bound ahead of registration: a texture the
-        // reach knows loaded from a file, or null; out of run order, only
-        // where it runs in place (a loop run order reaches).
-        case "setStandardLightmapTexture": {
-            if (
-                (atRunTime && !runsInPlace(state, call)) ||
-                state.registered ||
-                state.started
-            )
-                return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
-            noteComposedOption(
-                state,
-                args[0],
-                call,
-                STANDARD_LIGHTMAP_REFUSALS.order,
-            );
-            const texture = argument(call, 1);
-            const cleared = texture && generationValue(texture) === null;
-            const spell =
-                texture && !cleared
-                    ? storedTexture(
-                          state,
-                          texture,
-                          "file",
-                          STANDARD_LIGHTMAP_REFUSALS.texture,
-                      )
-                    : undefined;
-            if (!texture)
-                return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.texture);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, cleared ? "clear" : "file"),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return spellEngineOperation(reached, engine, [
-                            at(0).cpp,
-                            spell ? spell(at(1).cpp) : "bbl::FileTexture{}",
-                        ]);
-                    },
-                    cleared ? undefined : { textureStorage: "file" },
-                ),
-            );
-            return undefined;
-        }
+            return reachResize(site);
+        case "setStandardLightmapTexture":
+            return reachSetStandardLightmapTexture(site);
         case "createEffectRenderTask":
-        case "createUniformEffectRenderTask": {
-            reachFeature(
-                state,
-                effectTaskRendererFeature(argument(call, 2) !== undefined),
-                call.node,
-            );
-            const options = argument(call, 0);
-            retainedClearColor(
-                options && objectField(options, "clearColor"),
-                false,
-                "An effect render task's clear colour generation does not know is not reached yet.",
-            );
-            return { kind: "effect-task" };
-        }
-        // A plane emission reads at run time could be null, which the
-        // pin derives and a number conversion would not; an omitted
-        // half height takes the pin's default, never NaN.
-        case "enableOrthographicCamera": {
-            const bounds = argument(call, 1);
-            if (!bounds) return undefined;
-            if (unview(bounds).kind !== "object")
-                return refuse(
-                    bounds.node,
-                    "enableOrthographicCamera's bounds are an object literal here.",
-                );
-            for (const plane of ORTHOGRAPHIC_PLANES) {
-                const value = objectField(bounds, plane);
-                const known = value && generationValue(value);
-                if (value && known !== null && typeof known !== "number")
-                    refuse(
-                        value.node,
-                        "An orthographic plane generation does not know as a number or null is not reached yet.",
-                    );
-            }
-            const halfHeight = objectField(bounds, "halfHeight");
-            if (
-                halfHeight &&
-                typeof generationValue(halfHeight) !== "number" &&
-                valueKindOf(halfHeight.type) !== "number"
-            )
-                refuse(
-                    halfHeight.node,
-                    "An orthographic half height that may be undefined is not reached yet.",
-                );
-            return undefined;
-        }
-        // Its decoded tables, packaged here; the call spelled over them.
-        case "enableRectAreaLights": {
-            const tables = rectAreaLtcTables((source) =>
-                assetPathCpp(
-                    state.assetRegistry.registerAsset(source, "texture").output,
-                ),
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name, tables), (_engine, [scene]) =>
-                    rectAreaLightingCpp(
-                        scene?.cpp ??
-                            refuse(
-                                call.node,
-                                "enableRectAreaLights takes its scene.",
-                            ),
-                        tables,
-                    ),
-                ),
-            );
-            return undefined;
-        }
-        // A KTX2 image loaded in the window application: a packaged file
-        // the URL may name, or an object URL, whose bytes select the chain
-        // generation transcoded from the same bytes in a packaged file
-        // (`demandContentImages`).
-        case "loadKtx2Texture2D": {
-            if (!objectUrlArgument(argument(call, 1)) && !state.facts.realm)
-                return refuse(
-                    call.node,
-                    "loadKtx2Texture2D of a URL other than an object URL is not reached yet.",
-                );
-            const source = argument(call, 1);
-            const urls =
-                source && !objectUrlArgument(source)
-                    ? (selectedUrls(state, source) ??
-                      patternUrls(state, source) ??
-                      state.mirrorPublicDirUrls("ktx2"))
-                    : undefined;
-            const table = urls && packagedUrlsTableCpp(state, urls, "ktx2");
-            state.assetRegistry.demandContentImages();
-            state.heldResults.set(call, "value");
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, argument(call, 2) !== undefined, table),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const contentPath = `bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`;
-                        const url = at(1).text?.();
-                        const path =
-                            table && url
-                                ? `(bbl::js::is_object_url(${url}) ? ${contentPath} : ${packagedAssetLookupCpp(table, url)})`
-                                : contentPath;
-                        const srgb = optionCpp(
-                            operands[2],
-                            "boolean",
-                            "false",
-                            "loadKtx2Texture2D's srgb",
-                        );
-                        return realmLoadCpp(
-                            `bbl::pal::load_realm_ktx2_texture(${engine}, ${path}, ${srgb})`,
-                        );
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "cloneTexture2D": {
-            const base = args[0]?.kind === "texture" ? args[0] : undefined;
-            const transform = argument(call, 1);
-            const fields = transform ? objectFields(transform) : undefined;
-            if (!fields)
-                return refuse(
-                    call.node,
-                    "cloneTexture2D takes a transform object literal here.",
-                );
-            const fieldNames = [
-                "uScale",
-                "vScale",
-                "uOffset",
-                "vOffset",
-                "uAng",
-                "invertY",
-            ] as const;
-            for (const key of fields.keys()) {
-                if (!(fieldNames as readonly string[]).includes(key))
-                    return refuse(
-                        call.node,
-                        `cloneTexture2D's transform option '${key}' is not supported yet.`,
-                    );
-            }
-            const present = fieldNames.filter((key) => fields.has(key));
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, ...present),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const opt = (key: string): string => {
-                            const field = at(1).field?.(key);
-                            if (!field) return "std::nullopt";
-                            if (key === "invertY")
-                                return (
-                                    field.boolean?.() ??
-                                    refuse(
-                                        call.node,
-                                        "cloneTexture2D's invertY must be a boolean.",
-                                    )
-                                );
-                            return (
-                                field.number?.() ??
-                                refuse(
-                                    call.node,
-                                    `cloneTexture2D's ${key} must be a number.`,
-                                )
-                            );
-                        };
-                        return spellEngineOperation(reached, engine, [
-                            at(0).cpp,
-                            `${opt("uScale")}, ${opt("vScale")}, ${opt("uOffset")}, ${opt("vOffset")}, ${opt("uAng")}, ${opt("invertY")}`,
-                        ]);
-                    },
-                    base?.storage
-                        ? { textureStorage: base.storage }
-                        : undefined,
-                ),
-            );
-            return base
-                ? {
-                      kind: "texture",
-                      storage: base.storage,
-                  }
-                : undefined;
-        }
-        case "loadTexture2D": {
-            // An object URL's image is the bytes the URL holds, loaded
-            // in the window application; its options' srgb the run may
-            // decide.
-            if (objectUrlArgument(argument(call, 1))) {
-                const { settings, srgb } = runTimeTexture2DSettings(
-                    argument(call, 2),
-                    call.node,
-                );
-                reachFeature(state, "image:packaged-bytes", call.node);
-                state.heldResults.set(call, "value");
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(
-                            name,
-                            "object-url",
-                            { ...settings },
-                            srgb !== undefined,
-                        ),
-                        (engine, operands) => {
-                            const at = spelledOperand(call, name, operands);
-                            const srgbCpp = srgb
-                                ? (at(2).field?.("srgb")?.boolean?.() ??
-                                  refuse(
-                                      srgb.node,
-                                      "loadTexture2D's srgb is a boolean here.",
-                                  ))
-                                : undefined;
-                            return realmLoadCpp(
-                                `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
-                                    `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
-                                    settings,
-                                    srgbCpp,
-                                )})`,
-                            );
-                        },
-                        {
-                            features: ["image:packaged-bytes"],
-                            textureStorage: "file",
-                        },
-                    ),
-                );
-                return undefined;
-            }
-            // A URL the run selects among packaged files (`selectedUrls`),
-            // each packaged: the load the same on every path, over the
-            // run's URL.
-            // Else the packaged files a URL framed around what the run
-            // fills in may name (`patternUrls`).
-            const url = argument(call, 1);
-            const urls =
-                selectedUrls(state, url) ??
-                (url && typeof generationUrl(state, url) !== "string"
-                    ? (patternUrls(state, url) ??
-                      state.mirrorPublicDirUrls("texture"))
-                    : undefined);
-            const known = urls ? undefined : knownString(state, call, 1, name);
-            const asset =
-                known &&
-                state.assetRegistry.registerAsset(known.url, "texture");
-            const { settings, loaderOptions } = texture2DSettings(
-                argument(call, 2),
-                call.node,
-            );
-            // In an application realm, a load an await takes decodes in
-            // a native job while the realm runs: the promise the await
-            // takes.
-            const realmLoad =
-                state.facts.realm && awaitedCalls(state).has(call);
-            if (realmLoad) state.heldResults.set(call, "value");
-            const loadCpp = (engine: string, load: string) =>
-                realmLoad
-                    ? realmLoadCpp(
-                          `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
-                      )
-                    : spellEngineOperation(reached, engine, [engine, load]);
-            if (urls) {
-                const table = packagedUrlsTableCpp(state, urls, "texture");
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(name, "table", Boolean(realmLoad), table, {
-                            ...settings,
-                        }),
-                        (engine, operands) =>
-                            loadCpp(
-                                engine,
-                                texture2DLoadSpelling(
-                                    packagedAssetLookupCpp(
-                                        table,
-                                        spelledOperand(
-                                            call,
-                                            name,
-                                            operands,
-                                        )(1).text?.() ??
-                                            refuse(
-                                                call.node,
-                                                "loadTexture2D's URL is a string here.",
-                                            ),
-                                    ),
-                                    settings,
-                                ),
-                            ),
-                        { textureStorage: "file" },
-                    ),
-                );
-            } else if (known && asset) {
-                const load = texture2DLoadSpelling(
-                    assetPathCpp(asset.output),
-                    settings,
-                );
-                if (realmLoad)
-                    state.preparedCalls.set(
-                        call,
-                        preparedCall(
-                            preparedKey(name, "realm", load),
-                            (engine) => loadCpp(engine, load),
-                            { textureStorage: "file" },
-                        ),
-                    );
-                else state.prepared.set(known.value, load);
-            }
-            const loaded: Reached = {
-                kind: "texture",
-                storage: "file",
-                ...(known && asset && loaderOptions
-                    ? {
-                          load: {
-                              source: known.url.startsWith("data:")
-                                  ? known.url
-                                  : asset.source,
-                              loaderOptions,
-                          },
-                      }
-                    : {}),
-            };
-            // A loaded texture object's own `invertY` is false, whatever the load decoded.
-            state.textureObjectFacts.set(loaded, { invertY: false });
-            return loaded;
-        }
-        // The pin's processor run at generation over the same load
-        // (`packagedAreaLightImage`), its levels packaged; a light's
-        // `emissionTexture` store takes the image (`storeSpellings`).
-        // A file texture's arm or a render texture's.
-        case "setStandardEmissiveTexture": {
-            const texture = args[1];
-            if (
-                texture?.kind !== "texture" ||
-                (texture.storage !== "file" && texture.storage !== "render")
-            )
-                return refuse(
-                    call.node,
-                    "setStandardEmissiveTexture of a texture other than a loaded file's or a render target's is not reached yet.",
-                );
-            const file = texture.storage === "file";
-            const emissiveFeature = standardEmissiveTexture(
-                "",
-                "",
-                "",
-                file,
-            ).feature;
-            reachFeature(state, emissiveFeature, call.node);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, texture.storage),
-                    (engine, [material, held]) => {
-                        // The IR holds a texture as a `bbl::StoredTexture`: a
-                        // file one, or a render target's facade, whose reference
-                        // it keeps (`retainedRenderTextureCpp`).
-                        const stored = `bbl::StoredTexture{${
-                            held?.cpp ??
-                            refuse(
-                                call.node,
-                                "setStandardEmissiveTexture takes its texture.",
-                            )
-                        }}`;
-                        return standardEmissiveTexture(
-                            engine,
-                            material?.cpp ??
-                                refuse(
-                                    call.node,
-                                    "setStandardEmissiveTexture takes its material.",
-                                ),
-                            file
-                                ? storedDiffuseOperand("file", stored)
-                                : `*bbl::stored_render_texture(${stored})`,
-                            file,
-                        ).cpp;
-                    },
-                    {
-                        features: [emissiveFeature],
-                        textureStorage: texture.storage,
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "processAreaLightTexture": {
-            const source = args[1];
-            if (source?.kind !== "texture" || !source.load)
-                return refuse(
-                    call.node,
-                    "processAreaLightTexture is reached for a loadTexture2D texture whose source and options generation knows: the processed image is baked from that load.",
-                );
-            const asset = state.assetRegistry.registerAsset(
-                areaLightImageSource(source.load),
-                "texture",
-            );
-            asset.areaLightImage = source.load;
-            const path = assetPathCpp(asset.output);
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name, path), (engine) =>
-                    processedAreaLightImageCpp(engine, path),
-                ),
-            );
-            state.unstoredAreaLightImages.add(call);
-            return { kind: "area-light-image" };
-        }
-        // The candidate containers, each packaged
-        // (`ktxContainerCandidates`).
-        case "loadKtxTexture2D": {
-            const { url } = knownString(state, call, 1, name);
-            const suffixes = argument(call, 2);
-            const list = suffixes && unview(suffixes);
-            if (list?.kind !== "array")
-                return refuse(
-                    suffixes?.node ?? call.node,
-                    KTX_SUFFIXES_LITERAL,
-                );
-            const listed = list.elements.map((element) => {
-                const suffix = element.spread
-                    ? UNKNOWN_AT_GENERATION
-                    : generationValue(element.value);
-                return typeof suffix === "string"
-                    ? suffix
-                    : refuse(element.value.node, KTX_SUFFIXES_LITERAL);
-            });
-            const paths = ktxContainerCandidates(url, listed, (message) =>
-                refuse(list.node, message),
-            ).map((candidate) =>
-                assetPathCpp(
-                    state.assetRegistry.registerAsset(candidate, "texture")
-                        .output,
-                ),
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, paths),
-                    (engine) => compressedTextureLoadCpp(engine, paths, false),
-                    { textureStorage: "file" },
-                ),
-            );
-            return { kind: "texture", storage: "file" };
-        }
-        // The `.basis` file generation transcodes, packaged:
-        // `basis-loader.ts` sets the texture object's invertY.
-        case "loadBasisTexture2D": {
-            const { url } = knownString(state, call, 1, name);
-            const path = assetPathCpp(
-                state.assetRegistry.registerAsset(url, "basis").output,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, path),
-                    (engine) => compressedTextureLoadCpp(engine, [path], true),
-                    { textureStorage: "file" },
-                ),
-            );
-            const loaded: Reached = { kind: "texture", storage: "file" };
-            state.textureObjectFacts.set(loaded, { invertY: true });
-            return loaded;
-        }
-        // A line system of polylines (`createLines`, the pin's one
-        // polyline through it, its points the one row), drawn by the
-        // line variant its flags settle.
+        case "createUniformEffectRenderTask":
+            return reachCreateEffectRenderTask(site);
+        case "enableOrthographicCamera":
+            return reachEnableOrthographicCamera(site);
+        case "enableRectAreaLights":
+            return reachEnableRectAreaLights(site);
+        case "loadKtx2Texture2D":
+            return reachLoadKtx2Texture2D(site);
+        case "cloneTexture2D":
+            return reachCloneTexture2D(site);
+        case "loadTexture2D":
+            return reachLoadTexture2D(site);
+        case "setStandardEmissiveTexture":
+            return reachSetStandardEmissiveTexture(site);
+        case "processAreaLightTexture":
+            return reachProcessAreaLightTexture(site);
+        case "loadKtxTexture2D":
+            return reachLoadKtxTexture2D(site);
+        case "loadBasisTexture2D":
+            return reachLoadBasisTexture2D(site);
         case "createLineSystem":
-        case "createLines": {
-            const shape =
-                name === "createLines" ? LINES_SHAPE : LINE_SYSTEM_SHAPE;
-            const options = argument(call, 1);
-            if (!options || unview(options).kind !== "object")
-                return refuse(
-                    call.node,
-                    `${name}'s options are an object literal here.`,
-                );
-            const value = lineOptionValues(
-                options,
-                shape.options,
-                shape.supported,
-            );
-            const system = {
-                name: lineName(options, value, shape.name),
-                ...lineGeometry(options, value, shape.missing, shape.points),
-            };
-            const context = {
-                sceneManifest: state.sceneManifest,
-                fail: refuse,
-            };
-            // A material the call passes owns every option but the
-            // geometry's; else the call's own flags make one, its
-            // vertex-colour fork the geometry's.
-            const supplied = objectField(options, "material");
-            const owned =
-                supplied &&
-                lineSystemOwnedOption([
-                    ...(objectFields(options)?.keys() ?? []),
-                ]);
-            if (owned)
-                return refuse(options.node, lineSystemOwnedRefusal(owned));
-            const material = supplied && state.walk.boundValue(supplied);
-            const variantName = supplied
-                ? material?.kind === "material" &&
-                  material.value.shaderVariant !== undefined
-                    ? material.value.shaderVariant
-                    : refuse(supplied.node, LINE_MATERIAL_REFUSALS.material)
-                : undefined;
-            const variant =
-                variantName === undefined
-                    ? reachLineMaterialProgram(context, call.node, {
-                          ...lineMaterialKnownFlags(options, value),
-                          useVertexColor: system.colors !== undefined,
-                      })
-                    : undefined;
-            if (variant) state.sceneManifest.recordSceneMaterialSlot();
-            checkLineSystemPermutation(
-                lineMaterialPermutation(
-                    context,
-                    variantName ?? variant!.name,
-                    call.node,
-                ),
-                system.colors !== undefined,
-                (message) => refuse((supplied ?? options).node, message),
-            );
-            const sceneMeshIndex = state.sceneManifest.recordSceneMesh(
-                "from-data",
-                {
-                    hasUv2: false,
-                    hasTangents: false,
-                    hasColors: system.colors !== undefined,
-                },
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        system.name,
-                        ...lineGeometryKey(system),
-                        variant?.id ?? null,
-                    ),
-                    (_engine, [engine, bag]) => {
-                        const owner =
-                            engine?.cpp ??
-                            refuse(call.node, `${name} takes its engine.`);
-                        return lineSystemCreationCpp(
-                            owner,
-                            stringLiteral(system.name),
-                            ...lineGeometryCpp(
-                                system,
-                                bag,
-                                shape.points,
-                                call.node,
-                            ),
-                            variant
-                                ? lineMaterialCreationCpp(owner, variant.id)
-                                : (bag?.field?.("material")?.cpp ??
-                                      refuse(
-                                          call.node,
-                                          "A line system's material is not spelled here.",
-                                      )),
-                        );
-                    },
-                ),
-            );
-            return { kind: "mesh", sceneMeshIndex };
-        }
-        // A line material of the permutation its flags settle; one
-        // whose colour differs from its program's registered one sets
-        // its own uniform, which is not reached yet.
-        case "createLineMaterial": {
-            const options = argument(call, 0);
-            if (options && unview(options).kind !== "object")
-                return refuse(options.node, LINE_MATERIAL_REFUSALS.options);
-            const value = options
-                ? lineOptionValues(
-                      options,
-                      LINE_MATERIAL_OPTIONS,
-                      LINE_MATERIAL_REFUSALS.options,
-                  )
-                : () => undefined;
-            if (options) lineName(options, value, "");
-            const flags = lineMaterialKnownFlags(options ?? call, value);
-            state.sceneManifest.recordSceneMaterialSlot();
-            const context = {
-                sceneManifest: state.sceneManifest,
-                fail: refuse,
-            };
-            const variant = reachLineMaterialProgram(context, call.node, flags);
-            // A colour other than its program's sets its own uniform.
-            const color = lineMaterialOwnColor(
-                context,
-                variant.name,
-                call.node,
-                flags.color,
-            );
-            const slot =
-                color &&
-                shaderUniformSlot(
-                    state.sceneManifest,
-                    variant.name,
-                    "lineColor",
-                    [4],
-                    call.node,
-                    (message) => refuse(call.node, message),
-                );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        variant.id,
-                        slot?.offset ?? null,
-                        color ?? null,
-                    ),
-                    (engine) => {
-                        const created = lineMaterialCreationCpp(
-                            engine,
-                            variant.id,
-                        );
-                        return slot
-                            ? ownColorLineMaterialCpp(
-                                  engine,
-                                  created,
-                                  slot.offset,
-                                  color,
-                              )
-                            : created;
-                    },
-                ),
-            );
-            return {
-                kind: "material",
-                value: {
-                    shaderVariant: variant.name,
-                },
-            };
-        }
-        // A line system's geometry replaced, rows generation knows.
-        case "updateLineSystem": {
-            const options = argument(call, 2);
-            if (!options)
-                return refuse(call.node, LINE_MATERIAL_REFUSALS.update);
-            const geometry = lineGeometry(
-                options,
-                lineOptionValues(
-                    options,
-                    ["lines", "colors"],
-                    LINE_MATERIAL_REFUSALS.update,
-                ),
-                "A line-system update requires its `lines`.",
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, ...lineGeometryKey(geometry)),
-                    (engine, operands) =>
-                        lineSystemUpdateCpp(
-                            engine,
-                            spelledOperand(call, name, operands)(1).cpp,
-                            ...lineGeometryCpp(
-                                geometry,
-                                spelledOperand(call, name, operands)(2),
-                                false,
-                                call.node,
-                            ),
-                        ),
-                ),
-            );
-            return undefined;
-        }
-        // The pin's grid, folded from options generation knows.
-        case "createGridMaterial": {
-            const options = argument(call, 0);
-            const slot = state.sceneManifest.recordSceneMaterialSlot();
-            const grid = reachFoldedGridMaterial(
-                { sceneManifest: state.sceneManifest, fail: refuse },
-                call.node,
-                options ? gridOptions(options) : {},
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    sceneMaterialPreparedKey(
-                        name,
-                        slot,
-                        atRunTime,
-                        grid.id,
-                        grid.uniforms.map((u) => [u.offset, u.values]),
-                    ),
-                    (engine) => {
-                        const creation = sceneMaterialCreationCpp(
-                            engine,
-                            slot,
-                            shaderMaterialCreationCpp(
-                                engine,
-                                `${grid.id}u`,
-                                false,
-                            ),
-                            atRunTime,
-                        );
-                        const writes = gridUniformWritesCpp(
-                            engine,
-                            "material",
-                            grid,
-                        );
-                        return writes.length === 0
-                            ? creation
-                            : `[&]() { const auto material = ${creation}; ${writes.map((write) => `${write};`).join(" ")} return material; }()`;
-                    },
-                ),
-            );
-            return {
-                kind: "material",
-                value: {
-                    ...shaderVariantFacts([grid.name]),
-                    ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
-                },
-            };
-        }
-        // The pin's linear-depth material, folded from its planes.
-        case "createLinearDepthMaterial": {
-            const options = argument(call, 0);
-            const object = options && unview(options);
-            if (options && object?.kind !== "object")
-                refuse(
-                    options.node,
-                    "createLinearDepthMaterial's options are an object literal here.",
-                );
-            const fields =
-                object?.kind === "object" ? object.layout.fields : [];
-            if (
-                fields.some(
-                    (field) => !LINEAR_DEPTH_OPTIONS.includes(field.name),
-                )
-            )
-                refuse(
-                    call.node,
-                    "Reached linear-depth materials support near and far.",
-                );
-            const slot = state.sceneManifest.recordSceneMaterialSlot();
-            const variant = reachLinearDepthMaterialProgram(
-                { sceneManifest: state.sceneManifest, fail: refuse },
-                call.node,
-                linearDepthPlanes((name) => {
-                    const index = fields.findIndex(
-                        (field) => field.name === name,
-                    );
-                    const value =
-                        object?.kind === "object"
-                            ? object.fields[index]
-                            : undefined;
-                    if (!value) return undefined;
-                    const known = generationValue(value);
-                    return {
-                        known: typeof known === "number" ? known : undefined,
-                        fail: (message) => refuse(value.node, message),
-                    };
-                }),
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    sceneMaterialPreparedKey(name, slot, atRunTime, variant.id),
-                    (engine) =>
-                        sceneMaterialCreationCpp(
-                            engine,
-                            slot,
-                            shaderMaterialCreationCpp(
-                                engine,
-                                `${variant.id}u`,
-                                false,
-                            ),
-                            atRunTime,
-                        ),
-                ),
-            );
-            // A pinned factory's program: no scene-local variant for the mesh to record.
-            return {
-                kind: "material",
-                value: {
-                    shaderVariant: variant.name,
-                    ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
-                },
-            };
-        }
-        // An image skybox's six faces from a base URL and an extension
-        // generation knows.
-        case "loadSkybox": {
-            const { value, url: base } = knownString(state, call, 1, name);
-            const { url: extension } = knownString(state, call, 2, name);
-            state.prepared.set(
-                value,
-                imageSkyboxFacesCpp(state.assetRegistry, base, extension),
-            );
-            return undefined;
-        }
-        case "loadCubeTexture": {
-            const { url: base } = knownString(state, call, 1, name);
-            const extArg = argument(call, 2);
-            const extension = extArg
-                ? knownString(state, call, 2, name).url
-                : defaultCubeFaceExtension();
-            const facesCpp = imageSkyboxFacesCpp(
-                state.assetRegistry,
-                base,
-                extension,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, base, extension),
-                    (engine) =>
-                        `bbl::load_cube_texture(${engine}, ${facesCpp})`,
-                ),
-            );
-            return undefined;
-        }
-        case "prefilterCubeTexture": {
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const cube = at(1);
-                        const cubeCpp =
-                            cube.handle === "cube-texture"
-                                ? cube.cpp
-                                : (cube.asHandle?.("cube-texture") ??
-                                  cube.fail(
-                                      "prefilterCubeTexture requires a CubeTexture.",
-                                  ));
-                        const gammaSpace = bagOptions(
-                            operands[2],
-                            name,
-                        ).boolean("gammaSpace", "true");
-                        return `bbl::prefilter_cube_texture(${engine}, ${cubeCpp}, ${gammaSpace})`;
-                    },
-                    { features: ["texture:prefilter-cube"] },
-                ),
-            );
-            return undefined;
-        }
-        case "createDepthPyramid": {
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const options = bagOptions(at(1), name);
-                        const size = (field: "width" | "height"): string =>
-                            `static_cast<std::uint32_t>(std::max(1.0, ${options.number(field, "1.0")}))`;
-                        return `bbl::create_depth_pyramid(${engine}, ${size("width")}, ${size("height")}, bbl::depth_pyramid_reduce(${options.text("reduce", 'std::string("max")')}))`;
-                    },
-                    { features: ["renderer:depth-pyramid"] },
-                ),
-            );
-            return undefined;
-        }
-        case "createDepthPyramidTask": {
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const scene = at(1).cpp;
-                        const bag = at(2);
-                        const pyrField = bag.field?.("pyramid");
-                        const pyrCpp =
-                            pyrField?.handle === "depth-pyramid"
-                                ? pyrField.cpp
-                                : (pyrField?.asHandle?.("depth-pyramid") ??
-                                  bag.fail(
-                                      "createDepthPyramidTask requires pyramid.",
-                                  ));
-                        const source =
-                            bag.field?.("source")?.boxed?.() ??
-                            bag.fail(
-                                "createDepthPyramidTask requires source callback.",
-                            );
-                        // Each frame reads the source it builds from (`read_depth_pyramid_sources`).
-                        const readSource = `bbl::js::make_closure(std::tuple<bbl::ir::Value>{${source}}, [](auto& held) -> std::optional<bbl::RenderTextureRef> { return ${optionalRenderTextureValueCpp("bbl::ir::call(std::get<0>(held), bbl::ir::Value(), {})")}; })`;
-                        return (
-                            `bbl::create_depth_pyramid_task(${engine}, ${scene}, ` +
-                            `bbl::DepthPyramidTaskOptions{${taskNameCpp(bag, name, "depth-pyramid")}, ${pyrCpp}, ${readSource}, {}})`
-                        );
-                    },
-                    { features: ["renderer:depth-pyramid"] },
-                ),
-            );
-            return undefined;
-        }
-        case "createScreenSpaceReflectionTask": {
-            const opts =
-                argument(call, 0) ??
-                refuse(
-                    call.node,
-                    "createScreenSpaceReflectionTask takes its descriptor.",
-                );
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            const sourceExpr = objectField(opts, "sourceTexture");
-            const normalExpr = objectField(opts, "normalTexture");
-            const reflExpr = objectField(opts, "reflectivityTexture");
-            if (sourceExpr)
-                renderTextureSlot(
-                    state,
-                    sourceExpr,
-                    "createScreenSpaceReflectionTask sourceTexture",
-                    { sampling: "color" },
-                );
-            if (normalExpr)
-                renderTextureSlot(
-                    state,
-                    normalExpr,
-                    "createScreenSpaceReflectionTask normalTexture",
-                    { sampling: "color" },
-                );
-            if (reflExpr)
-                renderTextureSlot(
-                    state,
-                    reflExpr,
-                    "createScreenSpaceReflectionTask reflectivityTexture",
-                    { sampling: "color" },
-                );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        const scene = at(2).cpp;
-                        const texCpp = (field: string): string =>
-                            renderTextureOptionCpp(bag, name, field);
-                        const { number: optNum } = bagOptions(bag, name);
-                        const pyrField = bag.field?.("depthPyramid");
-                        const pyrCpp =
-                            pyrField?.handle === "depth-pyramid"
-                                ? pyrField.cpp
-                                : (pyrField?.asHandle?.("depth-pyramid") ??
-                                  bag.fail(
-                                      "createScreenSpaceReflectionTask requires depthPyramid.",
-                                  ));
-                        const camField = bag.field?.("camera");
-                        const camCpp =
-                            camField?.handle === "camera"
-                                ? camField.cpp
-                                : (camField?.asHandle?.("camera") ??
-                                  bag.fail(
-                                      "createScreenSpaceReflectionTask requires camera.",
-                                  ));
-                        const maxRoughness = optNum("maxRoughness", "0.6");
-                        const roughnessFadeStart = optNum(
-                            "roughnessFadeStart",
-                            `std::min(0.4, ${maxRoughness})`,
-                        );
-                        let envCubeCpp = "bbl::CubeTextureHandle{}";
-                        let useSceneEnvCpp = "false";
-                        const ef = bag.field?.("environment");
-                        if (ef) {
-                            if (ef.handle === "cube-texture") {
-                                envCubeCpp = ef.cpp;
-                            } else if (ef.handle === "gpu-environment") {
-                                useSceneEnvCpp = "true";
-                            } else {
-                                envCubeCpp =
-                                    ef.asHandle?.("cube-texture") ??
-                                    bag.fail(
-                                        "createScreenSpaceReflectionTask requires environment to be a cube texture or a loaded environment.",
-                                    );
-                            }
-                        }
-                        return (
-                            `bbl::create_ssr_task(${engine}, ${scene}, bbl::SsrTaskOptions{` +
-                            `${taskNameCpp(bag, name, "screen-space-reflections")}, ${texCpp("sourceTexture")}, ` +
-                            `${pyrCpp}, ${texCpp("normalTexture")}, ${texCpp("reflectivityTexture")}, ` +
-                            `${camCpp}, bbl::RenderTargetHandle{}, true, ` +
-                            `${optNum("maxDistance", "100.0")}, ` +
-                            `${optNum("maxSteps", "128.0")}, ` +
-                            `${optNum("thickness", "0.1")}, ` +
-                            `${optNum("bias", "0.0")}, ` +
-                            `${optNum("edgeFade", "0.05")}, ` +
-                            `${maxRoughness}, ${roughnessFadeStart}, ` +
-                            `${optNum("minReflectance", "0.0")}, ` +
-                            `${optNum("roughnessBlur", "1.0")}, ` +
-                            `${envCubeCpp}, ${useSceneEnvCpp}, ` +
-                            `${optNum("environmentIntensity", "1.0")}, ` +
-                            `${optNum("environmentRotationY", "0.0")}})`
-                        );
-                    },
-                    { features: ["renderer:ssr"] },
-                ),
-            );
-            return { kind: "ssr-task" };
-        }
+        case "createLines":
+            return reachCreateLines(site);
+        case "createLineMaterial":
+            return reachCreateLineMaterial(site);
+        case "updateLineSystem":
+            return reachUpdateLineSystem(site);
+        case "createGridMaterial":
+            return reachCreateGridMaterial(site);
+        case "createLinearDepthMaterial":
+            return reachCreateLinearDepthMaterial(site);
+        case "loadSkybox":
+            return reachLoadSkybox(site);
+        case "loadCubeTexture":
+            return reachLoadCubeTexture(site);
+        case "prefilterCubeTexture":
+            return reachPrefilterCubeTexture(site);
+        case "createDepthPyramid":
+            return reachCreateDepthPyramid(site);
+        case "createDepthPyramidTask":
+            return reachCreateDepthPyramidTask(site);
+        case "createScreenSpaceReflectionTask":
+            return reachCreateScreenSpaceReflectionTask(site);
         case "enableScreenSpaceReflectionReducedResolution": {
             reachFeature(state, "renderer:ssr", call.node);
             return { kind: "ssr-reduced-resolution" };
         }
-        case "createGenerateMipMapsTask": {
-            const opts =
-                argument(call, 0) ??
-                refuse(
-                    call.node,
-                    "createGenerateMipMapsTask takes its config.",
-                );
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            const filterField = objectField(opts, "filter");
-            const tentFilter =
-                filterField !== undefined &&
-                generationValue(filterField) !== undefined;
-            if (
-                tentFilter &&
-                engineConstantName(filterField) !== "tentMipmapFilter"
-            )
-                refuse(
-                    filterField.node,
-                    "createGenerateMipMapsTask's filter is tentMipmapFilter or omitted here.",
-                );
-            if (filterField) state.consumedOptions.add(filterField);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, tentFilter),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        const scene = at(2).cpp;
-                        const targetField = bag.field?.("targetTexture");
-                        const targetCpp =
-                            targetField?.handle === "render-target"
-                                ? targetField.cpp
-                                : (targetField?.asHandle?.("render-target") ??
-                                  bag.fail(
-                                      "createGenerateMipMapsTask requires targetTexture.",
-                                  ));
-                        return (
-                            `bbl::create_generate_mipmaps_task(${engine}, ${scene}, ` +
-                            `bbl::GenerateMipMapsTaskOptions{${taskNameCpp(bag, name, "generate-mipmaps")}, ${targetCpp}, ${tentFilter ? "true" : "false"}})`
-                        );
-                    },
-                    { features: ["renderer:ssr"] },
-                ),
-            );
-            return undefined;
-        }
-        case "createScreenSpaceReflectionCompositeTask": {
-            const opts =
-                argument(call, 0) ??
-                refuse(
-                    call.node,
-                    "createScreenSpaceReflectionCompositeTask takes its config.",
-                );
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            const colorExpr = objectField(opts, "colorTexture");
-            const specExpr = objectField(opts, "specularTexture");
-            if (colorExpr)
-                renderTextureSlot(
-                    state,
-                    colorExpr,
-                    "createScreenSpaceReflectionCompositeTask colorTexture",
-                    { sampling: "color" },
-                );
-            if (specExpr)
-                renderTextureSlot(
-                    state,
-                    specExpr,
-                    "createScreenSpaceReflectionCompositeTask specularTexture",
-                    { sampling: "color" },
-                );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        const scene = at(2).cpp;
-                        const reflField = bag.field?.("reflections");
-                        const reflCpp =
-                            reflField?.handle === "task"
-                                ? reflField.cpp
-                                : (reflField?.asHandle?.("task") ??
-                                  bag.fail(
-                                      "createScreenSpaceReflectionCompositeTask requires reflections.",
-                                  ));
-                        const colorField = bag.field?.("colorTexture");
-                        const colorCpp = colorField
-                            ? renderTextureOptionCpp(bag, name, "colorTexture")
-                            : `${recordAt(`${engine}.frame_tasks`, reflCpp)}.ssr.source_texture`;
-                        const specCpp = renderTextureOptionCpp(
-                            bag,
-                            name,
-                            "specularTexture",
-                        );
-                        const strengthCpp = bagOptions(bag, name).number(
-                            "strength",
-                            "1.0",
-                        );
-                        return `bbl::create_ssr_composite_task(${engine}, ${scene}, ${recordCpp(
-                            "bbl::SsrCompositeTaskOptions",
-                            [
-                                [
-                                    "name",
-                                    taskNameCpp(
-                                        bag,
-                                        name,
-                                        "screen-space-reflection-composite",
-                                    ),
-                                ],
-                                ["reflections_task", reflCpp],
-                                ["color_texture", colorCpp],
-                                ["specular_texture", specCpp],
-                                ["strength", strengthCpp],
-                            ],
-                        )})`;
-                    },
-                    { features: ["renderer:ssr"] },
-                ),
-            );
-            return { kind: "ssr-composite-task" };
-        }
-        case "enableVolumetricFog": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(
-                state,
-                "material:pbr-linear-image-processing",
-                call.node,
-            );
-            const engineArg = args[1];
-            const samples =
-                engineArg?.kind === "engine" ? (engineArg.samples ?? 4) : 4;
-            const opts =
-                argument(call, 2) ??
-                refuse(call.node, "enableVolumetricFog takes its options.");
-            const densityChoices = collectFogDensityChoices(state, opts);
-            const singleDensity =
-                densityChoices.length === 1 ? densityChoices[0]! : undefined;
-            const densitySourceField = fogOptionField(opts, "densitySource");
-            const density = singleDensity ?? NO_FOG_DENSITY;
-            if (densitySourceField && singleDensity && !singleDensity.called) {
-                state.consumedOptions.add(densitySourceField);
-            }
-            const depthMapField = fogOptionField(opts, "depthMapping");
-            let depthMapping: VolumetricFogReachBuilder["depthMapping"] = {
-                kind: "power",
-                exponent: 2,
-            };
-            if (depthMapField) {
-                const label = "enableVolumetricFog depthMapping";
-                const fields = fogFields(state, depthMapField);
-                const field = (name: string) =>
-                    fields(name, isNumber, `${label}.${name}`, "number");
-                const kind = fields(
-                    "kind",
-                    isString,
-                    `${label}.kind`,
-                    "string",
-                );
-                if (kind !== "linear" && kind !== "log" && kind !== "power")
-                    refuse(
-                        depthMapField.node,
-                        `${label} must fold to a constant { kind: 'linear' | 'log' | 'power' }.`,
-                    );
-                const exponent = field("exponent");
-                const offset = field("offset");
-                depthMapping = {
-                    kind,
-                    ...(exponent === undefined ? {} : { exponent }),
-                    ...(offset === undefined ? {} : { offset }),
-                };
-                state.consumedOptions.add(depthMapField);
-            }
-            const rayDistField = fogOptionField(opts, "rayDistanceSampling");
-            const rayDistKnown =
-                rayDistField !== undefined
-                    ? generationValue(rayDistField)
-                    : false;
-            const rayDistanceChoices: readonly boolean[] =
-                typeof rayDistKnown === "boolean"
-                    ? [rayDistKnown]
-                    : [false, true];
-            const rayDistanceSampling = rayDistKnown === true;
-
-            const temporalField = fogOptionField(opts, "temporalReprojection");
-            const temporalKnown =
-                temporalField !== undefined
-                    ? generationValue(temporalField)
-                    : false;
-            const temporalChoices: readonly boolean[] =
-                typeof temporalKnown === "boolean"
-                    ? [temporalKnown]
-                    : [false, true];
-            const temporalReprojection = temporalKnown === true;
-
-            const sunField = fogOptionField(opts, "sun");
-            const sunReached = sunField
-                ? state.walk.runtimeValue(sunField)
-                : undefined;
-            let sunShadowType: "none" | "esm" | "pcf" | "csm" = "none";
-            let sunShadowChoices: readonly ("none" | "esm" | "pcf" | "csm")[] =
-                ["none"];
-            if (sunReached?.kind === "light") {
-                const identity = sunReached.value.lightIdentity;
-                const recorded = identity
-                    ? state.sceneManifest.shadowFiltersForLight(identity)
-                    : [];
-                if (recorded.length > 1) {
-                    sunShadowType = recorded[0]!;
-                    sunShadowChoices = ["none", ...recorded];
-                } else if (recorded.length === 1) {
-                    sunShadowType = recorded[0]!;
-                    sunShadowChoices =
-                        identity?.shadowGeneratorIndex !== undefined
-                            ? [recorded[0]!]
-                            : ["none", recorded[0]!];
-                } else if (identity?.shadowGeneratorIndex !== undefined) {
-                    sunShadowType = state.sceneManifest.shadowGeneratorFilter(
-                        identity.shadowGeneratorIndex,
-                    );
-                    sunShadowChoices = [sunShadowType];
-                }
-            }
-            const sunIdentity =
-                sunReached?.kind === "light"
-                    ? sunReached.value.lightIdentity
-                    : undefined;
-            const builder: VolumetricFogReachBuilder = {
-                programId: -1,
-                depthMapping,
-                rayDistanceSampling,
-                temporalReprojection,
-                density,
-                sunShadowType,
-                ...(sunIdentity
-                    ? { sunIdentity }
-                    : sunField && generationValue(sunField) !== undefined
-                      ? { sunUnknown: true as const }
-                      : {}),
-                selfShadow: false,
-                farField: false,
-                shadowControls: false,
-                ...(args[0]?.kind === "scene"
-                    ? { sceneValue: args[0].value }
-                    : {}),
-                mediumTerms: [],
-                volumes: null,
-                selectedLights: null,
-                clusteredLights: null,
-                samples,
-                ...(rayDistanceChoices.length > 1
-                    ? { rayDistanceChoices }
-                    : {}),
-                ...(temporalChoices.length > 1 ? { temporalChoices } : {}),
-                ...(sunShadowChoices.length > 1 ? { sunShadowChoices } : {}),
-                ...(densityChoices.length > 1 ? { densityChoices } : {}),
-            };
-            state.volumetricFogs.push(builder);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        state.volumetricFogs.length - 1,
-                        rayDistanceChoices.join(","),
-                        temporalChoices.join(","),
-                        sunShadowChoices.join(","),
-                        JSON.stringify(densityChoices),
-                        samples,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const scene = at(0).cpp;
-                        const rootBag = at(2);
-                        const dmKindCpp =
-                            builder.depthMapping.kind === "linear"
-                                ? "bbl::VolumetricFogDepthMappingKind::linear"
-                                : builder.depthMapping.kind === "log"
-                                  ? "bbl::VolumetricFogDepthMappingKind::log"
-                                  : "bbl::VolumetricFogDepthMappingKind::power";
-                        const dmExpCpp = floatLiteral(
-                            builder.depthMapping.exponent ?? 2,
-                        );
-                        const dmOffsetCpp = floatLiteral(
-                            builder.depthMapping.offset ?? 0,
-                        );
-
-                        const spellArm = (bag: SpelledField): string => {
-                            if (bag.arms) {
-                                const cond =
-                                    bag.arms.condition.boolean?.() ??
-                                    `bbl::ir::truthy(${bag.arms.condition.boxed?.() ?? bag.arms.condition.cpp})`;
-                                return `(${cond} ? ${spellArm(bag.arms.then)} : ${spellArm(bag.arms.otherwise)})`;
-                            }
-                            const {
-                                field: getField,
-                                number: optNum,
-                                boolean: optBool,
-                            } = bagOptions(bag, name);
-                            const optColor3 = (
-                                field: string,
-                                fallback: string,
-                            ) => {
-                                const f = getField(field);
-                                if (!f) return fallback;
-                                const expr = fogOptionField(opts, field);
-                                const known = expr && knownColor3(expr);
-                                if (known) {
-                                    return `bbl::Color3d{${known.map(doubleLiteral).join(", ")}}`;
-                                }
-                                return `bbl::Color3d{${runtimeColor3dLanes(
-                                    f,
-                                    () =>
-                                        f.fail(
-                                            `enableVolumetricFog ${field} must be a 3-component color.`,
-                                        ),
-                                ).join(", ")}}`;
-                            };
-                            const sunOpt = getField("sun");
-                            const sunCpp = sunOpt
-                                ? (sunOpt.optionalHandle?.("light") ??
-                                  (sunOpt.handle === "light"
-                                      ? `std::optional<bbl::LightHandle>{${sunOpt.cpp}}`
-                                      : `std::optional<bbl::LightHandle>{${sunOpt.asHandle?.("light") ?? sunOpt.fail("enableVolumetricFog sun must be a light handle.")}}`))
-                                : "std::nullopt";
-                            const rayCpp =
-                                rayDistanceChoices.length > 1
-                                    ? optBool("rayDistanceSampling", "false")
-                                    : builder.rayDistanceSampling
-                                      ? "true"
-                                      : "false";
-                            const tempCpp =
-                                temporalChoices.length > 1
-                                    ? optBool("temporalReprojection", "false")
-                                    : builder.temporalReprojection
-                                      ? "true"
-                                      : "false";
-
-                            const common = [
-                                ["density", optNum("density", "0.0")],
-                                ["height", optNum("height", "0.0")],
-                                [
-                                    "height_falloff",
-                                    optNum("heightFalloff", "0.0"),
-                                ],
-                                ["max_density", optNum("maxDensity", "1.0")],
-                                [
-                                    "albedo",
-                                    optColor3(
-                                        "albedo",
-                                        "bbl::Color3d{1.0, 1.0, 1.0}",
-                                    ),
-                                ],
-                                [
-                                    "ambient_radiance",
-                                    optColor3(
-                                        "ambientRadiance",
-                                        "bbl::Color3d{0.1, 0.1, 0.1}",
-                                    ),
-                                ],
-                                ["sun", sunCpp],
-                                [
-                                    "sun_radiance_scale",
-                                    optNum("sunRadianceScale", "1.0"),
-                                ],
-                                [
-                                    "shadows_enabled",
-                                    optBool("shadowsEnabled", "true"),
-                                ],
-                                ["anisotropy", optNum("anisotropy", "0.0")],
-                                [
-                                    "max_distance",
-                                    optNum(
-                                        "maxDistance",
-                                        `bbl::default_volumetric_fog_distance(${engine}, ${scene})`,
-                                    ),
-                                ],
-                                ["tile_size", optNum("tileSize", "16.0")],
-                                ["depth_slices", optNum("depthSlices", "64.0")],
-                                ["depth_mapping_kind", dmKindCpp],
-                                ["depth_mapping_exponent", dmExpCpp],
-                                ["depth_mapping_offset", dmOffsetCpp],
-                                ["ray_distance_sampling", rayCpp],
-                                ["temporal_reprojection", tempCpp],
-                                [
-                                    "temporal_history_weight",
-                                    optNum("temporalHistoryWeight", "0.9"),
-                                ],
-                            ] as const;
-
-                            if (!builder.variantPrograms)
-                                return recordCpp("bbl::VolumetricFogOptions", [
-                                    ["program_id", `${builder.programId}u`],
-                                    ...common,
-                                    [
-                                        "density_uniform_float_count",
-                                        `${builder.density.uniformFloatCount}u`,
-                                    ],
-                                    [
-                                        "density_callbacks",
-                                        fogSourceCallbacksCpp(
-                                            getField("densitySource"),
-                                            builder.density.called,
-                                        ),
-                                    ],
-                                ]);
-
-                            const dsField = getField("densitySource");
-                            const sampled = densityChoices.some(
-                                (choice) => choice.sampleExpression !== null,
-                            );
-                            const dsMatchCases = densityChoices
-                                .map((c, idx) =>
-                                    c.shader === null
-                                        ? ""
-                                        : `if (ds_shader == ${stringLiteral(c.shader)}${sampled ? ` && ds_sample == ${stringLiteral(c.sampleExpression ?? "")}` : ""}) { density_idx = ${idx}; o.density_uniform_float_count = ${c.uniformFloatCount}u; }`,
-                                )
-                                .filter(Boolean)
-                                .join(" else ");
-                            const dsDispatchCpp = dsField
-                                ? `int density_idx = -1; ` +
-                                  `o.density_uniform_float_count = 0u; ` +
-                                  `{ const bbl::ir::Value ds_val = ${dsField.boxed?.() ?? dsField.cpp}; ` +
-                                  `if (!bbl::ir::is_nullish(ds_val)) { ` +
-                                  `const std::string ds_shader = bbl::ir::to_string(bbl::ir::get(ds_val, "shader")); ` +
-                                  (sampled
-                                      ? `const bbl::ir::Value ds_expression = bbl::ir::get(ds_val, "sampleExpression"); ` +
-                                        `const std::string ds_sample = bbl::ir::is_nullish(ds_expression) ? std::string() : bbl::ir::to_string(ds_expression); `
-                                      : "") +
-                                  `${dsMatchCases} ` +
-                                  `o.density_callbacks = bbl::ir::fog_source_callbacks(ds_val); } } `
-                                : `int density_idx = -1; o.density_uniform_float_count = 0u; `;
-                            const programSelectCpp = fogVariantSelectorCpp(
-                                builder.variantPrograms,
-                                "o.ray_distance_sampling",
-                                "o.temporal_reprojection",
-                                `bbl::light_shadow_filter_index(${engine}, o.sun)`,
-                                "density_idx",
-                                "false",
-                            );
-                            return (
-                                `[&]() { ` +
-                                `auto o = ${recordCpp("bbl::VolumetricFogOptions", common)}; ` +
-                                dsDispatchCpp +
-                                `o.program_id = ${programSelectCpp}; ` +
-                                `return o; }()`
-                            );
-                        };
-                        return `bbl::enable_volumetric_fog(${engine}, ${scene}, ${spellArm(rootBag)})`;
-                    },
-                    {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "material:pbr-linear-image-processing",
-                        ],
-                    },
-                ),
-            );
-            return { kind: "volumetric-fog", builder };
-        }
+        case "createGenerateMipMapsTask":
+            return reachCreateGenerateMipMapsTask(site);
+        case "createScreenSpaceReflectionCompositeTask":
+            return reachCreateScreenSpaceReflectionCompositeTask(site);
+        case "enableVolumetricFog":
+            return reachEnableVolumetricFog(site);
         case "enableVolumetricFogColorField":
-        case "enableVolumetricFogEmissionField": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    `${name} requires a VolumetricFog handle from enableVolumetricFog.`,
-                );
-            }
-            const fieldArg =
-                argument(call, 1) ??
-                refuse(call.node, `${name} takes its field options.`);
-            const isColor = name === "enableVolumetricFogColorField";
-            const { shader, uniformFloatCount, called } = fogShaderSource(
-                state,
-                fieldArg,
-                `${name} field`,
-            );
-            if (!called) {
-                state.consumedOptions.add(fieldArg);
-            }
-            const key = isColor ? "fog-color-field" : "fog-emission-field";
-            if (!fogArg.builder.mediumTerms.some((t) => t.key === key)) {
-                fogArg.builder.mediumTerms.push(
-                    isColor
-                        ? {
-                              key,
-                              label: "colour field",
-                              uniformFloatCount,
-                              shader,
-                              tint: "fogColorAt(mediumPosition)",
-                          }
-                        : {
-                              key,
-                              label: "emission field",
-                              uniformFloatCount,
-                              shader,
-                              emission: "fogEmissionAt(mediumPosition,cell.a)",
-                          },
-                );
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    // A called source's count is the run's, which paths may differ on.
-                    preparedKey(name, called ? "run" : uniformFloatCount),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const install = isColor
-                            ? "bbl::enable_volumetric_fog_color_field"
-                            : "bbl::enable_volumetric_fog_emission_field";
-                        const source = at(1);
-                        const floats = called
-                            ? `static_cast<std::uint32_t>(${optionCpp(source.field?.("uniformFloatCount"), "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`
-                            : `${uniformFloatCount}u`;
-                        return `${install}(${engine}, ${fogCpp}, ${floats}, ${fogSourceCallbacksCpp(source, called)})`;
-                    },
-                    { features: ["renderer:volumetric-fog"] },
-                ),
-            );
-            return undefined;
-        }
-        case "enableVolumetricFogShadowControls": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogShadowControls requires a VolumetricFog handle.",
-                );
-            }
-            fogArg.builder.shadowControls = true;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const { number } = bagOptions(operands[1], name);
-                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${number("shadowDarkening", "0.0")}, ${number("shadowHardness", "0.0")}, ${number("shadowedRayIntensity", "1.0")})`;
-                    },
-                    { features: ["renderer:volumetric-fog"] },
-                ),
-            );
-            return { kind: "volumetric-fog-shadow-controls" };
-        }
-        case "enableVolumetricFogEnvironmentAmbient": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogEnvironmentAmbient requires a VolumetricFog handle.",
-                );
-            }
-            if (
-                !fogArg.builder.mediumTerms.some(
-                    (t) => t.key === "fog-environment-ambient",
-                )
-            ) {
-                fogArg.builder.mediumTerms.push({
-                    key: "fog-environment-ambient",
-                    label: "environment ambient",
-                    uniformFloatCount: 36,
-                    shader: "",
-                    ambient: "fogEnvironmentAmbient(mediumRay)",
-                });
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const { number } = bagOptions(operands[1], name);
-                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${number("intensity", "1.0")})`;
-                    },
-                    { features: ["renderer:volumetric-fog"] },
-                ),
-            );
-            return { kind: "volumetric-fog-environment-ambient" };
-        }
-        case "enableVolumetricFogFarField": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogFarField requires a VolumetricFog handle.",
-                );
-            }
-            fogArg.builder.farField = true;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const { number } = bagOptions(operands[1], name);
-                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${number("maxOpacity", "1.0")}, ${number("skyDistance", "std::numeric_limits<double>::infinity()")})`;
-                    },
-                    { features: ["renderer:volumetric-fog"] },
-                ),
-            );
-            return { kind: "volumetric-fog-far-field" };
-        }
-        case "enableVolumetricFogSelfShadowing": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogSelfShadowing requires a VolumetricFog handle.",
-                );
-            }
-            fogArg.builder.selfShadow = true;
-            const opts = argument(call, 1);
-            const surfaces =
-                (opts &&
-                    fogFields(state, opts)(
-                        "surfaces",
-                        isBoolean,
-                        `${name} surfaces`,
-                        "boolean",
-                    )) ??
-                false;
-            if (surfaces) {
-                state.sceneManifest.recordVolumetricFogSelfShadowSurfaces();
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const { number } = bagOptions(operands[1], name);
-                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${number("resolution", "64.0")}, ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
-                    },
-                    {
-                        features: ["renderer:volumetric-fog"],
-                    },
-                ),
-            );
-            return { kind: "volumetric-fog-self-shadow" };
-        }
-        case "createFogVolumeNoiseData": {
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name), (_engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const bag = at(0);
-                    const { number: optNum } = bagOptions(bag, name);
-                    return (
-                        `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
-                        `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
-                        `static_cast<std::uint32_t>(${optNum("frequency", "4.0")}), ` +
-                        `static_cast<std::uint32_t>(${optNum("octaves", "3.0")}), ` +
-                        `${optNum("contrast", "1.5")}, ` +
-                        `static_cast<std::uint32_t>(${optNum("seed", "1.0")})))`
-                    );
-                }),
-            );
-            return undefined;
-        }
-        case "createFogVolumeDensityTexture": {
-            state.preparedCalls.set(
-                call,
-                preparedCall(preparedKey(name), (_engine, operands) => {
-                    const at = spelledOperand(call, name, operands);
-                    const engCpp = at(0).cpp;
-                    const bag = at(1);
-                    const w = bag.field?.("width");
-                    const h = bag.field?.("height");
-                    const d = bag.field?.("depth");
-                    const data = bag.field?.("data");
-                    if (!w || !h || !d || !data) {
-                        refuse(
-                            call.node,
-                            "createFogVolumeDensityTexture requires width, height, depth, and data.",
-                        );
-                    }
-                    return (
-                        `bbl::StoredTexture(bbl::create_fog_volume_density_texture(${engCpp}, ` +
-                        `static_cast<std::uint32_t>(${spelledNumber(w, "width")}), ` +
-                        `static_cast<std::uint32_t>(${spelledNumber(h, "height")}), ` +
-                        `static_cast<std::uint32_t>(${spelledNumber(d, "depth")}), ` +
-                        `bbl::ir::u8_array(${data.cpp}, "fog volume density data")))`
-                    );
-                }),
-            );
-            return { kind: "texture", storage: "pixels" };
-        }
-        case "createFogVolume": {
-            const opts =
-                argument(call, 0) ??
-                refuse(call.node, "createFogVolume takes its options.");
-            const maskField = finalObjectField(opts, "densityMask");
-            let maskKey: FogMaskKey | undefined;
-            if (maskField) {
-                const texField = finalObjectField(maskField, "texture");
-                const texRead = texField && unview(texField);
-                maskKey =
-                    texRead?.kind === "local"
-                        ? (state.values.get(texRead.local) ?? texRead.local)
-                        : texRead;
-            }
-            const dsField = finalObjectField(opts, "densitySource");
-            let densitySource:
-                | {
-                      readonly shader: string;
-                      readonly functionName: string;
-                      readonly includes?: readonly string[];
-                      readonly uniformFloatCount: number;
-                  }
-                | undefined;
-            let densityCalled = false;
-            if (dsField) {
-                const label = "createFogVolume densitySource";
-                const field = fogFields(state, dsField);
-                const functionName = field(
-                    "functionName",
-                    isString,
-                    `${label}.functionName`,
-                    "string",
-                );
-                if (functionName === undefined)
-                    refuse(
-                        dsField.node,
-                        `${label} requires a constant functionName.`,
-                    );
-                const includes = field(
-                    "includes",
-                    isStringList,
-                    `${label}.includes`,
-                    "list of WGSL strings",
-                );
-                const { called, ...source } = fogShaderSource(
-                    state,
-                    dsField,
-                    label,
-                    field,
-                );
-                densitySource = {
-                    ...source,
-                    functionName,
-                    ...(includes?.length ? { includes } : {}),
-                };
-                densityCalled = called;
-                if (!called) {
-                    state.consumedOptions.add(dsField);
-                }
-            }
-            const hasMask = maskField !== undefined;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        hasMask,
-                        densitySource?.functionName ?? "",
-                        densitySource?.uniformFloatCount ?? 0,
-                        densityCalled,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        if (!bag.field) {
-                            const boxedBag = bag.boxed?.() ?? bag.cpp;
-                            return (
-                                `bbl::create_fog_volume(${engine}, [&]() { ` +
-                                `bbl::FogVolumeOptions o; ` +
-                                `bbl::populate_fog_volume_options_from_value(o, ${boxedBag}); ` +
-                                `o.density_source_name = ${JSON.stringify(densitySource?.functionName ?? "")}; ` +
-                                `o.density_uniform_float_count = ${densitySource?.uniformFloatCount ?? 0}u; ` +
-                                `o.density_callbacks = ${fogSourceCallbacksCpp(bag.copied?.field("densitySource"), densityCalled)}; ` +
-                                `return o; }())`
-                            );
-                        }
-                        const {
-                            number: optNum,
-                            boolean: optBool,
-                            text: optStr,
-                        } = bagOptions(bag, name);
-                        const optVec3 = (
-                            field: string,
-                            fallback: string,
-                            typeName: "bbl::Vec3" | "bbl::Color3",
-                        ) => {
-                            const f = bag.field?.(field);
-                            if (!f) return fallback;
-                            const expr = objectField(opts, field);
-                            const known = expr && knownColor3(expr);
-                            if (known) {
-                                return `${typeName}{${known.map(floatLiteral).join(", ")}}`;
-                            }
-                            return `${typeName}{${runtimeColor3Lanes(f, () =>
-                                f.fail(
-                                    `createFogVolume ${field} must be a 3-tuple.`,
-                                ),
-                            ).join(", ")}}`;
-                        };
-                        const densityCpp = optNum("density", "0.0");
-                        const maxDensityCpp = optNum("maxDensity", densityCpp);
-                        const fadeField = bag.field?.("distanceFade");
-                        const boundsField = bag.field?.("bounds");
-                        const maskBag = bag.field?.("densityMask");
-                        const mask: (readonly [string, string])[] = [];
-                        if (maskBag) {
-                            const texF = maskBag.field?.("texture");
-                            if (!texF) {
-                                return maskBag.fail(
-                                    "createFogVolume densityMask requires texture.",
-                                );
-                            }
-                            const tilF = maskBag.field?.("tiling");
-                            const offF = maskBag.field?.("offset");
-                            const tilCpp = tilF
-                                ? `bbl::Vec3{${runtimeColor3Lanes(tilF, () => tilF.fail("densityMask.tiling must be a 3-tuple.")).join(", ")}}`
-                                : "bbl::Vec3{1.0f, 1.0f, 1.0f}";
-                            const offCpp = offF
-                                ? `bbl::Vec3{${runtimeColor3Lanes(offF, () => offF.fail("densityMask.offset must be a 3-tuple.")).join(", ")}}`
-                                : "bbl::Vec3{0.0f, 0.0f, 0.0f}";
-                            const texCpp =
-                                texF.handle === "texture"
-                                    ? texF.cpp
-                                    : (texF.asHandle?.("texture") ??
-                                      texF.fail(
-                                          "densityMask.texture must be a Texture3D.",
-                                      ));
-                            mask.push(
-                                ["density_mask_texture", texCpp],
-                                ["density_mask_tiling", tilCpp],
-                                ["density_mask_offset", offCpp],
-                            );
-                        }
-                        const before: (readonly [string, string])[] = [
-                            [
-                                "name",
-                                optStr("name", 'std::string("fog-volume")'),
-                            ],
-                            ["shape", optStr("shape", 'std::string("box")')],
-                            [
-                                "size",
-                                optVec3(
-                                    "size",
-                                    "bbl::Vec3{1.0f, 1.0f, 1.0f}",
-                                    "bbl::Vec3",
-                                ),
-                            ],
-                            ["space", optStr("space", 'std::string("world")')],
-                            ["enabled", optBool("enabled", "true")],
-                            ["density", densityCpp],
-                            ["max_density", maxDensityCpp],
-                            [
-                                "albedo",
-                                optVec3(
-                                    "albedo",
-                                    "bbl::Color3{1.0f, 1.0f, 1.0f}",
-                                    "bbl::Color3",
-                                ),
-                            ],
-                            ["height", optNum("height", "0.0")],
-                            ["height_falloff", optNum("heightFalloff", "0.0")],
-                            ["edge_fade", optNum("edgeFade", "0.0")],
-                            [
-                                "blend_mode",
-                                optStr("blendMode", 'std::string("additive")'),
-                            ],
-                        ];
-                        const after: (readonly [string, string])[] = [
-                            ...mask,
-                            [
-                                "density_source_name",
-                                JSON.stringify(
-                                    densitySource?.functionName ?? "",
-                                ),
-                            ],
-                            [
-                                "density_uniform_float_count",
-                                `${densitySource?.uniformFloatCount ?? 0}u`,
-                            ],
-                            [
-                                "density_callbacks",
-                                fogSourceCallbacksCpp(
-                                    bag.field?.("densitySource"),
-                                    densityCalled,
-                                ),
-                            ],
-                        ];
-                        if (!boundsField && !fadeField)
-                            return `bbl::create_fog_volume(${engine}, ${recordCpp("bbl::FogVolumeOptions", [...before, ...after])})`;
-                        return `bbl::create_fog_volume(${engine}, [&]() { ${[
-                            `auto o = ${recordCpp("bbl::FogVolumeOptions", before)};`,
-                            ...(boundsField
-                                ? [
-                                      `bbl::set_fog_volume_options_bounds(o, ${boundsField.boxed?.() ?? boundsField.cpp});`,
-                                  ]
-                                : []),
-                            ...(fadeField
-                                ? [
-                                      `bbl::set_fog_volume_options_distance_fade(o, ${fadeField.cpp});`,
-                                  ]
-                                : []),
-                            ...after.map(
-                                ([field, value]) => `o.${field} = ${value};`,
-                            ),
-                        ].join(" ")} return o; }())`;
-                    },
-                ),
-            );
-            return {
-                kind: "fog-volume",
-                ...(maskKey !== undefined ? { maskKey } : {}),
-                ...(densitySource !== undefined ? { densitySource } : {}),
-            };
-        }
-        case "enableVolumetricFogVolumes": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogVolumes requires a VolumetricFog handle.",
-                );
-            }
-            const volsArg =
-                argument(call, 1) ??
-                refuse(
-                    call.node,
-                    "enableVolumetricFogVolumes takes a volumes array.",
-                );
-            const volsExpr = unview(volsArg);
-            const reachedVols: Extract<Reached, { kind: "fog-volume" }>[] = [];
-            if (volsExpr.kind === "array") {
-                for (const el of volsExpr.elements) {
-                    if (el.spread) {
-                        refuse(
-                            volsArg.node,
-                            "enableVolumetricFogVolumes does not support spread elements yet.",
-                        );
-                    }
-                    const r = state.walk.runtimeValue(el.value);
-                    if (r?.kind === "fog-volume") reachedVols.push(r);
-                    else
-                        refuse(
-                            el.value.node,
-                            "enableVolumetricFogVolumes elements must be known FogVolume handles.",
-                        );
-                }
-            } else {
-                refuse(
-                    volsArg.node,
-                    "enableVolumetricFogVolumes requires an array literal of known FogVolume handles.",
-                );
-            }
-            const masks = new Set<FogMaskKey>();
-            const sources: {
-                shader: string;
-                functionName: string;
-                includes?: readonly string[];
-                uniformFloatCount: number;
-            }[] = [];
-            for (const v of reachedVols) {
-                if (v.maskKey !== undefined) masks.add(v.maskKey);
-                if (v.densitySource) sources.push(v.densitySource);
-            }
-            fogArg.builder.volumes = {
-                count: reachedVols.length,
-                maskCount: masks.size,
-                sources,
-            };
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, reachedVols.length, masks.size),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const volsCpp = at(1).cpp;
-                        const enableCall = `bbl::enable_volumetric_fog_volumes(${engine}, ${fogCpp}, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume"))`;
-                        if (!fogArg.builder.variantPrograms) {
-                            return enableCall;
-                        }
-                        const selectVolsCpp = fogVariantSelectorCpp(
-                            fogArg.builder.variantPrograms,
-                            "fog_rec.ray_distance_sampling",
-                            "fog_rec.temporal_reprojection",
-                            `bbl::light_shadow_filter_index(${engine}, fog_rec.sun)`,
-                            "-1",
-                            "true",
-                        );
-                        return `[&]() { const auto fog_h = ${fogCpp}; bbl::enable_volumetric_fog_volumes(${engine}, fog_h, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume")); const auto& fog_rec = bbl::handle_at(${engine}.volumetric_fogs, fog_h); bbl::set_volumetric_fog_program_id(${engine}, fog_h, ${selectVolsCpp}); }()`;
-                    },
-                    {
-                        features: ["renderer:volumetric-fog"],
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "enableVolumetricFogLights": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogLights requires a VolumetricFog handle.",
-                );
-            }
-            const lightsArg =
-                argument(call, 1) ??
-                refuse(
-                    call.node,
-                    "enableVolumetricFogLights takes a lights array.",
-                );
-            const lightsExpr = unview(lightsArg);
-            const selectedLights: Array<{
-                readonly kind: "directional" | "point" | "spot" | "hemispheric";
-                readonly falloff: "standard" | "physical";
-                readonly shadowType: "none" | "esm" | "pcf" | "csm";
-            }> = [];
-            if (lightsExpr.kind !== "array") {
-                refuse(
-                    lightsArg.node,
-                    "enableVolumetricFogLights requires an array literal of light entries.",
-                );
-            }
-            for (const el of lightsExpr.elements) {
-                if (el.spread) {
-                    refuse(
-                        lightsArg.node,
-                        "enableVolumetricFogLights does not support spread elements yet.",
-                    );
-                }
-                const lightField = objectField(el.value, "light");
-                // An entry the program keeps by name, to change its scale.
-                const entry = lightField
-                    ? undefined
-                    : state.walk.runtimeValue(el.value);
-                const lightReached = lightField
-                    ? state.walk.runtimeValue(lightField)
-                    : entry?.kind === "record"
-                      ? recordField(state, entry, "light")
-                      : undefined;
-                if (lightReached?.kind !== "light") {
-                    refuse(
-                        el.value.node,
-                        "enableVolumetricFogLights entry.light must be a known light handle.",
-                    );
-                }
-                const kind = lightReached.value.lightKind;
-                if (
-                    kind !== "directional" &&
-                    kind !== "point" &&
-                    kind !== "spot" &&
-                    kind !== "hemispheric"
-                ) {
-                    refuse(
-                        el.value.node,
-                        `enableVolumetricFogLights does not support light kind '${kind ?? "unknown"}'.`,
-                    );
-                }
-                const field = fogFields(state, el.value);
-                const falloff =
-                    field(
-                        "falloff",
-                        isOneOf("standard", "physical"),
-                        "enableVolumetricFogLights entry.falloff",
-                        "'standard' or 'physical'",
-                    ) ?? "standard";
-                const sgIndex =
-                    lightReached.value.lightIdentity?.shadowGeneratorIndex;
-                const shadowsEnabled =
-                    field(
-                        "shadows",
-                        isBoolean,
-                        "enableVolumetricFogLights entry.shadows",
-                        "boolean",
-                    ) ?? sgIndex !== undefined;
-                const shadowType: "none" | "esm" | "pcf" | "csm" =
-                    shadowsEnabled && sgIndex !== undefined
-                        ? state.sceneManifest.shadowGeneratorFilter(sgIndex)
-                        : "none";
-                selectedLights.push({ kind, falloff, shadowType });
-            }
-            fogArg.builder.selectedLights = selectedLights;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        selectedLights
-                            .map(
-                                (s) => `${s.kind}:${s.falloff}:${s.shadowType}`,
-                            )
-                            .join(","),
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const lightsCpp = at(1).cpp;
-                        return (
-                            `bbl::enable_volumetric_fog_lights(${engine}, ${fogCpp}, ` +
-                            `[&](const bbl::ir::Value& arr) { ` +
-                            `const auto list = bbl::ir::array_of(arr); ` +
-                            `std::vector<bbl::VolumetricFogLightEntry> entries; ` +
-                            `entries.reserve(list.size()); ` +
-                            `for (const auto& item : list) { ` +
-                            `bbl::VolumetricFogLightEntry e{}; ` +
-                            `e.light = bbl::ir::unbox_engine<bbl::LightHandle>(bbl::ir::get(item, "light"), "a volumetric fog light"); ` +
-                            `e.radiance_scale = bbl::ir::fog_radiance_scale(item); ` +
-                            `const auto sh = bbl::ir::get(item, "shadows"); ` +
-                            `e.has_explicit_shadows = !bbl::ir::is_nullish(sh); ` +
-                            `e.shadows = e.has_explicit_shadows ? bbl::ir::truthy(sh) : false; ` +
-                            `const auto fo = bbl::ir::get(item, "falloff"); ` +
-                            `e.falloff_physical = !bbl::ir::is_nullish(fo) && bbl::ir::to_string(fo) == "physical"; ` +
-                            `entries.push_back(std::move(e)); ` +
-                            `} return entries; }(${lightsCpp}))`
-                        );
-                    },
-                    {
-                        features: ["renderer:volumetric-fog"],
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "enableVolumetricFogClusteredLights": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(state, "light:clustered", call.node);
-            const fogArg = args[0];
-            const containerArg = args[1];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogClusteredLights requires a VolumetricFog handle.",
-                );
-            }
-            if (containerArg?.kind !== "clustered-light-container") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogClusteredLights requires a clustered light container.",
-                );
-            }
-            const optsArg = argument(call, 2);
-            const falloff =
-                (optsArg &&
-                    fogFields(state, optsArg)(
-                        "falloff",
-                        isOneOf("gltf", "standard"),
-                        "enableVolumetricFogClusteredLights falloff",
-                        "'gltf' or 'standard'",
-                    )) ??
-                "gltf";
-            fogArg.builder.clusteredLights = {
-                hasSpots: containerArg.state.hasSpots,
-                falloff,
-            };
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, containerArg.state.hasSpots, falloff),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const containerCpp = at(1).cpp;
-                        const rsCpp = clusteredRadianceScaleCpp(operands[2]);
-                        return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
-                    },
-                    {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "light:clustered",
-                        ],
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "enableVolumetricFogTransparency": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            const fogArg = args[0];
-            if (fogArg?.kind !== "volumetric-fog") {
-                refuse(
-                    call.node,
-                    "enableVolumetricFogTransparency requires a VolumetricFog handle.",
-                );
-            }
-            state.sceneManifest.recordVolumetricFogTransparency();
-            return undefined;
-        }
-        case "enablePcfReceiverPlaneBias": {
-            reachFeature(state, "shadow:pcf", call.node);
-            const genArg = args[0];
-            if (genArg?.kind !== "shadow-generator") {
-                refuse(
-                    call.node,
-                    "enablePcfReceiverPlaneBias requires a PCF shadow generator handle.",
-                );
-            }
-            state.sceneManifest.recordShadowGeneratorReceiverPlaneBias(
-                genArg.index,
-            );
-            return undefined;
-        }
+        case "enableVolumetricFogEmissionField":
+            return reachVolumetricFogField(site);
+        case "enableVolumetricFogShadowControls":
+            return reachEnableVolumetricFogShadowControls(site);
+        case "enableVolumetricFogEnvironmentAmbient":
+            return reachEnableVolumetricFogEnvironmentAmbient(site);
+        case "enableVolumetricFogFarField":
+            return reachEnableVolumetricFogFarField(site);
+        case "enableVolumetricFogSelfShadowing":
+            return reachEnableVolumetricFogSelfShadowing(site);
+        case "createFogVolumeNoiseData":
+            return reachCreateFogVolumeNoiseData(site);
+        case "createFogVolumeDensityTexture":
+            return reachCreateFogVolumeDensityTexture(site);
+        case "createFogVolume":
+            return reachCreateFogVolume(site);
+        case "enableVolumetricFogVolumes":
+            return reachEnableVolumetricFogVolumes(site);
+        case "enableVolumetricFogLights":
+            return reachEnableVolumetricFogLights(site);
+        case "enableVolumetricFogClusteredLights":
+            return reachEnableVolumetricFogClusteredLights(site);
+        case "enableVolumetricFogTransparency":
+            return reachEnableVolumetricFogTransparency(site);
+        case "enablePcfReceiverPlaneBias":
+            return reachEnablePcfReceiverPlaneBias(site);
         case "splitLinearSceneTasks": {
             reachFeature(state, "frame-graph:resources", call.node);
             reachFeature(state, "renderer:volumetric-fog", call.node);
             return { kind: "linear-scene-tasks" };
         }
-        case "createMsaaResolveTask": {
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            const opts =
-                argument(call, 0) ??
-                refuse(call.node, "createMsaaResolveTask takes its config.");
-            if (objectField(opts, "depth"))
-                reachFeature(state, "frame-graph:depth-resolve", call.node);
-            const srcField = objectField(opts, "sourceTexture");
-            if (srcField)
-                renderTargetSlot(
-                    state,
-                    srcField,
-                    "createMsaaResolveTask sourceTexture",
-                );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const bag = at(0);
-                        const scene = operands[2]?.cpp ?? "bbl::Scene{}";
-                        const srcF = bag.field?.("sourceTexture");
-                        const srcCpp =
-                            srcF?.handle === "render-target"
-                                ? srcF.cpp
-                                : (srcF?.asHandle?.("render-target") ??
-                                  bag.fail(
-                                      "createMsaaResolveTask requires sourceTexture.",
-                                  ));
-                        const depthCpp = bagOptions(bag, name).boolean(
-                            "depth",
-                            "false",
-                        );
-                        return `bbl::create_msaa_resolve_task(${engine}, ${scene}, ${recordCpp(
-                            "bbl::MsaaResolveTaskOptions",
-                            [
-                                [
-                                    "name",
-                                    taskNameCpp(bag, name, "msaa-resolve"),
-                                ],
-                                ["source_texture", srcCpp],
-                                ["resolve_depth", depthCpp],
-                            ],
-                        )})`;
-                    },
-                    { features: ["frame-graph:resources"] },
-                ),
-            );
-            return { kind: "msaa-resolve-task" };
-        }
-        case "createVolumetricFogDustTask": {
-            reachFeature(state, "renderer:volumetric-fog", call.node);
-            reachFeature(state, "frame-graph:resources", call.node);
-            state.sceneManifest.recordVolumetricFogDust();
-            const fogArg = args[0];
-            if (fogArg?.kind === "volumetric-fog") {
-                fogArg.builder.dust = true;
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const fogCpp = at(0).cpp;
-                        const bag = operands[1];
-                        const nameCpp = bag
-                            ? taskNameCpp(bag, name, "volumetric-fog-dust")
-                            : stringLiteral("volumetric-fog-dust");
-                        const { number: optNum } = bagOptions(bag, name);
-                        const driftF = bag?.field?.("drift");
-                        const driftCpp = driftF
-                            ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +
-                              `if (!bbl::ir::is_nullish(dv)) { ` +
-                              `o.drift = {bbl::ir::to_number(bbl::ir::get(dv, "0")), ` +
-                              `bbl::ir::to_number(bbl::ir::get(dv, "1")), ` +
-                              `bbl::ir::to_number(bbl::ir::get(dv, "2"))}; } `
-                            : "";
-                        const before: (readonly [string, string])[] = [
-                            ["name", nameCpp],
-                            ["fog", fogCpp],
-                            ["count", optNum("count", "16384.0")],
-                            ["radius", optNum("radius", "8.0")],
-                            ["size", optNum("size", "0.003")],
-                            ["intensity", optNum("intensity", "8.0")],
-                        ];
-                        const after: (readonly [string, string])[] = [
-                            ["turbulence", optNum("turbulence", "0.05")],
-                            ["twinkle", optNum("twinkle", "0.6")],
-                            ["time_scale", optNum("timeScale", "1.0")],
-                            ["time", optNum("time", "0.0")],
-                        ];
-                        const record = "bbl::VolumetricFogDustTaskOptions";
-                        return `bbl::create_volumetric_fog_dust_task(${engine}, ${
-                            driftCpp
-                                ? `[&]() { auto o = ${recordCpp(record, before)}; ${driftCpp}${after.map(([field, value]) => `o.${field} = ${value}; `).join("")}return o; }()`
-                                : recordCpp(record, [...before, ...after])
-                        })`;
-                    },
-                    {
-                        features: [
-                            "renderer:volumetric-fog",
-                            "frame-graph:resources",
-                        ],
-                    },
-                ),
-            );
-            return { kind: "volumetric-fog-dust-task" };
-        }
-        case "enableLightCookie": {
-            reachFeature(state, "light:cookie", call.node);
-            state.sceneManifest.recordLightCookies();
-            if (args[0]?.kind === "scene") {
-                state.lightCookieScenes.add(args[0].value);
-            } else {
-                state.hasUnknownLightCookieScene = true;
-            }
-            const options = argument(call, 2);
-            const parent = options && fogOptionField(options, "parent");
-            if (parent) {
-                const known = generationValue(parent);
-                if (known !== null && known !== undefined)
-                    refuse(parent.node, LIGHT_COOKIE_PARENT_REFUSAL);
-            }
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const sceneCpp = at(0).cpp;
-                        const lightCpp = at(1).cpp;
-                        const bag = at(2);
-                        const boxed = bag.boxed?.() ?? bag.cpp;
-                        return (
-                            `bbl::enable_light_cookie(${engine}, ${sceneCpp}, ${lightCpp}, [&]() { ` +
-                            `bbl::LightCookieOptions o; ` +
-                            `const bbl::ir::Value b = ${boxed}; ` +
-                            `const auto read_v3 = [](const bbl::ir::Value& v, bbl::Vec3d fb) -> bbl::Vec3d { ` +
-                            `if (bbl::ir::is_nullish(v)) return fb; ` +
-                            `return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(v, "0")), bbl::ir::to_number(bbl::ir::get(v, "1")), bbl::ir::to_number(bbl::ir::get(v, "2"))}; }; ` +
-                            `const auto tex = bbl::ir::get(b, "texture"); ` +
-                            `if (const auto th = bbl::ir::engine_handle_if<bbl::StoredTexture>(tex)) o.texture = *th; ` +
-                            `else throw std::runtime_error("enableLightCookie's texture is not a texture this engine holds."); ` +
-                            `o.position = read_v3(bbl::ir::get(b, "position"), o.position); ` +
-                            `o.right = read_v3(bbl::ir::get(b, "right"), o.right); ` +
-                            `o.up = read_v3(bbl::ir::get(b, "up"), o.up); ` +
-                            `const auto uv = bbl::ir::get(b, "uvRect"); ` +
-                            `if (!bbl::ir::is_nullish(uv)) { ` +
-                            `o.uv_rect = {bbl::ir::to_number(bbl::ir::get(uv, "0")), bbl::ir::to_number(bbl::ir::get(uv, "1")), bbl::ir::to_number(bbl::ir::get(uv, "2")), bbl::ir::to_number(bbl::ir::get(uv, "3"))}; } ` +
-                            `o.color = read_v3(bbl::ir::get(b, "color"), o.color); ` +
-                            `if (!bbl::ir::is_nullish(bbl::ir::get(b, "parent"))) throw std::runtime_error(${stringLiteral(LIGHT_COOKIE_PARENT_REFUSAL)}); ` +
-                            `const auto gs = bbl::ir::get(b, "gammaSpace"); ` +
-                            `if (!gs.is<bbl::ir::Undefined>()) o.gamma_space = bbl::ir::truthy(gs); ` +
-                            `return o; }())`
-                        );
-                    },
-                    {},
-                ),
-            );
-            return { kind: "light-cookie" };
-        }
-        // Its options, each a value generation knows; its skybox
-        // refuses after a rotation.
-        case "addDdsEnvironmentBackground": {
-            texturedSkybox(
-                state,
-                args[0],
-                call.node,
-                ENVIRONMENT_ROTATION.laterSkyboxRefusal,
-            );
-            const options = argument(call, 1);
-            const object = options && unview(options);
-            if (!options || object?.kind !== "object")
-                return refuse(
-                    call.node,
-                    "addDdsEnvironmentBackground's options are an object literal here.",
-                );
-            const names: readonly string[] =
-                DDS_ENVIRONMENT_BACKGROUND_OPTIONS.names;
-            if (
-                object.layout.fields.some(
-                    (field) => !names.includes(field.name),
-                )
-            )
-                refuse(
-                    options.node,
-                    DDS_ENVIRONMENT_BACKGROUND_OPTIONS.refusal,
-                );
-            const known = (name: string) => {
-                const field = objectField(options, name);
-                return field && generationValue(field);
-            };
-            const text = (name: string): string => {
-                const value = known(name);
-                return typeof value === "string"
-                    ? value
-                    : refuse(
-                          options.node,
-                          value === undefined
-                              ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
-                                    name,
-                                )
-                              : `addDdsEnvironmentBackground's ${name} is a string generation knows here.`,
-                      );
-            };
-            const size = known("skyboxSize");
-            const noise = known("enableNoise");
-            if (noise !== undefined && typeof noise !== "boolean")
-                refuse(
-                    options.node,
-                    "addDdsEnvironmentBackground's enableNoise is a boolean generation knows here.",
-                );
-            state.prepared.set(
-                options,
-                ddsEnvironmentBackgroundOptionsCpp(state.assetRegistry, {
-                    groundTextureUrl: text("groundTextureUrl"),
-                    skyboxUrl: text("skyboxUrl"),
-                    skyboxSize:
-                        typeof size === "number"
-                            ? doubleLiteral(size)
-                            : refuse(
-                                  options.node,
-                                  size === undefined
-                                      ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
-                                            "skyboxSize",
-                                        )
-                                      : "addDdsEnvironmentBackground's skyboxSize is a number generation knows here.",
-                              ),
-                    enableNoise:
-                        typeof noise === "boolean"
-                            ? noise
-                            : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
-                }),
-            );
-            return undefined;
-        }
-        case "loadHdrEnvironment": {
-            loadReachedEnvironment(state, call, args[0]);
-            const urlArg = argument(call, 1);
-            const { value, url } =
-                args[1]?.kind === "fetched-url" && urlArg
-                    ? { value: urlArg, url: args[1].url }
-                    : knownString(state, call, 1, name);
-            const options = argument(call, 2);
-            const known = hdrEnvironmentOptions(options, call.node);
-            const refusal = hdrEnvironmentRefusal(known);
-            if (refusal)
-                refuse(
-                    (refusal.site === "faceSize" && options
-                        ? objectField(options, "faceSize")
-                        : undefined
-                    )?.node ??
-                        options?.node ??
-                        call.node,
-                    refusal.message,
-                );
-            if (known.useCubemapSkybox)
-                texturedSkybox(
-                    state,
-                    args[0],
-                    call.node,
-                    ENVIRONMENT_ROTATION.laterHdrSkyboxRefusal,
-                );
-            const load = hdrEnvironmentLoad(state.assetRegistry, url, known);
-            for (const feature of load.features)
-                reachFeature(state, feature, call.node);
-            state.prepared.set(value, load.options);
-            return undefined;
-        }
-        case "loadDdsEnvironment": {
-            loadReachedEnvironment(state, call, args[0]);
-            const { value, url } = knownString(state, call, 1, name);
-            const load = ddsEnvironmentLoad(
-                state.assetRegistry,
-                url,
-                ddsEnvironmentBrdfUrl(argument(call, 2), call.node),
-            );
-            for (const feature of load.features)
-                reachFeature(state, feature, call.node);
-            state.prepared.set(value, load.options);
-            return undefined;
-        }
-        // The options a value at run time, their brdf a URL generation
-        // knows and packages.
-        case "loadProceduralSkyEnvironment": {
-            loadReachedEnvironment(state, call, args[0]);
-            const options = argument(call, 1);
-            const brdf = options && finalObjectField(options, "brdfUrl");
-            const url = brdf && generationValue(brdf);
-            if (typeof url !== "string")
-                return refuse(
-                    options?.node ?? call.node,
-                    "loadProceduralSkyEnvironment's brdfUrl is a URL generation knows, which nothing after it replaces, here.",
-                );
-            const brdfPath = assetPathCpp(
-                state.assetRegistry.registerAsset(url, "texture").output,
-            );
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, brdfPath),
-                    (_engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const boxed =
-                            at(1).boxed?.() ??
-                            at(1).fail(
-                                "Procedural sky options are held as a value here.",
-                            );
-                        return `bbl::ir::promise_boxed(bbl::load_procedural_sky_environment(${at(0).cpp}, ${proceduralSkyOptionsFromValueCpp(boxed)}, ${brdfPath}))`;
-                    },
-                ),
-            );
-            return undefined;
-        }
-        case "loadEnvironment": {
-            loadReachedEnvironment(state, call, args[0]);
-            const urlArg = argument(call, 1);
-            let knownUrl:
-                GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined;
-            if (urlArg) {
-                let compileError: CompileError | undefined;
-                const trial = trialRefusals(() => {
-                    try {
-                        return generationUrl(state, urlArg);
-                    } catch (error) {
-                        if (error instanceof CompileError) {
-                            compileError = error;
-                            return UNKNOWN_AT_GENERATION;
-                        }
-                        throw error;
-                    }
-                });
-                if (
-                    compileError === undefined &&
-                    trial.refusals.length === 0 &&
-                    !trial.stopped
-                ) {
-                    knownUrl = trial.value;
-                } else if (
-                    (state.mirrorPublicDirUrls("env")?.length ?? 0) > 0
-                ) {
-                    knownUrl = undefined;
-                } else if (compileError !== undefined) {
-                    throw compileError;
-                } else {
-                    knownUrl = commitRefusals(trial);
-                }
-            }
-            let dynamicEnvUrls: readonly string[] | undefined;
-            if (typeof knownUrl !== "string") {
-                if (urlArg) {
-                    const selTrial = trialRefusals(() => {
-                        try {
-                            return selectedUrls(state, urlArg);
-                        } catch (error) {
-                            if (error instanceof CompileError) return undefined;
-                            throw error;
-                        }
-                    });
-                    if (
-                        selTrial.refusals.length === 0 &&
-                        !selTrial.stopped &&
-                        selTrial.value &&
-                        selTrial.value.length > 0
-                    ) {
-                        dynamicEnvUrls = selTrial.value;
-                    }
-                }
-                dynamicEnvUrls ??= state.mirrorPublicDirUrls("env");
-            }
-            const url =
-                typeof knownUrl === "string"
-                    ? knownUrl
-                    : dynamicEnvUrls && dynamicEnvUrls.length > 0
-                      ? dynamicEnvUrls[0]!
-                      : knownString(state, call, 1, name).url;
-            const value = urlArg!;
-            // A brdfUrl only the run knows (a worker's message's): one
-            // of the packaged files it may select (`selectedUrls`), else
-            // of those the module-relative asset helper names
-            // (`moduleRelativeAssetUrls`), else packaged publicDir textures.
-            const options = argument(call, 2);
-            const brdf = options && finalObjectField(options, "brdfUrl");
-            const brdfUrls =
-                brdf && typeof generationValue(brdf) !== "string"
-                    ? (() => {
-                          const selected = selectedUrls(state, brdf);
-                          if (selected && selected.length > 0) return selected;
-                          const moduleUrls = moduleRelativeAssetUrls(
-                              state.program,
-                          ).filter(
-                              (each) =>
-                                  imageCodecForFileName(each) !== undefined,
-                          );
-                          if (moduleUrls.length > 0) return moduleUrls;
-                          return state.mirrorPublicDirUrls("texture") ?? [];
-                      })()
-                    : undefined;
-            const known = environmentOptions(
-                options,
-                call.node,
-                brdfUrls !== undefined,
-            );
-            const load = environmentLoad(state.assetRegistry, url, known);
-            for (const feature of load.features)
-                reachFeature(state, feature, call.node);
-            if (load.hasEnvironmentSkybox)
-                texturedSkybox(
-                    state,
-                    args[0],
-                    call.node,
-                    ENVIRONMENT_ROTATION.laterSkyboxRefusal,
-                );
-            if (brdfUrls || dynamicEnvUrls) {
-                if (brdfUrls && brdfUrls.length === 0)
-                    refuse(
-                        brdf!.node,
-                        "loadEnvironment's brdfUrl selects no packaged file here.",
-                    );
-                const brdfTable = brdfUrls
-                    ? packagedUrlsTableCpp(state, brdfUrls, "texture")
-                    : undefined;
-                const envTable = dynamicEnvUrls
-                    ? packagedUrlsTableCpp(state, dynamicEnvUrls, "environment")
-                    : undefined;
-                state.preparedCalls.set(
-                    call,
-                    preparedCall(
-                        preparedKey(
-                            name,
-                            url,
-                            envTable ?? null,
-                            brdfTable ?? null,
-                            known.groundTextureUrl,
-                            known.skyboxUrl,
-                            known.skyboxSize,
-                            known.brdfUrl,
-                            known.skipSkybox,
-                            known.skipGround,
-                        ),
-                        (engine, operands) => {
-                            const at = spelledOperand(call, name, operands);
-                            const selectedBrdf = brdfTable
-                                ? (at(2).field?.("brdfUrl")?.text?.() ??
-                                  refuse(
-                                      call.node,
-                                      "loadEnvironment's brdfUrl is a string here.",
-                                  ))
-                                : undefined;
-                            const selectedEnv = envTable
-                                ? (at(1).text?.() ??
-                                  refuse(
-                                      call.node,
-                                      "loadEnvironment's url is a string here.",
-                                  ))
-                                : undefined;
-                            return spellEngineOperation(reached, engine, [
-                                at(0).cpp,
-                                environmentLoad(state.assetRegistry, url, {
-                                    ...known,
-                                    ...(envTable && selectedEnv
-                                        ? {
-                                              environmentPathCpp:
-                                                  packagedAssetLookupCpp(
-                                                      envTable,
-                                                      selectedEnv,
-                                                  ),
-                                          }
-                                        : {}),
-                                    ...(brdfTable && selectedBrdf
-                                        ? {
-                                              brdfPathCpp:
-                                                  packagedAssetLookupCpp(
-                                                      brdfTable,
-                                                      selectedBrdf,
-                                                  ),
-                                          }
-                                        : {}),
-                                }).initializer,
-                            ]);
-                        },
-                        { features: load.features },
-                    ),
-                );
-                return {
-                    kind: "environment",
-                    source: load.environmentAsset.source,
-                    call,
-                    initializer: load.initializer,
-                };
-            }
-            state.prepared.set(value, load.initializer);
-            return {
-                kind: "environment",
-                source: load.environmentAsset.source,
-                call,
-                initializer: load.initializer,
-            };
-        }
-        // The scene's Y rotation, in run order: refused where a visible
-        // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
-        case "setEnvironmentRotation": {
-            for (const environment of sceneEnvironments(
-                state,
-                args[0],
-                call.node,
-            )) {
-                if (environment.textured)
-                    refuse(
-                        call.node,
-                        ENVIRONMENT_ROTATION.texturedSkyboxRefusal,
-                    );
-                environment.rotated = true;
-            }
-            return undefined;
-        }
-        // The velocity of a geometry task's views, which composition reads
-        // at registration (`GEOMETRY_VELOCITY`).
-        case "enableGeometryVelocity": {
-            const [task] = args;
-            if (task?.kind !== "geometry-task")
-                return refuse(
-                    call.node,
-                    "enableGeometryVelocity requires a createGeometryRendererTask task.",
-                );
-            const options = argument(call, 1);
-            const known = options ? generationValue(options) : {};
-            if (
-                !isGenerationRecord(known) ||
-                Object.keys(known).some((name) => name !== "previousDepth") ||
-                (known.previousDepth !== undefined &&
-                    typeof known.previousDepth !== "boolean")
-            )
-                return refuse(
-                    options?.node ?? call.node,
-                    "enableGeometryVelocity's options are an object generation knows, of a boolean previousDepth.",
-                );
-            const previousDepth = known.previousDepth === true;
-            const refusal = GEOMETRY_VELOCITY.refusal(
-                task.manifest,
-                previousDepth,
-            );
-            if (refusal) return refuse(call.node, refusal);
-            if (
-                state.registered ||
-                state.started ||
-                (!atRunTime && everySceneBuilt(state, state.built.scenes))
-            )
-                return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
-            state.sceneManifest.recordGeometryVelocity(
-                task.manifest,
-                previousDepth,
-                call.node,
-            );
-            reachFeature(state, GEOMETRY_VELOCITY.feature, call.node);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, previousDepth),
-                    (engine, [operand]) =>
-                        GEOMETRY_VELOCITY.cpp(
-                            engine,
-                            operand?.cpp ??
-                                refuse(
-                                    call.node,
-                                    "enableGeometryVelocity takes its task.",
-                                ),
-                            previousDepth,
-                        ),
-                    { features: [GEOMETRY_VELOCITY.feature] },
-                ),
-            );
-            return undefined;
-        }
-        case "createGeometryRendererTask": {
-            const options =
-                argument(call, 0) ??
-                refuse(
-                    call.node,
-                    "createGeometryRendererTask takes its descriptor.",
-                );
-            const descriptor = reachedTaskDescriptor(options, (value, name) =>
-                pinnedEnumArgument(state, value, name),
-            );
-            const decided = decideGeometryRendererTask(
-                descriptor,
-                state.sceneManifest.geometryOutputTasks.length,
-            );
-            state.sceneManifest.recordGeometryOutputTask(decided.manifest);
-            const target = objectField(options, "targetTexture");
-            if (target)
-                renderTargetSlot(
-                    state,
-                    target,
-                    "A geometry renderer task's targetTexture",
-                );
-            const targets = namedTargets(state, options, descriptor);
-            const samples = knownSampleCount(
-                state,
-                objectField(options, "samples"),
-                options.node,
-            );
-            const hasMeshes = objectField(options, "meshes") !== undefined;
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        decided.manifest.shaderIndex,
-                        decided.manifest.attachments,
-                        decided.manifest.emitColor,
-                        [...targets],
-                        samples,
-                        hasMeshes,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const base = decided.cpp(
-                            spelledTaskDescriptor(at(0), targets, {
-                                sampleCount: () => `${samples}u`,
-                            }),
-                        );
-                        const optsCpp = hasMeshes
-                            ? `[&]() { auto o = ${base}; o.meshes = bbl::ir::engine_handles<bbl::MeshHandle>(${
-                                  at(0).field?.("meshes")?.boxed?.() ??
-                                  at(0).fail(
-                                      "Geometry renderer task meshes must be an array.",
-                                  )
-                              }, "a mesh"); return o; }()`
-                            : base;
-                        return geometryRendererTaskCpp(
-                            engine,
-                            at(2).cpp,
-                            optsCpp,
-                        );
-                    },
-                ),
-            );
-            return { kind: "geometry-task", manifest: decided.manifest };
-        }
-        // An SSAO task (`decideSsaoTask`): its depth a geometry task's, its normal a
-        // geometry attachment the creation passes; its camera, textures
-        // and engine spelled at run time.
-        case "createSsaoTask": {
-            const options =
-                argument(call, 0) ??
-                refuse(call.node, "createSsaoTask takes its descriptor.");
-            if (!argument(call, 2))
-                refuse(
-                    call.node,
-                    "createSsaoTask without a scene is not supported: the AO frame function reads the scene renderer's camera matrices.",
-                );
-            for (const feature of frameGraphTaskFeatures(true))
-                reachFeature(state, feature, call.node);
-            reachFeature(state, "renderer:ssao", call.node);
-            const descriptor = reachedTaskDescriptor(options, (value, name) =>
-                pinnedEnumArgument(state, value, name),
-            );
-            const temporal = decideSsaoTemporal(descriptor);
-            // `velocityTexture`, a geometry attachment the factory samples.
-            const temporalOptions = objectField(options, "temporal");
-            const velocity =
-                temporal.velocity && temporalOptions
-                    ? objectField(temporalOptions, "velocityTexture")
-                    : undefined;
-            const velocityInput =
-                velocity &&
-                ssaoGeometryInput(
-                    state,
-                    velocity,
-                    "createSsaoTask temporal.velocityTexture",
-                    false,
-                ).attachment;
-            const depth =
-                objectField(options, "depthTexture") ??
-                refuse(options.node, "createSsaoTask requires a depthTexture.");
-            renderTextureSlot(state, depth, "createSsaoTask depthTexture", {
-                sources: ["geometry-depth"],
-            });
-            const normal = objectField(options, "normalTexture");
-            const normalInput =
-                normal &&
-                ssaoGeometryInput(
-                    state,
-                    normal,
-                    "createSsaoTask normalTexture",
-                    true,
-                );
-            if (!objectField(options, "camera"))
-                refuse(options.node, "createSsaoTask requires a camera.");
-            const manifest = decideSsaoTask(
-                descriptor,
-                {
-                    ...(normalInput ? { normal: normalInput } : {}),
-                    temporal,
-                    ...(velocityInput ? { velocity: velocityInput } : {}),
-                },
-                state.sceneManifest.ssaoTasks.length,
-            );
-            state.sceneManifest.recordSsaoTask(manifest);
-            if (normalInput && !normalInput.known)
-                state.sceneManifest.recordSsaoLiveSetting("normal", manifest);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        manifest.taskIndex,
-                        normalInput ? normalInput.known : null,
-                        velocityInput !== undefined,
-                        temporal.runTimeHistorySamples,
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        const spelled = spelledTaskDescriptor(at(0), new Set());
-                        const normalField = () =>
-                            at(0).field?.("normalTexture") ??
-                            at(0).fail(
-                                "The task's normalTexture is not spelled.",
-                            );
-                        const temporalBag = () =>
-                            at(0).field?.("temporal") ??
-                            at(0).fail("The task's temporal is not spelled.");
-                        return SSAO_CALLS.task(
-                            manifest.taskIndex,
-                            engine,
-                            spelled.texture("depthTexture", "sampled"),
-                            !normalInput
-                                ? "std::nullopt"
-                                : normalInput.known
-                                  ? spelled.texture("normalTexture", "sampled")
-                                  : optionalRenderTextureValueCpp(
-                                        normalField().boxed?.() ??
-                                            normalField().fail(
-                                                "The task's normalTexture is not held as a value.",
-                                            ),
-                                    ),
-                            spelled.camera("camera"),
-                            velocityInput
-                                ? spelledTaskDescriptor(
-                                      temporalBag(),
-                                      new Set(),
-                                  ).texture("velocityTexture", "sampled")
-                                : "std::nullopt",
-                            temporal.runTimeHistorySamples
-                                ? spelled.number("temporal", "historySamples")
-                                : "std::nullopt",
-                        );
-                    },
-                    { features: ["renderer:ssao"] },
-                ),
-            );
-            return { kind: "ssao-task", manifest };
-        }
+        case "createMsaaResolveTask":
+            return reachCreateMsaaResolveTask(site);
+        case "createVolumetricFogDustTask":
+            return reachCreateVolumetricFogDustTask(site);
+        case "enableLightCookie":
+            return reachEnableLightCookie(site);
+        case "addDdsEnvironmentBackground":
+            return reachAddDdsEnvironmentBackground(site);
+        case "loadHdrEnvironment":
+            return reachLoadHdrEnvironment(site);
+        case "loadDdsEnvironment":
+            return reachLoadDdsEnvironment(site);
+        case "loadProceduralSkyEnvironment":
+            return reachLoadProceduralSkyEnvironment(site);
+        case "loadEnvironment":
+            return reachLoadEnvironment(site);
+        case "setEnvironmentRotation":
+            return reachSetEnvironmentRotation(site);
+        case "enableGeometryVelocity":
+            return reachEnableGeometryVelocity(site);
+        case "createGeometryRendererTask":
+            return reachCreateGeometryRendererTask(site);
+        case "createSsaoTask":
+            return reachCreateSsaoTask(site);
         case "enableSsaoHalfResolution":
-        case "enableSsaoMotionPruning": {
-            const [task] = args;
-            if (task?.kind !== "ssao-task")
-                return refuse(
-                    call.node,
-                    `${name} requires a createSsaoTask task.`,
-                );
-            const record =
-                name === "enableSsaoHalfResolution"
-                    ? "half-resolution"
-                    : "motion-pruning";
-            state.sceneManifest.recordSsaoEnabler(record, task.manifest);
-            return {
-                kind: `ssao-${record}`,
-                manifest: task.manifest,
-            };
-        }
-        case "enableSsaoTaa": {
-            const [task] = args;
-            if (task?.kind !== "ssao-task")
-                return refuse(
-                    call.node,
-                    "enableSsaoTaa requires a createSsaoTask task.",
-                );
-            state.sceneManifest.recordSsaoEnabler("taa", task.manifest);
-            return undefined;
-        }
+        case "enableSsaoMotionPruning":
+            return reachSsaoOption(site);
+        case "enableSsaoTaa":
+            return reachEnableSsaoTaa(site);
         case "resetSsaoTemporal":
-            if (args[0]?.kind !== "ssao-temporal")
-                refuse(
-                    call.node,
-                    "resetSsaoTemporal requires a createSsaoTask task's temporal settings.",
-                );
-            return undefined;
-        // The pin's plugin appended to the scene's PBR materials so far
-        // and every asset's (`recordScenePbrSsaoPlugin`).
-        case "enablePbrSsao": {
-            if (args[1]?.kind !== "ssao-task")
-                return refuse(
-                    call.node,
-                    "enablePbrSsao requires a createSsaoTask task.",
-                );
-            const list = argument(call, 2);
-            if (list)
-                refuse(
-                    list.node,
-                    "enablePbrSsao's material list is not reached by the IR pipeline yet.",
-                );
-            const { plugin, binding } = ssaoPbrPlugin((message) =>
-                refuse(call.node, message),
-            );
-            const id = state.sceneManifest.pbrPluginId(plugin);
-            recordScenePbrSsaoPlugin(state.sceneManifest, id);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(name, binding, id),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return `bbl::ir::promise_void(${SSAO_CALLS.pbr(engine, at(0).cpp, at(1).cpp, "std::nullopt", binding, id)})`;
-                    },
-                ),
-            );
-            return undefined;
-        }
+            return reachResetSsaoTemporal(site);
+        case "enablePbrSsao":
+            return reachEnablePbrSsao(site);
         case "waitForGpuIdle":
-            if (!state.facts.realm)
-                refuse(
-                    call.node,
-                    "GPU completion requires a realm-owned engine.",
-                );
-            return undefined;
-        case "createCopyToTextureTask": {
-            const options =
-                argument(call, 0) ??
-                refuse(
-                    call.node,
-                    "createCopyToTextureTask takes its descriptor.",
-                );
-            const descriptor = reachedTaskDescriptor(options, (value, name) =>
-                pinnedEnumArgument(state, value, name),
-            );
-            const decided = decideCopyTask(descriptor);
-            state.sceneManifest.recordCopyTask(decided.name);
-            const source = objectField(options, "sourceTexture");
-            if (source)
-                renderTextureSlot(state, source, "Frame-graph sourceTexture", {
-                    sampling: "any",
-                });
-            const targets = namedTargets(state, options, descriptor);
-            state.preparedCalls.set(
-                call,
-                preparedCall(
-                    preparedKey(
-                        name,
-                        decided.computedName ? null : decided.name,
-                        decided.hasViewport,
-                        decided.owning,
-                        [...targets],
-                    ),
-                    (engine, operands) => {
-                        const at = spelledOperand(call, name, operands);
-                        return copyToTextureTaskCpp(
-                            engine,
-                            at(2).cpp,
-                            decided.cpp(
-                                spelledTaskDescriptor(at(0), targets),
-                                engine,
-                            ),
-                        );
-                    },
-                ),
-            );
-            return { kind: "copy-task" };
-        }
-        // A task of the kinds its record lowers (`FRAME_GRAPH_TASK_BUILD`).
-        case "buildFrameGraphTask": {
-            const kind = args[1]?.kind;
-            return kind === "render-task" ||
-                kind === "effect-task" ||
-                kind === "copy-task" ||
-                kind === "ssao-task"
-                ? undefined
-                : refuse(call.node, FRAME_GRAPH_TASK_BUILD.refusal);
-        }
-        // A render task's depth is a geometry task's own, or a render
-        // target's, its resolve target a render target
-        // (`compileRenderTaskOptions`).
-        case "createRenderTask": {
-            const options = argument(call, 0);
-            const depth = options && objectField(options, "depth");
-            if (depth)
-                renderTextureSlot(state, depth, "Render task depth", {
-                    sources: ["geometry-depth", "render-target"],
-                });
-            const resolve = options && objectField(options, "rst");
-            if (resolve)
-                renderTargetSlot(state, resolve, "A render task's rst");
-            const bag = args[0];
-            const target =
-                bag?.kind === "record" ? bag.fields.get("rt") : undefined;
-            return {
-                kind: "render-task",
-                singleSample:
-                    target?.kind === "render-target" &&
-                    target.signature.samples === 1,
-            };
-        }
-        // A retained render task's (`RENDER_TASK_MESH_REFRESH`).
-        case "enableRenderTaskMeshRefresh": {
-            const taskArg = argument(call, 0);
-            if (
-                args[0]?.kind === "render-task" ||
-                (state.facts.realm &&
-                    taskArg &&
-                    isPinnedType(
-                        state.checker.getNonNullableType(taskArg.type),
-                        ["RenderTask"],
-                    ))
-            )
-                return undefined;
-            return refuse(
-                call.node,
-                RENDER_TASK_MESH_REFRESH.renderTaskRefusal,
-            );
-        }
-        // A render task's own grab in the pin's raw mode
-        // (`RENDER_TASK_TRANSMISSION`): `linear: false` generation knows.
-        case "enableRenderTaskTransmission": {
-            const taskArg = argument(call, 0);
-            const knownTask =
-                args[0]?.kind === "render-task" ? args[0] : undefined;
-            if (
-                !knownTask &&
-                !(
-                    state.facts.realm &&
-                    taskArg &&
-                    isPinnedType(
-                        state.checker.getNonNullableType(taskArg.type),
-                        ["RenderTask"],
-                    )
-                )
-            )
-                return refuse(
-                    call.node,
-                    RENDER_TASK_TRANSMISSION.renderTaskRefusal,
-                );
-            const options = argument(call, 2);
-            const object = options && unview(options);
-            if (object && object.kind !== "object")
-                refuse(
-                    object.node,
-                    "Render-task transmission's options are an object literal here.",
-                );
-            if (object?.kind === "object")
-                for (const field of object.layout.fields)
-                    if (
-                        !(
-                            RENDER_TASK_TRANSMISSION.options as readonly string[]
-                        ).includes(field.name)
-                    )
-                        refuse(
-                            object.node,
-                            RENDER_TASK_TRANSMISSION.optionsRefusal,
-                        );
-            const linear = options && objectField(options, "linear");
-            if (!linear || generationValue(linear) !== false)
-                refuse(
-                    linear?.node ?? call.node,
-                    RENDER_TASK_TRANSMISSION.linearRefusal,
-                );
-            if (!knownTask || !knownTask.singleSample)
-                reachFeature(
-                    state,
-                    RENDER_TASK_TRANSMISSION.multisampledFeature,
-                    call.node,
-                );
-            return undefined;
-        }
+            return reachWaitForGpuIdle(site);
+        case "createCopyToTextureTask":
+            return reachCreateCopyToTextureTask(site);
+        case "buildFrameGraphTask":
+            return reachBuildFrameGraphTask(site);
+        case "createRenderTask":
+            return reachCreateRenderTask(site);
+        case "enableRenderTaskMeshRefresh":
+            return reachEnableRenderTaskMeshRefresh(site);
+        case "enableRenderTaskTransmission":
+            return reachEnableRenderTaskTransmission(site);
         case "registerScene":
-            // A scene presenting into an additional surface registers
-            // through its default render task.
-            if (args[0]?.kind === "scene" && args[0].surface) {
-                for (const feature of DEFAULT_TASK_SCENE_REGISTRATION.features)
-                    reachFeature(state, feature, call.node);
-                state.storeSpellings.set(call, {
-                    kind: STORE_SPELLING_KIND.defaultTaskSceneRegistration,
-                });
-            } else state.sceneRegistrations.push(call);
-            if (!atRunTime) state.registered = true;
-            noteRegistered(state, call, args[0]);
-            registerReachedScene(state, call, args[0]);
-            return undefined;
+            return reachRegisterScene(site);
         case "registerSceneWithShadowSupport":
             if (!atRunTime) state.registered = true;
             noteRegistered(state, call, args[0]);
@@ -7067,4 +1582,5962 @@ export function reachRenderOperation(
         default:
             return UNHANDLED_OPERATION;
     }
+}
+
+function reachInstallPbrTracking({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    if (args[0]?.kind !== "material")
+        return refuse(
+            call.node,
+            "installPbrTracking takes a material the engine reach knows.",
+        );
+    state.trackedMaterials.set(
+        args[0],
+        new Set(state.materialLayers.get(args[0])),
+    );
+    return undefined;
+}
+
+function reachCreateEngine({ state, call }: ReachedCall): Reached | undefined {
+    let samples: 1 | 4 | undefined;
+    const options = argument(call, 1);
+    if (options) {
+        const reached = engineOptions(options, state.facts.realm);
+        for (const feature of enginePrecisionFeatures(reached.precision))
+            reachFeature(state, feature, call.node);
+        samples = reached.samples;
+        state.engineMsaaSamples = reached.samples;
+        state.engineCreation = reached.creation;
+    }
+    return {
+        kind: "engine",
+        ...(samples !== undefined ? { samples } : {}),
+    };
+}
+
+function reachCreateSceneContext({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    const choice = sceneDefaultRenderTask(argument(call, 1));
+    // An additional surface's samples are its own, the engine's not.
+    const samples =
+        args[0]?.kind === "surface"
+            ? "4u"
+            : `${args[0]?.kind === "engine" ? (args[0].samples ?? 4) : 4}u`;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, choice ?? null, samples),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const creation = spellEngineOperation(reached, engine, [
+                    at(0).cpp,
+                ]);
+                if (choice !== undefined)
+                    return sceneContextCreationCpp(
+                        creation,
+                        { cpp: String(choice), known: choice },
+                        samples,
+                    );
+                const field = at(1).field?.("defaultRenderTask");
+                const runtimeChoice =
+                    field?.boolean?.() ??
+                    (() => {
+                        const boxedOptions = at(1).boxed?.();
+                        return boxedOptions
+                            ? `[&](const bbl::ir::Value& bbl_opts) { if (bbl::ir::is_nullish(bbl_opts)) return true; bbl::ir::PropertyCache bbl_cache; const auto bbl_v = bbl::ir::get(bbl_opts, "defaultRenderTask", bbl_cache); const auto* bbl_b = bbl_v.get_if<bool>(); return !(bbl_b && !*bbl_b); }(${boxedOptions})`
+                            : at(1).fail(
+                                  "createSceneContext's defaultRenderTask is not spelled.",
+                              );
+                    })();
+                return sceneContextCreationCpp(
+                    creation,
+                    { cpp: runtimeChoice },
+                    samples,
+                );
+            },
+        ),
+    );
+    return newScene(state, args[0]?.kind === "surface");
+}
+
+/**
+ * Its promise settles on an application realm's loop; the snapshot it holds is not represented.
+ * The snapshot the native timing state holds, which only an
+ * application realm's engine owns.
+ */
+function reachGetRenderTaskGpuTimings({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        refuse(
+            call.node,
+            "getRenderTaskGpuTimings outside an application realm is not reached.",
+        );
+    return undefined;
+}
+
+function reachSetRenderTaskGpuTimingEnabled({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        refuse(
+            call.node,
+            "setRenderTaskGpuTimingEnabled outside an application realm is not reached.",
+        );
+    return undefined;
+}
+
+function reachCreateCamera({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const camera: Reached = { kind: "camera", factory: name };
+    if (name === "createArcRotateCamera")
+        state.cameraPrograms.set(camera, arcRotateProgram(call) ?? null);
+    return camera;
+}
+
+function reachGeospatialCamera({
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    // The camera the reach follows, else one its type names.
+    const [camera] = args;
+    const typed = argument(call, 0)?.type;
+    if (
+        camera
+            ? camera.kind !== "camera" ||
+              camera.factory !== "createGeospatialCamera"
+            : !typed || !isPinnedType(typed, ["GeospatialCamera"])
+    )
+        return refuse(call.node, `${name} requires a GeospatialCamera.`);
+    return undefined;
+}
+
+function reachCreateTextureFromPixels({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const pixels = pixelsTexture(
+        state,
+        call,
+        name === "createTexture3DFromPixels",
+    );
+    return {
+        kind: "texture",
+        storage: "pixels",
+        ...(pixels ? { pixels } : {}),
+    };
+}
+
+/**
+ * The material the task draws the mesh with, recorded on the
+ * mesh's profile as a draw.
+ */
+function reachAddMeshToTask({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const mesh = args[1];
+    const override = argument(call, 2);
+    if (!override) return undefined;
+    const material =
+        unview(override).kind === "object"
+            ? objectField(override, "material")
+            : undefined;
+    const drawn = material ? state.walk.runtimeValue(material) : undefined;
+    if (mesh?.kind === "mesh" && drawn?.kind === "material") {
+        recordMaterialDraw(
+            { sceneManifest: state.sceneManifest },
+            drawn.value,
+            [mesh.sceneMeshIndex],
+            mesh.sceneMeshIndex,
+        );
+        if (drawn.value.scenePbrMaterialIndex !== undefined)
+            state.sceneManifest.recordScenePbrMaterialMesh(
+                drawn.value.scenePbrMaterialIndex,
+                mesh.sceneMeshIndex,
+            );
+    } else if (state.facts.realm) {
+        state.sceneManifest.recordUnknownSceneMaterialAssignment(
+            mesh?.kind === "mesh" ? mesh.sceneMeshIndex : undefined,
+        );
+    } else {
+        return refuse(
+            override.node,
+            "addMeshToTask's mesh and material override are not ones the engine reach knows.",
+        );
+    }
+    reachFeature(state, "frame-graph:task-material-override", call.node);
+    return undefined;
+}
+
+function reachCreatePbrNoColorMaterialView({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [source] = args;
+    if (
+        state.facts.realm &&
+        (source?.kind !== "material" ||
+            source.value.scenePbrMaterialIndex === undefined)
+    )
+        return {
+            kind: "material",
+            value: {},
+        };
+    return {
+        kind: "material",
+        value: {
+            scenePbrMaterialIndex:
+                state.sceneManifest.recordScenePbrNoColorView(
+                    scenePbrMaterialOf(state, name, call, args),
+                ),
+        },
+    };
+}
+
+/**
+ * A stamp on a created PBR material's composition row (the pin's
+ * skybox, gamma albedo and soft-transparent-shadow setters).
+ */
+function reachPbrMaterialStamp({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const index = scenePbrMaterialOf(state, name, call, args);
+    if (name === "setPbrSkybox")
+        state.sceneManifest.recordScenePbrSkybox(index);
+    else if (name === "setPbrGammaAlbedo")
+        state.sceneManifest.recordScenePbrGammaAlbedo(index);
+    else state.sceneManifest.recordScenePbrSoftTransparentShadow(index);
+    return undefined;
+}
+
+function reachSetStandardSoftTransparentShadow({
+    state,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const order =
+        "setStandardSoftTransparentShadow must run before scene registration.";
+    if (
+        (atRunTime && !runsInPlace(state, call)) ||
+        state.registered ||
+        state.started
+    )
+        return refuse(call.node, order);
+    noteComposedOption(state, args[0], call, order);
+    return undefined;
+}
+
+function reachSetNodeSoftTransparentShadow({
+    state,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const order =
+        "setNodeSoftTransparentShadow must run before scene registration.";
+    if (
+        (atRunTime && !runsInPlace(state, call)) ||
+        state.registered ||
+        state.started
+    )
+        return refuse(call.node, order);
+    noteComposedOption(state, args[0], call, order);
+    const index =
+        args[0]?.kind === "material"
+            ? args[0].value.nodeMaterialIndex
+            : undefined;
+    if (index === undefined)
+        return refuse(
+            call.node,
+            "setNodeSoftTransparentShadow takes a node material built by parseNodeMaterialFromSnippet.",
+        );
+    state.sceneManifest.recordNodeMaterialSoftTransparentShadow(index);
+    return undefined;
+}
+
+function reachCreateRenderTarget({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const mipmapped = name === "createMipMappedRenderTarget";
+    const options = argument(call, 0);
+    if (!options) return refuse(call.node, `${name} takes its descriptor.`);
+    // An extent the run computes (`{ width: canvas.width * k }`):
+    // the whole call, its size's lanes read at run time.
+    const descriptor = renderTargetDescriptor(
+        state,
+        options,
+        renderTargetReachRuntime(state.facts.realm, true),
+        mipmapped,
+    );
+    if (!descriptor.runTimeDynamic) state.prepared.set(options, descriptor.cpp);
+    else
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(
+                    name,
+                    descriptor.cpp,
+                    descriptor.signature.hasColor,
+                    descriptor.signature.depthFormat ?? null,
+                    descriptor.signature.samples,
+                ),
+                (engine, operands) => {
+                    const bag = spelledOperand(call, name, operands)(0);
+                    const runTime = renderTargetDescriptor(
+                        state,
+                        options,
+                        renderTargetRuntimeSpellings(bag, options.node, true),
+                        mipmapped,
+                    );
+                    return spellEngineOperation(
+                        ENGINE_OPERATIONS.createRenderTarget,
+                        engine,
+                        [runTime.cpp],
+                    );
+                },
+            ),
+        );
+    return {
+        kind: "render-target",
+        signature: descriptor.signature,
+    };
+}
+
+function reachCreateRenderTargetTexture({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 1);
+    if (!options) return refuse(call.node, `${name} takes its descriptor.`);
+    const surfaceSized = name === "createSurfaceRenderTargetTexture";
+    const descriptor = renderTargetDescriptor(
+        state,
+        options,
+        renderTargetReachRuntime(state.facts.realm, !surfaceSized),
+    );
+    if (descriptor.surfaceSized !== surfaceSized)
+        refuse(
+            call.node,
+            renderTargetTextureDimensionsRefusal(name, surfaceSized),
+        );
+    // The depth provider: `withSampledDepthTexture`, a conditional choosing it, or none.
+    const provider = argument(call, 2);
+    const providerValue = provider && generationValue(provider);
+    const providerExpr = provider && unview(provider);
+    const conditionalSampled =
+        providerExpr?.kind === "conditional" &&
+        ((engineConstantName(providerExpr.then) === "withSampledDepthTexture" &&
+            (generationValue(providerExpr.otherwise) === undefined ||
+                generationValue(providerExpr.otherwise) === null)) ||
+            (engineConstantName(providerExpr.otherwise) ===
+                "withSampledDepthTexture" &&
+                (generationValue(providerExpr.then) === undefined ||
+                    generationValue(providerExpr.then) === null)));
+    const sampled =
+        provider !== undefined &&
+        (engineConstantName(provider) === "withSampledDepthTexture" ||
+            conditionalSampled);
+    if (
+        provider &&
+        !sampled &&
+        providerValue !== null &&
+        providerValue !== undefined
+    )
+        refuse(provider.node, RENDER_TARGET_DEPTH_SAMPLING.provider);
+    if (
+        sampled &&
+        !conditionalSampled &&
+        (!descriptor.signature.depthFormat ||
+            descriptor.signature.samples !== 1)
+    )
+        refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.singleSample);
+    if (!descriptor.signature.hasColor && !sampled)
+        refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.colorless);
+    if (!descriptor.runTimeDynamic && !conditionalSampled)
+        state.prepared.set(
+            options,
+            sampled
+                ? RENDER_TARGET_DEPTH_SAMPLING.cpp(descriptor.cpp)
+                : descriptor.cpp,
+        );
+    else
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(
+                    name,
+                    descriptor.cpp,
+                    descriptor.signature.hasColor,
+                    descriptor.signature.depthFormat ?? null,
+                    descriptor.signature.samples,
+                    sampled,
+                    conditionalSampled,
+                ),
+                (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const bag = at(1);
+                    const runTime = renderTargetDescriptor(
+                        state,
+                        options,
+                        renderTargetRuntimeSpellings(
+                            bag,
+                            options.node,
+                            !surfaceSized,
+                        ),
+                    );
+                    const optsCpp = sampled
+                        ? RENDER_TARGET_DEPTH_SAMPLING.cpp(
+                              runTime.cpp,
+                              conditionalSampled,
+                          )
+                        : runTime.cpp;
+                    const targetOp = surfaceSized
+                        ? ENGINE_OPERATIONS.createSurfaceRenderTargetTexture
+                        : ENGINE_OPERATIONS.createRenderTargetTexture;
+                    return spellEngineOperation(targetOp, engine, [
+                        at(0).cpp,
+                        optsCpp,
+                    ]);
+                },
+            ),
+        );
+    return {
+        kind: "render-target-texture",
+        signature: descriptor.signature,
+    };
+}
+
+/**
+ * Its slot from the material's program (`shaderExternalTextureSlot`),
+ * bound before the engine starts; `null` unbinds it.
+ */
+function reachSetShaderExternalTexture({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [material] = args;
+    const named = argument(call, 1);
+    const known = named && generationValue(named);
+    const variant =
+        material?.kind === "material"
+            ? material.value.shaderVariant
+            : undefined;
+    if (variant === undefined || typeof known !== "string")
+        return refuse(
+            call.node,
+            "setShaderExternalTexture takes a shader material the engine reach knows and a name generation knows.",
+        );
+    if (state.started) return refuse(call.node, EXTERNAL_TEXTURE.lateBinding);
+    const slot = shaderExternalTextureSlot(
+        state.sceneManifest,
+        variant,
+        known,
+        call.node,
+        (message) => refuse(call.node, message),
+    );
+    const texture = argument(call, 2);
+    const unbound = texture !== undefined && generationValue(texture) === null;
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, slot, unbound), (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            return EXTERNAL_TEXTURE.bindCpp(
+                engine,
+                at(0).cpp,
+                slot,
+                unbound ? EXTERNAL_TEXTURE.unbound : at(2).cpp,
+            );
+        }),
+    );
+    return undefined;
+}
+
+/**
+ * Its program from the WGSL and entry point generation knows of
+ * each options literal it may be passed (`possibleObjectFields`),
+ * recorded by `COMPUTE_SHADER.program`;
+ * the artifact the run's WGSL selects among them, its other
+ * options read at run time.
+ */
+function reachCreateComputeShader({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        return refuse(call.node, COMPUTE_SHADER.realmRefusal);
+    const options = argument(call, 1);
+    const literals = options && possibleObjectFields(options);
+    if (!options || !literals)
+        return refuse(
+            call.node,
+            "createComputeShader's options are object literals here.",
+        );
+    // Each walk of the call adds the programs its path passes.
+    const site = state.computeShaderSites.get(call) ?? {
+        keys: [...literals[0]!.keys()],
+        programs: [],
+    };
+    state.computeShaderSites.set(call, site);
+    const { keys, programs } = site;
+    for (const fields of literals) {
+        if (fields.size !== keys.length || keys.some((key) => !fields.has(key)))
+            return refuse(
+                options.node,
+                "createComputeShader's options name the same fields at every call here.",
+            );
+        for (const key of keys)
+            if (key !== "bindings" && !COMPUTE_SHADER.stringMembers.has(key))
+                return refuse(options.node, COMPUTE_SHADER.unrepresented(key));
+        const source = fields.get("computeSource");
+        const entry = fields.get("entryPoint");
+        const knownSource = source && generationValue(source);
+        const knownEntry = entry
+            ? generationValue(entry)
+            : COMPUTE_SHADER.defaultEntryPoint();
+        if (typeof knownSource !== "string" || typeof knownEntry !== "string")
+            return refuse(options.node, COMPUTE_SHADER.knownRefusal);
+        const program = COMPUTE_SHADER.program(knownSource, knownEntry);
+        COMPUTE_SHADER.record(state.sceneManifest, program);
+        if (!programs.some((each) => each.name === program.name))
+            programs.push(program);
+    }
+    // The run's WGSL selects among the programs every path
+    // records. Their set is exactly what the call may be passed:
+    // every walk reaching the call adds the literals it proves
+    // (its path's, or every call site's, `possibleObjectFields`),
+    // and one proving none refuses above; so the last one is the
+    // selection's exhaustive else.
+    const artifact = (): string =>
+        `[&]() -> std::string { const std::string compute_entry = compute_options.entry_point.value_or(${stringLiteral(COMPUTE_SHADER.defaultEntryPoint())}); static_cast<void>(compute_entry); ${programs
+            .slice(0, -1)
+            .map(
+                (program) =>
+                    `if (compute_options.source == ${stringLiteral(program.source)} && compute_entry == ${stringLiteral(program.entryPoint)}) return ${COMPUTE_SHADER.artifactCpp(program)}; `,
+            )
+            .join(
+                "",
+            )}return ${COMPUTE_SHADER.artifactCpp(programs.at(-1)!)}; }()`;
+    preparedOnce(
+        state,
+        call,
+        preparedCall(preparedKey(name, keys), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const writes = keys.map((key) => {
+                const value =
+                    at(1).field?.(key) ??
+                    at(1).fail(`its ${key} is not spelled.`);
+                const member = COMPUTE_SHADER.stringMembers.get(key);
+                return member
+                    ? `compute_options.${member} = ${spelledText(value, key)}; `
+                    : `compute_options.bindings = bbl::ir::engine_handles<bbl::ComputeBindingDeclPtr>(${value.boxed?.() ?? value.fail("its bindings are an array value here.")}, "a compute binding declaration"); `;
+            });
+            return `[&]() { bbl::ComputeShaderOptions compute_options; ${writes.join("")}auto compute_shader = ${COMPUTE_SHADER.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, "compute_options")}; compute_shader->artifact = ${artifact()}; return compute_shader; }()`;
+        }),
+    );
+    return undefined;
+}
+
+/**
+ * A realm engine's buffer: its source each kind its possible
+ * values' types prove (a byte length, or a typed array of a
+ * class the pin takes), selected at run time among those alone;
+ * its options records of the pin's names whose types prove
+ * each one's form (`COMPUTE_STORAGE_BUFFER`), read at run time.
+ */
+function reachCreateStorageBuffer({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        return refuse(call.node, COMPUTE_STORAGE_BUFFER.realmRefusal);
+    const source = argument(call, 1);
+    // Each walk of the call adds the kinds its path passes.
+    const site = state.storageBufferSites.get(call) ?? {
+        kinds: new Set<StorageDataKind>(),
+        optionKeys: new Set<string>(),
+    };
+    state.storageBufferSites.set(call, site);
+    const { kinds, optionKeys } = site;
+    if (source)
+        storageDataKinds(
+            source,
+            kinds,
+            "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array, Uint16Array or Uint8Array here.",
+        );
+    if (!source || kinds.size === 0)
+        return refuse(call.node, "createStorageBuffer takes its source.");
+    // Its options: none, a label, or records of options.
+    const options = argument(call, 2);
+    const label = options !== undefined && holdsOnly(options.type, ["string"]);
+    const literals = options && !label ? possibleObjectFields(options) : [];
+    if (!literals)
+        return refuse(
+            call.node,
+            "createStorageBuffer takes options records generation knows here.",
+        );
+    for (const fields of literals)
+        for (const [key, value] of closedFields(
+            fields,
+            COMPUTE_STORAGE_BUFFER.optionNames,
+            (key, value) =>
+                refuse(value.node, COMPUTE_STORAGE_BUFFER.optionRefusal(key)),
+        )) {
+            if (
+                !holdsOnly(value.type, [key === "label" ? "string" : "boolean"])
+            )
+                return refuse(
+                    value.node,
+                    `createStorageBuffer's ${key} is a ${key === "label" ? "string" : "boolean"} here.`,
+                );
+            optionKeys.add(key);
+        }
+    const sourceCpp = (source: string): string => {
+        const typed = [...kinds].filter(
+            (kind): kind is TypedArrayElement => kind !== "number",
+        );
+        const arrayCpp = (value: string): string =>
+            `bbl::storage_buffer_source(${typedArrayOfCpp(typed, value, "createStorageBuffer's source")})`;
+        const numberCpp = (value: string): string =>
+            `bbl::storage_buffer_source(bbl::ir::to_number(${value}))`;
+        // The kinds the types prove alone: a number, else the typed arrays.
+        return typed.length === 0
+            ? numberCpp(source)
+            : kinds.has("number")
+              ? readOften(
+                    source,
+                    "compute_source",
+                    (value) =>
+                        `${value}.is<double>() ? ${numberCpp(value)} : ${arrayCpp(value)}`,
+                    "const bbl::ir::Value&",
+                )
+              : arrayCpp(source);
+    };
+    const optionsCpp = (value: string): string =>
+        label
+            ? `[&] { bbl::StorageBufferOptions compute_options; compute_options.label = bbl::ir::to_string(${value}); return compute_options; }()`
+            : `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
+                  ...optionKeys,
+              ]
+                  .map(
+                      (key) =>
+                          `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); if (!compute_value.is<bbl::ir::Undefined>()) compute_options.${key} = ${key === "label" ? "bbl::ir::to_string(compute_value)" : "bbl::ir::truthy(compute_value)"}; } `,
+                  )
+                  .join("")}return compute_options; }(${value})`;
+    preparedOnce(
+        state,
+        call,
+        preparedCall(
+            preparedKey(name, label, options !== undefined),
+            (_engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const boxed = (index: number) =>
+                    at(index).boxed?.() ??
+                    at(index).fail("it is not held as a value here.");
+                return COMPUTE_STORAGE_BUFFER.createCpp(
+                    `bbl::pal::owned_engine(${at(0).cpp})`,
+                    sourceCpp(boxed(1)),
+                    options
+                        ? optionsCpp(boxed(2))
+                        : "bbl::StorageBufferOptions{}",
+                );
+            },
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * The family of the material the reach knows, or checked on the native
+ * material record at run time: its operand still evaluated.
+ */
+function reachMaterialKindTest({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const expected: MaterialFamily =
+        name === "isPbrMaterial"
+            ? "pbr"
+            : name === "isStandardMaterial"
+              ? "standard"
+              : name === "isShaderMaterial"
+                ? "shader"
+                : "node";
+    const material = args[0];
+    const knownFamily =
+        material?.kind === "material"
+            ? knownMaterialFamily(material.value)
+            : undefined;
+    if (knownFamily !== undefined) {
+        const matched = knownFamily === expected;
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(name, matched),
+                (_engine, [operand]) =>
+                    `(static_cast<void>(${operand?.cpp ?? ""}), bbl::ir::Value(${matched}))`,
+            ),
+        );
+        return undefined;
+    }
+    const predicate =
+        expected === "pbr"
+            ? "!m.standard_material && !m.shader_material && !m.node_material"
+            : expected === "standard"
+              ? "m.standard_material"
+              : expected === "shader"
+                ? "m.shader_material"
+                : "m.node_material";
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, "runtime"), (engine, [operand]) => {
+            if (operand?.handle === "material") {
+                return `[&](const bbl::MaterialHandle h) -> bbl::ir::Value { if (h.value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h.value]; return bbl::ir::Value(${predicate}); }(${operand.cpp})`;
+            }
+            const boxed =
+                operand?.boxed?.() ?? operand?.cpp ?? "bbl::ir::Value()";
+            return `[&](const bbl::ir::Value& v) -> bbl::ir::Value { const auto h = bbl::ir::engine_handle_if<bbl::MaterialHandle>(v); if (!h || h->value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h->value]; return bbl::ir::Value(${predicate}); }(${boxed})`;
+        }),
+    );
+    return undefined;
+}
+
+/**
+ * Its data a typed array of the kinds its type proves, each
+ * update at run time as that one.
+ */
+function reachUpdateStorageBuffer({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const data = argument(call, 2);
+    const kinds = new Set<StorageDataKind>();
+    const refusal =
+        "updateStorageBuffer's data is a Float32Array, Uint32Array, Uint16Array or Uint8Array here.";
+    if (data) storageDataKinds(data, kinds, refusal);
+    const typed = [...kinds].filter(
+        (kind): kind is TypedArrayElement => kind !== "number",
+    );
+    if (!data || kinds.has("number") || typed.length === 0)
+        return refuse(data?.node ?? call.node, refusal);
+    preparedOnce(
+        state,
+        call,
+        preparedCall(
+            preparedKey(name, typed, argument(call, 3) !== undefined),
+            (_engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const offset = optionCpp(
+                    operands[3],
+                    "number",
+                    "0.0",
+                    "A storage buffer update's byte offset",
+                );
+                const boxed =
+                    at(2).boxed?.() ??
+                    at(2).fail("Storage data is held as a value here.");
+                return `std::visit([&](const auto& storage_data) { ${storageBufferUpdateCpp(at(0).cpp, at(1).cpp, "storage_data", offset)}; }, ${typedArrayOfCpp(typed, boxed, "updateStorageBuffer's data")})`;
+            },
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * Its resources records whose every field's type proves the
+ * resource it is (`computeBindingResource`), the same at every
+ * literal it may be passed; each read at run time as that one.
+ */
+function reachCreateComputeBindingSet({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const resources = argument(call, 1);
+    const literals = resources && possibleObjectFields(resources);
+    if (!resources || !literals)
+        return refuse(
+            call.node,
+            "createComputeBindingSet's resources are object literals here.",
+        );
+    // Each walk of the call adds the literals its path passes; a
+    // binding some literal does not name is read where the run's
+    // record has it.
+    const site = state.bindingSetSites.get(call) ?? {
+        shapes: new Map<string, ComputeBindingResource[]>(),
+        partial: new Set<string>(),
+        literals: 0,
+    };
+    state.bindingSetSites.set(call, site);
+    const { shapes, partial } = site;
+    for (const fields of literals) {
+        for (const key of shapes.keys()) if (!fields.has(key)) partial.add(key);
+        for (const key of fields.keys())
+            if (site.literals > 0 && !shapes.has(key)) partial.add(key);
+        site.literals++;
+        for (const [key, value] of fields) {
+            const shape = computeBindingResource(value);
+            if (!shape)
+                return refuse(
+                    value.node,
+                    COMPUTE_BINDING_SET.resourceRefusal(key),
+                );
+            // Several kinds a key may be at its calls are engine
+            // objects the run's value selects among.
+            const known = shapes.get(key) ?? [];
+            if (
+                !known.some(
+                    (each) => JSON.stringify(each) === JSON.stringify(shape),
+                )
+            )
+                known.push(shape);
+            if (
+                known.length > 1 &&
+                known.some((each) => each.kind !== "handle")
+            )
+                return refuse(
+                    value.node,
+                    `createComputeBindingSet's ${key} is one buffer range, or engine objects, at every call here.`,
+                );
+            shapes.set(key, known);
+        }
+    }
+    preparedOnce(
+        state,
+        call,
+        preparedCall(preparedKey(name), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const record =
+                at(1).boxed?.() ??
+                at(1).fail("its resources are not held as a value here.");
+            const assignments = [...shapes].map(([key, shape]) => {
+                const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourcesCpp(shape, "compute_value")}; } `;
+                return partial.has(key)
+                    ? `if (bbl::ir::has_own(compute_record, ${stringLiteral(key)})) ${assign}`
+                    : assign;
+            });
+            return COMPUTE_BINDING_SET.createCpp(
+                at(0).cpp,
+                `[&](const bbl::ir::Value& compute_record) { bbl::ComputeBindingResources compute_resources; ${assignments.join("")}return compute_resources; }(${record})`,
+            );
+        }),
+    );
+    return undefined;
+}
+
+/**
+ * Its options records generation knows the names of (each
+ * literal it may be passed, `possibleObjectFields`), as retained
+ * options (`COMPUTE_TEXTURE_OPTIONS`):
+ * each field read at run time, an undefined one left absent; an
+ * access a string generation knows.
+ */
+function reachCreateComputeStorageTexture({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        return refuse(call.node, COMPUTE_STORAGE_TEXTURE.realmRefusal);
+    const options = argument(call, 1);
+    const literals = options && possibleObjectFields(options);
+    if (!options || !literals)
+        return refuse(
+            call.node,
+            "createComputeStorageTexture's options are object literals here.",
+        );
+    const table = COMPUTE_TEXTURE_OPTIONS;
+    // Each walk of the call adds the fields its path passes.
+    const site = state.storageTextureSites.get(call) ?? {
+        keys: new Set<string>(),
+        samplerKeys: new Set<string>(),
+    };
+    state.storageTextureSites.set(call, site);
+    const { keys, samplerKeys } = site;
+    for (const fields of literals) {
+        for (const key of table.required)
+            if (!fields.has(key))
+                return refuse(options.node, table.requiredRefusal(key));
+        for (const [key, value] of fields) {
+            keys.add(key);
+            if (key === "sampler") {
+                const sampler = objectFields(value);
+                if (!sampler)
+                    return refuse(
+                        value.node,
+                        "A compute texture's sampler is an object literal here.",
+                    );
+                for (const [mode, setting] of sampler) {
+                    if (
+                        !table.samplerModes.has(mode) &&
+                        mode !== "maxAnisotropy"
+                    )
+                        return refuse(value.node, table.samplerRefusal(mode));
+                    if (
+                        !holdsOnly(setting.type, [
+                            mode === "maxAnisotropy" ? "number" : "string",
+                        ])
+                    )
+                        return refuse(
+                            setting.node,
+                            `A compute sampler's ${mode} is a ${mode === "maxAnisotropy" ? "number" : "string"} here.`,
+                        );
+                    samplerKeys.add(mode);
+                }
+            } else if (key === "access") {
+                if (typeof generationValue(value) !== "string")
+                    return refuse(
+                        value.node,
+                        "A compute texture's access is a string generation knows here.",
+                    );
+            } else {
+                const form = table.numbers.has(key)
+                    ? "number"
+                    : table.flags.has(key)
+                      ? "boolean"
+                      : table.strings.has(key)
+                        ? "string"
+                        : undefined;
+                if (!form)
+                    return refuse(options.node, table.optionRefusal(key));
+                if (!holdsOnly(value.type, [form]))
+                    return refuse(
+                        value.node,
+                        `A compute texture's ${key} is a ${form} here.`,
+                    );
+            }
+        }
+    }
+    // A field of `source` read into `value` (named for its depth), its assignment where it is not undefined.
+    const read = (
+        source: string,
+        key: string,
+        assign: (value: string) => string,
+        value = "compute_value",
+    ) =>
+        `{ bbl::ir::PropertyCache ${value}_cache; const bbl::ir::Value ${value} = bbl::ir::get(${source}, ${stringLiteral(key)}, ${value}_cache); if (!${value}.is<bbl::ir::Undefined>()) { ${assign(value)} } } `;
+    const assignments = (): string[] =>
+        [...keys].map((key) => {
+            const number = table.numbers.get(key);
+            const flag = table.flags.get(key);
+            const text = table.strings.get(key);
+            const source = "compute_record";
+            const options = "compute_options";
+            if (number)
+                return read(
+                    source,
+                    key,
+                    (value) =>
+                        `${options}.${number} = bbl::ir::to_number(${value});`,
+                );
+            if (flag)
+                return read(
+                    source,
+                    key,
+                    (value) =>
+                        `${options}.${flag} = bbl::ir::truthy(${value});`,
+                );
+            if (text)
+                return read(
+                    source,
+                    key,
+                    (value) =>
+                        `${options}.${text} = bbl::ir::to_string(${value});`,
+                );
+            if (key === "access")
+                return read(
+                    source,
+                    key,
+                    (value) =>
+                        `${table.accessCpp(options, `bbl::ir::to_string(${value})`)} ${table.accessSuppliedCpp(options)}`,
+                );
+            return read(source, key, (sampler) =>
+                [...samplerKeys]
+                    .map((mode) => {
+                        const member = table.samplerModes.get(mode);
+                        return read(
+                            sampler,
+                            mode,
+                            (value) =>
+                                member
+                                    ? table.samplerModeCpp(
+                                          options,
+                                          member,
+                                          `bbl::ir::to_string(${value})`,
+                                      )
+                                    : table.anisotropyCpp(
+                                          options,
+                                          `bbl::ir::to_number(${value})`,
+                                      ),
+                            "compute_sampler_value",
+                        );
+                    })
+                    .join(""),
+            );
+        });
+    preparedOnce(
+        state,
+        call,
+        preparedCall(preparedKey(name), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const source =
+                at(1).boxed?.() ?? at(1).fail("its options are a value here.");
+            const spelled = `[&](const bbl::ir::Value& compute_record) { bbl::ComputeStorageTextureOptions compute_options; ${assignments().join("")}return compute_options; }(${source})`;
+            return `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
+        }),
+    );
+    return undefined;
+}
+
+/**
+ * Its fields' names and types generation knows, laid out by
+ * `computeUniformLayoutCpp`.
+ */
+function reachCreateComputeUniformLayout({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    const list = argument(call, 0);
+    const known = list && generationValue(list);
+    const fields =
+        known !== undefined &&
+        known !== UNKNOWN_AT_GENERATION &&
+        isGenerationList(known)
+            ? known.map((field) =>
+                  isGenerationRecord(field) &&
+                  typeof field.name === "string" &&
+                  typeof field.type === "string"
+                      ? { name: field.name, type: field.type }
+                      : undefined,
+              )
+            : undefined;
+    if (!list || !fields || fields.some((field) => !field))
+        return refuse(call.node, COMPUTE_UNIFORM_FIELDS_REFUSAL);
+    state.prepared.set(
+        list,
+        computeUniformLayoutCpp(fields.filter((field) => field !== undefined)),
+    );
+    return undefined;
+}
+
+/**
+ * Its target by the object's pinned type: a billboard system, a
+ * Sprite2D layer, or a material of the family the reach knows
+ * (`alphaToCoverageTarget`); the call spelled for it.
+ */
+function reachSetAlphaToCoverage({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const object = argument(call, 0);
+    const held = object && pinnedHandleKind(object.type);
+    const [material] = args;
+    let target: Parameters<typeof alphaToCoverageCpp>[0];
+    if (held === "billboard-system") {
+        target = "billboard";
+        reachFeature(state, "sprite:billboard", call.node);
+    } else if (held === "text-renderable") {
+        // A text renderable's pipeline is settled before the
+        // first attachment and the engine's start.
+        if (state.textAttached || state.started)
+            refuse(
+                call.node,
+                "Text pipeline/order changes require definite initialization before text attachment; live pipeline rebinding and list rebuilding are not represented.",
+            );
+        target = "text";
+        reachFeature(state, "text:data", call.node);
+    } else if (held === "sprite-layer") {
+        target = "sprite-layer";
+        reachFeature(state, "sprite:2d", call.node);
+    } else if (material?.kind === "material") {
+        target = alphaToCoverageTarget(material.value, (message) =>
+            refuse(call.node, message),
+        );
+        const programs = shaderVariantsOf(material.value);
+        for (const program of programs ??
+            [material.value.shaderVariant].filter((each) => each !== undefined))
+            state.sceneManifest.reachedShaderProgram(program, call.node);
+        if (target === "shader")
+            state.sceneManifest.coverShaderPrograms(programs);
+    } else {
+        // One of several materials: the membership is the record's
+        // flag whatever its family.
+        const members = object
+            ? unionMembers(state.checker.getNonNullableType(object.type))
+            : [];
+        const shader = members.filter((member) =>
+            isPinnedType(member, ["ShaderMaterial"]),
+        );
+        if (
+            members.length === 0 ||
+            !members.every(
+                (member) =>
+                    shader.includes(member) ||
+                    isPinnedType(member, [
+                        "PbrMaterialProps",
+                        "StandardMaterialProps",
+                    ]),
+            )
+        )
+            return refuse(
+                call.node,
+                "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+            );
+        target = shader.length === members.length ? "shader" : "record";
+        if (shader.length > 0)
+            state.sceneManifest.coverShaderPrograms(undefined);
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, target),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return alphaToCoverageCpp(
+                    target,
+                    engine,
+                    at(0).cpp,
+                    at(1).boolean?.() ??
+                        at(1).fail("the enabled flag is not a boolean here."),
+                );
+            },
+            target === "billboard"
+                ? { features: ["sprite:billboard"] }
+                : target === "text"
+                  ? { features: ["text:data"] }
+                  : target === "sprite-layer"
+                    ? { features: ["sprite:2d"] }
+                    : undefined,
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * A PBR layer (`PBR_LAYER_SETTERS`) on the scene-code PBR
+ * material the reach knows: its options an object literal, its
+ * switches known, what generation knows of the values recorded,
+ * the rest spelled at run time; its texture bound first.
+ */
+function reachPbrLobe(
+    name: PbrLayerSetterName,
+    { state, call, args, reached }: ReachedCall,
+): Reached | undefined {
+    const setter = PBR_LAYER_SETTERS[name];
+    if (args[0])
+        state.materialLayers.set(
+            args[0],
+            new Set([...(state.materialLayers.get(args[0]) ?? []), name]),
+        );
+    const index = scenePbrMaterialOf(state, name, call, args);
+    const options = argument(call, 1);
+    const object = options && unview(options);
+    if (object?.kind !== "object")
+        return refuse(
+            options?.node ?? call.node,
+            `${name}'s options are an object literal here.`,
+        );
+    const names = pbrLayerOptionNames(setter);
+    const fields = new Map(
+        object.layout.fields.flatMap((field, at) => {
+            const value = object.fields[at];
+            if (!names.includes(field.name))
+                refuse(object.node, pbrLayerOptionRefusal(setter));
+            return value ? [[field.name, value] as const] : [];
+        }),
+    );
+    const switched = new Set(
+        (setter.switches ?? []).flatMap((each) => {
+            const value = fields.get(each.name);
+            const known = value ? generationValue(value) : false;
+            if (typeof known !== "boolean")
+                refuse(value?.node ?? object.node, each.refusal);
+            return known ? [each.name] : [];
+        }),
+    );
+    const texture = setter.texture && fields.get(setter.texture.name);
+    const textureCpp =
+        texture &&
+        storedTexture(
+            state,
+            texture,
+            "file",
+            `${name}'s texture is a texture loaded from a file here.`,
+        );
+    const flag = fields.get("isEnabled");
+    const flagKnown = flag && generationValue(flag);
+    const enabled = (spelled: () => string | undefined): string =>
+        flag === undefined
+            ? "false"
+            : typeof flagKnown === "boolean"
+              ? String(flagKnown)
+              : (spelled() ??
+                refuse(
+                    flag.node,
+                    `${name}'s isEnabled is not a boolean here.`,
+                ));
+    const layer = (field: (name: string) => SpelledField | undefined) =>
+        pbrLayerArguments(
+            setter,
+            () => enabled(() => field("isEnabled")?.boolean?.()),
+            (option) => {
+                const value = fields.get(option);
+                const spec = setter.options.find(
+                    (each) => each.name === option,
+                );
+                if (!value || !spec) return undefined;
+                const fail = (kind: string): never =>
+                    refuse(
+                        value.node,
+                        `${name}'s ${option} is not ${kind} here.`,
+                    );
+                const count = spec.lanes;
+                const lanes = count && knownLanes(value, count);
+                const number = generationValue(value);
+                const known =
+                    lanes ??
+                    (!count && typeof number === "number" ? number : undefined);
+                if (known === undefined && spec.staticRefusal)
+                    refuse(value.node, spec.staticRefusal);
+                if (!count)
+                    return {
+                        known,
+                        cpp: () =>
+                            typeof known === "number"
+                                ? floatLiteral(known)
+                                : `static_cast<float>(${
+                                      field(option)?.number?.() ??
+                                      fail("a number")
+                                  })`,
+                    };
+                return {
+                    known,
+                    cpp: () =>
+                        `bbl::${count === 3 ? "Color3" : "Vec2"}{${(
+                            lanes?.map(floatLiteral) ??
+                            (
+                                field(option)?.lanes?.(count) ??
+                                fail(`${count} numbers`)
+                            ).map((lane) => `static_cast<float>(${lane})`)
+                        ).join(", ")}}`,
+                };
+            },
+        );
+    const known = layer(() => undefined);
+    setter.record(state.sceneManifest, index, {
+        isEnabled: flagKnown === true,
+        number: known.number,
+        color: known.color,
+        vec2: known.vec2,
+        hasTexture: texture !== undefined,
+        switched: (each) => switched.has(each),
+    });
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                flag === undefined
+                    ? "absent"
+                    : typeof flagKnown === "boolean"
+                      ? flagKnown
+                      : "runtime",
+                [...switched],
+                texture !== undefined,
+                setter.options.map((spec) => [
+                    spec.name,
+                    spec.lanes === 3
+                        ? (known.color(spec.name) ?? null)
+                        : spec.lanes === 2
+                          ? (known.vec2(spec.name) ?? null)
+                          : (known.number(spec.name) ?? null),
+                ]),
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const options = (option: string) => at(1).field?.(option);
+                const set = spellEngineOperation(reached, engine, [
+                    at(0).cpp,
+                    layer(options).arguments,
+                ]);
+                if (!setter.texture || !texture || !textureCpp) return set;
+                const bound = options(setter.texture.name);
+                return `(${setter.texture.spell(
+                    engine,
+                    at(0).cpp,
+                    textureCpp(
+                        bound?.cpp ??
+                            refuse(
+                                texture.node,
+                                `${name}'s texture has no spelling here.`,
+                            ),
+                    ),
+                )}, ${set})`;
+            },
+            texture ? { textureStorage: "file" } : undefined,
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * The emissive channels generation knows, on the scene-code PBR
+ * material the reach knows.
+ */
+function reachSetPbrEmissive({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const target = args[0];
+    if (
+        (target?.kind !== "material" ||
+            target.value.scenePbrMaterialIndex === undefined) &&
+        (state.facts.realm || state.features.has("loader:gltf"))
+    ) {
+        reachFeature(state, "material:pbr", call.node);
+        return undefined;
+    }
+    const index = scenePbrMaterialOf(state, name, call, args);
+    const color = argument(call, 1);
+    state.sceneManifest.recordScenePbrEmissive(
+        color && knownColor3(color),
+        index,
+    );
+    return undefined;
+}
+
+/**
+ * The shadow-only composition of the scene-code PBR material the
+ * reach knows, its options generation knows, in run order before
+ * registration; the call writes the material's record.
+ */
+function reachSetShadowOnly({
+    state,
+    name,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    if (atRunTime || state.registered || state.started)
+        return refuse(call.node, SHADOW_ONLY.order);
+    noteComposedOption(state, args[0], call, SHADOW_ONLY.order);
+    const bag = argument(call, 1);
+    const fields = bag
+        ? (objectFields(bag) ??
+          refuse(
+              bag.node,
+              "setShadowOnly's options are reached as an object literal only.",
+          ))
+        : new Map<string, IrExpression>();
+    const number = (key: string): number => {
+        const field = fields.get(key);
+        const value = field && generationValue(field);
+        if (!field) return 1;
+        return typeof value === "number"
+            ? value
+            : refuse(
+                  field.node,
+                  `Shadow-only ${key} is a number generation knows.`,
+              );
+    };
+    closedFields(fields, SHADOW_ONLY.options, (key, value) =>
+        refuse(value.node, `setShadowOnly's option '${key}' is not reached.`),
+    );
+    const colorField = fields.get("color");
+    const shadowOnly = {
+        color: colorField
+            ? (knownColor3(colorField) ??
+              refuse(
+                  colorField.node,
+                  "Shadow-only color is a colour generation knows.",
+              ))
+            : ([0, 0, 0] as const),
+        opacity: number("opacity"),
+        falloff: number("falloff"),
+    };
+    state.sceneManifest.recordScenePbrShadowOnly(
+        scenePbrMaterialOf(state, name, call, args),
+        shadowOnly,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                shadowOnly.color,
+                shadowOnly.opacity,
+                shadowOnly.falloff,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return `[&](const auto& material) { ${SHADOW_ONLY.statements(engine, "material", shadowOnly)}; }(${at(0).cpp})`;
+            },
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * A lightmap's composition input on the scene-code PBR material
+ * the reach knows, or on each loaded material a `scene.meshes`
+ * walk's name filter selects (`foldedLightmapMeshWalk`); its
+ * level the run's.
+ */
+function reachSetPbrLightmap({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    if (!state.pbrLightmapEnabled)
+        return refuse(call.node, PBR_LIGHTMAP_REFUSALS.order);
+    const [material, texture] = args;
+    const textureArgument = argument(call, 1);
+    if (
+        !textureArgument ||
+        texture?.kind !== "texture" ||
+        texture.storage !== "file"
+    )
+        return refuse(
+            textureArgument?.node ?? call.node,
+            PBR_LIGHTMAP_REFUSALS.texture,
+        );
+    const facts = state.textureObjectFacts.get(texture);
+    if (facts?.invertY === undefined || facts.uAng === null)
+        return refuse(
+            textureArgument.node,
+            "A lightmap texture whose invertY or uAng generation does not know is not reached: both pick the extension's V-flip arm.",
+        );
+    const bag = argument(call, 2);
+    const fields = bag
+        ? (objectFields(bag) ?? refuse(bag.node, PBR_LIGHTMAP_REFUSALS.options))
+        : new Map<string, IrExpression>();
+    closedFields(
+        fields,
+        ["level", "coordIndex", "useAsShadowmap", "gamma"],
+        (_key, value) => refuse(value.node, PBR_LIGHTMAP_REFUSALS.options),
+    );
+    const known = <T>(
+        key: string,
+        fallback: T,
+        test: (value: unknown) => value is T,
+    ): T => {
+        const field = fields.get(key);
+        if (!field) return fallback;
+        const value = generationValue(field);
+        return test(value)
+            ? value
+            : refuse(
+                  field.node,
+                  `A lightmap's ${key} is a value generation knows.`,
+              );
+    };
+    const coordIndex = known(
+        "coordIndex",
+        1,
+        (value): value is number => typeof value === "number",
+    );
+    if (coordIndex !== 0 && coordIndex !== 1)
+        return refuse(
+            fields.get("coordIndex")?.node ?? call.node,
+            PBR_LIGHTMAP_REFUSALS.coordIndex,
+        );
+    const isBoolean = (value: unknown): value is boolean =>
+        typeof value === "boolean";
+    const lightmap: ScenePbrLightmapManifest = {
+        coordIndex,
+        useAsShadowmap: known("useAsShadowmap", false, isBoolean),
+        gamma: known("gamma", false, isBoolean),
+        textureInvertY: facts.invertY,
+        textureUAng: facts.uAng ?? 0,
+    };
+    // The material's record takes a copy of the texture.
+    state.boundTextures.add(texture);
+    if (
+        material?.kind === "material" &&
+        material.value.scenePbrMaterialIndex !== undefined
+    )
+        state.sceneManifest.recordScenePbrLightmap(
+            lightmap,
+            scenePbrMaterialOf(state, name, call, args),
+        );
+    else if (ts.isCallExpression(call.node))
+        state.sceneManifest.recordAssetSceneLightmap(
+            foldedLightmapMeshWalk(
+                {
+                    checker: state.checker,
+                    resolveStaticExpression: unwrapExpression,
+                    fail: refuse,
+                    holdsScene: (identifier) => holdsScene(state, identifier),
+                },
+                call.node,
+            ),
+            lightmap,
+            call.node,
+        );
+    const spellTexture = storedTexture(
+        state,
+        textureArgument,
+        "file",
+        PBR_LIGHTMAP_REFUSALS.texture,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, "file"),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return spellEngineOperation(reached, engine, [
+                    at(0).cpp,
+                    spellTexture(at(1).cpp),
+                    `static_cast<float>(${optionCpp(at(2).field?.("level"), "number", "1.0", "A lightmap's level")})`,
+                ]);
+            },
+            { textureStorage: "file" },
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * The unlit stamp, its tint a colour generation knows: on the
+ * scene-code PBR material the reach knows, or on a loaded
+ * material each mesh of a proven walk holds, its container's
+ * fact (`walkedPbrContainer`), where the call runs for every
+ * mesh (`runsForEveryRenderable`).
+ */
+function reachSetPbrUnlit({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const tint = argument(call, 1);
+    const color = tint && knownColor3(tint);
+    if (tint && !color) return refuse(tint.node, PBR_UNLIT_TINT_REFUSAL);
+    const [material] = args;
+    const walked =
+        material?.kind === "material"
+            ? material.value.assetWholeMeshList
+            : undefined;
+    const container =
+        material?.kind === "material"
+            ? walkedPbrContainer(material.value)
+            : undefined;
+    if (container) {
+        if (
+            !walked ||
+            !ts.isCallExpression(call.node) ||
+            !runsForEveryRenderable(call.node, walked)
+        )
+            return refuse(
+                call.node,
+                "setPbrUnlit on a loaded material stamps its container: a call each mesh of a proven walk in run order takes, directly in the walk's body, is reached; another is not.",
+            );
+        state.assetRegistry.recordAssetSceneUnlit(container, color, call.node);
+        return undefined;
+    }
+    state.sceneManifest.recordScenePbrUnlit(
+        scenePbrMaterialOf(state, name, call, args),
+    );
+    return undefined;
+}
+
+/**
+ * The alpha-test stamp, read when the scene first builds the
+ * material: once in run order, ahead of registration.
+ */
+function reachSetPbrAlphaCutoff({
+    state,
+    name,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    if (atRunTime || state.registered || state.started)
+        return refuse(call.node, PBR_ALPHA_CUTOFF_ORDER_REFUSAL);
+    const index = scenePbrMaterialOf(state, name, call, args);
+    const value = argument(call, 1);
+    const cutoff = value && generationValue(value);
+    if (!value || typeof cutoff !== "number")
+        return refuse(
+            value?.node ?? call.node,
+            "setPbrAlphaCutoff's cutoff is a number generation knows here.",
+        );
+    const composed =
+        state.sceneManifest.scenePbrMaterials[index]?.alphaCutOff ?? 0;
+    if (cutoff !== composed)
+        noteComposedOption(
+            state,
+            args[0],
+            call,
+            PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
+        );
+    recordPbrAlphaCutoff(state.sceneManifest, index, cutoff, (message, at) =>
+        refuse(at === "cutoff" ? value.node : call.node, message),
+    );
+    return undefined;
+}
+
+/**
+ * Its options object literals (`PBR_SUBSURFACE`), every value
+ * known at generation, the thickness texture a file one.
+ */
+function reachSetPbrSubsurface({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const index = scenePbrMaterialOf(state, name, call, args);
+    const fieldsOf = (
+        value: IrExpression,
+        names: readonly string[],
+        refusal: string,
+    ): ReadonlyMap<string, IrExpression> => {
+        const object = unview(value);
+        if (object.kind !== "object") return refuse(value.node, refusal);
+        return new Map(
+            object.layout.fields.flatMap((field, at) => {
+                const each = object.fields[at];
+                if (!names.includes(field.name)) refuse(object.node, refusal);
+                return each ? [[field.name, each] as const] : [];
+            }),
+        );
+    };
+    const options = argument(call, 1);
+    if (!options) return refuse(call.node, PBR_SUBSURFACE.refusal);
+    const top = fieldsOf(
+        options,
+        Object.keys(PBR_SUBSURFACE.groups),
+        PBR_SUBSURFACE.refusal,
+    );
+    const groups = new Map(
+        Object.entries(PBR_SUBSURFACE.groups).flatMap(
+            ([group, { names, refusal }]) => {
+                const value = top.get(group);
+                return value
+                    ? [[group, fieldsOf(value, names, refusal)] as const]
+                    : [];
+            },
+        ),
+    );
+    if (!groups.has("translucency"))
+        return refuse(options.node, PBR_SUBSURFACE.translucencyRequired);
+    const property = (field: PbrSubsurfaceField) =>
+        groups.get(field.group)?.get(field.name);
+    const texture = groups.get("thickness")?.get("texture");
+    const resolve = {
+        number: (field: PbrSubsurfaceField) => {
+            const option = property(field);
+            if (!option) return undefined;
+            const value = generationValue(option);
+            return typeof value === "number" && Number.isFinite(value)
+                ? { value, cpp: floatLiteral(value) }
+                : refuse(option.node, staticMaterialValueRefusal(field.label));
+        },
+        color: (field: PbrSubsurfaceField) => {
+            const option = property(field);
+            if (!option) return undefined;
+            const value = knownColor3(option);
+            return value && value.every((lane) => Number.isFinite(lane))
+                ? {
+                      value,
+                      cpp: `bbl::Color3{${value.map(floatLiteral).join(", ")}}`,
+                  }
+                : refuse(
+                      option.node,
+                      staticMaterialValueRefusal(field.label, true),
+                  );
+        },
+    };
+    // The values refuse first, then the thickness map.
+    const subsurface = pbrSubsurfaceCall(resolve, texture !== undefined);
+    const textureCpp =
+        texture &&
+        storedTexture(state, texture, "file", PBR_SUBSURFACE.textureRefusal);
+    state.sceneManifest.recordScenePbrSubsurface(subsurface.manifest, index);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, index, { ...subsurface.manifest }),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const thickness = at(1)
+                    .field?.("thickness")
+                    ?.field?.("texture");
+                return subsurface.spell(
+                    engine,
+                    at(0).cpp,
+                    textureCpp &&
+                        textureCpp(
+                            thickness?.cpp ??
+                                refuse(
+                                    call.node,
+                                    `${name}'s thickness texture has no spelling here.`,
+                                ),
+                        ),
+                );
+            },
+            texture ? { textureStorage: "file" } : undefined,
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * Its options an object literal (`PBR_METALLIC_REFLECTANCE`): an
+ * option undefined on this path is not passed; each map a file
+ * texture, the switch a boolean generation knows, the colour
+ * known, or spelled at run time beside a map.
+ */
+function reachSetPbrMetallicReflectance({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const index = scenePbrMaterialOf(state, name, call, args);
+    const options = argument(call, 1);
+    const fields =
+        (options && objectFields(options)) ??
+        refuse(options?.node ?? call.node, PBR_METALLIC_REFLECTANCE.refusal);
+    for (const [option, value] of fields)
+        if (
+            !(PBR_METALLIC_REFLECTANCE.options as readonly string[]).includes(
+                option,
+            )
+        )
+            refuse(value.node, PBR_METALLIC_REFLECTANCE.refusal);
+    const passed = (option: string): IrExpression | undefined => {
+        const value = fields.get(option);
+        return value && generationValue(value) !== undefined
+            ? value
+            : undefined;
+    };
+    const map = (option: string) => {
+        const value = passed(option);
+        return (
+            value &&
+            storedTexture(
+                state,
+                value,
+                "file",
+                PBR_METALLIC_REFLECTANCE.textureRefusal,
+            )
+        );
+    };
+    const texture = map("texture");
+    const reflectanceTexture = map("reflectanceTexture");
+    const useOnly = passed("useOnlyMetallicFromTexture");
+    const useOnlyKnown = useOnly && generationValue(useOnly);
+    if (useOnly && typeof useOnlyKnown !== "boolean")
+        refuse(useOnly.node, PBR_METALLIC_REFLECTANCE.useOnlyRefusal);
+    const colorValue = passed("color");
+    const colorObject = colorValue && unview(colorValue);
+    if (
+        colorValue &&
+        (colorObject?.kind !== "array" ||
+            colorObject.elements.length !== 3 ||
+            colorObject.elements.some((element) => element.spread))
+    )
+        refuse(colorValue.node, PBR_METALLIC_REFLECTANCE.colorRefusal);
+    const color = colorValue && knownColor3(colorValue);
+    const knownColor =
+        color && color.every((lane) => Number.isFinite(lane))
+            ? color
+            : undefined;
+    if (colorValue && !knownColor && !texture && !reflectanceTexture)
+        refuse(colorValue.node, PBR_METALLIC_REFLECTANCE.colorOnlyRefusal);
+    // One spelling for the call: a second path deciding another
+    // is not reached.
+    if (state.preparedCalls.has(call))
+        refuse(
+            call.node,
+            "setPbrMetallicReflectance reached on several paths is not reached yet.",
+        );
+    state.sceneManifest.recordScenePbrMetallicReflectance(
+        {
+            hasColor: colorValue !== undefined,
+            ...(knownColor ? { color: knownColor } : {}),
+            hasMetallicTexture: texture !== undefined,
+            hasReflectanceTexture: reflectanceTexture !== undefined,
+            ...(useOnly
+                ? {
+                      useOnlyMetallicFromTexture: useOnlyKnown === true,
+                  }
+                : {}),
+        },
+        index,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                colorValue !== undefined,
+                knownColor ?? null,
+                texture !== undefined,
+                reflectanceTexture !== undefined,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const field = (option: string) =>
+                    at(1).field?.(option) ??
+                    refuse(
+                        call.node,
+                        `${name}'s ${option} has no spelling here.`,
+                    );
+                const textureCpp = (
+                    option: string,
+                    stored: ((cpp: string) => string) | undefined,
+                ): string | undefined => {
+                    if (!stored) return undefined;
+                    const spelled = field(option);
+                    return stored(
+                        spelled.optionalHandle?.("texture") ?? spelled.cpp,
+                    );
+                };
+                const colorCpp = !colorValue
+                    ? undefined
+                    : knownColor
+                      ? `bbl::Color3{${knownColor.map(floatLiteral).join(", ")}}`
+                      : `bbl::Color3{${runtimeColor3Lanes(field("color"), () =>
+                            refuse(
+                                colorValue.node,
+                                PBR_METALLIC_REFLECTANCE.colorRefusal,
+                            ),
+                        ).join(", ")}}`;
+                return PBR_METALLIC_REFLECTANCE.spell(
+                    engine,
+                    at(0).cpp,
+                    colorCpp,
+                    textureCpp("texture", texture),
+                    textureCpp("reflectanceTexture", reflectanceTexture),
+                );
+            },
+            texture || reflectanceTexture
+                ? { textureStorage: "file" }
+                : undefined,
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * The arrays the material holds, stored again first
+ * (`materialArrayRestores`).
+ */
+function reachMarkMaterialUboDirty({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    if (materialArraysMayChange(state))
+        state.uboRestores.set(
+            call,
+            state.walk.materialArrayRestores(call, args[0]),
+        );
+    return undefined;
+}
+
+/**
+ * Before the engine's start, nothing (the start builds from the
+ * final records); its operands run no
+ * code, its options are booleans generation knows. After it,
+ * or where it may run after it, the material's rows rebuilt
+ * (`RUNTIME_REBUILD_MATERIAL`), its completion a promise or
+ * undefined.
+ */
+function reachRebuildMaterial({
+    state,
+    name,
+    call,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 2);
+    const known = options ? generationValue(options) : {};
+    if (
+        !isGenerationRecord(known) ||
+        Object.entries(known).some(
+            ([name, value]) =>
+                !(REBUILD_MATERIAL_OPTIONS as readonly string[]).includes(
+                    name,
+                ) || typeof value !== "boolean",
+        )
+    )
+        return refuse(
+            options?.node ?? call.node,
+            REBUILD_MATERIAL_OPTIONS_REFUSAL,
+        );
+    if ((atRunTime && !runsInPlace(state, call)) || state.started) {
+        if (known.rebuildFrameGraph === true)
+            return refuse(
+                call.node,
+                RUNTIME_REBUILD_MATERIAL.frameGraphRefusal,
+            );
+        if (
+            state.sceneRegistrations.length === 0 &&
+            !state.registered &&
+            !state.facts.realm
+        )
+            return refuse(
+                call.node,
+                RUNTIME_REBUILD_MATERIAL.unregisteredRefusal,
+            );
+        reachFeature(state, RUNTIME_REBUILD_MATERIAL.feature, call.node);
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(name, "runtime", known.rebuildViews !== false),
+                (engine, operands) => {
+                    const at = spelledOperand(
+                        call,
+                        "rebuildMaterial",
+                        operands,
+                    );
+                    const completion = RUNTIME_REBUILD_MATERIAL.cpp(
+                        engine,
+                        at(0).cpp,
+                        at(1).cpp,
+                        known.rebuildViews !== false,
+                    );
+                    return `[&]() -> bbl::ir::Value { auto completion = ${completion}; return completion.has_value() ? bbl::ir::promise_void(completion.value()) : bbl::ir::Value(); }()`;
+                },
+                { features: [RUNTIME_REBUILD_MATERIAL.feature] },
+            ),
+        );
+        return undefined;
+    }
+    if (
+        call.kind !== "call" ||
+        call.arguments.some((each) =>
+            hasEffects(each.value, state.accessorReads),
+        )
+    )
+        return refuse(
+            call.node,
+            "A rebuildMaterial before startEngine whose operands run code is not reached yet.",
+        );
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, "noop"), () => "bbl::ir::Value()"),
+    );
+    return undefined;
+}
+
+/**
+ * An ArcRotate camera's limits, each a number; a limit typed
+ * optional is not spelled.
+ */
+function reachSetCameraLimits({
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [camera] = args;
+    if (camera?.kind === "camera" && camera.factory === "createFreeCamera")
+        refuse(call.node, "setCameraLimits requires an ArcRotateCamera.");
+    const limits = argument(call, 1);
+    const fields = limits && unview(limits);
+    if (fields?.kind === "object")
+        for (const field of fields.fields)
+            if (
+                generationValue(field) !== undefined &&
+                !holdsOnly(field.type, ["number"])
+            )
+                refuse(
+                    field.node,
+                    "A camera limit is reached as a number only.",
+                );
+    return undefined;
+}
+
+function reachClusteredLight({
+    state,
+    name,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const container = name === "addClusteredLightContainer" ? args[1] : args[0];
+    if (container?.kind !== "clustered-light-container") {
+        if (state.facts.realm) {
+            if (name === "addClusteredLightContainer")
+                state.sceneManifest.reachClusteredContainer(
+                    { hasSpots: true, frozen: true },
+                    call.node,
+                );
+            return undefined;
+        }
+        return refuse(
+            call.node,
+            "A clustered light container must be a `createClusteredLightContainer` value.",
+        );
+    }
+    if (name !== "addClusteredLightContainer") {
+        if (container.state.frozen && !state.facts.realm)
+            return refuse(call.node, CLUSTERED_LIGHTS.frozenRefusal);
+        if (name === "createClusteredSpotLight")
+            container.state.hasSpots = true;
+        return undefined;
+    }
+    if (atRunTime && !state.facts.realm)
+        refuse(
+            call.node,
+            "addClusteredLightContainer out of run order is not reached yet: it bakes the layout the lights created before it decide.",
+        );
+    if (container.state.frozen && !state.facts.realm)
+        return refuse(call.node, CLUSTERED_LIGHTS.secondSceneRefusal);
+    container.state.frozen = true;
+    state.sceneManifest.reachClusteredContainer(container.state, call.node);
+    return undefined;
+}
+
+function reachCreatePbrMaterial({
+    state,
+    name,
+    call,
+    reached,
+}: ReachedCall): Reached | undefined {
+    const { options, runTime, plugins } = pbrMaterialValues(
+        state,
+        argument(call, 0),
+    );
+    const decided = decidePbrMaterialOptions(state.sceneManifest, options);
+    const material: ObjectFacts = {
+        scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
+    };
+    const attach =
+        plugins && pbrMaterialPlugins(state, call, plugins, material);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                decided.scenePbrMaterialIndex,
+                runTime.bindings.map((binding) => binding.field),
+                Object.keys(runTime.textures),
+                plugins?.held ?? null,
+            ),
+            (engine, operands) =>
+                createdPbrMaterialCpp(
+                    engine,
+                    decided,
+                    runTime,
+                    operands[0],
+                    (struct) => spellEngineOperation(reached, engine, [struct]),
+                    attach,
+                ),
+        ),
+    );
+    return { kind: "material", value: material };
+}
+
+/**
+ * A shadow generator of its factory's row, on its light: the
+ * options a generated artifact or the record's flag takes are
+ * generation's, the rest spelled at run time.
+ */
+function reachCreateShadowGenerator({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    const spec = SHADOW_GENERATOR_FACTORIES[name];
+    const light = args[1];
+    if (!spec || light?.kind !== "light")
+        return refuse(
+            call.node,
+            `${name} takes a light the engine reach knows.`,
+        );
+    if (light.value.lightKind !== spec.lightKind)
+        refuse(
+            call.node,
+            `${spec.article} takes a ${spec.lightKind} light, received a ${light.value.lightKind ?? "unknown"} light.`,
+        );
+    const options = shadowGeneratorOptions(spec, argument(call, 2));
+    // The row the generator's recorded resources sit at.
+    const esmIndex =
+        spec.kind === "esm-directional"
+            ? `${state.sceneManifest.esmGeneratorOrdinal()}u`
+            : undefined;
+    const { lightIdentity } = light.value;
+    const index = state.sceneManifest.recordShadowGenerator({
+        kind: spec.kind,
+        // A generator made before its light joins a scene is
+        // patched to the light's slot when it does.
+        lightIndex: lightIdentity?.sceneLightIndex ?? -1,
+        ...(lightIdentity ? { lightIdentity } : {}),
+        ...(spec.kind === "esm-directional" ? { esm: options.sizes } : {}),
+        site: call.node,
+    });
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                index,
+                esmIndex ?? null,
+                shadowOptionsKey(options),
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return shadowGeneratorCpp(
+                    spec,
+                    options,
+                    operands[2],
+                    esmIndex,
+                    `shadow_options_${index}`,
+                    (struct) =>
+                        spellEngineOperation(reached, engine, [
+                            "",
+                            at(1).cpp,
+                            struct,
+                        ]),
+                    (message) => refuse(call.node, message),
+                );
+            },
+        ),
+    );
+    return { kind: "shadow-generator", index };
+}
+
+/**
+ * The casters of a generator the reach knows, or of one the run
+ * selects (`recordShadowTaskCasters`): an array literal's
+ * meshes, or a list the run builds.
+ */
+function reachSetShadowTaskCasterMeshes({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    const [generator, list] = args;
+    const generatorArgument = argument(call, 0);
+    const casters = argument(call, 1);
+    if (!generatorArgument || !casters)
+        return refuse(
+            call.node,
+            "setShadowTaskCasterMeshes takes its generator and its casters.",
+        );
+    if (
+        generator?.kind !== "shadow-generator" &&
+        pinnedHandleKind(generatorArgument.type) !== "shadow-generator"
+    )
+        refuse(
+            generatorArgument.node,
+            "A shadow generator the engine reach does not know.",
+        );
+    const literal = unview(casters);
+    if (literal.kind === "array")
+        for (const element of literal.elements)
+            if (
+                !element.spread &&
+                engineHandleKind(element.value.type) !== "mesh"
+            )
+                refuse(
+                    element.value.node,
+                    "A shadow generator's caster is a mesh here.",
+                );
+    recordShadowTaskCasters(
+        state.sceneManifest,
+        generator?.kind === "shadow-generator" ? generator.index : undefined,
+        literal.kind === "array" && list?.kind === "tuple"
+            ? list.values.map((each) =>
+                  each?.kind === "mesh" ? each.sceneMeshIndex : undefined,
+              )
+            : undefined,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name), (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const meshes = at(1);
+            return spellEngineOperation(reached, engine, [
+                at(0).cpp,
+                meshes.elements
+                    ? `std::vector<bbl::MeshHandle>{${meshes
+                          .elements()
+                          .map((mesh) => mesh.cpp)
+                          .join(", ")}}`
+                    : `std::function<std::vector<bbl::MeshHandle>()>([casters_list = (${meshes.cpp})]() { return bbl::ir::engine_handles<bbl::MeshHandle>(casters_list, "a mesh"); })`,
+            ]);
+        }),
+    );
+    return undefined;
+}
+
+function reachCreateEffectWrapper({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 1);
+    if (!options)
+        return refuse(call.node, "createEffectWrapper takes its descriptor.");
+    const index = state.sceneManifest.recordEffect(
+        effectWrapperDescriptor(options, state.checker),
+    );
+    state.prepared.set(options, `${index}u`);
+    return undefined;
+}
+
+/** One uniform binding over its fragment (`uniformEffectManifest`). */
+function reachCreateUniformEffectWrapper({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 1);
+    const known = options && generationValue(options);
+    if (
+        !options ||
+        !isGenerationRecord(known) ||
+        Object.keys(known).some(
+            (key) =>
+                !(UNIFORM_EFFECT.options as readonly string[]).includes(key),
+        )
+    )
+        return refuse(
+            options?.node ?? call.node,
+            UNIFORM_EFFECT.optionsRefusal,
+        );
+    const { name: effectName, fragmentWGSL, uniformByteLength } = known;
+    if (
+        typeof fragmentWGSL !== "string" ||
+        typeof uniformByteLength !== "number" ||
+        (effectName !== undefined && typeof effectName !== "string")
+    )
+        return refuse(options.node, UNIFORM_EFFECT.required);
+    const index = state.sceneManifest.recordEffect(
+        uniformEffectManifest(
+            effectName,
+            fragmentWGSL,
+            uniformByteLength,
+            (_option, message) => refuse(options.node, message),
+        ),
+    );
+    state.prepared.set(options, `${index}u`);
+    return undefined;
+}
+
+/**
+ * The pool's sampler: its descriptor generation knows, each
+ * member a GPUSamplerDescriptor's.
+ */
+function reachGetOrCreateSampler({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    const descriptor = argument(call, 1);
+    if (!descriptor) return undefined;
+    const known = generationValue(descriptor);
+    if (!isGenerationRecord(known))
+        return refuse(descriptor.node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
+    const given = new Map<string, string | number>();
+    for (const [member, value] of Object.entries(known)) {
+        if (value === undefined) continue;
+        const kind = gpuSamplerDescriptorMembers.get(member)?.kind;
+        if (!kind)
+            return refuse(
+                descriptor.node,
+                SAMPLER_DESCRIPTOR_REFUSAL.member(member),
+            );
+        if (typeof value !== kind)
+            return refuse(
+                descriptor.node,
+                SAMPLER_DESCRIPTOR_REFUSAL.kind(member, kind),
+            );
+        if (typeof value === "string" || typeof value === "number")
+            given.set(member, value);
+    }
+    state.prepared.set(descriptor, pooledSamplerStateCpp(given));
+    return undefined;
+}
+
+function reachCreateShaderMaterial({
+    state,
+    name,
+    call,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 0);
+    if (!options)
+        return refuse(call.node, "createShaderMaterial takes its options.");
+    const slot = state.sceneManifest.recordSceneMaterialSlot();
+    const {
+        name: variant,
+        id,
+        transmissive,
+        runtimeDefaults,
+    } = sceneShaderMaterial(
+        state.sceneManifest,
+        options,
+        state.accessorReads,
+        state.checker,
+        call,
+    );
+    const creation = (engine: string): string =>
+        sceneMaterialCreationCpp(
+            engine,
+            slot,
+            shaderMaterialCreationCpp(engine, `${id}u`, transmissive),
+            atRunTime,
+        );
+    if (runtimeDefaults.length === 0)
+        state.prepared.set(options, {
+            key: sceneMaterialPreparedKey(
+                name,
+                slot,
+                atRunTime,
+                id,
+                transmissive,
+            ),
+            spell: creation,
+        });
+    // A default only the run knows is written once the material
+    // is made, as the pin's creation stores it.
+    else {
+        const defaultSpec = runtimeDefaults.map((u) => [
+            u.index,
+            u.spreadIndex ?? -1,
+            u.name,
+            u.lifted,
+        ]);
+        reachFeature(
+            state,
+            "material:shader-uniform-creation-lanes",
+            call.node,
+        );
+        const postCreate = (
+            engine: string,
+            target: string,
+            operands: readonly SpelledField[],
+        ): string => {
+            const uniforms = spelledOperand(
+                call,
+                name,
+                operands,
+            )(0).field?.("uniforms");
+            const entries = uniforms?.elements?.();
+            const spreadBindings = new Map<number, string>();
+            const spreadDecls: string[] = [];
+            const writes = runtimeDefaults.map((uniform) => {
+                if (uniform.spreadIndex !== undefined) {
+                    let spreadVar = spreadBindings.get(uniform.index);
+                    if (!spreadVar) {
+                        const spread = uniforms?.elementAt?.(uniform.index);
+                        if (!spread?.boxed)
+                            refuse(
+                                options.node,
+                                `Shader uniform default '${uniform.name}' is not spelled here.`,
+                            );
+                        spreadVar = `spread_${target}_${uniform.index}`;
+                        spreadBindings.set(uniform.index, spreadVar);
+                        spreadDecls.push(
+                            `const auto ${spreadVar} = ${spread.boxed()};`,
+                        );
+                    }
+                    return `${shaderUniformDefaultCpp(
+                        engine,
+                        target,
+                        uniform.name,
+                        `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`,
+                    )};`;
+                }
+                const entry =
+                    uniforms?.elementAt?.(uniform.index) ??
+                    entries?.[uniform.index];
+                const value = (
+                    uniform.lifted ? entry : entry?.field?.("defaultValue")
+                )?.boxed?.();
+                return value
+                    ? `${shaderUniformDefaultCpp(engine, target, uniform.name, value)};`
+                    : refuse(
+                          options.node,
+                          `Shader uniform default '${uniform.name}' is not spelled here.`,
+                      );
+            });
+            return [...spreadDecls, ...writes].join(" ");
+        };
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                sceneMaterialPreparedKey(
+                    name,
+                    slot,
+                    atRunTime,
+                    id,
+                    transmissive,
+                    defaultSpec,
+                ),
+                (engine, operands) =>
+                    `[&]() { const auto material = ${creation(engine)}; ${postCreate(engine, "material", operands)} return material; }()`,
+                {
+                    factored: {
+                        key: JSON.stringify([name, defaultSpec]),
+                        create: creation,
+                        postCreate,
+                    },
+                },
+            ),
+        );
+    }
+    return {
+        kind: "material",
+        value: {
+            ...shaderVariantFacts([variant]),
+            ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+        },
+    };
+}
+
+/** A material's shadow caster: its composition recorded. */
+function reachSetShadowCasterMaterial({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [material, caster] = args;
+    if (material?.kind !== "material" || caster?.kind !== "material") {
+        if (state.facts.realm) {
+            state.sceneManifest.recordUnknownSceneMaterialAssignment(undefined);
+            return undefined;
+        }
+        return refuse(
+            call.node,
+            "setShadowCasterMaterial takes materials the engine reach knows.",
+        );
+    }
+    recordShadowCasterMaterial(
+        state.sceneManifest,
+        material.value,
+        caster.value,
+    );
+    return undefined;
+}
+
+function reachCreateNodeMaterialBlockLoader({
+    call,
+}: ReachedCall): Reached | undefined {
+    const selection = argument(call, 0);
+    const blocks = selection && unview(selection);
+    if (blocks?.kind !== "array")
+        return refuse(
+            selection?.node ?? call.node,
+            "A node block loader requires one selection array.",
+        );
+    const names = blocks.elements.map((element) => {
+        const name = !element.spread && engineConstantName(element.value);
+        return name
+            ? name
+            : refuse(
+                  element.value.node,
+                  "A node block selection must name an exported block descriptor.",
+              );
+    });
+    return {
+        kind: "node-block-loader",
+        blockEmitters: selectedBlockEmitters(names, (message) =>
+            refuse(call.node, message),
+        ),
+    };
+}
+
+function reachParseNodeMaterialFromSnippet({
+    state,
+    name,
+    call,
+    reached,
+}: ReachedCall): Reached | undefined {
+    state.sceneManifest.recordSceneMaterialSlot();
+    if (generationValue(argument(call, 1) ?? call) !== "")
+        refuse(
+            call.node,
+            "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
+        );
+    const material = nodeMaterialDocument(state, argument(call, 2), call.node);
+    const index = registerNodeMaterial(state.sceneManifest, material);
+    // The textures travel under the names the call keyed them
+    // by, the join the pin performs.
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, index, material.textureNames),
+            (engine, [owner, , options]) =>
+                spellEngineOperation(reached, engine, [
+                    owner?.cpp ??
+                        refuse(call.node, `${name} takes its engine.`),
+                    undefined,
+                    nodeMaterialCreation(
+                        index,
+                        material.textureNames
+                            .map(
+                                (texture) =>
+                                    `bbl::node_material_texture(${stringLiteral(texture)}, ${
+                                        (() => {
+                                            const textures =
+                                                options?.field?.("textures");
+                                            return (
+                                                textures?.field?.(texture) ??
+                                                textures?.entry?.(texture)
+                                            );
+                                        })()?.cpp ??
+                                        refuse(
+                                            call.node,
+                                            `${name}'s texture '${texture}' is not spelled.`,
+                                        )
+                                    })`,
+                            )
+                            .join(", "),
+                    ),
+                ]),
+        ),
+    );
+    return {
+        kind: "material",
+        value: {
+            nodeMaterialIndex: index,
+        },
+    };
+}
+
+/**
+ * Nothing natively outside an application realm, where the call
+ * is erased; in one, the resize its realm engine installed
+ * (`resizeEngineCpp`).
+ */
+function reachResize({ state, name, call }: ReachedCall): Reached | undefined {
+    if (!state.facts.realm) {
+        if (resizeEngineCpp("", false) === "") state.generated.add(call);
+        return undefined;
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, "realm"), (_engine, operands) =>
+            resizeEngineCpp(spelledOperand(call, name, operands)(0).cpp, true),
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * A Standard lightmap, bound ahead of registration: a texture the
+ * reach knows loaded from a file, or null; out of run order, only
+ * where it runs in place (a loop run order reaches).
+ */
+function reachSetStandardLightmapTexture({
+    state,
+    name,
+    call,
+    args,
+    reached,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    if (
+        (atRunTime && !runsInPlace(state, call)) ||
+        state.registered ||
+        state.started
+    )
+        return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
+    noteComposedOption(state, args[0], call, STANDARD_LIGHTMAP_REFUSALS.order);
+    const texture = argument(call, 1);
+    const cleared = texture && generationValue(texture) === null;
+    const spell =
+        texture && !cleared
+            ? storedTexture(
+                  state,
+                  texture,
+                  "file",
+                  STANDARD_LIGHTMAP_REFUSALS.texture,
+              )
+            : undefined;
+    if (!texture) return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.texture);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, cleared ? "clear" : "file"),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return spellEngineOperation(reached, engine, [
+                    at(0).cpp,
+                    spell ? spell(at(1).cpp) : "bbl::FileTexture{}",
+                ]);
+            },
+            cleared ? undefined : { textureStorage: "file" },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateEffectRenderTask({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    reachFeature(
+        state,
+        effectTaskRendererFeature(argument(call, 2) !== undefined),
+        call.node,
+    );
+    const options = argument(call, 0);
+    retainedClearColor(
+        options && objectField(options, "clearColor"),
+        false,
+        "An effect render task's clear colour generation does not know is not reached yet.",
+    );
+    return { kind: "effect-task" };
+}
+
+/**
+ * A plane emission reads at run time could be null, which the
+ * pin derives and a number conversion would not; an omitted
+ * half height takes the pin's default, never NaN.
+ */
+function reachEnableOrthographicCamera({
+    call,
+}: ReachedCall): Reached | undefined {
+    const bounds = argument(call, 1);
+    if (!bounds) return undefined;
+    if (unview(bounds).kind !== "object")
+        return refuse(
+            bounds.node,
+            "enableOrthographicCamera's bounds are an object literal here.",
+        );
+    for (const plane of ORTHOGRAPHIC_PLANES) {
+        const value = objectField(bounds, plane);
+        const known = value && generationValue(value);
+        if (value && known !== null && typeof known !== "number")
+            refuse(
+                value.node,
+                "An orthographic plane generation does not know as a number or null is not reached yet.",
+            );
+    }
+    const halfHeight = objectField(bounds, "halfHeight");
+    if (
+        halfHeight &&
+        typeof generationValue(halfHeight) !== "number" &&
+        valueKindOf(halfHeight.type) !== "number"
+    )
+        refuse(
+            halfHeight.node,
+            "An orthographic half height that may be undefined is not reached yet.",
+        );
+    return undefined;
+}
+
+/** Its decoded tables, packaged here; the call spelled over them. */
+function reachEnableRectAreaLights({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const tables = rectAreaLtcTables((source) =>
+        assetPathCpp(
+            state.assetRegistry.registerAsset(source, "texture").output,
+        ),
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, tables), (_engine, [scene]) =>
+            rectAreaLightingCpp(
+                scene?.cpp ??
+                    refuse(call.node, "enableRectAreaLights takes its scene."),
+                tables,
+            ),
+        ),
+    );
+    return undefined;
+}
+
+/**
+ * A KTX2 image loaded in the window application: a packaged file
+ * the URL may name, or an object URL, whose bytes select the chain
+ * generation transcoded from the same bytes in a packaged file
+ * (`demandContentImages`).
+ */
+function reachLoadKtx2Texture2D({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!objectUrlArgument(argument(call, 1)) && !state.facts.realm)
+        return refuse(
+            call.node,
+            "loadKtx2Texture2D of a URL other than an object URL is not reached yet.",
+        );
+    const source = argument(call, 1);
+    const urls =
+        source && !objectUrlArgument(source)
+            ? (selectedUrls(state, source) ??
+              patternUrls(state, source) ??
+              state.mirrorPublicDirUrls("ktx2"))
+            : undefined;
+    const table = urls && packagedUrlsTableCpp(state, urls, "ktx2");
+    state.assetRegistry.demandContentImages();
+    state.heldResults.set(call, "value");
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, argument(call, 2) !== undefined, table),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const contentPath = `bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`;
+                const url = at(1).text?.();
+                const path =
+                    table && url
+                        ? `(bbl::js::is_object_url(${url}) ? ${contentPath} : ${packagedAssetLookupCpp(table, url)})`
+                        : contentPath;
+                const srgb = optionCpp(
+                    operands[2],
+                    "boolean",
+                    "false",
+                    "loadKtx2Texture2D's srgb",
+                );
+                return realmLoadCpp(
+                    `bbl::pal::load_realm_ktx2_texture(${engine}, ${path}, ${srgb})`,
+                );
+            },
+        ),
+    );
+    return undefined;
+}
+
+function reachCloneTexture2D({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    const base = args[0]?.kind === "texture" ? args[0] : undefined;
+    const transform = argument(call, 1);
+    const fields = transform ? objectFields(transform) : undefined;
+    if (!fields)
+        return refuse(
+            call.node,
+            "cloneTexture2D takes a transform object literal here.",
+        );
+    const fieldNames = [
+        "uScale",
+        "vScale",
+        "uOffset",
+        "vOffset",
+        "uAng",
+        "invertY",
+    ] as const;
+    for (const key of fields.keys()) {
+        if (!(fieldNames as readonly string[]).includes(key))
+            return refuse(
+                call.node,
+                `cloneTexture2D's transform option '${key}' is not supported yet.`,
+            );
+    }
+    const present = fieldNames.filter((key) => fields.has(key));
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, ...present),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const opt = (key: string): string => {
+                    const field = at(1).field?.(key);
+                    if (!field) return "std::nullopt";
+                    if (key === "invertY")
+                        return (
+                            field.boolean?.() ??
+                            refuse(
+                                call.node,
+                                "cloneTexture2D's invertY must be a boolean.",
+                            )
+                        );
+                    return (
+                        field.number?.() ??
+                        refuse(
+                            call.node,
+                            `cloneTexture2D's ${key} must be a number.`,
+                        )
+                    );
+                };
+                return spellEngineOperation(reached, engine, [
+                    at(0).cpp,
+                    `${opt("uScale")}, ${opt("vScale")}, ${opt("uOffset")}, ${opt("vOffset")}, ${opt("uAng")}, ${opt("invertY")}`,
+                ]);
+            },
+            base?.storage ? { textureStorage: base.storage } : undefined,
+        ),
+    );
+    return base
+        ? {
+              kind: "texture",
+              storage: base.storage,
+          }
+        : undefined;
+}
+
+function reachLoadTexture2D({
+    state,
+    name,
+    call,
+    reached,
+}: ReachedCall): Reached | undefined {
+    // An object URL's image is the bytes the URL holds, loaded
+    // in the window application; its options' srgb the run may
+    // decide.
+    if (objectUrlArgument(argument(call, 1))) {
+        const { settings, srgb } = runTimeTexture2DSettings(
+            argument(call, 2),
+            call.node,
+        );
+        reachFeature(state, "image:packaged-bytes", call.node);
+        state.heldResults.set(call, "value");
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(
+                    name,
+                    "object-url",
+                    { ...settings },
+                    srgb !== undefined,
+                ),
+                (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const srgbCpp = srgb
+                        ? (at(2).field?.("srgb")?.boolean?.() ??
+                          refuse(
+                              srgb.node,
+                              "loadTexture2D's srgb is a boolean here.",
+                          ))
+                        : undefined;
+                    return realmLoadCpp(
+                        `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
+                            `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
+                            settings,
+                            srgbCpp,
+                        )})`,
+                    );
+                },
+                {
+                    features: ["image:packaged-bytes"],
+                    textureStorage: "file",
+                },
+            ),
+        );
+        return undefined;
+    }
+    // A URL the run selects among packaged files (`selectedUrls`),
+    // each packaged: the load the same on every path, over the
+    // run's URL.
+    // Else the packaged files a URL framed around what the run
+    // fills in may name (`patternUrls`).
+    const url = argument(call, 1);
+    const urls =
+        selectedUrls(state, url) ??
+        (url && typeof generationUrl(state, url) !== "string"
+            ? (patternUrls(state, url) ?? state.mirrorPublicDirUrls("texture"))
+            : undefined);
+    const known = urls ? undefined : knownString(state, call, 1, name);
+    const asset =
+        known && state.assetRegistry.registerAsset(known.url, "texture");
+    const { settings, loaderOptions } = texture2DSettings(
+        argument(call, 2),
+        call.node,
+    );
+    // In an application realm, a load an await takes decodes in
+    // a native job while the realm runs: the promise the await
+    // takes.
+    const realmLoad = state.facts.realm && awaitedCalls(state).has(call);
+    if (realmLoad) state.heldResults.set(call, "value");
+    const loadCpp = (engine: string, load: string) =>
+        realmLoad
+            ? realmLoadCpp(
+                  `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
+              )
+            : spellEngineOperation(reached, engine, [engine, load]);
+    if (urls) {
+        const table = packagedUrlsTableCpp(state, urls, "texture");
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(name, "table", Boolean(realmLoad), table, {
+                    ...settings,
+                }),
+                (engine, operands) =>
+                    loadCpp(
+                        engine,
+                        texture2DLoadSpelling(
+                            packagedAssetLookupCpp(
+                                table,
+                                spelledOperand(
+                                    call,
+                                    name,
+                                    operands,
+                                )(1).text?.() ??
+                                    refuse(
+                                        call.node,
+                                        "loadTexture2D's URL is a string here.",
+                                    ),
+                            ),
+                            settings,
+                        ),
+                    ),
+                { textureStorage: "file" },
+            ),
+        );
+    } else if (known && asset) {
+        const load = texture2DLoadSpelling(
+            assetPathCpp(asset.output),
+            settings,
+        );
+        if (realmLoad)
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, "realm", load),
+                    (engine) => loadCpp(engine, load),
+                    { textureStorage: "file" },
+                ),
+            );
+        else state.prepared.set(known.value, load);
+    }
+    const loaded: Reached = {
+        kind: "texture",
+        storage: "file",
+        ...(known && asset && loaderOptions
+            ? {
+                  load: {
+                      source: known.url.startsWith("data:")
+                          ? known.url
+                          : asset.source,
+                      loaderOptions,
+                  },
+              }
+            : {}),
+    };
+    // A loaded texture object's own `invertY` is false, whatever the load decoded.
+    state.textureObjectFacts.set(loaded, { invertY: false });
+    return loaded;
+}
+
+/**
+ * The pin's processor run at generation over the same load
+ * (`packagedAreaLightImage`), its levels packaged; a light's
+ * `emissionTexture` store takes the image (`storeSpellings`).
+ * A file texture's arm or a render texture's.
+ */
+function reachSetStandardEmissiveTexture({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const texture = args[1];
+    if (
+        texture?.kind !== "texture" ||
+        (texture.storage !== "file" && texture.storage !== "render")
+    )
+        return refuse(
+            call.node,
+            "setStandardEmissiveTexture of a texture other than a loaded file's or a render target's is not reached yet.",
+        );
+    const file = texture.storage === "file";
+    const emissiveFeature = standardEmissiveTexture("", "", "", file).feature;
+    reachFeature(state, emissiveFeature, call.node);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, texture.storage),
+            (engine, [material, held]) => {
+                // The IR holds a texture as a `bbl::StoredTexture`: a
+                // file one, or a render target's facade, whose reference
+                // it keeps (`retainedRenderTextureCpp`).
+                const stored = `bbl::StoredTexture{${
+                    held?.cpp ??
+                    refuse(
+                        call.node,
+                        "setStandardEmissiveTexture takes its texture.",
+                    )
+                }}`;
+                return standardEmissiveTexture(
+                    engine,
+                    material?.cpp ??
+                        refuse(
+                            call.node,
+                            "setStandardEmissiveTexture takes its material.",
+                        ),
+                    file
+                        ? storedDiffuseOperand("file", stored)
+                        : `*bbl::stored_render_texture(${stored})`,
+                    file,
+                ).cpp;
+            },
+            {
+                features: [emissiveFeature],
+                textureStorage: texture.storage,
+            },
+        ),
+    );
+    return undefined;
+}
+
+function reachProcessAreaLightTexture({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const source = args[1];
+    if (source?.kind !== "texture" || !source.load)
+        return refuse(
+            call.node,
+            "processAreaLightTexture is reached for a loadTexture2D texture whose source and options generation knows: the processed image is baked from that load.",
+        );
+    const asset = state.assetRegistry.registerAsset(
+        areaLightImageSource(source.load),
+        "texture",
+    );
+    asset.areaLightImage = source.load;
+    const path = assetPathCpp(asset.output);
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, path), (engine) =>
+            processedAreaLightImageCpp(engine, path),
+        ),
+    );
+    state.unstoredAreaLightImages.add(call);
+    return { kind: "area-light-image" };
+}
+
+/**
+ * The candidate containers, each packaged
+ * (`ktxContainerCandidates`).
+ */
+function reachLoadKtxTexture2D({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const { url } = knownString(state, call, 1, name);
+    const suffixes = argument(call, 2);
+    const list = suffixes && unview(suffixes);
+    if (list?.kind !== "array")
+        return refuse(suffixes?.node ?? call.node, KTX_SUFFIXES_LITERAL);
+    const listed = list.elements.map((element) => {
+        const suffix = element.spread
+            ? UNKNOWN_AT_GENERATION
+            : generationValue(element.value);
+        return typeof suffix === "string"
+            ? suffix
+            : refuse(element.value.node, KTX_SUFFIXES_LITERAL);
+    });
+    const paths = ktxContainerCandidates(url, listed, (message) =>
+        refuse(list.node, message),
+    ).map((candidate) =>
+        assetPathCpp(
+            state.assetRegistry.registerAsset(candidate, "texture").output,
+        ),
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, paths),
+            (engine) => compressedTextureLoadCpp(engine, paths, false),
+            { textureStorage: "file" },
+        ),
+    );
+    return { kind: "texture", storage: "file" };
+}
+
+/**
+ * The `.basis` file generation transcodes, packaged:
+ * `basis-loader.ts` sets the texture object's invertY.
+ */
+function reachLoadBasisTexture2D({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const { url } = knownString(state, call, 1, name);
+    const path = assetPathCpp(
+        state.assetRegistry.registerAsset(url, "basis").output,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, path),
+            (engine) => compressedTextureLoadCpp(engine, [path], true),
+            { textureStorage: "file" },
+        ),
+    );
+    const loaded: Reached = { kind: "texture", storage: "file" };
+    state.textureObjectFacts.set(loaded, { invertY: true });
+    return loaded;
+}
+
+/**
+ * A line system of polylines (`createLines`, the pin's one
+ * polyline through it, its points the one row), drawn by the
+ * line variant its flags settle.
+ */
+function reachCreateLines({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const shape = name === "createLines" ? LINES_SHAPE : LINE_SYSTEM_SHAPE;
+    const options = argument(call, 1);
+    if (!options || unview(options).kind !== "object")
+        return refuse(
+            call.node,
+            `${name}'s options are an object literal here.`,
+        );
+    const value = lineOptionValues(options, shape.options, shape.supported);
+    const system = {
+        name: lineName(options, value, shape.name),
+        ...lineGeometry(options, value, shape.missing, shape.points),
+    };
+    const context = {
+        sceneManifest: state.sceneManifest,
+        fail: refuse,
+    };
+    // A material the call passes owns every option but the
+    // geometry's; else the call's own flags make one, its
+    // vertex-colour fork the geometry's.
+    const supplied = objectField(options, "material");
+    const owned =
+        supplied &&
+        lineSystemOwnedOption([...(objectFields(options)?.keys() ?? [])]);
+    if (owned) return refuse(options.node, lineSystemOwnedRefusal(owned));
+    const material = supplied && state.walk.boundValue(supplied);
+    const variantName = supplied
+        ? material?.kind === "material" &&
+          material.value.shaderVariant !== undefined
+            ? material.value.shaderVariant
+            : refuse(supplied.node, LINE_MATERIAL_REFUSALS.material)
+        : undefined;
+    const variant =
+        variantName === undefined
+            ? reachLineMaterialProgram(context, call.node, {
+                  ...lineMaterialKnownFlags(options, value),
+                  useVertexColor: system.colors !== undefined,
+              })
+            : undefined;
+    if (variant) state.sceneManifest.recordSceneMaterialSlot();
+    checkLineSystemPermutation(
+        lineMaterialPermutation(
+            context,
+            variantName ?? variant!.name,
+            call.node,
+        ),
+        system.colors !== undefined,
+        (message) => refuse((supplied ?? options).node, message),
+    );
+    const sceneMeshIndex = state.sceneManifest.recordSceneMesh("from-data", {
+        hasUv2: false,
+        hasTangents: false,
+        hasColors: system.colors !== undefined,
+    });
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                system.name,
+                ...lineGeometryKey(system),
+                variant?.id ?? null,
+            ),
+            (_engine, [engine, bag]) => {
+                const owner =
+                    engine?.cpp ??
+                    refuse(call.node, `${name} takes its engine.`);
+                return lineSystemCreationCpp(
+                    owner,
+                    stringLiteral(system.name),
+                    ...lineGeometryCpp(system, bag, shape.points, call.node),
+                    variant
+                        ? lineMaterialCreationCpp(owner, variant.id)
+                        : (bag?.field?.("material")?.cpp ??
+                              refuse(
+                                  call.node,
+                                  "A line system's material is not spelled here.",
+                              )),
+                );
+            },
+        ),
+    );
+    return { kind: "mesh", sceneMeshIndex };
+}
+
+/**
+ * A line material of the permutation its flags settle; one
+ * whose colour differs from its program's registered one sets
+ * its own uniform, which is not reached yet.
+ */
+function reachCreateLineMaterial({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 0);
+    if (options && unview(options).kind !== "object")
+        return refuse(options.node, LINE_MATERIAL_REFUSALS.options);
+    const value = options
+        ? lineOptionValues(
+              options,
+              LINE_MATERIAL_OPTIONS,
+              LINE_MATERIAL_REFUSALS.options,
+          )
+        : () => undefined;
+    if (options) lineName(options, value, "");
+    const flags = lineMaterialKnownFlags(options ?? call, value);
+    state.sceneManifest.recordSceneMaterialSlot();
+    const context = {
+        sceneManifest: state.sceneManifest,
+        fail: refuse,
+    };
+    const variant = reachLineMaterialProgram(context, call.node, flags);
+    // A colour other than its program's sets its own uniform.
+    const color = lineMaterialOwnColor(
+        context,
+        variant.name,
+        call.node,
+        flags.color,
+    );
+    const slot =
+        color &&
+        shaderUniformSlot(
+            state.sceneManifest,
+            variant.name,
+            "lineColor",
+            [4],
+            call.node,
+            (message) => refuse(call.node, message),
+        );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, variant.id, slot?.offset ?? null, color ?? null),
+            (engine) => {
+                const created = lineMaterialCreationCpp(engine, variant.id);
+                return slot
+                    ? ownColorLineMaterialCpp(
+                          engine,
+                          created,
+                          slot.offset,
+                          color,
+                      )
+                    : created;
+            },
+        ),
+    );
+    return {
+        kind: "material",
+        value: {
+            shaderVariant: variant.name,
+        },
+    };
+}
+
+/** A line system's geometry replaced, rows generation knows. */
+function reachUpdateLineSystem({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 2);
+    if (!options) return refuse(call.node, LINE_MATERIAL_REFUSALS.update);
+    const geometry = lineGeometry(
+        options,
+        lineOptionValues(
+            options,
+            ["lines", "colors"],
+            LINE_MATERIAL_REFUSALS.update,
+        ),
+        "A line-system update requires its `lines`.",
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, ...lineGeometryKey(geometry)),
+            (engine, operands) =>
+                lineSystemUpdateCpp(
+                    engine,
+                    spelledOperand(call, name, operands)(1).cpp,
+                    ...lineGeometryCpp(
+                        geometry,
+                        spelledOperand(call, name, operands)(2),
+                        false,
+                        call.node,
+                    ),
+                ),
+        ),
+    );
+    return undefined;
+}
+
+/** The pin's grid, folded from options generation knows. */
+function reachCreateGridMaterial({
+    state,
+    name,
+    call,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 0);
+    const slot = state.sceneManifest.recordSceneMaterialSlot();
+    const grid = reachFoldedGridMaterial(
+        { sceneManifest: state.sceneManifest, fail: refuse },
+        call.node,
+        options ? gridOptions(options) : {},
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            sceneMaterialPreparedKey(
+                name,
+                slot,
+                atRunTime,
+                grid.id,
+                grid.uniforms.map((u) => [u.offset, u.values]),
+            ),
+            (engine) => {
+                const creation = sceneMaterialCreationCpp(
+                    engine,
+                    slot,
+                    shaderMaterialCreationCpp(engine, `${grid.id}u`, false),
+                    atRunTime,
+                );
+                const writes = gridUniformWritesCpp(engine, "material", grid);
+                return writes.length === 0
+                    ? creation
+                    : `[&]() { const auto material = ${creation}; ${writes.map((write) => `${write};`).join(" ")} return material; }()`;
+            },
+        ),
+    );
+    return {
+        kind: "material",
+        value: {
+            ...shaderVariantFacts([grid.name]),
+            ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+        },
+    };
+}
+
+/** The pin's linear-depth material, folded from its planes. */
+function reachCreateLinearDepthMaterial({
+    state,
+    name,
+    call,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 0);
+    const object = options && unview(options);
+    if (options && object?.kind !== "object")
+        refuse(
+            options.node,
+            "createLinearDepthMaterial's options are an object literal here.",
+        );
+    const fields = object?.kind === "object" ? object.layout.fields : [];
+    if (fields.some((field) => !LINEAR_DEPTH_OPTIONS.includes(field.name)))
+        refuse(
+            call.node,
+            "Reached linear-depth materials support near and far.",
+        );
+    const slot = state.sceneManifest.recordSceneMaterialSlot();
+    const variant = reachLinearDepthMaterialProgram(
+        { sceneManifest: state.sceneManifest, fail: refuse },
+        call.node,
+        linearDepthPlanes((name) => {
+            const index = fields.findIndex((field) => field.name === name);
+            const value =
+                object?.kind === "object" ? object.fields[index] : undefined;
+            if (!value) return undefined;
+            const known = generationValue(value);
+            return {
+                known: typeof known === "number" ? known : undefined,
+                fail: (message) => refuse(value.node, message),
+            };
+        }),
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            sceneMaterialPreparedKey(name, slot, atRunTime, variant.id),
+            (engine) =>
+                sceneMaterialCreationCpp(
+                    engine,
+                    slot,
+                    shaderMaterialCreationCpp(engine, `${variant.id}u`, false),
+                    atRunTime,
+                ),
+        ),
+    );
+    // A pinned factory's program: no scene-local variant for the mesh to record.
+    return {
+        kind: "material",
+        value: {
+            shaderVariant: variant.name,
+            ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+        },
+    };
+}
+
+/**
+ * An image skybox's six faces from a base URL and an extension
+ * generation knows.
+ */
+function reachLoadSkybox({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const { value, url: base } = knownString(state, call, 1, name);
+    const { url: extension } = knownString(state, call, 2, name);
+    state.prepared.set(
+        value,
+        imageSkyboxFacesCpp(state.assetRegistry, base, extension),
+    );
+    return undefined;
+}
+
+function reachLoadCubeTexture({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const { url: base } = knownString(state, call, 1, name);
+    const extArg = argument(call, 2);
+    const extension = extArg
+        ? knownString(state, call, 2, name).url
+        : defaultCubeFaceExtension();
+    const facesCpp = imageSkyboxFacesCpp(state.assetRegistry, base, extension);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, base, extension),
+            (engine) => `bbl::load_cube_texture(${engine}, ${facesCpp})`,
+        ),
+    );
+    return undefined;
+}
+
+function reachPrefilterCubeTexture({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const cube = at(1);
+                const cubeCpp =
+                    cube.handle === "cube-texture"
+                        ? cube.cpp
+                        : (cube.asHandle?.("cube-texture") ??
+                          cube.fail(
+                              "prefilterCubeTexture requires a CubeTexture.",
+                          ));
+                const gammaSpace = bagOptions(operands[2], name).boolean(
+                    "gammaSpace",
+                    "true",
+                );
+                return `bbl::prefilter_cube_texture(${engine}, ${cubeCpp}, ${gammaSpace})`;
+            },
+            { features: ["texture:prefilter-cube"] },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateDepthPyramid({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const options = bagOptions(at(1), name);
+                const size = (field: "width" | "height"): string =>
+                    `static_cast<std::uint32_t>(std::max(1.0, ${options.number(field, "1.0")}))`;
+                return `bbl::create_depth_pyramid(${engine}, ${size("width")}, ${size("height")}, bbl::depth_pyramid_reduce(${options.text("reduce", 'std::string("max")')}))`;
+            },
+            { features: ["renderer:depth-pyramid"] },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateDepthPyramidTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const scene = at(1).cpp;
+                const bag = at(2);
+                const pyrField = bag.field?.("pyramid");
+                const pyrCpp =
+                    pyrField?.handle === "depth-pyramid"
+                        ? pyrField.cpp
+                        : (pyrField?.asHandle?.("depth-pyramid") ??
+                          bag.fail("createDepthPyramidTask requires pyramid."));
+                const source =
+                    bag.field?.("source")?.boxed?.() ??
+                    bag.fail(
+                        "createDepthPyramidTask requires source callback.",
+                    );
+                // Each frame reads the source it builds from (`read_depth_pyramid_sources`).
+                const readSource = `bbl::js::make_closure(std::tuple<bbl::ir::Value>{${source}}, [](auto& held) -> std::optional<bbl::RenderTextureRef> { return ${optionalRenderTextureValueCpp("bbl::ir::call(std::get<0>(held), bbl::ir::Value(), {})")}; })`;
+                return (
+                    `bbl::create_depth_pyramid_task(${engine}, ${scene}, ` +
+                    `bbl::DepthPyramidTaskOptions{${taskNameCpp(bag, name, "depth-pyramid")}, ${pyrCpp}, ${readSource}, {}})`
+                );
+            },
+            { features: ["renderer:depth-pyramid"] },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateScreenSpaceReflectionTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const opts =
+        argument(call, 0) ??
+        refuse(
+            call.node,
+            "createScreenSpaceReflectionTask takes its descriptor.",
+        );
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    const sourceExpr = objectField(opts, "sourceTexture");
+    const normalExpr = objectField(opts, "normalTexture");
+    const reflExpr = objectField(opts, "reflectivityTexture");
+    if (sourceExpr)
+        renderTextureSlot(
+            state,
+            sourceExpr,
+            "createScreenSpaceReflectionTask sourceTexture",
+            { sampling: "color" },
+        );
+    if (normalExpr)
+        renderTextureSlot(
+            state,
+            normalExpr,
+            "createScreenSpaceReflectionTask normalTexture",
+            { sampling: "color" },
+        );
+    if (reflExpr)
+        renderTextureSlot(
+            state,
+            reflExpr,
+            "createScreenSpaceReflectionTask reflectivityTexture",
+            { sampling: "color" },
+        );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const bag = at(0);
+                const scene = at(2).cpp;
+                const texCpp = (field: string): string =>
+                    renderTextureOptionCpp(bag, name, field);
+                const { number: optNum } = bagOptions(bag, name);
+                const pyrField = bag.field?.("depthPyramid");
+                const pyrCpp =
+                    pyrField?.handle === "depth-pyramid"
+                        ? pyrField.cpp
+                        : (pyrField?.asHandle?.("depth-pyramid") ??
+                          bag.fail(
+                              "createScreenSpaceReflectionTask requires depthPyramid.",
+                          ));
+                const camField = bag.field?.("camera");
+                const camCpp =
+                    camField?.handle === "camera"
+                        ? camField.cpp
+                        : (camField?.asHandle?.("camera") ??
+                          bag.fail(
+                              "createScreenSpaceReflectionTask requires camera.",
+                          ));
+                const maxRoughness = optNum("maxRoughness", "0.6");
+                const roughnessFadeStart = optNum(
+                    "roughnessFadeStart",
+                    `std::min(0.4, ${maxRoughness})`,
+                );
+                let envCubeCpp = "bbl::CubeTextureHandle{}";
+                let useSceneEnvCpp = "false";
+                const ef = bag.field?.("environment");
+                if (ef) {
+                    if (ef.handle === "cube-texture") {
+                        envCubeCpp = ef.cpp;
+                    } else if (ef.handle === "gpu-environment") {
+                        useSceneEnvCpp = "true";
+                    } else {
+                        envCubeCpp =
+                            ef.asHandle?.("cube-texture") ??
+                            bag.fail(
+                                "createScreenSpaceReflectionTask requires environment to be a cube texture or a loaded environment.",
+                            );
+                    }
+                }
+                return (
+                    `bbl::create_ssr_task(${engine}, ${scene}, bbl::SsrTaskOptions{` +
+                    `${taskNameCpp(bag, name, "screen-space-reflections")}, ${texCpp("sourceTexture")}, ` +
+                    `${pyrCpp}, ${texCpp("normalTexture")}, ${texCpp("reflectivityTexture")}, ` +
+                    `${camCpp}, bbl::RenderTargetHandle{}, true, ` +
+                    `${optNum("maxDistance", "100.0")}, ` +
+                    `${optNum("maxSteps", "128.0")}, ` +
+                    `${optNum("thickness", "0.1")}, ` +
+                    `${optNum("bias", "0.0")}, ` +
+                    `${optNum("edgeFade", "0.05")}, ` +
+                    `${maxRoughness}, ${roughnessFadeStart}, ` +
+                    `${optNum("minReflectance", "0.0")}, ` +
+                    `${optNum("roughnessBlur", "1.0")}, ` +
+                    `${envCubeCpp}, ${useSceneEnvCpp}, ` +
+                    `${optNum("environmentIntensity", "1.0")}, ` +
+                    `${optNum("environmentRotationY", "0.0")}})`
+                );
+            },
+            { features: ["renderer:ssr"] },
+        ),
+    );
+    return { kind: "ssr-task" };
+}
+
+function reachCreateGenerateMipMapsTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const opts =
+        argument(call, 0) ??
+        refuse(call.node, "createGenerateMipMapsTask takes its config.");
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    const filterField = objectField(opts, "filter");
+    const tentFilter =
+        filterField !== undefined && generationValue(filterField) !== undefined;
+    if (tentFilter && engineConstantName(filterField) !== "tentMipmapFilter")
+        refuse(
+            filterField.node,
+            "createGenerateMipMapsTask's filter is tentMipmapFilter or omitted here.",
+        );
+    if (filterField) state.consumedOptions.add(filterField);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, tentFilter),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const bag = at(0);
+                const scene = at(2).cpp;
+                const targetField = bag.field?.("targetTexture");
+                const targetCpp =
+                    targetField?.handle === "render-target"
+                        ? targetField.cpp
+                        : (targetField?.asHandle?.("render-target") ??
+                          bag.fail(
+                              "createGenerateMipMapsTask requires targetTexture.",
+                          ));
+                return (
+                    `bbl::create_generate_mipmaps_task(${engine}, ${scene}, ` +
+                    `bbl::GenerateMipMapsTaskOptions{${taskNameCpp(bag, name, "generate-mipmaps")}, ${targetCpp}, ${tentFilter ? "true" : "false"}})`
+                );
+            },
+            { features: ["renderer:ssr"] },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateScreenSpaceReflectionCompositeTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const opts =
+        argument(call, 0) ??
+        refuse(
+            call.node,
+            "createScreenSpaceReflectionCompositeTask takes its config.",
+        );
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    const colorExpr = objectField(opts, "colorTexture");
+    const specExpr = objectField(opts, "specularTexture");
+    if (colorExpr)
+        renderTextureSlot(
+            state,
+            colorExpr,
+            "createScreenSpaceReflectionCompositeTask colorTexture",
+            { sampling: "color" },
+        );
+    if (specExpr)
+        renderTextureSlot(
+            state,
+            specExpr,
+            "createScreenSpaceReflectionCompositeTask specularTexture",
+            { sampling: "color" },
+        );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const bag = at(0);
+                const scene = at(2).cpp;
+                const reflField = bag.field?.("reflections");
+                const reflCpp =
+                    reflField?.handle === "task"
+                        ? reflField.cpp
+                        : (reflField?.asHandle?.("task") ??
+                          bag.fail(
+                              "createScreenSpaceReflectionCompositeTask requires reflections.",
+                          ));
+                const colorField = bag.field?.("colorTexture");
+                const colorCpp = colorField
+                    ? renderTextureOptionCpp(bag, name, "colorTexture")
+                    : `${recordAt(`${engine}.frame_tasks`, reflCpp)}.ssr.source_texture`;
+                const specCpp = renderTextureOptionCpp(
+                    bag,
+                    name,
+                    "specularTexture",
+                );
+                const strengthCpp = bagOptions(bag, name).number(
+                    "strength",
+                    "1.0",
+                );
+                return `bbl::create_ssr_composite_task(${engine}, ${scene}, ${recordCpp(
+                    "bbl::SsrCompositeTaskOptions",
+                    [
+                        [
+                            "name",
+                            taskNameCpp(
+                                bag,
+                                name,
+                                "screen-space-reflection-composite",
+                            ),
+                        ],
+                        ["reflections_task", reflCpp],
+                        ["color_texture", colorCpp],
+                        ["specular_texture", specCpp],
+                        ["strength", strengthCpp],
+                    ],
+                )})`;
+            },
+            { features: ["renderer:ssr"] },
+        ),
+    );
+    return { kind: "ssr-composite-task" };
+}
+
+function reachEnableVolumetricFog({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    reachFeature(state, "material:pbr-linear-image-processing", call.node);
+    const engineArg = args[1];
+    const samples = engineArg?.kind === "engine" ? (engineArg.samples ?? 4) : 4;
+    const opts =
+        argument(call, 2) ??
+        refuse(call.node, "enableVolumetricFog takes its options.");
+    const densityChoices = collectFogDensityChoices(state, opts);
+    const singleDensity =
+        densityChoices.length === 1 ? densityChoices[0]! : undefined;
+    const densitySourceField = fogOptionField(opts, "densitySource");
+    const density = singleDensity ?? NO_FOG_DENSITY;
+    if (densitySourceField && singleDensity && !singleDensity.called) {
+        state.consumedOptions.add(densitySourceField);
+    }
+    const depthMapField = fogOptionField(opts, "depthMapping");
+    let depthMapping: VolumetricFogReachBuilder["depthMapping"] = {
+        kind: "power",
+        exponent: 2,
+    };
+    if (depthMapField) {
+        const label = "enableVolumetricFog depthMapping";
+        const fields = fogFields(state, depthMapField);
+        const field = (name: string) =>
+            fields(name, isNumber, `${label}.${name}`, "number");
+        const kind = fields("kind", isString, `${label}.kind`, "string");
+        if (kind !== "linear" && kind !== "log" && kind !== "power")
+            refuse(
+                depthMapField.node,
+                `${label} must fold to a constant { kind: 'linear' | 'log' | 'power' }.`,
+            );
+        const exponent = field("exponent");
+        const offset = field("offset");
+        depthMapping = {
+            kind,
+            ...(exponent === undefined ? {} : { exponent }),
+            ...(offset === undefined ? {} : { offset }),
+        };
+        state.consumedOptions.add(depthMapField);
+    }
+    const rayDistField = fogOptionField(opts, "rayDistanceSampling");
+    const rayDistKnown =
+        rayDistField !== undefined ? generationValue(rayDistField) : false;
+    const rayDistanceChoices: readonly boolean[] =
+        typeof rayDistKnown === "boolean" ? [rayDistKnown] : [false, true];
+    const rayDistanceSampling = rayDistKnown === true;
+
+    const temporalField = fogOptionField(opts, "temporalReprojection");
+    const temporalKnown =
+        temporalField !== undefined ? generationValue(temporalField) : false;
+    const temporalChoices: readonly boolean[] =
+        typeof temporalKnown === "boolean" ? [temporalKnown] : [false, true];
+    const temporalReprojection = temporalKnown === true;
+
+    const sunField = fogOptionField(opts, "sun");
+    const sunReached = sunField ? state.walk.runtimeValue(sunField) : undefined;
+    let sunShadowType: "none" | "esm" | "pcf" | "csm" = "none";
+    let sunShadowChoices: readonly ("none" | "esm" | "pcf" | "csm")[] = [
+        "none",
+    ];
+    if (sunReached?.kind === "light") {
+        const identity = sunReached.value.lightIdentity;
+        const recorded = identity
+            ? state.sceneManifest.shadowFiltersForLight(identity)
+            : [];
+        if (recorded.length > 1) {
+            sunShadowType = recorded[0]!;
+            sunShadowChoices = ["none", ...recorded];
+        } else if (recorded.length === 1) {
+            sunShadowType = recorded[0]!;
+            sunShadowChoices =
+                identity?.shadowGeneratorIndex !== undefined
+                    ? [recorded[0]!]
+                    : ["none", recorded[0]!];
+        } else if (identity?.shadowGeneratorIndex !== undefined) {
+            sunShadowType = state.sceneManifest.shadowGeneratorFilter(
+                identity.shadowGeneratorIndex,
+            );
+            sunShadowChoices = [sunShadowType];
+        }
+    }
+    const sunIdentity =
+        sunReached?.kind === "light"
+            ? sunReached.value.lightIdentity
+            : undefined;
+    const builder: VolumetricFogReachBuilder = {
+        programId: -1,
+        depthMapping,
+        rayDistanceSampling,
+        temporalReprojection,
+        density,
+        sunShadowType,
+        ...(sunIdentity
+            ? { sunIdentity }
+            : sunField && generationValue(sunField) !== undefined
+              ? { sunUnknown: true as const }
+              : {}),
+        selfShadow: false,
+        farField: false,
+        shadowControls: false,
+        ...(args[0]?.kind === "scene" ? { sceneValue: args[0].value } : {}),
+        mediumTerms: [],
+        volumes: null,
+        selectedLights: null,
+        clusteredLights: null,
+        samples,
+        ...(rayDistanceChoices.length > 1 ? { rayDistanceChoices } : {}),
+        ...(temporalChoices.length > 1 ? { temporalChoices } : {}),
+        ...(sunShadowChoices.length > 1 ? { sunShadowChoices } : {}),
+        ...(densityChoices.length > 1 ? { densityChoices } : {}),
+    };
+    state.volumetricFogs.push(builder);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                state.volumetricFogs.length - 1,
+                rayDistanceChoices.join(","),
+                temporalChoices.join(","),
+                sunShadowChoices.join(","),
+                JSON.stringify(densityChoices),
+                samples,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const scene = at(0).cpp;
+                const rootBag = at(2);
+                const dmKindCpp =
+                    builder.depthMapping.kind === "linear"
+                        ? "bbl::VolumetricFogDepthMappingKind::linear"
+                        : builder.depthMapping.kind === "log"
+                          ? "bbl::VolumetricFogDepthMappingKind::log"
+                          : "bbl::VolumetricFogDepthMappingKind::power";
+                const dmExpCpp = floatLiteral(
+                    builder.depthMapping.exponent ?? 2,
+                );
+                const dmOffsetCpp = floatLiteral(
+                    builder.depthMapping.offset ?? 0,
+                );
+
+                const spellArm = (bag: SpelledField): string => {
+                    if (bag.arms) {
+                        const cond =
+                            bag.arms.condition.boolean?.() ??
+                            `bbl::ir::truthy(${bag.arms.condition.boxed?.() ?? bag.arms.condition.cpp})`;
+                        return `(${cond} ? ${spellArm(bag.arms.then)} : ${spellArm(bag.arms.otherwise)})`;
+                    }
+                    const {
+                        field: getField,
+                        number: optNum,
+                        boolean: optBool,
+                    } = bagOptions(bag, name);
+                    const optColor3 = (field: string, fallback: string) => {
+                        const f = getField(field);
+                        if (!f) return fallback;
+                        const expr = fogOptionField(opts, field);
+                        const known = expr && knownColor3(expr);
+                        if (known) {
+                            return `bbl::Color3d{${known.map(doubleLiteral).join(", ")}}`;
+                        }
+                        return `bbl::Color3d{${runtimeColor3dLanes(f, () =>
+                            f.fail(
+                                `enableVolumetricFog ${field} must be a 3-component color.`,
+                            ),
+                        ).join(", ")}}`;
+                    };
+                    const sunOpt = getField("sun");
+                    const sunCpp = sunOpt
+                        ? (sunOpt.optionalHandle?.("light") ??
+                          (sunOpt.handle === "light"
+                              ? `std::optional<bbl::LightHandle>{${sunOpt.cpp}}`
+                              : `std::optional<bbl::LightHandle>{${sunOpt.asHandle?.("light") ?? sunOpt.fail("enableVolumetricFog sun must be a light handle.")}}`))
+                        : "std::nullopt";
+                    const rayCpp =
+                        rayDistanceChoices.length > 1
+                            ? optBool("rayDistanceSampling", "false")
+                            : builder.rayDistanceSampling
+                              ? "true"
+                              : "false";
+                    const tempCpp =
+                        temporalChoices.length > 1
+                            ? optBool("temporalReprojection", "false")
+                            : builder.temporalReprojection
+                              ? "true"
+                              : "false";
+
+                    const common = [
+                        ["density", optNum("density", "0.0")],
+                        ["height", optNum("height", "0.0")],
+                        ["height_falloff", optNum("heightFalloff", "0.0")],
+                        ["max_density", optNum("maxDensity", "1.0")],
+                        [
+                            "albedo",
+                            optColor3("albedo", "bbl::Color3d{1.0, 1.0, 1.0}"),
+                        ],
+                        [
+                            "ambient_radiance",
+                            optColor3(
+                                "ambientRadiance",
+                                "bbl::Color3d{0.1, 0.1, 0.1}",
+                            ),
+                        ],
+                        ["sun", sunCpp],
+                        [
+                            "sun_radiance_scale",
+                            optNum("sunRadianceScale", "1.0"),
+                        ],
+                        ["shadows_enabled", optBool("shadowsEnabled", "true")],
+                        ["anisotropy", optNum("anisotropy", "0.0")],
+                        [
+                            "max_distance",
+                            optNum(
+                                "maxDistance",
+                                `bbl::default_volumetric_fog_distance(${engine}, ${scene})`,
+                            ),
+                        ],
+                        ["tile_size", optNum("tileSize", "16.0")],
+                        ["depth_slices", optNum("depthSlices", "64.0")],
+                        ["depth_mapping_kind", dmKindCpp],
+                        ["depth_mapping_exponent", dmExpCpp],
+                        ["depth_mapping_offset", dmOffsetCpp],
+                        ["ray_distance_sampling", rayCpp],
+                        ["temporal_reprojection", tempCpp],
+                        [
+                            "temporal_history_weight",
+                            optNum("temporalHistoryWeight", "0.9"),
+                        ],
+                    ] as const;
+
+                    if (!builder.variantPrograms)
+                        return recordCpp("bbl::VolumetricFogOptions", [
+                            ["program_id", `${builder.programId}u`],
+                            ...common,
+                            [
+                                "density_uniform_float_count",
+                                `${builder.density.uniformFloatCount}u`,
+                            ],
+                            [
+                                "density_callbacks",
+                                fogSourceCallbacksCpp(
+                                    getField("densitySource"),
+                                    builder.density.called,
+                                ),
+                            ],
+                        ]);
+
+                    const dsField = getField("densitySource");
+                    const sampled = densityChoices.some(
+                        (choice) => choice.sampleExpression !== null,
+                    );
+                    const dsMatchCases = densityChoices
+                        .map((c, idx) =>
+                            c.shader === null
+                                ? ""
+                                : `if (ds_shader == ${stringLiteral(c.shader)}${sampled ? ` && ds_sample == ${stringLiteral(c.sampleExpression ?? "")}` : ""}) { density_idx = ${idx}; o.density_uniform_float_count = ${c.uniformFloatCount}u; }`,
+                        )
+                        .filter(Boolean)
+                        .join(" else ");
+                    const dsDispatchCpp = dsField
+                        ? `int density_idx = -1; ` +
+                          `o.density_uniform_float_count = 0u; ` +
+                          `{ const bbl::ir::Value ds_val = ${dsField.boxed?.() ?? dsField.cpp}; ` +
+                          `if (!bbl::ir::is_nullish(ds_val)) { ` +
+                          `const std::string ds_shader = bbl::ir::to_string(bbl::ir::get(ds_val, "shader")); ` +
+                          (sampled
+                              ? `const bbl::ir::Value ds_expression = bbl::ir::get(ds_val, "sampleExpression"); ` +
+                                `const std::string ds_sample = bbl::ir::is_nullish(ds_expression) ? std::string() : bbl::ir::to_string(ds_expression); `
+                              : "") +
+                          `${dsMatchCases} ` +
+                          `o.density_callbacks = bbl::ir::fog_source_callbacks(ds_val); } } `
+                        : `int density_idx = -1; o.density_uniform_float_count = 0u; `;
+                    const programSelectCpp = fogVariantSelectorCpp(
+                        builder.variantPrograms,
+                        "o.ray_distance_sampling",
+                        "o.temporal_reprojection",
+                        `bbl::light_shadow_filter_index(${engine}, o.sun)`,
+                        "density_idx",
+                        "false",
+                    );
+                    return (
+                        `[&]() { ` +
+                        `auto o = ${recordCpp("bbl::VolumetricFogOptions", common)}; ` +
+                        dsDispatchCpp +
+                        `o.program_id = ${programSelectCpp}; ` +
+                        `return o; }()`
+                    );
+                };
+                return `bbl::enable_volumetric_fog(${engine}, ${scene}, ${spellArm(rootBag)})`;
+            },
+            {
+                features: [
+                    "renderer:volumetric-fog",
+                    "material:pbr-linear-image-processing",
+                ],
+            },
+        ),
+    );
+    return { kind: "volumetric-fog", builder };
+}
+
+function reachVolumetricFogField({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            `${name} requires a VolumetricFog handle from enableVolumetricFog.`,
+        );
+    }
+    const fieldArg =
+        argument(call, 1) ??
+        refuse(call.node, `${name} takes its field options.`);
+    const isColor = name === "enableVolumetricFogColorField";
+    const { shader, uniformFloatCount, called } = fogShaderSource(
+        state,
+        fieldArg,
+        `${name} field`,
+    );
+    if (!called) {
+        state.consumedOptions.add(fieldArg);
+    }
+    const key = isColor ? "fog-color-field" : "fog-emission-field";
+    if (!fogArg.builder.mediumTerms.some((t) => t.key === key)) {
+        fogArg.builder.mediumTerms.push(
+            isColor
+                ? {
+                      key,
+                      label: "colour field",
+                      uniformFloatCount,
+                      shader,
+                      tint: "fogColorAt(mediumPosition)",
+                  }
+                : {
+                      key,
+                      label: "emission field",
+                      uniformFloatCount,
+                      shader,
+                      emission: "fogEmissionAt(mediumPosition,cell.a)",
+                  },
+        );
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            // A called source's count is the run's, which paths may differ on.
+            preparedKey(name, called ? "run" : uniformFloatCount),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const install = isColor
+                    ? "bbl::enable_volumetric_fog_color_field"
+                    : "bbl::enable_volumetric_fog_emission_field";
+                const source = at(1);
+                const floats = called
+                    ? `static_cast<std::uint32_t>(${optionCpp(source.field?.("uniformFloatCount"), "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`
+                    : `${uniformFloatCount}u`;
+                return `${install}(${engine}, ${fogCpp}, ${floats}, ${fogSourceCallbacksCpp(source, called)})`;
+            },
+            { features: ["renderer:volumetric-fog"] },
+        ),
+    );
+    return undefined;
+}
+
+function reachEnableVolumetricFogShadowControls({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogShadowControls requires a VolumetricFog handle.",
+        );
+    }
+    fogArg.builder.shadowControls = true;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const { number } = bagOptions(operands[1], name);
+                return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${number("shadowDarkening", "0.0")}, ${number("shadowHardness", "0.0")}, ${number("shadowedRayIntensity", "1.0")})`;
+            },
+            { features: ["renderer:volumetric-fog"] },
+        ),
+    );
+    return { kind: "volumetric-fog-shadow-controls" };
+}
+
+function reachEnableVolumetricFogEnvironmentAmbient({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogEnvironmentAmbient requires a VolumetricFog handle.",
+        );
+    }
+    if (
+        !fogArg.builder.mediumTerms.some(
+            (t) => t.key === "fog-environment-ambient",
+        )
+    ) {
+        fogArg.builder.mediumTerms.push({
+            key: "fog-environment-ambient",
+            label: "environment ambient",
+            uniformFloatCount: 36,
+            shader: "",
+            ambient: "fogEnvironmentAmbient(mediumRay)",
+        });
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const { number } = bagOptions(operands[1], name);
+                return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${number("intensity", "1.0")})`;
+            },
+            { features: ["renderer:volumetric-fog"] },
+        ),
+    );
+    return { kind: "volumetric-fog-environment-ambient" };
+}
+
+function reachEnableVolumetricFogFarField({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogFarField requires a VolumetricFog handle.",
+        );
+    }
+    fogArg.builder.farField = true;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const { number } = bagOptions(operands[1], name);
+                return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${number("maxOpacity", "1.0")}, ${number("skyDistance", "std::numeric_limits<double>::infinity()")})`;
+            },
+            { features: ["renderer:volumetric-fog"] },
+        ),
+    );
+    return { kind: "volumetric-fog-far-field" };
+}
+
+function reachEnableVolumetricFogSelfShadowing({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogSelfShadowing requires a VolumetricFog handle.",
+        );
+    }
+    fogArg.builder.selfShadow = true;
+    const opts = argument(call, 1);
+    const surfaces =
+        (opts &&
+            fogFields(state, opts)(
+                "surfaces",
+                isBoolean,
+                `${name} surfaces`,
+                "boolean",
+            )) ??
+        false;
+    if (surfaces) {
+        state.sceneManifest.recordVolumetricFogSelfShadowSurfaces();
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const { number } = bagOptions(operands[1], name);
+                return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${number("resolution", "64.0")}, ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
+            },
+            {
+                features: ["renderer:volumetric-fog"],
+            },
+        ),
+    );
+    return { kind: "volumetric-fog-self-shadow" };
+}
+
+function reachCreateFogVolumeNoiseData({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const bag = at(0);
+            const { number: optNum } = bagOptions(bag, name);
+            return (
+                `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
+                `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
+                `static_cast<std::uint32_t>(${optNum("frequency", "4.0")}), ` +
+                `static_cast<std::uint32_t>(${optNum("octaves", "3.0")}), ` +
+                `${optNum("contrast", "1.5")}, ` +
+                `static_cast<std::uint32_t>(${optNum("seed", "1.0")})))`
+            );
+        }),
+    );
+    return undefined;
+}
+
+function reachCreateFogVolumeDensityTexture({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const engCpp = at(0).cpp;
+            const bag = at(1);
+            const w = bag.field?.("width");
+            const h = bag.field?.("height");
+            const d = bag.field?.("depth");
+            const data = bag.field?.("data");
+            if (!w || !h || !d || !data) {
+                refuse(
+                    call.node,
+                    "createFogVolumeDensityTexture requires width, height, depth, and data.",
+                );
+            }
+            return (
+                `bbl::StoredTexture(bbl::create_fog_volume_density_texture(${engCpp}, ` +
+                `static_cast<std::uint32_t>(${spelledNumber(w, "width")}), ` +
+                `static_cast<std::uint32_t>(${spelledNumber(h, "height")}), ` +
+                `static_cast<std::uint32_t>(${spelledNumber(d, "depth")}), ` +
+                `bbl::ir::u8_array(${data.cpp}, "fog volume density data")))`
+            );
+        }),
+    );
+    return { kind: "texture", storage: "pixels" };
+}
+
+function reachCreateFogVolume({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const opts =
+        argument(call, 0) ??
+        refuse(call.node, "createFogVolume takes its options.");
+    const maskField = finalObjectField(opts, "densityMask");
+    let maskKey: FogMaskKey | undefined;
+    if (maskField) {
+        const texField = finalObjectField(maskField, "texture");
+        const texRead = texField && unview(texField);
+        maskKey =
+            texRead?.kind === "local"
+                ? (state.values.get(texRead.local) ?? texRead.local)
+                : texRead;
+    }
+    const dsField = finalObjectField(opts, "densitySource");
+    let densitySource:
+        | {
+              readonly shader: string;
+              readonly functionName: string;
+              readonly includes?: readonly string[];
+              readonly uniformFloatCount: number;
+          }
+        | undefined;
+    let densityCalled = false;
+    if (dsField) {
+        const label = "createFogVolume densitySource";
+        const field = fogFields(state, dsField);
+        const functionName = field(
+            "functionName",
+            isString,
+            `${label}.functionName`,
+            "string",
+        );
+        if (functionName === undefined)
+            refuse(dsField.node, `${label} requires a constant functionName.`);
+        const includes = field(
+            "includes",
+            isStringList,
+            `${label}.includes`,
+            "list of WGSL strings",
+        );
+        const { called, ...source } = fogShaderSource(
+            state,
+            dsField,
+            label,
+            field,
+        );
+        densitySource = {
+            ...source,
+            functionName,
+            ...(includes?.length ? { includes } : {}),
+        };
+        densityCalled = called;
+        if (!called) {
+            state.consumedOptions.add(dsField);
+        }
+    }
+    const hasMask = maskField !== undefined;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                hasMask,
+                densitySource?.functionName ?? "",
+                densitySource?.uniformFloatCount ?? 0,
+                densityCalled,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const bag = at(0);
+                if (!bag.field) {
+                    const boxedBag = bag.boxed?.() ?? bag.cpp;
+                    return (
+                        `bbl::create_fog_volume(${engine}, [&]() { ` +
+                        `bbl::FogVolumeOptions o; ` +
+                        `bbl::populate_fog_volume_options_from_value(o, ${boxedBag}); ` +
+                        `o.density_source_name = ${JSON.stringify(densitySource?.functionName ?? "")}; ` +
+                        `o.density_uniform_float_count = ${densitySource?.uniformFloatCount ?? 0}u; ` +
+                        `o.density_callbacks = ${fogSourceCallbacksCpp(bag.copied?.field("densitySource"), densityCalled)}; ` +
+                        `return o; }())`
+                    );
+                }
+                const {
+                    number: optNum,
+                    boolean: optBool,
+                    text: optStr,
+                } = bagOptions(bag, name);
+                const optVec3 = (
+                    field: string,
+                    fallback: string,
+                    typeName: "bbl::Vec3" | "bbl::Color3",
+                ) => {
+                    const f = bag.field?.(field);
+                    if (!f) return fallback;
+                    const expr = objectField(opts, field);
+                    const known = expr && knownColor3(expr);
+                    if (known) {
+                        return `${typeName}{${known.map(floatLiteral).join(", ")}}`;
+                    }
+                    return `${typeName}{${runtimeColor3Lanes(f, () =>
+                        f.fail(`createFogVolume ${field} must be a 3-tuple.`),
+                    ).join(", ")}}`;
+                };
+                const densityCpp = optNum("density", "0.0");
+                const maxDensityCpp = optNum("maxDensity", densityCpp);
+                const fadeField = bag.field?.("distanceFade");
+                const boundsField = bag.field?.("bounds");
+                const maskBag = bag.field?.("densityMask");
+                const mask: (readonly [string, string])[] = [];
+                if (maskBag) {
+                    const texF = maskBag.field?.("texture");
+                    if (!texF) {
+                        return maskBag.fail(
+                            "createFogVolume densityMask requires texture.",
+                        );
+                    }
+                    const tilF = maskBag.field?.("tiling");
+                    const offF = maskBag.field?.("offset");
+                    const tilCpp = tilF
+                        ? `bbl::Vec3{${runtimeColor3Lanes(tilF, () => tilF.fail("densityMask.tiling must be a 3-tuple.")).join(", ")}}`
+                        : "bbl::Vec3{1.0f, 1.0f, 1.0f}";
+                    const offCpp = offF
+                        ? `bbl::Vec3{${runtimeColor3Lanes(offF, () => offF.fail("densityMask.offset must be a 3-tuple.")).join(", ")}}`
+                        : "bbl::Vec3{0.0f, 0.0f, 0.0f}";
+                    const texCpp =
+                        texF.handle === "texture"
+                            ? texF.cpp
+                            : (texF.asHandle?.("texture") ??
+                              texF.fail(
+                                  "densityMask.texture must be a Texture3D.",
+                              ));
+                    mask.push(
+                        ["density_mask_texture", texCpp],
+                        ["density_mask_tiling", tilCpp],
+                        ["density_mask_offset", offCpp],
+                    );
+                }
+                const before: (readonly [string, string])[] = [
+                    ["name", optStr("name", 'std::string("fog-volume")')],
+                    ["shape", optStr("shape", 'std::string("box")')],
+                    [
+                        "size",
+                        optVec3(
+                            "size",
+                            "bbl::Vec3{1.0f, 1.0f, 1.0f}",
+                            "bbl::Vec3",
+                        ),
+                    ],
+                    ["space", optStr("space", 'std::string("world")')],
+                    ["enabled", optBool("enabled", "true")],
+                    ["density", densityCpp],
+                    ["max_density", maxDensityCpp],
+                    [
+                        "albedo",
+                        optVec3(
+                            "albedo",
+                            "bbl::Color3{1.0f, 1.0f, 1.0f}",
+                            "bbl::Color3",
+                        ),
+                    ],
+                    ["height", optNum("height", "0.0")],
+                    ["height_falloff", optNum("heightFalloff", "0.0")],
+                    ["edge_fade", optNum("edgeFade", "0.0")],
+                    [
+                        "blend_mode",
+                        optStr("blendMode", 'std::string("additive")'),
+                    ],
+                ];
+                const after: (readonly [string, string])[] = [
+                    ...mask,
+                    [
+                        "density_source_name",
+                        JSON.stringify(densitySource?.functionName ?? ""),
+                    ],
+                    [
+                        "density_uniform_float_count",
+                        `${densitySource?.uniformFloatCount ?? 0}u`,
+                    ],
+                    [
+                        "density_callbacks",
+                        fogSourceCallbacksCpp(
+                            bag.field?.("densitySource"),
+                            densityCalled,
+                        ),
+                    ],
+                ];
+                if (!boundsField && !fadeField)
+                    return `bbl::create_fog_volume(${engine}, ${recordCpp("bbl::FogVolumeOptions", [...before, ...after])})`;
+                return `bbl::create_fog_volume(${engine}, [&]() { ${[
+                    `auto o = ${recordCpp("bbl::FogVolumeOptions", before)};`,
+                    ...(boundsField
+                        ? [
+                              `bbl::set_fog_volume_options_bounds(o, ${boundsField.boxed?.() ?? boundsField.cpp});`,
+                          ]
+                        : []),
+                    ...(fadeField
+                        ? [
+                              `bbl::set_fog_volume_options_distance_fade(o, ${fadeField.cpp});`,
+                          ]
+                        : []),
+                    ...after.map(([field, value]) => `o.${field} = ${value};`),
+                ].join(" ")} return o; }())`;
+            },
+        ),
+    );
+    return {
+        kind: "fog-volume",
+        ...(maskKey !== undefined ? { maskKey } : {}),
+        ...(densitySource !== undefined ? { densitySource } : {}),
+    };
+}
+
+function reachEnableVolumetricFogVolumes({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogVolumes requires a VolumetricFog handle.",
+        );
+    }
+    const volsArg =
+        argument(call, 1) ??
+        refuse(call.node, "enableVolumetricFogVolumes takes a volumes array.");
+    const volsExpr = unview(volsArg);
+    const reachedVols: Extract<Reached, { kind: "fog-volume" }>[] = [];
+    if (volsExpr.kind === "array") {
+        for (const el of volsExpr.elements) {
+            if (el.spread) {
+                refuse(
+                    volsArg.node,
+                    "enableVolumetricFogVolumes does not support spread elements yet.",
+                );
+            }
+            const r = state.walk.runtimeValue(el.value);
+            if (r?.kind === "fog-volume") reachedVols.push(r);
+            else
+                refuse(
+                    el.value.node,
+                    "enableVolumetricFogVolumes elements must be known FogVolume handles.",
+                );
+        }
+    } else {
+        refuse(
+            volsArg.node,
+            "enableVolumetricFogVolumes requires an array literal of known FogVolume handles.",
+        );
+    }
+    const masks = new Set<FogMaskKey>();
+    const sources: {
+        shader: string;
+        functionName: string;
+        includes?: readonly string[];
+        uniformFloatCount: number;
+    }[] = [];
+    for (const v of reachedVols) {
+        if (v.maskKey !== undefined) masks.add(v.maskKey);
+        if (v.densitySource) sources.push(v.densitySource);
+    }
+    fogArg.builder.volumes = {
+        count: reachedVols.length,
+        maskCount: masks.size,
+        sources,
+    };
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, reachedVols.length, masks.size),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const volsCpp = at(1).cpp;
+                const enableCall = `bbl::enable_volumetric_fog_volumes(${engine}, ${fogCpp}, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume"))`;
+                if (!fogArg.builder.variantPrograms) {
+                    return enableCall;
+                }
+                const selectVolsCpp = fogVariantSelectorCpp(
+                    fogArg.builder.variantPrograms,
+                    "fog_rec.ray_distance_sampling",
+                    "fog_rec.temporal_reprojection",
+                    `bbl::light_shadow_filter_index(${engine}, fog_rec.sun)`,
+                    "-1",
+                    "true",
+                );
+                return `[&]() { const auto fog_h = ${fogCpp}; bbl::enable_volumetric_fog_volumes(${engine}, fog_h, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume")); const auto& fog_rec = bbl::handle_at(${engine}.volumetric_fogs, fog_h); bbl::set_volumetric_fog_program_id(${engine}, fog_h, ${selectVolsCpp}); }()`;
+            },
+            {
+                features: ["renderer:volumetric-fog"],
+            },
+        ),
+    );
+    return undefined;
+}
+
+function reachEnableVolumetricFogLights({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogLights requires a VolumetricFog handle.",
+        );
+    }
+    const lightsArg =
+        argument(call, 1) ??
+        refuse(call.node, "enableVolumetricFogLights takes a lights array.");
+    const lightsExpr = unview(lightsArg);
+    const selectedLights: Array<{
+        readonly kind: "directional" | "point" | "spot" | "hemispheric";
+        readonly falloff: "standard" | "physical";
+        readonly shadowType: "none" | "esm" | "pcf" | "csm";
+    }> = [];
+    if (lightsExpr.kind !== "array") {
+        refuse(
+            lightsArg.node,
+            "enableVolumetricFogLights requires an array literal of light entries.",
+        );
+    }
+    for (const el of lightsExpr.elements) {
+        if (el.spread) {
+            refuse(
+                lightsArg.node,
+                "enableVolumetricFogLights does not support spread elements yet.",
+            );
+        }
+        const lightField = objectField(el.value, "light");
+        // An entry the program keeps by name, to change its scale.
+        const entry = lightField
+            ? undefined
+            : state.walk.runtimeValue(el.value);
+        const lightReached = lightField
+            ? state.walk.runtimeValue(lightField)
+            : entry?.kind === "record"
+              ? recordField(state, entry, "light")
+              : undefined;
+        if (lightReached?.kind !== "light") {
+            refuse(
+                el.value.node,
+                "enableVolumetricFogLights entry.light must be a known light handle.",
+            );
+        }
+        const kind = lightReached.value.lightKind;
+        if (
+            kind !== "directional" &&
+            kind !== "point" &&
+            kind !== "spot" &&
+            kind !== "hemispheric"
+        ) {
+            refuse(
+                el.value.node,
+                `enableVolumetricFogLights does not support light kind '${kind ?? "unknown"}'.`,
+            );
+        }
+        const field = fogFields(state, el.value);
+        const falloff =
+            field(
+                "falloff",
+                isOneOf("standard", "physical"),
+                "enableVolumetricFogLights entry.falloff",
+                "'standard' or 'physical'",
+            ) ?? "standard";
+        const sgIndex = lightReached.value.lightIdentity?.shadowGeneratorIndex;
+        const shadowsEnabled =
+            field(
+                "shadows",
+                isBoolean,
+                "enableVolumetricFogLights entry.shadows",
+                "boolean",
+            ) ?? sgIndex !== undefined;
+        const shadowType: "none" | "esm" | "pcf" | "csm" =
+            shadowsEnabled && sgIndex !== undefined
+                ? state.sceneManifest.shadowGeneratorFilter(sgIndex)
+                : "none";
+        selectedLights.push({ kind, falloff, shadowType });
+    }
+    fogArg.builder.selectedLights = selectedLights;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                selectedLights
+                    .map((s) => `${s.kind}:${s.falloff}:${s.shadowType}`)
+                    .join(","),
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const lightsCpp = at(1).cpp;
+                return (
+                    `bbl::enable_volumetric_fog_lights(${engine}, ${fogCpp}, ` +
+                    `[&](const bbl::ir::Value& arr) { ` +
+                    `const auto list = bbl::ir::array_of(arr); ` +
+                    `std::vector<bbl::VolumetricFogLightEntry> entries; ` +
+                    `entries.reserve(list.size()); ` +
+                    `for (const auto& item : list) { ` +
+                    `bbl::VolumetricFogLightEntry e{}; ` +
+                    `e.light = bbl::ir::unbox_engine<bbl::LightHandle>(bbl::ir::get(item, "light"), "a volumetric fog light"); ` +
+                    `e.radiance_scale = bbl::ir::fog_radiance_scale(item); ` +
+                    `const auto sh = bbl::ir::get(item, "shadows"); ` +
+                    `e.has_explicit_shadows = !bbl::ir::is_nullish(sh); ` +
+                    `e.shadows = e.has_explicit_shadows ? bbl::ir::truthy(sh) : false; ` +
+                    `const auto fo = bbl::ir::get(item, "falloff"); ` +
+                    `e.falloff_physical = !bbl::ir::is_nullish(fo) && bbl::ir::to_string(fo) == "physical"; ` +
+                    `entries.push_back(std::move(e)); ` +
+                    `} return entries; }(${lightsCpp}))`
+                );
+            },
+            {
+                features: ["renderer:volumetric-fog"],
+            },
+        ),
+    );
+    return undefined;
+}
+
+function reachEnableVolumetricFogClusteredLights({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    reachFeature(state, "light:clustered", call.node);
+    const fogArg = args[0];
+    const containerArg = args[1];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogClusteredLights requires a VolumetricFog handle.",
+        );
+    }
+    if (containerArg?.kind !== "clustered-light-container") {
+        refuse(
+            call.node,
+            "enableVolumetricFogClusteredLights requires a clustered light container.",
+        );
+    }
+    const optsArg = argument(call, 2);
+    const falloff =
+        (optsArg &&
+            fogFields(state, optsArg)(
+                "falloff",
+                isOneOf("gltf", "standard"),
+                "enableVolumetricFogClusteredLights falloff",
+                "'gltf' or 'standard'",
+            )) ??
+        "gltf";
+    fogArg.builder.clusteredLights = {
+        hasSpots: containerArg.state.hasSpots,
+        falloff,
+    };
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, containerArg.state.hasSpots, falloff),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const containerCpp = at(1).cpp;
+                const rsCpp = clusteredRadianceScaleCpp(operands[2]);
+                return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
+            },
+            {
+                features: ["renderer:volumetric-fog", "light:clustered"],
+            },
+        ),
+    );
+    return undefined;
+}
+
+function reachEnableVolumetricFogTransparency({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    const fogArg = args[0];
+    if (fogArg?.kind !== "volumetric-fog") {
+        refuse(
+            call.node,
+            "enableVolumetricFogTransparency requires a VolumetricFog handle.",
+        );
+    }
+    state.sceneManifest.recordVolumetricFogTransparency();
+    return undefined;
+}
+
+function reachEnablePcfReceiverPlaneBias({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "shadow:pcf", call.node);
+    const genArg = args[0];
+    if (genArg?.kind !== "shadow-generator") {
+        refuse(
+            call.node,
+            "enablePcfReceiverPlaneBias requires a PCF shadow generator handle.",
+        );
+    }
+    state.sceneManifest.recordShadowGeneratorReceiverPlaneBias(genArg.index);
+    return undefined;
+}
+
+function reachCreateMsaaResolveTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    const opts =
+        argument(call, 0) ??
+        refuse(call.node, "createMsaaResolveTask takes its config.");
+    if (objectField(opts, "depth"))
+        reachFeature(state, "frame-graph:depth-resolve", call.node);
+    const srcField = objectField(opts, "sourceTexture");
+    if (srcField)
+        renderTargetSlot(
+            state,
+            srcField,
+            "createMsaaResolveTask sourceTexture",
+        );
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const bag = at(0);
+                const scene = operands[2]?.cpp ?? "bbl::Scene{}";
+                const srcF = bag.field?.("sourceTexture");
+                const srcCpp =
+                    srcF?.handle === "render-target"
+                        ? srcF.cpp
+                        : (srcF?.asHandle?.("render-target") ??
+                          bag.fail(
+                              "createMsaaResolveTask requires sourceTexture.",
+                          ));
+                const depthCpp = bagOptions(bag, name).boolean(
+                    "depth",
+                    "false",
+                );
+                return `bbl::create_msaa_resolve_task(${engine}, ${scene}, ${recordCpp(
+                    "bbl::MsaaResolveTaskOptions",
+                    [
+                        ["name", taskNameCpp(bag, name, "msaa-resolve")],
+                        ["source_texture", srcCpp],
+                        ["resolve_depth", depthCpp],
+                    ],
+                )})`;
+            },
+            { features: ["frame-graph:resources"] },
+        ),
+    );
+    return { kind: "msaa-resolve-task" };
+}
+
+function reachCreateVolumetricFogDustTask({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "renderer:volumetric-fog", call.node);
+    reachFeature(state, "frame-graph:resources", call.node);
+    state.sceneManifest.recordVolumetricFogDust();
+    const fogArg = args[0];
+    if (fogArg?.kind === "volumetric-fog") {
+        fogArg.builder.dust = true;
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const fogCpp = at(0).cpp;
+                const bag = operands[1];
+                const nameCpp = bag
+                    ? taskNameCpp(bag, name, "volumetric-fog-dust")
+                    : stringLiteral("volumetric-fog-dust");
+                const { number: optNum } = bagOptions(bag, name);
+                const driftF = bag?.field?.("drift");
+                const driftCpp = driftF
+                    ? `const bbl::ir::Value dv = ${driftF.boxed?.() ?? driftF.cpp}; ` +
+                      `if (!bbl::ir::is_nullish(dv)) { ` +
+                      `o.drift = {bbl::ir::to_number(bbl::ir::get(dv, "0")), ` +
+                      `bbl::ir::to_number(bbl::ir::get(dv, "1")), ` +
+                      `bbl::ir::to_number(bbl::ir::get(dv, "2"))}; } `
+                    : "";
+                const before: (readonly [string, string])[] = [
+                    ["name", nameCpp],
+                    ["fog", fogCpp],
+                    ["count", optNum("count", "16384.0")],
+                    ["radius", optNum("radius", "8.0")],
+                    ["size", optNum("size", "0.003")],
+                    ["intensity", optNum("intensity", "8.0")],
+                ];
+                const after: (readonly [string, string])[] = [
+                    ["turbulence", optNum("turbulence", "0.05")],
+                    ["twinkle", optNum("twinkle", "0.6")],
+                    ["time_scale", optNum("timeScale", "1.0")],
+                    ["time", optNum("time", "0.0")],
+                ];
+                const record = "bbl::VolumetricFogDustTaskOptions";
+                return `bbl::create_volumetric_fog_dust_task(${engine}, ${
+                    driftCpp
+                        ? `[&]() { auto o = ${recordCpp(record, before)}; ${driftCpp}${after.map(([field, value]) => `o.${field} = ${value}; `).join("")}return o; }()`
+                        : recordCpp(record, [...before, ...after])
+                })`;
+            },
+            {
+                features: ["renderer:volumetric-fog", "frame-graph:resources"],
+            },
+        ),
+    );
+    return { kind: "volumetric-fog-dust-task" };
+}
+
+function reachEnableLightCookie({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    reachFeature(state, "light:cookie", call.node);
+    state.sceneManifest.recordLightCookies();
+    if (args[0]?.kind === "scene") {
+        state.lightCookieScenes.add(args[0].value);
+    } else {
+        state.hasUnknownLightCookieScene = true;
+    }
+    const options = argument(call, 2);
+    const parent = options && fogOptionField(options, "parent");
+    if (parent) {
+        const known = generationValue(parent);
+        if (known !== null && known !== undefined)
+            refuse(parent.node, LIGHT_COOKIE_PARENT_REFUSAL);
+    }
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const sceneCpp = at(0).cpp;
+                const lightCpp = at(1).cpp;
+                const bag = at(2);
+                const boxed = bag.boxed?.() ?? bag.cpp;
+                return (
+                    `bbl::enable_light_cookie(${engine}, ${sceneCpp}, ${lightCpp}, [&]() { ` +
+                    `bbl::LightCookieOptions o; ` +
+                    `const bbl::ir::Value b = ${boxed}; ` +
+                    `const auto read_v3 = [](const bbl::ir::Value& v, bbl::Vec3d fb) -> bbl::Vec3d { ` +
+                    `if (bbl::ir::is_nullish(v)) return fb; ` +
+                    `return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(v, "0")), bbl::ir::to_number(bbl::ir::get(v, "1")), bbl::ir::to_number(bbl::ir::get(v, "2"))}; }; ` +
+                    `const auto tex = bbl::ir::get(b, "texture"); ` +
+                    `if (const auto th = bbl::ir::engine_handle_if<bbl::StoredTexture>(tex)) o.texture = *th; ` +
+                    `else throw std::runtime_error("enableLightCookie's texture is not a texture this engine holds."); ` +
+                    `o.position = read_v3(bbl::ir::get(b, "position"), o.position); ` +
+                    `o.right = read_v3(bbl::ir::get(b, "right"), o.right); ` +
+                    `o.up = read_v3(bbl::ir::get(b, "up"), o.up); ` +
+                    `const auto uv = bbl::ir::get(b, "uvRect"); ` +
+                    `if (!bbl::ir::is_nullish(uv)) { ` +
+                    `o.uv_rect = {bbl::ir::to_number(bbl::ir::get(uv, "0")), bbl::ir::to_number(bbl::ir::get(uv, "1")), bbl::ir::to_number(bbl::ir::get(uv, "2")), bbl::ir::to_number(bbl::ir::get(uv, "3"))}; } ` +
+                    `o.color = read_v3(bbl::ir::get(b, "color"), o.color); ` +
+                    `if (!bbl::ir::is_nullish(bbl::ir::get(b, "parent"))) throw std::runtime_error(${stringLiteral(LIGHT_COOKIE_PARENT_REFUSAL)}); ` +
+                    `const auto gs = bbl::ir::get(b, "gammaSpace"); ` +
+                    `if (!gs.is<bbl::ir::Undefined>()) o.gamma_space = bbl::ir::truthy(gs); ` +
+                    `return o; }())`
+                );
+            },
+            {},
+        ),
+    );
+    return { kind: "light-cookie" };
+}
+
+/**
+ * Its options, each a value generation knows; its skybox
+ * refuses after a rotation.
+ */
+function reachAddDdsEnvironmentBackground({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    texturedSkybox(
+        state,
+        args[0],
+        call.node,
+        ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+    );
+    const options = argument(call, 1);
+    const object = options && unview(options);
+    if (!options || object?.kind !== "object")
+        return refuse(
+            call.node,
+            "addDdsEnvironmentBackground's options are an object literal here.",
+        );
+    const names: readonly string[] = DDS_ENVIRONMENT_BACKGROUND_OPTIONS.names;
+    if (object.layout.fields.some((field) => !names.includes(field.name)))
+        refuse(options.node, DDS_ENVIRONMENT_BACKGROUND_OPTIONS.refusal);
+    const known = (name: string) => {
+        const field = objectField(options, name);
+        return field && generationValue(field);
+    };
+    const text = (name: string): string => {
+        const value = known(name);
+        return typeof value === "string"
+            ? value
+            : refuse(
+                  options.node,
+                  value === undefined
+                      ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(name)
+                      : `addDdsEnvironmentBackground's ${name} is a string generation knows here.`,
+              );
+    };
+    const size = known("skyboxSize");
+    const noise = known("enableNoise");
+    if (noise !== undefined && typeof noise !== "boolean")
+        refuse(
+            options.node,
+            "addDdsEnvironmentBackground's enableNoise is a boolean generation knows here.",
+        );
+    state.prepared.set(
+        options,
+        ddsEnvironmentBackgroundOptionsCpp(state.assetRegistry, {
+            groundTextureUrl: text("groundTextureUrl"),
+            skyboxUrl: text("skyboxUrl"),
+            skyboxSize:
+                typeof size === "number"
+                    ? doubleLiteral(size)
+                    : refuse(
+                          options.node,
+                          size === undefined
+                              ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
+                                    "skyboxSize",
+                                )
+                              : "addDdsEnvironmentBackground's skyboxSize is a number generation knows here.",
+                      ),
+            enableNoise:
+                typeof noise === "boolean"
+                    ? noise
+                    : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
+        }),
+    );
+    return undefined;
+}
+
+function reachLoadHdrEnvironment({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    loadReachedEnvironment(state, call, args[0]);
+    const urlArg = argument(call, 1);
+    const { value, url } =
+        args[1]?.kind === "fetched-url" && urlArg
+            ? { value: urlArg, url: args[1].url }
+            : knownString(state, call, 1, name);
+    const options = argument(call, 2);
+    const known = hdrEnvironmentOptions(options, call.node);
+    const refusal = hdrEnvironmentRefusal(known);
+    if (refusal)
+        refuse(
+            (refusal.site === "faceSize" && options
+                ? objectField(options, "faceSize")
+                : undefined
+            )?.node ??
+                options?.node ??
+                call.node,
+            refusal.message,
+        );
+    if (known.useCubemapSkybox)
+        texturedSkybox(
+            state,
+            args[0],
+            call.node,
+            ENVIRONMENT_ROTATION.laterHdrSkyboxRefusal,
+        );
+    const load = hdrEnvironmentLoad(state.assetRegistry, url, known);
+    for (const feature of load.features)
+        reachFeature(state, feature, call.node);
+    state.prepared.set(value, load.options);
+    return undefined;
+}
+
+function reachLoadDdsEnvironment({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    loadReachedEnvironment(state, call, args[0]);
+    const { value, url } = knownString(state, call, 1, name);
+    const load = ddsEnvironmentLoad(
+        state.assetRegistry,
+        url,
+        ddsEnvironmentBrdfUrl(argument(call, 2), call.node),
+    );
+    for (const feature of load.features)
+        reachFeature(state, feature, call.node);
+    state.prepared.set(value, load.options);
+    return undefined;
+}
+
+/**
+ * The options a value at run time, their brdf a URL generation
+ * knows and packages.
+ */
+function reachLoadProceduralSkyEnvironment({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    loadReachedEnvironment(state, call, args[0]);
+    const options = argument(call, 1);
+    const brdf = options && finalObjectField(options, "brdfUrl");
+    const url = brdf && generationValue(brdf);
+    if (typeof url !== "string")
+        return refuse(
+            options?.node ?? call.node,
+            "loadProceduralSkyEnvironment's brdfUrl is a URL generation knows, which nothing after it replaces, here.",
+        );
+    const brdfPath = assetPathCpp(
+        state.assetRegistry.registerAsset(url, "texture").output,
+    );
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, brdfPath), (_engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const boxed =
+                at(1).boxed?.() ??
+                at(1).fail("Procedural sky options are held as a value here.");
+            return `bbl::ir::promise_boxed(bbl::load_procedural_sky_environment(${at(0).cpp}, ${proceduralSkyOptionsFromValueCpp(boxed)}, ${brdfPath}))`;
+        }),
+    );
+    return undefined;
+}
+
+function reachLoadEnvironment({
+    state,
+    name,
+    call,
+    args,
+    reached,
+}: ReachedCall): Reached | undefined {
+    loadReachedEnvironment(state, call, args[0]);
+    const urlArg = argument(call, 1);
+    let knownUrl: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined;
+    if (urlArg) {
+        let compileError: CompileError | undefined;
+        const trial = trialRefusals(() => {
+            try {
+                return generationUrl(state, urlArg);
+            } catch (error) {
+                if (error instanceof CompileError) {
+                    compileError = error;
+                    return UNKNOWN_AT_GENERATION;
+                }
+                throw error;
+            }
+        });
+        if (
+            compileError === undefined &&
+            trial.refusals.length === 0 &&
+            !trial.stopped
+        ) {
+            knownUrl = trial.value;
+        } else if ((state.mirrorPublicDirUrls("env")?.length ?? 0) > 0) {
+            knownUrl = undefined;
+        } else if (compileError !== undefined) {
+            throw compileError;
+        } else {
+            knownUrl = commitRefusals(trial);
+        }
+    }
+    let dynamicEnvUrls: readonly string[] | undefined;
+    if (typeof knownUrl !== "string") {
+        if (urlArg) {
+            const selTrial = trialRefusals(() => {
+                try {
+                    return selectedUrls(state, urlArg);
+                } catch (error) {
+                    if (error instanceof CompileError) return undefined;
+                    throw error;
+                }
+            });
+            if (
+                selTrial.refusals.length === 0 &&
+                !selTrial.stopped &&
+                selTrial.value &&
+                selTrial.value.length > 0
+            ) {
+                dynamicEnvUrls = selTrial.value;
+            }
+        }
+        dynamicEnvUrls ??= state.mirrorPublicDirUrls("env");
+    }
+    const url =
+        typeof knownUrl === "string"
+            ? knownUrl
+            : dynamicEnvUrls && dynamicEnvUrls.length > 0
+              ? dynamicEnvUrls[0]!
+              : knownString(state, call, 1, name).url;
+    const value = urlArg!;
+    // A brdfUrl only the run knows (a worker's message's): one
+    // of the packaged files it may select (`selectedUrls`), else
+    // of those the module-relative asset helper names
+    // (`moduleRelativeAssetUrls`), else packaged publicDir textures.
+    const options = argument(call, 2);
+    const brdf = options && finalObjectField(options, "brdfUrl");
+    const brdfUrls =
+        brdf && typeof generationValue(brdf) !== "string"
+            ? (() => {
+                  const selected = selectedUrls(state, brdf);
+                  if (selected && selected.length > 0) return selected;
+                  const moduleUrls = moduleRelativeAssetUrls(
+                      state.program,
+                  ).filter((each) => imageCodecForFileName(each) !== undefined);
+                  if (moduleUrls.length > 0) return moduleUrls;
+                  return state.mirrorPublicDirUrls("texture") ?? [];
+              })()
+            : undefined;
+    const known = environmentOptions(
+        options,
+        call.node,
+        brdfUrls !== undefined,
+    );
+    const load = environmentLoad(state.assetRegistry, url, known);
+    for (const feature of load.features)
+        reachFeature(state, feature, call.node);
+    if (load.hasEnvironmentSkybox)
+        texturedSkybox(
+            state,
+            args[0],
+            call.node,
+            ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+        );
+    if (brdfUrls || dynamicEnvUrls) {
+        if (brdfUrls && brdfUrls.length === 0)
+            refuse(
+                brdf!.node,
+                "loadEnvironment's brdfUrl selects no packaged file here.",
+            );
+        const brdfTable = brdfUrls
+            ? packagedUrlsTableCpp(state, brdfUrls, "texture")
+            : undefined;
+        const envTable = dynamicEnvUrls
+            ? packagedUrlsTableCpp(state, dynamicEnvUrls, "environment")
+            : undefined;
+        state.preparedCalls.set(
+            call,
+            preparedCall(
+                preparedKey(
+                    name,
+                    url,
+                    envTable ?? null,
+                    brdfTable ?? null,
+                    known.groundTextureUrl,
+                    known.skyboxUrl,
+                    known.skyboxSize,
+                    known.brdfUrl,
+                    known.skipSkybox,
+                    known.skipGround,
+                ),
+                (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const selectedBrdf = brdfTable
+                        ? (at(2).field?.("brdfUrl")?.text?.() ??
+                          refuse(
+                              call.node,
+                              "loadEnvironment's brdfUrl is a string here.",
+                          ))
+                        : undefined;
+                    const selectedEnv = envTable
+                        ? (at(1).text?.() ??
+                          refuse(
+                              call.node,
+                              "loadEnvironment's url is a string here.",
+                          ))
+                        : undefined;
+                    return spellEngineOperation(reached, engine, [
+                        at(0).cpp,
+                        environmentLoad(state.assetRegistry, url, {
+                            ...known,
+                            ...(envTable && selectedEnv
+                                ? {
+                                      environmentPathCpp:
+                                          packagedAssetLookupCpp(
+                                              envTable,
+                                              selectedEnv,
+                                          ),
+                                  }
+                                : {}),
+                            ...(brdfTable && selectedBrdf
+                                ? {
+                                      brdfPathCpp: packagedAssetLookupCpp(
+                                          brdfTable,
+                                          selectedBrdf,
+                                      ),
+                                  }
+                                : {}),
+                        }).initializer,
+                    ]);
+                },
+                { features: load.features },
+            ),
+        );
+        return {
+            kind: "environment",
+            source: load.environmentAsset.source,
+            call,
+            initializer: load.initializer,
+        };
+    }
+    state.prepared.set(value, load.initializer);
+    return {
+        kind: "environment",
+        source: load.environmentAsset.source,
+        call,
+        initializer: load.initializer,
+    };
+}
+
+/**
+ * The scene's Y rotation, in run order: refused where a visible
+ * textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
+ */
+function reachSetEnvironmentRotation({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    for (const environment of sceneEnvironments(state, args[0], call.node)) {
+        if (environment.textured)
+            refuse(call.node, ENVIRONMENT_ROTATION.texturedSkyboxRefusal);
+        environment.rotated = true;
+    }
+    return undefined;
+}
+
+/**
+ * The velocity of a geometry task's views, which composition reads
+ * at registration (`GEOMETRY_VELOCITY`).
+ */
+function reachEnableGeometryVelocity({
+    state,
+    name,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    const [task] = args;
+    if (task?.kind !== "geometry-task")
+        return refuse(
+            call.node,
+            "enableGeometryVelocity requires a createGeometryRendererTask task.",
+        );
+    const options = argument(call, 1);
+    const known = options ? generationValue(options) : {};
+    if (
+        !isGenerationRecord(known) ||
+        Object.keys(known).some((name) => name !== "previousDepth") ||
+        (known.previousDepth !== undefined &&
+            typeof known.previousDepth !== "boolean")
+    )
+        return refuse(
+            options?.node ?? call.node,
+            "enableGeometryVelocity's options are an object generation knows, of a boolean previousDepth.",
+        );
+    const previousDepth = known.previousDepth === true;
+    const refusal = GEOMETRY_VELOCITY.refusal(task.manifest, previousDepth);
+    if (refusal) return refuse(call.node, refusal);
+    if (
+        state.registered ||
+        state.started ||
+        (!atRunTime && everySceneBuilt(state, state.built.scenes))
+    )
+        return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
+    state.sceneManifest.recordGeometryVelocity(
+        task.manifest,
+        previousDepth,
+        call.node,
+    );
+    reachFeature(state, GEOMETRY_VELOCITY.feature, call.node);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(name, previousDepth),
+            (engine, [operand]) =>
+                GEOMETRY_VELOCITY.cpp(
+                    engine,
+                    operand?.cpp ??
+                        refuse(
+                            call.node,
+                            "enableGeometryVelocity takes its task.",
+                        ),
+                    previousDepth,
+                ),
+            { features: [GEOMETRY_VELOCITY.feature] },
+        ),
+    );
+    return undefined;
+}
+
+function reachCreateGeometryRendererTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options =
+        argument(call, 0) ??
+        refuse(call.node, "createGeometryRendererTask takes its descriptor.");
+    const descriptor = reachedTaskDescriptor(options, (value, name) =>
+        pinnedEnumArgument(state, value, name),
+    );
+    const decided = decideGeometryRendererTask(
+        descriptor,
+        state.sceneManifest.geometryOutputTasks.length,
+    );
+    state.sceneManifest.recordGeometryOutputTask(decided.manifest);
+    const target = objectField(options, "targetTexture");
+    if (target)
+        renderTargetSlot(
+            state,
+            target,
+            "A geometry renderer task's targetTexture",
+        );
+    const targets = namedTargets(state, options, descriptor);
+    const samples = knownSampleCount(
+        state,
+        objectField(options, "samples"),
+        options.node,
+    );
+    const hasMeshes = objectField(options, "meshes") !== undefined;
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                decided.manifest.shaderIndex,
+                decided.manifest.attachments,
+                decided.manifest.emitColor,
+                [...targets],
+                samples,
+                hasMeshes,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const base = decided.cpp(
+                    spelledTaskDescriptor(at(0), targets, {
+                        sampleCount: () => `${samples}u`,
+                    }),
+                );
+                const optsCpp = hasMeshes
+                    ? `[&]() { auto o = ${base}; o.meshes = bbl::ir::engine_handles<bbl::MeshHandle>(${
+                          at(0).field?.("meshes")?.boxed?.() ??
+                          at(0).fail(
+                              "Geometry renderer task meshes must be an array.",
+                          )
+                      }, "a mesh"); return o; }()`
+                    : base;
+                return geometryRendererTaskCpp(engine, at(2).cpp, optsCpp);
+            },
+        ),
+    );
+    return { kind: "geometry-task", manifest: decided.manifest };
+}
+
+/**
+ * An SSAO task (`decideSsaoTask`): its depth a geometry task's, its normal a
+ * geometry attachment the creation passes; its camera, textures
+ * and engine spelled at run time.
+ */
+function reachCreateSsaoTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options =
+        argument(call, 0) ??
+        refuse(call.node, "createSsaoTask takes its descriptor.");
+    if (!argument(call, 2))
+        refuse(
+            call.node,
+            "createSsaoTask without a scene is not supported: the AO frame function reads the scene renderer's camera matrices.",
+        );
+    for (const feature of frameGraphTaskFeatures(true))
+        reachFeature(state, feature, call.node);
+    reachFeature(state, "renderer:ssao", call.node);
+    const descriptor = reachedTaskDescriptor(options, (value, name) =>
+        pinnedEnumArgument(state, value, name),
+    );
+    const temporal = decideSsaoTemporal(descriptor);
+    // `velocityTexture`, a geometry attachment the factory samples.
+    const temporalOptions = objectField(options, "temporal");
+    const velocity =
+        temporal.velocity && temporalOptions
+            ? objectField(temporalOptions, "velocityTexture")
+            : undefined;
+    const velocityInput =
+        velocity &&
+        ssaoGeometryInput(
+            state,
+            velocity,
+            "createSsaoTask temporal.velocityTexture",
+            false,
+        ).attachment;
+    const depth =
+        objectField(options, "depthTexture") ??
+        refuse(options.node, "createSsaoTask requires a depthTexture.");
+    renderTextureSlot(state, depth, "createSsaoTask depthTexture", {
+        sources: ["geometry-depth"],
+    });
+    const normal = objectField(options, "normalTexture");
+    const normalInput =
+        normal &&
+        ssaoGeometryInput(state, normal, "createSsaoTask normalTexture", true);
+    if (!objectField(options, "camera"))
+        refuse(options.node, "createSsaoTask requires a camera.");
+    const manifest = decideSsaoTask(
+        descriptor,
+        {
+            ...(normalInput ? { normal: normalInput } : {}),
+            temporal,
+            ...(velocityInput ? { velocity: velocityInput } : {}),
+        },
+        state.sceneManifest.ssaoTasks.length,
+    );
+    state.sceneManifest.recordSsaoTask(manifest);
+    if (normalInput && !normalInput.known)
+        state.sceneManifest.recordSsaoLiveSetting("normal", manifest);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                manifest.taskIndex,
+                normalInput ? normalInput.known : null,
+                velocityInput !== undefined,
+                temporal.runTimeHistorySamples,
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                const spelled = spelledTaskDescriptor(at(0), new Set());
+                const normalField = () =>
+                    at(0).field?.("normalTexture") ??
+                    at(0).fail("The task's normalTexture is not spelled.");
+                const temporalBag = () =>
+                    at(0).field?.("temporal") ??
+                    at(0).fail("The task's temporal is not spelled.");
+                return SSAO_CALLS.task(
+                    manifest.taskIndex,
+                    engine,
+                    spelled.texture("depthTexture", "sampled"),
+                    !normalInput
+                        ? "std::nullopt"
+                        : normalInput.known
+                          ? spelled.texture("normalTexture", "sampled")
+                          : optionalRenderTextureValueCpp(
+                                normalField().boxed?.() ??
+                                    normalField().fail(
+                                        "The task's normalTexture is not held as a value.",
+                                    ),
+                            ),
+                    spelled.camera("camera"),
+                    velocityInput
+                        ? spelledTaskDescriptor(
+                              temporalBag(),
+                              new Set(),
+                          ).texture("velocityTexture", "sampled")
+                        : "std::nullopt",
+                    temporal.runTimeHistorySamples
+                        ? spelled.number("temporal", "historySamples")
+                        : "std::nullopt",
+                );
+            },
+            { features: ["renderer:ssao"] },
+        ),
+    );
+    return { kind: "ssao-task", manifest };
+}
+
+function reachSsaoOption({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [task] = args;
+    if (task?.kind !== "ssao-task")
+        return refuse(call.node, `${name} requires a createSsaoTask task.`);
+    const record =
+        name === "enableSsaoHalfResolution"
+            ? "half-resolution"
+            : "motion-pruning";
+    state.sceneManifest.recordSsaoEnabler(record, task.manifest);
+    return {
+        kind: `ssao-${record}`,
+        manifest: task.manifest,
+    };
+}
+
+function reachEnableSsaoTaa({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const [task] = args;
+    if (task?.kind !== "ssao-task")
+        return refuse(
+            call.node,
+            "enableSsaoTaa requires a createSsaoTask task.",
+        );
+    state.sceneManifest.recordSsaoEnabler("taa", task.manifest);
+    return undefined;
+}
+
+function reachResetSsaoTemporal({
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    if (args[0]?.kind !== "ssao-temporal")
+        refuse(
+            call.node,
+            "resetSsaoTemporal requires a createSsaoTask task's temporal settings.",
+        );
+    return undefined;
+}
+
+/**
+ * The pin's plugin appended to the scene's PBR materials so far
+ * and every asset's (`recordScenePbrSsaoPlugin`).
+ */
+function reachEnablePbrSsao({
+    state,
+    name,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    if (args[1]?.kind !== "ssao-task")
+        return refuse(
+            call.node,
+            "enablePbrSsao requires a createSsaoTask task.",
+        );
+    const list = argument(call, 2);
+    if (list)
+        refuse(
+            list.node,
+            "enablePbrSsao's material list is not reached by the IR pipeline yet.",
+        );
+    const { plugin, binding } = ssaoPbrPlugin((message) =>
+        refuse(call.node, message),
+    );
+    const id = state.sceneManifest.pbrPluginId(plugin);
+    recordScenePbrSsaoPlugin(state.sceneManifest, id);
+    state.preparedCalls.set(
+        call,
+        preparedCall(preparedKey(name, binding, id), (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            return `bbl::ir::promise_void(${SSAO_CALLS.pbr(engine, at(0).cpp, at(1).cpp, "std::nullopt", binding, id)})`;
+        }),
+    );
+    return undefined;
+}
+
+function reachWaitForGpuIdle({
+    state,
+    call,
+}: ReachedCall): Reached | undefined {
+    if (!state.facts.realm)
+        refuse(call.node, "GPU completion requires a realm-owned engine.");
+    return undefined;
+}
+
+function reachCreateCopyToTextureTask({
+    state,
+    name,
+    call,
+}: ReachedCall): Reached | undefined {
+    const options =
+        argument(call, 0) ??
+        refuse(call.node, "createCopyToTextureTask takes its descriptor.");
+    const descriptor = reachedTaskDescriptor(options, (value, name) =>
+        pinnedEnumArgument(state, value, name),
+    );
+    const decided = decideCopyTask(descriptor);
+    state.sceneManifest.recordCopyTask(decided.name);
+    const source = objectField(options, "sourceTexture");
+    if (source)
+        renderTextureSlot(state, source, "Frame-graph sourceTexture", {
+            sampling: "any",
+        });
+    const targets = namedTargets(state, options, descriptor);
+    state.preparedCalls.set(
+        call,
+        preparedCall(
+            preparedKey(
+                name,
+                decided.computedName ? null : decided.name,
+                decided.hasViewport,
+                decided.owning,
+                [...targets],
+            ),
+            (engine, operands) => {
+                const at = spelledOperand(call, name, operands);
+                return copyToTextureTaskCpp(
+                    engine,
+                    at(2).cpp,
+                    decided.cpp(spelledTaskDescriptor(at(0), targets), engine),
+                );
+            },
+        ),
+    );
+    return { kind: "copy-task" };
+}
+
+/** A task of the kinds its record lowers (`FRAME_GRAPH_TASK_BUILD`). */
+function reachBuildFrameGraphTask({
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const kind = args[1]?.kind;
+    return kind === "render-task" ||
+        kind === "effect-task" ||
+        kind === "copy-task" ||
+        kind === "ssao-task"
+        ? undefined
+        : refuse(call.node, FRAME_GRAPH_TASK_BUILD.refusal);
+}
+
+/**
+ * A render task's depth is a geometry task's own, or a render
+ * target's, its resolve target a render target
+ * (`compileRenderTaskOptions`).
+ */
+function reachCreateRenderTask({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const options = argument(call, 0);
+    const depth = options && objectField(options, "depth");
+    if (depth)
+        renderTextureSlot(state, depth, "Render task depth", {
+            sources: ["geometry-depth", "render-target"],
+        });
+    const resolve = options && objectField(options, "rst");
+    if (resolve) renderTargetSlot(state, resolve, "A render task's rst");
+    const bag = args[0];
+    const target = bag?.kind === "record" ? bag.fields.get("rt") : undefined;
+    return {
+        kind: "render-task",
+        singleSample:
+            target?.kind === "render-target" && target.signature.samples === 1,
+    };
+}
+
+/** A retained render task's (`RENDER_TASK_MESH_REFRESH`). */
+function reachEnableRenderTaskMeshRefresh({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const taskArg = argument(call, 0);
+    if (
+        args[0]?.kind === "render-task" ||
+        (state.facts.realm &&
+            taskArg &&
+            isPinnedType(state.checker.getNonNullableType(taskArg.type), [
+                "RenderTask",
+            ]))
+    )
+        return undefined;
+    return refuse(call.node, RENDER_TASK_MESH_REFRESH.renderTaskRefusal);
+}
+
+/**
+ * A render task's own grab in the pin's raw mode
+ * (`RENDER_TASK_TRANSMISSION`): `linear: false` generation knows.
+ */
+function reachEnableRenderTaskTransmission({
+    state,
+    call,
+    args,
+}: ReachedCall): Reached | undefined {
+    const taskArg = argument(call, 0);
+    const knownTask = args[0]?.kind === "render-task" ? args[0] : undefined;
+    if (
+        !knownTask &&
+        !(
+            state.facts.realm &&
+            taskArg &&
+            isPinnedType(state.checker.getNonNullableType(taskArg.type), [
+                "RenderTask",
+            ])
+        )
+    )
+        return refuse(call.node, RENDER_TASK_TRANSMISSION.renderTaskRefusal);
+    const options = argument(call, 2);
+    const object = options && unview(options);
+    if (object && object.kind !== "object")
+        refuse(
+            object.node,
+            "Render-task transmission's options are an object literal here.",
+        );
+    if (object?.kind === "object")
+        for (const field of object.layout.fields)
+            if (
+                !(
+                    RENDER_TASK_TRANSMISSION.options as readonly string[]
+                ).includes(field.name)
+            )
+                refuse(object.node, RENDER_TASK_TRANSMISSION.optionsRefusal);
+    const linear = options && objectField(options, "linear");
+    if (!linear || generationValue(linear) !== false)
+        refuse(
+            linear?.node ?? call.node,
+            RENDER_TASK_TRANSMISSION.linearRefusal,
+        );
+    if (!knownTask || !knownTask.singleSample)
+        reachFeature(
+            state,
+            RENDER_TASK_TRANSMISSION.multisampledFeature,
+            call.node,
+        );
+    return undefined;
+}
+
+function reachRegisterScene({
+    state,
+    call,
+    args,
+    atRunTime,
+}: ReachedCall): Reached | undefined {
+    // A scene presenting into an additional surface registers
+    // through its default render task.
+    if (args[0]?.kind === "scene" && args[0].surface) {
+        for (const feature of DEFAULT_TASK_SCENE_REGISTRATION.features)
+            reachFeature(state, feature, call.node);
+        state.storeSpellings.set(call, {
+            kind: STORE_SPELLING_KIND.defaultTaskSceneRegistration,
+        });
+    } else state.sceneRegistrations.push(call);
+    if (!atRunTime) state.registered = true;
+    noteRegistered(state, call, args[0]);
+    registerReachedScene(state, call, args[0]);
+    return undefined;
 }
