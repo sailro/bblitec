@@ -14684,7 +14684,8 @@ export const SPRITE_CUSTOM_SHADER_FAMILIES = {
     createBillboardCustomShader: "billboard",
 } as const;
 
-type SpriteCustomShaderFactory = keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
+export type SpriteCustomShaderFactory =
+    keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
 
 /** The refusals of a descriptor's options a factory does not reach. */
 export const spriteCustomShaderRefusals = (

@@ -1202,7 +1202,7 @@ function renderTargetReachRuntime(
 export const UNHANDLED_OPERATION = Symbol("unhandled-operation");
 
 /** A program's call of an engine operation, as the reach meets it. */
-interface ReachedCall {
+export interface ReachedCall {
     readonly state: ReachState;
     /** The operation's name, and its row. */
     readonly name: string;
@@ -1219,14 +1219,9 @@ interface ReachedCall {
  * material, shader, light, shadow, texture, and environment operations.
  */
 export function reachRenderOperation(
-    state: ReachState,
-    name: string,
-    call: IrExpression,
-    args: readonly (Reached | undefined)[],
-    reached: EngineOperation,
-    atRunTime: boolean,
+    site: ReachedCall,
 ): Reached | undefined | typeof UNHANDLED_OPERATION {
-    const site: ReachedCall = { state, name, call, args, reached, atRunTime };
+    const { state, name, call, args, atRunTime } = site;
     switch (name) {
         case "createSurface":
             return {
