@@ -121,22 +121,22 @@ export class MadeObject {
     /** What it holds, by key. */
     readonly contents = new Map<string, Place>();
     /** What reads the keys it holds nothing under so far. */
-    readonly asked = new Map<string, Place[]>();
+    asked: Map<string, Place[]> | undefined;
     /** The keys a store gives it a value under, or a copy of another. */
-    readonly kept = new Set<string>();
+    kept: Set<string> | undefined;
     /** The names a store writes. */
-    readonly written = new Set<string>();
+    written: Set<string> | undefined;
     /** Whether a store may write any name, or code not followed any at any depth. */
     writtenAny = false;
     /** What a function does with what a call gives it: called once for each key of it, with the place of all it is given there. An object with none is no function, and a call of it does nothing. */
     given: ((key: string, value: Place) => void) | undefined;
     visitor: Visitor | undefined;
-    readonly copiedTo = new Set<MadeObject>();
+    copiedTo: Set<MadeObject> | undefined;
     /** The hosts whose objects it copies, at any remove. */
-    readonly draws = new Set<Host>();
-    readonly hides = new Set<Hidden>();
+    draws: Set<Host> | undefined;
+    hides: Set<Hidden> | undefined;
     /** What reads a name it hides no value under so far. */
-    askedHidden: { readonly key: string; readonly to: Place }[] = [];
+    askedHidden: { readonly key: string; readonly to: Place }[] | undefined;
 
     /** `host`: whose object it is, where not the program's. */
     constructor(
@@ -147,9 +147,8 @@ export class MadeObject {
     /** Keeps only what it holds, and what is written of it. */
     settle(): void {
         this.given = this.visitor = undefined;
-        this.askedHidden = [];
-        for (const each of [this.asked, this.kept, this.copiedTo, this.hides])
-            each.clear();
+        this.asked = this.kept = this.copiedTo = this.hides = undefined;
+        this.askedHidden = undefined;
     }
 }
 
@@ -159,7 +158,7 @@ const NO_OBJECTS: ReadonlySet<MadeObject> = new Set();
 export class Place {
     held: Set<MadeObject> | undefined;
     /** The objects it holds still to meet what is asked of it. */
-    arrived: MadeObject[] = [];
+    arrived: MadeObject[] | undefined;
     to: Set<Place> | undefined;
     asked: Asked | undefined;
     /** The place it is one with, each giving the other all it holds. */
@@ -176,24 +175,26 @@ export class Place {
 
     /** Keeps only what it holds. */
     settle(): void {
-        this.to = this.asked = undefined;
-        this.arrived = [];
+        this.to = this.asked = this.arrived = undefined;
     }
 }
 
 /** What is asked of whatever a place holds. */
 class Asked {
     /** What reads each key of it. */
-    readonly reads = new Map<string, Place>();
+    reads: Map<string, Place> | undefined;
     /** What stores in it. */
-    readonly stores: { readonly key: string; readonly value: Place }[] = [];
-    readonly writes = new Set<string>();
+    stores: { readonly key: string; readonly value: Place }[] | undefined;
+    writes: Set<string> | undefined;
     writesAny = false;
-    readonly hides = new Set<Hidden>();
+    hides: Set<Hidden> | undefined;
     /** The copies it is the source of, and those it takes. */
-    readonly copiedTo: MadeObject[] = [];
-    readonly copiedFrom: MadeObject[] = [];
+    copiedTo: MadeObject[] | undefined;
+    copiedFrom: MadeObject[] | undefined;
 }
+/** A set with one more value, made where there is none: most places and objects have nothing of most kinds. */
+const withOne = <T>(all: Set<T> | undefined, value: T): Set<T> =>
+    (all ?? new Set<T>()).add(value);
 const askedOf = (place: Place): Asked => (place.asked ??= new Asked());
 
 /** The place that stands for all a place is one with. */
@@ -265,10 +266,10 @@ export class ValueFlows {
     /** What the objects of a place hold under a key. */
     read(owner: Place, key: string): Place {
         const place = placeOf(owner);
-        const { reads } = askedOf(place);
-        let read = reads.get(key);
+        const asked = askedOf(place);
+        let read = asked.reads?.get(key);
         if (!read) {
-            reads.set(key, (read = this.place()));
+            (asked.reads ??= new Map()).set(key, (read = this.place()));
             for (const object of place.holds) this.give(object, key, read);
         }
         return read;
@@ -278,7 +279,7 @@ export class ValueFlows {
     store(owner: Place, key: string, value: Place | undefined): void {
         if (!value) return;
         const place = placeOf(owner);
-        askedOf(place).stores.push({ key, value });
+        (askedOf(place).stores ??= []).push({ key, value });
         for (const object of place.holds) this.keep(object, key, value);
     }
 
@@ -288,10 +289,10 @@ export class ValueFlows {
         const place = placeOf(owner);
         const asked = askedOf(place);
         if (name === undefined) asked.writesAny = true;
-        else asked.writes.add(name);
+        else asked.writes = withOne(asked.writes, name);
         for (const object of place.holds)
             if (name === undefined) object.writtenAny = true;
-            else object.written.add(name);
+            else object.written = withOne(object.written, name);
     }
 
     /**
@@ -315,7 +316,8 @@ export class ValueFlows {
             this.flow(unnamed, unsaid);
             const hide = (hidden: Hidden): void => {
                 const target = placeOf(to);
-                askedOf(target).hides.add(hidden);
+                const asked = askedOf(target);
+                asked.hides = withOne(asked.hides, hidden);
                 for (const object of target.holds) this.hide(object, hidden);
             };
             hide({
@@ -338,8 +340,8 @@ export class ValueFlows {
         const between = this.object();
         const source = placeOf(from);
         const target = placeOf(to);
-        askedOf(source).copiedTo.push(between);
-        askedOf(target).copiedFrom.push(between);
+        (askedOf(source).copiedTo ??= []).push(between);
+        (askedOf(target).copiedFrom ??= []).push(between);
         for (const object of source.holds) this.link(object, between);
         for (const object of target.holds) this.link(between, object);
     }
@@ -373,9 +375,9 @@ export class ValueFlows {
         if (known) return known;
         const place = this.place();
         contents.set(key, place);
-        for (const reader of object.asked.get(key) ?? [])
+        for (const reader of object.asked?.get(key) ?? [])
             this.flow(place, reader);
-        object.asked.delete(key);
+        object.asked?.delete(key);
         const gathers = GATHERED.get(key);
         if (gathers) {
             for (const [name, held] of contents)
@@ -384,12 +386,13 @@ export class ValueFlows {
             for (const [reader, takes] of GATHERED)
                 if (
                     takes(key) &&
-                    (contents.has(reader) || object.asked.has(reader))
+                    (contents.has(reader) || object.asked?.has(reader))
                 )
                     this.flow(place, this.content(object, reader));
         if (isGiven(key)) object.given?.(key, place);
         if (isDrawn(key))
-            for (const host of object.draws) this.flow(host.gives(key), place);
+            for (const host of object.draws ?? [])
+                this.flow(host.gives(key), place);
         return place;
     }
 
@@ -401,13 +404,13 @@ export class ValueFlows {
 
     /** Gives one object the properties of another. */
     link(from: MadeObject, to: MadeObject): void {
-        if (from === to || from.copiedTo.has(to)) return;
-        from.copiedTo.add(to);
-        for (const key of [...from.kept])
+        if (from === to || from.copiedTo?.has(to)) return;
+        from.copiedTo = withOne(from.copiedTo, to);
+        for (const key of [...(from.kept ?? [])])
             this.keep(to, key, this.content(from, key));
-        for (const hidden of from.hides) this.hide(to, hidden);
+        for (const hidden of from.hides ?? []) this.hide(to, hidden);
         if (from.host) this.draw(to, from.host);
-        for (const host of [...from.draws]) this.draw(to, host);
+        for (const host of [...(from.draws ?? [])]) this.draw(to, host);
     }
 
     /** Everything a place may hold. */
@@ -423,7 +426,7 @@ export class ValueFlows {
     everyContent(object: MadeObject, key: string): ReadonlySet<MadeObject> {
         this.answer();
         const gathers = GATHERED.get(key);
-        const places = [object.host, ...object.draws].map((host) =>
+        const places = [object.host, ...(object.draws ?? [])].map((host) =>
             host?.gives(key),
         );
         for (const each of gathers
@@ -440,11 +443,12 @@ export class ValueFlows {
         const { written, writtenAny } = object;
         return (
             writtenAny ||
-            (name === undefined
-                ? written.size > Number(written.has(NOT_FINITE))
-                : [name, OF_HOST + name, OF_HOST].some((each) =>
-                      written.has(each),
-                  ))
+            (written !== undefined &&
+                (name === undefined
+                    ? written.size > Number(written.has(NOT_FINITE))
+                    : [name, OF_HOST + name, OF_HOST].some((each) =>
+                          written.has(each),
+                      )))
         );
     }
 
@@ -453,7 +457,9 @@ export class ValueFlows {
         this.answer();
         return (
             object.writtenAny ||
-            [...object.written].some((name) => !name.startsWith(OF_HOST))
+            [...(object.written ?? [])].some(
+                (name) => !name.startsWith(OF_HOST),
+            )
         );
     }
 
@@ -462,25 +468,26 @@ export class ValueFlows {
         if (isOfCall(key) && !object.given) return;
         this.flow(object.host?.gives(key), to);
         if (isName(key) || key === NAMES || GATHERED.has(key)) {
-            object.askedHidden.push({ key, to });
-            for (const hidden of object.hides) this.giveHidden(hidden, key, to);
+            (object.askedHidden ??= []).push({ key, to });
+            for (const hidden of object.hides ?? [])
+                this.giveHidden(hidden, key, to);
         }
         if (key === NAMES)
-            for (const host of [object.host, ...object.draws])
+            for (const host of [object.host, ...(object.draws ?? [])])
                 this.flow(host?.gives(EVERY), to);
         for (const each of keysRead(key)) {
             const gathers = GATHERED.get(each);
             if (
                 object.contents.has(each) ||
                 isGiven(each) ||
-                object.draws.size > 0 ||
+                object.draws !== undefined ||
                 (gathers && [...object.contents.keys()].some(gathers))
             )
                 this.flow(this.content(object, each), to);
             else {
-                const readers = object.asked.get(each);
+                const readers = object.asked?.get(each);
                 if (readers) readers.push(to);
-                else object.asked.set(each, [to]);
+                else (object.asked ??= new Map()).set(each, [to]);
             }
         }
     }
@@ -495,20 +502,21 @@ export class ValueFlows {
         const shared = object.host?.takes?.(key);
         if (shared) return this.flow(value, shared);
         this.flow(value, this.content(object, key));
-        if (!isCopied(key) || object.kept.has(key)) return;
-        object.kept.add(key);
+        if (!isCopied(key) || object.kept?.has(key)) return;
+        object.kept = withOne(object.kept, key);
         object.visitor?.keep(key, this.content(object, key));
         this.keeping.push({ object, key });
     }
 
     /** Has an object, and every copy of it, hold what a type hides. */
     private hide(object: MadeObject, hidden: Hidden): void {
-        if (object.hides.has(hidden)) return;
-        object.hides.add(hidden);
+        if (object.hides?.has(hidden)) return;
+        object.hides = withOne(object.hides, hidden);
         object.visitor?.hide(hidden);
-        for (const { key, to } of [...object.askedHidden])
+        for (const { key, to } of [...(object.askedHidden ?? [])])
             this.giveHidden(hidden, key, to);
-        for (const copy of [...object.copiedTo]) this.hide(copy, hidden);
+        for (const copy of [...(object.copiedTo ?? [])])
+            this.hide(copy, hidden);
     }
 
     private giveHidden({ known, gives }: Hidden, key: string, to: Place): void {
@@ -518,13 +526,16 @@ export class ValueFlows {
     /** Has an object hold, under each key asked of it, what a host gives there. */
     private draw(object: MadeObject, host: Host): void {
         // What shares its contents holds already all its host gives.
-        if (object.host?.takes || object.draws.has(host)) return;
-        object.draws.add(host);
+        if (object.host?.takes || object.draws?.has(host)) return;
+        object.draws = withOne(object.draws, host);
         object.visitor?.draw(host);
-        for (const key of [...object.contents.keys(), ...object.asked.keys()])
+        for (const key of [
+            ...object.contents.keys(),
+            ...(object.asked?.keys() ?? []),
+        ])
             if (isDrawn(key))
                 this.flow(host.gives(key), this.content(object, key));
-        for (const copy of [...object.copiedTo]) this.draw(copy, host);
+        for (const copy of [...(object.copiedTo ?? [])]) this.draw(copy, host);
     }
 
     private arrive(place: Place, object: MadeObject): void {
@@ -535,7 +546,11 @@ export class ValueFlows {
             this.filled.push(place);
         }
         this.arrivals++;
-        if (place.arrived.push(object) === 1) this.waiting.push(place);
+        if (place.arrived) place.arrived.push(object);
+        else {
+            place.arrived = [object];
+            this.waiting.push(place);
+        }
     }
 
     /** Finds the flows, and lets go of all that only finding them takes: a program is analyzed long after with what is left. */
@@ -561,7 +576,7 @@ export class ValueFlows {
     private solve(): void {
         while (this.waiting.length > 0 || this.keeping.length > 0) {
             for (let kept = this.keeping.pop(); kept; kept = this.keeping.pop())
-                for (const copy of kept.object.copiedTo)
+                for (const copy of kept.object.copiedTo ?? [])
                     this.keep(
                         copy,
                         kept.key,
@@ -577,8 +592,8 @@ export class ValueFlows {
             for (const waiting of places) {
                 const place = placeOf(waiting);
                 const { arrived } = place;
-                if (arrived.length === 0) continue;
-                place.arrived = [];
+                if (!arrived) continue;
+                place.arrived = undefined;
                 for (const to of place.to ?? []) {
                     const target = placeOf(to);
                     if (target !== place)
@@ -594,17 +609,18 @@ export class ValueFlows {
     private meet(asked: Asked, objects: readonly MadeObject[]): void {
         for (const object of objects) {
             if (asked.writesAny) object.writtenAny = true;
-            for (const name of asked.writes) object.written.add(name);
-            for (const hidden of asked.hides) this.hide(object, hidden);
+            for (const name of asked.writes ?? [])
+                object.written = withOne(object.written, name);
+            for (const hidden of asked.hides ?? []) this.hide(object, hidden);
         }
         // What an object gives here may ask more of the place itself, of every object it then holds.
-        for (const [key, read] of [...asked.reads])
+        for (const [key, read] of [...(asked.reads ?? [])])
             for (const object of objects) this.give(object, key, read);
-        for (const { key, value } of [...asked.stores])
+        for (const { key, value } of [...(asked.stores ?? [])])
             for (const object of objects) this.keep(object, key, value);
-        for (const copy of [...asked.copiedTo])
+        for (const copy of [...(asked.copiedTo ?? [])])
             for (const object of objects) this.link(object, copy);
-        for (const from of [...asked.copiedFrom])
+        for (const from of [...(asked.copiedFrom ?? [])])
             for (const object of objects) this.link(from, object);
     }
 
@@ -678,26 +694,27 @@ export class ValueFlows {
         const { held, to, asked, arrived } = place;
         // What was asked of each is still to be asked of what the other alone held.
         const met = new Set(held);
-        for (const object of arrived) met.delete(object);
+        for (const object of arrived ?? []) met.delete(object);
         const unmet = [...one.holds].filter((object) => !met.has(object));
         place.is = one;
-        place.held = place.to = place.asked = undefined;
-        place.arrived = [];
+        place.held = place.to = place.asked = place.arrived = undefined;
         for (const object of held ?? []) this.arrive(one, object);
         for (const each of to ?? []) this.flow(one, each);
         if (!asked) return;
         const all = askedOf(one);
         if (asked.writesAny) all.writesAny = true;
-        for (const name of asked.writes) all.writes.add(name);
-        for (const hidden of asked.hides) all.hides.add(hidden);
-        all.stores.push(...asked.stores);
-        all.copiedTo.push(...asked.copiedTo);
-        all.copiedFrom.push(...asked.copiedFrom);
+        for (const name of asked.writes ?? [])
+            all.writes = withOne(all.writes, name);
+        for (const hidden of asked.hides ?? [])
+            all.hides = withOne(all.hides, hidden);
+        if (asked.stores) (all.stores ??= []).push(...asked.stores);
+        if (asked.copiedTo) (all.copiedTo ??= []).push(...asked.copiedTo);
+        if (asked.copiedFrom) (all.copiedFrom ??= []).push(...asked.copiedFrom);
         const twice: [Place, Place][] = [];
-        for (const [key, read] of asked.reads) {
-            const same = all.reads.get(key);
+        for (const [key, read] of asked.reads ?? []) {
+            const same = all.reads?.get(key);
             if (same) twice.push([read, same]);
-            else all.reads.set(key, read);
+            else (all.reads ??= new Map()).set(key, read);
         }
         this.meet(asked, unmet);
         for (const [read, same] of twice)
