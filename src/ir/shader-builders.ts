@@ -41,6 +41,7 @@ import {
     foldUnary,
     isGenerationScalar,
     knownMethodCall,
+    takesRight,
 } from "./fold.js";
 import { frozenArgument } from "./model.js";
 import {
@@ -907,15 +908,9 @@ export function closedGenerationValue(
             }
             return UNKNOWN_AT_GENERATION;
         }
-        if (read.operator === "??")
-            return left !== null && left !== undefined
-                ? left
-                : closedGenerationValue(read.right, checker);
-        if (read.operator === "||")
-            return left ? left : closedGenerationValue(read.right, checker);
-        if (read.operator === "&&")
-            return left ? closedGenerationValue(read.right, checker) : left;
-        return UNKNOWN_AT_GENERATION;
+        return takesRight(read.operator, left)
+            ? closedGenerationValue(read.right, checker)
+            : left;
     }
     if (read.kind === "conditional") {
         const test = closedEvalTest(read.test, checker);

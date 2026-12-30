@@ -113,6 +113,7 @@ import {
     generationTruthy,
     isGenerationScalar,
     knownMethodCall,
+    takesRight,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./fold.js";
@@ -3292,13 +3293,9 @@ export function generationValue(
                     isPathPartialRecord(expression.left)
                     ? generationValue(expression.right)
                     : left;
-            const takesRight =
-                expression.operator === "||"
-                    ? !left
-                    : expression.operator === "&&"
-                      ? Boolean(left)
-                      : left === null || left === undefined;
-            return takesRight ? generationValue(expression.right) : left;
+            return takesRight(expression.operator, left)
+                ? generationValue(expression.right)
+                : left;
         }
         case "call":
             return generationCall(expression);

@@ -29,7 +29,7 @@ import {
     nullability,
     recordObjectType,
 } from "../compiler/type-facts.js";
-import { isGenerationScalar, madeAs, madeBy } from "./fold.js";
+import { isGenerationScalar, madeAs, madeBy, takesRight } from "./fold.js";
 import {
     directCalls,
     engineCallName,
@@ -4198,57 +4198,18 @@ function partialGenerationValue(
                 return declaredPart(at.local, resolved, checker);
         }
     }
-    if (at.kind === "logical" && at.operator === "??") {
-        const left = partialGenerationValue(
-            at.left,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return left === null || left === undefined
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
+    if (at.kind === "logical" && at.operator !== "||") {
+        const defaults = at.operator === "??";
+        const side = (value: IrExpression, type: ts.Type | undefined) =>
+            partialGenerationValue(value, type, checker, depth + 1, seen);
+        const left = side(at.left, defaults ? targetType : undefined);
+        if (left !== UNKNOWN_AT_GENERATION)
+            return takesRight(at.operator, left)
+                ? side(at.right, targetType)
                 : left;
-        }
-        const right = partialGenerationValue(
-            at.right,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (
-            right !== UNKNOWN_AT_GENERATION &&
-            (typeof right === "number" || typeof right === "string")
-        )
+        const right = defaults ? side(at.right, targetType) : left;
+        if (typeof right === "number" || typeof right === "string")
             return markPresentScalar();
-    }
-    if (at.kind === "logical" && at.operator === "&&") {
-        const left = partialGenerationValue(
-            at.left,
-            undefined,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return isPartialRecord(left) || Boolean(left)
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
-                : left;
-        }
     }
     if (at.kind === "conditional") {
         const taken = settledTest(at.test, false);

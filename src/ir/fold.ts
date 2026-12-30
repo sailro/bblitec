@@ -87,6 +87,16 @@ export function isGenerationScalar(
     );
 }
 
+/** Whether a logical operator gives its right operand after a left one generation knows. */
+export function takesRight(
+    operator: "&&" | "||" | "??",
+    left: GenerationValue,
+): boolean {
+    return operator === "??"
+        ? left === null || left === undefined
+        : Boolean(left) === (operator === "&&");
+}
+
 /** A unary operator over a value generation knows. */
 export function foldUnary(
     operator: (IrExpression & { kind: "unary" })["operator"],
