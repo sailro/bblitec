@@ -130,6 +130,7 @@ import type {
 } from "./model.js";
 import type { SceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
+import { type BuiltMaterials, newBuiltMaterials } from "./built-materials.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
 import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
@@ -480,7 +481,7 @@ export interface CountedLoop {
 export type FogMaskKey = Reached | IrLocal | IrExpression;
 
 /** What the reach knows a scene by. */
-type SceneTopology = NonNullable<ObjectFacts["sceneTopologyState"]>;
+export type SceneTopology = NonNullable<ObjectFacts["sceneTopologyState"]>;
 
 /** A call or a store that changes what a scene composes with. */
 interface SceneChange {
@@ -1930,6 +1931,8 @@ export class ReachState {
     readonly unstoredAreaLightImages: Set<IrExpression>;
     /** The material run order last stored on each scene mesh. */
     readonly meshMaterials: Map<number, Reached>;
+    /** What scenes composed, and what may change it (`settleComposedOptions`). */
+    readonly built: BuiltMaterials;
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
     readonly unorderedMeshMaterials: Set<number>;
     /** The scene meshes whose material run order read. */
@@ -2357,6 +2360,7 @@ export class ReachState {
         this.includeStores = [];
         this.unstoredAreaLightImages = new Set<IrExpression>();
         this.meshMaterials = new Map<number, Reached>();
+        this.built = newBuiltMaterials();
         this.unorderedMeshMaterials = new Set<number>();
         this.readMeshMaterials = new Set<number>();
         this.reparentedRoots = new Map<
@@ -2607,7 +2611,7 @@ export function noteEnvironment(
 }
 
 /** Whether the run always comes where the walk is, whatever it knows then. */
-function onEveryPath(state: ReachState): boolean {
+export function onEveryPath(state: ReachState): boolean {
     return state.unorderedDepth === 0 && state.severalPaths === 0;
 }
 

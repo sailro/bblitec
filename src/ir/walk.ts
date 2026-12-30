@@ -711,6 +711,16 @@ export function containsReturn(statement: IrStatement): boolean {
     );
 }
 
+/** Whether a statement holds a `throw`; a closure's is its own. */
+export function containsThrow(statement: IrStatement): boolean {
+    return (
+        statement.kind === "throw" ||
+        nestedBlocks(statement).some((block) =>
+            block.statements.some(containsThrow),
+        )
+    );
+}
+
 /** Whether a statement leaves the function on every path, by a return or a throw. */
 export function leavesFunction(statement: IrStatement): boolean {
     switch (statement.kind) {

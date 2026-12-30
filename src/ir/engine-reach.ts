@@ -12,6 +12,7 @@ import {
     RENDER_TARGET_READS,
     RENDER_TARGET_STATE_FEATURE,
 } from "../compiler/properties.js";
+import { settleComposedOptions } from "./built-materials.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
@@ -828,7 +829,10 @@ function reachOnce(
                     );
             });
     // A trial `engineReach` runs again leaves the program as it found it.
-    if (state.mixed.length === 0) eraseGenerated(state);
+    if (state.mixed.length === 0) {
+        settleComposedOptions(state);
+        eraseGenerated(state);
+    }
     settleLateChanges(state);
     recordEnvironmentlessScenes(state);
     recordToneMappingCurves(state);

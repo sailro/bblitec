@@ -1499,22 +1499,17 @@ main().catch(console.error);
         "material:bent-normal",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    for (const [after, detail] of [
-        [
-            "setStandardLightmapTexture(material, null);",
-            "Standard lightmap texture binding requires setup before scene registration.",
-        ],
-        [
-            "enableBentNormals();",
-            "enableBentNormals is lowered as an unconditional call before scene registration: a material built before it composes without the bent-normal arm.",
-        ],
-    ] as const)
-        assert.throws(
-            () => compileIrSource(source(after), { fileName: "lightmap.ts" }),
-            (error: unknown) =>
-                error instanceof CompileError && error.detail === detail,
-            after,
-        );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("setStandardLightmapTexture(material, null);"),
+                { fileName: "lightmap.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Standard lightmap texture binding requires setup before scene registration.",
+    );
 });
 
 test("binds an engine call's code-running parts in source order beside the tuples it reads lane by lane", () => {

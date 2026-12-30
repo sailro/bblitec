@@ -201,6 +201,7 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "../post-process-effects.js";
+import { noteComposedOption } from "./built-materials.js";
 import { callSiteArgument } from "./case-split.js";
 import { hasEffects } from "./effects.js";
 import { storedTextureOperandCpp } from "./emit-engine-args.js";
@@ -4192,6 +4193,7 @@ export function localCubemapCall(
 ): Reached | undefined {
     if (atRunTime || state.registered || state.started)
         return refuse(call.node, LOCAL_CUBEMAP.order);
+    noteComposedOption(state, args[0], call, LOCAL_CUBEMAP.order);
     const failAt =
         (node: ts.Node) =>
         (message: string): never =>
