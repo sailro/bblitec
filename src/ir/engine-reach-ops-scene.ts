@@ -198,9 +198,11 @@ import {
     optionalFlowMapCamera,
     reparentRoot,
     sceneNodeKinds,
+    storeSceneCamera,
     subtreeVisible,
     mayBeOwnContainer,
 } from "./engine-reach-members.js";
+import { engineHandleKind } from "./storage.js";
 import {
     reachRenderOperation,
     UNHANDLED_OPERATION,
@@ -3923,6 +3925,16 @@ export function operation(
             const typed = (kind: HandleKind): boolean =>
                 kinds.length > 0 && kinds.every((each) => each === kind);
             recordSceneAddition(state, call, resource, kinds);
+            if (resource?.kind === "camera" || typed("camera")) {
+                storeSceneCamera(
+                    state,
+                    scene,
+                    resource,
+                    atRunTime || resource === undefined,
+                    call.node,
+                );
+                return undefined;
+            }
             const assetTyped = typed("asset");
             if (assetTyped) {
                 const sceneExpr = argument(call, 0);
@@ -4014,21 +4026,35 @@ export function operation(
                     state.sceneManifest.addDynamicSceneLight();
                 return undefined;
             }
-            const kinds =
-                resource === undefined && removed
-                    ? unionMembers(
-                          state.checker.getNonNullableType(removed.type),
-                      ).map(pinnedHandleKind)
-                    : [];
+            const type =
+                removed && state.checker.getNonNullableType(removed.type);
+            const kinds = type ? unionMembers(type).map(pinnedHandleKind) : [];
             if (kinds.length > 0 && kinds.every((kind) => kind === "mesh"))
                 return undefined;
-            // A node handle only the run knows, or a mesh (its type's
-            // union of them).
+            // An entity its type does not name is told apart by the run,
+            // which may find any (`bbl::ir::SceneEntity`).
+            if (type && engineHandleKind(type) === undefined)
+                reachFeature(state, SCENE_REMOVAL.nodeFeature, call.node);
+            const only = kinds.length === 1 ? kinds[0] : undefined;
+            if (resource?.kind === "camera" || only === "camera") {
+                storeSceneCamera(
+                    state,
+                    scene,
+                    undefined,
+                    atRunTime || resource === undefined,
+                    call.node,
+                );
+                return undefined;
+            }
+            // An entity only the run knows, of the kinds its type names; a
+            // light's slot in the scene's topology is run order's.
             if (
+                resource === undefined &&
                 kinds.length > 0 &&
                 kinds.every(
                     (kind) =>
                         kind === "mesh" ||
+                        kind === "camera" ||
                         (kind !== undefined &&
                             (
                                 SCENE_REMOVAL.nodeKinds as readonly string[]
@@ -4036,6 +4062,8 @@ export function operation(
                 )
             ) {
                 reachFeature(state, SCENE_REMOVAL.nodeFeature, call.node);
+                if (kinds.includes("camera"))
+                    storeSceneCamera(state, scene, undefined, true, call.node);
                 return undefined;
             }
             if (resource?.kind === "light") {
@@ -4059,7 +4087,7 @@ export function operation(
             )
                 return refuse(
                     call.node,
-                    "removeFromScene takes a mesh, a light or an imported root the engine reach knows here.",
+                    "removeFromScene takes a mesh, a light, a camera, a node or a container here: another entity, a shadow generator alone or one the engine reach does not know, is not reached yet.",
                 );
             return undefined;
         }

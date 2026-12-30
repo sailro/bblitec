@@ -1479,6 +1479,27 @@ export function unorderedCameraWrite(state: ReachState, node: ts.Node): void {
         );
 }
 
+/**
+ * Records a scene's camera stored as `camera`, none where it takes it away:
+ * the run's where it stores it out of run order (`atRunTime`), on any scene
+ * the program made where the reach knows none.
+ */
+export function storeSceneCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+    camera: Reached | undefined,
+    atRunTime: boolean,
+    node: ts.Node,
+): void {
+    if (atRunTime) unorderedCameraWrite(state, node);
+    const known = scene?.kind === "scene" ? scene : undefined;
+    if (known && camera && !atRunTime) {
+        known.camera = camera;
+        return;
+    }
+    for (const each of known ? [known] : state.scenes) delete each.camera;
+}
+
 /** Whether a store replaces `Math.random` in a program of native sets. */
 export function nativeRandomStore(
     state: ReachState,
@@ -1851,11 +1872,7 @@ export function recordedStore(
         (reachedOwner?.kind === "scene" ||
             (!reachedOwner && engineHandleKind(object) === "scene"))
     ) {
-        unorderedCameraWrite(state, stored.node);
-        for (const scene of reachedOwner?.kind === "scene"
-            ? [reachedOwner]
-            : state.scenes)
-            delete scene.camera;
+        storeSceneCamera(state, reachedOwner, undefined, true, stored.node);
         return;
     }
     const owner =

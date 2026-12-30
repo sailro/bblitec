@@ -64,6 +64,10 @@ namespace bbl::pal {
 class WorkerRealm;
 } // namespace bbl::pal
 
+namespace bbl {
+struct AssetHandle;
+} // namespace bbl
+
 namespace bbl::ir {
 
 using js::Array;
@@ -314,7 +318,8 @@ private:
                 return std::hash<T>{}(handle);
             // An object hashes the identity its equality compares, not its bytes, which may have
             // padding, nor its type, one bucket for them all.
-            else if constexpr (js::is_ref_v<T> || requires { handle.identity(); })
+            else if constexpr (js::is_ref_v<T> || js::detail::is_variant_v<T> ||
+                               requires { handle.identity(); })
                 return js::ValueHash<T>{}(handle);
             else if constexpr (std::has_unique_object_representations_v<T>)
                 return std::hash<std::string_view>{}(std::string_view(
@@ -3085,15 +3090,26 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
  * undefined, or null as the handle says (`null_when_absent`).
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle);
+template <typename T> [[nodiscard]] bool truthy_engine(const T& handle);
 
 namespace detail {
-/** The handle a union holds, boxed: each alternative tested in turn. */
+/**
+ * The handle a union holds, boxed: each alternative tested in turn. A scene
+ * node that is an asset is its root, which is not the container a bare
+ * `AssetHandle` boxes: it is boxed as the node it is.
+ */
 template <typename... Handles>
 [[nodiscard]] Value box_engine_union(const std::variant<Handles...>& handle) {
     Value boxed;
-    static_cast<void>(((std::holds_alternative<Handles>(handle) &&
-                        (boxed = box_engine(*std::get_if<Handles>(&handle)), true)) ||
-                       ...));
+    const auto box = [&]<typename Handle>(const Handle& held) {
+        if constexpr (std::is_same_v<Handle, AssetHandle>)
+            boxed = truthy_engine(held) ? Value(EngineObject(handle)) : Value();
+        else
+            boxed = box_engine(held);
+        return true;
+    };
+    static_cast<void>(
+        ((std::holds_alternative<Handles>(handle) && box(*std::get_if<Handles>(&handle))) || ...));
     return boxed;
 }
 } // namespace detail

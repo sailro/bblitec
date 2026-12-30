@@ -12093,11 +12093,40 @@ void enable_render_task_mesh_refresh(Engine& engine, TaskHandle task);
 void add_to_scene(Scene& scene, MeshHandle mesh);
 void add_to_scene(Scene& scene, TransformNodeHandle node);
 void add_to_scene(Scene& scene, LightHandle light);
+void add_to_scene(Scene& scene, CameraHandle camera);
 void add_to_scene(Scene& scene, AssetHandle asset);
 void add_to_scene(Scene& scene, const SceneNodeHandle& node);
 void add_asset_entities(Scene& scene, AssetHandle asset);
 /** What adding a container does with its record, once `add_entities` added its entities. */
 void attach_container(Scene& scene, AssetRecord& record, const std::function<void()>& add_entities);
+/** What removing a container does with its record, once `remove_entities` removed its entities. */
+void detach_container(Scene& scene, AssetRecord& record,
+                      const std::function<void()>& remove_entities);
+/**
+ * A loaded container's `entities`: its synthetic root, or the nodes and
+ * meshes with no parent of a loader that makes none, then each light the
+ * loader appended, in node order (load-gltf.ts, gltf-feature-lights-punctual.ts).
+ */
+[[nodiscard]] inline std::vector<SceneNodeHandle> loaded_entities(const Engine& engine,
+                                                                  AssetHandle asset) {
+    const AssetRecord& record = engine.assets.at(asset.value);
+    std::vector<SceneNodeHandle> entities;
+    if (record.has_synthetic_root) {
+        entities.emplace_back(asset);
+    } else {
+        for (const TransformNodeHandle& node : record.nodes)
+            if (node.value < engine.transform_nodes.size() &&
+                engine.transform_nodes[node.value].parent.value == invalid_handle)
+                entities.emplace_back(node);
+        for (const MeshHandle mesh : record.meshes)
+            if (mesh.value < engine.meshes.size() &&
+                engine.meshes[mesh.value].parent.value == invalid_handle &&
+                engine.meshes[mesh.value].transform_parent.value == invalid_handle)
+                entities.emplace_back(mesh);
+    }
+    entities.insert(entities.end(), record.lights.begin(), record.lights.end());
+    return entities;
+}
 AssetHandle clone_asset_root(Engine& engine, AssetHandle asset);
 MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh);
 SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node);
@@ -12181,8 +12210,11 @@ void set_scene_node_rotation_quaternion_component(Engine& engine, const SceneNod
                                                   std::size_t component, float value);
 void remove_from_scene(Scene& scene, MeshHandle mesh);
 void remove_from_scene(Scene& scene, LightHandle light);
+void remove_from_scene(Scene& scene, CameraHandle camera);
 void dispose_mesh_gpu(Engine& engine, MeshHandle mesh);
 void remove_from_scene(Scene& scene, const SceneNodeHandle& node);
+/** A loaded container's removal; its root's alone is a `SceneNodeHandle`'s. */
+void remove_from_scene(Scene& scene, AssetHandle asset);
 void on_before_render(Scene& scene, js::Callback<void(double)> callback);
 void run_scene_before_render(Scene& scene, double delta_ms);
 inline void render_frame_step(Engine& engine, double delta_ms) {

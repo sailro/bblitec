@@ -6,6 +6,7 @@ import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
+import { lowerAssetSceneDetachment } from "../src/lowering/asset-scene-attachment.js";
 import { lowerSceneNodeRemoval } from "../src/lowering/scene-node-removal.js";
 import { sceneNodeTraversalSource } from "../src/lowering/scene-node-transforms.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
@@ -599,6 +600,10 @@ test(
     },
 );
 
+/** The renderer plan of a program whose meshes a run-time profile makes. */
+const MESH_PROFILES =
+    "#pragma once\nnamespace bbl::upstream { inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {} }\n";
+
 test(
     "the compact grid executes all 4096 ordered native constructions and live coordinates",
     { skip: !tools },
@@ -626,8 +631,7 @@ test(
     `,
                 {
                     files: {
-                        "bblite/upstream/renderer_plan.hpp":
-                            "namespace bbl::upstream { inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {} }",
+                        "bblite/upstream/renderer_plan.hpp": MESH_PROFILES,
                         "mesh-material-setter.hpp": `namespace bbl { ${lowerMeshMaterialSetter(new LoweringContext())} }`,
                     },
                 },
@@ -728,10 +732,12 @@ function runContainers(program: string): string {
         parenting: false,
     });
     const removal = lowerSceneNodeRemoval(context);
+    const detachment = lowerAssetSceneDetachment(context);
     return runProgram("program-container-check", program, {
         flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"],
         files: {
             "bblite/upstream/camera_math.hpp": "#pragma once\n",
+            "bblite/upstream/renderer_plan.hpp": MESH_PROFILES,
             "scene_container.hpp": `namespace bbl {
 ${[
     "void require_scene_engine(",
@@ -739,14 +745,20 @@ ${[
     "void attach_container(",
     "void add_container_entities(",
     "void add_to_scene(Scene& scene, AssetHandle asset)",
+    "void add_to_scene(Scene& scene, CameraHandle camera)",
+    "void remove_from_scene(Scene& scene, CameraHandle camera)",
     "void run_scene_before_render(",
     "void on_before_render(",
 ]
     .map((signature) => cppFunction(core, signature))
     .join("\n")}
 ${cppFunction(nodes, "js::Array<MeshHandle> container_meshes(")}
-void remove_scene_graph_node(Scene&, const SceneNodeHandle&) {}
+void remove_scene_graph_node(Scene& scene, const SceneNodeHandle& node) {
+    for (const MeshHandle mesh : scene.engine->assets.at(std::get<AssetHandle>(node).value).meshes)
+        remove_from_scene(scene, mesh);
+}
 ${cppFunction(removal, "void remove_from_scene(Scene& scene, const SceneNodeHandle& node)")}
+${["void detach_container(", "void remove_from_scene(Scene& scene, AssetHandle asset)"].map((signature) => cppFunction(detachment, signature)).join("\n")}
 }
 `,
         },
@@ -839,7 +851,7 @@ const HELD_CONTAINERS = `
         const held = make(createBox(engine, 2));
         addToScene(scene, held);
         many(scene, box);
-        check("entities", animated.entities.length + 2 * entities(loaded), 2);
+        check("entities", animated.entities.length + 2 * entities(loaded), 4);
         check("groups", 2 * groupsOf(animated) + groupsOf(loaded), 3);
         let frame = 0;
         // What nothing keeps is collected after each frame.
@@ -862,6 +874,68 @@ const HELD_CONTAINERS = `
     }
     void main();
 `;
+
+const LOADED_CONTAINERS = `
+    import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, loadGltf,
+        onBeforeRender, removeFromScene, startEngine,
+        type AssetContainer, type Mesh, type SceneContext } from "@babylonjs/lite";
+    const url = "https://playground.babylonjs.com/scenes/BoomBox.glb";
+    function check(what: string, scene: SceneContext, attached: boolean): void {
+        if (scene.meshes.length !== (attached ? 1 : 0)) throw new Error(what + ": " + scene.meshes.length + " meshes");
+        if (scene.animationGroups.length !== (attached ? 1 : 0)) throw new Error(what + ": " + scene.animationGroups.length + " groups");
+        if (!scene.camera === attached) throw new Error(what + ": camera");
+    }
+    async function main() {
+        const engine = await createEngine({} as HTMLCanvasElement);
+        const other = createSceneContext(engine);
+        const scene = createSceneContext(engine);
+        const direct = await loadGltf(engine, url);
+        const second = await loadGltf(engine, url);
+        const chosen: AssetContainer | Mesh = Math.random() < 2 ? second : createBox(engine, 1);
+        const untyped: any = await loadGltf(engine, url);
+        addToScene(other, untyped);
+        check("an untyped one added", other, true);
+        removeFromScene(other, untyped);
+        check("an untyped one removed", other, false);
+        addToScene(other, chosen);
+        check("one of a union added", other, true);
+        const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        addToScene(scene, camera);
+        if (scene.camera !== camera) throw new Error("camera added");
+        removeFromScene(scene, camera);
+        check("camera removed", scene, false);
+        addToScene(scene, direct);
+        check("added", scene, true);
+        let frame = 0;
+        onBeforeRender(scene, () => {
+            frame++;
+            if (frame === 1) check("ticked", scene, true);
+            if (frame === 2) { removeFromScene(scene, direct); check("removed", scene, false); removeFromScene(scene, direct); }
+            if (frame === 3) { removeFromScene(other, chosen); check("one of a union removed", other, false); }
+        });
+        await startEngine(engine);
+    }
+    void main();
+`;
+
+test(
+    "removing a loaded container detaches what adding it attached",
+    { skip: !tools },
+    () => {
+        const run = runContainers(LOADED_CONTAINERS);
+        // The program's hook runs before the containers', which the dispatch reads as it goes.
+        assert.deepEqual(
+            [...run.matchAll(/ticks (\d+)/g)].map(([, ticks]) => Number(ticks)),
+            [1, 0, 0, 0, 0],
+        );
+        // Removing it again undoes nothing more: its feature's wiring is undone once.
+        assert.equal(
+            run.match(/[+-]light|cleanup/g)?.join(" "),
+            "+light -light cleanup +light +light -light cleanup -light -light cleanup",
+        );
+        assert.match(run, /disposables 0/);
+    },
+);
 
 test(
     "the engine keeps no container the program makes",

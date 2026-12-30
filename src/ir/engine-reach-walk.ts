@@ -3370,7 +3370,17 @@ function outOfOrderReach(
             (addedNode ||
                 (entity?.kind === "asset-entity" && soleRoot(entity.asset)) ||
                 wholeContainers(added) ||
-                (state.facts.realm && addedKinds.includes("asset"))))
+                (state.facts.realm && addedKinds.includes("asset")))) ||
+        // What removing a container, a camera or a node undoes is the run's:
+        // a loaded one's lights are dynamic wherever one is loaded.
+        (name === "removeFromScene" &&
+            addedKinds.length > 0 &&
+            addedKinds.every(
+                (kind) =>
+                    kind === "asset" ||
+                    kind === "camera" ||
+                    isSceneNodeHandle(kind),
+            ))
     )
         return "whole";
     // A scene, a camera, a light, a shadow generator or a utility layer

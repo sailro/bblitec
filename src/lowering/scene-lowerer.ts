@@ -21,13 +21,19 @@ import {
     type PinnedBinding,
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
-import { lowerAssetSceneAttachment } from "./asset-scene-attachment.js";
+import {
+    lowerAssetSceneAttachment,
+    lowerAssetSceneDetachment,
+} from "./asset-scene-attachment.js";
 import { lowerMeshMaterialSetter } from "./mesh-material-setter.js";
 import { lowerMeshGpuDisposal } from "./mesh-gpu-disposal.js";
 import { lowerPbrMaterialGroups } from "./pbr-material-groups.js";
 import { recordAt } from "../compiler/record-access.js";
 import { lowerMeshGeometryAccess } from "./mesh-geometry-access.js";
-import { lowerSceneNodeRemoval } from "./scene-node-removal.js";
+import {
+    lowerCameraMembership,
+    lowerSceneNodeRemoval,
+} from "./scene-node-removal.js";
 import { lowerSceneDisposalCallbacks } from "./scene-disposal.js";
 import { shaderUniformPublication } from "./shader-uniforms.js";
 import {
@@ -921,7 +927,7 @@ ${this.sceneCreationSource(callbackDelta, value, clear, options)}${options.pbrSc
 ${options.sceneTransmission ? this.rejectSharedTransmissionRetarget() : ""}    scene.transmission_enabled = true;
 }
 ${fogSource}${clipPlaneSource}${meshDirtySource}${visibilitySource}${transformNodeSource}${mirroredSource}${parentingSource}${geometryAccessSource}
-${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) : ""}
+${options.sceneNodeTransforms ? sceneNodeTransformsSource(options.transformNodes === true) + sceneNodeTraversalSource(this.context, { transformNodes: options.transformNodes === true, parenting: options.parenting === true }) + lowerSceneNodeRemoval(this.context) + lowerAssetSceneDetachment(this.context) : ""}
 } // namespace bbl
 `,
         };
@@ -2016,6 +2022,7 @@ void add_to_scene(Scene& scene, LightHandle light) {
     ++scene.render_topology_version;
 }
 
+${lowerCameraMembership(this.context)}
 namespace {
 
 `;
