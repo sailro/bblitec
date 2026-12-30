@@ -95,6 +95,11 @@ export interface LiteralAliases {
     /** Whether a store may change a property or an element of the object `local` holds itself. */
     changesOwn(local: IrLocal): boolean;
     /**
+     * Whether a store other than the engine's to an element of what one of
+     * its own objects holds may: the native ones hold a copy, which theirs write.
+     */
+    changesApart(local: IrLocal): boolean;
+    /**
      * Whether a store may change the object `local` holds or a plain one it
      * holds, at any depth: `"not finite"` where it only replaces their
      * numbers not finite.
@@ -1360,9 +1365,39 @@ export function literalAliases(
         block(fn.body);
     }
 
-    type Objects = ReadonlySet<MadeObject>;
+    return answers(flows, {
+        locals,
+        literals,
+        frozen: model.frozen,
+        hosted: [objects, others],
+        isScalar,
+        isPartial,
+    });
+}
+
+type Objects = ReadonlySet<MadeObject>;
+
+/** What the flows found of a program answer; apart from the walk that finds them, which nothing then keeps. */
+function answers(
+    flows: ValueFlows,
+    {
+        locals,
+        literals,
+        frozen,
+        hosted,
+        isScalar,
+        isPartial,
+    }: PartialValues & {
+        readonly locals: ReadonlyMap<IrLocal, Place | undefined>;
+        /** The objects each literal of the source makes. */
+        readonly literals: ReadonlyMap<ts.Node, readonly MadeObject[]>;
+        readonly frozen: Objects;
+        /** The objects of the engine and the platform, which finding the flows adds to. */
+        readonly hosted: readonly Objects[];
+    },
+): LiteralAliases {
     const isWritten = (object: MadeObject, name?: string): boolean =>
-        !model.frozen.has(object) && flows.isWritten(object, name);
+        !frozen.has(object) && flows.isWritten(object, name);
     const ownWritten = (held: Objects): boolean =>
         [...held].some((object) => isWritten(object));
     const writes = (held: Objects, name: string): boolean =>
@@ -1433,10 +1468,20 @@ export function literalAliases(
                 held.size === 0 || ownWritten(held) || writes(held, NOT_FINITE)
             );
         },
+        changesApart: (of) => {
+            const held = objectsOf(of);
+            return (
+                held.size === 0 ||
+                [...held].some(
+                    (object) =>
+                        !frozen.has(object) && flows.isWrittenApart(object),
+                )
+            );
+        },
         changesAny: (of) => {
             const held = objectsOf(of);
             if (held.size === 0) return !holdsNoLiteral(of.type);
-            const visited = new Set<MadeObject>([...objects, ...others]);
+            const visited = new Set(hosted.flatMap((each) => [...each]));
             const stack = [...held];
             let mended = false;
             for (let next = stack.pop(); next; next = stack.pop()) {

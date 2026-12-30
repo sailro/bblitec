@@ -32,6 +32,7 @@ import {
     EVERY,
     INDEXED,
     NAMES,
+    OF_HOST,
     RECEIVER,
     RESULT,
     argumentOf,
@@ -500,6 +501,32 @@ export function engineFlows(
         return rest;
     };
 
+    /** Has a store write a name of an object, or any: an element of what one of the engine's objects holds, `OF_HOST`. */
+    const writeOf = (
+        {
+            expression: written,
+        }: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+        object: Place,
+        name: string | undefined,
+    ): void => {
+        const holder = unwrapExpression(written);
+        const owner =
+            ts.isPropertyAccessExpression(holder) &&
+            (name === undefined || isElementKey(name))
+                ? expression(holder.expression)
+                : undefined;
+        if (!owner) {
+            flows.write(object, name);
+            return;
+        }
+        const key = (holder as ts.PropertyAccessExpression).name.text;
+        for (const own of [true, false]) {
+            const owners = flows.place((each) => own === (each.host === host));
+            flow(owner, owners);
+            flows.write(read(owners, key), own ? OF_HOST + (name ?? "") : name);
+        }
+    };
+
     /** Has what an assignment writes hold a value. */
     const assign = (target: ts.Expression, held: Place | undefined): void => {
         const node = unwrapExpression(target);
@@ -516,7 +543,7 @@ export function engineFlows(
                 expression(node.argumentExpression);
             if (!object || object === platform) return;
             for (const name of accessNames(node) ?? [undefined]) {
-                flows.write(object, name);
+                writeOf(node, object, name);
                 flows.store(
                     object,
                     name ??

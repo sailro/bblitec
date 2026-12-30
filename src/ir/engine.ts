@@ -1462,6 +1462,14 @@ export function isReadOnlyLiteral(local: IrLocal): boolean {
         : !literalWrites().changesOwn(local);
 }
 
+/** Whether an engine object given the literal a local holds from its start copies what the literal writes (`changesApart`). */
+export function givesDeclared(local: IrLocal): boolean {
+    return (
+        isReadOnlyLiteral(local) ||
+        (readOnlyLiterals.has(local) && !literalWrites().changesApart(local))
+    );
+}
+
 /** The arrays and records a literal writes, at any depth, 0 for each other value. */
 function literalShape(expression: IrExpression | undefined): object | 0 {
     if (!expression) return 0;

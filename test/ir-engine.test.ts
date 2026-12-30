@@ -21876,6 +21876,7 @@ ${engineProgram(
             "createArcRotateCamera",
             "createBox",
             "createHemisphericLight",
+            "createPbrMaterial",
             "createPointLight",
             "getContainerMeshes",
             "loadGltf",
@@ -22001,6 +22002,39 @@ test("a container the program makes gives a scene lights the run knows where it 
             dynamic,
             own,
         );
+});
+
+test("a color several materials take keeps its channels beside a glTF whose animations write the materials it loads", () => {
+    const color = "[number, number, number, number]";
+    const compiled = (body: string): string =>
+        containerProgram(
+            "",
+            `addToScene(scene, await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb"));
+    const black = performance.now() > 1;
+    ${body}`,
+        ).cpp;
+    const both =
+        "first.material = createPbrMaterial({ baseColorFactor: color }); second.material = createPbrMaterial({ baseColorFactor: color, metallicFactor: 0 });";
+    assert.equal(
+        compiled(
+            `const color: ${color} = [0.125, 0.25, 0.5, 1]; ${both}`,
+        ).split("bbl::Color4{0.125f, 0.25f, 0.5f, 1.0f}").length - 1,
+        2,
+    );
+    assert.match(
+        compiled(
+            `const color: ${color} = black ? [0.125, 0.25, 0.5, 1] : [1, 1, 1, 1]; ${both}`,
+        ),
+        /static_cast<float>\(pbr_props_1_baseColorFactor_3\)/,
+    );
+    // A store of the program to the color itself is not the engine's.
+    assert.throws(
+        () =>
+            compiled(
+                `const color: ${color} = [0.125, 0.25, 0.5, 1]; const other = [color]; other[0]![0] = black ? 1 : 0; ${both}`,
+            ),
+        /baseColorFactor is an array literal of four channels here/,
+    );
 });
 
 test("a container the program makes joins and leaves a scene wherever the run does it", () => {

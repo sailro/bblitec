@@ -20,6 +20,8 @@ export const INDEXED = "@indexed";
 export const EVERY = "@every";
 /** The name a store writes that replaces only numbers it found not finite, whatever their names. */
 export const NOT_FINITE = "@notFinite";
+/** What begins the name of an element a host writes of what one of its own objects holds; alone, of whichever. */
+export const OF_HOST = "@host ";
 /** What a promise settles to, a WeakRef holds. */
 export const SETTLED = "@value";
 /** A map's keys. */
@@ -127,8 +129,8 @@ export class MadeObject {
     /** Whether a store may write any name, or code not followed any at any depth. */
     writtenAny = false;
     /** What a function does with what a call gives it: called once for each key of it, with the place of all it is given there. An object with none is no function, and a call of it does nothing. */
-    given?: (key: string, value: Place) => void;
-    visitor?: Visitor;
+    given: ((key: string, value: Place) => void) | undefined;
+    visitor: Visitor | undefined;
     readonly copiedTo = new Set<MadeObject>();
     /** The hosts whose objects it copies, at any remove. */
     readonly draws = new Set<Host>();
@@ -141,6 +143,14 @@ export class MadeObject {
         readonly kind?: ObjectKind,
         readonly host?: Host,
     ) {}
+
+    /** Keeps only what it holds, and what is written of it. */
+    settle(): void {
+        this.given = this.visitor = undefined;
+        this.askedHidden = [];
+        for (const each of [this.asked, this.kept, this.copiedTo, this.hides])
+            each.clear();
+    }
 }
 
 const NO_OBJECTS: ReadonlySet<MadeObject> = new Set();
@@ -162,6 +172,12 @@ export class Place {
 
     get holds(): ReadonlySet<MadeObject> {
         return placeOf(this).held ?? NO_OBJECTS;
+    }
+
+    /** Keeps only what it holds. */
+    settle(): void {
+        this.to = this.asked = undefined;
+        this.arrived = [];
     }
 }
 
@@ -204,13 +220,20 @@ export class ValueFlows {
     private filled: Place[] = [];
     private arrivals = 0;
     private unitedAt = FIRST_UNITED;
+    /** Every place and object made until a question is asked. */
+    private made: { readonly places: Place[]; readonly objects: MadeObject[] } =
+        { places: [], objects: [] };
 
     place(admits?: (object: MadeObject) => boolean): Place {
-        return new Place(admits);
+        const place = new Place(admits);
+        this.made.places.push(place);
+        return place;
     }
 
     object(kind?: ObjectKind, host?: Host): MadeObject {
-        return new MadeObject(kind, host);
+        const object = new MadeObject(kind, host);
+        this.made.objects.push(object);
+        return object;
     }
 
     /** A place holding `object`. */
@@ -389,7 +412,7 @@ export class ValueFlows {
 
     /** Everything a place may hold. */
     everyObject(place: Place): ReadonlySet<MadeObject> {
-        this.solve();
+        this.answer();
         return place.holds;
     }
 
@@ -398,7 +421,7 @@ export class ValueFlows {
      * declares: the literal generation reads there is one of these.
      */
     everyContent(object: MadeObject, key: string): ReadonlySet<MadeObject> {
-        this.solve();
+        this.answer();
         const gathers = GATHERED.get(key);
         const places = [object.host, ...object.draws].map((host) =>
             host?.gives(key),
@@ -407,18 +430,30 @@ export class ValueFlows {
             ? [...object.contents.keys()].filter(gathers)
             : keysRead(key))
             places.push(object.contents.get(each));
-        this.solve();
+        this.answer();
         return new Set(places.flatMap((place) => [...(place?.holds ?? [])]));
     }
 
     /** Whether a store may write a name of an object, or any where none is given: a name of `NOT_FINITE` is one of its own. */
     isWritten(object: MadeObject, name?: string): boolean {
-        this.solve();
+        this.answer();
+        const { written, writtenAny } = object;
+        return (
+            writtenAny ||
+            (name === undefined
+                ? written.size > Number(written.has(NOT_FINITE))
+                : [name, OF_HOST + name, OF_HOST].some((each) =>
+                      written.has(each),
+                  ))
+        );
+    }
+
+    /** Whether a store writes an object other than a host's to what one of its own objects holds. */
+    isWrittenApart(object: MadeObject): boolean {
+        this.answer();
         return (
             object.writtenAny ||
-            (name === undefined
-                ? object.written.size > Number(object.written.has(NOT_FINITE))
-                : object.written.has(name))
+            [...object.written].some((name) => !name.startsWith(OF_HOST))
         );
     }
 
@@ -501,6 +536,25 @@ export class ValueFlows {
         }
         this.arrivals++;
         if (place.arrived.push(object) === 1) this.waiting.push(place);
+    }
+
+    /** Finds the flows, and lets go of all that only finding them takes: a program is analyzed long after with what is left. */
+    private answer(): void {
+        this.solve();
+        const { places, objects } = this.made;
+        if (places.length === 0) return;
+        // What a host gives under a key asked for later has flows of its own.
+        const hosts = new Set<Host>();
+        for (const { host } of objects) {
+            if (!host || hosts.has(host)) continue;
+            hosts.add(host);
+            host.gives(EVERY);
+            this.solve();
+        }
+        this.made = { places: [], objects: [] };
+        this.filled = [];
+        for (const place of places) place.settle();
+        for (const object of objects) object.settle();
     }
 
     /** Has every object meet every place it reaches, and every copy take what it copies. */
