@@ -121,6 +121,7 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 | `parity <scene\|all> [--backend sdl_gpu\|dawn]`                | Measure against the reference ([ladder](debugging.md#the-ladder))                                                                                                                                                                                          |
 | `check <id> [--observe]`                                       | Interaction check / its browser observation                                                                                                                                                                                                                |
 | `validate <scene\|all> [--cold]`                               | Process, parity, status checks; `npm run sweep` = `validate all`                                                                                                                                                                                           |
+| `syntax <scene\|generated\|all>`                               | Compile the generated C++ of a scene, a generated directory or every scene with the build's compiler, flags and precompiled header, `BBLITE_PARALLEL_SCENES` units at once; nothing is generated, linked or run                                            |
 | `survey <entry\|scene\|all> [--previous <inventory.json>]`     | [API readiness and compiler refusals](#sizing-a-capability-before-implementing-it)                                                                                                                                                                         |
 | `clean --report\|--orphans\|--all\|--pch\|--dlls\|--artifacts` | Clean outputs; `--orphans` removes unowned builds, stray `dist-*` directories, and superseded `artifacts/vcpkg-installed/*` installs; orphan/all/artifact prune cache inputs unused for `--cache-days` (30); `process <id> --cold` recreates pruned inputs |
 
@@ -238,8 +239,9 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
       --out generated/cottagecore --width 1280 --height 720
   ```
 
-  Compare its C++ with a generation of the same sources by `main`, and explain each construct that grows. A copy, a test
-  or a lambda added at hundreds of sites costs frames that no image shows:
+  Then `scene -- syntax generated/cottagecore`. Compare its C++ with a generation of the same sources by `main`, and
+  explain each construct that grows. A copy, a test or a lambda added at hundreds of sites costs frames that no image
+  shows:
 
   ```powershell
   node dist/src/scene-command.js emission generated/cottagecore --previous <main's generated/cottagecore>
