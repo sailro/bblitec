@@ -185,6 +185,7 @@ import {
     generationValue,
     type GenerationValue,
     isGenerationRecord,
+    literalStores,
     localInitializer,
     objectFields,
     objectField,
@@ -2253,22 +2254,16 @@ function onlyFovStored(
 ): number | undefined {
     const holder = unview(camera);
     if (holder.kind !== "local") return undefined;
-    const stores: (IrExpression & { kind: "assign" })[] = [];
-    for (const fn of state.program.functions)
-        walkFunction(fn, (each) => {
-            if (
-                each.kind !== "assign" ||
-                each.target.kind !== "property" ||
-                each.target.name !== "fov"
-            )
-                return;
-            const target = unview(each.target.object);
-            if (target.kind === "local" && target.local === holder.local)
-                stores.push(each);
-        });
+    const stores = literalStores(state.program).filter(({ object, name }) => {
+        const target = unview(object);
+        return (
+            name === "fov" &&
+            target.kind === "local" &&
+            target.local === holder.local
+        );
+    });
     const [store] = stores;
-    if (!store || stores.length > 1 || store.operator !== undefined)
-        return undefined;
+    if (!store?.value || stores.length > 1) return undefined;
     const value = resolveExecutedPluginArg(state, store.value, assumed, depth);
     return typeof value === "number" ? value : undefined;
 }
