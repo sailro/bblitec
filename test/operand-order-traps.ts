@@ -224,6 +224,22 @@ attempt("entries", () => parts({ a: 1, b: "x" }));
 attempt("entries of none", () => parts(undefined));
 attempt("in none", () => "at" in (undefined as unknown as Mark));`,
     ],
+    // Accessors after a spread, whose keys V8 makes last.
+    [
+        "accessors",
+        `const s: { a: number; q?: boolean } = { a: 1 };
+const keys = (o: object): void => console.log(Object.keys(o).join());
+keys({ ...s, get twice() { return this.a * 2; }, last: 2 });
+keys({ get twice() { return 2; }, last: 2 });
+keys({ ...s, get x() { return 1; }, b: 0, set x(v) {}, c: 1, get y() { return 1; } });
+keys({ ...s, get x() { return 1; }, b: 0, ...{ q: 1 }, get y() { return 1; }, c: 1 });
+keys({ ...s, get x() { return 1; }, b: 0, ["k"]: 1, get y() { return 1; }, c: 1 });
+keys({ z: 0, ...s, get x() { return 1; }, b: 0 });
+keys({ ...s, get x() { return 1; }, m() {}, b: 0 });
+const given = { ...s, get twice() { return this.a * 2; }, last: 2 };
+given.a = 4;
+console.log(given.twice, JSON.stringify(given), JSON.stringify({ ...given, get own() { return 1; }, end: 1 }));`,
+    ],
     // Operands around an await.
     [
         "awaits",
