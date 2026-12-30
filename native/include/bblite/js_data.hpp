@@ -4172,6 +4172,9 @@ template <typename Close> void close_iterator(Close&& close, int exceptions) {
         close();
 }
 
+/** How a suspended generator goes on: `next()`, `return(value)` or `throw(error)`. */
+template <typename T> using Resumption = std::variant<std::monostate, T, std::exception_ptr>;
+
 /** A stored JavaScript iterator: aliases share one advancing cursor. */
 template <typename T> class Iterator {
 public:
@@ -4185,51 +4188,52 @@ public:
     template <typename Pull>
         requires(!std::is_same_v<std::remove_cvref_t<Pull>, Iterator>)
     explicit Iterator(Pull&& pull) : pull_(std::forward<Pull>(pull)) {}
-    template <typename Pull, typename Close>
-    Iterator(Pull&& pull, Close&& close)
-        : pull_(std::forward<Pull>(pull)), close_(std::forward<Close>(close)) {}
+    /** A generator's: `resume` also runs its `return` and `throw`. */
+    template <typename Pull, typename Resume>
+    Iterator(Pull&& pull, Resume&& resume)
+        : pull_(std::forward<Pull>(pull)), resume_(std::forward<Resume>(resume)) {}
     [[nodiscard]] Result next() const {
+        if (resume_)
+            return resume_(Resumption<T>{});
         auto value = pull_();
         return {!value.has_value(), std::move(value)};
     }
-    Result return_() const {
-        if (!close_)
+    /** A generator's `next`, `return` or `throw`: another iterator has only the first. */
+    [[nodiscard]] Result resumed(const Resumption<T>& resumption) const {
+        if (!resume_)
             throw NamedError("TypeError", "Iterator has no return method.");
-        close();
-        return {true, {}};
+        return resume_(resumption);
     }
     void close() const {
-        if (close_)
-            close_();
+        if (resume_)
+            static_cast<void>(resume_(Resumption<T>(std::in_place_index<1>)));
     }
     class Cursor {
     public:
-        Cursor(Callback<Nullable<T>()> pull, Callback<void()> close)
-            : pull_(std::move(pull)), value_(pull_()), close_(std::move(close)) {}
+        explicit Cursor(Iterator source) : source_(std::move(source)), value_(source_.pull_()) {}
         Cursor(const Cursor&) = delete;
         Cursor& operator=(const Cursor&) = delete;
         Cursor(Cursor&& other) noexcept
-            : pull_(std::move(other.pull_)), value_(std::move(other.value_)),
-              close_(std::exchange(other.close_, {})), exceptions_(other.exceptions_) {}
+            : source_(std::exchange(other.source_, {})), value_(std::move(other.value_)),
+              exceptions_(other.exceptions_) {}
         ~Cursor() noexcept(false) {
-            if (value_ && close_)
-                close_iterator([&] { close_(); }, exceptions_);
+            if (value_ && source_.resume_)
+                close_iterator([&] { source_.close(); }, exceptions_);
         }
         T& operator*() { return *value_; }
         const T& operator*() const { return *value_; }
         Cursor& operator++() {
-            value_ = pull_();
+            value_ = source_.pull_();
             return *this;
         }
         bool operator==(std::default_sentinel_t) const { return !value_.has_value(); }
 
     private:
-        Callback<Nullable<T>()> pull_;
+        Iterator source_;
         Nullable<T> value_;
-        Callback<void()> close_;
         int exceptions_ = std::uncaught_exceptions();
     };
-    [[nodiscard]] Cursor begin() const { return Cursor(pull_, close_); }
+    [[nodiscard]] Cursor begin() const { return Cursor(*this); }
     [[nodiscard]] std::default_sentinel_t end() const { return {}; }
     [[nodiscard]] std::size_t identity() const { return pull_.identity(); }
     friend bool operator==(const Iterator& left, const Iterator& right) {
@@ -4237,53 +4241,72 @@ public:
     }
     void gc_trace(const TraceVisitor& visitor) const {
         visitor(pull_);
-        visitor(close_);
+        visitor(resume_);
     }
 
 private:
     Callback<Nullable<T>()> pull_;
-    Callback<void()> close_;
+    Callback<Result(const Resumption<T>&)> resume_;
 };
 
 /** Shared suspend/yield/close protocol for sync and async generator promises. */
-struct GeneratorPromiseBase {
+template <typename T> struct GeneratorPromiseBase {
     // Not an aggregate: a coroutine's promise is then default-constructed,
     // never initialized from the coroutine's parameters.
     GeneratorPromiseBase() = default;
     std::exception_ptr error;
-    bool closing = false;
+    /** How the pending yield goes on, which it takes when the body resumes. */
+    Resumption<T> resumption;
+    /** The value of the return completion that unwinds the body, or did (`closed`). */
+    Nullable<T> returned;
+    bool closed = false;
     std::suspend_always initial_suspend() const noexcept { return {}; }
-    struct Yield {
-        const bool* closing;
-        bool await_ready() const noexcept { return false; }
-        void await_suspend(std::coroutine_handle<>) const noexcept {}
-        void await_resume() const {
-            if (*closing)
-                throw GeneratorClose{};
-        }
-    };
-    [[nodiscard]] Yield suspend_yield() const noexcept { return {&closing}; }
+    /** What resumes the pending yield: a `return` or a `throw` leaves it by an exception. */
+    void resume_yield() {
+        auto received = std::exchange(resumption, {});
+        if (received.index() == 0) [[likely]]
+            return;
+        if (const auto* thrown = std::get_if<2>(&received))
+            std::rethrow_exception(*thrown);
+        returned = std::move(std::get<1>(received));
+        throw GeneratorClose{};
+    }
     void return_void() const noexcept {}
     void unhandled_exception() noexcept {
         try {
             throw;
         } catch (const GeneratorClose&) {
             // Requested close completes the generator normally.
-            return;
+            closed = true;
         } catch (...) {
             error = std::current_exception();
         }
     }
+    /** The done result of a body that ended without an error. */
+    [[nodiscard]] typename Iterator<T>::Result ended() {
+        return {true, closed ? std::move(returned) : Nullable<T>()};
+    }
+    void trace_completion(const TraceVisitor& visitor) const {
+        if (const auto* value = std::get_if<1>(&resumption))
+            visitor(*value);
+        visitor(returned);
+    }
 };
 
-template <typename T> struct GeneratorPromise : GeneratorPromiseBase {
+template <typename T> struct GeneratorPromise : GeneratorPromiseBase<T> {
     GeneratorPromise() = default;
     Nullable<T> value;
     Iterator<T> get_return_object();
     std::suspend_always final_suspend() const noexcept { return {}; }
+    struct Yield {
+        GeneratorPromise* promise;
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        void await_resume() const { promise->resume_yield(); }
+    };
     Yield yield_value(T result) {
         value = std::move(result);
-        return suspend_yield();
+        return {this};
     }
 };
 
@@ -4366,28 +4389,35 @@ template <typename T> struct GeneratorFrame {
         static_cast<GeneratorFrame*>(owner)->destroy_handle();
     }
     void gc_trace(const TraceVisitor& visitor) const {
-        if (handle)
+        if (handle) {
             visitor(handle.promise().value);
+            handle.promise().trace_completion(visitor);
+        }
     }
-    Nullable<T> resume(bool close) {
+    typename Iterator<T>::Result resume(const Resumption<T>& resumption) {
         if (executing)
-            throw NamedError("TypeError", "Generator is already executing.");
-        if (!handle)
-            return {};
-        if (close && !started) {
-            std::exchange(handle, {}).destroy();
-            return {};
+            throw NamedError("TypeError", "Generator is already running");
+        if (handle && resumption.index() != 0 && !started)
+            destroy_handle();
+        if (!handle) {
+            if (const auto* thrown = std::get_if<2>(&resumption))
+                std::rethrow_exception(*thrown);
+            if (const auto* returned = std::get_if<1>(&resumption))
+                return {true, Nullable<T>(*returned)};
+            return {true, {}};
         }
         started = true;
         executing = true;
-        handle.promise().closing = close;
-        handle.promise().value = std::nullopt;
+        auto& promise = handle.promise();
+        promise.resumption = resumption;
+        promise.value = std::nullopt;
         handle.resume();
         executing = false;
-        auto result = std::move(handle.promise().value);
-        const auto error = handle.promise().error;
-        if (handle.done())
-            std::exchange(handle, {}).destroy();
+        if (!handle.done())
+            return {false, std::move(promise.value)};
+        const auto error = promise.error;
+        auto result = promise.ended();
+        std::exchange(handle, {}).destroy();
         if (error)
             std::rethrow_exception(error);
         return result;
@@ -4397,9 +4427,14 @@ template <typename T> struct GeneratorFrame {
 template <typename T> Iterator<T> GeneratorPromise<T>::get_return_object() {
     auto frame = make_gc_shared<GeneratorFrame<T>>(
         std::coroutine_handle<GeneratorPromise<T>>::from_promise(*this));
-    const auto pull = make_closure(frame, [](auto& owner) { return owner->resume(false); });
-    return Iterator<T>(pull,
-                       make_closure(std::move(frame), [](auto& owner) { owner->resume(true); }));
+    const auto pull = make_closure(frame, [](auto& owner) {
+        auto step = owner->resume({});
+        return step.done ? Nullable<T>() : std::move(step.value);
+    });
+    return Iterator<T>(
+        pull, make_closure(std::move(frame), [](auto& owner, const Resumption<T>& resumption) {
+            return owner->resume(resumption);
+        }));
 }
 
 /** Keep the last yielded slot pinned until the next pull. Deleting it or

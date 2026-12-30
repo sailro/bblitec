@@ -1233,23 +1233,42 @@ function returnedHeld(scope: Scope): Held {
 }
 
 /**
- * `yield value` as a statement: the coroutine suspends with the value;
- * `yield* iterable` yields each value of the iteration, which closes
- * the delegate when the generator is closed during it.
+ * `yield value` as a statement: the coroutine suspends with the value,
+ * awaited in an async generator; `yield* iterable` yields each value of
+ * the iteration, which closes the delegate when the generator is closed
+ * during it. An async generator passes its `return` and `throw` on to the
+ * delegate.
  */
 export function yieldStatement(
     this: ProgramEmitter,
     expression: IrExpression & { kind: "yield" },
     scope: Scope,
 ): string[] {
-    if (!expression.delegate)
-        return [
-            `co_yield ${expression.value ? this.expression(expression.value, "value", scope) : UNDEFINED_VALUE_CPP};`,
-        ];
+    const value = expression.value
+        ? this.expression(expression.value, "value", scope)
+        : UNDEFINED_VALUE_CPP;
     const iteration = this.temporary();
+    if (scope.function.async) {
+        if (!expression.delegate)
+            return [`co_yield co_await bbl::ir::awaited(${value});`];
+        const step = this.temporary();
+        const received = this.temporary();
+        return braced([
+            `bbl::ir::AsyncIteration ${iteration}(${value});`,
+            `auto ${step} = co_await ${iteration}.next();`,
+            `while (!${step}.done) {`,
+            ...indent([
+                `const auto ${received} = co_yield bbl::js::Delegated<bbl::ir::Value>{*${step}.value};`,
+                `${step} = co_await ${iteration}.resumed(${received});`,
+                `if (${step}.done && ${received}.index() == 1) co_await bbl::js::GeneratorReturn<bbl::ir::Value>{*${step}.value};`,
+            ]),
+            "}",
+        ]);
+    }
+    if (!expression.delegate) return [`co_yield ${value};`];
     const next = this.temporary();
     return braced([
-        `bbl::ir::Iteration ${iteration}(${this.expression(expression.value!, "value", scope)});`,
+        `bbl::ir::Iteration ${iteration}(${value});`,
         ...this.leavingIteration(iteration, scope, [
             `while (auto ${next} = ${iteration}.next()) co_yield std::move(*${next});`,
         ]),

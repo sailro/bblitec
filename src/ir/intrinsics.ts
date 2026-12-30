@@ -6646,8 +6646,8 @@ function dateRows(): [string, Speller][] {
 }
 
 /**
- * An iterator's `next()` and a generator's `next()` and `return(value)`.
- * A value `next(v)` passes in is evaluated and unread: a yield's value
+ * An iterator's `next()`, a generator's `next()` and `return(value)`, and
+ * an async generator's `throw(error)` with them. A value `next(v)` passes in is evaluated and unread: a yield's value
  * is not spelled.
  */
 function iteratorRows(): [string, Speller][] {
@@ -6659,7 +6659,23 @@ function iteratorRows(): [string, Speller][] {
             held: "value" as const,
         };
     };
+    const asyncRequest =
+        (helper: string): Speller =>
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, ${optionalValue(spelling, value)})`,
+                held: "value",
+            };
+        };
+    const asyncRows = ["AsyncIterator", "AsyncGenerator"].flatMap((name) =>
+        ["next", "return", "throw"].map((method): [string, Speller] => [
+            `${name}.prototype.${method}`,
+            asyncRequest(`async_generator_${method}`),
+        ]),
+    );
     return [
+        ...asyncRows,
         ["Iterator.prototype.next", step],
         ["Generator.prototype.next", step],
         [

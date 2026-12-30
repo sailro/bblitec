@@ -7453,6 +7453,10 @@ namespace detail {
     static const Shape& result = Shape::literal({"value", "done"});
     return make_object(result, {std::move(value), Value(done)});
 }
+/** The result object of a generator's step. */
+[[nodiscard]] inline Value step_result(const js::Iterator<Value>::Result& step) {
+    return iterator_result(step.value ? *step.value : Value(), step.done);
+}
 /** `iterator.next()`: `{ value, done }`. */
 inline Value iterator_next(const Value& self, Args) {
     auto& state = receiver_of<IteratorState>(self, "Iterator.prototype.next");
@@ -7478,14 +7482,14 @@ inline const Class iterator_class{"Iterator",
 namespace detail {
 /** `generator.next()`: the body runs to its next yield. A value passed in is unread. */
 inline Value generator_next(const Value& self, Args) {
-    auto step = receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next();
-    return iterator_result(step.done ? Value() : std::move(*step.value), step.done);
+    return step_result(
+        receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next());
 }
 /** `generator.return(value)`: the body's pending finally blocks run, then it is done. */
 inline Value generator_return(const Value& self, Args arguments) {
-    static_cast<void>(
-        receiver_of<GeneratorState>(self, "Generator.prototype.return").iterator.return_());
-    return iterator_result(argument(arguments, 0), true);
+    return step_result(receiver_of<GeneratorState>(self, "Generator.prototype.return")
+                           .iterator.resumed(js::Resumption<Value>(std::in_place_index<1>,
+                                                                   argument(arguments, 0))));
 }
 } // namespace detail
 
@@ -7519,6 +7523,19 @@ namespace detail {
 /** Whether `value` is an object the program gives a `Symbol.iterator`. */
 [[nodiscard]] inline bool has_own_iterator(const Value& value) {
     return is_program_object(value) && has_property(value, Value(std::string("@@iterator")));
+}
+} // namespace detail
+
+[[nodiscard]] Value caught(const std::exception_ptr& error);
+
+namespace detail {
+/** The TypeError of an iteration over `value`, in V8's words. */
+[[noreturn]] inline void throw_not_iterable(const Value& value) {
+    std::string named = type_of(value);
+    if (value.is<Null>() || value.is<bool>() || value.is<double>())
+        named += " " + to_string(value);
+    throw js::NamedError("TypeError",
+                         named + " is not iterable (cannot read property Symbol(Symbol.iterator))");
 }
 } // namespace detail
 
@@ -7611,13 +7628,34 @@ public:
             generator_->close();
             return;
         }
-        PropertyCache cache;
-        const Value method = get(custom_iterator_, "return", cache);
-        if (is_nullish(method))
-            return;
-        const Value result = call(method, custom_iterator_, Args{});
-        if (!is_object_like(result))
-            throw js::NamedError("TypeError", to_string(result) + " is not an object");
+        static_cast<void>(custom_call("return", Args{}));
+    }
+    /**
+     * A `yield*`'s `return(value)` or `throw(error)`, passed to the iterator's method of that
+     * name: the step it answers, none for an iterator without a `return`.
+     */
+    [[nodiscard]] std::optional<js::Iterator<Value>::Result>
+    resumed(const js::Resumption<Value>& resumption) {
+        if (generator_ && !done_) {
+            done_ = true;
+            auto step = generator_->resumed(resumption);
+            done_ = step.done;
+            return step;
+        }
+        const auto* thrown = std::get_if<2>(&resumption);
+        if (open()) {
+            done_ = true;
+            const auto step = thrown ? custom_call("throw", Args{caught(*thrown)})
+                                     : custom_call("return", Args{std::get<1>(resumption)});
+            if (step)
+                return custom_step(*step);
+        }
+        done_ = true;
+        if (!thrown)
+            return std::nullopt;
+        if (!custom_iterator_.is<Undefined>())
+            close();
+        throw js::NamedError("TypeError", "The iterator does not provide a 'throw' method");
     }
     [[nodiscard]] std::optional<Value> next() {
         if (done_)
@@ -7654,7 +7692,34 @@ public:
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
 
+    /** Nothing closes it any more: its activation is dropped. */
+    void abandon() noexcept { done_ = true; }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(fast_array_);
+        visitor(state_);
+        visitor(iterator_);
+        visitor(custom_iterator_);
+        visitor(generator_);
+    }
+
 private:
+    /** The program's iterator's `return` or `throw` called: its result object, none without one. */
+    [[nodiscard]] std::optional<Value> custom_call(std::string_view name, Args arguments) {
+        PropertyCache cache;
+        const Value method = get(custom_iterator_, name, cache);
+        if (is_nullish(method))
+            return std::nullopt;
+        Value result = call(method, custom_iterator_, arguments);
+        if (!is_object_like(result))
+            throw js::NamedError("TypeError", to_string(result) + " is not an object");
+        return result;
+    }
+    [[nodiscard]] js::Iterator<Value>::Result custom_step(const Value& step) {
+        const bool done = truthy(get(step, "done", custom_caches_->done_cache));
+        Value value = get(step, "value", custom_caches_->val_cache);
+        done_ = done;
+        return {done, js::Nullable<Value>(std::move(value))};
+    }
     struct CustomCaches {
         MethodCache next_cache;
         PropertyCache done_cache;
@@ -13034,25 +13099,35 @@ inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
 }
 
 namespace detail {
+/** The promise of a request to an async generator: its result object, made as it is settled. */
+[[nodiscard]] inline Value async_generator_step(const Value& self, const char* method,
+                                                js::AsyncResumption<Value> resumption) {
+    const auto& generator = receiver_of<AsyncGeneratorState>(self, method).iterator;
+    js::Promise<Value> promise;
+    generator.request(
+        std::move(resumption),
+        js::make_closure(std::tuple{promise},
+                         [](auto& environment, const js::Iterator<Value>::Result& step,
+                            const std::exception_ptr& error) {
+                             if (error)
+                                 std::get<0>(environment).reject(error);
+                             else
+                                 std::get<0>(environment).resolve(step_result(step));
+                         }));
+    return promise_object(std::move(promise));
+}
 inline Value async_generator_next(const Value& self, Args) {
-    auto step_promise =
-        receiver_of<AsyncGeneratorState>(self, "AsyncGenerator.prototype.next").iterator.next();
-    js::Promise<Value> result;
-    result.adopt(step_promise, [](const js::Iterator<Value>::Result& step) -> Value {
-        return iterator_result(step.done ? Value() : *step.value, step.done);
-    });
-    return promise_object(std::move(result));
+    return async_generator_step(self, "AsyncGenerator.prototype.next", {});
 }
 inline Value async_generator_return(const Value& self, Args arguments) {
-    auto step_promise = receiver_of<AsyncGeneratorState>(self, "AsyncGenerator.prototype.return")
-                            .iterator.return_();
-    Value returned = argument(arguments, 0);
-    js::Promise<Value> result;
-    result.adopt(step_promise,
-                 [returned = std::move(returned)](const js::Iterator<Value>::Result&) -> Value {
-                     return iterator_result(returned, true);
-                 });
-    return promise_object(std::move(result));
+    return async_generator_step(
+        self, "AsyncGenerator.prototype.return",
+        js::AsyncResumption<Value>(std::in_place_index<1>, awaited(argument(arguments, 0))));
+}
+inline Value async_generator_throw(const Value& self, Args arguments) {
+    return async_generator_step(
+        self, "AsyncGenerator.prototype.throw",
+        js::AsyncResumption<Value>(std::in_place_index<2>, rejection(argument(arguments, 0))));
 }
 inline Value async_generator_self(const Value& self, Args) { return self; }
 } // namespace detail
@@ -13061,11 +13136,24 @@ inline const Class async_generator_class{"AsyncGenerator",
                                          nullptr,
                                          {{"next", &detail::async_generator_next},
                                           {"return", &detail::async_generator_return},
+                                          {"throw", &detail::async_generator_throw},
                                           {"@@asyncIterator", &detail::async_generator_self}},
                                          {},
                                          nullptr,
-                                         {},
-                                         {"throw"}};
+                                         {}};
+
+/** `generator.next(value)` of an async generator, whose value is unread. */
+inline Value async_generator_next(const Value& generator, const Value&) {
+    return detail::async_generator_next(generator, {});
+}
+/** `generator.return(value)` of an async generator. */
+inline Value async_generator_return(const Value& generator, const Value& value) {
+    return detail::async_generator_return(generator, Args{value});
+}
+/** `generator.throw(error)` of an async generator. */
+inline Value async_generator_throw(const Value& generator, const Value& error) {
+    return detail::async_generator_throw(generator, Args{error});
+}
 
 /** An async generator function's call: the object of its coroutine's async iterator. */
 [[nodiscard]] inline Value make_async_generator(js::AsyncIterator<Value> iterator) {
@@ -13086,7 +13174,7 @@ public:
         if (const auto* gen = detail::internal_of<AsyncGeneratorState>(iterable)) {
             source_.template emplace<Generator>(gen->iterator);
         } else {
-            source_.template emplace<Iteration>(iterable);
+            source_ = js::make_gc_shared<Synchronous>(iterable);
         }
     }
     /** Whether `step` gives a value; until the next one the iterator is open. */
@@ -13098,40 +13186,100 @@ public:
         open_ = false;
         if (auto* generator = std::get_if<Generator>(&source_))
             return generator->return_();
-        auto& iterator = std::get<Iteration>(source_);
-        // Without an iterator to close there is nothing to wait for.
-        if (!iterator.open())
-            return js::Promise<Result>::resolved(Result{true, {}});
-        iterator.close();
-        return continued({});
+        return closed(js::Resumption<Value>(std::in_place_index<1>));
     }
     [[nodiscard]] js::Promise<Result> next() {
         open_ = false;
         if (auto* generator = std::get_if<Generator>(&source_))
             return generator->next();
-        return continued(std::get<Iteration>(source_).next());
+        return continued([](Iteration& iteration) {
+            auto value = iteration.next();
+            return value ? Result{false, js::Nullable<Value>(std::move(*value))} : Result{true, {}};
+        });
+    }
+    /** A `yield*`'s delegate goes on as its generator was resumed. */
+    [[nodiscard]] js::Promise<Result> resumed(const js::Resumption<Value>& resumption) {
+        if (resumption.index() == 0)
+            return next();
+        open_ = false;
+        const auto* thrown = std::get_if<2>(&resumption);
+        if (auto* generator = std::get_if<Generator>(&source_)) {
+            if (thrown)
+                return generator->resumed(
+                    js::AsyncResumption<Value>(std::in_place_index<2>, *thrown));
+            return generator->return_(awaited(std::get<1>(resumption)));
+        }
+        return closed(resumption);
     }
 
 private:
-    /** A synchronous iterator's step: its value awaited, or its end after as many turns. */
-    [[nodiscard]] static js::Promise<Result> continued(const std::optional<Value>& step) {
+    /** A synchronous iterable's iteration, closed by its steps alone, never by its release. */
+    struct Synchronous {
+        Iteration iteration;
+        explicit Synchronous(const Value& iterable) : iteration(iterable) {}
+        ~Synchronous() noexcept { iteration.abandon(); }
+        void gc_trace(const js::TraceVisitor& visitor) const { visitor(iteration); }
+    };
+    /** A synchronous iterator's `return` or `throw`; one without a `return` ends at once. */
+    [[nodiscard]] js::Promise<Result> closed(const js::Resumption<Value>& resumption) {
+        std::optional<Result> step;
+        try {
+            step = std::get<Source>(source_)->iteration.resumed(resumption);
+        } catch (...) {
+            return failed();
+        }
+        if (!step)
+            return js::Promise<Result>::resolved(
+                Result{true, js::Nullable<Value>(std::get<1>(resumption))});
+        return continued([&](Iteration&) { return std::move(*step); });
+    }
+    /** What a synchronous iterator threw rejects its step's promise. */
+    [[nodiscard]] static js::Promise<Result> failed() {
+        try {
+            throw;
+        } catch (const std::logic_error&) {
+            throw;
+        } catch (const js::AbruptCompletion&) {
+            throw;
+        } catch (const pal::WorkerTerminated&) {
+            throw;
+        } catch (...) {
+            return js::Promise<Result>::rejected(std::current_exception());
+        }
+    }
+    /**
+     * The step `take` takes of a synchronous iterator: its value is awaited, also a done one's.
+     * One that rejects closes the iterator first.
+     */
+    template <typename Take> [[nodiscard]] js::Promise<Result> continued(Take&& take) {
+        const auto& source = std::get<Source>(source_);
+        std::optional<js::Promise<Value>> value;
+        bool done = false;
+        try {
+            const Result step = take(source->iteration);
+            done = step.done;
+            value = awaited(step.value ? *step.value : Value());
+        } catch (...) {
+            return failed();
+        }
         js::Promise<Result> result;
-        awaited(step.value_or(Value()))
-            .observe(js::make_closure(std::tuple{result, !step},
-                                      [](auto& environment, const Value& value) {
-                                          const auto& [settled, done] = environment;
-                                          settled.resolve(
-                                              done ? Result{true, {}}
-                                                   : Result{false, js::Nullable<Value>(value)});
-                                      }),
-                     js::make_closure(std::tuple{result},
-                                      [](auto& environment, std::exception_ptr error) {
-                                          std::get<0>(environment).reject(error);
-                                      }));
+        value->observe(js::make_closure(std::tuple{result, done},
+                                        [](auto& environment, const Value& settled) {
+                                            const auto& [promise, ended] = environment;
+                                            promise.resolve(
+                                                Result{ended, js::Nullable<Value>(settled)});
+                                        }),
+                       js::make_closure(std::tuple{result, source},
+                                        [](auto& environment, std::exception_ptr error) {
+                                            auto& [promise, held] = environment;
+                                            held->iteration.leave(error);
+                                            promise.reject(error);
+                                        }));
         return result;
     }
     using Generator = js::AsyncIterator<Value>;
-    std::variant<std::monostate, Generator, Iteration> source_;
+    using Source = std::shared_ptr<Synchronous>;
+    std::variant<std::monostate, Generator, Source> source_;
     bool open_ = false;
 };
 
