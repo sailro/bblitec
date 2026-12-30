@@ -958,6 +958,8 @@ const programFields = new WeakMap<
         /** The names a read of which may change the value. */
         readonly changing: ReadonlySet<string>;
         readonly stores: readonly LiteralStore[];
+        /** What the stores give each field an object literal makes, by its name. */
+        readonly storedValues: (name: string) => StoredValues;
     }
 >();
 /**
@@ -1027,10 +1029,54 @@ interface LiteralStore {
     readonly value: IrExpression | undefined;
 }
 
-export function literalStores(program: IrProgram): readonly LiteralStore[] {
+/** What the program's stores give a field of one name, whatever object holds it. */
+export interface StoredValues {
+    /** Each store's value, undefined for one that says no single value. */
+    readonly values: readonly (IrExpression | undefined)[];
+    /** Whether a store gives a constant, or no single value: no engine object is what they all give. */
+    readonly mixed: boolean;
+}
+
+const NOTHING_STORED: StoredValues = { values: [], mixed: false };
+
+/** The values the stores give each name, one reading of the stores for them all: those of the name, then those of a name only the run time knows. */
+function storedValuesByName(
+    stores: readonly LiteralStore[],
+): (name: string) => StoredValues {
+    const named = new Map<string | undefined, (IrExpression | undefined)[]>();
+    for (const { object, name, value } of stores) {
+        if (engineObjectStore(object)) continue;
+        const values = named.get(name);
+        if (values) values.push(value);
+        else named.set(name, [value]);
+    }
+    const byName = new Map<string, StoredValues>();
+    return (name) => {
+        let stored = byName.get(name);
+        if (!stored) {
+            const values = [name, undefined].flatMap(
+                (each) => named.get(each) ?? [],
+            );
+            stored = {
+                values,
+                mixed: values.some(
+                    (value) => !value || unview(value).kind === "constant",
+                ),
+            };
+            byName.set(name, stored);
+        }
+        return stored;
+    };
+}
+
+function analyzedFields(program: IrProgram) {
     const fields = programFields.get(program);
     if (!fields) throw new Error("Missing program field analysis.");
-    return fields.stores;
+    return fields;
+}
+
+export function literalStores(program: IrProgram): readonly LiteralStore[] {
+    return analyzedFields(program).stores;
 }
 
 /** Whether nothing writes a property named `name` (`programFields`). */
@@ -2867,6 +2913,7 @@ function recordLocalInitializers(
     }
     programFields.set(program, {
         stores,
+        storedValues: storedValuesByName(stores),
         written: assignsAny ? undefined : writtenFields,
         changing: new Set(
             [...fieldReads].flatMap(([name, total]) =>
@@ -3635,14 +3682,14 @@ const changesField = (
  * What a read of a field of an object literal may give, the literal being
  * the one the object holds or a program function returns last
  * (`const { sun } = createWorldLights()`): what the literal gives it, and
- * where a store may change it, what each store of the name gives, undefined
- * for one that says no single value. None where no literal makes the field.
+ * where a store may change it, what the stores of the name give. Undefined
+ * where no literal makes the field.
  */
 export function literalFieldValues(
     program: IrProgram,
     object: IrExpression,
     name: string,
-): readonly (IrExpression | undefined)[] {
+): { readonly made: IrExpression; readonly stored: StoredValues } | undefined {
     const read = unview(object);
     const held = heldValue(read);
     const called = programCallee(held);
@@ -3651,21 +3698,17 @@ export function literalFieldValues(
             ? returnedLast(called)?.returned
             : undefined;
     const made = objectField(last ?? held, name);
-    if (!made) return [];
+    if (!made) return undefined;
     const locals = [read, last && unview(last)].map((each) =>
         each?.kind === "local" ? each.local : undefined,
     );
-    return unwrittenField(program, name) || !changesField(locals, name)
-        ? [made]
-        : [
-              made,
-              ...literalStores(program).flatMap((store) =>
-                  (store.name === undefined || store.name === name) &&
-                  !engineObjectStore(store.object)
-                      ? [store.value]
-                      : [],
-              ),
-          ];
+    return {
+        made,
+        stored:
+            unwrittenField(program, name) || !changesField(locals, name)
+                ? NOTHING_STORED
+                : analyzedFields(program).storedValues(name),
+    };
 }
 
 /** A record's own property generation knows; a decoded document's member (`documentMember`). */

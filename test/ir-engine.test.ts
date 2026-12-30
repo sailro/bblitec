@@ -22753,6 +22753,67 @@ await startEngine(engine);
         assert.equal(meshes(written), "0", written);
 });
 
+test("reads fields the program stores from one another once each", () => {
+    const program = (fields: number, store: (field: number) => string) => {
+        const names = Array.from({ length: fields }, (_, index) => index);
+        const started = performance.now();
+        const { manifest } = compileIrSource(
+            `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+type Material = NonNullable<Mesh["material"]>;
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const standard = createStandardMaterial();
+const pbr = createPbrMaterial({});
+const sphere = createSphere(engine, { diameter: 1 });
+${names.map((each) => `const r${each}: { f${each}: Material } = { f${each}: standard };`).join("\n")}
+const mix = (): void => {
+${names.map(store).join("\n")}
+};
+mix();
+sphere.material = r0.f0;
+addToScene(scene, sphere);
+await registerScene(scene);
+await startEngine(engine);
+`,
+            { fileName: "fields-stored-from-one-another.ts" },
+        );
+        const seconds = (performance.now() - started) / 1000;
+        assert.ok(seconds < 10, `${fields} fields took ${seconds} s.`);
+        assert.equal(manifest.sceneMeshes[0]?.standardMaterial, true);
+        return manifest.scenePbrMaterials
+            .map((material) => material.sceneMeshIndices?.join())
+            .join(";");
+    };
+    // Each field stored twice from the next one: 2^30 paths to the last.
+    const twice =
+        (last: string) =>
+        (field: number): string => {
+            const next = field === 29 ? last : `r${field + 1}.f${field + 1}`;
+            return `r${field}.f${field} = ${next}; r${field}.f${field} = ${next};`;
+        };
+    assert.equal(program(30, twice("standard")), "");
+    assert.equal(program(30, twice("pbr")), "0");
+    // Each stored from every other one: as many paths as their orders.
+    const all =
+        (also: string) =>
+        (field: number): string =>
+            Array.from({ length: 12 }, (_, other) => other)
+                .filter((other) => other !== field)
+                .map((other) => `r${field}.f${field} = r${other}.f${other};`)
+                .join(" ") + (field === 11 ? also : "");
+    assert.equal(program(12, all("")), "");
+    assert.equal(program(12, all(" r11.f11 = pbr;")), "0");
+    // Two stored from each other.
+    const cycle =
+        (also: string) =>
+        (field: number): string =>
+            `r${field}.f${field} = r${1 - field}.f${1 - field};${field ? also : ""}`;
+    assert.equal(program(2, cycle("")), "");
+    assert.equal(program(2, cycle(" r1.f1 = pbr;")), "0");
+});
+
 test("records a mesh's material given by Object.assign as its store does", () => {
     const records = (made: string, given: string): string => {
         const { manifest } = compileIrSource(
