@@ -482,6 +482,8 @@ namespace gc {
 template <> struct Traceable<ArrayBuffer> : std::false_type {};
 } // namespace gc
 
+[[nodiscard]] std::string number_to_string(double value);
+
 /** ToIndex: NaN reads 0 and a fraction truncates; a negative or unsafe value is no index. */
 [[nodiscard]] inline std::optional<std::size_t> to_index(double value) {
     const double integer = to_integer_or_infinity(value);
@@ -495,8 +497,27 @@ template <> struct Traceable<ArrayBuffer> : std::false_type {};
 [[nodiscard]] inline std::size_t buffer_view_index(double value) {
     const auto index = to_index(value);
     if (!index)
-        throw NamedError("RangeError", "TypedArray offset or length is outside ToIndex range.");
+        throw NamedError("RangeError", "Invalid typed array length: " + number_to_string(value));
     return *index;
+}
+
+/** The class of a typed array, by its element type. */
+template <typename T>
+inline constexpr const char* typed_array_name =
+    std::is_same_v<T, std::int8_t>     ? "Int8Array"
+    : std::is_same_v<T, std::uint8_t>  ? "Uint8Array"
+    : std::is_same_v<T, ClampedByte>   ? "Uint8ClampedArray"
+    : std::is_same_v<T, std::int16_t>  ? "Int16Array"
+    : std::is_same_v<T, std::uint16_t> ? "Uint16Array"
+    : std::is_same_v<T, std::int32_t>  ? "Int32Array"
+    : std::is_same_v<T, std::uint32_t> ? "Uint32Array"
+    : std::is_same_v<T, float>         ? "Float32Array"
+                                       : "Float64Array";
+
+/** A view that does not start inside its buffer. */
+[[noreturn]] inline void throw_view_start(double offset) {
+    throw NamedError("RangeError", "Start offset " + number_to_string(offset) +
+                                       " is outside the bounds of the buffer");
 }
 
 /** Numeric arrays share object identity when assigned, captured or returned.
@@ -528,22 +549,30 @@ public:
             throw std::runtime_error(
                 "Numeric TypedArray views require retained ArrayBuffer storage.");
         }
-        const std::size_t offset = buffer_view_index(byte_offset);
-        buffer.require_attached();
+        const auto offset = to_index(byte_offset);
+        if (!offset)
+            throw_view_start(byte_offset);
+        const auto require_multiple = [](std::size_t bytes, const char* what) {
+            if (bytes % sizeof(T) != 0)
+                throw NamedError("RangeError", std::string(what) + typed_array_name<T> +
+                                                   " should be a multiple of " +
+                                                   std::to_string(sizeof(T)));
+        };
+        require_multiple(*offset, "start offset of ");
         const std::optional<std::size_t> count =
             length ? std::optional<std::size_t>{buffer_view_index(*length)} : std::nullopt;
-        if (offset % sizeof(T) != 0 || offset > buffer.byte_length()) {
+        buffer.require_attached();
+        if (!count) {
+            require_multiple(buffer.byte_length(), "byte length of ");
+            if (*offset > buffer.byte_length())
+                throw_view_start(byte_offset);
+        } else if (*offset > buffer.byte_length() ||
+                   *count > (buffer.byte_length() - *offset) / sizeof(T))
             throw NamedError("RangeError",
-                             "TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
-        }
-        const std::size_t available = buffer.byte_length() - offset;
-        if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
-            throw NamedError("RangeError",
-                             "TypedArray length is unaligned or exceeds ArrayBuffer.");
-        }
+                             "Invalid typed array length: " + number_to_string(*length));
         view_ = std::allocate_shared<BufferView>(
-            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
-            count.value_or(available / sizeof(T)));
+            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, *offset,
+            count ? *count : (buffer.byte_length() - *offset) / sizeof(T));
     }
 
     // Owned elements are reached inline; a buffer view's out-of-line paths
@@ -1206,9 +1235,11 @@ public:
         : U8Array(buffer, byte_offset, buffer.byte_length() - byte_offset) {}
     U8Array(const ArrayBuffer& buffer, std::size_t byte_offset, std::size_t length)
         : view_(std::make_shared<View>(View{buffer, byte_offset})), length_(length) {
-        if (byte_offset > buffer.byte_length() || length > buffer.byte_length() - byte_offset) {
-            throw NamedError("RangeError", "Uint8Array exceeds ArrayBuffer.");
-        }
+        if (byte_offset > buffer.byte_length())
+            throw_view_start(static_cast<double>(byte_offset));
+        if (length > buffer.byte_length() - byte_offset)
+            throw NamedError("RangeError", "Invalid typed array length: " +
+                                               number_to_string(static_cast<double>(length)));
         data_ = view_->buffer.data() + byte_offset;
     }
     U8Array(const U8Array&) = default;
@@ -1297,9 +1328,11 @@ public:
                       ? buffer.byte_length() - byte_offset
                       : byte_length) {
         buffer_.require_attached();
-        if (offset_ > buffer.byte_length() || length_ > buffer.byte_length() - offset_) {
-            throw NamedError("RangeError", "DataView exceeds ArrayBuffer.");
-        }
+        if (offset_ > buffer.byte_length())
+            throw_view_start(static_cast<double>(offset_));
+        if (length_ > buffer.byte_length() - offset_)
+            throw NamedError("RangeError", "Invalid DataView length " +
+                                               number_to_string(static_cast<double>(length_)));
     }
 
     [[nodiscard]] ArrayBuffer buffer() const { return buffer_; }
@@ -1407,7 +1440,7 @@ private:
     void require(std::size_t offset, std::size_t width) const {
         const auto length = byte_length();
         if (offset > length || width > length - offset) {
-            throw NamedError("RangeError", "DataView read exceeds buffer.");
+            throw NamedError("RangeError", "Offset is outside the bounds of the DataView");
         }
     }
 
@@ -4938,11 +4971,10 @@ private:
 
 // The fraction digits toFixed and toExponential take: ToIntegerOrInfinity of
 // the argument, which must lie in [0, 100].
-[[nodiscard]] inline int number_fraction_digits(double precision, const char* method) {
+[[nodiscard]] inline int number_fraction_digits(double precision, const char* argument) {
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 0 || integer > 100)
-        throw NamedError("RangeError",
-                         std::string("Number.") + method + " precision must be between 0 and 100");
+        throw NamedError("RangeError", std::string(argument) + " must be between 0 and 100");
     return static_cast<int>(integer);
 }
 
@@ -4979,7 +5011,7 @@ private:
 // back to its ordinary number spelling at 1e21, preserves the exceptional
 // spellings, and prints positive or negative zero without a minus sign.
 [[nodiscard]] inline std::string number_to_fixed(double value, double precision) {
-    const int digits = number_fraction_digits(precision, "toFixed");
+    const int digits = number_fraction_digits(precision, "toFixed() digits argument");
     if (std::isnan(value))
         return "NaN";
     if (value == std::numeric_limits<double>::infinity())
@@ -5007,7 +5039,7 @@ private:
 [[nodiscard]] inline std::string number_to_exponential(double value, double precision) {
     if (!std::isfinite(value))
         return number_to_string(value);
-    const int digits = number_fraction_digits(precision, "toExponential");
+    const int digits = number_fraction_digits(precision, "toExponential() argument");
     std::string result = value < 0.0 ? "-" : "";
     int exponent = 0;
     if (value == 0.0) {
@@ -5048,7 +5080,7 @@ private:
         return number_to_string(value);
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 1 || integer > 100)
-        throw NamedError("RangeError", "Number.toPrecision precision must be between 1 and 100");
+        throw NamedError("RangeError", "toPrecision() argument must be between 1 and 100");
     const int digits = static_cast<int>(integer);
     const std::string exponential = number_to_exponential(value, digits - 1);
     const auto marker = exponential.find('e');
@@ -5325,7 +5357,7 @@ infinity_at(std::string_view value, std::size_t index) {
 [[nodiscard]] inline std::string number_to_string_radix(double value, double radix_value) {
     const double whole = std::isnan(radix_value) ? 0.0 : std::trunc(radix_value);
     if (whole < 2.0 || whole > 36.0)
-        throw NamedError("RangeError", "toString() radix must be between 2 and 36");
+        throw NamedError("RangeError", "toString() radix argument must be between 2 and 36");
     const int radix = static_cast<int>(whole);
     if (radix == 10 || !std::isfinite(value))
         return number_to_string(value);
@@ -5793,9 +5825,10 @@ string_ends_with(const std::string& value, const std::string& suffix,
 }
 
 [[nodiscard]] inline std::string string_repeat(const std::string& value, double count) {
+    const double given = count;
     count = std::isnan(count) ? 0.0 : std::trunc(count);
     if (!std::isfinite(count) || count < 0.0)
-        throw NamedError("RangeError", "String.repeat count out of range.");
+        throw NamedError("RangeError", "Invalid count value: " + number_to_string(given));
     if (value.empty() || count == 0.0)
         return {};
     std::string result;

@@ -7167,10 +7167,10 @@ inline const Class date_class{
 namespace detail {
 /** A typed array class's table, by its element type. */
 template <typename T> struct TypedClass;
-#define BBL_IR_TYPED_CLASS(TYPE, NAME)                                                             \
+#define BBL_IR_TYPED_CLASS(TYPE)                                                                   \
     template <> struct TypedClass<TYPE> {                                                          \
         static inline const Class table{                                                           \
-            NAME,                                                                                  \
+            js::typed_array_name<TYPE>,                                                            \
             nullptr,                                                                               \
             {{"@@iterator", &typed_iterator_method}},                                              \
             {},                                                                                    \
@@ -7185,15 +7185,15 @@ template <typename T> struct TypedClass;
              "subarray", "toReversed",    "toLocaleString", "toSorted",                            \
              "toString", "values",        "with",           "BYTES_PER_ELEMENT"}};                 \
     };
-BBL_IR_TYPED_CLASS(std::int8_t, "Int8Array")
-BBL_IR_TYPED_CLASS(std::uint8_t, "Uint8Array")
-BBL_IR_TYPED_CLASS(js::ClampedByte, "Uint8ClampedArray")
-BBL_IR_TYPED_CLASS(std::int16_t, "Int16Array")
-BBL_IR_TYPED_CLASS(std::uint16_t, "Uint16Array")
-BBL_IR_TYPED_CLASS(std::int32_t, "Int32Array")
-BBL_IR_TYPED_CLASS(std::uint32_t, "Uint32Array")
-BBL_IR_TYPED_CLASS(float, "Float32Array")
-BBL_IR_TYPED_CLASS(double, "Float64Array")
+BBL_IR_TYPED_CLASS(std::int8_t)
+BBL_IR_TYPED_CLASS(std::uint8_t)
+BBL_IR_TYPED_CLASS(js::ClampedByte)
+BBL_IR_TYPED_CLASS(std::int16_t)
+BBL_IR_TYPED_CLASS(std::uint16_t)
+BBL_IR_TYPED_CLASS(std::int32_t)
+BBL_IR_TYPED_CLASS(std::uint32_t)
+BBL_IR_TYPED_CLASS(float)
+BBL_IR_TYPED_CLASS(double)
 #undef BBL_IR_TYPED_CLASS
 
 /** An object of a builtin class holding `internal`. */

@@ -295,12 +295,14 @@ template <typename Box> [[nodiscard]] Value dom_rect_of_box(const Box& box) {
     if (start)
         bytes.require_attached();
     if (!start || *start > bytes.byte_length())
-        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
+        js::throw_view_start(js::to_integer_or_infinity(offset));
     std::size_t size = bytes.byte_length() - *start;
     if (length) {
         const auto view = js::to_index(*length);
         if (!view || *view > size)
-            throw js::NamedError("RangeError", "Invalid DataView length");
+            throw js::NamedError("RangeError",
+                                 "Invalid DataView length " +
+                                     js::number_to_string(js::to_integer_or_infinity(*length)));
         size = *view;
     }
     return js::DataView(bytes, *start, size);

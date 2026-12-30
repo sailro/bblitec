@@ -6201,15 +6201,14 @@ function requestedLocales(
  */
 function localeRows(): NativeIntrinsicRow[] {
     const features: readonly Feature[] = ["data:locale"];
-    /** `make(locales, options)` for the locale and options `call` ends with. */
-    const made = (
-        make: string,
+    /** The locales and the options `call` gives, as two arguments. */
+    const requested = (
         type: keyof typeof LOCALE_OPTIONS,
         call: IntrinsicCall,
         spelling: IntrinsicSpelling,
     ): string => {
         const [locale, options] = plainArguments(call, spelling, 0, 2);
-        return `bbl::pal::${make}(${requestedLocales(locale, spelling)}, ${localeOptions(type, options, spelling)})`;
+        return `${requestedLocales(locale, spelling)}, ${localeOptions(type, options, spelling)}`;
     };
     const constructor = (
         name: string,
@@ -6219,7 +6218,7 @@ function localeRows(): NativeIntrinsicRow[] {
         name: `Intl.${name}`,
         features,
         spell: (call, spelling) => ({
-            cpp: `bbl::ir::box_engine(${made(make, type, call, spelling)})`,
+            cpp: `bbl::ir::box_engine(bbl::pal::${make}(${requested(type, call, spelling)}))`,
             held: "value",
         }),
     });
@@ -6246,13 +6245,10 @@ function localeRows(): NativeIntrinsicRow[] {
     ): NativeIntrinsicRow => ({
         name: `Date.prototype.${name}`,
         features,
-        spell: (call, spelling) => {
-            const [locale, options] = plainArguments(call, spelling, 0, 2);
-            return {
-                cpp: `bbl::pal::format_date_time(bbl::ir::date_of(${receiver(call, spelling, "value")}), ${requestedLocales(locale, spelling)}, ${localeOptions("DateTimeFormatOptions", options, spelling)}, bbl::pal::DateTimeComponents::${components})`,
-                held: "string",
-            };
-        },
+        spell: (call, spelling) => ({
+            cpp: `bbl::pal::format_date_time(bbl::ir::date_of(${receiver(call, spelling, "value")}), ${requested("DateTimeFormatOptions", call, spelling)}, bbl::pal::DateTimeComponents::${components})`,
+            held: "string",
+        }),
     });
     return [
         constructor(
@@ -6282,13 +6278,10 @@ function localeRows(): NativeIntrinsicRow[] {
         {
             name: "Number.prototype.toLocaleString",
             features,
-            spell: (call, spelling) => {
-                const value = numberReceiver(call, spelling, "toLocaleString");
-                return {
-                    cpp: `bbl::pal::number_format_format(${made("make_number_format", "NumberFormatOptions", call, spelling)}, ${value})`,
-                    held: "string",
-                };
-            },
+            spell: (call, spelling) => ({
+                cpp: `bbl::pal::format_number(${numberReceiver(call, spelling, "toLocaleString")}, ${requested("NumberFormatOptions", call, spelling)})`,
+                held: "string",
+            }),
         },
         {
             name: "String.prototype.localeCompare",
