@@ -84,6 +84,7 @@ export interface NativeStructFieldsContext {
     readonly spreadCopies: ReadonlyMap<FlowNode, readonly SpreadCopy[]>;
     /** The types parsed JSON is held as with a layout's objects. */
     readonly parsedTypes: ReadonlyMap<IrLayout, ReadonlySet<ts.Type>>;
+    readonly storedUnfollowed: StorageFlowResult["storedUnfollowed"];
     /** How many elements each tuple's literal has. */
     readonly tupleLengths: ReadonlyMap<ArraySite, number>;
     readonly untrackedPlaces: ReadonlySet<FlowNode>;
@@ -281,6 +282,7 @@ export function resolveNativeStructFields(
         placeStores,
         spreadCopies,
         parsedTypes,
+        storedUnfollowed,
         tupleLengths,
         untrackedPlaces,
         opaque,
@@ -643,6 +645,8 @@ export function resolveNativeStructFields(
                 for (const layout of groupLayouts)
                     for (const type of parsedTypes.get(layout) ?? [])
                         parsedAs(parsedMemberType(checker, type, name));
+                for (const slot of slots)
+                    parsedAs(storedUnfollowed.get(slot)?.type);
                 // A spread's copy gives its object's field's kind; of a
                 // field its literals lack, which copies only where set,
                 // its set kind where a member sets the field anyway.
@@ -685,6 +689,7 @@ export function resolveNativeStructFields(
                             slotsOf(from, copy.name).slots.every(
                                 (slot) =>
                                     slot.unknown === undefined &&
+                                    !storedUnfollowed.has(slot) &&
                                     slot.values.length === 0 &&
                                     (placeStores.get(slot)?.length ?? 0) ===
                                         0 &&

@@ -1456,12 +1456,12 @@ export function takesProperty(allocation: Allocation, name: string): boolean {
     const prototype = isFunction(allocation)
         ? Function.prototype
         : libraryPrototype(allocation);
-    return prototype !== undefined && !(name in prototype);
+    return prototype !== undefined && !hasLibraryProperty(prototype, name);
 }
 
-/** Whether `prototype` has the property the checker names `name` (`__@iterator@12` for a well-known symbol's). */
+/** Whether `prototype` has the property named `name`: the checker's `__@iterator@12`, or `ITERATOR_FIELD`, for a well-known symbol's. */
 export function hasLibraryProperty(prototype: object, name: string): boolean {
-    const symbol = /^__@(\w+)@/.exec(name)?.[1];
+    const symbol = /^(?:__)?@@?(\w+)/.exec(name)?.[1];
     if (symbol === undefined) return name in prototype;
     const key: unknown = Reflect.get(Symbol, symbol);
     return typeof key === "symbol" && key in prototype;
