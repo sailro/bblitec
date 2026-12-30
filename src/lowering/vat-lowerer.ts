@@ -79,13 +79,6 @@ constexpr double kVatDefaultFrameRate = ${this.context.doubleLiteral(
                 defaultFrameRate,
             )};
 
-VatData& vat_data(const VatHandle& handle) {
-    if (!handle.vat) {
-        throw std::runtime_error("VatHandle names no VAT.");
-    }
-    return *handle.vat;
-}
-
 } // namespace
 
 ${bake?.source ?? ""}VatHandle attach_vat(

@@ -104,4 +104,38 @@ void update_geometry_deformation_velocity(GeometryDeformationVelocity& state, bo
     }
 }
 
+// src/material/geometry-deformation-hooks.ts#preloadGeometryDeformationVelocity
+inline void preload_geometry_deformation_velocity(const Engine& engine,
+                                                  std::span<const MeshHandle> meshes,
+                                                  bool velocity) {
+    if (velocity && !geometry_deformation_velocity_loaded &&
+        std::any_of(meshes.begin(), meshes.end(), [&](MeshHandle mesh) {
+            if (mesh.value >= engine.meshes.size())
+                return false;
+            const MeshRecord& record = handle_at(engine.meshes, mesh);
+            return !record.thin_instances && !record.vat &&
+                   (record.skeleton_attached || record.morph_targets_attached ||
+                    record.scene_morph_targets);
+        })) {
+        geometry_deformation_velocity_loaded = true;
+    }
+}
+
+// src/frame-graph/geometry-renderer-task.ts#createGeometryRendererTask (its _preload)
+// Returns the families it bridged.
+inline std::uint32_t preload_geometry_task(const Engine& engine, const Scene& scene,
+                                           const GeometryTaskOptions& task) {
+    const std::span<const MeshHandle> meshes(scene.meshes);
+    const std::uint32_t families = geometry_task_families(engine, meshes);
+    if (families & geometry_family_standard) {
+        preload_geometry_deformation_velocity(
+            engine, meshes,
+            std::any_of(task.attachments.begin(), task.attachments.end(),
+                        [](const GeometryTextureDescription& attachment) {
+                            return attachment.type == GeometryTextureType::linear_velocity;
+                        }));
+    }
+    return families;
+}
+
 } // namespace bbl::upstream

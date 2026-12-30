@@ -6,6 +6,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <array>
+#include <span>
 
 namespace bbl::upstream {
 
@@ -17,6 +19,11 @@ inline std::string parallax_texture_format(const TextureData& texture) {
         throw std::runtime_error("Parallax occlusion reads its height texture's format, which "
                                  "this port records for an uploaded RGBA8 image alone.");
     return texture.srgb ? "rgba8unorm-srgb" : "rgba8unorm";
+}
+
+// The base transform the writer reads before it stores over the same lanes.
+inline std::array<float, 4> parallax_base_lanes(std::span<const float> data) {
+    return {data[0], data[1], data[2], data[3]};
 }
 
 } // namespace bbl::upstream

@@ -2053,16 +2053,6 @@ std::array<float, 16> build_splat_world(const SplatMeshRecord& mesh) {
     return trs_matrix(mesh);
 }
 
-SplatSortScratch create_splat_sort_scratch(double vertex_count) {
-    const double bits = splat_sort_bucket_bits(vertex_count);
-    SplatSortScratch scratch;
-    scratch.depths.assign(static_cast<std::size_t>(vertex_count), 0.0f);
-    scratch.counts.assign(
-        static_cast<std::size_t>(1) << static_cast<std::int32_t>(bits),
-        0u);
-    return scratch;
-}
-
 void sort_splats_back_to_front(
     const std::vector<float>& positions,
     double vertex_count,

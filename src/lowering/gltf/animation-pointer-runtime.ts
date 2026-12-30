@@ -85,11 +85,7 @@ export function gltfAnimationPointerRuntimeCpp(): string {
     const refractionIndex = slots.findIndex(
         (slot) => slot.field === "transmission_factor",
     );
-    return `GltfPbrValue gltf_pointer_path(GltfPbrValue value, std::initializer_list<const char*> path) {
-    for (const auto* key : path) value = value.get(key, true);
-    return value;
-}
-struct GltfAnimationPointerMaterial {
+    return `struct GltfAnimationPointerMaterial {
     MaterialHandle handle;
     GltfPbrValue props;
     std::array<double, ${slots.length}> observed{};

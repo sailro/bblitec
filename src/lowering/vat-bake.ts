@@ -154,29 +154,6 @@ export function lowerVatBake(context: LoweringContext): {
     return {
         includes: ["bblite/pinned_records.hpp", ...model.includes],
         source: `
-struct VatMeshView {
-    Engine* engine = nullptr;
-    MeshHandle mesh{};
-    [[nodiscard]] const MeshRecord& record() const { return handle_at(engine->meshes, mesh); }
-    [[nodiscard]] js::Nullable<VatSkeletonView> skeleton() const {
-        const MeshRecord& target = record();
-        if (!target.skinned || target.vat) return {};
-        return VatSkeletonView{static_cast<double>(target.bone_matrices.size())};
-    }
-};
-
-js::Nullable<VatBindingView> vat_binding_of(const VatGroupView& group, const VatMeshView& target) {
-    const AssetRecord* const asset = group.asset();
-    if (!target.skeleton() || !asset || !asset->animation_has_skeleton ||
-        !asset->animation_has_skeleton(target.mesh))
-        return {};
-    if (!asset->animation_cpu_go_to_frame || !asset->animation_bone_palette)
-        throw std::runtime_error(
-            "CPU-only animation evaluation is unavailable for this animation controller");
-    return VatBindingView{asset, target.mesh,
-        static_cast<double>(asset->animation_bone_palette(target.mesh).size())};
-}
-
 ${structs}
 ${declarations}
 ${definitions}

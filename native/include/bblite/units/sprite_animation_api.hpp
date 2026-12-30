@@ -4,9 +4,15 @@
 
 #include <bblite/runtime.hpp>
 
+#include <cstdint>
+
 namespace bbl::upstream {
 
-SpriteAnimationManagerHandle create_sprite_animation_manager(Engine& engine);
+inline SpriteAnimationManagerHandle create_sprite_animation_manager(Engine& engine) {
+    engine.sprite_animation_managers.push_back(SpriteAnimationManagerRecord{});
+    return SpriteAnimationManagerHandle{
+        static_cast<std::uint32_t>(engine.sprite_animation_managers.size() - 1)};
+}
 
 void play_sprite_frame_animation(Engine& engine, SpriteAnimationManagerHandle manager,
                                  SpriteAnimationTarget target, double from, double to, bool loop,

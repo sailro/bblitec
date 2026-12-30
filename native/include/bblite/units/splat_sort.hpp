@@ -5,6 +5,7 @@
 #include <bblite/runtime.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -19,7 +20,13 @@ struct SplatSortScratch {
 /** Sort-key bit width for a cloud. */
 double splat_sort_bucket_bits(double vertex_count);
 
-SplatSortScratch create_splat_sort_scratch(double vertex_count);
+inline SplatSortScratch create_splat_sort_scratch(double vertex_count) {
+    const double bits = splat_sort_bucket_bits(vertex_count);
+    SplatSortScratch scratch;
+    scratch.depths.assign(static_cast<std::size_t>(vertex_count), 0.0f);
+    scratch.counts.assign(static_cast<std::size_t>(1) << static_cast<std::int32_t>(bits), 0u);
+    return scratch;
+}
 
 /**
  * A cloud's world matrix, composed from its own TRS.

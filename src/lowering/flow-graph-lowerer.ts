@@ -2608,12 +2608,6 @@ struct FlowGraphPointerEvent {
     double controller_index = ${controllerIndex};
 };
 
-/** What a graph's accessors resolve against: the engine and its asset. */
-struct FlowGraphHost {
-    Engine& engine;
-    AssetHandle asset;
-};
-
 /**
  * One attached graph (the pin's FgRuntime): its own state plus the drive
  * the scene coordinator and the pointer bridge call.

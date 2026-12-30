@@ -328,25 +328,6 @@ const std::uint8_t* fast_packed_index_stream(
     return fast_packed_stream(buffer, container, views, accessor, 1, expected_component_bytes, accessor.count);
 }
 
-${
-    nonTrianglePrimitives
-        ? `/** The native transport of a prepared primitive's WebGPU topology. */
-MeshTopology gltf_primitive_topology(std::string_view topology) {
-    if (topology == "point-list") return MeshTopology::points;
-    if (topology == "line-list") return MeshTopology::lines;
-    if (topology == "line-strip") return MeshTopology::line_strip;
-    if (topology != "triangle-list" && topology != "triangle-strip")
-        throw std::runtime_error("Unsupported prepared glTF topology.");
-    return MeshTopology::triangles;
-}`
-        : `/** The same transport in a loader that draws triangles alone. */
-MeshTopology gltf_triangle_topology(std::string_view topology) {
-    if (topology != "triangle-list")
-        throw std::runtime_error("Only triangle-list glTF primitives are supported.");
-    return MeshTopology::triangles;
-}`
-}
-
 /**
  * The CPU geometry of \`streams\` in its source winding: the vertex, morph-target
  * and index streams, validated. An absent stream keeps the zeros the pin uploads

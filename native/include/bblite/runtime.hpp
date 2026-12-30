@@ -10863,8 +10863,11 @@ void refresh_rect_area_lighting(Scene& scene);
 // packaged levels of the image generation processed.
 std::shared_ptr<const AreaLightImage> process_area_light_texture(Engine& engine,
                                                                  const std::string& path);
-// A texture the processor did not produce, as `emissionTexture` accepts it.
-std::shared_ptr<const AreaLightImage> unprocessed_area_light_image();
+// A texture the processor did not produce: `emissionTexture` accepts it, a
+// scene snapshot that packs it refuses.
+inline std::shared_ptr<const AreaLightImage> unprocessed_area_light_image() {
+    return std::make_shared<const AreaLightImage>();
+}
 // rect-area-light.ts's `emissionTexture` accessor.
 void set_rect_area_light_emission(Engine& engine, LightHandle light,
                                   std::shared_ptr<const AreaLightImage> image);
@@ -12323,7 +12326,10 @@ void set_mesh_parent(Engine& engine, MeshHandle child, MeshHandle parent);
 void set_mesh_parent(Engine& engine, MeshHandle child, TransformNodeHandle parent);
 void set_asset_root_parent(Engine& engine, AssetHandle child, TransformNodeHandle parent);
 /** The same setParent over a transform-node child; none detaches it. */
-void reparent_transform_node(Engine& engine, TransformNodeHandle child, TransformNodeHandle parent);
+inline void reparent_transform_node(Engine& engine, TransformNodeHandle child,
+                                    TransformNodeHandle parent) {
+    set_scene_node_parent(engine, child, parent);
+}
 /** src/scene/visibility.ts setMeshVisible cascade. */
 void set_mesh_visible(Engine& engine, MeshHandle mesh, bool visible);
 void set_scene_node_visible(Engine& engine, const SceneNodeHandle& node, bool visible);

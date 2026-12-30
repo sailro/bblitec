@@ -30,16 +30,15 @@ test("carries STEP and the non-triangle topologies into the glTF loader", () => 
     assert.ok(plain.source.includes(lowerGltfAnimationEvaluator(context)));
     // The topology handling stays behind the specialization flag, the way
     // upstream keeps `gltf-feature-primitive.js` behind its own predicate.
-    assert.doesNotMatch(plain.source, /MeshTopology::line_strip/);
+    assert.match(plain.source, /gltf_triangle_topology\(/);
+    assert.doesNotMatch(plain.source, /gltf_primitive_topology/);
     assert.doesNotMatch(plain.source, /void gltf_sync_animation_mask\(/);
 
     const exotic = lowerer.lowerLoaderAdapter({
         nonTrianglePrimitives: true,
     });
-    assert.match(exotic.source, /MeshTopology::points/);
-    assert.match(exotic.source, /MeshTopology::lines/);
-    assert.match(exotic.source, /MeshTopology::line_strip/);
-    assert.match(exotic.source, /Unsupported prepared glTF topology/);
+    assert.match(exotic.source, /gltf_primitive_topology\(/);
+    assert.doesNotMatch(exotic.source, /gltf_triangle_topology/);
     // A point or a line has no fragment quad for the pinned flat-normal
     // derivative to read, so a primitive without NORMAL refuses.
     assert.match(exotic.source, /point or line primitive with no NORMAL/);

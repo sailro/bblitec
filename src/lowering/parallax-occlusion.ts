@@ -685,10 +685,6 @@ inline void write_standard_uv_transform_lanes(const StandardMaterialProps& props
     write_standard_uv_transform(props, invert_y, uv);
     std::copy(uv.u.begin(), uv.u.end(), data.begin());
 }
-// The base transform the writer reads before it stores over the same lanes.
-inline std::array<float, 4> parallax_base_lanes(std::span<const float> data) {
-    return {data[0], data[1], data[2], data[3]};
-}
 inline std::optional<std::array<float, 16>> standard_parallax_params(
     const MaterialRecord& material, [[maybe_unused]] const StandardMaterialProps& props,
     std::uint32_t features) {

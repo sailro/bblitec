@@ -1849,16 +1849,6 @@ struct ShadowRefreshGate {
 };
 
 /**
- * The CSM gate's camera terms — \`_cameraChangeKey(camera)\` and the
- * fitted aspect. Mutable camera matrix bytes do not change this key.
- */
-struct CsmCameraKey {
-    double change_key = 0.0;
-    double aspect = 0.0;
-    const CameraRecord* camera = nullptr;
-};
-
-/**
  * The pinned render gate: whether this generator's map must re-render.
  *
  * Every \`render*ShadowMap\` hook opens with the same test and returns

@@ -314,4 +314,11 @@ struct PreparedGltfSplat {
     std::vector<std::uint8_t> rows;
 };
 
+/** Where one document's composed rows start. */
+struct GltfContainerProfile {
+    std::string path;
+    std::uint32_t materials;
+    std::uint32_t meshes;
+};
+
 } // namespace bbl::gltf_detail

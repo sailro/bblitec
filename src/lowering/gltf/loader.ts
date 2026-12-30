@@ -26,7 +26,6 @@ import { lowerGltfAnimationPointerWriters } from "./animation-pointer-writers.js
 import { gltfWeightedAnimationTransportCpp } from "./weighted-animation-transport.js";
 import { lowerGltfAnimationMask } from "./animation-mask.js";
 import { gltfAnimationPointerRuntimeCpp } from "./animation-pointer-runtime.js";
-import { gltfAnimationPointerOwnersCpp } from "./animation-pointer-owners.js";
 import { LightLowerer } from "../light-lowerer.js";
 import { lowerGltfVatPlayback } from "./vat-playback.js";
 import { gltfDeformationStateCpp } from "./deformation-state.js";
@@ -533,7 +532,6 @@ ${body}
                     animationPointers: options.animationPointer
                         ? lowerGltfAnimationPointerWriters(this.context)
                               .source +
-                          gltfAnimationPointerOwnersCpp +
                           gltfAnimationPointerRuntimeCpp() +
                           new LightLowerer(this.context).lowerSpotCone().refresh
                         : "",

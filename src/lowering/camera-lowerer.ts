@@ -22,7 +22,6 @@ import {
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
 import {
-    cameraControlLifecycleHelpers,
     cameraControlPublication,
     lowerCameraControlLifecycle,
 } from "./camera-control-attachment.js";
@@ -966,6 +965,7 @@ void apply_arc_rotate_inertia(CameraRecord& camera);`,
 #include <bblite/upstream/camera_controls.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/pal_dom_events.hpp>
+#include <bblite/units/camera_controls.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -977,8 +977,6 @@ void apply_arc_rotate_inertia(CameraRecord& camera);`,
 #include <string_view>
 
 namespace bbl {
-
-${cameraControlLifecycleHelpers}
 
 void clamp_camera_to_limits(CameraRecord& camera);
 ${mutations.setters()}

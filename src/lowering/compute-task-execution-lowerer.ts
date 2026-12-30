@@ -492,6 +492,6 @@ export function lowerComputeTaskExecution(
         modulePath: taskPath,
         symbolName: "submitComputeTasks",
         header: "",
-        source: `#include <bblite/pal_compute_task_execution.hpp>\nnamespace bbl {\n${computeTaskExecutionGateCpp(context)}\n${computeTaskDispatchRecordingCpp(context, true)}\n${output.join("\n")}\n}\n`,
+        source: `#include <bblite/pal_compute_task_execution.hpp>\n#include <bblite/units/compute_task_recording.hpp>\nnamespace bbl {\n${computeTaskExecutionGateCpp(context)}\n${computeTaskDispatchRecordingCpp(context, true)}\n${output.join("\n")}\n}\n`,
     };
 }

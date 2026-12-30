@@ -19,7 +19,6 @@ import {
     cameraVectorComponentWrite,
 } from "../compiler/camera-setters.js";
 import {
-    cameraControlLifecycleHelpers,
     cameraControlPublication,
     lowerCameraControlLifecycle,
 } from "./camera-control-attachment.js";
@@ -343,13 +342,13 @@ export function lowerConfigurableCameraControls(
 // ${context.provenance(configurableModule, "attachConfigurableFreeControl")}
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/camera_controls.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
 #include <set>
 namespace bbl {
-${cameraControlLifecycleHelpers}
 js::Callback<void()> attach_configurable_free_control(Engine& engine, CameraHandle handle, const Scene& scene, ConfigurableFreeControlOptions options) {
     struct State {
 ${fields.map((field) => `        ${field}`).join("\n")}

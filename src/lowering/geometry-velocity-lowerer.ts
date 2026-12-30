@@ -245,36 +245,7 @@ export class GeometryVelocityLowerer {
                 "createGeometryFragment",
             ).declaration,
         )}`;
-        return `// ${context.provenance(GEOMETRY_DEFORMATION_HOOKS_MODULE, "preloadGeometryDeformationVelocity")}
-inline void preload_geometry_deformation_velocity(const Engine& engine, std::span<const MeshHandle> meshes, bool velocity) {
-    if (velocity && !geometry_deformation_velocity_loaded &&
-        std::any_of(meshes.begin(), meshes.end(), [&](MeshHandle mesh) {
-            if (mesh.value >= engine.meshes.size())
-                return false;
-            const MeshRecord& record = handle_at(engine.meshes, mesh);
-            return !record.thin_instances && !record.vat &&
-                   (record.skeleton_attached || record.morph_targets_attached || record.scene_morph_targets);
-        })) {
-        geometry_deformation_velocity_loaded = true;
-    }
-}
-
-// ${context.provenance(GEOMETRY_RENDERER_TASK_MODULE, "createGeometryRendererTask", "its _preload")}
-// Returns the families it bridged.
-inline std::uint32_t preload_geometry_task(const Engine& engine, const Scene& scene, const GeometryTaskOptions& task) {
-    const std::span<const MeshHandle> meshes(scene.meshes);
-    const std::uint32_t families = geometry_task_families(engine, meshes);
-    if (families & geometry_family_standard) {
-        preload_geometry_deformation_velocity(
-            engine, meshes,
-            std::any_of(task.attachments.begin(), task.attachments.end(), [](const GeometryTextureDescription& attachment) {
-                return attachment.type == GeometryTextureType::linear_velocity;
-            }));
-    }
-    return families;
-}
-
-// ${context.provenance(STANDARD_GEOMETRY_RENDERABLE_MODULE, "_ensureViewResources", `${STANDARD_GEOMETRY_OUTPUT_MODULE}#createGeometryFragment`)}
+        return `// ${context.provenance(STANDARD_GEOMETRY_RENDERABLE_MODULE, "_ensureViewResources", `${STANDARD_GEOMETRY_OUTPUT_MODULE}#createGeometryFragment`)}
 // A Standard velocity view of a skinned or morphed mesh composed before any
 // preload loaded the feature. A morphed one first needs the scene's Standard
 // morph context, which only a morphed mesh the preload skips (instanced or

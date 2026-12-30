@@ -226,21 +226,8 @@ namespace bbl {
             modulePath,
             symbolName,
             header: pinnedHeader(
-                [
-                    "<bblite/runtime.hpp>",
-                    "",
-                    "<array>",
-                    "<cstdint>",
-                    "<vector>",
-                ],
+                ["<bblite/units/env_parse.hpp>", "", "<cstdint>", "<vector>"],
                 `
-struct ParsedEnvironment {
-    std::array<Color3, 9> spherical_harmonics{};
-    std::uint32_t width = 0;
-    std::uint32_t mip_count = 0;
-    std::vector<TextureData> faces;
-};
-
 ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
 `,
             ),
@@ -433,6 +420,7 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
 #include <bblite/runtime.hpp>
 #include <bblite/units/world_bounds.hpp>
 ${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/environment_defaults.hpp>
+#include <bblite/units/environment.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
@@ -1077,12 +1065,7 @@ ${spec.tail}}
                 },
             },
         );
-        return `struct SceneSize {
-    double ground_size;
-    double skybox_size;
-    std::array<double, 3> root_position;
-};
-${body}`;
+        return `${body}`;
     }
 
     private extractConstants(): EnvironmentConstants {

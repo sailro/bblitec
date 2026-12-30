@@ -4,7 +4,9 @@
 
 #include <bblite/runtime.hpp>
 
+#include <array>
 #include <cstdint>
+#include <vector>
 
 namespace bbl::env_parse_detail {
 
@@ -31,3 +33,15 @@ inline void set_color_channel(Color3& color, int channel, float value) {
 }
 
 } // namespace bbl::env_parse_detail
+
+namespace bbl::upstream {
+
+/** What a .env file decodes to. */
+struct ParsedEnvironment {
+    std::array<Color3, 9> spherical_harmonics{};
+    std::uint32_t width = 0;
+    std::uint32_t mip_count = 0;
+    std::vector<TextureData> faces;
+};
+
+} // namespace bbl::upstream

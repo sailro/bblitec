@@ -50,4 +50,12 @@ inline std::shared_ptr<ComputeBindingSet>
 compute_dispatch_bindings(const std::shared_ptr<ComputeDispatch>& value) {
     return value->bindings;
 }
+inline std::optional<ComputeOffsets>
+compute_zero_offsets(const std::optional<std::vector<std::vector<double>>>& values,
+                     std::size_t index) {
+    if (!values || index >= values->size())
+        return {};
+    return ComputeOffsets((*values)[index].begin(), (*values)[index].end());
+}
+
 } // namespace bbl

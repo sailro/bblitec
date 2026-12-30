@@ -58,9 +58,43 @@ struct VatBindingView {
     }
 };
 
+/** A mesh a clip is baked for. */
+struct VatMeshView {
+    Engine* engine = nullptr;
+    MeshHandle mesh{};
+    [[nodiscard]] const MeshRecord& record() const { return handle_at(engine->meshes, mesh); }
+    [[nodiscard]] js::Nullable<VatSkeletonView> skeleton() const {
+        const MeshRecord& target = record();
+        if (!target.skinned || target.vat)
+            return {};
+        return VatSkeletonView{static_cast<double>(target.bone_matrices.size())};
+    }
+};
+
+/** The binding of the skeleton `group` drives `target` through, none without one. */
+inline js::Nullable<VatBindingView> vat_binding_of(const VatGroupView& group,
+                                                   const VatMeshView& target) {
+    const AssetRecord* const asset = group.asset();
+    if (!target.skeleton() || !asset || !asset->animation_has_skeleton ||
+        !asset->animation_has_skeleton(target.mesh))
+        return {};
+    if (!asset->animation_cpu_go_to_frame || !asset->animation_bone_palette)
+        throw std::runtime_error(
+            "CPU-only animation evaluation is unavailable for this animation controller");
+    return VatBindingView{asset, target.mesh,
+                          static_cast<double>(asset->animation_bone_palette(target.mesh).size())};
+}
+
 } // namespace bbl
 
 namespace bbl::vat_detail {
+
+inline VatData& vat_data(const VatHandle& handle) {
+    if (!handle.vat) {
+        throw std::runtime_error("VatHandle names no VAT.");
+    }
+    return *handle.vat;
+}
 
 inline MeshRecord& vat_mesh(Engine& engine, MeshHandle mesh) {
     return bbl::handle_at(engine.meshes, mesh);

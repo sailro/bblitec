@@ -8,7 +8,6 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { gltfAnimationPointerRuntimeCpp } from "../src/lowering/gltf/animation-pointer-runtime.js";
 import { lowerGltfAnimationPointerWriters } from "../src/lowering/gltf/animation-pointer-writers.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import { gltfAnimationPointerOwnersCpp } from "../src/lowering/gltf/animation-pointer-owners.js";
 import { lowerGltfMaterialProperties } from "../src/lowering/gltf/material-properties.js";
 import {
     transpileCommonJs,
@@ -267,7 +266,6 @@ test("bound source writers retain aliases and refresh independent native materia
 namespace bbl {
 using namespace gltf_detail;
 const auto source_image = std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{7});
-${gltfAnimationPointerOwnersCpp}
 ${lowered.source}
 ${gltfAnimationPointerRuntimeCpp()}
 ${cppFunction(spot, "void refresh_spot_light_cone(")}

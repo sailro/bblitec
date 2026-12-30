@@ -8,6 +8,7 @@
 #include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <nlohmann/json.hpp>
+#include <bblite/pinned_records.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <limits>
+#include <string_view>
 
 namespace bbl::export_gltf_detail {
 
@@ -385,6 +388,136 @@ inline std::optional<NodeKey> light_parent_of(const LightRecord& light) {
         asset && asset->value != invalid_handle)
         refuse_export("a light parented to a loaded asset");
     return std::nullopt;
+}
+
+/** One export's file, tables and warnings. */
+struct ExportContext {
+    const Engine& engine;
+    ExportBuffers buffers;
+    json nodes = json::array();
+    json meshes = json::array();
+    json materials = json::array();
+    json textures = json::array();
+    json images = json::array();
+    json cameras = json::array();
+    json extensions = json::object();
+    json scene_nodes = json::array();
+    std::vector<std::string> extensions_used;
+    std::unordered_set<std::string> extensions_seen;
+    std::unordered_map<NodeKey, std::size_t, NodeKeyHash> node_index;
+    std::unordered_map<NodeKey, bool, NodeKeyHash> node_convert;
+    std::unordered_map<std::string, std::size_t> accessor_cache;
+    std::unordered_map<std::size_t, std::size_t> zero_uv_accessors;
+    std::unordered_map<std::string, std::size_t> mesh_cache;
+    std::unordered_map<std::string, std::size_t> material_cache;
+    std::unordered_set<std::size_t> materials_using_uv0;
+    std::unordered_map<std::string, std::vector<std::size_t>> image_dedup;
+    std::vector<PendingImage> image_pixels;
+    std::vector<std::string> warnings;
+    /** What the exporter puts before each warning it reports. */
+    std::string_view warning_prefix;
+
+    ExportContext(const Engine& eng, std::string_view prefix)
+        : engine(eng), warning_prefix(prefix) {}
+
+    /** Reports what is written once per export, whether or not it succeeds. */
+    ~ExportContext() {
+        for (const std::string& message : warnings)
+            pinned::console_line(std::string(warning_prefix) + message);
+    }
+    ExportContext(const ExportContext&) = delete;
+    ExportContext& operator=(const ExportContext&) = delete;
+
+    void warn(std::string message) {
+        if (std::find(warnings.begin(), warnings.end(), message) == warnings.end())
+            warnings.push_back(std::move(message));
+    }
+
+    void use_extension(const std::string& ext) {
+        if (extensions_seen.insert(ext).second)
+            extensions_used.push_back(ext);
+    }
+
+    void attach_extension(json& owner, const std::string& ext, json payload) {
+        owner["extensions"][ext] = std::move(payload);
+        use_extension(ext);
+    }
+};
+
+inline void write_texture_transform(ExportContext& ctx, json& info,
+                                    const TextureSlotMapping& mapping) {
+    if (!mapping.transform)
+        return;
+    const auto& t = *mapping.transform;
+    json payload = json::object();
+    if (t.offset[0] != 0.0 || t.offset[1] != 0.0)
+        payload["offset"] = json::array({t.offset[0], t.offset[1]});
+    if (t.scale[0] != 1.0 || t.scale[1] != 1.0)
+        payload["scale"] = json::array({t.scale[0], t.scale[1]});
+    if (t.rotation != 0.0)
+        payload["rotation"] = t.rotation;
+    if (payload.empty())
+        return;
+    if (mapping.tex_coord != 0)
+        payload["texCoord"] = mapping.tex_coord;
+    ctx.use_extension("KHR_texture_transform");
+    info["extensions"]["KHR_texture_transform"] = std::move(payload);
+}
+
+inline std::size_t zero_uv_accessor(ExportContext& ctx, std::size_t count) {
+    if (const auto it = ctx.zero_uv_accessors.find(count); it != ctx.zero_uv_accessors.end())
+        return it->second;
+    const std::vector<float> zeros(count * 2u, 0.0f);
+    const std::size_t bv =
+        ctx.buffers.add_buffer_view(zeros.data(), zeros.size() * sizeof(float), kArrayBuffer);
+    const std::size_t acc = ctx.buffers.add_accessor(bv, kComponentFloat, count, "VEC2");
+    ctx.zero_uv_accessors.emplace(count, acc);
+    return acc;
+}
+
+template <typename Build>
+std::size_t float_accessor(ExportContext& ctx, const std::string& cache_key, std::size_t components,
+                           std::size_t count, bool with_bounds, Build&& build) {
+    if (const auto it = ctx.accessor_cache.find(cache_key); it != ctx.accessor_cache.end())
+        return it->second;
+    const std::vector<float> data = build();
+    const std::size_t bv =
+        ctx.buffers.add_buffer_view(data.data(), data.size() * sizeof(float), kArrayBuffer);
+    const char* type = components == 2 ? "VEC2" : (components == 3 ? "VEC3" : "VEC4");
+    std::vector<double> min_v;
+    std::vector<double> max_v;
+    if (with_bounds && count > 0) {
+        min_v.assign(components, std::numeric_limits<double>::infinity());
+        max_v.assign(components, -std::numeric_limits<double>::infinity());
+        for (std::size_t i = 0; i < count; ++i) {
+            for (std::size_t c = 0; c < components; ++c) {
+                const double v = static_cast<double>(data[i * components + c]);
+                min_v[c] = std::min(min_v[c], v);
+                max_v[c] = std::max(max_v[c], v);
+            }
+        }
+    }
+    const std::size_t acc =
+        ctx.buffers.add_accessor(bv, kComponentFloat, count, type, with_bounds ? &min_v : nullptr,
+                                 with_bounds ? &max_v : nullptr);
+    ctx.accessor_cache.emplace(cache_key, acc);
+    return acc;
+}
+
+inline std::size_t index_accessor(ExportContext& ctx, const std::vector<std::uint32_t>& indices,
+                                  bool keeps_u32) {
+    const std::uint32_t max_idx =
+        indices.empty() ? 0u : *std::max_element(indices.begin(), indices.end());
+    // 65535 is the 16-bit primitive-restart value.
+    if (!keeps_u32 && max_idx < 65535u) {
+        const std::vector<std::uint16_t> narrow(indices.begin(), indices.end());
+        const std::size_t bv = ctx.buffers.add_buffer_view(
+            narrow.data(), narrow.size() * sizeof(std::uint16_t), kElementArrayBuffer);
+        return ctx.buffers.add_accessor(bv, kComponentUnsignedShort, narrow.size(), "SCALAR");
+    }
+    const std::size_t bv = ctx.buffers.add_buffer_view(
+        indices.data(), indices.size() * sizeof(std::uint32_t), kElementArrayBuffer);
+    return ctx.buffers.add_accessor(bv, kComponentUnsignedInt, indices.size(), "SCALAR");
 }
 
 } // namespace bbl::export_gltf_detail

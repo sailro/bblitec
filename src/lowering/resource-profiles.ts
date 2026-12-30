@@ -27,13 +27,7 @@ export function gltfContainerProfilesCpp(
                 `        {asset_path(${JSON.stringify(profile.output)}), ${profile.materials}u, ${profile.meshes}u},`,
         )
         .join("\n");
-    return `struct GltfContainerProfile {
-    std::string path;
-    std::uint32_t materials;
-    std::uint32_t meshes;
-};
-
-const GltfContainerProfile& gltf_container_profile(const std::string& path) {
+    return `const GltfContainerProfile& gltf_container_profile(const std::string& path) {
     static const std::vector<GltfContainerProfile> profiles{
 ${rows}
     };

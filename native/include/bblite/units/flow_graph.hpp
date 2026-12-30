@@ -14,6 +14,12 @@
 
 namespace bbl::flow_graph_detail {
 
+/** What a graph's accessors resolve against: the engine and its asset. */
+struct FlowGraphHost {
+    Engine& engine;
+    AssetHandle asset;
+};
+
 // BBLITE_RUNTIME_TRACE, read the way the PAL reads it: the attach, each
 // pick the bridge takes and each node it dispatches print a line, so an
 // input replay can assert what a tap selected by name.

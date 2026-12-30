@@ -69,4 +69,14 @@ struct ShadowCaster {
     std::array<double, 3> bounds_max{};
 };
 
+/**
+ * The CSM gate's camera terms — `_cameraChangeKey(camera)` and the
+ * fitted aspect. Mutable camera matrix bytes do not change this key.
+ */
+struct CsmCameraKey {
+    double change_key = 0.0;
+    double aspect = 0.0;
+    const CameraRecord* camera = nullptr;
+};
+
 } // namespace bbl::upstream

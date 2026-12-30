@@ -342,12 +342,6 @@ void set_rect_area_light_emission(Engine& engine, LightHandle light,
         ${bump}
     }
 }
-
-// A texture processAreaLightTexture did not produce: accepted by the
-// accessor, refused when a scene snapshot packs it.
-std::shared_ptr<const AreaLightImage> unprocessed_area_light_image() {
-    return std::make_shared<const AreaLightImage>();
-}
 `;
     }
 
