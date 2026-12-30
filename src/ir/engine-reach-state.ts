@@ -2,6 +2,7 @@
  * Shared state (`ReachState`), reached value types, and core helpers for
  * engine reach (`src/ir/engine-reach*.ts`).
  */
+import { registerSceneTopology } from "../compiler/admissions.js";
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
@@ -123,6 +124,7 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
+import type { SceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
@@ -940,14 +942,21 @@ export function ssrSettingField(
     return undefined;
 }
 
+/** One density source an `enableVolumetricFog` call may pass; `shader` null for none. */
+export interface FogDensityChoice {
+    readonly shader: string | null;
+    readonly uniformFloatCount: number;
+    readonly sampleExpression: string | null;
+    /** The run calls the source: it has a `writeUniforms`, `validate` or `isEmpty`. */
+    readonly called: boolean;
+}
+
 export interface VolumetricFogReachBuilder {
     programId: number;
     depthMapping: VolumetricFogDepthMapping;
     rayDistanceSampling: boolean;
     temporalReprojection: boolean;
-    densityShader: string | null;
-    densityUniformFloatCount: number;
-    densitySampleExpression: string | null;
+    density: FogDensityChoice;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
     sunIdentity?: ObjectFacts["lightIdentity"];
     /** Set where the run chooses the sun: any light the scene has. */
@@ -985,10 +994,7 @@ export interface VolumetricFogReachBuilder {
     rayDistanceChoices?: readonly boolean[];
     temporalChoices?: readonly boolean[];
     sunShadowChoices?: readonly ("none" | "esm" | "pcf" | "csm")[];
-    densityChoices?: readonly {
-        readonly shader: string | null;
-        readonly uniformFloatCount: number;
-    }[];
+    densityChoices?: readonly FogDensityChoice[];
     /** Populated during finalization when multiple fog programs are generated for this builder. */
     variantPrograms?: {
         readonly ray: boolean;
@@ -1715,6 +1721,19 @@ export class ReachState {
     propertyGroups: boolean;
     /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
     readonly registeredTopologies: Array<ObjectFacts["sceneTopologyState"]>;
+    /** Each registration's scenes, one per walk of its call: its topology, or none where the reach knows no scene. */
+    readonly sceneRegistrationTopologies: Map<
+        IrExpression,
+        ObjectFacts["sceneTopologyState"][]
+    >;
+    /** The assignments of a local the reach followed in run order. */
+    readonly followedAssigns: Set<IrExpression>;
+    /** The calls that load a scene's environment. */
+    readonly environmentLoads: Set<IrExpression>;
+    /** What each `addToScene` call adds. */
+    readonly sceneAdditions: Map<IrExpression, SceneAddition>;
+    /** Each `Object.assign` giving a mesh its material, and whether every walk of it knew both (`recordAssignedMaterial`). */
+    readonly assignedMaterials: Map<IrExpression, boolean>;
     /**
      * How deep the reach walks code out of run order (`reachUnordered`):
      * there a record may be one of several the run makes (a mesh's
@@ -2163,6 +2182,11 @@ export class ReachState {
         this.started = false;
         this.propertyGroups = false;
         this.registeredTopologies = [];
+        this.sceneRegistrationTopologies = new Map();
+        this.followedAssigns = new Set();
+        this.environmentLoads = new Set();
+        this.sceneAdditions = new Map();
+        this.assignedMaterials = new Map();
         this.unorderedDepth = 0;
         this.walkedFunctions = [];
         this.sceneManifest = new SceneManifestRecorder({
@@ -2516,7 +2540,7 @@ function inCallback(state: ReachState): boolean {
 export function reachFeature(
     state: ReachState,
     feature: Feature,
-    site: ts.Node,
+    site?: ts.Node,
 ): void {
     if (!state.realmFrame && featureRequiresApplicationRealm(feature))
         state.operationRealm = true;
@@ -2532,11 +2556,38 @@ export function reachFeature(
             realm: state.facts.realm,
             entry: state.sourceFile,
             entryName: state.fileName,
-            fail: (node, message) => refuse(node ?? site, message),
+            fail: (node, message) =>
+                refuse(node ?? site ?? state.sourceFile, message),
         },
         feature,
         site,
     );
+}
+
+/** Records that `call` registers `scene`. */
+export function registerReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const value = sceneValue(scene);
+    registerSceneTopology(state.registeredTopologies, value);
+    const topologies = state.sceneRegistrationTopologies.get(call);
+    if (topologies) topologies.push(value?.sceneTopologyState);
+    else
+        state.sceneRegistrationTopologies.set(call, [
+            value?.sceneTopologyState,
+        ]);
+}
+
+/** Records that `call` loads the environment of `scene`. */
+export function loadReachedEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    state.environmentLoads.add(call);
+    state.sceneManifest.recordSceneEnvironment(sceneValue(scene));
 }
 
 /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */

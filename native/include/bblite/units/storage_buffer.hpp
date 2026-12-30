@@ -20,7 +20,7 @@ inline std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const E
     std::vector<StorageBufferHandle> result;
     for (std::uint32_t slot = 0; slot < engine.storage_buffers.size(); ++slot)
         if (const auto& record = engine.storage_buffers[slot]; record.registered)
-            result.push_back(StorageBufferHandle{slot, {}, record.generation});
+            result.push_back(StorageBufferHandle{slot, {}, record.generation, record.byte_length});
     return result;
 }
 

@@ -14,6 +14,7 @@ import {
     heldEntry,
     heldEquals,
     membersOf,
+    structOf,
     typedOf,
     type Held,
 } from "./intrinsics.js";
@@ -1233,23 +1234,42 @@ function returnedHeld(scope: Scope): Held {
 }
 
 /**
- * `yield value` as a statement: the coroutine suspends with the value;
- * `yield* iterable` yields each value of the iteration, which closes
- * the delegate when the generator is closed during it.
+ * `yield value` as a statement: the coroutine suspends with the value,
+ * awaited in an async generator; `yield* iterable` yields each value of
+ * the iteration, which closes the delegate when the generator is closed
+ * during it. An async generator passes its `return` and `throw` on to the
+ * delegate.
  */
 export function yieldStatement(
     this: ProgramEmitter,
     expression: IrExpression & { kind: "yield" },
     scope: Scope,
 ): string[] {
-    if (!expression.delegate)
-        return [
-            `co_yield ${expression.value ? this.expression(expression.value, "value", scope) : UNDEFINED_VALUE_CPP};`,
-        ];
+    const value = expression.value
+        ? this.expression(expression.value, "value", scope)
+        : UNDEFINED_VALUE_CPP;
     const iteration = this.temporary();
+    if (scope.function.async) {
+        if (!expression.delegate)
+            return [`co_yield co_await bbl::ir::awaited(${value});`];
+        const step = this.temporary();
+        const received = this.temporary();
+        return braced([
+            `bbl::ir::AsyncIteration ${iteration}(${value});`,
+            `auto ${step} = co_await ${iteration}.next();`,
+            `while (!${step}.done) {`,
+            ...indent([
+                `const auto ${received} = co_yield bbl::js::Delegated<bbl::ir::Value>{*${step}.value};`,
+                `${step} = co_await ${iteration}.resumed(${received});`,
+                `if (${step}.done && ${received}.index() == 1) co_await bbl::js::GeneratorReturn<bbl::ir::Value>{*${step}.value};`,
+            ]),
+            "}",
+        ]);
+    }
+    if (!expression.delegate) return [`co_yield ${value};`];
     const next = this.temporary();
     return braced([
-        `bbl::ir::Iteration ${iteration}(${this.expression(expression.value!, "value", scope)});`,
+        `bbl::ir::Iteration ${iteration}(${value});`,
         ...this.leavingIteration(iteration, scope, [
             `while (auto ${next} = ${iteration}.next()) co_yield std::move(*${next});`,
         ]),
@@ -1458,6 +1478,8 @@ export function nativeRangeLoop(
     const { local } = statement;
     const source = this.temporary();
     const each = this.temporary();
+    // It names the container's own member, which the body may replace.
+    this.unchanging.delete(each);
     return this.withTarget(scope, "loop", statement.label, (target) => [
         "{",
         ...indent([
@@ -1587,10 +1609,12 @@ export function forOfStatement(
         const values = this.temporary();
         const index = this.temporary();
         const local = statement.local;
+        const dense = this.storage.dense(statement.iterable);
         const bound = (read: string): string => {
-            const array = statement.skipsHoles
-                ? `bbl::js::array_without_holes(${read})`
-                : read;
+            const array =
+                statement.skipsHoles && !dense
+                    ? `bbl::js::array_without_holes(${read})`
+                    : read;
             return suspends(statement.body)
                 ? `const auto ${values} = ${array};`
                 : this.evaluatedOnce("auto", values, array, {
@@ -1598,14 +1622,17 @@ export function forOfStatement(
                   });
         };
         // A local that holds undefined takes a hole's, NaN where it is
-        // read as a number.
+        // read as a number; a struct's reference has a none of its own.
         const kind = this.localHeld(local);
         const item =
             kind !== "value" && heldEquals(kind, elements)
                 ? {
                       cpp: `bbl::ir::read_now(${
-                          elements === "number" &&
-                          this.storage.lenientLocal(local)
+                          dense ||
+                          (elements === "number"
+                              ? this.storage.lenientLocal(local)
+                              : structOf(elements) !== undefined &&
+                                !this.refusesHole(local, elements))
                               ? `${values}[${index}]`
                               : `bbl::js::array_item${this.absentIsNull(elements) ? "<true>" : ""}(${values}, ${index})`
                       })`,

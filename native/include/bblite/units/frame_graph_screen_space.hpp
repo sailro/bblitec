@@ -21,9 +21,7 @@ inline Vec3d screen_space_light_direction(const Engine& engine,
     if (task.light_direction.light.value == invalid_handle) {
         return task.light_direction.value;
     }
-    const Vec3& direction = bbl::handle_at(engine.lights, task.light_direction.light).direction;
-    return Vec3d{static_cast<double>(direction.x), static_cast<double>(direction.y),
-                 static_cast<double>(direction.z)};
+    return bbl::handle_at(engine.lights, task.light_direction.light).direction;
 }
 
 } // namespace bbl::frame_graph_screen_space_detail

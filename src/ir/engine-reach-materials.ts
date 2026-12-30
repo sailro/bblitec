@@ -40,7 +40,7 @@ import {
     effectWrapperRecord,
 } from "../compiler/intrinsics/effect.js";
 import {
-    checkTaskTextureSlot,
+    checkRenderTextureSlot,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import {
@@ -56,7 +56,6 @@ import {
 import {
     type DecidedPbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
-    PBR_WHITE_FALLBACK_CPP,
     pbrMaterialOptionsCpp,
     type PbrMaterialOptionValues,
     pbrMaterialSettings,
@@ -276,7 +275,6 @@ export interface RuntimeShaderDefault {
     /** When set, `index` names a spread element whose runtime list holds the uniform at `spreadIndex`. */
     readonly spreadIndex?: number;
     readonly name: string;
-    readonly components: number;
     readonly lifted: boolean;
 }
 
@@ -472,7 +470,6 @@ export function sceneShaderMaterial(
                     ? { spreadIndex: runtimeLocation.spreadIndex }
                     : {}),
                 name,
-                components,
                 lifted: liftedEntries.has(index),
             });
         else if (defaultValue !== undefined) {
@@ -486,7 +483,13 @@ export function sceneShaderMaterial(
                 fail(
                     `Shader uniform default '${name}' is ${components} number(s) generation knows here.`,
                 );
-            uniformDefaults.push({ name, values });
+            uniformDefaults.push({
+                name,
+                values,
+                ...(components === 1 && Array.isArray(defaultValue)
+                    ? { form: "list" as const }
+                    : {}),
+            });
         }
         return signature;
     });
@@ -1848,9 +1851,8 @@ function isFourChannels(
 /**
  * A created PBR material: the props emission evaluates at run time bound
  * first, in source order, as the props evaluate before the call; the
- * creation from the decided options, a slot whose texture attaches after
- * it taking the neutral white (`pbrMaterialOptionsCpp`); then its textures
- * attached and its own settings (`pbrMaterialSettings`).
+ * creation from the decided options (`pbrMaterialOptionsCpp`); then its
+ * textures attached and its own settings (`pbrMaterialSettings`).
  */
 export function createdPbrMaterialCpp(
     engine: string,
@@ -1863,15 +1865,7 @@ export function createdPbrMaterialCpp(
     attach?: (engine: string, material: string) => string,
 ): string {
     const { textures } = runTime;
-    const creation = create(
-        pbrMaterialOptionsCpp(
-            decided,
-            textures.baseColor === undefined
-                ? PBR_WHITE_FALLBACK_CPP
-                : undefined,
-            textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
-        ),
-    );
+    const creation = create(pbrMaterialOptionsCpp(decided));
     // A run-time binding is a field of the props, so props are present.
     const bindings =
         runTime.bindings.length === 0 || props === undefined
@@ -2488,8 +2482,8 @@ export function ssaoGeometryInput(
 }
 
 /**
- * A render-texture slot's value (`describe`): a render target, or a texture
- * a task publishes that the slot takes (`checkTaskTextureSlot`).
+ * A render-texture slot's value (`describe`): a render target or a texture
+ * a task publishes, of those the slot takes (`checkRenderTextureSlot`).
  */
 export function renderTextureSlot(
     state: ReachState,
@@ -2508,10 +2502,12 @@ export function renderTextureSlot(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
         );
-    if (texture)
-        checkTaskTextureSlot(texture.facts, describe, slot, (message) =>
-            refuse(value.node, message),
-        );
+    checkRenderTextureSlot(
+        texture?.facts ?? { renderTextureSource: "render-target" },
+        describe,
+        slot,
+        (message) => refuse(value.node, message),
+    );
 }
 
 /** A slot taking a render target (`describe`): a texture a task publishes is none. */
@@ -3352,12 +3348,18 @@ export function pbrMaterialValues(
     // A uniform the material's block reads (`decidePbrMaterialOptions`):
     // generation's number, or one bound at run time from its field, which
     // the composition row then leaves to the pin's default.
-    const uniform = (name: string) => {
+    const uniform = (name: string, precision: "float" | "double" = "float") => {
         const value = field(name);
         if (!value) return undefined;
         const known = generationValue(value);
         if (typeof known === "number" && Number.isFinite(known))
-            return { cpp: floatLiteral(known), value: known };
+            return {
+                cpp:
+                    precision === "float"
+                        ? floatLiteral(known)
+                        : doubleLiteral(known),
+                value: known,
+            };
         if (
             known !== UNKNOWN_AT_GENERATION ||
             !holdsOnly(value.type, ["number"])
@@ -3372,7 +3374,10 @@ export function pbrMaterialValues(
             statement: (spelled) =>
                 `const double ${local} = ${spelled.number?.() ?? spelled.fail(`createPbrMaterial's ${name} is not held as a number here.`)};`,
         });
-        return { cpp: `static_cast<float>(${local})`, value: undefined };
+        return {
+            cpp: precision === "float" ? `static_cast<float>(${local})` : local,
+            value: undefined,
+        };
     };
     const flag = (name: string) => {
         const value = field(name);
@@ -3403,8 +3408,8 @@ export function pbrMaterialValues(
               }
             : {}),
         ...(baseColorFactor ? { baseColorFactor } : {}),
-        metallicFactor: uniform("metallicFactor"),
-        roughnessFactor: uniform("roughnessFactor"),
+        metallicFactor: uniform("metallicFactor", "double"),
+        roughnessFactor: uniform("roughnessFactor", "double"),
         directIntensity: uniform("directIntensity"),
         environmentIntensity,
         // The props' own number, which the material keeps for a read.

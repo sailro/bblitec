@@ -454,11 +454,11 @@ double ui_canvas_height(Engine& engine, UiElementHandle element) {
 }
 
 void ui_canvas_set_fill_style(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.fill_style = std::move(value);
+    pal::set_canvas_fill_style(ui_canvas(engine, element), std::move(value));
 }
 
 void ui_canvas_set_stroke_style(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.stroke_style = std::move(value);
+    pal::set_canvas_color(ui_canvas(engine, element).drawing.stroke_style, std::move(value));
 }
 
 void ui_canvas_set_line_width(Engine& engine, UiElementHandle element, double value) {
@@ -572,16 +572,9 @@ void retain_canvas_shadow(UiElementRecord::CanvasState& canvas,
     const double bottom = std::ceil(std::min(bounds.bottom, canvas.height + reach) + reach);
     if (right - left <= 2.0 * reach || bottom - top <= 2.0 * reach)
         return;
-    pal::CanvasRaster raster{static_cast<long long>(left),
-                             static_cast<long long>(top),
-                             static_cast<long long>(right - left),
-                             static_cast<long long>(bottom - top),
-                             {},
-                             true};
+    auto raster = pal::raster_canvas_draw(shape, {left, top, right, bottom});
     const auto columns = static_cast<int>(raster.columns);
     const auto rows = static_cast<int>(raster.rows);
-    raster.pixels.resize(static_cast<std::size_t>(columns) * rows * 4);
-    pal::paint_canvas_draw(raster, shape);
     std::vector<float> alpha(static_cast<std::size_t>(columns) * rows);
     for (std::size_t index = 0; index < alpha.size(); ++index)
         alpha[index] = raster.pixels[index * 4 + 3] / 255.0f;
@@ -1009,7 +1002,7 @@ void ui_canvas_set_text_baseline(Engine& engine, UiElementHandle element, std::s
 }
 
 void ui_canvas_set_shadow_color(Engine& engine, UiElementHandle element, std::string value) {
-    ui_canvas(engine, element).drawing.shadow_color = std::move(value);
+    pal::set_canvas_color(ui_canvas(engine, element).drawing.shadow_color, std::move(value));
 }
 
 void ui_canvas_set_shadow_blur(Engine& engine, UiElementHandle element, double value) {
@@ -1038,6 +1031,7 @@ void ui_canvas_fill_text(Engine& engine, UiElementHandle element, std::string te
     draw.text = std::move(text);
     draw.shadow_color = state.shadow_color;
     draw.shadow_blur = state.shadow_blur;
+    draw.ink = std::make_shared<UiElementRecord::CanvasTextInk>();
     canvas.draws.push_back(std::move(draw));
     mark_canvas_changed(engine, canvas);
 }
@@ -1263,7 +1257,7 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     auto& cache = projected.canvas_cache;
     const auto cache_draw = [&](const UiElementRecord::CanvasDrawCommand& draw) {
         if (draw.kind == UiElementRecord::CanvasDrawCommand::Kind::Text) {
-            cache_canvas_text(draw, scale_x, scale_y, cache.draws);
+            cache_canvas_text(draw, canvas, scale_x, scale_y, cache.draws);
             return;
         }
         const CanvasBounds surface{0.0, 0.0, canvas.width, canvas.height};
@@ -1298,7 +1292,7 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     }
     for (auto& cached : cache.draws) {
         if (cached.text_face)
-            cached.text_geometry.Render(offset, cached.text_texture);
+            cached.render_text(context->GetRenderManager(), offset);
         else
             render_interface.RenderGeometryWithSampling(
                 cached.geometry, offset,
@@ -1308,8 +1302,69 @@ void UiRmlRuntime::render_canvas(UiElementHandle handle, Rml::Element& element) 
     }
 }
 
-void UiRmlRuntime::cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw, double scale_x,
+void UiCachedCanvasDraw::render_text(Rml::RenderManager& manager, Rml::Vector2f offset) const {
+    if (!clip)
+        return text_geometry.Render(offset, text_texture);
+    const Rml::RenderState state = manager.GetState();
+    Rml::ClipMaskGeometryList masks;
+    const auto add = [&](Rml::ClipMaskOperation operation, Rml::Geometry& geometry) {
+        if (geometry)
+            masks.push_back({operation, &geometry, offset, &state.transform});
+    };
+    add(Rml::ClipMaskOperation::SetInverse, clip->cleared);
+    add(masks.empty() ? Rml::ClipMaskOperation::Set : Rml::ClipMaskOperation::Intersect,
+        clip->surface);
+    for (auto mask : state.clip_mask_list) {
+        if (mask.operation == Rml::ClipMaskOperation::Set)
+            mask.operation = Rml::ClipMaskOperation::Intersect;
+        masks.push_back(mask);
+    }
+    manager.SetClipMask(std::move(masks));
+    text_geometry.Render(offset, text_texture);
+    manager.SetState(state);
+}
+
+namespace {
+using CanvasGlyphs = std::vector<std::pair<Rml::Geometry, Rml::Texture>>;
+
+/** The blurred image of `glyphs` over `size` pixels from `origin`. */
+Rml::CallbackTexture blurred_canvas_glyphs(Rml::RenderManager& render_manager,
+                                           std::shared_ptr<const CanvasGlyphs> glyphs,
+                                           Rml::Vector2f origin, Rml::Vector2i size, float sigma) {
+    return render_manager.MakeCallbackTexture([glyphs = std::move(glyphs), origin, size,
+                                               sigma](const Rml::CallbackTextureInterface& output) {
+        auto& manager = output.GetRenderManager();
+        const Rml::RenderState state = manager.GetState();
+        manager.ResetState();
+        manager.SetScissorRegion(Rml::Rectanglei::FromSize(size));
+        const auto region = manager.GetScissorRegion();
+        const bool visible = region.Width() > 0 && region.Height() > 0;
+        if (visible) {
+            manager.PushLayer();
+            manager.PushLayer();
+            for (const auto& [geometry, texture] : *glyphs)
+                geometry.Render(-origin, texture);
+            auto blur = manager.CompileFilter("blur", {{"sigma", Rml::Variant(sigma)}});
+            Rml::FilterHandleList filters;
+            blur.AddHandleTo(filters);
+            manager.CompositeLayers(manager.GetTopLayer(), manager.GetNextLayer(),
+                                    Rml::BlendMode::Blend, filters);
+            manager.PopLayer();
+            output.SaveLayerAsTexture();
+            manager.PopLayer();
+        }
+        manager.SetState(state);
+        return visible;
+    });
+}
+} // namespace
+
+void UiRmlRuntime::cache_canvas_text(const UiElementRecord::CanvasDrawCommand& draw,
+                                     const UiElementRecord::CanvasState& canvas, double scale_x,
                                      double scale_y, std::vector<UiCachedCanvasDraw>& cache) {
+    const Rml::ColourbPremultiplied color = canvas_color(draw.color);
+    if (color.alpha == 0)
+        return;
     Rml::FontEngineInterface* const fonts = Rml::GetFontEngineInterface();
     const double layout_scale = (std::abs(scale_x) + std::abs(scale_y)) * 0.5;
     const float font_size = static_cast<float>(draw.font.size * layout_scale);
@@ -1337,32 +1392,102 @@ void UiRmlRuntime::cache_canvas_text(const UiElementRecord::CanvasDrawCommand& d
     const Rml::TextShapingContext shaping{language};
     Rml::RenderManager& render_manager = context->GetRenderManager();
 
-    const auto cache_text = [&](Rml::Vector2f position, Rml::ColourbPremultiplied color) {
-        Rml::TexturedMeshList meshes;
-        const int version = fonts->GetVersion(face);
-        fonts->GenerateString(render_manager, face, {}, draw.text, position, color, 1.0f, shaping,
-                              meshes);
-        for (Rml::TexturedMesh& textured_mesh : meshes) {
-            UiCachedCanvasDraw cached;
-            cached.text_geometry = render_manager.MakeGeometry(std::move(textured_mesh.mesh));
-            cached.text_texture = textured_mesh.texture;
-            cached.text_face = face;
-            cached.text_face_version = version;
-            cache.push_back(std::move(cached));
-        }
-    };
-
+    const int version = fonts->GetVersion(face);
     const Rml::Vector2f position{static_cast<float>(draw.destination_x * scale_x), baseline};
-    const Rml::ColourbPremultiplied shadow = canvas_color(draw.shadow_color);
-    if (shadow.alpha > 0 && draw.shadow_blur > 0.0) {
-        const float radius = std::max(
-            1.0f, static_cast<float>(std::min(draw.shadow_blur * layout_scale * 0.35, 2.0)));
-        cache_text(position + Rml::Vector2f{-radius, 0.0f}, shadow);
-        cache_text(position + Rml::Vector2f{radius, 0.0f}, shadow);
-        cache_text(position + Rml::Vector2f{0.0f, -radius}, shadow);
-        cache_text(position + Rml::Vector2f{0.0f, radius}, shadow);
+    CanvasBounds ink{
+        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+    const auto shape = [&](Rml::ColourbPremultiplied paint) {
+        Rml::TexturedMeshList meshes;
+        fonts->GenerateString(render_manager, face, {}, draw.text, position, paint, 1.0f, shaping,
+                              meshes);
+        CanvasGlyphs glyphs;
+        for (Rml::TexturedMesh& textured : meshes) {
+            for (const auto& vertex : textured.mesh.vertices) {
+                ink.left = std::min<double>(ink.left, vertex.position.x);
+                ink.top = std::min<double>(ink.top, vertex.position.y);
+                ink.right = std::max<double>(ink.right, vertex.position.x);
+                ink.bottom = std::max<double>(ink.bottom, vertex.position.y);
+            }
+            glyphs.emplace_back(render_manager.MakeGeometry(std::move(textured.mesh)),
+                                textured.texture);
+        }
+        return glyphs;
+    };
+    auto glyphs = shape(color);
+    if (ink.left > ink.right)
+        return;
+    const auto first = cache.size();
+    const auto add = [&](Rml::Geometry geometry, Rml::Texture texture) -> UiCachedCanvasDraw& {
+        auto& cached = cache.emplace_back();
+        cached.text_geometry = std::move(geometry);
+        cached.text_texture = texture;
+        cached.text_face = face;
+        cached.text_face_version = version;
+        return cached;
+    };
+    const CanvasBounds surface{0.0, 0.0, canvas.width * scale_x, canvas.height * scale_y};
+    // The shadow is the text's alpha blurred by half `shadowBlur`, whatever the transform.
+    const auto sigma = static_cast<float>(draw.shadow_blur * 0.5 * layout_scale);
+    if (const auto cast = canvas_color(draw.shadow_color); cast.alpha > 0 && sigma > 0.0f) {
+        const double reach = std::ceil(3.0 * sigma) + 1.0;
+        const Rml::Vector2f origin{
+            static_cast<float>(std::floor(std::max(ink.left, surface.left - reach) - reach)),
+            static_cast<float>(std::floor(std::max(ink.top, surface.top - reach) - reach))};
+        const Rml::Vector2f end{
+            static_cast<float>(std::ceil(std::min(ink.right, surface.right + reach) + reach)),
+            static_cast<float>(std::ceil(std::min(ink.bottom, surface.bottom + reach) + reach))};
+        const auto size = Rml::Math::Min(Rml::Vector2i(end - origin), render_manager.GetViewport());
+        if (size.x > 0 && size.y > 0) {
+            const auto faded = [&](Rml::byte channel) {
+                return static_cast<Rml::byte>((channel * color.alpha + 127) / 255);
+            };
+            auto shadow = blurred_canvas_glyphs(
+                render_manager,
+                std::make_shared<const CanvasGlyphs>(shape(
+                    {faded(cast.red), faded(cast.green), faded(cast.blue), faded(cast.alpha)})),
+                origin, size, sigma);
+            Rml::Mesh quad;
+            Rml::MeshUtilities::GenerateQuad(quad, origin, Rml::Vector2f(size),
+                                             Rml::ColourbPremultiplied(255), {0, 0}, {1, 1});
+            const Rml::Texture texture = shadow;
+            add(render_manager.MakeGeometry(std::move(quad)), texture).shadow = std::move(shadow);
+            ink = {origin.x, origin.y, end.x, end.y};
+        }
     }
-    cache_text(position, canvas_color(draw.color));
+    for (auto& [geometry, texture] : glyphs)
+        add(std::move(geometry), texture);
+    const bool overflows = ink.left < surface.left || ink.top < surface.top ||
+                           ink.right > surface.right || ink.bottom > surface.bottom;
+    if (overflows || !draw.cleared.empty()) {
+        CanvasMesh cleared, whole;
+        for (const auto& quad : draw.cleared)
+            append_canvas_fan(cleared, quad, scale_x, scale_y, {});
+        if (overflows)
+            append_canvas_fan(
+                whole,
+                std::array<UiElementRecord::CanvasPoint, 4>{{{0.0, 0.0},
+                                                             {canvas.width, 0.0},
+                                                             {canvas.width, canvas.height},
+                                                             {0.0, canvas.height}}},
+                scale_x, scale_y, {});
+        const auto geometry = [&](CanvasMesh& mesh) {
+            return mesh.indices.empty() ? Rml::Geometry{}
+                                        : render_manager.MakeGeometry(Rml::Mesh{
+                                              std::move(mesh.vertices), std::move(mesh.indices)});
+        };
+        const auto clip = std::make_shared<UiCanvasTextClip>(
+            UiCanvasTextClip{geometry(cleared), geometry(whole)});
+        for (auto entry = first; entry < cache.size(); ++entry)
+            cache[entry].clip = clip;
+    }
+    if (draw.ink && !draw.ink->known.load(std::memory_order_relaxed)) {
+        draw.ink->left = ink.left / scale_x;
+        draw.ink->top = ink.top / scale_y;
+        draw.ink->right = ink.right / scale_x;
+        draw.ink->bottom = ink.bottom / scale_y;
+        draw.ink->known.store(true, std::memory_order_release);
+    }
 }
 
 // A canvas is a replaced element: its backing size, in CSS pixels, is its

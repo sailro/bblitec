@@ -14,6 +14,7 @@
 #include "window-frame-clock-fixture.hpp"
 #include <cassert>
 #include <cstdio>
+#include <map>
 
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
@@ -47,6 +48,8 @@ namespace window_host {
 std::atomic<bool> document_live = false;
 bbl::pal::WorkerEntry program = nullptr;
 std::string final_log;
+/** The process environment the program runs in, beside the test pass's own. */
+std::map<std::string, std::string, std::less<>> environment;
 
 /** The fixture's gestures for the display's `presentation`th live presentation. */
 void presented(int presentation);
@@ -74,6 +77,12 @@ void button(bool down, float x, float y) {
     push(event);
 }
 
+void click(float x, float y) {
+    move(x, y);
+    button(true, x, y);
+    button(false, x, y);
+}
+
 void observed_program(bbl::pal::WorkerRealm& realm) {
     using namespace bbl;
     program(realm);
@@ -97,7 +106,8 @@ std::string environment_variable(const char* name) {
         return "1";
     if (key == "BBLITE_MAX_FRAMES")
         return WINDOW_HOST_FRAMES;
-    return {};
+    const auto set = window_host::environment.find(key);
+    return set == window_host::environment.end() ? std::string() : set->second;
 }
 double performance_milliseconds() { return 0; }
 double monotonic_milliseconds() {

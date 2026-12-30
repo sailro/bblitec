@@ -866,18 +866,16 @@ SDL_GPUVertexElementFormat pinned_vertex_format(upstream::PinnedVertexFormat for
     throw std::runtime_error("Unmapped pinned vertex format.");
 }
 
-void create_background_arms(GpuState& state, const EnvironmentState& environment,
-                            std::vector<PinnedBackgroundArmBuffers> arms,
-                            const SDL_GPUGraphicsPipelineCreateInfo& base,
-                            const SDL_GPUColorTargetDescription& base_target) {
-    for (auto& [kind, data] : arms) {
-        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-        GpuBackgroundArm resources;
-        resources.arm = &arm;
-        PinnedStage vertex = load_pinned_stage(state.device, std::string(arm.vertex_stem),
-                                               SDL_GPU_SHADERSTAGE_VERTEX);
-        PinnedStage fragment = load_pinned_stage(state.device, std::string(arm.fragment_stem),
-                                                 SDL_GPU_SHADERSTAGE_FRAGMENT);
+/** An arm's pipeline for `target`, its vertex layouts, rasterizer, depth write and blend its own. */
+static const OwnedSdlPipeline& background_arm_pipeline(SDL_GPUDevice* device,
+                                                       GpuBackgroundArm& resources,
+                                                       const SdlPassTarget& target) {
+    return resources.pipelines.get(target, [&](const SdlPassTarget& signature) {
+        const upstream::PinnedBackgroundArm& arm = *resources.arm;
+        PinnedStage vertex =
+            load_pinned_stage(device, std::string(arm.vertex_stem), SDL_GPU_SHADERSTAGE_VERTEX);
+        PinnedStage fragment =
+            load_pinned_stage(device, std::string(arm.fragment_stem), SDL_GPU_SHADERSTAGE_FRAGMENT);
         std::vector<SDL_GPUVertexBufferDescription> buffers;
         std::vector<SDL_GPUVertexAttribute> attributes;
         for (std::uint32_t slot = 0; slot < arm.stream_count; ++slot) {
@@ -891,10 +889,12 @@ void create_background_arms(GpuState& state, const EnvironmentState& environment
                                       pinned_vertex_format(attribute.format), attribute.offset});
             }
         }
-        SDL_GPUColorTargetDescription target = base_target;
-        target.blend_state =
-            arm.blend ? blend_state_from(arm.blend_factors) : SDL_GPUColorTargetBlendState{};
-        SDL_GPUGraphicsPipelineCreateInfo info = base;
+        SDL_GPUColorTargetDescription color{};
+        color.format = signature.color;
+        if (arm.blend)
+            color.blend_state = blend_state_from(arm.blend_factors);
+        const bool has_depth = signature.depth != SDL_GPU_TEXTUREFORMAT_INVALID;
+        SDL_GPUGraphicsPipelineCreateInfo info{};
         info.vertex_shader = vertex.shader.get();
         info.fragment_shader = fragment.shader.get();
         info.vertex_input_state = SDL_GPUVertexInputState{
@@ -904,62 +904,86 @@ void create_background_arms(GpuState& state, const EnvironmentState& environment
             static_cast<Uint32>(attributes.size()),
         };
         info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         info.rasterizer_state.cull_mode = gpu_cull_mode(arm.cull);
         info.rasterizer_state.front_face = gpu_front_face(arm.clockwise_front_face);
-        info.depth_stencil_state.enable_depth_write =
-            arm.depth_write && info.target_info.has_depth_stencil_target;
-        info.target_info.color_target_descriptions = &target;
+        info.rasterizer_state.enable_depth_clip = true;
+        info.depth_stencil_state.compare_op = gpu_depth_compare(signature.depth_compare);
+        info.depth_stencil_state.enable_depth_test = has_depth;
+        info.depth_stencil_state.enable_depth_write = has_depth && arm.depth_write;
+        info.multisample_state.sample_count = signature.samples;
+        info.target_info.color_target_descriptions = &color;
         info.target_info.num_color_targets = 1;
-        resources.pipeline = create_sdl_gpu_graphics_pipeline(state.device, vertex.shader, &info);
-        if (!resources.pipeline) {
+        info.target_info.depth_stencil_format = signature.depth;
+        info.target_info.has_depth_stencil_target = has_depth;
+        OwnedSdlPipeline pipeline{create_sdl_gpu_graphics_pipeline(device, vertex.shader, &info),
+                                  {device}};
+        if (!pipeline)
             gpu_error(("SDL_CreateGPUGraphicsPipeline background " + std::string(arm.fragment_stem))
                           .c_str());
-        }
         resources.vertex_slots = std::move(vertex.slots);
         resources.fragment_slots = std::move(fragment.slots);
-        for (const std::vector<std::uint8_t>& bytes : data.vertex) {
-            resources.vertex_buffers.push_back(upload_buffer(
-                state.device, SDL_GPU_BUFFERUSAGE_VERTEX, bytes.data(), bytes.size()));
-        }
-        resources.indices = upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_INDEX,
-                                          data.indices.data(), data.indices.size());
+        return pipeline;
+    });
+}
+
+void create_background_arms(GpuState& state, SdlSceneEnvironment& scene,
+                            const EnvironmentState& environment,
+                            std::vector<PinnedBackgroundArmBuffers> arms,
+                            const std::vector<SdlPassTarget>& targets) {
+    for (auto& [kind, data] : arms) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
+        GpuBackgroundArm resources;
+        resources.arm = &arm;
+        const auto buffer = [&](SDL_GPUBufferUsageFlags usage,
+                                const std::vector<std::uint8_t>& bytes) {
+            return OwnedSdlBuffer{upload_buffer(state.device, usage, bytes.data(), bytes.size()),
+                                  {state.device}};
+        };
+        for (const std::vector<std::uint8_t>& bytes : data.vertex)
+            resources.vertex_buffers.push_back(buffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes));
+        resources.indices = buffer(SDL_GPU_BUFFERUSAGE_INDEX, data.indices);
         resources.index_count = static_cast<std::uint32_t>(
             data.indices.size() /
             (arm.index_uint32 ? sizeof(std::uint32_t) : sizeof(std::uint16_t)));
         resources.mesh_block = std::move(data.mesh_block);
+        const auto own = [&](SDL_GPUTexture* texture) {
+            resources.owned_texture = OwnedSdlTexture{texture, {state.device}};
+            resources.texture = texture;
+        };
         switch (kind) {
         case upstream::PinnedBackgroundArmKind::ground:
         case upstream::PinnedBackgroundArmKind::ground_dither:
-            resources.texture = upload_texture(state.device, environment.ground_texture, false,
-                                               {255, 255, 255, 255});
-            resources.owns_texture = true;
+            own(upload_texture(state.device, environment.ground_texture, false,
+                               {255, 255, 255, 255}));
             resources.sampler = state.ground_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::dds_skybox:
         case upstream::PinnedBackgroundArmKind::dds_skybox_no_dither:
-            resources.texture = upload_dds_skybox(state.device, environment);
-            resources.owns_texture = true;
+            own(upload_dds_skybox(state.device, environment));
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::hdr_skybox:
-            resources.texture = state.environment;
+            resources.texture = scene.cube;
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::image_skybox:
-            resources.texture = upload_cube_texture(state.device, &environment.image_skybox_faces);
-            resources.owns_texture = true;
+            own(upload_cube_texture(state.device, &environment.image_skybox_faces));
             resources.sampler = state.background_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::solid_skybox:
             break;
         }
-        state.background_arms.push_back(std::move(resources));
+        for (const SdlPassTarget& target : targets)
+            static_cast<void>(background_arm_pipeline(state.device, resources, target));
+        scene.backgrounds.push_back(std::move(resources));
     }
 }
 
-void draw_background_arm(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                         const GpuBackgroundArm& arm, const upstream::SceneUniforms& scene_block) {
-    SDL_BindGPUGraphicsPipeline(pass, arm.pipeline);
+void draw_background_arm(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
+                         SDL_GPURenderPass* pass, GpuBackgroundArm& arm,
+                         const SdlPassTarget& target, const upstream::SceneUniforms& scene_block) {
+    SDL_BindGPUGraphicsPipeline(pass, background_arm_pipeline(device, arm, target).get());
     const auto blocks = [&](const std::string& name, std::size_t) -> PinnedStageBlock {
         if (name == "scene")
             return {&scene_block, sizeof(scene_block)};
@@ -971,11 +995,11 @@ void draw_background_arm(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
     push_stage_uniforms(command, arm.fragment_slots, true, "background fragment stage", blocks);
     std::vector<SDL_GPUBufferBinding> vertex_bindings;
     vertex_bindings.reserve(arm.vertex_buffers.size());
-    for (SDL_GPUBuffer* buffer : arm.vertex_buffers)
-        vertex_bindings.push_back({buffer, 0});
+    for (const OwnedSdlBuffer& buffer : arm.vertex_buffers)
+        vertex_bindings.push_back({buffer.get(), 0});
     SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                              static_cast<Uint32>(vertex_bindings.size()));
-    const SDL_GPUBufferBinding index_binding{arm.indices, 0};
+    const SDL_GPUBufferBinding index_binding{arm.indices.get(), 0};
     SDL_BindGPUIndexBuffer(pass, &index_binding,
                            arm.arm->index_uint32 ? SDL_GPU_INDEXELEMENTSIZE_32BIT
                                                  : SDL_GPU_INDEXELEMENTSIZE_16BIT);

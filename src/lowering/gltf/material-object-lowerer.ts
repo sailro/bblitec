@@ -54,7 +54,7 @@ const numericOperators = new Map([
 ]);
 
 /** The pinned nodes a generated material function runs. */
-interface GltfMaterialBody {
+export interface GltfMaterialBody {
     file: ts.SourceFile;
     statements: readonly ts.Statement[];
     parameters: readonly { name: string; optional?: boolean }[];

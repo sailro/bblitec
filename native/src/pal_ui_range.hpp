@@ -27,6 +27,8 @@ namespace bbl::pal {
 class UiInputElement final : public Rml::ElementFormControlInput {
 public:
     explicit UiInputElement(const Rml::String& tag) : Rml::ElementFormControlInput(tag) {}
+    /** A radio is a checkbox to RmlUi: the document keeps its group (`settle_radio`). */
+    void OnAttributeChange(const Rml::ElementAttributes& changed) override;
     bool GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) override;
     float GetTextBaselineAdjustment(Rml::StringView text) const override;
 };
@@ -162,18 +164,13 @@ public:
             return;
         const float thumb = bar->GetAbsoluteOffset(Rml::BoxArea::Border).x - origin.x +
                             bar->GetBox().GetSize(Rml::BoxArea::Border).x * .5f;
-        const bool disabled = element->IsPseudoClassSet("disabled");
-        const auto state = [disabled](Rml::Element& part) {
-            return disabled                          ? UiControlState::Disabled
-                   : part.IsPseudoClassSet("active") ? UiControlState::Pressed
-                   : part.IsPseudoClassSet("hover")  ? UiControlState::Hovered
-                                                     : UiControlState::Normal;
-        };
-        const auto track = state(*element);
+        const auto track = ui_control_state(*element);
+        const bool disabled = track == UiControlState::Disabled;
+        const auto grip = ui_control_part_state(*bar, disabled);
         const auto colors = ui_control_colors(*element, properties, disabled);
         const auto index = static_cast<std::size_t>(track);
         const Paint paint{colors.palette->fill[index], colors.palette->border[index],
-                          colors.accent_color(track), colors.accent_color(state(*bar))};
+                          colors.accent_color(track), colors.accent_color(grip)};
         const auto key = std::tuple{width, height, thumb, themed_track, themed_thumb};
         if (!data.initialized || key != data.key || !(paint == data.paint)) {
             auto bytes = pixels(width, height, thumb, paint, themed_track, themed_thumb);

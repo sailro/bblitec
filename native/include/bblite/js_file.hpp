@@ -7,6 +7,7 @@
 #include <bblite/features/has_ui.hpp>
 
 #include <bblite/js_blob.hpp>
+#include <bblite/js_blob_reading.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_encoding.hpp>
 #include <bblite/js_json.hpp>
@@ -322,11 +323,13 @@ inline void replace_browser_file(Engine& engine, BrowserFileHandle& destination,
         engine.browser_file_storage = std::make_shared<BrowserFileStorage>();
     BrowserFileRecord* current = destination.get();
     if (current && destination.unique() && current->belongs_to(engine.browser_file_storage)) {
-        current->replace(std::move(selected.bytes), std::move(selected.display_name));
+        current->replace(std::move(selected.bytes), std::move(selected.display_name),
+                         selected.last_modified);
         return;
     }
     destination = BrowserFileHandle{std::make_shared<BrowserFileRecord>(
-        std::move(selected.bytes), std::move(selected.display_name), engine.browser_file_storage)};
+        std::move(selected.bytes), std::move(selected.display_name), selected.last_modified,
+        engine.browser_file_storage)};
 }
 
 /** A drop's files: the first becomes a File of the owning realm on first read. */
@@ -336,7 +339,7 @@ inline void replace_browser_file(Engine& engine, BrowserFileHandle& destination,
     if (!event.first_file) {
         const auto& file = *event.files;
         replace_browser_file(engine, event.first_file,
-                             pal::SelectedFileSnapshot{file.bytes, file.name});
+                             pal::SelectedFileSnapshot{file.bytes, file.name, file.last_modified});
     }
     return FileList{event.first_file, event.files->count};
 }
@@ -610,16 +613,5 @@ inline void activate_file_element(Engine& engine, UiElementHandle handle) {
         click_file_input(engine, handle);
 }
 #endif
-
-/** `blob.text()`: UTF-8 decoding with replacement, without a leading BOM. */
-[[nodiscard]] inline Promise<std::string> blob_text(const Blob& blob) {
-    return Promise<std::string>::resolved(decode_utf8_removing_bom(
-        std::string_view(reinterpret_cast<const char*>(blob.bytes().data()), blob.size())));
-}
-
-/** `blob.arrayBuffer()`: a fresh buffer over a copy of the bytes. */
-[[nodiscard]] inline Promise<ArrayBuffer> blob_array_buffer(const Blob& blob) {
-    return Promise<ArrayBuffer>::resolved(ArrayBuffer(std::vector<std::uint8_t>(blob.bytes())));
-}
 
 } // namespace bbl::js

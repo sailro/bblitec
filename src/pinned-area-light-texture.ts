@@ -17,7 +17,6 @@
  * it, and it closes once the queue is empty.
  */
 import type { Texture2DOptions } from "@babylonjs/lite";
-import type { Page } from "playwright-core";
 import {
     createSuiteSceneServer,
     pinnedBrowserEntryUrl,
@@ -47,9 +46,6 @@ export interface ProcessedAreaLightTexture {
 
 /** The page global the driver installs: it processes one image. */
 const areaLightTexturePageGlobal = "__processAreaLightTexture";
-
-/** The page global a test observer stores what it recorded in. */
-export const areaLightTextureObservedGlobal = "__areaLightTextureObserved";
 
 /** One image to process. */
 interface SourceImage {
@@ -95,17 +91,16 @@ window.${areaLightTexturePageGlobal} = (image) => {
 };
 `;
 
-/** Open one driver page, `observer` appended to its module, and run `body`
- *  with the per-image call. Each image's bytes are served while its call
- *  runs: the suite server looks a virtual asset up per request. */
+/** Open one driver page and run `body` with the per-image call. Each image's
+ *  bytes are served while its call runs: the suite server looks a virtual
+ *  asset up per request. */
 async function withDriverPage<T>(
-    observer: string,
-    body: (process: ProcessImage, page: Page) => Promise<T>,
+    body: (process: ProcessImage) => Promise<T>,
 ): Promise<T> {
     const served: Record<string, Uint8Array> = {};
     let next = 0;
     return withBrowserPage(
-        createSuiteSceneServer(processModule + observer, {
+        createSuiteSceneServer(processModule, {
             virtualAssets: served,
         }),
         {
@@ -144,7 +139,7 @@ async function withDriverPage<T>(
                     delete served[url];
                 }
             };
-            return body(process, page);
+            return body(process);
         },
     );
 }
@@ -228,7 +223,7 @@ let draining = false;
  *  and an image queued while the page closes starts the next one. */
 async function drainQueue(): Promise<void> {
     try {
-        await withDriverPage("", async (process) => {
+        await withDriverPage(async (process) => {
             while (queue.length > 0) {
                 await Promise.all(
                     queue.splice(0).map(async ({ image, resolve, reject }) => {
@@ -253,28 +248,6 @@ function startDrain(): void {
     if (draining) return;
     draining = true;
     void drainQueue();
-}
-
-/**
- * One uncached run of the driver page over one image. `observer` is page
- * code appended to the driver module, in its scope; what it stores in
- * `window[areaLightTextureObservedGlobal]` comes back as `observed` (the
- * contract test records the pin's scaled intermediate so).
- */
-export async function runAreaLightTexturePage(
-    source: Uint8Array,
-    loaderOptions: Texture2DOptions,
-    observer: string,
-): Promise<{ processed: ProcessedAreaLightTexture; observed: unknown }> {
-    return withDriverPage(observer, async (process, page) => {
-        const result = await process({ source, loaderOptions });
-        return {
-            processed: decodeProcessed(cachePayload(result)),
-            observed: await page.evaluate(
-                `window.${areaLightTextureObservedGlobal}`,
-            ),
-        };
-    });
 }
 
 /**

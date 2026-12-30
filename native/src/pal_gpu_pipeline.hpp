@@ -149,64 +149,25 @@ geometry_color_target_formats(const FrameTaskRecord& task, std::size_t entry_col
     return formats;
 }
 
-/**
- * The skybox stage in sub-draw order: load-env.ts pushes the solid cube
- * before the DDS and .env arms, every background renderable carries
- * order 0, and the image-skybox cube draws after the environment arm.
- * Both backends walk this one array, so the stage cannot reorder on one
- * of them.
- */
-enum class SkyboxLayer {
-    solid,
-    environment,
-    image,
-};
-
-inline constexpr std::array<SkyboxLayer, 3> skybox_stage_order{
-    SkyboxLayer::solid,
-    SkyboxLayer::environment,
-    SkyboxLayer::image,
-};
-
 #if BBLITE_PINNED_BACKGROUNDS
 /**
- * The background arms a run draws, by the stage slot each one fills.
+ * The background arms a scene draws, in draw order: load-env.ts pushes the
+ * solid cube before the DDS and .env arms, the image-skybox cube draws after
+ * the environment arm, and the ground, the one transparent arm, closes the pass.
  *
  * The entry points push one renderable per arm, and the pin keys each
  * arm's pipeline on its own flags: the ground and the DDS skybox compose
  * WGSL_DITHER or WGSL_NO_DITHER on `enableNoise`, and the environment
  * skybox is the .env arm when it samples the environment's own cube.
- * Stated once, so both backends build and draw the same arms.
  */
-struct PinnedBackgroundDraws {
-    std::optional<upstream::PinnedBackgroundArmKind> solid;
-    std::optional<upstream::PinnedBackgroundArmKind> environment;
-    std::optional<upstream::PinnedBackgroundArmKind> image;
-    std::optional<upstream::PinnedBackgroundArmKind> ground;
+std::vector<upstream::PinnedBackgroundArmKind>
+select_pinned_backgrounds(const FrameOptions& options, const EnvironmentState& environment);
 
-    [[nodiscard]] std::optional<upstream::PinnedBackgroundArmKind> skybox(SkyboxLayer layer) const {
-        switch (layer) {
-        case SkyboxLayer::solid:
-            return solid;
-        case SkyboxLayer::environment:
-            return environment;
-        case SkyboxLayer::image:
-            return image;
-        }
-        return std::nullopt;
-    }
-
-    template <typename Visit> void for_each(Visit visit) const {
-        for (const std::optional<upstream::PinnedBackgroundArmKind>& kind :
-             {solid, environment, image, ground}) {
-            if (kind)
-                visit(*kind);
-        }
-    }
-};
-
-PinnedBackgroundDraws select_pinned_backgrounds(const FrameOptions& options,
-                                                const EnvironmentState& environment);
+/** Whether an arm draws after the transparent meshes, where every other one opens the pass. */
+inline bool is_ground_arm(upstream::PinnedBackgroundArmKind kind) {
+    return kind == upstream::PinnedBackgroundArmKind::ground ||
+           kind == upstream::PinnedBackgroundArmKind::ground_dither;
+}
 
 /** One drawn arm and the buffers its lowered builders read from the scene. */
 struct PinnedBackgroundArmBuffers {
@@ -214,9 +175,9 @@ struct PinnedBackgroundArmBuffers {
     upstream::PinnedBackgroundBuffers buffers;
 };
 
-/** Each drawn arm with its buffers, in `for_each` order, read before GPU preparation. */
-std::vector<PinnedBackgroundArmBuffers>
-pinned_background_arm_buffers(const PinnedBackgroundDraws& draws, const Scene& scene);
+/** Each arm `scene` draws with its buffers, in draw order, read before GPU preparation. */
+std::vector<PinnedBackgroundArmBuffers> pinned_background_arm_buffers(const FrameOptions& options,
+                                                                      const Scene& scene);
 #endif
 
 /**

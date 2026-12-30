@@ -1,0 +1,26 @@
+Pass RegisterMessageCallback a cookie, which it requires: with none it returned
+E_INVALIDARG, and no error or warning of the D3D12 debug layer reached SDL's
+log. Backport of SDL's own fix (67bf94eed520, libsdl-org/SDL#16327).
+Drop at SDL 3.4.18, the first release that carries it.
+
+diff --git a/src/gpu/d3d12/SDL_gpu_d3d12.c b/src/gpu/d3d12/SDL_gpu_d3d12.c
+index 0096590..7e7a927 100644
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -11486,6 +11486,7 @@ static void WINAPI D3D12_INTERNAL_OnD3D12DebugInfoMsg(
+ static void D3D12_INTERNAL_TryInitializeD3D12DebugInfoLogger(D3D12Renderer *renderer)
+ {
+     ID3D12InfoQueue1 *infoQueue = NULL;
++    DWORD callbackCookie = 0;
+     HRESULT res;
+ 
+     res = ID3D12Device_QueryInterface(
+@@ -11501,7 +11502,7 @@ static void D3D12_INTERNAL_TryInitializeD3D12DebugInfoLogger(D3D12Renderer *rend
+         D3D12_INTERNAL_OnD3D12DebugInfoMsg,
+         D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+         NULL,
+-        NULL);
++        &callbackCookie);
+ 
+     ID3D12InfoQueue1_Release(infoQueue);
+ }

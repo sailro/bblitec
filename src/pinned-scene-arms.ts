@@ -33,8 +33,8 @@ export interface PinnedSceneArm {
     /** The single-light kind for `lightMode` 1, empty otherwise. */
     singleLightType: string;
     toneMapping: boolean;
-    /** Whether the arm carries `PBR_HAS_ENV`; set only when the program
-     *  composes both non-IBL and IBL arms. */
+    /** Whether the arm carries `PBR_HAS_ENV`; set only where the program's
+     *  scenes may draw with and without one, which the variants key on. */
     environment?: boolean;
     /**
      * The scene's area lighting this arm composes under, as its
@@ -75,8 +75,9 @@ interface PinnedSceneArmRequest {
      * for an unset `imageProcessing.toneMapping`.
      */
     toneMappingName?: string;
-    /** Whether the scene has an environment (`PBR_HAS_ENV`), or both states
-     *  when a program can draw with and without one. */
+    /** Whether the scene has an environment (`PBR_HAS_ENV`), or the states to
+     *  compose, each an arm's own, of a program that can draw with and
+     *  without one. */
     environment: boolean | readonly boolean[];
     /** Whether the scene reaches fog (`PBR_HAS_FOG`); the composed fog arm's
      *  helper and block are lifted from the pin unconditionally, and this bit
@@ -123,12 +124,11 @@ export async function pinnedSceneArms(
     // mapping is a value upstream, and splitting it here is what let its
     // dependency key move without anything noticing.
     const tone = { toneMapping };
-    const environmentStates: readonly boolean[] = Array.isArray(
-        request.environment,
-    )
-        ? request.environment
-        : [request.environment];
-    const environmentKeyed = environmentStates.length > 1;
+    const environmentKeyed = typeof request.environment !== "boolean";
+    const environmentStates =
+        typeof request.environment === "boolean"
+            ? [request.environment]
+            : request.environment;
     const arms: PinnedSceneArm[] = [];
     for (const mode of request.rectAreaLightings ?? [undefined]) {
         // `scene._lighting` when the scene enabled area lighting: its

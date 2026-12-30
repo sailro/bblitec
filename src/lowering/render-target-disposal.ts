@@ -4,14 +4,15 @@ const rttModule = "src/texture/rtt.ts";
 const targetModule = "src/engine/render-target.ts";
 
 /**
- * `disposeRenderTargetTexture`: `disposeRenderTarget` over a target the RTT
- * factory made eager with an attachment hook, so the hook releases the
- * attachments. A backend owns a target's GPU allocation, so the native
- * release retires the record and moves the target version; the backend's
- * next target build releases the allocation behind its in-flight frames.
- * With the surface protocol (`surface`), the hook is the lifecycle's: it
- * marks the target disposed for later observers and retires replacements
- * still awaiting delivery.
+ * `disposeRenderTarget` and `disposeRenderTargetTexture`. A backend owns a
+ * target's GPU allocation, so the native release marks the record and moves
+ * the target version; the backend's next target build releases the
+ * allocation behind its in-flight frames. A plain target keeps its record,
+ * which `buildRenderTarget` allocates again. One the RTT factory made eager
+ * with an attachment hook is built once: the hook releases the attachments
+ * and the record retires. With the surface protocol (`surface`), the hook is
+ * the lifecycle's: it marks the target disposed for later observers and
+ * retires replacements still awaiting delivery.
  */
 export function lowerRenderTargetDisposal(
     context: LoweringContext,
@@ -93,26 +94,22 @@ export function lowerRenderTargetDisposal(
     `,
         "RTT attachment release",
     );
-    return `// ${context.provenance(targetModule, "disposeRenderTarget", `${rttModule}#releaseAttachments`)}
-void dispose_render_target(Engine& engine, RenderTargetHandle handle) {
-    // \`!rt || (rt._eager && !rt._disposeAttachments)\`: no target, or the
-    // swapchain's, which only native targets are eager without the hook.
-    if (handle.value == invalid_handle) return;
-    RenderTargetRecord* target = handle_find(engine.render_targets, handle);
-    if (!target || target->swapchain || target->retired) return;
-    // The attachments: a disposed target hands the hook none again. A plain
-    // target's destroyed textures retire the same way.
+    return `// ${context.provenance(rttModule, "disposeRenderTargetTexture", "releaseAttachments")}
+void dispose_render_target_texture(Engine& engine, RenderTargetTexture result) {
+    const RenderTargetHandle handle = result.rt;
+    // The attachments: a disposed target hands the hook none again.
     const auto release = [&engine, handle] {
         retire_render_target_record(engine, handle);
     };
 ${
     surface
-        ? `    if (!target->lifecycle) target->lifecycle = make_render_target_lifecycle(engine, false);
+        ? `    RenderTargetRecord* target = handle_find(engine.render_targets, handle);
+    if (!target || target->swapchain || target->retired) return;
+    if (!target->lifecycle) target->lifecycle = make_render_target_lifecycle(engine, false);
     const auto lifecycle = target->lifecycle;
     lifecycle->dispose(release);`
         : "    release();"
 }
 }
-
 `;
 }

@@ -336,8 +336,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         if ((!record.text.empty() && !text_element(record)) || !record.inner_rml.empty())
             throw std::runtime_error("Retained SVG accepts authored shape and text children only.");
         // DOM input reaches a shape through its hit geometry; an RmlUi listener has no element.
-        if (ui_svg_shape(record) &&
-            (!record.event_callbacks.empty() || !record.click_callbacks.empty()))
+        if (ui_svg_shape(record) && !record.event_callbacks.empty())
             throw std::runtime_error("SVG shape listeners require DOM input.");
         for (const auto& [name, value] : record.style_properties)
             if (ui_svg_shape(record) && !(text_element(record) ? ui_svg_text_style_property(name)

@@ -54,7 +54,10 @@ import {
     opensCanvasReadyGate,
     UI_LINK_TAGS,
 } from "../compiler/ui-operations.js";
-import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
+import {
+    isInstrumentationHostGlobal,
+    readsScreen,
+} from "../compiler/host-globals.js";
 import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
 import {
     calledFunction,
@@ -453,6 +456,29 @@ function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
     );
 }
 
+/** A read, a call or an `in` test's key of the Window's `showDirectoryPicker`, which the runtime's Window then has. */
+export function namesDirectoryPicker(expression: IrExpression): boolean {
+    const name =
+        expression.kind === "property"
+            ? expression.name
+            : expression.kind === "call" && expression.callee.kind === "method"
+              ? expression.callee.name
+              : expression.kind === "constant"
+                ? expression.value
+                : undefined;
+    return name === "showDirectoryPicker";
+}
+
+/** Whether the program asks its window's realm for the screen's measures (`readsScreen`) or a folder. */
+function asksWindow(program: IrProgram): boolean {
+    return someExpression(
+        program,
+        (expression) =>
+            (expression.kind === "global" && readsScreen(expression.name)) ||
+            namesDirectoryPicker(expression),
+    );
+}
+
 /**
  * Retained elements, media handles and the GPU adapter need the Window; data
  * jobs use its realm loop.
@@ -556,6 +582,7 @@ export function engineStage(
             pageRealm ||
             messaging ||
             dispatches ||
+            asksWindow(program) ||
             needsApplicationRealm(program);
         return {
             engine,
@@ -661,12 +688,14 @@ export function engineStage(
     recordValues();
     const generationOnly = nodeBlockLoaderFunctions(program);
     // A worker application's programs run on their realms' loops, and a
-    // program that navigates the window is a window application.
+    // program that navigates the window or asks it for its screen or a folder is a
+    // window application.
     const realm =
         pageRealm ||
         messaging ||
         program.functions.some((fn) => fn.async && !generationOnly.has(fn)) ||
-        navigatesWindow(program, checker);
+        navigatesWindow(program, checker) ||
+        asksWindow(program);
     const presentationHost =
         !engine_ && !realm && !canvas.options.hostPage
             ? hostPresentation(program, canvas)
@@ -1677,7 +1706,7 @@ function unchangedElements(
 }
 
 /** Whether every value of a type is a number, a string, a boolean, null or undefined. */
-function holdsPrimitives(type: ts.Type): boolean {
+export function holdsPrimitives(type: ts.Type): boolean {
     return holdsOnly(type, [
         "number",
         "string",

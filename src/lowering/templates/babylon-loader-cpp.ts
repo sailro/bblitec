@@ -16,6 +16,8 @@ interface BabylonLoaderLoweredSegments {
     fileTextureLoad: string;
     submeshDefaults: string;
     hierarchy: string;
+    /** The fold the pin makes of a mesh's `_cpuPositions` where it bounds them. */
+    computeAabb: string;
     meshConstruction: string;
     sceneData: string;
     materialMaps: string;
@@ -56,7 +58,9 @@ namespace bbl {
 using namespace babylon_detail;
 namespace {
 
-${cameraParser !== undefined ? `${cameraParser}\n\n` : ""}${lowered.bakeLocalMatrix}
+${cameraParser !== undefined ? `${cameraParser}\n\n` : ""}${lowered.computeAabb}
+
+${lowered.bakeLocalMatrix}
 
 ${lowered.materialProperties}
 

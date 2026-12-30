@@ -76,6 +76,7 @@ import {
 } from "./engine-reach-materials.js";
 import {
     assetRootWrite,
+    assignedMaterial,
     cameraTouched,
     cameraWrite,
     chainCamera,
@@ -107,6 +108,7 @@ import {
     randomRead,
     restoresBuiltinRandom,
     reachMemberFeature,
+    recordAssignedMaterial,
     recordedStore,
     recordMapSet,
     ssaoRead,
@@ -601,6 +603,7 @@ function expression(
                 // Its callee runs no engine operation the reach follows.
                 // A program function's result is what its one `return`
                 // reached at run time (`runtimeReturn`).
+                recordAssignedMaterial(state, value, true);
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
                     return { kind: "fetched-url", url: fetched };
@@ -926,6 +929,7 @@ function expression(
                 return undefined;
             }
             const stored = expression(state, value.value);
+            if (value.target.kind === "local") state.followedAssigns.add(value);
             const owner =
                 value.target.kind === "property"
                     ? expression(state, value.target.object)
@@ -4582,6 +4586,7 @@ function reachUnorderedOnce(
             (memberType) => engineHandleKind(memberType) === "material",
         );
     const stores: IrExpression[] = [];
+    const assigns: IrExpression[] = [];
     const pushes: IrExpression[] = [];
     const visit = (value: IrExpression): void =>
         refusalUnit(
@@ -4686,6 +4691,7 @@ function reachUnorderedOnce(
                 )
                     calls.push({ call: value, fn });
                 else if (keyed) stores.push(...keyed);
+                else if (assignedMaterial(value)) assigns.push(value);
                 else if (
                     value.kind === "assign" &&
                     value.target.kind === "property" &&
@@ -4783,6 +4789,8 @@ function reachUnorderedOnce(
             values.push(pushed?.spread ? elementOf(reached) : reached);
             state.pushedValues.set(push, values);
         });
+    for (const assign of assigns)
+        reach(assign, () => recordAssignedMaterial(state, assign, false));
     // A store records as in run order, on what the reach knows of its
     // object and value (`recordedStore`); an SSAO setting's
     // (`ssaoMember`) only on an SSAO record the reach knows, another

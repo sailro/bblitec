@@ -112,3 +112,53 @@ int main() {
         execFileSync(executable, { stdio: "pipe" });
     },
 );
+
+test(
+    "a PCF spot shadow without a far plane ends at its light's range",
+    { skip: !tools },
+    () => {
+        const source = shadowFactorySource(new LoweringContext(), []).source;
+        const output = resolve("artifacts/pcf-spot-far-check");
+        mkdirSync(output, { recursive: true });
+        writeFileSync(
+            join(output, "check.cpp"),
+            `
+#include <bblite/runtime.hpp>
+#include <cassert>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+namespace bbl {
+namespace upstream {
+inline constexpr double pcf_spot_unbounded_far = 10000.0;
+void update_pcf_spot_shadow(ShadowGeneratorRecord&, const LightRecord&, const Vec3d&) {}
+}
+${cppFunction(source, "ShadowGeneratorHandle create_pcf_spotlight_shadow_generator(")}
+}
+int main() {
+    bbl::Engine engine;
+    const auto far_plane = [&](double range, std::optional<double> authored) {
+        bbl::LightRecord light;
+        light.kind = bbl::LightKind::spot;
+        light.range = range;
+        engine.lights.push_back(light);
+        const bbl::LightHandle handle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
+        bbl::PcfSpotShadowOptions options{512u, 0.00005, 0.0, 0.1, authored};
+        const auto generator = bbl::create_pcf_spotlight_shadow_generator(engine, handle, options);
+        return engine.shadow_generators[generator.value].far_plane;
+    };
+    assert(far_plane(std::numeric_limits<double>::max(), std::nullopt) == 10000.0);
+    assert(far_plane(25.0, std::nullopt) == 25.0);
+    assert(far_plane(25.0, 80.0) == 80.0);
+}
+`,
+        );
+        const executable = join(output, "check.exe");
+        runNativeFixtureCompiler(tools!, [
+            `/Fo:${output}\\`,
+            `/Fe:${executable}`,
+            join(output, "check.cpp"),
+        ]);
+        execFileSync(executable, { stdio: "pipe" });
+    },
+);

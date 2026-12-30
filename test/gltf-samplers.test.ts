@@ -11,6 +11,7 @@ import {
     transpileCommonJs,
     createJavaScriptFunction,
 } from "../src/typescript-transpile.js";
+import { pinnedSamplerKey } from "../src/lowering/sampler-pool.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
     optionalNativeFixtureTools,
@@ -278,4 +279,26 @@ test("glTF sampler lowering refuses descriptor properties GPUSamplerDescriptor d
         ),
         /GpuSamplerDescriptor result;[^}]*return texture_sampler_state\(result\);/,
     );
+});
+
+test("the sampler key is lowered from the pinned statements themselves", () => {
+    const context = new LoweringContext();
+    const pinned = new Set(
+        [
+            "src/resource/sampler-pool.ts",
+            "src/resource/texture-sampler-pool.ts",
+        ].map((path) => context.sourceFile(path)),
+    );
+    const { statements } = pinnedSamplerKey(context).keyBody;
+    // The boundary's four constants, the key, its seven fields and the return.
+    assert.equal(statements.length, 13);
+    for (const statement of statements) {
+        const names = context
+            .findNodes(statement, ts.isIdentifier)
+            .map((name) => ts.getOriginalNode(name).getSourceFile());
+        assert.ok(
+            names.length > 0 && names.every((file) => pinned.has(file)),
+            ts.SyntaxKind[statement.kind],
+        );
+    }
 });

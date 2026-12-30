@@ -63,6 +63,9 @@ void encode_post_process_pass(GpuState& state, SDL_GPUCommandBuffer* command,
         if (prepared.fragment_uniforms)
             SdlGpuWriteDevice{}.write_fragment_uniform(command, 0, uniforms.data(), bytes);
     }
+    if (prepared.readable)
+        compose_readable_surface(command, prepared.target.load_op, *prepared.readable,
+                                 capture_texture);
     SdlRenderPass post_pass{SDL_BeginGPURenderPass(command, &prepared.target, 1, nullptr)};
     SDL_BindGPUGraphicsPipeline(post_pass, prepared.pipeline);
     set_pass_viewport(post_pass, prepared.viewport);
@@ -71,18 +74,18 @@ void encode_post_process_pass(GpuState& state, SDL_GPUCommandBuffer* command,
     }
     count_gpu_draw(SDL_DrawGPUPrimitives, post_pass, 3, 1, 0, 0);
     post_pass.end();
-    if (prepared.presents) {
+    if (prepared.readable) {
         SdlRenderPass present_pass{
             SDL_BeginGPURenderPass(command, &prepared.present_target, 1, nullptr)};
-        SDL_BindGPUGraphicsPipeline(present_pass, state.blit_pipeline);
+        SDL_BindGPUGraphicsPipeline(present_pass, prepared.present_pipeline);
         const SDL_GPUTextureSamplerBinding present_binding{
-            state.post_process_present,
+            prepared.readable->texture,
             state.background_sampler,
         };
         SDL_BindGPUFragmentSamplers(present_pass, 0, &present_binding, 1);
         count_gpu_draw(SDL_DrawGPUPrimitives, present_pass, 3, 1, 0, 0);
         present_pass.end();
-        capture_texture = state.post_process_present;
+        capture_texture = prepared.readable->texture;
     }
 }
 #endif

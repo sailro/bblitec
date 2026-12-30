@@ -12,6 +12,35 @@
 namespace bbl {
 
 /**
+ * What the methods of an event leave on it where its target is its whole path (a worker's
+ * message, an abort): a dispatch that has a DOM path keeps `DomEventState` instead.
+ */
+struct TargetEventFlags {
+    mutable bool default_prevented = false;
+    mutable bool propagation_stopped = false;
+    mutable bool immediate_propagation_stopped = false;
+    void prevent_default() const noexcept { default_prevented = true; }
+    void stop_propagation() const noexcept { propagation_stopped = true; }
+    void stop_immediate_propagation() const noexcept {
+        propagation_stopped = true;
+        immediate_propagation_stopped = true;
+    }
+    [[nodiscard]] bool is_immediate_propagation_stopped() const noexcept {
+        return immediate_propagation_stopped;
+    }
+};
+
+/** Whether a listener of `event`, or of the event it points to, stopped the listeners after it. */
+template <typename Event> [[nodiscard]] bool listeners_stopped(const Event& event) {
+    if constexpr (requires { event.is_immediate_propagation_stopped(); })
+        return event.is_immediate_propagation_stopped();
+    else if constexpr (requires { event->is_immediate_propagation_stopped(); })
+        return event->is_immediate_propagation_stopped();
+    else
+        return false;
+}
+
+/**
  * DOM event listeners keyed by JavaScript callback identity (`Key`, with whatever else
  * distinguishes two registrations of one callback).
  *
@@ -95,7 +124,8 @@ public:
 
     /** The owning event loop supplies exception reporting and callback cleanup. */
     template <typename Invoke> void dispatch_with(Invoke&& invoke, Args... args) {
-        dispatch_while([] { return true; }, std::forward<Invoke>(invoke), args...);
+        dispatch_while([&] { return !(listeners_stopped(args) || ...); },
+                       std::forward<Invoke>(invoke), args...);
     }
 
     /** A stopped dispatch must not consume a later once-listener. */

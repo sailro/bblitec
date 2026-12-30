@@ -9,6 +9,7 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { GizmoLowerer } from "../src/lowering/gizmo-lowerer.js";
 import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { FactoryLowerer } from "../src/lowering/factory/material-factories.js";
+import { LightLowerer } from "../src/lowering/light-lowerer.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { lowerPointerDrag } from "../src/lowering/pointer-drag-lowerer.js";
 import {
@@ -604,6 +605,55 @@ test("gizmo geometry carriers and resource boundaries reject incompatible pinned
 });
 
 const nativeTools = optionalNativeFixtureTools();
+test(
+    "a utility layer's light holds the direction, intensity and ground colour the pin gives it",
+    { skip: !nativeTools },
+    () => {
+        const context = new GeometryContext();
+        const gizmo = new GizmoLowerer(context, ["gizmo:axis-drag"]).lower()
+            .source;
+        const directory = resolve("artifacts/test-utility-layer-light");
+        mkdirSync(directory, { recursive: true });
+        const source = join(directory, "check.cpp"),
+            executable = join(directory, "check.exe");
+        writeFileSync(
+            source,
+            `#include <bblite/runtime.hpp>
+#include <cassert>
+namespace bbl {
+${cppFunction(new LightLowerer(context).lowerFactory().source, "LightHandle create_hemispheric_light(")}
+Scene create_overlay_scene(Scene& main, OverlayTargets) {
+    Scene overlay;
+    overlay.engine = main.engine;
+    return overlay;
+}
+void on_before_render(Scene&, js::Callback<void(double)>) {}
+void add_to_scene(Scene& scene, LightHandle light) { scene.lights.push_back(light); }
+${cppFunction(gizmo, "UtilityLayerHandle create_utility_layer(")}
+}
+int main() {
+    bbl::Engine engine;
+    bbl::Scene main;
+    main.engine = &engine;
+    const auto layer = bbl::create_utility_layer(main, {});
+    const auto& scene = engine.utility_layers[layer.value]->scene;
+    assert(scene.lights.size() == 1);
+    const bbl::LightRecord& light = engine.lights[scene.lights[0].value];
+    assert(light.kind == bbl::LightKind::hemispheric && light.intensity == 2.0);
+    assert(light.direction.x == 0.0 && light.direction.y == 1.0 && light.direction.z == 0.0);
+    assert(light.ground_color.r == 0.5 && light.ground_color.g == 0.5 && light.ground_color.b == 0.5);
+}
+`,
+        );
+        runNativeFixtureCompiler(nativeTools!, [
+            "/Od",
+            source,
+            `/Fe:${executable}`,
+            `/Fo:${join(directory, "check.obj")}`,
+        ]);
+        execFileSync(executable, [], { stdio: "pipe" });
+    },
+);
 test(
     "gizmo colors survive registration and first hover with the pinned channel values",
     {

@@ -3,6 +3,7 @@
 #pragma once
 #include <bblite/features/device_recovery.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
+#include <bblite/features/has_ssr.hpp>
 #include <bblite/features/thin_instances.hpp>
 
 #include <bblite/runtime.hpp>
@@ -374,6 +375,11 @@ read_shader_guard_uniform_float(const upstream::ShaderVariantStageBlock& block,
 void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
                                const ShaderPassMatrices& pass, const MaterialRecord& material,
                                std::vector<float>& floats);
+#endif
+
+#if BBLITE_HAS_SSR
+/** What an SSR task's or its composite's `execute()` refuses of this frame's inputs. */
+void validate_ssr_frame(Engine& engine, const FrameTaskRecord& task);
 #endif
 
 } // namespace bbl::pal

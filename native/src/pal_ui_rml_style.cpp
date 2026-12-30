@@ -1126,11 +1126,10 @@ std::string UiRmlRuntime::project_css_math(std::string value, std::string_view p
 
 std::string UiRmlRuntime::project_css(std::string value, std::string_view property) const {
     if (property.empty()) {
-        // resize and the SVG presentation properties but opacity, which serialize into the SVG
-        // plugin's markup, are not RmlUi's.
+        // The SVG presentation properties but opacity, which serialize into the SVG plugin's
+        // markup, are not RmlUi's.
         static_cast<void>(take_css_declarations(value, [](std::string_view name) {
-            return css_property_name_equals(name, "resize") ||
-                   std::any_of(ui_svg_presentation_properties.begin(),
+            return std::any_of(ui_svg_presentation_properties.begin(),
                                ui_svg_presentation_properties.end(), [name](std::string_view svg) {
                                    return svg != "opacity" && css_property_name_equals(name, svg);
                                });

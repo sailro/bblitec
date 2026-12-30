@@ -19,6 +19,7 @@ import {
     placeRepresentation,
 } from "./storage-representations.js";
 import { analyzeNativeAllocations } from "./storage-natives.js";
+import { followedArrays } from "./storage-holes.js";
 import {
     DATA_VIEW,
     classAccessor,
@@ -393,6 +394,15 @@ export function analyzeStorage(
         libraryClass,
         lenient,
         lenientLocal: (local) => flow.numericLocals.has(local),
+        unread: (local) => !local.reassigned && !flow.readLocals.has(local),
+        dense: (value) => {
+            const arrays = followedArrays(flow.nodes.get(value));
+            return (
+                arrays?.every((site) => flow.emptySlots.dense.has(site)) ??
+                false
+            );
+        },
+        shortens: (callback) => flow.emptySlots.shortening.has(callback),
         settled,
         calledOnly: (local) => natives.calledLocals.has(local),
         instances: (cls) => {

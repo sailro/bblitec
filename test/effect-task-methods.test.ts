@@ -68,6 +68,7 @@ renderTask.dispose();`);
         assert.match(cpp, each);
     for (const feature of [
         "frame-graph:task-method-slots",
+        "frame-graph:disposal",
         "frame-graph:task-disposal",
     ])
         assert.ok(manifest.features.includes(feature), feature);
@@ -105,6 +106,9 @@ test("an effect task's replaced record runs at each build and every task release
     }).source;
     const scene = new SceneLowerer(context).lowerCore({
         taskMethodSlots: true,
+        frameGraphDisposal: true,
+        effectTasks: true,
+        renderTasks: true,
         liveTaskAdd: true,
     }).source;
     const geometry = new GeometryOutputLowerer(context).lowerTaskRecords()
@@ -230,8 +234,15 @@ int main() {
     for (const auto& left : engine.render_targets)
         assert(left.retired || left.scale_source.value == bbl::invalid_handle ||
                !bbl::handle_at(engine.render_targets, left.scale_source).retired);
-    assert(!engine.render_targets[kept.value].retired);
-    assert(stopped == 1 && engine.frame_tasks[task.value].disposed && engine.render_targets[target.value].retired);
+    const auto allocated = [&](bbl::RenderTargetHandle each) {
+        return bbl::render_target_allocated(engine.render_targets[each.value]);
+    };
+    assert(allocated(kept));
+    assert(stopped == 1 && engine.frame_tasks[task.value].disposed && !allocated(target));
+    // The program still holds its own targets, which another task may write;
+    // the slots of the ones the tasks made are free.
+    assert(!engine.render_targets[target.value].retired && !engine.render_targets[history.value].retired);
+    assert(engine.free_render_target_slots.size() == 4);
     bbl::dispose_scene(scene);
     assert(stopped == 1);
     bbl::FrameTaskRecord other;
@@ -249,4 +260,44 @@ int main() {
             expectedOutput: "",
         },
     );
+});
+
+test("disposeScene disposes the frame graph of any program with task targets", (t) => {
+    const program = (dispose: boolean): string =>
+        `import { addTask, createCopyToTextureTask, createEngine, createRenderTarget, createSceneContext, disposeScene, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const history = createRenderTarget({ lbl: "history", format: engine.format, samples: 1, size: engine });
+    addTask(scene, createCopyToTextureTask({ name: "history", sourceTexture: scene.defaultRenderTask!.config.rst!, targetTexture: history, ownsTargetTexture: true }, engine, scene));
+    await registerScene(scene);
+    await startEngine(engine);
+    ${dispose ? "disposeScene(scene);" : ""}
+}
+main().catch(console.error);
+`;
+    const compiled = (dispose: boolean) =>
+        compileIrSource(program(dispose), { fileName: "scene-disposal.ts" });
+    assert.ok(
+        !compiled(false).manifest.features.includes("frame-graph:disposal"),
+    );
+    const { cpp, manifest } = compiled(true);
+    for (const feature of [
+        "frame-graph:disposal",
+        "frame-graph:task-disposal",
+        "frame-graph:target-disposal",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.ok(!manifest.features.includes("frame-graph:task-method-slots"));
+    const { source } = new SceneLowerer(new LoweringContext()).lowerCore({
+        frameGraphDisposal: true,
+        renderTasks: true,
+    });
+    assert.match(
+        cppFunction(source, "Scene create_scene_context(Engine&"),
+        /dispose_frame_task\(\*owner, handle\)/,
+    );
+    assert.doesNotMatch(source, /dispose_effect_render_task/);
+    buildIrNative(t, "ir-engine-native/scene-disposal", cpp, manifest.features);
 });

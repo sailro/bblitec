@@ -44,14 +44,34 @@
 
 namespace bbl::pal {
 
-/**
- * The pin's per-pass scene block one pass target binds at a billboard
- * program's group 0, and the group over it.
- */
+/** The pin's per-pass scene block one pass binds at a billboard program's group 0. */
 struct DawnBillboardScene {
-    WGPUBuffer uniforms = nullptr;
-    WGPUBindGroup group = nullptr;
+    DawnBuffer uniforms;
+    DawnBindGroup group;
 };
+
+/** A system's pipeline for one target, with the groups its program binds. */
+struct DawnBillboardPipeline {
+    DawnRenderPipeline pipeline;
+    // The mode-4 wrapper's second pass: a stock Add pipeline over the same
+    // instances and the same bind groups, built only when the descriptor
+    // carries two passes. Its layout is identical -- the Multiply system
+    // declares no fx block either -- so nothing but the pipeline differs.
+    DawnRenderPipeline add_pipeline;
+    // The pin's two groups: the pass's scene block at 0, the system's own
+    // block, atlas and custom resources at 1.
+    std::array<DawnBindGroupLayout, 2> group_layouts;
+    DawnBindGroup system_group;
+    // Group 0 as the program declares it -- the pin's scene block -- and one
+    // block and group per pass drawing the system over this target: a scene's
+    // own (`billboard_scene_pass`), and each render task's, keyed by the task,
+    // as the pin binds each task's own scene group.
+    std::vector<DawnReflectedLayoutEntry> scene_layout;
+    std::unordered_map<std::uint32_t, DawnBillboardScene> scenes;
+};
+
+/** The key of a scene's own pass among `DawnBillboardPipeline::scenes`. */
+inline constexpr std::uint32_t billboard_scene_pass = invalid_handle;
 
 /** One billboard system, as Dawn resources. */
 struct DawnBillboardResources {
@@ -62,31 +82,13 @@ struct DawnBillboardResources {
      * caller, which holds that state, generates them.
      */
     std::uint32_t atlas_mip_levels = 1u;
-    WGPURenderPipeline pipeline = nullptr;
-    // The program's one module: both stages enter where it declares them.
-    WGPUShaderModule module = nullptr;
-    // The mode-4 wrapper's second pass: a stock Add pipeline over the same
-    // instances and the same bind groups, built only when the descriptor
-    // carries two passes. Its layout is identical -- the Multiply system
-    // declares no fx block either -- so nothing but the pipeline differs.
-    WGPURenderPipeline add_pipeline = nullptr;
-    WGPUShaderModule add_module = nullptr;
-    // The pin's two groups: the pass's scene block at 0, the system's own
-    // block, atlas and custom resources at 1.
-    std::array<WGPUBindGroupLayout, 2> group_layouts{};
+    TargetPipelines<DawnPassTarget, DawnBillboardPipeline> pipelines;
     WGPUBuffer index_buffer = nullptr;
     WGPUBuffer instances = nullptr;
     // The system capacity `instances` holds; a grown system reallocates it.
     std::uint32_t instance_capacity = 0;
     // The system block (group 1).
     WGPUBuffer system_uniforms = nullptr;
-    // Group 0 as the program declares it -- the pin's scene block -- and
-    // one block and group per pass target the system draws into: the
-    // frame's own, and each scene-stage render task's, keyed by the task,
-    // as the pin binds each task's own scene group.
-    std::vector<DawnReflectedLayoutEntry> scene_layout;
-    DawnBillboardScene frame_scene;
-    std::unordered_map<std::uint32_t, DawnBillboardScene> task_scenes;
     // Bound beside the system uniforms for a custom-shader system, and
     // null for a plain one, which is the pin's own nullable fx attachment.
     WGPUBuffer fx_uniforms = nullptr;
@@ -103,7 +105,6 @@ struct DawnBillboardResources {
     // The custom shader's extra textures, in the order they bind after
     // the atlas.
     std::vector<DawnSampledTexture> extras;
-    WGPUBindGroup system_group = nullptr;
     BillboardSystemHandle system{};
     // The reordered upload, kept across frames.
     std::vector<float> sorted;
@@ -132,57 +133,26 @@ inline WGPUVertexFormat dawn_billboard_format(std::uint32_t float_count) {
     }
 }
 
-/** A pass target's scene block and the group over it, laid out as group 0. */
+/** A pass's scene block and the group over it, laid out as `pipeline`'s group 0. */
 inline DawnBillboardScene create_dawn_billboard_scene(WGPUDevice device,
-                                                      const DawnBillboardResources& pass) {
+                                                      const DawnBillboardPipeline& pipeline) {
     DawnBillboardScene scene;
     WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
     descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     descriptor.size = sizeof(upstream::SceneUniforms);
-    scene.uniforms = wgpuDeviceCreateBuffer(device, &descriptor);
+    scene.uniforms = DawnBuffer{wgpuDeviceCreateBuffer(device, &descriptor)};
     if (!scene.uniforms)
         dawn_error("wgpuDeviceCreateBuffer billboard scene block");
-    scene.group = create_dawn_named_group(device, pass.group_layouts[0], pass.scene_layout, 0,
-                                          [&](std::string_view name, WGPUBindGroupEntry& entry) {
-                                              if (name != "scene")
-                                                  return false;
-                                              entry.buffer = scene.uniforms;
-                                              entry.size = sizeof(upstream::SceneUniforms);
-                                              return true;
-                                          });
+    scene.group = DawnBindGroup{
+        create_dawn_named_group(device, pipeline.group_layouts[0], pipeline.scene_layout, 0,
+                                [&](std::string_view name, WGPUBindGroupEntry& entry) {
+                                    if (name != "scene")
+                                        return false;
+                                    entry.buffer = scene.uniforms;
+                                    entry.size = sizeof(upstream::SceneUniforms);
+                                    return true;
+                                })};
     return scene;
-}
-
-inline void release_dawn_billboard_scene(DawnBillboardScene& scene) noexcept {
-    if (scene.group)
-        wgpuBindGroupRelease(scene.group);
-    if (scene.uniforms)
-        wgpuBufferRelease(scene.uniforms);
-    scene = DawnBillboardScene{};
-}
-
-/**
- * A scene-stage render task's own pass block, as the pin binds each task's
- * scene group: written into the task's own buffer, so every task drawing
- * the system in one submission reads the block of the task it draws for.
- */
-inline void write_dawn_billboard_task_scene(WGPUDevice device, WGPUQueue queue,
-                                            DawnBillboardPass& pass, std::uint32_t task,
-                                            const upstream::SceneUniforms& scene_block) {
-    auto found = pass.task_scenes.find(task);
-    if (found == pass.task_scenes.end())
-        found = pass.task_scenes.emplace(task, create_dawn_billboard_scene(device, pass)).first;
-    DawnGpuDevice{queue}.write_buffer(found->second.uniforms, 0, &scene_block, sizeof(scene_block));
-}
-
-/** The scene group a task binds, written by `write_dawn_billboard_task_scene`. */
-inline const DawnBillboardScene& dawn_billboard_task_scene(const DawnBillboardPass& pass,
-                                                           std::uint32_t task) {
-    const auto found = pass.task_scenes.find(task);
-    if (found == pass.task_scenes.end())
-        dawn_error("billboard system drawn by render task " + std::to_string(task) +
-                   " has no scene block written for that task.");
-    return found->second;
 }
 
 /** The instance buffer for `capacity` sprites (billboard-pipeline.ts createBillboardInstanceBuffer). */
@@ -198,13 +168,13 @@ inline WGPUBuffer create_dawn_billboard_instances(WGPUDevice device, std::uint32
 }
 
 /**
- * A system's pass from its snapshot (`billboard_pass_source`) and its atlas's
- * texels, neither of which a native job reads from the realm's records.
+ * A system's buffers and textures from its snapshot (`billboard_pass_source`)
+ * and its atlas's texels, neither of which a native job reads from the realm's
+ * records.
  */
-inline DawnBillboardPass
-create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPassSource& system,
-                           const std::vector<std::uint8_t>& texels, WGPUTextureFormat target_format,
-                           WGPUTextureFormat depth_format, std::uint32_t sample_count) {
+inline DawnBillboardPass create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue,
+                                                    const BillboardPassSource& system,
+                                                    const std::vector<std::uint8_t>& texels) {
     DawnBillboardPass pass{device};
     pass.system = system.system;
 
@@ -221,15 +191,64 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
                                           static_cast<std::size_t>(descriptor.size));
     }
 
+    pass.instances = create_dawn_billboard_instances(device, system.capacity);
+    pass.instance_capacity = system.capacity;
+
+    WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
+    descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    descriptor.size = upstream::billboard_system_ubo_bytes;
+    pass.system_uniforms = wgpuDeviceCreateBuffer(device, &descriptor);
+    if (!pass.system_uniforms) {
+        dawn_error("wgpuDeviceCreateBuffer billboard uniforms");
+    }
+    if (system.custom_shader) {
+        descriptor.size = upstream::sprite_fx_ubo_bytes;
+        pass.fx_uniforms = wgpuDeviceCreateBuffer(device, &descriptor);
+        if (!pass.fx_uniforms) {
+            dawn_error("wgpuDeviceCreateBuffer billboard fx");
+        }
+    }
+    if (system.particle_shader) {
+        descriptor.size = sizeof(system.particle_ubo);
+        pass.particle_uniforms = wgpuDeviceCreateBuffer(device, &descriptor);
+        if (!pass.particle_uniforms) {
+            dawn_error("wgpuDeviceCreateBuffer billboard particle");
+        }
+        // The one write: the mask and pivot are fixed when the system is created.
+        DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, system.particle_ubo.data(),
+                                          sizeof(system.particle_ubo));
+    }
+
+    // rgba8unorm: `loadTexture2D` leaves srgb off, so the atlas texels reach
+    // the blend stage as the bytes on disk.
+    pass.atlas =
+        upload_dawn_rgba_texture(device, queue, texels.data(), texels.size(), system.atlas_width,
+                                 system.atlas_height, system.atlas_mip_levels);
+    pass.atlas_mip_levels = system.atlas_mip_levels;
+    pass.atlas_view = create_dawn_texture_view(pass.atlas, nullptr);
+    pass.sampler = create_texture_sampler(device, system.atlas_sampler);
+
+    for (const PixelsTexture& extra : system.custom_textures) {
+        pass.extras.push_back(upload_dawn_extra_texture(device, queue, extra));
+    }
+    return pass;
+}
+
+/** A system's pipeline for `target` from its snapshot (`billboard_pipeline_source`), over `pass`. */
+inline DawnBillboardPipeline
+create_dawn_billboard_pipeline(WGPUDevice device, const DawnBillboardResources& pass,
+                               const BillboardPipelineSource& source, const DawnPassTarget& target,
+                               const std::vector<std::string>& custom_texture_names) {
+    DawnBillboardPipeline result;
     // The program ladder and the pass rules, decided once for both
     // backends (`billboard_draw_plan`, pal_gpu_shared.cpp); this side
     // keeps only its API mechanics.
-    const BillboardDrawPlan& plan = system.plan;
+    const BillboardDrawPlan& plan = source.plan;
     // The program's one module, deployed whole under the fragment stem;
     // both stages enter where it declares them.
     const std::string stem = plan.program_stem;
     const std::string vertex_stem = stem + ".vert", fragment_stem = stem + ".frag";
-    pass.module = load_wgsl_module(device, fragment_stem);
+    DawnShaderModule module{load_wgsl_module(device, fragment_stem)};
 
     // Both groups are laid out from what the program's stages declare in
     // them (their `.slots` layout lines): the pin's scene block at 0, the
@@ -244,10 +263,11 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         stages.push_back({add_vertex_stem, WGPUShaderStage_Vertex});
         stages.push_back({add_fragment_stem, WGPUShaderStage_Fragment});
     }
-    if (dawn_reflected_group_count(stages) != pass.group_layouts.size())
+    if (dawn_reflected_group_count(stages) != result.group_layouts.size())
         dawn_error("billboard program " + stem + " declares groups other than the pin's two.");
-    for (std::uint32_t group = 0; group < pass.group_layouts.size(); ++group)
-        pass.group_layouts[group] = create_dawn_reflected_layout(device, stages, group);
+    for (std::uint32_t group = 0; group < result.group_layouts.size(); ++group)
+        result.group_layouts[group] =
+            DawnBindGroupLayout{create_dawn_reflected_layout(device, stages, group)};
     auto attributes = vertex_attribute_array<upstream::billboard_instance_attributes.size()>();
     for (std::size_t index = 0; index < upstream::billboard_instance_attributes.size(); ++index) {
         const upstream::BillboardInstanceAttribute& row =
@@ -263,7 +283,7 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
 
     // The descriptor the system was created with: the pinned
     // billboardBlend* the scene named, lowered as data.
-    const SpriteBlendDescriptor& blend = system.blend;
+    const SpriteBlendDescriptor& blend = source.blend;
     WGPUBlendState blend_state{};
     blend_state.color.operation = WGPUBlendOperation_Add;
     blend_state.color.srcFactor = dawn_sprite_blend_factor(blend.color.src);
@@ -272,32 +292,33 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     blend_state.alpha.srcFactor = dawn_sprite_blend_factor(blend.alpha.src);
     blend_state.alpha.dstFactor = dawn_sprite_blend_factor(blend.alpha.dst);
     WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = target_format;
+    color_target.format = target.color;
     color_target.writeMask = WGPUColorWriteMask_All;
     if (blend.enabled) {
         color_target.blend = &blend_state;
     }
     WGPUFragmentState fragment_state = WGPU_FRAGMENT_STATE_INIT;
-    fragment_state.module = pass.module;
+    fragment_state.module = module;
     fragment_state.targetCount = 1;
     fragment_state.targets = &color_target;
 
     // The depth pairing comes with the plan: writes iff cutout.
     WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
-    depth_state.format = depth_format;
-    depth_state.depthCompare =
-        dawn_depth_compare(system.depth_compare.value_or(upstream::pinned_depth_compare));
+    depth_state.format = target.depth;
+    depth_state.depthCompare = dawn_depth_compare(source.depth_compare);
     depth_state.depthWriteEnabled =
         plan.cutout_writes_depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 
     WGPUPipelineLayoutDescriptor layout_descriptor = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-    layout_descriptor.bindGroupLayoutCount = static_cast<std::uint32_t>(pass.group_layouts.size());
-    layout_descriptor.bindGroupLayouts = pass.group_layouts.data();
+    const std::array<WGPUBindGroupLayout, 2> layouts{result.group_layouts[0],
+                                                     result.group_layouts[1]};
+    layout_descriptor.bindGroupLayoutCount = layouts.size();
+    layout_descriptor.bindGroupLayouts = layouts.data();
     DawnPipelineLayout pipeline_layout{wgpuDeviceCreatePipelineLayout(device, &layout_descriptor)};
 
     WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     descriptor.layout = pipeline_layout;
-    descriptor.vertex.module = pass.module;
+    descriptor.vertex.module = module;
     descriptor.vertex.bufferCount = 1;
     descriptor.vertex.buffers = &instance_layout;
     descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
@@ -305,23 +326,21 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
     // consistent winding to cull against.
     descriptor.primitive.cullMode = WGPUCullMode_None;
     descriptor.depthStencil = &depth_state;
-    descriptor.multisample.count = sample_count;
+    descriptor.multisample.count = target.samples;
     descriptor.multisample.mask = 0xFFFFFFFFu;
     // The plan resolves a2c as the pin does, never at one sample, where
     // WebGPU rejects an a2c pipeline outright.
     descriptor.multisample.alphaToCoverageEnabled = plan.alpha_to_coverage;
     descriptor.fragment = &fragment_state;
-    pass.pipeline = wgpuDeviceCreateRenderPipeline(device, &descriptor);
-    if (!pass.pipeline) {
-        pipeline_layout.reset();
+    result.pipeline = DawnRenderPipeline{wgpuDeviceCreateRenderPipeline(device, &descriptor)};
+    if (!result.pipeline)
         dawn_error("wgpuDeviceCreateRenderPipeline billboard");
-    }
 
     if (!add_stem.empty()) {
         // The mode-4 second pass: the ordinary particle program (`makeParticleWgsl(7, false)`),
         // the Add blend the generated builder resolved, and the same layout -- the pin builds
         // it with `getParticleShaderVariants(system)[0]`.
-        const SpriteBlendDescriptor& add = system.add_pass_blend;
+        const SpriteBlendDescriptor& add = source.add_pass_blend;
         WGPUBlendState add_blend{};
         add_blend.color.operation = WGPUBlendOperation_Add;
         add_blend.color.srcFactor = dawn_sprite_blend_factor(add.color.src);
@@ -331,67 +350,19 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
         add_blend.alpha.dstFactor = dawn_sprite_blend_factor(add.alpha.dst);
         WGPUColorTargetState add_target = color_target;
         add_target.blend = add.enabled ? &add_blend : nullptr;
-        pass.add_module = load_wgsl_module(device, add_fragment_stem);
+        DawnShaderModule add_module{load_wgsl_module(device, add_fragment_stem)};
         WGPUFragmentState add_fragment = fragment_state;
-        add_fragment.module = pass.add_module;
+        add_fragment.module = add_module;
         add_fragment.targets = &add_target;
         WGPURenderPipelineDescriptor add_descriptor = descriptor;
-        add_descriptor.vertex.module = pass.add_module;
+        add_descriptor.vertex.module = add_module;
         add_descriptor.fragment = &add_fragment;
-        pass.add_pipeline = wgpuDeviceCreateRenderPipeline(device, &add_descriptor);
-        if (!pass.add_pipeline) {
-            pipeline_layout.reset();
+        result.add_pipeline =
+            DawnRenderPipeline{wgpuDeviceCreateRenderPipeline(device, &add_descriptor)};
+        if (!result.add_pipeline)
             dawn_error("wgpuDeviceCreateRenderPipeline billboard add pass");
-        }
-    }
-    pipeline_layout.reset();
-
-    {
-        pass.instances = create_dawn_billboard_instances(device, system.capacity);
-        pass.instance_capacity = system.capacity;
-
-        WGPUBufferDescriptor uniform_descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
-        uniform_descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-        uniform_descriptor.size = upstream::billboard_system_ubo_bytes;
-        pass.system_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
-        if (!pass.system_uniforms) {
-            dawn_error("wgpuDeviceCreateBuffer billboard uniforms");
-        }
-        if (system.custom_shader) {
-            uniform_descriptor.size = upstream::sprite_fx_ubo_bytes;
-            pass.fx_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
-            if (!pass.fx_uniforms) {
-                dawn_error("wgpuDeviceCreateBuffer billboard fx");
-            }
-        }
-        const auto system_layout = dawn_reflected_layout(stages, 1);
-        const bool uses_particle_ubo = std::any_of(
-            system_layout.begin(), system_layout.end(),
-            [](const DawnReflectedLayoutEntry& entry) { return entry.name == "particle"; });
-        if (uses_particle_ubo) {
-            uniform_descriptor.size = sizeof(system.particle_ubo);
-            pass.particle_uniforms = wgpuDeviceCreateBuffer(device, &uniform_descriptor);
-            if (!pass.particle_uniforms) {
-                dawn_error("wgpuDeviceCreateBuffer billboard particle");
-            }
-            // The one write: the mask and pivot are fixed when the system is created.
-            DawnGpuDevice{queue}.write_buffer(pass.particle_uniforms, 0, system.particle_ubo.data(),
-                                              sizeof(system.particle_ubo));
-        }
     }
 
-    // rgba8unorm: `loadTexture2D` leaves srgb off, so the atlas texels reach
-    // the blend stage as the bytes on disk.
-    pass.atlas =
-        upload_dawn_rgba_texture(device, queue, texels.data(), texels.size(), system.atlas_width,
-                                 system.atlas_height, system.atlas_mip_levels);
-    pass.atlas_mip_levels = system.atlas_mip_levels;
-    pass.atlas_view = create_dawn_texture_view(pass.atlas, nullptr);
-    pass.sampler = create_texture_sampler(device, system.atlas_sampler);
-
-    for (const PixelsTexture& extra : system.custom_textures) {
-        pass.extras.push_back(upload_dawn_extra_texture(device, queue, extra));
-    }
     // Each binding the program declares takes the resource that serves the
     // name it is declared under: the pin's own names, whichever binding
     // numbers its composer gave them.
@@ -404,37 +375,68 @@ create_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const BillboardPa
             entry.size = upstream::sprite_fx_ubo_bytes;
         } else if (name == "particle" && pass.particle_uniforms) {
             entry.buffer = pass.particle_uniforms;
-            entry.size = sizeof(system.particle_ubo);
+            entry.size = sizeof(BillboardPassSource::particle_ubo);
         } else if (name == "atlasTex") {
             entry.textureView = pass.atlas_view;
         } else if (name == "atlasSamp") {
             entry.sampler = pass.sampler;
         } else {
-            return serve_dawn_extra_texture(name, system.custom_texture_names, pass.extras, entry);
+            return serve_dawn_extra_texture(name, custom_texture_names, pass.extras, entry);
         }
         return true;
     };
-    pass.system_group =
-        create_dawn_reflected_group(device, pass.group_layouts[1], stages, 1, serve);
-    pass.scene_layout = dawn_reflected_layout(stages, 0);
-    pass.frame_scene = create_dawn_billboard_scene(device, pass);
-    return pass;
+    result.system_group = DawnBindGroup{
+        create_dawn_reflected_group(device, result.group_layouts[1], stages, 1, serve)};
+    result.scene_layout = dawn_reflected_layout(stages, 0);
+    return result;
+}
+
+/** `bindSystem`: the system's pipeline for `target`, built by the first pass over it. */
+inline DawnBillboardPipeline& bind_dawn_billboard_pass(WGPUDevice device, const Engine& engine,
+                                                       DawnBillboardPass& pass,
+                                                       const DawnPassTarget& target) {
+    require_scene_pass_depth(target.depth != WGPUTextureFormat_Undefined, "billboard system");
+    return pass.pipelines.get(target, [&](const DawnPassTarget& signature) {
+        const BillboardSystemRecord& system = handle_at(engine.billboard_systems, pass.system);
+        return create_dawn_billboard_pipeline(
+            device, pass,
+            billboard_pipeline_source(system, signature.samples, signature.depth_compare),
+            signature, system.custom_texture_names);
+    });
 }
 
 /**
- * Sorts the instances back to front in view space and uploads them, with the
- * uniforms the frame's camera settles.
+ * Writes `bytes` of the scene block the pass keyed `pass_key` over `target`
+ * binds at group 0, from `offset`. The block is each pass's own.
+ */
+inline void write_dawn_billboard_scene(WGPUDevice device, WGPUQueue queue, const Engine& engine,
+                                       DawnBillboardPass& pass, const DawnPassTarget& target,
+                                       std::uint32_t pass_key, std::size_t offset, const void* data,
+                                       std::size_t bytes) {
+    DawnBillboardPipeline& pipeline = bind_dawn_billboard_pass(device, engine, pass, target);
+    auto scene = pipeline.scenes.find(pass_key);
+    if (scene == pipeline.scenes.end())
+        scene =
+            pipeline.scenes.emplace(pass_key, create_dawn_billboard_scene(device, pipeline)).first;
+    DawnGpuDevice{queue}.write_buffer(scene->second.uniforms, offset, data, bytes);
+}
+
+/**
+ * `uploadSystem`: sorts the instances back to front in the pass camera's view
+ * and uploads them, with the system's uniforms.
  *
  * The UBO writes are small and run every frame; the sort+upload is gated
  * by the shared `billboard_needs_upload` rule, exactly as the SDL twin
- * gates it.
+ * gates it. A system drawn by several passes keeps one instance buffer, which
+ * its last update leaves for all of them.
  */
-inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const Scene& scene,
-                                       Engine& engine, DawnBillboardPass& pass,
-                                       const upstream::SceneUniforms& scene_block,
-                                       double delta_ms) {
+inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, Engine& engine,
+                                       DawnBillboardPass& pass, const CameraRecord* camera,
+                                       const std::array<float, 16>& view, double delta_ms) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, pass.system);
-    const std::array<float, 16>& view = scene_block.view;
+    // A hidden or empty system writes nothing, and its shader's clock waits.
+    if (!system.visible || system.count == 0)
+        return;
 
     ensure_billboard_instance_capacity(system, pass, [&](std::uint32_t capacity) {
         WGPUBuffer grown = create_dawn_billboard_instances(device, capacity);
@@ -447,10 +449,6 @@ inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const
         if (pass.extras.at(index).uploaded_version != system.custom_textures[index].rgba.version())
             update_dawn_extra_texture(queue, pass.extras[index], system.custom_textures[index]);
 #endif
-
-    // The pass's scene block, which the program binds at group 0.
-    DawnGpuDevice{queue}.write_buffer(pass.frame_scene.uniforms, 0, &scene_block,
-                                      sizeof(scene_block));
 
     std::array<float, upstream::billboard_system_ubo_bytes / 4> system_ubo{};
     upstream::build_billboard_system_ubo(system, system_ubo);
@@ -471,36 +469,35 @@ inline void upload_dawn_billboard_pass(WGPUDevice device, WGPUQueue queue, const
     // One gating rule for both backends (`billboard_needs_upload`): an
     // unchanged view over unchanged instance data re-sorts and re-uploads
     // nothing.
-    const Vec3d fo_offset = frame_floating_origin_offset(scene, engine);
+    const Vec3d fo_offset = pass_floating_origin_offset(camera);
     if (!billboard_needs_upload(system, pass.upload_stamp, view, fo_offset)) {
         return;
     }
-    // `context._camera`: the pass that draws a system renders through its
-    // scene's camera.
-    upstream::billboard_upload_instances(system, scene_camera(engine, scene) != nullptr, view,
-                                         pass.sorted, fo_offset);
+    upstream::billboard_upload_instances(system, camera != nullptr, view, pass.sorted, fo_offset);
     DawnGpuDevice{queue}.write_buffer(pass.instances, 0, pass.sorted.data(),
                                       pass.sorted.size() * sizeof(float));
     stamp_billboard_upload(pass.upload_stamp, system, view, fo_offset);
 }
 
 /**
- * Records the draw into an encoder the scene renderer already opened,
- * binding `scene` -- the frame's or the drawing task's own -- at group 0.
+ * Records the draw into a pass over `target` the scene renderer already
+ * opened, binding the scene block `write_dawn_billboard_scene` wrote for
+ * `pass_key` at group 0.
  */
 inline void record_dawn_billboard_pass(WGPURenderPassEncoder encoder, Engine& engine,
-                                       const DawnBillboardPass& pass,
-                                       const DawnBillboardScene& scene) {
+                                       const DawnBillboardPass& pass, const DawnPassTarget& target,
+                                       std::uint32_t pass_key) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, pass.system);
     if (!system.visible || system.count == 0) {
         return;
     }
-    wgpuRenderPassEncoderSetPipeline(encoder, pass.pipeline);
+    const DawnBillboardPipeline& bound = pass.pipelines.at(target);
+    wgpuRenderPassEncoderSetPipeline(encoder, bound.pipeline);
     wgpuRenderPassEncoderSetIndexBuffer(encoder, pass.index_buffer, WGPUIndexFormat_Uint16, 0,
                                         sizeof(std::uint16_t) *
                                             upstream::billboard_index_data.size());
-    wgpuRenderPassEncoderSetBindGroup(encoder, 0, scene.group, 0, nullptr);
-    wgpuRenderPassEncoderSetBindGroup(encoder, 1, pass.system_group, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(encoder, 0, bound.scenes.at(pass_key).group, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(encoder, 1, bound.system_group, 0, nullptr);
     wgpuRenderPassEncoderSetVertexBuffer(encoder, 0, pass.instances, 0,
                                          static_cast<std::uint64_t>(system.count) *
                                              upstream::billboard_instance_stride_bytes);
@@ -508,15 +505,15 @@ inline void record_dawn_billboard_pass(WGPURenderPassEncoder encoder, Engine& en
         encoder, static_cast<std::uint32_t>(upstream::billboard_index_data.size()), system.count, 0,
         0, 0);
 
-    if (pass.add_pipeline) {
+    if (bound.add_pipeline) {
         // The pin's own mode-4 wrapper: the primary draw leaves its buffers
         // and bind groups bound, so the second pass sets only its pipeline
         // before drawing the same instances, then restores the primary one.
-        wgpuRenderPassEncoderSetPipeline(encoder, pass.add_pipeline);
+        wgpuRenderPassEncoderSetPipeline(encoder, bound.add_pipeline);
         wgpuRenderPassEncoderDrawIndexed(
             encoder, static_cast<std::uint32_t>(upstream::billboard_index_data.size()),
             system.count, 0, 0, 0);
-        wgpuRenderPassEncoderSetPipeline(encoder, pass.pipeline);
+        wgpuRenderPassEncoderSetPipeline(encoder, bound.pipeline);
     }
 }
 
@@ -527,13 +524,6 @@ inline void release_dawn_billboard_resources([[maybe_unused]] WGPUDevice device,
     if (pass.fx_uniforms)
         wgpuBufferRelease(pass.fx_uniforms);
     release_dawn_extra_textures(pass.extras);
-    release_dawn_billboard_scene(pass.frame_scene);
-    for (auto& [task, scene] : pass.task_scenes) {
-        (void)task;
-        release_dawn_billboard_scene(scene);
-    }
-    if (pass.system_group)
-        wgpuBindGroupRelease(pass.system_group);
     if (pass.sampler)
         wgpuSamplerRelease(pass.sampler);
     if (pass.atlas_view)
@@ -547,21 +537,7 @@ inline void release_dawn_billboard_resources([[maybe_unused]] WGPUDevice device,
         wgpuBufferRelease(pass.instances);
     if (pass.index_buffer)
         wgpuBufferRelease(pass.index_buffer);
-    if (pass.add_pipeline)
-        wgpuRenderPipelineRelease(pass.add_pipeline);
-    if (pass.add_module)
-        wgpuShaderModuleRelease(pass.add_module);
-    for (WGPUBindGroupLayout layout : pass.group_layouts) {
-        if (layout)
-            wgpuBindGroupLayoutRelease(layout);
-    }
-    if (pass.module)
-        wgpuShaderModuleRelease(pass.module);
-    if (pass.pipeline)
-        wgpuRenderPipelineRelease(pass.pipeline);
     pass = DawnBillboardResources{};
 }
-
-inline void release_dawn_billboard_pass(DawnBillboardPass& pass) { pass.reset(); }
 
 } // namespace bbl::pal

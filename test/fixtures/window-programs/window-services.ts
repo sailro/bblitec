@@ -74,6 +74,22 @@ async function fullscreen(): Promise<void> {
     show("done");
     globalThis.close();
 }
+// The screen held as a value measures the display the window is on, one object a page.
+const screens: Screen[] = [screen, window.screen];
+const held = screens[0]!;
+if (held !== screens[1] || held !== window.screen) fail("screen identity");
+const pixels = (extent: number): number =>
+    Math.round(extent * window.devicePixelRatio);
+for (const [measured, extent, direct] of [
+    [held.width, 1600, screen.width],
+    [held.height, 900, screen.height],
+    [held.availWidth, 1580, screen.availWidth],
+    [held.availHeight, 860, screen.availHeight],
+] as const)
+    if (Math.abs(pixels(measured) - extent) > 2 || measured !== direct)
+        fail(`a screen of ${extent} read as ${measured}, ${direct}`);
+if (held.colorDepth !== screen.colorDepth || held.pixelDepth !== screen.colorDepth)
+    fail("screen depth " + held.colorDepth);
 const rule = { do: { action: "move" } };
 const index = 0;
 let deleted = 0;
@@ -100,7 +116,24 @@ requestIdleCallback(
 );
 const requested = Date.now();
 while (Date.now() - requested < 20);
-requestIdleCallback((deadline) => {
+// Read as values, the functions are the ones a call names.
+const idle =
+    typeof requestIdleCallback === "function"
+        ? requestIdleCallback
+        : fail("typeof requestIdleCallback");
+const cancelIdle = window.cancelIdleCallback;
+if (
+    !("requestIdleCallback" in window) ||
+    !("cancelIdleCallback" in window) ||
+    typeof window.cancelIdleCallback !== "function" ||
+    typeof idle !== "function" ||
+    !(window as { requestIdleCallback?: unknown }).requestIdleCallback ||
+    idle !== window.requestIdleCallback ||
+    cancelIdle !== cancelIdleCallback
+)
+    fail("idle functions as values");
+cancelIdle(idle(() => fail("an idle callback cancelled by value")));
+idle((deadline) => {
     const left = deadline.timeRemaining();
     if (deadline.didTimeout || !(left > 0 && left <= 50))
         fail("idle deadline " + left);

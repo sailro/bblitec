@@ -55,6 +55,8 @@ interface GltfLoaderLoweredSegments extends GltfDocumentLoweredSegments {
     animationWeighted: string;
     animationWeightedTransport: { types: string; dispatcher: string };
     animationPointers: string;
+    /** The spot light's `angle` setter and its accessor table (`lowerSpotCone().refresh`). */
+    spotLightAngle: string;
     hierarchy: string;
     inverseBindMatrices: string;
     animationNodeRest: string;
@@ -401,7 +403,7 @@ ${
     std::size_t light_index = 0;
     planned_lights.for_each_element([&](const ts::JsonValue& planned_light) {
         PreparedGltfLight prepared_light = take_prepared(&file.lights, light_index++, [&] {
-            return prepare_gltf_light(planned_light, accessors, read_matrix);
+            return prepare_gltf_light(planned_light, accessors, read_matrix, spot_light_accessors);
         });
         const LightHandle handle{static_cast<std::uint32_t>(engine.lights.size())};
         engine.lights.push_back(std::move(prepared_light.record));
@@ -899,7 +901,7 @@ std::size_t variant_material_slot(const ts::JsonValue& document, std::size_t mes
 ${gltfImageDataCpp(compressedImages)}
 
 ${gltfMaterialStagesCpp(lowered, animationPointerMaterials)}
-${lowered.animationPointers}
+${lowered.spotLightAngle}${lowered.animationPointers}
 
 struct GltfMatrixReader {
     const ts::ArrayBuffer& buffer;
@@ -1471,7 +1473,7 @@ ${
     file.lights.reserve(planned_lights.array_size());
     planned_lights.for_each_element([&](const ts::JsonValue& light) {
         file.lights.push_back(GltfLoadPromise<PreparedGltfLight>::settle([&] {
-            return prepare_gltf_light(light, tables.accessors, read_matrix);
+            return prepare_gltf_light(light, tables.accessors, read_matrix, spot_light_accessors);
         }));
     });
 ${

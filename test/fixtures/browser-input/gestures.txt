@@ -1,0 +1,63 @@
+click 30 30
+click 30 30
+click 30 70
+click 60 110
+click 150 110
+click 60 150
+click 30 190
+click 70 190
+click 70 190
+click 110 190
+click 60 230
+click 60 230
+click 60 270
+click 160 270
+click 220 270
+click 30 30
+key Space
+key Enter
+click 30 70
+key Space
+click 30 190
+key Space
+click 110 190
+key Space
+click 60 230
+key Enter
+key Space
+click 60 310
+key Enter
+key Space
+click 60 350
+click 60 390
+click 340 120
+key KeyA
+key KeyB
+down ShiftLeft
+key KeyC
+key Digit1
+key Slash
+up ShiftLeft
+key Minus
+key Space
+key Enter
+key Digit7
+key Period
+key Backspace
+down ControlLeft
+key KeyA
+up ControlLeft
+key KeyZ
+click 340 270
+key KeyQ
+key Digit4
+down ShiftLeft
+key KeyW
+key Digit4
+up ShiftLeft
+key Digit2
+drag 474 154 504 184
+drag 504 184 454 124
+drag 454 124 330 104
+drag 396 338 436 378
+click 300 30

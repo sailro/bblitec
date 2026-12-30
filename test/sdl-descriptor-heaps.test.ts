@@ -142,3 +142,32 @@ test(
         );
     },
 );
+
+// The fixtures and `--gpu-debug` runs read the debug layer through SDL's log.
+test(
+    "SDL logs what the D3D12 debug layer reports",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-debug-messages");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-debug-messages-check")([]),
+            /^[1-9]\d* messages of the D3D12 debug layer reached SDL's log/m,
+        );
+    },
+);
+
+// The hotplug thread adds the keyboards and mice it finds to lists quitting
+// frees: it has to stop first.
+test(
+    "SDL stops detecting keyboards and mice before it frees their lists",
+    { skip: !nativeTools },
+    () => {
+        const output = resolve("artifacts/test-sdl-video-quit");
+        mkdirSync(output, { recursive: true });
+        assert.match(
+            sdlCheck(output, "sdl-video-quit-check")([]),
+            /8 runs quit during the first device detection/,
+        );
+    },
+);

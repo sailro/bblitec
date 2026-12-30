@@ -858,16 +858,37 @@ export function nativeElement(
     kind: Held,
     node: ts.Node,
 ): Spelled {
+    const exact = (): Spelled => {
+        const cpp = `bbl::ir::native_element_optional(${values}, ${key})`;
+        const found = heldOptional("undefined", elements);
+        const held = orUndefined(elements);
+        const isAbsent: Spelled["isAbsent"] = (which) =>
+            `bbl::ir::native_element_absent<bbl::ir::ElementAbsence::${which === "nullish" ? "either" : which}>(${values}, ${key})`;
+        return variantOf(elements)
+            ? { cpp: this.convert(cpp, found, held, node), held, isAbsent }
+            : { cpp, held: found, element: `(${values}, ${key}`, isAbsent };
+    };
     // A read that may be absent held as its value or none (checked before
     // `structOf` so `optional<undefined, struct>` stays `std::nullopt` out of range).
     const optionalKind = optionalOf(kind);
     if (optionalKind && heldEquals(optionalKind.value, elements)) {
         const nullHole = this.nonNullStruct(elements) ? "<true>" : "";
         const read = `${nullHole}(${values}, ${key}`;
+        const cpp = `bbl::ir::native_element_optional${read})`;
         return {
-            cpp: `bbl::ir::native_element_optional${read})`,
+            cpp,
             held: kind,
             element: read,
+            // None is a hole, or past the end: its elements hold no null.
+            ...(optionalKind.absent === "null"
+                ? {
+                      exact: () => ({
+                          cpp,
+                          held: orUndefined(elements),
+                          element: read,
+                      }),
+                  }
+                : {}),
         };
     }
     if (structOf(elements) !== undefined)
@@ -876,17 +897,7 @@ export function nativeElement(
             held: elements,
             borrowed: `bbl::ir::native_element_in(${values}, ${key})`,
             // None is a null its elements hold: a value tells them apart.
-            ...(this.absentIsNull(elements)
-                ? {
-                      asValue: () =>
-                          this.convert(
-                              `bbl::ir::native_element_optional(${values}, ${key})`,
-                              orUndefined(elements),
-                              "value",
-                              node,
-                          ),
-                  }
-                : {}),
+            ...(this.absentIsNull(elements) ? { exact } : {}),
         };
     // One of a document's: undefined past the array's end too.
     if (elements === "json")
@@ -966,7 +977,16 @@ export function nativeElement(
             ...(elements === "number" ? { checked } : {}),
         };
     }
-    return { cpp: checked, held: elements, ...numbers };
+    return {
+        cpp: checked,
+        held: elements,
+        ...numbers,
+        // Null, one its elements hold, is no hole's.
+        ...(this.absentIsNull(elements) ||
+        variantOf(elements)?.absent === "null"
+            ? { exact }
+            : {}),
+    };
 }
 
 // ── places ────────────────────────────────────────────────────────
@@ -1360,7 +1380,7 @@ export function spellPlace(
                     write: (value) =>
                         typed || alternatives
                             ? `bbl::js::${typed ? "typed_array_write" : "number_index_write"}(${holder.cpp}, ${key}, ${value});`
-                            : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_write_index(${key})) = ${value};`,
+                            : `bbl::js::array_element_write(${holder.cpp}, ${key}) = ${value};`,
                     held: elements,
                     absentRead: this.nativeElement(
                         holder.cpp,
@@ -1372,6 +1392,14 @@ export function spellPlace(
                             : orUndefined(elements),
                         node,
                     ),
+                    ...(elements === "number" && !typed && !alternatives
+                        ? {
+                              update: (next: (old: string) => string) => {
+                                  const old = this.temporary();
+                                  return `bbl::js::array_element_update(${holder.cpp}, ${key}, [&](const double ${old}) { return ${next(old)}; });`;
+                              },
+                          }
+                        : {}),
                     lvalue: false,
                 };
             }
@@ -1537,6 +1565,28 @@ export function placeLambda(
 }
 
 /**
+ * Whether an assignment stores a variable's own value back (`var p = p` of
+ * a parameter, `p ??= p`): its place is read alone, as C++ compilers warn
+ * of the store.
+ */
+function storesItself({
+    target,
+    operator,
+    value,
+}: IrExpression & { kind: "assign" }): boolean {
+    const stored = unview(value);
+    return (
+        (target.kind === "local" || target.kind === "static") &&
+        stored.kind === "local" &&
+        stored.local === target.local &&
+        (operator === undefined ||
+            operator === "&&" ||
+            operator === "||" ||
+            operator === "??")
+    );
+}
+
+/**
  * An assignment: the place's operands, then (for a compound one) its
  * old value, then the right side, then the store, as JavaScript orders
  * them; its value is what it stored.
@@ -1569,6 +1619,11 @@ export function assignment(
         };
     }
     const place = this.assignedPlace(expression, scope);
+    if (storesItself(expression))
+        return {
+            cpp: this.convert(place.read, place.held, kind, node),
+            held: kind,
+        };
     // A field's first value no read sees (`overwritten`), where it is
     // held natively: nothing to store.
     if (expression.overwritten && place.held !== "value")
@@ -1969,6 +2024,7 @@ export function assignmentStatement(
     const node = expression.node;
     const operator = expression.operator;
     const place = this.assignedPlace(expression, scope);
+    if (storesItself(expression)) return [`static_cast<void>(${place.read});`];
     if (expression.overwritten && place.held !== "value") return [];
     const writeValue = (value: Spelled): string =>
         this.writePlace(place, value, node);
@@ -1991,6 +2047,28 @@ export function assignmentStatement(
     const right = this.operand(expression.value, scope);
     const inPlace = this.assignedInPlace(expression, place, right);
     if (inPlace) return [`${inPlace};`];
+    if (place.update && right.held === "number" && !right.effects) {
+        const stored = place.update((old) =>
+            this.convertSpelled(
+                this.binary(
+                    operator,
+                    {
+                        cpp: old,
+                        held: "number",
+                        node,
+                        effects: false,
+                        constant: true,
+                    },
+                    right,
+                    node,
+                    undefined,
+                ),
+                "number",
+                node,
+            ),
+        );
+        return [`{ ${[...place.prelude, stored].join(" ")} }`];
+    }
     const { current, read } = this.assignedCurrent(place, operator, node);
     const result = this.binary(operator, current, right, node, undefined);
     return [`{ ${[...place.prelude, read, writeValue(result)].join(" ")} }`];
@@ -2051,6 +2129,10 @@ export function updateStatement(
         target.kind !== "element" || !this.expressionHasEffects(target.index),
     );
     if (numberLvalue(place)) return [`${place.read} ${step}= 1.0;`];
+    if (place.update)
+        return [
+            `{ ${[...place.prelude, place.update((old) => `(${old} ${step} 1.0)`)].join(" ")} }`,
+        ];
     const old = this.temporary();
     const body = [
         ...place.prelude,

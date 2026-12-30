@@ -653,10 +653,8 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
         material.base_color_factor = Color4{static_cast<float>(base_factor.at(0).number()), static_cast<float>(base_factor.at(1).number()),
             static_cast<float>(base_factor.at(2).number()), static_cast<float>(base_factor.at(3).number())};
     }
-    const auto base_fallback = props.get("baseColorTexture").texture().fallback;
-    if (base_fallback) material.base_color_fallback = *base_fallback;
-    const auto orm_fallback = props.get("ormTexture").texture().fallback;
-    if (orm_fallback) material.orm_fallback = *orm_fallback;
+    material.base_color_fallback = props.get("baseColorTexture").texture().fallback;
+    material.orm_fallback = props.get("ormTexture").texture().fallback;
     ${materialProperty("metallic_factor")}
     ${materialProperty("roughness_factor")}
     ${materialProperty("reflectance")}

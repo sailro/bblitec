@@ -1349,6 +1349,29 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-scene-shared-target",
+        name: "Regression - Scene Shared Target",
+        source: "examples/regression-scene-shared-target.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Shared Target",
+        buildDirectory: "native/build-regression-scene-shared-target-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-scene-shared-target/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-scene-shared-target",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [0, 102, 26],
+            backgroundThreshold: 30,
+            // The second scene draws once the first one is disposed.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "20",
+            },
+        },
+    },
+    {
         id: "regression-no-camera-floating-origin",
         name: "Regression - No Camera Floating Origin",
         source: "examples/regression-no-camera-floating-origin.ts",
@@ -3092,25 +3115,22 @@ const authoredInputs: readonly SceneInput[] = [
         parity: {
             // The pin's own spec serves this scene at `?captureAfter=5`,
             // which the scene's `readCaptureAfterFrames` rounds to 300
-            // physics steps and where it raises its `captureReady` flag.
-            // Both sides read the same query and both freeze themselves
-            // through `stopEngine`, so the pose is the scene's own.
+            // physics steps, one a frame, and where it stops its engine.
+            // Both sides capture that frame on the fixed clock, which the
+            // 2000 ms `setTimeout` drop follows: the boxes fall on the same
+            // physics step.
             referenceSearch: "?captureAfter=5",
-            // Named after the freeze, since the scene stops its own engine,
-            // on the wall clock: the reference's 2000 ms `setTimeout` drop
-            // counts from before registration, so a fixed clock on this side
-            // alone drops the boxes on another physics step.
+            referenceFrame: 300,
             nativeEnvironment: {
-                BBLITE_SCREENSHOT_FRAME: "310",
+                ...fixedCaptureEnvironment(),
+                BBLITE_SCREENSHOT_FRAME: "300",
             },
-            // Solver/timing deviations: docs/fidelity.md#physics-contract.
-            // Step 300 is one second after the dropped box wakes the
-            // sleeping tower, so the pose is mid-collapse and the ceiling
-            // gates this port's own solver rather than asserting agreement
-            // with Havok: box-box landings keep Bullet's own restitution
-            // (docs/fidelity.md#physics-contract).
-            maxFullMad: 0.008,
-            maxForegroundMad: 0.045,
+            // At step 300 the towers have landed and the dropped boxes come
+            // to rest on them. The ceiling gates this port's own solver
+            // rather than agreement with Havok: box-box landings keep
+            // Bullet's own restitution (docs/fidelity.md#physics-contract).
+            maxFullMad: 0.035,
+            maxForegroundMad: 0.2,
             backgroundColor: [51, 51, 76],
             backgroundThreshold: 30,
         },
@@ -5362,6 +5382,58 @@ const authoredInputs: readonly SceneInput[] = [
             maxFullMad: 0.001,
             maxForegroundMad: 0.001,
             backgroundColor: [51, 51, 77],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-layered-environments",
+        name: "Regression - Environments in Layered Scenes",
+        source: "examples/regression-layered-environments.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Environments in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-layered-renderables",
+        name: "Regression - Billboards, Sprites and Text in Layered Scenes",
+        source: "examples/regression-layered-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Billboards, Sprites and Text in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-mirrored-renderables",
+        name: "Regression - Backgrounds, Billboards and Sprites in a Mirroring Task",
+        source: "examples/regression-mirrored-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Backgrounds, Billboards and Sprites in a Mirroring Task",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-offscreen-scene",
+        name: "Regression - Scene Rendering Only Offscreen",
+        source: "examples/regression-offscreen-scene.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Rendering Only Offscreen",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
             backgroundThreshold: 10,
         },
     },

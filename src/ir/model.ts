@@ -90,9 +90,14 @@ export function fieldNameOf(property: string): string {
     return property.startsWith("__@iterator@") ? ITERATOR_FIELD : property;
 }
 
+/** Whether the checker names a property after a symbol. */
+export function isSymbolKey(property: string): boolean {
+    return property.startsWith("__@");
+}
+
 /** Whether the checker names a property after a symbol the program makes (`[brand]`): only the run time knows its key. */
 export function isProgramSymbolKey(property: string): boolean {
-    return property.startsWith("__@") && fieldNameOf(property) === property;
+    return isSymbolKey(property) && fieldNameOf(property) === property;
 }
 
 /** Whether a field is no string key of the object: its slot alone tells whether the object has it. */
@@ -1078,6 +1083,15 @@ export interface IrStorage {
     lenient(value: IrExpression): boolean;
     /** Whether every read of a number local is one: it may hold undefined as NaN. */
     lenientLocal(local: IrLocal): boolean;
+    /** Whether the program never reads a local. */
+    unread(local: IrLocal): boolean;
+    /**
+     * Whether every array `value` may be is proved to have no empty slot:
+     * its elements are read and given to callbacks with no test of one.
+     */
+    dense(value: IrExpression): boolean;
+    /** Whether a search's callback may take slots from the array it runs over. */
+    shortens(callback: IrFunction): boolean;
     /**
      * How an async function's promise holds its value where each `await`
      * of its call reads it natively: its coroutine settles a native

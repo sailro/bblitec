@@ -21,7 +21,9 @@ import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-a
 import { LoweringContext } from "../src/lowering/context.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import {
+    buildIrNative,
     cppFunction,
+    featureMacroFlags,
     optionalNativeFixtureTools,
     runGeneratedProgram,
     sceneBackendSource,
@@ -151,6 +153,40 @@ test(
     },
 );
 
+// Only a pinned material, a background or a billboard declares the scene block.
+test("the SDL scene unit compiles for a program without a scene block", (t) => {
+    const features = [
+        "core",
+        "backend:sdl",
+        "camera:free",
+        "material:shader",
+        "mesh:box",
+        "renderer:scene",
+    ];
+    const built = buildIrNative(
+        t,
+        "sdl-unit-without-scene-block",
+        '#include "pal_sdl_gpu.cpp"\n',
+        features,
+        {
+            flags: [
+                `/I${resolve("native/src")}`,
+                ...featureMacroFlags(features),
+            ],
+        },
+    );
+    if (built)
+        assert.ok(
+            !existsSync(
+                join(
+                    built.directory,
+                    "upstream/include/bblite/upstream/standard_variants.hpp",
+                ),
+            ),
+            "the program declares no scene block",
+        );
+});
+
 test("the SDL scene driver releases run resources before its device", () => {
     const source = sceneBackendSource("sdl");
     const driver = source.slice(source.indexOf("class SdlSceneRun {"));
@@ -176,7 +212,7 @@ test("the SDL scene driver releases run resources before its device", () => {
             destructor.indexOf("release(state);"),
     );
     assert.ok(
-        destructor.indexOf("release_scene_sprite_pass") <
+        destructor.indexOf("release_sprite_pass") <
             destructor.indexOf("release(state);"),
     );
     assert.ok(

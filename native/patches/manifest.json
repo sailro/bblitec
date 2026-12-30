@@ -249,6 +249,17 @@
     },
     {
       "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/windows-hotplug-quit-order.patch",
+      "purpose": "The Windows device hotplug thread stops before SDL_VideoQuit frees the lists of keyboards and mice it adds to",
+      "upstream": {
+        "state": "merged",
+        "link": "https://github.com/libsdl-org/SDL/commit/f2a1859b6a6fb2483306eed8a9e05df49262158a",
+        "retire": "Drop at SDL 3.4.22, the first release that carries it."
+      },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-descriptor-heaps.patch",
       "purpose": "D3D12 descriptor-heap rollover reserves complete bindings and republishes root tables",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/issues/16369" },
@@ -427,6 +438,17 @@
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-swapchain-frame-latency.patch",
       "purpose": "Create desktop D3D12 swapchains with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT and expose the waitable handle on window properties so presenters can pace on swapchain completions outside submitLock",
       "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-debug-message-callback.patch",
+      "purpose": "The errors and warnings of the D3D12 debug layer reach SDL's log",
+      "upstream": {
+        "state": "merged",
+        "link": "https://github.com/libsdl-org/SDL/pull/16327",
+        "retire": "Drop at SDL 3.4.18, the first release that carries it."
+      },
       "variants": ["vcpkg", "trimmed"]
     },
     {

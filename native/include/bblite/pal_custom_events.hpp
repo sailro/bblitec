@@ -82,16 +82,7 @@ custom_event_target(const PlatformCustomEvent& event, bool current = false) {
     event.dom->path = target.kind == DomEventTargetKind::Document
                           ? std::vector<DomEventTarget>{target, DomEventTarget::window()}
                           : std::vector<DomEventTarget>{target};
-    dom_input(engine).custom.dispatch(
-        event,
-        [](auto& callback, const auto& value) {
-#if BBLITE_WORKERS
-            pal::EventLoop::current().dispatch_synchronous_callback([&] { callback(value); });
-#else
-            callback(value);
-#endif
-        },
-        &engine);
+    dom_input(engine).custom.dispatch(event, &engine);
     return !event.is_default_prevented();
 }
 

@@ -3,7 +3,7 @@
  * constructions of its containers.
  */
 import ts from "typescript";
-import { presentMembers } from "../compiler/type-facts.js";
+import { absentOf, presentMembers } from "../compiler/type-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import { isTopLevelWindow, libraryName } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
@@ -48,7 +48,7 @@ import {
     eventParameterUse,
     type EventParameterUse,
 } from "./event-records.js";
-import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import type { IrLocal, IrArgument, IrExpression, IrFunction } from "./model.js";
 import { refuse } from "./refusal.js";
 import {
     callbackFunctions,
@@ -72,7 +72,11 @@ import {
     mapEntryPairs,
     mapIteration,
 } from "./storage.js";
-import { isStaticNumberType, resolveDirectCallee } from "./storage-types.js";
+import {
+    filledWhole,
+    isStaticNumberType,
+    resolveDirectCallee,
+} from "./storage-types.js";
 import { constantOf } from "./constant-folding.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
@@ -362,6 +366,7 @@ export function intrinsicSpelling(
         runtimeLocation: () => this.engineProgram?.runtimeLocation,
         documentUrl: () => this.engineProgram?.documentUrl,
         nonNullStruct: (kind) => this.nonNullStruct(kind),
+        absentIsNull: (kind) => this.absentIsNull(kind),
     };
 }
 
@@ -371,6 +376,22 @@ export function absentIsNull(this: ProgramEmitter, kind: Held): boolean {
     return (
         (id !== undefined && this.nativeStruct(id).absent === "null") ||
         optionalOf(kind)?.absent === "null"
+    );
+}
+
+/**
+ * Whether `local` refuses a hole of an array's elements held as `element`:
+ * they are null where they are none. An object `local`'s type does not admit
+ * null is given the reference to none, which its use refuses.
+ */
+export function refusesHole(
+    this: ProgramEmitter,
+    local: IrLocal,
+    element: Held,
+): boolean {
+    return (
+        this.absentIsNull(element) &&
+        (structOf(element) === undefined || absentOf(local.type) !== "none")
     );
 }
 
@@ -737,7 +758,9 @@ export function nativeArrayFromIterable(
             args[1]!.value.node,
             undefined,
             undefined,
-            iter === undefined && elementsOf(source.held) !== undefined,
+            iter === undefined &&
+                elementsOf(source.held) !== undefined &&
+                !this.storage.dense(sourceExpr),
         );
     const projected = (project: string): string =>
         `bbl::ir::${native ? "native_from_projected" : "native_from_value"}<${outElemType}>(${source.cpp}, ${project})`;
@@ -968,7 +991,9 @@ export function spelledIntrinsic(
                   };
         }
         if (
-            (unwrapped === "value" || variantOf(unwrapped)) &&
+            (unwrapped === "value" ||
+                variantOf(unwrapped) ||
+                elementsOf(unwrapped)) &&
             elementsOf(result) === "string"
         )
             return {
@@ -1201,6 +1226,7 @@ export function spelledIntrinsic(
             result,
             this.heldType(result),
             sourceIsNumber,
+            filledWhole(site.node),
         );
         if (!speller)
             return refuse(
@@ -1302,6 +1328,10 @@ export function spelledIntrinsic(
         (native || directDynamicArray) && site.kind === "call"
             ? directCallback(site)
             : undefined;
+    const array =
+        site.kind === "call" && "receiver" in site.callee
+            ? site.callee.receiver
+            : undefined;
     const operands = args.map((argument, index): Operand => {
         const read = unview(argument.value);
         if (callback && read.kind === "closure" && read.function === callback) {
@@ -1354,7 +1384,12 @@ export function spelledIntrinsic(
                     reduceAcc,
                     role.second === undefined &&
                         receiver !== undefined &&
-                        elementsOf(receiver.held) !== undefined,
+                        elementsOf(receiver.held) !== undefined &&
+                        !(
+                            array !== undefined &&
+                            this.storage.dense(array) &&
+                            !this.storage.shortens(callback)
+                        ),
                 ),
                 held:
                     role.returns === "list" && !directDynamicArray

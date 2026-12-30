@@ -2008,6 +2008,10 @@ export class LoweringContext {
         return `Color3{${values.map((value) => this.floatLiteral(value)).join(", ")}}`;
     }
 
+    public cppColor3d(values: [number, number, number]): string {
+        return `Color3d{${values.map((value) => this.doubleLiteral(value)).join(", ")}}`;
+    }
+
     public unwrapExpression(expression: ts.Expression): ts.Expression {
         return unwrapExpression(expression);
     }

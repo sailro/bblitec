@@ -532,10 +532,11 @@ ${body}
                           },
                     animationPointers: options.animationPointer
                         ? lowerGltfAnimationPointerWriters(this.context)
-                              .source +
-                          gltfAnimationPointerRuntimeCpp() +
-                          new LightLowerer(this.context).lowerSpotCone().refresh
+                              .source + gltfAnimationPointerRuntimeCpp()
                         : "",
+                    spotLightAngle: new LightLowerer(
+                        this.context,
+                    ).lowerSpotCone().refresh,
                     accessorNormalization,
                     accessorShape,
                     hierarchy: lowerGltfHierarchy(this.context),

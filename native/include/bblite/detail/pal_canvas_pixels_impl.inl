@@ -91,169 +91,70 @@ BBLITE_CANVAS_INLINE void retain_canvas_fill_rect(UiElementRecord::CanvasState& 
     canvas.draws.push_back(std::move(draw));
 }
 
-/** Clears a backing-space rectangle, as `retain_canvas_clear_rect` says. */
-inline void clear_canvas_area(UiElementRecord::CanvasState& canvas, CanvasBounds clear) {
-    constexpr double tolerance = 1e-6;
-    clear = {std::max(0.0, clear.left), std::max(0.0, clear.top),
-             std::min(canvas.width, clear.right), std::min(canvas.height, clear.bottom)};
-    if (clear.right <= clear.left || clear.bottom <= clear.top ||
-        (canvas.draws.empty() && canvas.pixels.empty()))
-        return;
-    if (clear.left <= tolerance && clear.top <= tolerance &&
-        clear.right >= canvas.width - tolerance && clear.bottom >= canvas.height - tolerance) {
-        canvas.draws.clear();
-        std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
-        return;
-    }
-    std::vector<UiElementRecord::CanvasDrawCommand> kept;
-    kept.reserve(canvas.draws.size());
-    for (auto& draw : canvas.draws) {
-        const auto bounds = canvas_draw_bounds(draw);
-        if (!bounds)
-            throw std::runtime_error("A partial Canvas2D clearRect over text is not represented.");
-        // Only the visible part of a draw matters.
-        const CanvasBounds visible{std::max(bounds->left, 0.0), std::max(bounds->top, 0.0),
-                                   std::min(bounds->right, canvas.width),
-                                   std::min(bounds->bottom, canvas.height)};
-        if (visible.right <= visible.left || visible.bottom <= visible.top)
-            continue;
-        if (visible.left >= clear.left && visible.right <= clear.right &&
-            visible.top >= clear.top && visible.bottom <= clear.bottom)
-            continue;
-        if (visible.right <= clear.left || visible.left >= clear.right ||
-            visible.bottom <= clear.top || visible.top >= clear.bottom) {
-            kept.push_back(std::move(draw));
-            continue;
-        }
-        if (draw.kind != UiElementRecord::CanvasDrawCommand::Kind::FillRect)
-            throw std::runtime_error(
-                "A Canvas2D clearRect that cuts a path or image draw is not represented.");
-        // A filled rectangle minus the clear: up to four exact pieces.
-        const auto piece = [&kept, &draw](double left, double top, double right, double bottom) {
-            if (right <= left || bottom <= top)
-                return;
-            auto part = draw;
-            part.destination_x = left;
-            part.destination_y = top;
-            part.destination_width = right - left;
-            part.destination_height = bottom - top;
-            kept.push_back(std::move(part));
-        };
-        const double middle_top = std::max(visible.top, clear.top);
-        const double middle_bottom = std::min(visible.bottom, clear.bottom);
-        piece(visible.left, visible.top, visible.right, clear.top);
-        piece(visible.left, middle_top, clear.left, middle_bottom);
-        piece(clear.right, middle_top, visible.right, middle_bottom);
-        piece(visible.left, clear.bottom, visible.right, visible.bottom);
-    }
-    canvas.draws = std::move(kept);
-    const auto columns = static_cast<std::size_t>(std::floor(canvas.width));
-    if (!canvas.pixels.empty() && columns > 0) {
-        const std::size_t rows = canvas.pixels.size() / (columns * 4);
-        // The pixels whose centres i + 0.5 lie in [start, end): i from ceil(start - 0.5) up to
-        // ceil(end - 0.5).
-        const auto covered = [](double start, double end, std::size_t count) {
-            const auto edge = [count](double value) {
-                return static_cast<std::size_t>(
-                    std::clamp(std::ceil(value - 0.5), 0.0, static_cast<double>(count)));
-            };
-            return std::pair{edge(start), edge(end)};
-        };
-        const auto [first_column, end_column] = covered(clear.left, clear.right, columns);
-        const auto [first_row, end_row] = covered(clear.top, clear.bottom, rows);
-        if (first_column < end_column)
-            for (std::size_t row = first_row; row < end_row; ++row)
-                std::fill_n(canvas.pixels.begin() +
-                                static_cast<std::ptrdiff_t>((row * columns + first_column) * 4),
-                            (end_column - first_column) * 4, std::uint8_t{0});
-    }
-}
+/** Erases what `area`, a quadrilateral in backing coordinates, covers. */
+inline void clear_canvas_area(UiElementRecord::CanvasState& canvas,
+                              const UiElementRecord::CanvasDrawCommand& area);
 
-BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState& canvas, double x,
-                                                   double y, double width, double height) {
-    for (const double value : {x, y, width, height})
-        if (!std::isfinite(value))
-            return;
-    const auto& transform = canvas.drawing.transform;
-    constexpr double tolerance = 1e-6;
-    const bool painted = !canvas.draws.empty() || !canvas.pixels.empty();
-    if (!canvas_axis_aligned(transform)) {
-        if (!painted)
-            return;
-        // Only a rotated clear that contains the whole surface is represented.
-        const std::array quad{canvas_transformed(transform, x, y),
-                              canvas_transformed(transform, x + width, y),
-                              canvas_transformed(transform, x + width, y + height),
-                              canvas_transformed(transform, x, y + height)};
-        const auto inside = [&quad](double px, double py) {
-            int sign = 0;
-            for (std::size_t index = 0; index < quad.size(); ++index) {
-                const auto& a = quad[index];
-                const auto& b = quad[(index + 1) % quad.size()];
-                const double side = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
-                if (std::abs(side) <= tolerance)
-                    continue;
-                const int current = side > 0 ? 1 : -1;
-                if (sign != 0 && current != sign)
-                    return false;
-                sign = current;
-            }
-            return true;
-        };
-        if (!inside(0, 0) || !inside(canvas.width, 0) || !inside(canvas.width, canvas.height) ||
-            !inside(0, canvas.height))
-            throw std::runtime_error(
-                "A rotated Canvas2D clearRect that leaves part of the surface is not represented.");
-        canvas.draws.clear();
-        std::fill(canvas.pixels.begin(), canvas.pixels.end(), std::uint8_t{0});
-        return;
-    }
-    const auto from = canvas_transformed(transform, x, y);
-    const auto to = canvas_transformed(transform, x + width, y + height);
-    clear_canvas_area(canvas, {std::min(from.x, to.x), std::min(from.y, to.y),
-                               std::max(from.x, to.x), std::max(from.y, to.y)});
-}
 namespace canvas_color_detail {
 
-/** A colour function's arguments: numbers, percentages or angles between commas, spaces and `/`. */
+/** A colour function's argument: a number, a percentage, an angle in degrees or `none`. */
 struct Argument {
     double value = 0.0;
     bool percent = false;
 };
 
+struct Arguments {
+    std::array<Argument, 4> values{};
+    /** Separated by commas: the legacy syntax, where a saturation needs its percent sign. */
+    bool legacy = false;
+};
+
 /** `source` between its parentheses as three components and an optional alpha; empty when it is not that. */
-inline std::optional<std::array<Argument, 4>> arguments(std::string_view source) {
-    std::array<Argument, 4> result{};
-    result[3].value = 1.0;
+inline std::optional<Arguments> arguments(std::string_view source) {
+    Arguments result;
+    result.values[3].value = 1.0;
     std::size_t count = 0;
     const auto space = [&source] {
         while (!source.empty() && std::isspace(static_cast<unsigned char>(source.front())))
             source.remove_prefix(1);
     };
+    const auto take = [&source](std::string_view text) {
+        const bool found = source.starts_with(text);
+        if (found)
+            source.remove_prefix(text.size());
+        return found;
+    };
     for (space(); !source.empty(); space()) {
-        if (count > 0 && (source.front() == ',' || (count == 3 && source.front() == '/'))) {
-            source.remove_prefix(1);
-            space();
-        } else if (count == 3) {
+        const bool comma = count > 0 && take(",");
+        if (count == 1)
+            result.legacy = comma;
+        else if (count > 1 && comma != result.legacy)
             return {};
-        }
+        if (count == 3 && !comma && !take("/"))
+            return {};
+        space();
+        if (count == result.values.size())
+            return {};
+        Argument& argument = result.values[count++];
+        if (take("none"))
+            continue;
         const std::size_t end = js::decimal_literal_end(source, 0);
-        if (count == result.size() || end == 0)
+        if (end == 0)
             return {};
         // Avoid floating-point std::from_chars (missing in Android NDK libc++) and
         // boost::charconv::from_chars (not included in js_data.hpp on Apple).
         const std::string token(source.substr(0, end));
-        Argument& argument = result[count++];
         argument.value = std::strtod(token.c_str(), nullptr);
         if (!std::isfinite(argument.value))
             return {};
         source.remove_prefix(end);
-        if (source.starts_with('%')) {
+        if (take("%"))
             argument.percent = true;
-            source.remove_prefix(1);
-        } else if (count == 1 && source.starts_with("deg")) {
-            source.remove_prefix(3);
-        }
+        else if (count == 1 && !take("deg"))
+            argument.value *= take("grad")   ? 0.9
+                              : take("turn") ? 360.0
+                              : take("rad")  ? 180.0 / 3.14159265358979323846
+                                             : 1.0;
     }
     if (count < 3)
         return {};
@@ -306,23 +207,36 @@ BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_vie
         }
     } else if (const std::size_t open = source.find('('); open != std::string_view::npos) {
         const std::string_view name = source.substr(0, open);
-        const bool hsl = name == "hsl" || name == "hsla";
-        if ((!hsl && name != "rgb" && name != "rgba") || !source.ends_with(')'))
+        const bool hsl = name == "hsl" || name == "hsla", hwb = name == "hwb";
+        if (!hsl && !hwb && name != "rgb" && name != "rgba")
             return {};
-        const auto given =
-            canvas_color_detail::arguments(source.substr(open + 1, source.size() - open - 2));
-        if (!given)
+        // The end of the text closes a function, as in every CSS value.
+        const std::size_t close = source.find(')', open);
+        if (close != std::string_view::npos && close + 1 != source.size())
             return {};
-        const auto& [first, second, third, opacity] = *given;
-        if (hsl) {
-            if (first.percent || !second.percent || !third.percent)
+        const auto given = canvas_color_detail::arguments(
+            source.substr(open + 1, close == std::string_view::npos ? close : close - open - 1));
+        if (!given || (hwb && given->legacy))
+            return {};
+        const auto& [first, second, third, opacity] = given->values;
+        if (hsl || hwb) {
+            if (first.percent || (given->legacy && (!second.percent || !third.percent)))
                 return {};
-            rgb = canvas_color_detail::hsl_channels(first.value,
-                                                    std::clamp(second.value / 100.0, 0.0, 1.0),
-                                                    std::clamp(third.value / 100.0, 0.0, 1.0));
+            const double after_hue = std::clamp(second.value / 100.0, 0.0, 1.0),
+                         last = std::clamp(third.value / 100.0, 0.0, 1.0);
+            if (hsl) {
+                rgb = canvas_color_detail::hsl_channels(first.value, after_hue, last);
+            } else {
+                // The pure hue between a whiteness and a blackness.
+                const double white = after_hue, black = last, sum = std::max(white + black, 1.0);
+                rgb = canvas_color_detail::hsl_channels(first.value, 1.0, 0.5);
+                for (double& component : rgb)
+                    component = std::round(component * (1.0 - (white + black) / sum) +
+                                           255.0 * white / sum);
+            }
         } else {
             for (std::size_t index = 0; index < rgb.size(); ++index) {
-                const auto& component = (*given)[index];
+                const auto& component = given->values[index];
                 rgb[index] = component.percent ? component.value * 2.55 : component.value;
             }
         }
@@ -341,6 +255,30 @@ BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_vie
     };
     return CanvasRgba{channel(rgb[0]), channel(rgb[1]), channel(rgb[2]),
                       static_cast<std::uint8_t>(std::lround(alpha * 255.0))};
+}
+
+/** Whether a text is a CSS colour `parse_canvas_rgba` does not read: refused where it is drawn. */
+inline bool canvas_color_unread(std::string_view source) {
+    static constexpr std::string_view texts[] = {
+        "accentcolor",   "accentcolortext", "activetext",  "buttonborder",
+        "buttonface",    "buttontext",      "canvas",      "canvastext",
+        "currentcolor",  "field",           "fieldtext",   "graytext",
+        "highlight",     "highlighttext",   "linktext",    "mark",
+        "marktext",      "selecteditem",    "selecteditemtext",
+        "visitedtext"};
+    static constexpr std::string_view functions[] = {"color(",      "color-mix(", "lab(",
+                                                     "lch(",        "light-dark(", "oklab(",
+                                                     "oklch("};
+    const std::string lower = js::string_lower(std::string(source));
+    return std::ranges::find(texts, lower) != std::end(texts) ||
+           std::ranges::any_of(functions,
+                               [&](std::string_view name) { return lower.starts_with(name); }) ||
+           lower.find("calc(") != std::string::npos || lower.find("(from ") != std::string::npos;
+}
+
+BBLITE_CANVAS_INLINE void set_canvas_color(std::string& property, std::string value) {
+    if (parse_canvas_rgba(value) || canvas_color_unread(value))
+        property = std::move(value);
 }
 
 BBLITE_CANVAS_INLINE CanvasRgba canvas_rgba(std::string_view source) {
@@ -377,8 +315,8 @@ BBLITE_CANVAS_INLINE void put_canvas_image_data(UiElementRecord::CanvasState& ca
     const long long dy = js::to_int32(destination_y);
     if (!canvas.draws.empty())
         clear_canvas_area(canvas,
-                          {static_cast<double>(dx), static_cast<double>(dy),
-                           static_cast<double>(dx + width), static_cast<double>(dy + height)});
+                          canvas_rect_draw({}, static_cast<double>(dx), static_cast<double>(dy),
+                                           width, height));
     // The columns and rows of the source that land on the canvas.
     const long long left = std::max(0ll, -dx);
     const long long right = std::min<long long>(width, target_width - dx);
@@ -712,6 +650,176 @@ inline CanvasRaster raster_canvas(const UiElementRecord::CanvasState& canvas, lo
     for (const auto& draw : canvas.draws)
         paint_canvas_draw(raster, draw);
     return raster;
+}
+
+/**
+ * Erases the pixels of a raster whose centers `quad`, which is convex, covers. As in Skia
+ * (SkEdge::setLine), an edge's corners and its first crossing are multiples of 1/64 pixel, and a
+ * center on an edge counts as left of it, or above it.
+ */
+inline void erase_canvas_raster(CanvasRaster& raster,
+                                const std::array<UiElementRecord::CanvasPoint, 4>& quad) {
+    const auto offset = [](double value, long long origin, long long size) {
+        return static_cast<std::size_t>(std::clamp(
+            std::floor(value + 0.5) - static_cast<double>(origin), 0.0, static_cast<double>(size)));
+    };
+    const auto [top, bottom] =
+        std::ranges::minmax(quad, {}, &UiElementRecord::CanvasPoint::y);
+    const auto end = offset(bottom.y, raster.y, raster.rows);
+    for (auto row = offset(top.y, raster.y, raster.rows); row < end; ++row) {
+        const double y = static_cast<double>(raster.y) + static_cast<double>(row) + 0.5;
+        double left = std::numeric_limits<double>::infinity(), right = -left;
+        for (std::size_t index = 0; index < quad.size(); ++index) {
+            const auto& from = quad[index];
+            const auto& to = quad[(index + 1) % quad.size()];
+            const auto& a = from.y <= to.y ? from : to;
+            const auto& b = from.y <= to.y ? to : from;
+            if (y <= a.y || y > b.y)
+                continue;
+            const double slope = (b.x - a.x) / (b.y - a.y);
+            const double first = std::floor(a.y + 0.5) + 0.5;
+            const double x =
+                std::floor((a.x + (first - a.y) * slope) * 64.0) / 64.0 + (y - first) * slope;
+            left = std::min(left, x);
+            right = std::max(right, x);
+        }
+        const auto first = offset(left, raster.x, raster.columns);
+        const auto last = offset(right, raster.x, raster.columns);
+        if (first < last)
+            std::fill_n(raster.pixels.begin() +
+                            static_cast<std::ptrdiff_t>(
+                                (row * static_cast<std::size_t>(raster.columns) + first) * 4),
+                        (last - first) * 4, std::uint8_t{0});
+    }
+}
+
+inline void clear_canvas_area(UiElementRecord::CanvasState& canvas,
+                              const UiElementRecord::CanvasDrawCommand& area) {
+    using Kind = UiElementRecord::CanvasDrawCommand::Kind;
+    constexpr double tolerance = 1e-6;
+    if (area.points.empty() || (canvas.draws.empty() && canvas.pixels.empty()))
+        return;
+    std::array<UiElementRecord::CanvasPoint, 4> quad{area.points[0], area.points[1],
+                                                     area.points[2], area.points[3]};
+    const bool axis_aligned =
+        (quad[0].y == quad[1].y && quad[1].x == quad[2].x && quad[2].y == quad[3].y &&
+         quad[3].x == quad[0].x) ||
+        (quad[0].x == quad[1].x && quad[1].y == quad[2].y && quad[2].x == quad[3].x &&
+         quad[3].y == quad[0].y);
+    // Whole pixels, those whose centers it covers.
+    const auto snap = [axis_aligned](double value) {
+        return axis_aligned ? std::floor(value + 0.5) : std::trunc(value * 64.0) / 64.0;
+    };
+    for (auto& corner : quad)
+        corner = {snap(corner.x), snap(corner.y)};
+    const auto covers = [&quad](const CanvasBounds& bounds) {
+        const auto inside = [&quad](double x, double y) {
+            int sign = 0;
+            for (std::size_t index = 0; index < quad.size(); ++index) {
+                const auto& a = quad[index];
+                const auto& b = quad[(index + 1) % quad.size()];
+                const double side = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+                if (std::abs(side) <= tolerance)
+                    continue;
+                const int current = side > 0 ? 1 : -1;
+                if (sign != 0 && current != sign)
+                    return false;
+                sign = current;
+            }
+            return true;
+        };
+        return inside(bounds.left, bounds.top) && inside(bounds.right, bounds.top) &&
+               inside(bounds.right, bounds.bottom) && inside(bounds.left, bounds.bottom);
+    };
+    const CanvasBounds surface{0.0, 0.0, canvas.width, canvas.height};
+    const auto within = [](const CanvasBounds& bounds, const CanvasBounds& limit) {
+        return CanvasBounds{std::max(bounds.left, limit.left), std::max(bounds.top, limit.top),
+                            std::min(bounds.right, limit.right),
+                            std::min(bounds.bottom, limit.bottom)};
+    };
+    const auto empty = [](const CanvasBounds& bounds) {
+        return bounds.right <= bounds.left || bounds.bottom <= bounds.top;
+    };
+    const auto [left, right] = std::ranges::minmax(quad, {}, &UiElementRecord::CanvasPoint::x);
+    const auto [top, bottom] = std::ranges::minmax(quad, {}, &UiElementRecord::CanvasPoint::y);
+    const auto clear = within({left.x, top.y, right.x, bottom.y}, surface);
+    if (empty(clear))
+        return;
+    if (covers(surface)) {
+        canvas.draws.clear();
+        std::ranges::fill(canvas.pixels, std::uint8_t{0});
+        return;
+    }
+    std::vector<UiElementRecord::CanvasDrawCommand> kept;
+    kept.reserve(canvas.draws.size());
+    for (auto& draw : canvas.draws) {
+        const auto bounds = canvas_draw_bounds(draw);
+        // Only the visible part of a draw matters.
+        const auto visible = within(bounds.value_or(surface), surface);
+        if (bounds && (empty(visible) || covers(visible)))
+            continue;
+        if (empty(within(visible, clear))) {
+            kept.push_back(std::move(draw));
+            continue;
+        }
+        if (draw.kind == Kind::Text) {
+            std::erase_if(draw.cleared, [&covers](const auto& earlier) {
+                const auto [left, right] = std::ranges::minmax(
+                    earlier, {}, &UiElementRecord::CanvasPoint::x);
+                const auto [top, bottom] = std::ranges::minmax(
+                    earlier, {}, &UiElementRecord::CanvasPoint::y);
+                return covers({left.x, top.y, right.x, bottom.y});
+            });
+            draw.cleared.push_back(quad);
+            kept.push_back(std::move(draw));
+            continue;
+        }
+        if (draw.kind != Kind::FillRect || !axis_aligned) {
+            auto raster = raster_canvas_draw(draw, {std::floor(visible.left), std::floor(visible.top),
+                                                    std::ceil(visible.right),
+                                                    std::ceil(visible.bottom)});
+            erase_canvas_raster(raster, quad);
+            kept.push_back(canvas_bitmap_draw(
+                std::make_shared<const UiElementRecord::CanvasBitmap>(
+                    static_cast<int>(raster.columns), static_cast<int>(raster.rows),
+                    std::move(raster.pixels)),
+                static_cast<double>(raster.x), static_cast<double>(raster.y)));
+            continue;
+        }
+        // A filled rectangle minus the clear: up to four exact pieces.
+        const auto piece = [&kept, &draw](double left, double top, double right, double bottom) {
+            if (right <= left || bottom <= top)
+                return;
+            auto part = draw;
+            part.destination_x = left;
+            part.destination_y = top;
+            part.destination_width = right - left;
+            part.destination_height = bottom - top;
+            kept.push_back(std::move(part));
+        };
+        const double middle_top = std::max(visible.top, clear.top);
+        const double middle_bottom = std::min(visible.bottom, clear.bottom);
+        piece(visible.left, visible.top, visible.right, clear.top);
+        piece(visible.left, middle_top, clear.left, middle_bottom);
+        piece(clear.right, middle_top, visible.right, middle_bottom);
+        piece(visible.left, clear.bottom, visible.right, visible.bottom);
+    }
+    canvas.draws = std::move(kept);
+    if (!canvas.pixels.empty()) {
+        CanvasRaster raster{0,
+                            0,
+                            static_cast<long long>(canvas.width),
+                            static_cast<long long>(canvas.height),
+                            std::move(canvas.pixels),
+                            false};
+        erase_canvas_raster(raster, quad);
+        canvas.pixels = std::move(raster.pixels);
+    }
+}
+
+BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState& canvas, double x,
+                                                   double y, double width, double height) {
+    clear_canvas_area(canvas, canvas_rect_draw(canvas.drawing, x, y, width, height));
 }
 
 BBLITE_CANVAS_INLINE std::shared_ptr<const UiElementRecord::CanvasBitmap>

@@ -17,7 +17,7 @@ index b1af822..0a95f39 100644
  	{
  		HandleAnimationProperty();
  		AdvanceAnimations();
-@@ -3412,10 +3412,14 @@ void Element::HandleTransitionProperty()
+@@ -3417,10 +3417,14 @@ void Element::HandleTransitionProperty()
  void Element::HandleAnimationProperty()
  {
  	// Note: We are effectively restarting all animations whenever 'dirty_animation' is set. Use the dirty flag with care,
@@ -34,7 +34,7 @@ index b1af822..0a95f39 100644
  
  		// Declared animation-delay and animation-duration lists replace the times of the animation list, item by item.
  		// Read before the animation list: each resolves variables into the same returned storage.
-@@ -3442,6 +3446,8 @@ void Element::HandleAnimationProperty()
+@@ -3447,6 +3451,8 @@ void Element::HandleAnimationProperty()
  				for (auto it = it_remove; it != animations.end(); ++it)
  					RemoveProperty(it->GetPropertyId());
  
@@ -43,7 +43,7 @@ index b1af822..0a95f39 100644
  				animations.erase(it_remove, animations.end());
  			}
  
-@@ -3471,8 +3477,11 @@ void Element::HandleAnimationProperty()
+@@ -3476,8 +3482,11 @@ void Element::HandleAnimationProperty()
  								substituted_shorthands_cache.reset();
  								previous_block_index = block_index;
  							}
@@ -56,7 +56,7 @@ index b1af822..0a95f39 100644
  						};
  
  						const bool has_from_key = (blocks.front().normalized_time == 0);
-@@ -3511,7 +3520,25 @@ void Element::HandleAnimationProperty()
+@@ -3516,7 +3525,25 @@ void Element::HandleAnimationProperty()
  					}
  				}
  			}
@@ -82,7 +82,7 @@ index b1af822..0a95f39 100644
  	}
  }
  
-@@ -3561,6 +3588,8 @@ void Element::AdvanceAnimations()
+@@ -3566,6 +3593,8 @@ void Element::AdvanceAnimations()
  			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
  			if (it->GetOrigin() != ElementAnimationOrigin::User)
  				ReleaseAnimatedProperty(*it);

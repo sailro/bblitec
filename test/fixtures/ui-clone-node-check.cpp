@@ -14,7 +14,9 @@ int main() try {
     ui_set_style_property(engine, footer, "min-height", "12px");
     const auto coin = ui_create_element(engine, "button");
     ui_set_attribute(engine, coin, "type", "button");
-    ui_element(engine, coin).click_callbacks.emplace_back([] {});
+    int clicks = 0;
+    on_dom_pointer(engine, DomEventTarget::node(coin), "click", 1,
+                   [&](const PlatformMouseEvent&) { ++clicks; });
     const auto art = ui_create_element(engine, "img");
     ui_set_attribute(engine, art, "src", "/assets/ui/follow.png");
     ui_append_child(engine, coin, art);
@@ -36,7 +38,10 @@ int main() try {
     const auto coin_copy = copy.children[0];
     check(coin_copy != coin && ui_element(engine, coin_copy).parent == deep,
           "children are new nodes of the clone");
-    check(ui_element(engine, coin_copy).click_callbacks.empty(), "listeners are not copied");
+    ui_click(engine, coin_copy);
+    check(clicks == 0, "listeners are not copied");
+    ui_click(engine, coin);
+    check(clicks == 1, "the source keeps its listeners");
     const auto& coin_children = ui_element(engine, coin_copy).children;
     check(coin_children.size() == 2 &&
               ui_get_attribute(engine, coin_children[0], "src") == "/assets/ui/follow.png" &&

@@ -453,6 +453,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             " + src/camera/geospatial-movement.ts",
         consumers: CMAKE,
     },
+    "camera:geospatial-fly": {
+        provenance:
+            "src/camera/geospatial-camera-fly.ts#flyGeospatialCameraToAsync",
+        consumers: CMAKE,
+    },
     "camera:orthographic": {
         provenance: "src/camera/orthographic.ts",
         consumers: CMAKE,
@@ -777,7 +782,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:shader-uniform-creation-lanes": {
         provenance:
             "src/material/shader/shader-material.ts#createShaderMaterial " +
-            "(uniformDecls copies each declaration's defaultValue)",
+            "(a declaration's run-time defaultValue)",
         consumers: GENERATOR,
     },
     "material:shader-slot-maps": {
@@ -1043,6 +1048,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "scene:node-hierarchy": {
         provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
         consumers: CMAKE,
+    },
+    // The compiler's walk reads it to reach the frame graph's own disposal.
+    "scene:disposal": {
+        provenance: "src/scene/scene-core.ts#disposeScene",
+        consumers: INVENTORY,
     },
     // Overlay scenes and the registration that keeps each after its base.
     "scene:overlay": {
@@ -1596,12 +1606,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "(src/engine/render-target.ts#disposeRenderTarget)",
         consumers: CMAKE,
     },
-    "frame-graph:color-view-state": {
-        provenance:
-            "src/engine/render-target.ts#buildRenderTarget/disposeRenderTarget " +
-            "(RenderTarget._colorView, read through a cast)",
-        consumers: GENERATOR,
-    },
     "frame-graph:task-mesh-removal": {
         provenance:
             "src/frame-graph/render-task.ts#removeMeshFromTask " +
@@ -1661,7 +1665,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "frame-graph:color-texture-identity": {
         provenance:
             "src/engine/render-target.ts#buildRenderTarget/disposeRenderTarget " +
-            "(RenderTarget._colorTexture, read through a cast; " +
+            "(a render target's textures, views and size, read through a cast; " +
             "src/engine/surface.ts#setSurfaceSize's _resize)",
         consumers: CMAKE,
     },
@@ -1688,6 +1692,12 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/frame-graph/frame-graph.ts#recordTask (task.record()) + " +
             "EffectRenderTask.dispose read and replaced by scene code",
+        consumers: GENERATOR,
+    },
+    "frame-graph:disposal": {
+        provenance:
+            "src/frame-graph/frame-graph.ts#createFrameGraph dispose, which " +
+            "disposeScene runs, in a program with task targets",
         consumers: GENERATOR,
     },
     "frame-graph:task-disposal": {
@@ -1801,6 +1811,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "browser:file": {
         provenance:
             "the ECMAScript Blob, URL object-URL, anchor download, and file-input objects -- host services with no pinned Babylon module",
+        consumers: CMAKE,
+    },
+    "browser:file-system": {
+        provenance:
+            "the File System Access API's showDirectoryPicker and its FileSystemHandle objects -- host services with no pinned Babylon module",
         consumers: CMAKE,
     },
     "platform:workers": {

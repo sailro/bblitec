@@ -119,9 +119,11 @@ struct PreparedGltfLight {
     std::optional<std::size_t> node;
 };
 
+/** `spot_accessors` is the spot light's accessor table. */
 template <typename Accessors, typename ReadMatrix>
 PreparedGltfLight prepare_gltf_light(const ts::JsonValue& prepared, const Accessors& accessors,
-                                     const ReadMatrix& read_matrix) {
+                                     const ReadMatrix& read_matrix,
+                                     const LightAccessors& spot_accessors) {
     PreparedGltfLight out;
     LightRecord& light = out.record;
     const ts::JsonValue type_value = required(prepared, "kind");
@@ -138,34 +140,33 @@ PreparedGltfLight prepare_gltf_light(const ts::JsonValue& prepared, const Access
     if (world.type != "VEC4" || world.component_type != 5126 || world.count != 4)
         throw std::runtime_error("Invalid glTF light world storage.");
     const auto matrix = read_matrix(world, 0);
-    light.position = Vec3{matrix[12], matrix[13], matrix[14]};
+    light.position = Vec3d{matrix[12], matrix[13], matrix[14]};
     if (light.kind != LightKind::point) {
         const ts::JsonValue direction = required(prepared, "direction");
         if (direction.array_size() != 3)
             throw std::runtime_error("Invalid glTF light direction.");
-        light.direction = Vec3{static_cast<float>(direction.array_at(0).as_number()),
-                               static_cast<float>(direction.array_at(1).as_number()),
-                               static_cast<float>(direction.array_at(2).as_number())};
+        light.direction =
+            Vec3d{direction.array_at(0).as_number(), direction.array_at(1).as_number(),
+                  direction.array_at(2).as_number()};
     }
     const auto color = [&](const char* name) {
         const ts::JsonValue values = required(prepared, name);
         if (values.array_size() != 3)
             throw std::runtime_error("Invalid glTF light color.");
-        return Color3{static_cast<float>(values.array_at(0).as_number()),
-                      static_cast<float>(values.array_at(1).as_number()),
-                      static_cast<float>(values.array_at(2).as_number())};
+        return Color3d{values.array_at(0).as_number(), values.array_at(1).as_number(),
+                       values.array_at(2).as_number()};
     };
     light.diffuse_color = color("diffuse");
     light.specular_color = color("specular");
-    light.intensity = static_cast<float>(required(prepared, "intensity").as_number());
+    light.intensity = required(prepared, "intensity").as_number();
     if (const auto range = optional(prepared, "range"))
-        light.range = static_cast<float>(
-            std::min(range->as_number(), static_cast<double>(std::numeric_limits<float>::max())));
+        light.range = range->as_number();
     if (light.kind == LightKind::spot) {
         const ts::JsonValue spot = required(prepared, "spot");
         light.angle = required(spot, "angle").as_number();
-        light.cos_half_angle = static_cast<float>(required(spot, "cosine").as_number());
-        light.exponent = static_cast<float>(required(spot, "exponent").as_number());
+        light.cos_half_angle = required(spot, "cosine").as_number();
+        light.exponent = required(spot, "exponent").as_number();
+        light.accessors = &spot_accessors;
     }
     const ts::JsonValue node = required(prepared, "node");
     if (!node.is_null())

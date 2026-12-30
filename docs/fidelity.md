@@ -12,7 +12,7 @@ anything not listed here must match it.
 | Asserted element reads | An asserted number-array read past the end yields NaN for numeric consumers, truth tests and equality with a known number; other asserted reads throw (JS yields `undefined`) |
 | Records | Record types one value is stored as share one layout; copies only where unobservable |
 | Class instances as records | A class instance stored as an interface-typed element or field is a view bound to the instance; enumerating the view lists the interface's members |
-| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native number array or field throws, as does a write at an index that is no array index (`xs[1.5] = v`). A hole of a native array of numbers, strings, booleans, BigInts or containers reads as `undefined`, except where the read's type holds none: a number's gives NaN as under Asserted element reads, another refuses at the read. `new Array(n)` fills one with 0, `""`, `false`, `0n` or an empty one, not holes |
+| [Native storage](architecture.md#compiler-invariants) | A native class field read before its first store is its type's zero (JavaScript reads `undefined`); storing runtime `undefined` into a native array of primitives or a number field throws, as does a write at an index that is no array index (`xs[1.5] = v`). A hole of a native array reads as `undefined`, except where the read's type holds none: a number's gives NaN as under Asserted element reads, an object's goes on as an absent object (`null` where the program holds null for such objects), another refuses at the read |
 | Strings/ICU | UTF-16 over WTF-8; `Intl.NumberFormat` formats through host ICU/CLDR |
 | Math | `Math.random` is deterministic |
 | Error | `stack` is undefined |
@@ -41,7 +41,7 @@ anything not listed here must match it.
 | Video | No decoder: a `<video>` shows its poster and fails every source as unsupported: an `error` event (MEDIA_ERR_SRC_NOT_SUPPORTED), then `play()` rejects with NotSupportedError (`preload="none"` waits for `play()`); no controls are drawn; without a decodable poster the box has no intrinsic size (a browser keeps 300×150) |
 | Pointer capture | Window applications: a capture a pointermove listener sets targets from a later motion packet; pointer lock does not make `setPointerCapture` throw |
 | Skinning | GPU picking skins the first four of eight influences |
-| Forms | Forms never submit (no `submit` event or navigation). No autofill, spell checking or constraint validation (`pattern`); a pressed label's own click is not dispatched, only its control's |
+| Forms | Forms never submit (no `submit` event or navigation). No autofill, spell checking or constraint validation (`pattern`) |
 | Video textures | One frame from Chromium's WebGPU import, baked RGBA8, sampled as 2D |
 | Thin-instance culling | May use the pin's all-active fallback |
 | Splats | Synchronous render-thread sorting |
@@ -52,7 +52,6 @@ anything not listed here must match it.
 
 - Numbers stay double until source Float32 stores. An integer `for` counter written nowhere else counts in 64 bits.
 - Matrix order, layout and rounding are part of the contract; signed-zero byte differences can remain.
-- glTF light scalars/colors are float (oversized ranges clamp); spot-angle math stays double until the uniform store.
 - Imported cameras keep double fields and Float32 matrices; glTF node rotation, scaling and `matrix` store as float.
 
 ## Rendering

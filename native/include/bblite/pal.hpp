@@ -29,6 +29,8 @@ struct FileDialogOptions {
 struct SelectedFileSnapshot {
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    /** `File.lastModified`, as an epoch time. */
+    double last_modified = 0;
 };
 
 Engine create_engine(EngineOptions options);

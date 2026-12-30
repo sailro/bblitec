@@ -115,6 +115,12 @@ inline bool page_platform_event(Engine& engine, SDL_Event& event) {
     case SDL_EVENT_DROP_COMPLETE:
         move(event.drop.x, event.drop.y);
         return true;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        engine.key_text_withheld = false;
+        return true;
+    case SDL_EVENT_TEXT_INPUT:
+        return !engine.key_text_withheld;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         // Focus loss cancels every press.
         capture = {};
@@ -158,6 +164,8 @@ inline bool is_platform_input_event(const SDL_Event& event) {
 }
 
 /** Modifier codes distinguish the two physical keys; their DOM key does not. */
+inline std::string_view keyboard_event_code(SDL_Scancode scancode);
+
 inline std::string_view keyboard_modifier_name(std::string_view code) {
     for (const std::string_view modifier : {"Control", "Shift", "Alt", "Meta"}) {
         if (!code.starts_with(modifier))
@@ -169,19 +177,63 @@ inline std::string_view keyboard_modifier_name(std::string_view code) {
     return {};
 }
 
-inline std::string keyboard_event_key(std::string_view code) {
+/** The character a key of the US layout types; 0 for a key that types none. */
+inline char us_key_character(SDL_Scancode scancode, bool shift) {
+    static constexpr std::string_view plain("abcdefghijklmnopqrstuvwxyz1234567890\0\0\0\0 -=[]"
+                                            "\\\0;'`,./",
+                                            53),
+        shifted("ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\0\0\0\0 _+{}|\0:\"~<>?", 53);
+    static_assert(SDL_SCANCODE_SLASH - SDL_SCANCODE_A + 1 == 53);
+    if (scancode < SDL_SCANCODE_A || scancode > SDL_SCANCODE_SLASH)
+        return 0;
+    return (shift ? shifted : plain)[static_cast<std::size_t>(scancode - SDL_SCANCODE_A)];
+}
+
+/** What a key types, as UTF-8: a device's on the user's layout, the tape's on the US one, which
+ * every machine reads alike. Empty for a key that types nothing. */
+inline std::string key_character(const SDL_KeyboardEvent& key) {
+    if (is_replayed_key(key)) {
+        const char character = us_key_character(key.scancode, (key.mod & SDL_KMOD_SHIFT) != 0);
+        return character ? std::string(1u, character) : std::string();
+    }
+    const SDL_Keycode code = SDL_GetKeyFromScancode(key.scancode, key.mod, false);
+    if (code < 0x20u || code == SDLK_DELETE ||
+        (code & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK)) != 0)
+        return {};
+    char text[4];
+    return {text, SDL_UCS4ToUTF8(code, text)};
+}
+
+/** `KeyboardEvent.key` of a key whose DOM code is `code`. */
+inline std::string keyboard_event_key(const SDL_KeyboardEvent& key, std::string_view code) {
     if (const auto modifier = keyboard_modifier_name(code); !modifier.empty())
         return std::string(modifier);
-    if (code.size() == 4u && code.substr(0u, 3u) == "Key") {
-        const char letter = code[3];
-        return std::string(
-            1u, static_cast<char>(letter >= 'A' && letter <= 'Z' ? letter - 'A' + 'a' : letter));
+    if (code.starts_with("Numpad")) {
+        static constexpr std::array<std::array<std::string_view, 3>, 16> keypad{{
+            {"0", "0", "Insert"},
+            {"1", "1", "End"},
+            {"2", "2", "ArrowDown"},
+            {"3", "3", "PageDown"},
+            {"4", "4", "ArrowLeft"},
+            {"5", "5", "Clear"},
+            {"6", "6", "ArrowRight"},
+            {"7", "7", "Home"},
+            {"8", "8", "ArrowUp"},
+            {"9", "9", "PageUp"},
+            {"Decimal", ".", "Delete"},
+            {"Add", "+", "+"},
+            {"Subtract", "-", "-"},
+            {"Multiply", "*", "*"},
+            {"Divide", "/", "/"},
+            {"Enter", "Enter", "Enter"},
+        }};
+        const auto name = code.substr(6);
+        for (const auto& [known, locked, unlocked] : keypad)
+            if (name == known)
+                return std::string((key.mod & SDL_KMOD_NUM) ? locked : unlocked);
     }
-    if (code.size() == 6u && code.substr(0u, 5u) == "Digit") {
-        return std::string(1u, code[5]);
-    }
-    if (code == "Space")
-        return " ";
+    if (auto character = key_character(key); !character.empty())
+        return character;
     return std::string(code);
 }
 
@@ -212,6 +264,13 @@ inline void observe_text_composition(Engine& engine, const SDL_Event& event) {
     }
 }
 
+/** A canceled keydown types nothing: the text its key sends next is dropped
+ * (`page_platform_event`). An input method's text is not the key's. */
+inline void withhold_key_text(Engine& engine, const SDL_Event& event, bool canceled) {
+    if (event.type == SDL_EVENT_KEY_DOWN)
+        engine.key_text_withheld = canceled && !engine.text_composing;
+}
+
 /** `KeyboardEvent.location` of a DOM code: the side of a modifier, the numeric keypad, else standard. */
 inline std::uint32_t keyboard_event_location(std::string_view code) {
     if (!keyboard_modifier_name(code).empty())
@@ -220,25 +279,26 @@ inline std::uint32_t keyboard_event_location(std::string_view code) {
 }
 
 /** The keyboard event a platform key reports, with the engine's composition state. */
-inline PlatformKeyboardEvent platform_keyboard_event(const Engine& engine, std::string_view code,
-                                                     bool repeat, PlatformModifierKeys modifiers) {
+inline PlatformKeyboardEvent platform_keyboard_event(const Engine& engine,
+                                                     const SDL_KeyboardEvent& key) {
+    const auto code = keyboard_event_code(key.scancode);
     PlatformKeyboardEvent event{
         .code = std::string(code),
-        .key = keyboard_event_key(code),
-        .repeat = repeat,
+        .key = keyboard_event_key(key, code),
+        .repeat = key.repeat,
         .is_composing = engine.text_composing,
         .location = keyboard_event_location(code),
     };
-    static_cast<PlatformModifierKeys&>(event) = modifiers;
+    static_cast<PlatformModifierKeys&>(event) = dom_modifiers(key.mod);
     return event;
 }
 
 /** The engine's key callbacks, after the document's listeners (`prepare_dom_platform_input`);
  * true when one prevented the default. */
-inline bool dispatch_platform_keyboard_event(Engine& engine, std::string_view code, bool down,
-                                             bool repeat, PlatformModifierKeys modifiers = {}) {
-    trace_keyboard_event(code, down, repeat);
-    const auto event = platform_keyboard_event(engine, code, repeat, modifiers);
+inline bool dispatch_platform_keyboard_event(Engine& engine, const SDL_KeyboardEvent& key) {
+    const auto event = platform_keyboard_event(engine, key);
+    const bool down = key.type == SDL_EVENT_KEY_DOWN;
+    trace_keyboard_event(event.code, down, key.repeat);
     auto& callbacks = down ? engine.key_down_callbacks : engine.key_up_callbacks;
     callbacks.dispatch(event);
     return event.default_prevented;
@@ -369,7 +429,8 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
  * focus.
  * A DOM `KeyboardEvent.code` presses and releases its key; `+Code` only
  * presses, `-Code` only releases. Held modifiers apply to keys and pointer
- * packets; `Ctrl+Code` adds Control to just that entry.
+ * packets; `Ctrl+Code` adds Control to just that entry. In a text field a key also types its
+ * character of the US layout, whatever the machine's.
  * `UiKey@Name` names the key as SDL does (`UiKey@Ctrl+A`, `+UiKey@W`).
  * `UiText@hex` is a text input of UTF-8 bytes.
  * `UiMove@x:y` always queues a move. Button entries move only to a new point:
@@ -442,9 +503,19 @@ public:
                code.starts_with(page_prefix) || code == device_loss_entry;
     }
 
-    [[nodiscard]] bool has_pending(const Engine& engine) {
-        take_live_lines(engine);
-        return engine.input_replay_next_frame < entries_.size();
+    [[nodiscard]] bool has_pending(const Engine& engine) const {
+        if (engine.input_replay_next_frame < entries_.size())
+            return true;
+        if (!live_)
+            return false;
+        const std::lock_guard lock(live_->mutex);
+        return !live_->lines.empty();
+    }
+
+    /** Whether the tape's entries before `frame` have all played. */
+    [[nodiscard]] bool played(const Engine& engine, long frame) const {
+        return engine.input_replay_next_frame >=
+               std::min(static_cast<std::size_t>(std::max(0L, frame)), entries_.size());
     }
 
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
@@ -452,8 +523,10 @@ public:
         if (OffscreenRun::current())
             return; // The Window owns the input tape.
 #endif
+        if (frame < 0 || frame == last_frame_)
+            return;
         take_live_lines(engine);
-        if (entries_.empty() || frame < 0 || frame == last_frame_)
+        if (entries_.empty())
             return;
         last_frame_ = frame;
         const std::size_t index = engine.input_replay_next_frame;
@@ -489,7 +562,7 @@ private:
         return tape;
     }
 
-    /** Takes the next line once the previous ones have played: a replaced document leaves the rest. */
+    /** Takes the next line to play once the previous ones have: a replaced document leaves the rest. */
     void take_live_lines(const Engine& engine) {
         if (!live_)
             return;
@@ -646,12 +719,29 @@ private:
     }
 
     void dispatch_entry(const UiText& entry, SDL_Window* window, Engine&) const {
+        // `entries_` never moves or drops an entry, so `entry.text` outlives queued events.
+        queue_text(window, entry.text.c_str());
+    }
+
+    /** A character's text, which outlives queued events; empty for 0. */
+    static const char* typed_text(char character) {
+        static constexpr auto texts = [] {
+            std::array<std::array<char, 2>, 128> result{};
+            for (std::size_t at = 0; at < result.size(); ++at)
+                result[at][0] = static_cast<char>(at);
+            return result;
+        }();
+        return texts[static_cast<std::size_t>(character)].data();
+    }
+
+    static void queue_text(SDL_Window* window, const char* text) {
+        if (*text == '\0')
+            return;
         SDL_Event input{};
         input.type = SDL_EVENT_TEXT_INPUT;
         input.text.reserved = ~0u;
         input.text.windowID = window_id(window);
-        // `entries_` never moves or drops an entry, so `entry.text` outlives queued events.
-        input.text.text = entry.text.c_str();
+        input.text.text = text;
         queue(input);
     }
 
@@ -723,7 +813,7 @@ private:
     void dispatch_entry(const KeyAction& entry, SDL_Window* window, Engine& engine) const {
         SDL_Event key{};
         key.key.windowID = window_id(window);
-        key.key.which = ~0u;
+        key.key.which = replay_keyboard_id;
         key.key.scancode = entry.scancode;
         auto& held = engine.input_replay_modifiers;
         const auto bit = modifier_bit(entry.scancode);
@@ -732,10 +822,16 @@ private:
                 continue;
             held = static_cast<SDL_Keymod>(down ? held | bit : held & ~bit);
             key.key.mod = static_cast<SDL_Keymod>(held | (entry.control ? SDL_KMOD_CTRL : 0u));
-            key.key.key = SDL_GetKeyFromScancode(entry.scancode, key.key.mod, false);
+            const char named = us_key_character(entry.scancode, false);
+            key.key.key = named ? static_cast<SDL_Keycode>(named)
+                                : SDL_GetKeyFromScancode(entry.scancode, key.key.mod, false);
             key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             key.key.down = down;
             queue(key);
+            if (down && window && SDL_TextInputActive(window) &&
+                !(key.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
+                queue_text(window, typed_text(us_key_character(
+                                       entry.scancode, (key.key.mod & SDL_KMOD_SHIFT) != 0)));
         }
     }
 
@@ -829,7 +925,7 @@ inline bool is_replayed_ui_event(const SDL_Event& event) {
     if (event.type == SDL_EVENT_TEXT_INPUT)
         return event.text.reserved == ~0u;
     if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP)
-        return event.key.which == ~0u;
+        return is_replayed_key(event.key);
     if (event.type == SDL_EVENT_MOUSE_MOTION) {
         return event.motion.which == replay_ui_mouse_id;
     }
@@ -1471,6 +1567,7 @@ inline std::shared_ptr<DomEventBatch> dom_drag_input(Engine& engine, const SDL_E
             auto snapshot = detail::selected_file_snapshot(std::filesystem::path(path));
             input.dropped_files.bytes = std::move(snapshot.bytes);
             input.dropped_files.name = std::move(snapshot.display_name);
+            input.dropped_files.last_modified = snapshot.last_modified;
         }
 #endif
         ++input.dropped_files.count;
@@ -1793,9 +1890,7 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
     auto& input = *engine.dom_input;
     auto batch = std::make_shared<DomEventBatch>();
     if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
-        const auto code = keyboard_event_code(event.key.scancode);
-        const auto key =
-            platform_keyboard_event(engine, code, event.key.repeat, dom_modifiers(event.key.mod));
+        const auto key = platform_keyboard_event(engine, event.key);
         // Keyboard focus is visible during capture, even if a listener cancels
         // the key. Modifier shortcuts do not change the current indication.
         if (event.type == SDL_EVENT_KEY_DOWN && !key.ctrl_key && !key.alt_key && !key.meta_key) {
@@ -1965,10 +2060,9 @@ inline void poll_platform_events(Engine& engine, bool& running, bool test_pass,
             // application listener itself.
             const bool down = event.type == SDL_EVENT_KEY_DOWN;
             const auto code = keyboard_event_code(event.key.scancode);
-            if (!code.empty() &&
-                dispatch_platform_keyboard_event(engine, code, down, event.key.repeat,
-                                                 dom_modifiers(event.key.mod)))
+            if (!code.empty() && dispatch_platform_keyboard_event(engine, event.key))
                 prevented = true;
+            withhold_key_text(engine, event, prevented);
             release_pointer_lock_on_escape(SDL_GetWindowFromID(event.key.windowID), engine, code,
                                            down);
             // Camera controls yield to the UI, not to preventDefault, which the pinned ones do

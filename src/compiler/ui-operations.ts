@@ -538,13 +538,14 @@ export function uiFormValueCpp(engine: string, element: string): string {
     return `bbl::ui_get_form_value(${engine}, ${element})`;
 }
 
-/** A link's `href`: its attribute resolved against the document's URL (`documentUrlCpp`). */
-export function uiLinkHrefCpp(
+/** An element's URL attribute (a link's `href`), resolved against the document's URL (`documentUrlCpp`). */
+export function uiUrlAttributeCpp(
     engine: string,
     element: string,
+    attribute: string,
     documentUrl: string,
 ): string {
-    return `bbl::js::hyperlink_href(bbl::ui_dataset_value(${engine}, ${element}, "href"), ${documentUrl})`;
+    return `bbl::ui_get_url_attribute(${engine}, ${element}, ${stringLiteral(attribute)}, ${documentUrl})`;
 }
 
 /** A store to a form control's `value` (`UI_FORM_VALUE_TAGS`). */
@@ -603,6 +604,25 @@ export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
         },
     ],
     ["htmlFor", { attribute: "for", readable: true, tags: ["label"] }],
+    [
+        "name",
+        {
+            attribute: "name",
+            readable: true,
+            tags: [
+                "input",
+                "button",
+                "select",
+                "textarea",
+                "output",
+                "form",
+                "fieldset",
+                "details",
+                "iframe",
+                "a",
+            ],
+        },
+    ],
     // A loading hint: its getter is the normalized keyword, not lowered.
     [
         "loading",

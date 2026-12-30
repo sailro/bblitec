@@ -466,7 +466,7 @@ export async function runProbe(
     }
     const seek = flagNumber(parsed, "--seek", "probe");
 
-    const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
+    const executable = resolveNativeExecutable(undefined, scene, ["dawn"]);
     const deployedDirectory = join(dirname(executable), "shaders");
     if (!existsSync(deployedDirectory)) {
         throw new Error(

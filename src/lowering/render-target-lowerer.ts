@@ -17,27 +17,24 @@ export class RenderTargetLowerer {
 
     private readonly surface: boolean;
     private readonly disposal: boolean;
-    private readonly colorView: boolean;
-    private readonly colorTexture: boolean;
+    private readonly builtState: boolean;
 
     public constructor(
         private readonly context: LoweringContext,
         {
             surface = false,
             disposal = false,
-            colorView = false,
-            colorTexture = false,
+            builtState = false,
         }: {
             surface?: boolean;
             disposal?: boolean;
-            colorView?: boolean;
-            colorTexture?: boolean;
+            /** A render target's state is read (`RENDER_TARGET_READS`). */
+            builtState?: boolean;
         } = {},
     ) {
         this.surface = surface;
         this.disposal = disposal;
-        this.colorView = colorView;
-        this.colorTexture = colorTexture;
+        this.builtState = builtState;
         this.context.functionDeclaration(
             renderTargetModule,
             "createRenderTarget",
@@ -176,18 +173,12 @@ RenderTargetTexture create_render_target_texture(
     const RenderTargetHandle target =
         create_render_target(engine, options);
 ${this.surface ? `    if (surface_sized) ${recordAt("engine.render_targets", "target")}.lifecycle = make_render_target_lifecycle(engine, true);` : ""}${
-                this.colorView
+                this.builtState
                     ? `
-    // Eager: buildRenderTarget allocated the colour view.
-    ${recordAt("engine.render_targets", "target")}.color_view = options.has_color;`
-                    : ""
-            }${
-                this.colorTexture
-                    ? `
-    // \`rt._eager\`: this allocation is the target's until disposal or,
-    // sized from its surface, a resize.
-    ${recordAt("engine.render_targets", "target")}.allocation = surface_sized ? TargetAllocation::surface : TargetAllocation::fixed;
-    if (options.has_color) ${recordAt("engine.render_targets", "target")}.color_texture = publish_gpu_texture_identity(engine);`
+    // Eager (\`rt._eager\`): buildRenderTarget allocated the attachments,
+    // the target's until disposal or, sized from its surface, a resize.
+    ${recordAt("engine.render_targets", "target")}.built = true;
+    ${recordAt("engine.render_targets", "target")}.allocation = surface_sized ? TargetAllocation::surface : TargetAllocation::fixed;`
                     : ""
             }
     RenderTextureRef depth;
@@ -205,7 +196,7 @@ ${this.surface ? `    if (surface_sized) ${recordAt("engine.render_targets", "ta
 ${this.disposal ? lowerRenderTargetDisposal(this.context, this.surface) : ""}
 } // namespace bbl
 #include <bblite/detail/frame_graph_resources_impl.inl>
-${this.disposal ? "#include <bblite/detail/render_target_texture_disposal_impl.inl>\n" : ""}`,
+${this.disposal ? "#include <bblite/detail/render_target_disposal_impl.inl>\n" : ""}`,
         };
     }
 }

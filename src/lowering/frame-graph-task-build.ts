@@ -79,7 +79,7 @@ export function lowerFrameGraphTaskBuild(
     renderTaskRecord: string,
     reached: Readonly<Partial<Record<RecordedTaskKind, boolean | undefined>>>,
     taskMethodSlots = false,
-    colorViewState = false,
+    renderTargetState = false,
 ): string {
     const kinds = (
         Object.keys(RECORDED_TASK_KINDS) as RecordedTaskKind[]
@@ -186,10 +186,8 @@ export function lowerFrameGraphTaskBuild(
                 return [
                     `${indent}${recorded}.record_state = FrameTaskRecordState::recorded;`,
                     `${indent}++engine.draw_list_epoch;`,
-                    ...(colorViewState
-                        ? [
-                              `${indent}record_task_color_views(engine, ${recorded});`,
-                          ]
+                    ...(renderTargetState
+                        ? [`${indent}record_task_targets(engine, ${recorded});`]
                         : []),
                 ];
             return undefined;

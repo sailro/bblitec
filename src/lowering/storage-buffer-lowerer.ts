@@ -196,7 +196,7 @@ function ownerMethod(
                 )
             )
                 return [
-                    `${indent}assert_storage_buffer_handle(owner, StorageBufferHandle{slot, {}, record.generation});`,
+                    `${indent}assert_storage_buffer_handle(owner, StorageBufferHandle{slot, {}, record.generation, record.byte_length});`,
                 ];
             if (ts.isCallExpression(expression)) {
                 const callee = context.matchingExpressionShape(

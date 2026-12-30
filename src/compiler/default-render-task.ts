@@ -49,8 +49,8 @@ export function defaultRenderTaskFunction(): {
             `        ${recordAt("engine.render_targets", "resolve_target")}.surface_canvas = scene.surface_canvas;`,
             "        // The readable attachments belong to the scene's default frame graph.",
             "        scene.disposables.emplace_back([owner = scene.engine, target, resolve_target] {",
-            "            bbl::dispose_render_target(*owner, target);",
-            "            bbl::dispose_render_target(*owner, resolve_target);",
+            "            bbl::dispose_owned_render_target(*owner, target);",
+            "            bbl::dispose_owned_render_target(*owner, resolve_target);",
             "        });",
             "        auto render_task = bbl::create_render_task(engine, scene, " +
                 'bbl::RenderTaskOptions{"default-render-task", target, std::nullopt, true, ' +

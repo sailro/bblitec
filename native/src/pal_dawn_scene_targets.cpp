@@ -41,10 +41,11 @@ WGPUTexture create_frame_texture(DawnState& state, WGPUTextureFormat format, std
 
 void create_frame_graph_textures(DawnState& state, const Engine& engine, std::uint32_t width,
                                  std::uint32_t height) {
+    bool revived = false;
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-    require_executable_frame_tasks(engine);
+    revived = prepare_executed_frame_tasks(engine);
 #endif
-    if (frame_graph_textures_current(state, engine, width, height))
+    if (!revived && frame_graph_textures_current(state, engine, width, height))
         return;
     const auto target_plans =
         plan_render_targets(engine, width, height, state.surface_format,
@@ -55,7 +56,7 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
         const RenderTargetRecord record = engine.render_targets[index];
-        if (record.retired)
+        if (!render_target_allocated(record))
             continue;
         const auto& planned = target_plans[index];
         auto& current = state.render_targets[index];

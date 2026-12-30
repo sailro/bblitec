@@ -24,6 +24,10 @@
 
 #include "pal_file_dialog.hpp"
 #include "pal_platform_events.hpp"
+#include <bblite/features/has_file_system.hpp>
+#if BBLITE_HAS_FILE_SYSTEM
+#include <bblite/pal_file_system.hpp>
+#endif
 #if defined(SDL_PLATFORM_IOS)
 #include "pal_file_ios.hpp"
 #endif
@@ -89,9 +93,12 @@ void set_dialog_property(bool accepted, SDL_PropertiesID properties, std::string
     }
 }
 
+/** The host's dialog of `type`; a folder's has no filter. */
 [[nodiscard]] std::optional<std::string> choose_sdl_file(const FileDialogOptions& options,
-                                                         bool save) {
-    const std::string pattern = sdl_filter_pattern(options.filter_pattern);
+                                                         SDL_FileDialogType type) {
+    const std::string pattern = type == SDL_FILEDIALOG_OPENFOLDER
+                                    ? std::string()
+                                    : sdl_filter_pattern(options.filter_pattern);
     SDL_DialogFileFilter filter{
         options.filter_name.c_str(),
         pattern.c_str(),
@@ -101,11 +108,14 @@ void set_dialog_property(bool accepted, SDL_PropertiesID properties, std::string
         throw std::runtime_error(
             "Unable to create SDL file-dialog properties: " + std::string(SDL_GetError()) + ".");
     }
-    set_dialog_property(
-        SDL_SetPointerProperty(properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, &filter),
-        properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER);
-    set_dialog_property(SDL_SetNumberProperty(properties, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1),
-                        properties, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER);
+    if (type != SDL_FILEDIALOG_OPENFOLDER) {
+        set_dialog_property(
+            SDL_SetPointerProperty(properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, &filter),
+            properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER);
+        set_dialog_property(
+            SDL_SetNumberProperty(properties, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1), properties,
+            SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER);
+    }
     SDL_Window* window = SDL_GetKeyboardFocus();
     if (!window)
         window = SDL_GetMouseFocus();
@@ -119,15 +129,14 @@ void set_dialog_property(bool accepted, SDL_PropertiesID properties, std::string
                                                   options.title.c_str()),
                             properties, SDL_PROP_FILE_DIALOG_TITLE_STRING);
     }
-    if (save && !options.suggested_name.empty()) {
+    if (type != SDL_FILEDIALOG_OPENFILE && !options.suggested_name.empty()) {
         set_dialog_property(SDL_SetStringProperty(properties, SDL_PROP_FILE_DIALOG_LOCATION_STRING,
                                                   options.suggested_name.c_str()),
                             properties, SDL_PROP_FILE_DIALOG_LOCATION_STRING);
     }
 
     DialogResult result;
-    SDL_ShowFileDialogWithProperties(save ? SDL_FILEDIALOG_SAVEFILE : SDL_FILEDIALOG_OPENFILE,
-                                     receive_dialog_result, &result, properties);
+    SDL_ShowFileDialogWithProperties(type, receive_dialog_result, &result, properties);
     // SDL's Linux portal backend needs event pumping, but consuming queued
     // application events here would re-enter scene/UI callbacks inside click().
     while (!result.complete.load(std::memory_order_acquire)) {
@@ -172,7 +181,7 @@ bool save_file(Engine& engine, const FileDialogOptions& options,
             validate();
         return export_ios_file(options, bytes);
 #else
-        path = choose_sdl_file(options, true);
+        path = choose_sdl_file(options, SDL_FILEDIALOG_SAVEFILE);
 #endif
     }
     if (!path)
@@ -209,10 +218,75 @@ std::optional<SelectedFileSnapshot> choose_open_file(Engine& engine,
 #if defined(SDL_PLATFORM_IOS)
     return choose_ios_open_file(options);
 #else
-    const auto path = choose_sdl_file(options, false);
+    const auto path = choose_sdl_file(options, SDL_FILEDIALOG_OPENFILE);
     return path ? std::optional(detail::selected_file_snapshot(detail::utf8_file_path(*path)))
                 : std::nullopt;
 #endif
 }
+
+#if BBLITE_HAS_FILE_SYSTEM
+bool picks_directories() {
+#if defined(SDL_PLATFORM_IOS) || defined(__ANDROID__)
+    return false;
+#else
+    return true;
+#endif
+}
+
+namespace {
+
+/** The path a picker opens at; empty for the host's own choice. */
+[[nodiscard]] std::string start_folder(const FileSystemStart& start) {
+    if (const auto* entry = std::get_if<FileSystemEntry>(&start)) {
+        if (entry->directory)
+            return entry->path;
+        return detail::utf8_path_text(detail::utf8_file_path(entry->path).parent_path());
+    }
+    const auto* name = std::get_if<std::string>(&start);
+    if (!name)
+        return {};
+    constexpr std::pair<std::string_view, SDL_Folder> folders[]{
+        {"desktop", SDL_FOLDER_DESKTOP},     {"documents", SDL_FOLDER_DOCUMENTS},
+        {"downloads", SDL_FOLDER_DOWNLOADS}, {"music", SDL_FOLDER_MUSIC},
+        {"pictures", SDL_FOLDER_PICTURES},   {"videos", SDL_FOLDER_VIDEOS}};
+    for (const auto& [known, folder] : folders)
+        if (*name == known)
+            // A host without that folder opens where it would without a start.
+            if (const char* path = SDL_GetUserFolder(folder))
+                return path;
+    return {};
+}
+
+} // namespace
+
+std::optional<FileSystemEntry> choose_directory(Engine& engine, const FileSystemStart& start) {
+    require_runtime_execution("folder selection");
+    if (engine.dispatch_file_action) {
+        const auto chosen = std::make_shared<std::optional<FileSystemEntry>>();
+        engine.dispatch_file_action(
+            [start, chosen](Engine& display) { *chosen = choose_directory(display, start); });
+        return std::move(*chosen);
+    }
+    std::optional<std::string> path = environment_variable("BBLITE_FILE_DIALOG_FOLDER_PATH");
+    if (path->empty()) {
+        release_pointer_lock_for_dialog(engine);
+#if defined(SDL_PLATFORM_IOS)
+        throw std::logic_error("This host has no folder picker.");
+#else
+        FileDialogOptions options;
+        options.suggested_name = start_folder(start);
+        path = choose_sdl_file(options, SDL_FILEDIALOG_OPENFOLDER);
+#endif
+    }
+    if (!path)
+        return std::nullopt;
+    auto folder = std::filesystem::absolute(detail::utf8_file_path(*path)).lexically_normal();
+    // A trailing separator names no child.
+    if (!folder.has_filename() && folder.has_relative_path())
+        folder = folder.parent_path();
+    return FileSystemEntry{detail::utf8_path_text(folder),
+                           detail::utf8_path_text(folder.filename()), true};
+}
+#endif
 
 } // namespace bbl::pal

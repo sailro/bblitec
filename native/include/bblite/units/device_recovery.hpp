@@ -17,7 +17,7 @@ inline Engine::DeviceRecoveryState& recovery_state(Engine& engine) {
     return *engine.device_recovery;
 }
 
-inline PlatformEventListeners<void(const std::string&)>&
+inline PlatformEventListeners<void(const GpuErrorEvent&)>&
 gpu_error_listeners(const GpuDeviceIdentity& device) {
     if (!device.engine)
         throw std::runtime_error("Invalid GPU device identity.");

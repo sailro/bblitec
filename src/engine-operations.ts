@@ -1614,6 +1614,8 @@ export type EngineArgument =
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | {
           readonly kind: "color3";
+          /** The width of its lanes, a float unless declared. */
+          readonly precision?: "float" | "double";
           /**
            * Whether the engine reach reads the colour generation knows of
            * it (`setPbrUnlit`'s tint): a call passing a function's
@@ -1737,6 +1739,8 @@ export type EngineArgument =
           readonly writesFields?: readonly string[];
           /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
           readonly boxedFields?: readonly string[];
+          /** The engine keeps the arrays its fields hold as the program's own, and gives them back (`StorageFlowResult.sharedArrays`). */
+          readonly sharesArrays?: true;
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
           readonly spell: (bag: SpelledField, engine: () => string) => string;
       }
@@ -2452,7 +2456,7 @@ export const CLUSTERED_LIGHTS = {
     dirtyFeature: "light:clustered" satisfies Feature,
     /**
      * A factory's options struct: each option the scene named, in the
-     * interface's order, spelled by `spell` (a tuple a `bbl::js::Tuple<3>`,
+     * interface's order, spelled by `spell` (a tuple a `bbl::ClusteredVector`,
      * a number a double); the rest absent so the factory's own `??`
      * resolves them, a required one refusing through `fail`.
      */
@@ -2509,21 +2513,19 @@ function clusteredOptionsFromBag(
             if (!value) return undefined;
             if (field.kind === "number")
                 return spelledNumber(value, `its ${field.name}`);
-            const lanes =
-                value
-                    .elements?.()
-                    .map(
-                        (lane) =>
-                            lane.number?.() ??
-                            lane.fail(
-                                `its ${field.name} lanes are numbers here.`,
-                            ),
-                    ) ??
-                value.lanes?.(3) ??
-                value.fail(`its ${field.name} is a three-number tuple here.`);
-            if (lanes.length !== 3)
-                value.fail(`its ${field.name} is a three-number tuple here.`);
-            return `bbl::js::Tuple<3>{${lanes.join(", ")}}`;
+            const refusal = `its ${field.name} is a three-number tuple here.`;
+            const lanes = value
+                .elements?.()
+                .map(
+                    (lane) =>
+                        lane.number?.() ??
+                        lane.fail(`its ${field.name} lanes are numbers here.`),
+                );
+            // The light keeps an array the program holds, as the pin does.
+            if (!lanes)
+                return `bbl::ir::clustered_vector(${value.boxed?.() ?? value.fail(refusal)})`;
+            if (lanes.length !== 3) value.fail(refusal);
+            return `bbl::ClusteredVector{${lanes.join(", ")}}`;
         },
         bag.fail,
     );
@@ -4218,6 +4220,16 @@ export function shaderUniformByNameCpp(
     return `bbl::set_shader_uniform(${engine}, ${material}, ${name}, ${value})`;
 }
 
+/** A declared uniform's `defaultValue` the run gives, stored as the material's creation does. */
+export function shaderUniformDefaultCpp(
+    engine: string,
+    material: string,
+    name: string,
+    value: string,
+): string {
+    return `bbl::ir::initialize_shader_uniform(${engine}, ${material}, ${stringLiteral(name)}, ${value})`;
+}
+
 /** A uniform's name known at generation, which C++ hashes at compile time. */
 export function shaderUniformNameCpp(name: string): string {
     return `bbl::ShaderUniformName(${stringLiteral(name)})`;
@@ -4295,31 +4307,6 @@ export function uniformComponentsFromBag(
     return lanes.map(lane);
 }
 
-/**
- * A uniform value of `components` lanes the run gives, as the native
- * writer by name reads it (`shaderUniformByNameCpp`): a number, an array
- * literal of its lanes, or a value read once as its number lanes.
- */
-export function runtimeUniformValueCpp(
-    value: SpelledField,
-    components: number,
-): string {
-    if (components === 1)
-        return (
-            value.number?.() ??
-            value.fail("A one-lane shader uniform value is a number.")
-        );
-    const lanes = value.elements?.();
-    if (lanes)
-        return uniformLanesCpp(uniformComponentsFromBag(value, components));
-    return (
-        value.numberList?.(components) ??
-        value.fail(
-            `A ${components}-lane shader uniform value is a list of its lanes.`,
-        )
-    );
-}
-
 /** A spelled operand as a double, however the operand holds it; refuses another. */
 export function spelledNumber(field: SpelledField, what: string): string {
     return field.number?.() ?? field.fail(`${what} is a number here.`);
@@ -4344,13 +4331,21 @@ export function runtimeColor3Lanes(
     color: SpelledField,
     fail: () => never,
 ): string[] {
+    return runtimeColor3dLanes(color, fail).map(
+        (lane) => `static_cast<float>(${lane})`,
+    );
+}
+
+/** A run-time colour's three lanes as doubles. */
+export function runtimeColor3dLanes(
+    color: SpelledField,
+    fail: () => never,
+): string[] {
     const elements = color.elements?.();
-    const lanes = elements
-        ? elements.length === 3
-            ? elements.map((lane) => lane.number?.() ?? fail())
-            : fail()
-        : (color.lanes?.(3) ?? fail());
-    return lanes.map((lane) => `static_cast<float>(${lane})`);
+    if (!elements) return [...(color.lanes?.(3) ?? fail())];
+    return elements.length === 3
+        ? elements.map((lane) => lane.number?.() ?? fail())
+        : fail();
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
@@ -8220,6 +8215,56 @@ export const ENGINE_OPERATIONS = operations({
         detach: true,
         synchronous: true,
     },
+    /**
+     * Its camera a geospatial one, which the engine reach checks: the promise
+     * of the flight's end, the target's record copied where it starts.
+     */
+    flyGeospatialCameraToAsync: {
+        features: ["camera:geospatial-fly"],
+        parameters: [
+            handle("camera"),
+            handle("scene"),
+            {
+                kind: "typed-bag",
+                struct: "bbl::GeospatialFlyOptions",
+                nonNull: true,
+                fields: [
+                    { ts: "yaw", cpp: "yaw", kind: "number" },
+                    { ts: "pitch", cpp: "pitch", kind: "number" },
+                    { ts: "radius", cpp: "radius", kind: "number" },
+                    {
+                        ts: "center",
+                        cpp: "center",
+                        kind: {
+                            kind: "custom",
+                            assign: (value, target) =>
+                                `${target} = bbl::js::make_gc_shared<bbl::Vec3d>(bbl::ir::vec3_point<bbl::Vec3d>(${value}));`,
+                        },
+                    },
+                    { ts: "durationMs", cpp: "duration_ms", kind: "number" },
+                    {
+                        ts: "centerHopScale",
+                        cpp: "center_hop_scale",
+                        kind: "number",
+                    },
+                    {
+                        ts: "ease",
+                        cpp: "ease",
+                        kind: {
+                            kind: "custom",
+                            assign: (value, target) =>
+                                `${target} = bbl::ir::easing_callback(${value});`,
+                        },
+                    },
+                ],
+            },
+        ],
+        required: 3,
+        spell: (engine, [camera, scene, options]) =>
+            `bbl::ir::promise_void(bbl::fly_geospatial_camera_to_async(${engine}, ${camera}, ${scene}, ${options}))`,
+        value: true,
+        synchronous: false,
+    },
     createGpuPicker: {
         features: [GPU_PICKING.feature],
         parameters: [handle("scene")],
@@ -8376,7 +8421,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     disposeScene: {
-        features: [],
+        features: ["scene:disposal"],
         parameters: [handle("scene")],
         required: 1,
         spellNoEngine: ([scene]) => SCENE_REGISTRATION.disposeCpp(scene ?? ""),
@@ -8790,7 +8835,12 @@ export const ENGINE_OPERATIONS = operations({
             "material:shader",
             "renderer:scene",
         ],
-        parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            // Rows generation knows, or the run's own: nothing per call.
+            { kind: "prepared", anywhere: true },
+        ],
         required: 3,
         spellNoEngine: () => "",
         synchronous: true,
@@ -9042,6 +9092,7 @@ export const ENGINE_OPERATIONS = operations({
                         handle("clustered-light-container"),
                         {
                             kind: "bag",
+                            sharesArrays: true,
                             spell: (options) =>
                                 clusteredOptionsFromBag(
                                     CLUSTERED_LIGHTS.options[kind],
@@ -9894,7 +9945,7 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "rectArea",
         features: [lightKindFacts.rectArea.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
@@ -9917,12 +9968,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "directional",
         features: [lightKindFacts.directional.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 1,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? floatLiteral(lightIntensityDefault("directional"))})`,
+            `bbl::create_directional_light(${engine}, ${direction}, ${intensity ?? doubleLiteral(lightIntensityDefault("directional"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9930,12 +9981,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "hemispheric",
         features: [lightKindFacts.hemispheric.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 0,
         spell: (engine, [direction, intensity]) =>
-            `bbl::create_hemispheric_light(${engine}, ${direction ?? `bbl::Vec3{${hemisphericDirectionDefault().map(floatLiteral).join(", ")}}`}, ${intensity ?? floatLiteral(lightIntensityDefault("hemispheric"))})`,
+            `bbl::create_hemispheric_light(${engine}, ${direction ?? `bbl::Vec3d{${hemisphericDirectionDefault().map(doubleLiteral).join(", ")}}`}, ${intensity ?? doubleLiteral(lightIntensityDefault("hemispheric"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9943,12 +9994,12 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "point",
         features: [lightKindFacts.point.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 1,
         spell: (engine, [position, intensity]) =>
-            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? floatLiteral(lightIntensityDefault("point"))})`,
+            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? doubleLiteral(lightIntensityDefault("point"))})`,
         result: "light",
         synchronous: true,
     },
@@ -9962,15 +10013,15 @@ export const ENGINE_OPERATIONS = operations({
         lightKind: "spot",
         features: [lightKindFacts.spot.feature],
         parameters: [
-            { kind: "vec3", precision: "float" },
-            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "number", precision: "float" },
+            { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
         ],
         required: 4,
         spell: (engine, [position, direction, angle, exponent, intensity]) =>
-            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? floatLiteral(lightIntensityDefault("spot"))})`,
+            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? doubleLiteral(lightIntensityDefault("spot"))})`,
         result: "light",
         synchronous: true,
     },
@@ -10324,11 +10375,10 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     enableShaderMaterialUniformCaching: {
-        inert: true,
         features: [],
         parameters: [],
         required: 0,
-        spellNoEngine: () => "",
+        spellNoEngine: () => "bbl::enable_shader_uniform_caching()",
         synchronous: true,
     },
     /** Browser WebGPU pipeline warm-up hint: native builds pipelines ahead of time, so this resolves immediately. */
@@ -13196,7 +13246,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     disposeUtilityLayer: {
-        features: [],
+        features: ["scene:disposal"],
         parameters: [handle("utility-layer")],
         required: 1,
         spell: (engine, [layer]) =>
@@ -14767,6 +14817,7 @@ export function alphaToCoverageTarget(
     material: Pick<
         ObjectFacts,
         | "shaderVariant"
+        | "possibleSceneShaderVariants"
         | "nodeMaterialIndex"
         | "standardMaterial"
         | "scenePbrMaterialIndex"
@@ -14774,7 +14825,8 @@ export function alphaToCoverageTarget(
     >,
     fail: (message: string) => never,
 ): "shader" | "record" {
-    if (material.shaderVariant) return "shader";
+    if (material.shaderVariant || material.possibleSceneShaderVariants?.length)
+        return "shader";
     if (material.nodeMaterialIndex !== undefined)
         fail("Alpha-to-coverage is not supported for NodeMaterial.");
     if (!material.standardMaterial && !isPbrMaterialValue(material))

@@ -90,10 +90,9 @@ export function runNativeCapture(
     const outputDirectory = resolve(
         options.outputDirectory ?? defaultCaptureDirectory(scene.id),
     );
-    const executable = resolveNativeExecutable(
-        options.executable,
-        scene.buildDirectory,
-    );
+    const executable = resolveNativeExecutable(options.executable, scene, [
+        backend,
+    ]);
     if (!existsSync(executable)) {
         throw new Error(
             `Native executable not found: ${executable}. Run 'scene -- process ${scene.id}' first.`,

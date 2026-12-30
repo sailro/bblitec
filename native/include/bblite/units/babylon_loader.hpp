@@ -160,14 +160,12 @@ inline double babylon_json_length(const Json& object, const char* key) {
     return value.is_array() ? static_cast<double>(value.size()) : 0.0;
 }
 
-inline Vec3 babylon_vec3(const std::array<double, 3>& values) {
-    return Vec3{static_cast<float>(values[0]), static_cast<float>(values[1]),
-                static_cast<float>(values[2])};
+inline Vec3d babylon_vec3(const std::array<double, 3>& values) {
+    return Vec3d{values[0], values[1], values[2]};
 }
 
-inline Color3 babylon_color3(const std::array<double, 3>& values) {
-    return Color3{static_cast<float>(values[0]), static_cast<float>(values[1]),
-                  static_cast<float>(values[2])};
+inline Color3d babylon_color3(const std::array<double, 3>& values) {
+    return Color3d{values[0], values[1], values[2]};
 }
 
 inline std::vector<float> babylon_f32(const Json& values) {
@@ -182,11 +180,13 @@ inline std::vector<std::uint32_t> babylon_u32(const Json& values) {
     return result;
 }
 
-inline std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& positions,
-                                         const std::vector<float>& normals,
-                                         const std::vector<std::uint32_t>& indices,
-                                         const std::vector<float>& uvs,
-                                         const std::vector<float>& uvs2) {
+/** `compute_aabb` is the fold the pin makes of a mesh's `_cpuPositions` where it bounds them. */
+template <typename ComputeAabb>
+std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& positions,
+                                  const std::vector<float>& normals,
+                                  const std::vector<std::uint32_t>& indices,
+                                  const std::vector<float>& uvs, const std::vector<float>& uvs2,
+                                  const ComputeAabb& compute_aabb) {
     const auto vertex_count = positions.size() / 3;
     if (positions.size() % 3 != 0 || normals.size() != positions.size())
         throw std::runtime_error("A .babylon mesh requires matching position and normal triples.");
@@ -197,6 +197,15 @@ inline std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float
     const std::vector<float> absent;
     geometry.vertices = pal::pack_mesh_vertices(positions, normals, uvs, uvs2, absent, absent);
     geometry.indices = indices;
+    if (vertex_count > 0) {
+        const auto bounds = compute_aabb(positions);
+        const auto corner = [&](std::size_t end) {
+            return Vec3{static_cast<float>(bounds[end][0]), static_cast<float>(bounds[end][1]),
+                        static_cast<float>(bounds[end][2])};
+        };
+        geometry.bounds_min = corner(0);
+        geometry.bounds_max = corner(1);
+    }
     return store_geometry_record(engine, std::move(geometry));
 }
 

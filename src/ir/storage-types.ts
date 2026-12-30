@@ -28,6 +28,7 @@ import {
     localInitializer,
     unview,
     ITERATOR_FIELD,
+    isSymbolKey,
 } from "./model.js";
 import { primitiveType } from "./effects.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
@@ -321,8 +322,13 @@ export interface IteratorSite {
 }
 
 /** Whether an array is `new Array(length)`, made of holes. */
-export const madeOfHoles = (site: ArraySite): boolean =>
-    ts.isNewExpression(site.node) && site.node.arguments?.length === 1;
+export const madeOfHoles = ({ node }: ArraySite): boolean =>
+    (ts.isNewExpression(node) ||
+        // `Array(length)`, as `new Array(length)`.
+        (ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "Array")) &&
+    node.arguments?.length === 1;
 
 /** The `made.fill(value)` an array made at `node` is filled whole by as it is made, which gives it back. */
 const filledBy = (node: ts.Node): ts.CallExpression | undefined => {
@@ -337,9 +343,13 @@ const filledBy = (node: ts.Node): ts.CallExpression | undefined => {
         : undefined;
 };
 
+/** Whether an array of a length made at `node` is filled whole as it is made. */
+export const filledWhole = (node: ts.Node): boolean =>
+    filledBy(node) !== undefined;
+
 /** Whether an array made of holes keeps them: none one is filled by as it is made. */
 export const keepsHoles = (site: ArraySite): boolean =>
-    madeOfHoles(site) && !filledBy(site.node);
+    madeOfHoles(site) && !filledWhole(site.node);
 
 /** A container whose elements the analysis follows: an array, a map's values, a dictionary's, or a set's. */
 export type ElementSite = ArraySite | MapSite | DictionarySite | SetSite;
@@ -502,7 +512,7 @@ export function parsedNames(
             checker
                 .getPropertiesOfType(member)
                 .map((each) => each.name)
-                .filter((name) => !name.startsWith("__@")),
+                .filter((name) => !isSymbolKey(name)),
         ),
     );
 }
@@ -1420,7 +1430,7 @@ export function objectDemand(
             .filter((each) => !(each.flags & ts.SymbolFlags.Optional))
             .map((each) => each.name)
             // A brand no value has is one a cast gives any object.
-            .filter((name) => !name.startsWith("__@"));
+            .filter((name) => !isSymbolKey(name));
         if (!callable && required.length === 0) return undefined;
         demand.push({ callable, required });
     }
@@ -1455,12 +1465,12 @@ export function takesProperty(allocation: Allocation, name: string): boolean {
     const prototype = isFunction(allocation)
         ? Function.prototype
         : libraryPrototype(allocation);
-    return prototype !== undefined && !(name in prototype);
+    return prototype !== undefined && !hasLibraryProperty(prototype, name);
 }
 
-/** Whether `prototype` has the property the checker names `name` (`__@iterator@12` for a well-known symbol's). */
+/** Whether `prototype` has the property named `name`: the checker's `__@iterator@12`, or `ITERATOR_FIELD`, for a well-known symbol's. */
 export function hasLibraryProperty(prototype: object, name: string): boolean {
-    const symbol = /^__@(\w+)@/.exec(name)?.[1];
+    const symbol = /^(?:__)?@@?(\w+)/.exec(name)?.[1];
     if (symbol === undefined) return name in prototype;
     const key: unknown = Reflect.get(Symbol, symbol);
     return typeof key === "symbol" && key in prototype;

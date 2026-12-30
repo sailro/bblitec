@@ -213,15 +213,15 @@ inline std::optional<TextureSlotTransform> slot_transform_of(const TextureTransf
 
 /**
  * A PBR slot's texture: its image, or the 1x1 texel a solid or factor-baked
- * texture left in the slot's fallback. A white texel is also what an empty
- * slot holds, and both leave the factors as they are.
+ * texture left in the slot's fallback.
  */
 inline TextureData pbr_slot_texture(const TextureData& image,
-                                    const std::array<std::uint8_t, 4>& texel, bool srgb) {
-    if (image.has_image() || texel == std::array<std::uint8_t, 4>{255, 255, 255, 255})
+                                    const std::optional<std::array<std::uint8_t, 4>>& texel,
+                                    bool srgb) {
+    if (image.has_image() || !texel)
         return image;
     TextureData solid;
-    solid.bytes.assign(texel.begin(), texel.end());
+    solid.bytes.assign(texel->begin(), texel->end());
     solid.rgba_width = solid.rgba_height = 1;
     solid.srgb = srgb;
     return solid;

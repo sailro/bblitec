@@ -1060,7 +1060,8 @@ const lightSources: Readonly<Record<string, string>> = {
     specularColor: "light.specular_color",
     groundColor: "light.ground_color",
     intensity: "light.intensity",
-    range: "light.range",
+    // `Number.MAX_VALUE` stores as infinity.
+    range: "js::fround_f32(light.range)",
     exponent: "light.exponent",
     // The rectangle's local extent, scaled by its world axes in the writer.
     width: "light.width",

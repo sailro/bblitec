@@ -137,6 +137,24 @@ void create_transmission_color(GpuState& state) {
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER
+SDL_GPUGraphicsPipeline* blit_pipeline_for(GpuState& state, SDL_GPUTextureFormat format,
+                                           SDL_GPUSampleCount samples) {
+    const auto key = std::make_pair(format, samples);
+    auto found = state.blit_pipelines.find(key);
+    if (found == state.blit_pipelines.end()) {
+        const OwnedSdlShader vertex =
+            load_shader(state.device, "blit.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, "mainVertex");
+        const OwnedSdlShader fragment = load_shader(
+            state.device, "blit.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, "mainFragment");
+        found = state.blit_pipelines
+                    .emplace(key, create_sdl_fullscreen_pipeline(
+                                      state.device, vertex, fragment, {&format, 1},
+                                      "SDL_CreateGPUGraphicsPipeline blit", {.samples = samples}))
+                    .first;
+    }
+    return found->second.get();
+}
+
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
     const PinnedStage vertex =
         load_pinned_stage(device, "depth-copy.vert", SDL_GPU_SHADERSTAGE_VERTEX);
@@ -270,10 +288,11 @@ SDL_GPUTextureFormat depth_texture_format(const GpuState& state, const RenderTar
 void create_frame_graph_textures(GpuState& state, const Engine& engine,
                                  SDL_GPUTextureFormat surface_format, std::uint32_t width,
                                  std::uint32_t height) {
+    bool revived = false;
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-    require_executable_frame_tasks(engine);
+    revived = prepare_executed_frame_tasks(engine);
 #endif
-    if (frame_graph_textures_current(state, engine, width, height))
+    if (!revived && frame_graph_textures_current(state, engine, width, height))
         return;
     const auto target_plans =
         plan_render_targets(engine, width, height, surface_format,
@@ -284,7 +303,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
     const auto canvas_resolves = canvas_resolve_targets(engine);
     for (std::size_t index = 0; index < target_plans.size(); ++index) {
         const RenderTargetRecord record = engine.render_targets[index];
-        if (record.retired)
+        if (!render_target_allocated(record))
             continue;
         const auto& planned = target_plans[index];
         auto& current = state.render_targets[index];
@@ -779,7 +798,7 @@ void prepare_task_transmission_pipeline_jobs(GpuState& state, const Engine& engi
             continue;
         if (task.render.target.value >= engine.render_targets.size() ||
             task.render.target.value >= state.render_targets.size() ||
-            engine.render_targets[task.render.target.value].retired)
+            !render_target_allocated(engine.render_targets[task.render.target.value]))
             continue;
         const pal::TargetUser user = pal::task_target_user(task);
         const bool multisampled =
@@ -827,7 +846,7 @@ void prewarm_task_transmissions(GpuState& state, const Engine& engine) {
             continue;
         if (task.render.target.value >= engine.render_targets.size() ||
             task.render.target.value >= state.render_targets.size() ||
-            engine.render_targets[task.render.target.value].retired)
+            !render_target_allocated(engine.render_targets[task.render.target.value]))
             continue;
         // What `prepare_task_transmission` refuses, and a depth another owner or a
         // geometry task supplies at the grab, stay the first frame's.

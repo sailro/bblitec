@@ -52,9 +52,25 @@ export function cameraScalarWrite(
     return `${bbl}write_camera_scalar(${record}, &${bbl}CameraRecord::${field}, ${value})`;
 }
 
-/** A store of a camera's whole target, a `Vec3d`. */
-export function cameraTargetWrite(record: string, value: string): string {
-    return `${record}.target = ${value};`;
+/** A store of a camera's whole target, the `bbl::ir::Value` it then holds. */
+export function cameraTargetWrite(
+    engine: string,
+    camera: string,
+    value: string,
+): string {
+    return `bbl::ir::store_camera_target(${engine}, ${camera}, ${value});`;
+}
+
+/** A component of a camera's vector, its target the one in force. */
+export function cameraVectorComponentRead(
+    record: string,
+    vector: string,
+    axis: string,
+    qualified = false,
+): string {
+    return vector === "target"
+        ? `${qualified ? "bbl::" : ""}camera_target(${record}).${axis}`
+        : `${record}.${vector}.${axis}`;
 }
 
 /** The record field of a camera's vector (`position`, `target`, `upVector`); undefined for another name. */
@@ -77,5 +93,20 @@ export function cameraVectorComponentWrite(
     qualified = false,
 ): string {
     const bbl = qualified ? "bbl::" : "";
+    if (vector === "target")
+        return `${bbl}write_camera_target_component(${record}, &${bbl}Vec3d::${axis}, ${value})`;
     return `${bbl}write_camera_vector_component(${record}, &${bbl}CameraRecord::${vector}, &${bbl}Vec3d::${axis}, ${value})`;
+}
+
+/** `camera.<vector>.set(...)`: `value`, a `Vec3d`, written with one dirty mark. */
+export function cameraVectorSet(
+    record: string,
+    vector: string,
+    value: string,
+    qualified = false,
+): string {
+    const bbl = qualified ? "bbl::" : "";
+    return vector === "target"
+        ? `${bbl}set_camera_target(${record}, ${value})`
+        : `${bbl}set_camera_vector(${record}, &${bbl}CameraRecord::${vector}, ${value})`;
 }

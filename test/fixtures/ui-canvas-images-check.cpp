@@ -317,9 +317,13 @@ int main() try {
                 ui_remove(engine, translucent);
             }
 
-            // clearRect cannot cut an image draw; a full clear drops everything.
-            check(throws([&] { ui_canvas_clear_rect(engine, canvas, 1, 1, 1, 1); }, ""),
-                  "a clear cutting an image refuses");
+            // clearRect cuts what it covers of an image; a full clear drops everything.
+            const auto whole = ui_canvas_get_image_data(engine, canvas, 0, 0, 8, 8);
+            ui_canvas_clear_rect(engine, canvas, 1, 1, 1, 1);
+            const auto cut = ui_canvas_get_image_data(engine, canvas, 0, 0, 8, 8);
+            for (std::size_t at = 0; at < 8 * 8 * 4; ++at)
+                check(cut.data[at] == (at / 4 == 9 ? 0 : whole.data[at]),
+                      "a clear cuts one pixel of an image");
             ui_canvas_clear_rect(engine, canvas, 0, 0, 8, 8);
             check(ui_element(engine, canvas).canvas->draws.empty(), "a full clear");
             ui_canvas_set_fill_style(engine, canvas, "#ff0000");

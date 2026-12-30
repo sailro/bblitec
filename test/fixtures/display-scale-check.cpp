@@ -6,11 +6,6 @@ static float doubled_display_scale(SDL_Window*) { return 2.f; }
 #include "window-host-fixture.hpp"
 
 namespace {
-void click(float x, float y) {
-    window_host::move(x, y);
-    window_host::button(true, x, y);
-    window_host::button(false, x, y);
-}
 void wheel(float x, float y) {
     SDL_Event event{};
     event.type = SDL_EVENT_MOUSE_WHEEL;

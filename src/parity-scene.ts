@@ -731,10 +731,7 @@ export function runMemoryReport(
     let failures = 0;
     let unmeasured = 0;
     for (const scene of selected) {
-        const executable = resolveNativeExecutable(
-            undefined,
-            scene.buildDirectory,
-        );
+        const executable = resolveNativeExecutable(undefined, scene, backends);
         const generatedDirectory = resolve(scene.output);
         verifyDeployedPayload(executable, generatedDirectory);
         const defaultTape =
@@ -925,6 +922,8 @@ export function parityOutputDirectory(
 /** One backend's run of the parity gate. */
 interface SceneParityRun {
     backend: NativeBackend;
+    /** The build the whole command measures (`resolveNativeExecutable`). */
+    executable: string;
     seekSeconds?: number;
     without?: SuppressibleElement;
     actual?: string;
@@ -1051,7 +1050,7 @@ async function runSceneParity(
         },
     );
     if (run.actual === undefined) {
-        runMeasured(resolveNativeExecutable(undefined, scene.buildDirectory), {
+        runMeasured(run.executable, {
             generatedDirectory: resolve(scene.output),
             environment: {
                 ...config.nativeEnvironment,
@@ -1274,7 +1273,7 @@ async function runSceneParity(
             ),
         );
         const canvasActual = parityNativeImagePath(canvasDirectory, token);
-        runMeasured(resolveNativeExecutable(undefined, scene.buildDirectory), {
+        runMeasured(run.executable, {
             generatedDirectory: resolve(scene.output),
             environment: {
                 ...config.nativeEnvironment,
@@ -1519,17 +1518,19 @@ export interface DifferentialReportSummary {
 export async function runParityBackends(
     scene: SceneDefinition,
     backends: readonly NativeBackend[],
-    options: Omit<SceneParityRun, "backend">,
+    options: Omit<SceneParityRun, "backend" | "executable">,
 ): Promise<void> {
     const config = scene.parity;
     if (!config) {
         throw new Error(`Scene '${scene.id}' has no parity definition.`);
     }
     const pose = resolvePose(scene, options.seekSeconds);
+    const executable = resolveNativeExecutable(undefined, scene, backends);
     for (const [index, backend] of backends.entries()) {
         await runSceneParity(scene, {
             ...options,
             backend,
+            executable,
             // A seeked pose is measured against its own browser capture,
             // taken once per invocation at that pose.
             recaptureReference:
@@ -1746,7 +1747,7 @@ export function runStabilityReport(
     const modeSuffix =
         (stabilityArguments.singleSample ? "-single-sample" : "") +
         (!goldenComparable ? `-seek${seek}` : "");
-    const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
+    const executable = resolveNativeExecutable(undefined, scene, [backend]);
     const comparisons: StabilityRunComparison[] = [];
     const images: string[] = [];
     const summarize = (result: {

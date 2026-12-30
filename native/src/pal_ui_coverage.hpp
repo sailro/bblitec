@@ -13,33 +13,41 @@
 
 namespace bbl::pal {
 
+/** Premultiplied RGBA pixels, each `color` scaled by what `coverage(x, y)` gives of its pixel. */
+template <typename Coverage>
+std::vector<Rml::byte> ui_covered_pixels(int width, int height, Rml::ColourbPremultiplied color,
+                                         Coverage coverage) {
+    std::vector<Rml::byte> bytes(static_cast<std::size_t>(width) * height * 4);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            const float covered = coverage(x, y);
+            const auto pixel = static_cast<std::size_t>(y * width + x) * 4;
+            for (int channel = 0; channel < 4; ++channel)
+                bytes[pixel + channel] =
+                    static_cast<Rml::byte>(std::lround(color[channel] * covered));
+        }
+    return bytes;
+}
+
 /**
- * Premultiplied RGBA pixels of a shape, each pixel `color` scaled by the
- * fraction of an 8x8 sample grid `inside(x, y)` accepts. Sample positions are
- * in CSS pixels from the texture origin, so one shape serves every density.
+ * `ui_covered_pixels` of a shape: the fraction of an 8x8 sample grid
+ * `inside(x, y)` accepts. Sample positions are in CSS pixels from the texture
+ * origin, so one shape serves every density.
  */
 template <typename Inside>
 std::vector<Rml::byte> ui_coverage_pixels(int width, int height, float density,
                                           Rml::ColourbPremultiplied color, Inside inside) {
     constexpr int samples = 8;
-    std::vector<Rml::byte> bytes(static_cast<std::size_t>(width) * height * 4);
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x) {
-            int hits = 0;
-            for (int sy = 0; sy < samples; ++sy)
-                for (int sx = 0; sx < samples; ++sx)
-                    hits += inside((x + (sx + .5f) / samples) / density,
-                                   (y + (sy + .5f) / samples) / density)
-                                ? 1
-                                : 0;
-            const float coverage = static_cast<float>(hits) / (samples * samples);
-            const auto pixel = static_cast<std::size_t>(y * width + x) * 4;
-            bytes[pixel] = static_cast<Rml::byte>(std::lround(color.red * coverage));
-            bytes[pixel + 1] = static_cast<Rml::byte>(std::lround(color.green * coverage));
-            bytes[pixel + 2] = static_cast<Rml::byte>(std::lround(color.blue * coverage));
-            bytes[pixel + 3] = static_cast<Rml::byte>(std::lround(color.alpha * coverage));
-        }
-    return bytes;
+    return ui_covered_pixels(width, height, color, [&](int x, int y) {
+        int hits = 0;
+        for (int sy = 0; sy < samples; ++sy)
+            for (int sx = 0; sx < samples; ++sx)
+                hits += inside((x + (sx + .5f) / samples) / density,
+                               (y + (sy + .5f) / samples) / density)
+                            ? 1
+                            : 0;
+        return static_cast<float>(hits) / (samples * samples);
+    });
 }
 
 /**

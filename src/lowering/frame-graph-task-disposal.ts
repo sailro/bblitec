@@ -239,9 +239,13 @@ const OWNED_TARGETS: readonly {
  * `Task.dispose()` as the frame graph calls it, for a task of any kind: the
  * targets its factory made are released, so none outlives the target it is
  * sized from. The other kinds make no target of their own: what a backend
- * built for one is the backend's to release.
+ * built for one is the backend's to release. `effect` and `render`: the
+ * program holds such tasks, whose own disposal is defined.
  */
-export function assertFrameTaskDisposal(context: LoweringContext): void {
+export function lowerFrameTaskDisposal(
+    context: LoweringContext,
+    { effect, render }: { readonly effect: boolean; readonly render: boolean },
+): string {
     for (const { module, factory, releases, shared } of OWNED_TARGETS) {
         const dispose = context.propertyFunction(module, factory, "dispose", {
             unique: true,
@@ -256,4 +260,13 @@ export function assertFrameTaskDisposal(context: LoweringContext): void {
                 "Frame task target disposal",
             );
     }
+    return `// ${context.provenance("src/frame-graph/frame-graph.ts", "createFrameGraph dispose", OWNED_TARGETS.map(({ module, factory }) => `${module}#${factory}`).join(", "))}
+void dispose_frame_task(Engine& engine, TaskHandle handle) {
+    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
+${effect ? "    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);\n" : ""}\
+${render ? "    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);\n" : ""}\
+    dispose_frame_task_targets(engine, task);
+}
+
+`;
 }
