@@ -228,7 +228,7 @@ import type {
     IrPlace,
 } from "./model.js";
 import { IrRefusal, refuse } from "./refusal.js";
-import { libraryArguments } from "./defined-properties.js";
+import { libraryArguments } from "./literals.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,

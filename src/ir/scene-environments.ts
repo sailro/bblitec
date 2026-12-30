@@ -38,7 +38,7 @@ import {
     type Reached,
     type ReachState,
 } from "./engine-reach-state.js";
-import { definedProperties, libraryArguments } from "./defined-properties.js";
+import { definedProperties, libraryArguments } from "./literals.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import { isSceneNodeHandle } from "./engine-dispatch.js";
 import {

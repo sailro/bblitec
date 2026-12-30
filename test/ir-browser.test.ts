@@ -1308,56 +1308,76 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, /,
     );
     assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
-    // One another type of the same object may replace is any function: its
-    // listener reads the whole event.
-    const replaced = (install: string): string =>
-        compileIrSource(
-            engineProgram(`    interface Slot { onKey: (e: KeyboardEvent) => void; }
-    class Keys {
-        onKey: (e: KeyboardEvent) => void;
-        constructor(after: (slot: Slot) => void) {
-            this.onKey = (e) => { console.log("first", e.key); };
-            after(this);
-            window.addEventListener("keydown", this.onKey);
-        }
-    }
-    class Other {
-        onKey: (e: KeyboardEvent) => void;
-        constructor() { this.onKey = (e) => { console.log("other", e.code); }; }
-    }
-    void new Other();
-    new Keys((slot) => { ${install} });`),
-            { fileName: "dom-field-listener-replaced.ts" },
-        ).cpp;
-    const reads = (cpp: string): string | undefined =>
-        /event_reading_listener<bbl::PlatformKeyboardEvent>\([^\n]*?Shape::literal\(\{([^}]*)\}/.exec(
-            cpp,
-        )?.[1];
-    assert.equal(reads(replaced("void slot;")), '"key"');
+    // One another store of the field's name may replace is any function,
+    // whatever type the store names its object by: its listener reads the
+    // whole event.
     const second =
         '(e) => { e.preventDefault(); console.log("second", e.code); }';
-    for (const install of [
-        `slot.onKey = ${second};`,
-        `Object.assign(slot, { onKey: ${second} });`,
-        `(slot as unknown as Record<string, unknown>)[["onKey"][0]!] = ${second};`,
-    ]) {
-        const whole = reads(replaced(install));
+    const reads = (after: string, declared = ""): string | undefined =>
+        /event_reading_listener<bbl::PlatformKeyboardEvent>\([^\n]*?Shape::literal\(\{([^}]*)\}/.exec(
+            compileIrSource(
+                engineProgram(`    interface Slot { onKey: (e: KeyboardEvent) => void; }
+    class Keys {
+        onKey: (e: KeyboardEvent) => void = (e) => { console.log("first", e.key); };
+        listen(): void { window.addEventListener("keydown", this.onKey); }
+    }
+    ${declared}
+    const install = (keys: Keys): void => { ${after} };
+    const keys = new Keys();
+    install(keys);
+    keys.listen();`),
+                { fileName: "dom-field-listener-replaced.ts" },
+            ).cpp,
+        )?.[1];
+    assert.equal(reads("void keys;"), '"key"');
+    // Each function the program stores is known: the event has what any reads.
+    assert.equal(
+        reads(`keys.onKey = ${second};`),
+        '"key", "code", "preventDefault"',
+    );
+    const twin = (type: string): string =>
+        `class Twin { onKey: ${type}; more = 1; } void new Twin();`;
+    const listener =
+        '(e: KeyboardEvent) => void = (e) => { console.log("twin", e.key); }';
+    for (const [after, declared] of [
+        [`const slot: Slot = keys; slot.onKey = ${second};`],
+        [`Object.assign(keys, { onKey: ${second} });`],
+        [
+            `(keys as unknown as Record<string, unknown>)[["onKey"][0]!] = ${second};`,
+        ],
+        [`Object.defineProperty(keys, "onKey", { value: ${second} });`],
+        [`Object.defineProperties(keys, { onKey: { value: ${second} } });`],
+        [`Object.defineProperty(keys, "onKey", { get: () => ${second} });`],
+        // Another class: of the same members, wider, or by a cast.
+        [
+            `const same: Same = keys; same.onKey = ${second};`,
+            `class Same { onKey: ${listener}; listen(): void {} } void new Same();`,
+        ],
+        [
+            `const wide: Wide = keys; wide.onKey = ${second};`,
+            "class Wide { onKey: ((e: KeyboardEvent) => void) | null = null; } void new Wide();",
+        ],
+        [
+            `const cast = keys as unknown as Twin; cast.onKey = ${second};`,
+            twin(listener),
+        ],
+        // An object that is no instance runs the method.
+        [
+            `const other = { onKey: ${second}, listen: keys.listen }; other.listen();`,
+        ],
+        [
+            `const other = { onKey: ${second}, listen(): void {} }; keys.listen.call(other);`,
+        ],
+    ] as const) {
+        const whole = reads(
+            after.replaceAll("(e) =>", "(e: KeyboardEvent) =>"),
+            declared,
+        );
         assert.ok(
             whole?.includes('"code"') && whole.includes('"preventDefault"'),
-            `${install}: ${whole}`,
+            `${after}: ${whole}`,
         );
     }
-    // A class's type may hold a literal, or a copy of another class's object.
-    const { cpp: copied } = compileIrSource(
-        engineProgram(`    class Keys { onKey: (e: KeyboardEvent) => void = (e) => { console.log("first", e.key); }; }
-    class Other { onKey: (e: KeyboardEvent) => void = (e) => { console.log("other", e.code); }; }
-    const listen = (keys: Keys): void => { window.addEventListener("keydown", keys.onKey); };
-    listen(new Keys());
-    listen({ ...new Other() });
-    listen({ onKey: ${second} });`),
-        { fileName: "dom-field-listener-copied.ts" },
-    );
-    assert.match(reads(copied) ?? "", /"code".*"preventDefault"/);
     // A page lifecycle listener on the window: the pointer family's Window
     // path.
     const unload = compileIrSource(

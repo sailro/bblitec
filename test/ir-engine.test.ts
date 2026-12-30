@@ -3952,8 +3952,8 @@ test("a slot of an engine object is tested where its type, narrowed by a store, 
         [removed, "scene.camera === null", "camera"],
         [removed, "scene.camera !== null", "camera"],
         [removed, "scene.camera == null", "camera"],
-        [removed, "scene.camera?.alpha", "t\\d+"],
-        [removed, "(scene.camera ?? camera).alpha", "t\\d+"],
+        [removed, "scene.camera?.alpha", "camera"],
+        [removed, "(scene.camera ?? camera).alpha", "camera"],
         [`${removed} const gone = scene.camera;`, "gone === null", "gone"],
         [
             "addToScene(scene, light); light.shadowGenerator = createPcfDirectionalShadowGenerator(engine, light);",
@@ -21640,6 +21640,9 @@ test("pickAsync refuses indirect writes to a saved discard rule", () => {
         'const entries = [a]; entries[0].key = "new";',
         'for (const item of [a,b]) item.key = "new";',
         'Object.assign(a, {key:"new"});',
+        'Object.defineProperty(a, "key", {value:"new"});',
+        'Object.defineProperties(a, {key:{value:"new"}});',
+        'const names = ["key"]; Object.defineProperty(a, names[0]!, {value:"new"});',
         'const v=Object.assign({}, {rule:a}); v.rule.key = "new";',
         'const list = [b]; list.push(a); list[1].key = "new";',
         'const holder={rule:b}; holder.rule=a; holder.rule.key = "new";',
@@ -22711,6 +22714,43 @@ void main();
             published,
         ),
     );
+});
+
+test("records each material a record's field may hold for the mesh reading it, however the program writes the field", () => {
+    const meshes = (written: string): string => {
+        const { manifest } = compileIrSource(
+            `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+interface Held { material: NonNullable<Mesh["material"]> }
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const standard = createStandardMaterial();
+const pbr = createPbrMaterial({});
+const sphere = createSphere(engine, { diameter: 1 });
+const held: Held = { material: standard };
+${written}
+sphere.material = held.material;
+addToScene(scene, sphere);
+await registerScene(scene);
+await startEngine(engine);
+`,
+            { fileName: "record-material-written.ts" },
+        );
+        assert.equal(manifest.sceneMeshes[0]?.standardMaterial, true);
+        return manifest.scenePbrMaterials
+            .map((material) => material.sceneMeshIndices?.join())
+            .join(";");
+    };
+    assert.equal(meshes("sphere.name = 'ball';"), "");
+    for (const written of [
+        "held.material = pbr;",
+        "const other = held; other.material = pbr;",
+        "const give = (to: Held): void => { to.material = pbr; }; give(held);",
+        "Object.assign(held, { material: pbr });",
+        'Object.defineProperty(held, "material", { value: pbr });',
+    ])
+        assert.equal(meshes(written), "0", written);
 });
 
 test("records a mesh's material given by Object.assign as its store does", () => {

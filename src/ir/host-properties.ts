@@ -5,7 +5,7 @@
  */
 import type ts from "typescript";
 import { isHostProperty, isTopLevelWindow } from "../compiler/symbols.js";
-import { definedProperties, libraryArguments } from "./defined-properties.js";
+import { definedProperties, libraryArguments } from "./literals.js";
 import { generationValue, unview } from "./engine.js";
 import {
     localInitializer,

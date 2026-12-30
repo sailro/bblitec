@@ -46,7 +46,7 @@ import {
 } from "./intrinsics.js";
 import {
     onlyTestsParameter,
-    eventParameterUse,
+    eventUseOfAny,
     type EventParameterUse,
 } from "./event-records.js";
 import type { IrLocal, IrArgument, IrExpression, IrFunction } from "./model.js";
@@ -1477,11 +1477,9 @@ export function spelledIntrinsic(
         let resolvedEventUse: EventParameterUse | undefined | null = null;
         const getEventUse = (): EventParameterUse | undefined => {
             if (resolvedEventUse === null) {
-                const called = getCalled();
+                const choices = getChoices();
                 resolvedEventUse =
-                    called?.parameters.length === 1
-                        ? eventParameterUse(called, this.program)
-                        : undefined;
+                    choices && eventUseOfAny(choices, this.program);
             }
             return resolvedEventUse;
         };
