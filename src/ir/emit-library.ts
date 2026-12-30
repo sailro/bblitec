@@ -3,7 +3,7 @@
  * constructions of its containers.
  */
 import ts from "typescript";
-import { presentMembers } from "../compiler/type-facts.js";
+import { absentOf, presentMembers } from "../compiler/type-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import { isTopLevelWindow, libraryName } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
@@ -48,7 +48,7 @@ import {
     eventParameterUse,
     type EventParameterUse,
 } from "./event-records.js";
-import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import type { IrLocal, IrArgument, IrExpression, IrFunction } from "./model.js";
 import { refuse } from "./refusal.js";
 import {
     callbackFunctions,
@@ -376,6 +376,22 @@ export function absentIsNull(this: ProgramEmitter, kind: Held): boolean {
     return (
         (id !== undefined && this.nativeStruct(id).absent === "null") ||
         optionalOf(kind)?.absent === "null"
+    );
+}
+
+/**
+ * Whether `local` refuses a hole of an array's elements held as `element`:
+ * they are null where they are none. An object `local`'s type does not admit
+ * null is given the reference to none, which its use refuses.
+ */
+export function refusesHole(
+    this: ProgramEmitter,
+    local: IrLocal,
+    element: Held,
+): boolean {
+    return (
+        this.absentIsNull(element) &&
+        (structOf(element) === undefined || absentOf(local.type) !== "none")
     );
 }
 

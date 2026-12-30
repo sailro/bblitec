@@ -1611,7 +1611,7 @@ export function forOfStatement(
                           (elements === "number"
                               ? this.storage.lenientLocal(local)
                               : structOf(elements) !== undefined &&
-                                !this.absentIsNull(elements))
+                                !this.refusesHole(local, elements))
                               ? `${values}[${index}]`
                               : `bbl::js::array_item${this.absentIsNull(elements) ? "<true>" : ""}(${values}, ${index})`
                       })`,

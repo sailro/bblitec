@@ -6669,6 +6669,55 @@ test(
     },
 );
 
+for (const [kind, more] of [
+    ["held by no place as absent", ""],
+    [
+        "held by another place as null",
+        `
+let chosen: E | null = null;
+const choose = (i: number): void => { chosen = i < 0 ? null : list[0]!; };
+choose(0); choose(-1); console.log(chosen === null);`,
+    ],
+] as const)
+    test(`a hole of an array of objects ${kind} is handed on as Node hands it`, async (t) => {
+        const source = `
+interface E { id: number; x: number }
+const list: E[] = [];
+const set = (index: number): void => { list[index] = { id: index, x: 1 }; };
+for (let i = 0; i < 3; i++) set(i * 2);
+const out: E[] = []; let c = 0;
+const take = (e: E): void => { c++; out.push(e); };
+const run = (name: string, f: () => void): void => { c = 0; out.length = 0; let s = "ok"; try { f(); } catch (error) { s = "threw " + (error as Error).name; } console.log(name, c, out.length, s); };
+run("for of param", () => { for (const e of list) take(e); });
+run("for of push", () => { for (const e of list) out.push(e); });
+run("for of let", () => { let last = list[0]!; for (const e of list) { last = e; c++; } out.push(last); });
+run("for of record", () => { const rows: { e: E }[] = []; for (const e of list) rows.push({ e }); c = rows.length; });
+run("for of set", () => { const rows = new Set<E>(); for (const e of list) rows.add(e); c = rows.size; });
+run("for of closure", () => { const fs: (() => E)[] = []; for (const e of list) fs.push(() => e); for (const f of fs) { f(); c++; } });
+run("for of return", () => { const last = (): E => { for (const e of list) if (c++ === 1) return e; return list[0]!; }; out.push(last()); });
+run("index param", () => { take(list[1]!); });
+run("index const", () => { const e = list[1]!; take(e); });
+run("index push", () => { out.push(list[1]!); });
+run("index return", () => { const at = (i: number): E => list[i]!; out.push(at(1)); });
+run("spread", () => { out.push(...list); });
+run("copy", () => { for (const e of [...list]) take(e); });
+run("entries", () => { for (const [i, e] of list.entries()) { c += i; out.push(e); } });
+run("from", () => { Array.from(list).forEach((e) => take(e)); });
+run("destructure", () => { const [, b] = list as [E, E]; take(b); });
+run("at", () => { take(list.at(1)!); });
+run("deref", () => { for (const e of list) c += e.x; });
+run("asked", () => { let last = list[0]!; for (const e of list) { last = e; if (e === undefined) c++; out.push(e); } });${more}`;
+        const { cpp } = compileIrSource(source, {
+            fileName: "handed-holes.ts",
+        });
+        return expectNodeOutput(
+            t,
+            more ? "handed-holes-null" : "handed-holes",
+            cpp,
+            source,
+        );
+    });
+
 test("an array proved to have no hole is read, looped over and given to callbacks with no test of one", () => {
     const uses = `let sum = 0; let text = "";
 for (const x of xs) sum = Math.max(sum, x);

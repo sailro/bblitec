@@ -2939,17 +2939,27 @@ template <typename T> [[noreturn]] BBLITE_NOINLINE void throw_absent(const char*
 } // namespace detail
 
 /**
- * A value narrowing proved present: its value, which a native container's
- * operation may change in place; refused where it is absent (`throw_absent`).
+ * A value its program says is present: its value, which a native container's
+ * operation may change in place. An absent object is the reference to none,
+ * which its use refuses; another is refused here (`throw_absent`).
  */
 template <typename Optional>
 [[nodiscard]] decltype(auto) present_optional(Optional&& value, const char* site) {
-    if (!value) [[unlikely]]
-        detail::throw_absent<typename std::remove_cvref_t<Optional>::value_type>(site);
+    using T = typename std::remove_cvref_t<Optional>::value_type;
+    if (!value) [[unlikely]] {
+        if constexpr (js::is_ref_v<T>) {
+            if constexpr (std::is_lvalue_reference_v<Optional>) {
+                static T none;
+                return static_cast<decltype(*value)>(none);
+            } else
+                return T();
+        } else
+            detail::throw_absent<T>(site);
+    }
     if constexpr (std::is_lvalue_reference_v<Optional>)
-        return *value;
+        return static_cast<decltype(*value)>(*value);
     else
-        return typename std::remove_cvref_t<Optional>::value_type(std::move(*value));
+        return T(std::move(*value));
 }
 
 /** `value` absent as the outer optional is, else what the inner one holds, in place; refused where that is absent. */
@@ -5779,10 +5789,19 @@ template <typename T>
     return value;
 }
 
-/** A native array's `values[index]` its program says is present: none (`native_element_optional`) is refused (`throw_absent`). */
+/** Whether `values[index]` gives a value its program says is present: an object's hole gives a reference to none, which its use refuses. */
+template <typename T>
+[[nodiscard]] bool native_element_given(const js::Array<T>& values, double index) {
+    if constexpr (js::is_ref_v<T>)
+        return js::array_has_index(values, index);
+    else
+        return js::array_holds(values, index);
+}
+
+/** A native array's `values[index]` its program says is present: none (`native_element_given`) is refused (`throw_absent`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] T native_element_present(const js::Array<T>& values, double index, const char* site) {
-    if (!js::array_holds(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     if constexpr (NullIsHole)
         if (!values[js::accepted_index(index)]) [[unlikely]]
@@ -5794,7 +5813,7 @@ template <bool NullIsHole = false, typename T>
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] const js::Ref<T>& native_element_present_in(const js::Array<js::Ref<T>>& values,
                                                           double index, const char* site) {
-    if (!js::array_holds(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     const js::Ref<T>& entry = values[js::accepted_index(index)];
     if constexpr (NullIsHole)

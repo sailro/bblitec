@@ -161,7 +161,7 @@ export function slotElement(
     if (heldEquals(kind, element))
         return element === "number" && this.storage.lenientLocal(local)
             ? "element.number()"
-            : this.absentIsNull(element)
+            : this.refusesHole(local, element)
               ? "element.present()"
               : undefined;
     const absent = (variantOf(kind) ?? optionalOf(kind))?.absent;
