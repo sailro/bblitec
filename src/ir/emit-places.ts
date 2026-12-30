@@ -982,7 +982,8 @@ export function nativeElement(
         held: elements,
         ...numbers,
         // Null, one its elements hold, is no hole's.
-        ...(this.absentIsNull(elements) || variantOf(elements)?.absent === "null"
+        ...(this.absentIsNull(elements) ||
+        variantOf(elements)?.absent === "null"
             ? { exact }
             : {}),
     };
@@ -2019,25 +2020,24 @@ export function assignmentStatement(
     const inPlace = this.assignedInPlace(expression, place, right);
     if (inPlace) return [`${inPlace};`];
     if (place.update && right.held === "number" && !right.effects) {
-        const stored = place.update(
-            (old) =>
-                this.convertSpelled(
-                    this.binary(
-                        operator,
-                        {
-                            cpp: old,
-                            held: "number",
-                            node,
-                            effects: false,
-                            constant: true,
-                        },
-                        right,
+        const stored = place.update((old) =>
+            this.convertSpelled(
+                this.binary(
+                    operator,
+                    {
+                        cpp: old,
+                        held: "number",
                         node,
-                        undefined,
-                    ),
-                    "number",
+                        effects: false,
+                        constant: true,
+                    },
+                    right,
                     node,
+                    undefined,
                 ),
+                "number",
+                node,
+            ),
         );
         return [`{ ${[...place.prelude, stored].join(" ")} }`];
     }
