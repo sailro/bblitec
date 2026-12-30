@@ -1617,8 +1617,10 @@ public:
     void reverse() {
         if constexpr (slotted)
             values_->reverse();
-        else
-            std::ranges::reverse(changed());
+        else {
+            std::ranges::reverse(current());
+            stored(0, size());
+        }
     }
     [[nodiscard]] iterator begin() { return filled().begin(); }
     [[nodiscard]] iterator end() { return counted().end(); }
@@ -1676,6 +1678,13 @@ public:
     [[nodiscard]] bool operator==(const Array& other) const { return values_ == other.values_; }
     [[nodiscard]] const void* identity() const { return values_.get(); }
     void gc_trace(const TraceVisitor& visitor) const { visitor(values_); }
+    /** Hands the elements an edit in place left in `[first, last)` to the array this one reads them from (`ArrayMirror`), if any. */
+    void stored(std::size_t first, std::size_t last) const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                for (std::size_t index = first; index < last; ++index)
+                    values_->mirror->write(index, (*values_)[index]);
+    }
     /** Refuses an array that reads its elements from another one (`ArrayMirror`): a store through a reference is lost. */
     void require_owned() const { static_cast<void>(changed()); }
 
@@ -6647,11 +6656,11 @@ inline Values& array_fill_range(Values& values, const T& value, double start, do
         for (std::size_t index = from; index < to; ++index)
             values.store(index, value);
     } else if constexpr (requires { values.has_empty_slots(); }) {
-        values.require_owned();
         const auto first = values.elements().begin();
         std::fill(first + static_cast<std::ptrdiff_t>(from),
                   first + static_cast<std::ptrdiff_t>(to), value);
         values.set_slots(from, to, Slot::element);
+        values.stored(from, to);
     } else
         std::fill(values.begin() + static_cast<std::ptrdiff_t>(from),
                   values.begin() + static_cast<std::ptrdiff_t>(to), value);
@@ -6685,8 +6694,13 @@ inline Values& array_copy_within(Values& values, double target, double start, do
             const auto copied =
                 array_slice(values, static_cast<double>(from), static_cast<double>(from + count));
             for (std::size_t index = 0; index < count; ++index) {
+                const Slot slot = copied.slot(index);
+                if (slot == Slot::hole) {
+                    array_empty_slot(values, to + index);
+                    continue;
+                }
                 values[to + index] = copied[index];
-                values.set_slots(to + index, to + index + 1, copied.slot(index));
+                values.set_slots(to + index, to + index + 1, slot);
             }
             return values;
         }
@@ -6702,12 +6716,13 @@ inline Values& array_copy_within(Values& values, double target, double start, do
     } else {
         const auto begin = values.begin();
         const auto offset = [](std::size_t index) { return static_cast<std::ptrdiff_t>(index); };
-        if (to < from) {
+        if (to < from)
             std::copy(begin + offset(from), begin + offset(from + count), begin + offset(to));
-            return values;
-        }
-        std::copy_backward(begin + offset(from), begin + offset(from + count),
-                           begin + offset(to + count));
+        else
+            std::copy_backward(begin + offset(from), begin + offset(from + count),
+                               begin + offset(to + count));
+        if constexpr (requires { values.stored(to, to + count); })
+            values.stored(to, to + count);
     }
     return values;
 }

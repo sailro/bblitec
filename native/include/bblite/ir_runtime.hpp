@@ -11046,7 +11046,7 @@ inline Value array_reverse(const Value array) {
     detail::edit_array(array, [](Array<Value>& values) {
         if (values.size() > 1 && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot reverse a frozen array");
-        std::reverse(values.begin(), values.end());
+        values.reverse();
     });
     return array;
 }
@@ -11058,8 +11058,7 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
         const auto [first, last] = js::relative_slice_bounds(values.size(), start, end);
         if (first < last && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot fill a frozen array");
-        for (std::size_t index = first; index < last; ++index)
-            values[index] = value;
+        js::array_fill_range(values, value, start, end);
     });
     return array;
 }
