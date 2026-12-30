@@ -1672,11 +1672,13 @@ export class ReachState {
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
     /**
-     * The program calls returning what only generation holds
-     * (`heldByGeneration`), and the values their functions return: the run
-     * takes nothing from them, and what else the functions do stays its own.
+     * The calls returning what only generation holds (`heldByGeneration`),
+     * a program function's or an engine operation's: the run takes nothing
+     * from them, and what else a program function does stays its own.
      */
     readonly generationResults: Set<IrExpression>;
+    /** The program calls returning an object or a list with one (`holdsGeneration`). */
+    readonly generationHolders: Set<IrExpression>;
     /** Whether run order passed a `Math.random` override nothing restored yet. */
     randomOverridden: boolean;
     /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
@@ -1957,6 +1959,10 @@ export class ReachState {
     handledTries: number;
     /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
     readonly reachSettledTests: Map<IrStatement, boolean>;
+    /** The branches the paths the reach walks take at each `if` they settle; both where it is walked out of run order. */
+    readonly testOutcomes: Map<IrStatement, Set<boolean>>;
+    /** The `return`s of the function run order is in that only the run knows it reaches, and what they return. */
+    openReturns: { at: IrStatement; returned: Reached | undefined }[];
     /** Each set's registration calls the reach recorded (`recordParticleRegistration`). */
     readonly particleRegistrations: Map<number, IrExpression[]>;
     readonly followed: Set<IrFunction>;
@@ -2144,6 +2150,7 @@ export class ReachState {
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
         this.generationResults = new Set<IrExpression>();
+        this.generationHolders = new Set<IrExpression>();
         this.randomOverridden = false;
         this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
@@ -2353,6 +2360,8 @@ export class ReachState {
         >();
         this.handledTries = 0;
         this.reachSettledTests = new Map<IrStatement, boolean>();
+        this.testOutcomes = new Map<IrStatement, Set<boolean>>();
+        this.openReturns = [];
         this.particleRegistrations = new Map<number, IrExpression[]>();
         this.followed = new Set<IrFunction>();
         this.following = new Set<IrFunction>();
@@ -2424,6 +2433,15 @@ export function heldByGeneration(reached: Reached | undefined): boolean {
     );
 }
 
+/** Whether a reached value is one only generation holds, or a record or a list with one. */
+export function holdsGeneration(reached: Reached | undefined): boolean {
+    return reached?.kind === "record"
+        ? [...reached.fields.values()].some(holdsGeneration)
+        : reached?.kind === "tuple"
+          ? reached.values.some(holdsGeneration)
+          : heldByGeneration(reached);
+}
+
 /**
  * Binds a parameter to what its argument reached, one only generation holds
  * then its local's alone too.
@@ -2438,20 +2456,14 @@ export function bindParameter(
     if (heldByGeneration(reached)) state.generationLocals.add(local);
 }
 
-/**
- * What a program call returned, one only generation holds then no result of
- * the run's: neither the call's nor its function's returned values
- * (`generationResults`).
- */
+/** What a call returned; one only generation holds is no result of the run's (`generationResults`). */
 export function returnedBy(
     state: ReachState,
     call: IrExpression,
-    fn: IrFunction,
     reached: Reached | undefined,
 ): Reached | undefined {
-    if (heldByGeneration(reached))
-        for (const each of [call, ...returnedValues(fn)])
-            state.generationResults.add(each);
+    if (heldByGeneration(reached)) state.generationResults.add(call);
+    else if (holdsGeneration(reached)) state.generationHolders.add(call);
     return reached;
 }
 
