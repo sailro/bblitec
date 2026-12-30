@@ -242,7 +242,7 @@ public:
     // state) is one managed node, traced once whatever holds a copy.
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
     /** Its key in a weak collection where its lifetime is followed (`native_weak_key`). */
-    [[nodiscard]] std::optional<js::WeakKey> lifetime_key() const { return held_->lifetime_key(); }
+    [[nodiscard]] std::optional<js::WeakKey> lifetime_key() const;
     /** Its key in a weak collection: by its value where nothing follows its lifetime. */
     [[nodiscard]] js::WeakKey weak_key() const;
 
@@ -468,6 +468,12 @@ template <typename Read>
 }
 inline std::size_t EngineObject::hash() const {
     return detail::with_own_box(*this, [](const EngineObject& own) { return own.held_->hash(); });
+}
+inline std::optional<js::WeakKey> EngineObject::lifetime_key() const {
+    if (auto key = held_->lifetime_key())
+        return key;
+    return detail::with_own_box(*this,
+                                [](const EngineObject& own) { return own.held_->lifetime_key(); });
 }
 inline js::WeakKey EngineObject::weak_key() const {
     if (auto key = lifetime_key())
@@ -2005,7 +2011,10 @@ struct IteratorState {
 struct DataViewState {
     js::DataView view;
     Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(view);
+        visitor(buffer);
+    }
 };
 #endif
 

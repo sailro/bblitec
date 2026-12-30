@@ -309,6 +309,13 @@ struct UiElementRef : UiElementHandle {
     std::shared_ptr<const UiElementLease> lease;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(lease); }
 };
+/** An element's key in a weak collection (`ir::EngineObject`): its lease, none without one. */
+[[nodiscard]] inline std::optional<std::weak_ptr<const void>>
+engine_object_weak_identity(const UiElementRef& element) {
+    if (!element.lease)
+        return std::nullopt;
+    return element.lease;
+}
 
 /** Opaque URL token for one engine-owned Blob payload. */
 struct ObjectUrlHandle {

@@ -2,6 +2,7 @@
 #include <bblite/ir_engine.hpp>
 #include <bblite/ir_local_cubemap.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/ir_web.hpp>
 #include <bblite/js_generator.hpp>
 #include <bblite/library_runtime.hpp>
 #include <bblite/pal_event_loop.hpp>
@@ -119,6 +120,106 @@ void check_buffer_weak_keys() {
     }
     static_cast<void>(js::collect_cycles());
     assert(weak.expired());
+}
+
+/** A weak entry goes with its buffer where its value is a view of it. */
+void check_buffer_view_values() {
+    const js::RealmScope realm;
+    const auto check = [](const js::ArrayBuffer& buffer, const auto& view) {
+        const std::weak_ptr<const void> bytes = buffer.shared_identity();
+        js::WeakMap<std::remove_cvref_t<decltype(view(buffer))>> views;
+        views.set(js::WeakKey(buffer.shared_identity()), view(buffer));
+        return std::pair{bytes, views};
+    };
+    const auto released = [&](const auto& view) {
+        const auto [bytes, views] = check(js::U8Array(8).buffer(), view);
+        static_cast<void>(js::collect_cycles());
+        assert(bytes.expired());
+    };
+    released([](const js::ArrayBuffer& buffer) { return js::DataView(buffer); });
+    released([](const js::ArrayBuffer& buffer) { return js::U8Array(buffer); });
+    released([](const js::ArrayBuffer& buffer) { return js::F32Array(buffer, 4, 1); });
+    // The program's own objects, and a buffer something else keeps.
+    const Value map = make_weak_map();
+    std::weak_ptr<const void> bytes;
+    const Value kept = make_array_buffer(8.0);
+    {
+        const Value buffer = make_array_buffer(8.0);
+        bytes = Collection::weak_key_of(buffer)->weak;
+        static_cast<void>(
+            weak_map_set(map, weak_key_identity(buffer), make_data_view(buffer, Value(), Value())));
+        static_cast<void>(
+            weak_map_set(map, weak_key_identity(kept), make_data_view(kept, Value(), Value())));
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(bytes.expired());
+    assert(get(weak_map_get(map, weak_key_identity(kept)), "buffer") == kept);
+}
+
+/** An element's weak entry goes with the element, which the tree it is in keeps. */
+void check_element_weak_keys() {
+    const js::RealmScope realm;
+    Engine engine;
+    const auto reads = install_engine_object_reads(engine);
+    // As `named_element` answers, whose UI build this check has not.
+    engine_object_reads().named = [](const EngineObject& object) -> std::optional<EngineObject> {
+        if (auto element = bbl::ir::detail::HandleUnion<UiElementRef>::widen(object))
+            return EngineObject(*std::move(element));
+        return std::nullopt;
+    };
+    const auto element = [&] { return store_ui_element_record(engine, UiElementRecord{}); };
+    const Value marks = make_weak_map();
+    const Value seen = make_weak_set();
+    js::WeakMap<double> counts;
+    // What the entry of `key` holds, which holds the element in turn.
+    const auto marked = [&](const Value& key) {
+        const Value payload = make_literal();
+        PropertyCache cache;
+        set(payload, "element", key, cache);
+        static_cast<void>(weak_map_set(marks, weak_key_identity(key), payload));
+        static_cast<void>(weak_set_add(seen, weak_key_identity(key)));
+        counts.set(weak_key_identity(key), 7.0);
+        return payload.get_if<ObjectRef>()->weak_identity();
+    };
+    UiElementRef parent = element();
+    js::WeakIdentity in_tree;
+    js::WeakIdentity alone;
+    UiElementHandle child;
+    {
+        const UiElementRef held = element();
+        child = held;
+        engine.ui_elements[parent.value].children.push_back(held);
+        engine.ui_elements[held.value].parent = parent;
+        in_tree = marked(box_engine(held));
+        const UiElementRef detached = element();
+        alone = marked(box_engine(detached));
+        // The event target naming the element is one key with it, whichever set the entry.
+        const Value target = box_engine(dom_target_value(engine, DomEventTarget::node(detached)));
+        assert(weak_collection_has(marks, weak_key_identity(target)));
+        assert(counts.get(weak_key_identity(target)) == 7.0);
+        assert(!weak_collection_has(marks, weak_key_identity(box_engine(parent))));
+        assert(weak_collection_delete(seen, weak_key_identity(target)));
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(detached))));
+        static_cast<void>(weak_set_add(seen, weak_key_identity(target)));
+        assert(weak_collection_has(seen, weak_key_identity(box_engine(detached))));
+        static_cast<void>(js::collect_cycles());
+        assert(!alone.expired());
+    }
+    static_cast<void>(js::collect_cycles());
+    reclaim_ui_elements(engine);
+    assert(alone.expired());
+    assert(!in_tree.expired());
+    {
+        const Value found = box_engine(ui_element_ref(engine, child));
+        assert(weak_collection_has(marks, weak_key_identity(found)));
+        assert(weak_collection_has(seen, weak_key_identity(found)));
+        assert(counts.get(weak_key_identity(found)) == 7.0);
+    }
+    parent = {};
+    static_cast<void>(js::collect_cycles());
+    reclaim_ui_elements(engine);
+    assert(in_tree.expired());
+    assert(!ui_element_live(engine, child));
 }
 
 /** Freezing keeps an object on a shape its like share, which no write cache holds. */
@@ -1227,6 +1328,8 @@ void check_inconsistent_comparators() {
 int main() {
     check_weak_references();
     check_buffer_weak_keys();
+    check_buffer_view_values();
+    check_element_weak_keys();
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();

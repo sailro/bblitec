@@ -1252,6 +1252,7 @@ public:
         std::vector<std::uint8_t> copied(view.data(), view.data() + view.size());
         return U8Array(ArrayBuffer(std::move(copied)));
     }
+    void gc_trace(const TraceVisitor& visitor) const { visitor.storage(view_); }
 
 private:
     // One block per JavaScript view object: it retains the buffer and is
@@ -1259,6 +1260,7 @@ private:
     struct View {
         ArrayBuffer buffer;
         std::size_t offset = 0;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(buffer); }
     };
     std::shared_ptr<View> view_;
     std::size_t length_ = 0;
@@ -1267,6 +1269,9 @@ private:
     std::uint8_t* data_ = nullptr;
 };
 inline TypedArraySlot<U8Array> U8Array::slot(std::size_t index) { return {*this, index}; }
+namespace gc {
+template <> struct Traceable<U8Array> : std::false_type {};
+} // namespace gc
 
 [[nodiscard]] inline std::uint32_t to_uint32(double value);
 
@@ -1374,6 +1379,10 @@ public:
     void set_float64(std::size_t offset, double value, bool little_endian) {
         store_bits(offset, 8, std::bit_cast<std::uint64_t>(value), little_endian);
     }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor(buffer_);
+        visitor.storage(identity_);
+    }
 
 private:
     void store_bits(std::size_t offset, std::size_t width, std::uint64_t bits, bool little_endian) {
@@ -1396,6 +1405,9 @@ private:
     std::size_t length_ = 0;
     std::shared_ptr<char> identity_ = std::make_shared<char>();
 };
+namespace gc {
+template <> struct Traceable<DataView> : std::false_type {};
+} // namespace gc
 
 /** The byte-level ArrayBufferView interface retains the original view's identity and storage. */
 class ArrayBufferView {
