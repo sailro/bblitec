@@ -489,6 +489,21 @@ function project(projection: Projection): ShaderMaterial {
             `const first = make("first", false); const second = make("second", true);`,
             2,
         ],
+        [
+            "a list of names is copied, then added to, in a program whose objects say how they convert",
+            `const titled = { toString: () => "titled" };
+function make(name: string, tinted: boolean): ShaderMaterial {
+    const attributes: ("position" | "color" | "uv")[] = tinted ? ["position", "color"] : ["position"];
+    attributes.push("uv");
+    const drawn = attributes.slice();
+    const material = createShaderMaterial({ name, vertexSource: VERTEX, fragmentSource: FRAGMENT, attributes, uniforms: ["worldViewProjection"] });
+    console.log(String(titled), drawn.length);
+    return material;
+}
+`,
+            `const first = make("first", false); const second = make("second", true);`,
+            2,
+        ],
     ];
     for (const [what, helpers, inner, materials] of programs) {
         const { manifest } = compileIrSource(

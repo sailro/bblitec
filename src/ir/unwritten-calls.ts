@@ -1,9 +1,11 @@
+import type ts from "typescript";
 import {
     holdsOnly,
     isArrayOrTupleType,
     mayBeFunction,
+    unionMembers,
 } from "../compiler/type-facts.js";
-import { accessorNames, primitiveValue } from "./effects.js";
+import { accessorNames, primitiveType, primitiveValue } from "./effects.js";
 import {
     ITERATOR_FIELD,
     getterProperty,
@@ -68,13 +70,25 @@ export function unwrittenCalls(program: IrProgram): UnwrittenCalls {
     };
 }
 
-/** Whether the code of a program may run where a value is read whole: it is an object that is none of the engine's, nor one made there of nothing else. */
+/** Whether a type is of lists of primitives alone. */
+const isPrimitiveList = (type: ts.Type): boolean =>
+    isArrayOrTupleType(type) &&
+    unionMembers(type).every((list) => {
+        const element = list.getNumberIndexType();
+        return element !== undefined && primitiveType(element);
+    });
+
+/** Whether the code of a program may run where a value is read whole: it is an object that is none of the engine's nor a list of primitives, nor one made there of nothing else. */
 function holdsCode(value: IrExpression): boolean {
     const read = unview(value);
     if (read.kind === "object") return read.fields.some(holdsCode);
     if (read.kind === "array")
         return read.elements.some((each) => holdsCode(each.value));
-    return !primitiveValue(read) && engineHandleKind(read.type) === undefined;
+    return (
+        !primitiveValue(read) &&
+        !isPrimitiveList(read.type) &&
+        engineHandleKind(read.type) === undefined
+    );
 }
 
 /**
