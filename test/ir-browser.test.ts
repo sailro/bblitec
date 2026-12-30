@@ -1313,11 +1313,17 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     // whole event.
     const second =
         '(e) => { e.preventDefault(); console.log("second", e.code); }';
-    const reads = (after: string, declared = ""): string | undefined =>
+    const keyboardRecord = (program: string): string | undefined =>
         /event_reading_listener<bbl::PlatformKeyboardEvent>\([^\n]*?Shape::literal\(\{([^}]*)\}/.exec(
             compileIrSource(
-                engineProgram(`    interface Slot { onKey: (e: KeyboardEvent) => void; }
-    class Keys {
+                engineProgram(
+                    `    interface Slot { onKey: (e: KeyboardEvent) => void; }\n${program}`,
+                ),
+                { fileName: "dom-field-listener.ts" },
+            ).cpp,
+        )?.[1];
+    const reads = (after: string, declared = ""): string | undefined =>
+        keyboardRecord(`    class Keys {
         onKey: (e: KeyboardEvent) => void = (e) => { console.log("first", e.key); };
         listen(): void { window.addEventListener("keydown", this.onKey); }
     }
@@ -1325,10 +1331,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     const install = (keys: Keys): void => { ${after} };
     const keys = new Keys();
     install(keys);
-    keys.listen();`),
-                { fileName: "dom-field-listener-replaced.ts" },
-            ).cpp,
-        )?.[1];
+    keys.listen();`);
     assert.equal(reads("void keys;"), '"key"');
     // Each function the program stores is known: the event has what any reads.
     assert.equal(
@@ -1339,6 +1342,9 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         `class Twin { onKey: ${type}; more = 1; } void new Twin();`;
     const listener =
         '(e: KeyboardEvent) => void = (e) => { console.log("twin", e.key); }';
+    const method =
+        '(e: KeyboardEvent): void { e.preventDefault(); console.log("method", e.code); }';
+    const short = '(e) => { console.log("short", e.key); }';
     for (const [after, declared] of [
         [`const slot: Slot = keys; slot.onKey = ${second};`],
         [`Object.assign(keys, { onKey: ${second} });`],
@@ -1361,6 +1367,35 @@ test("calls a keyboard or touch listener reading its event with its record, and 
             `const cast = keys as unknown as Twin; cast.onKey = ${second};`,
             twin(listener),
         ],
+        // What another class gives the name: a method of its instances or of
+        // itself, inherited too, an accessor, a static field.
+        ...[
+            [`class Other { onKey${method} }`, "new Other()"],
+            [
+                `class Base { onKey${method} } class Other extends Base {}`,
+                "new Other()",
+            ],
+            [
+                `class Other { get onKey(): Slot["onKey"] { return ${second}; } }`,
+                "new Other()",
+            ],
+            [`class Other { static onKey${method} }`, "Other"],
+            [`class Other { static onKey = ${second}; }`, "Other"],
+            [
+                `class Base { static onKey${method} } class Other extends Base {}`,
+                "Other",
+            ],
+        ].map(
+            ([declared, other]) =>
+                [
+                    `const slots: Slot[] = [keys, ${other}]; for (const slot of slots) window.addEventListener("keydown", slot.onKey);`,
+                    declared!,
+                ] as const,
+        ),
+        [
+            `const other = new Shown(); other.onKey = ${short}; for (const slot of [new Shown(), other]) window.addEventListener("keydown", slot.onKey);`,
+            `class Shown { onKey${method} }`,
+        ],
         // An object that is no instance runs the method.
         [
             `const other = { onKey: ${second}, listen: keys.listen }; other.listen();`,
@@ -1378,6 +1413,27 @@ test("calls a keyboard or touch listener reading its event with its record, and 
             `${after}: ${whole}`,
         );
     }
+    // A field of the literal each call passes, which a store may change
+    // through any name of it.
+    const passed = (written: string): string | undefined =>
+        keyboardRecord(`    const change = (slot: Slot): void => { slot.onKey = ${second}; };
+    const take = (slot: Slot): void => { ${written} window.addEventListener("keydown", slot.onKey); };
+    take({ onKey: ${short} });
+    change({ onKey: ${short} });`);
+    assert.equal(passed(""), '"key"');
+    for (const written of [
+        `slot.onKey = ${second};`,
+        `const other = slot; other.onKey = ${second};`,
+        "change(slot);",
+        `Object.assign(slot, { onKey: ${second} });`,
+        `Object.defineProperty(slot, "onKey", { value: ${second} });`,
+        `for (const each of [slot]) each.onKey = ${second};`,
+    ])
+        assert.match(
+            passed(written.replaceAll("(e) =>", "(e: KeyboardEvent) =>")) ?? "",
+            /"code".*"preventDefault"/,
+            written,
+        );
     // A page lifecycle listener on the window: the pointer family's Window
     // path.
     const unload = compileIrSource(

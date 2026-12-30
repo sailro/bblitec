@@ -1934,7 +1934,6 @@ function recordParameterArguments(
         // function, of which a copy's is another node (`specializeGenerics`).
         const declaration = ts.getOriginalNode(fn.declaration);
         if (!isEffectFunction(declaration)) continue;
-        let writtenThrough: ReadonlySet<IrLocal> | undefined;
         fn.parameters.forEach((parameter, index) => {
             const source = declaration.parameters[index];
             if (!source || parameter.rest || parameter.local.reassigned) return;
@@ -1978,18 +1977,13 @@ function recordParameterArguments(
                 index,
                 list,
             });
-            // Object literals each call passes a parameter its function
-            // never writes through (`passedRecordArguments`).
             if (!parameter.local.captured) {
                 const records = list.map((call) => argumentAt(call, index));
-                if (records.every((record) => record && objectFields(record))) {
-                    writtenThrough ??= writtenThroughLocals(fn);
-                    if (!writtenThrough.has(parameter.local))
-                        passedRecords.set(
-                            parameter.local,
-                            records as IrExpression[],
-                        );
-                }
+                if (records.every((record) => record && objectFields(record)))
+                    passedRecords.set(
+                        parameter.local,
+                        records as IrExpression[],
+                    );
             }
         });
     }
@@ -1998,29 +1992,10 @@ function recordParameterArguments(
 
 /**
  * The object literals every call site passes a parameter nothing
- * reassigns, no closure captures and its function writes no property
- * through: what reading one of its fields reads (`parameterFieldFunction`).
+ * reassigns and no closure captures: what reading one of its fields no
+ * store changes reads (`parameterFieldFunction`).
  */
 const passedRecords = new WeakMap<IrLocal, readonly IrExpression[]>();
-
-/** The locals `fn` stores to or deletes a property or element through (one walk per function). */
-function writtenThroughLocals(fn: IrFunction): ReadonlySet<IrLocal> {
-    const written = new Set<IrLocal>();
-    walkFunction(fn, (expression) => {
-        const target =
-            expression.kind === "assign" ||
-            expression.kind === "update" ||
-            expression.kind === "delete"
-                ? expression.target
-                : undefined;
-        const object =
-            target?.kind === "property" || target?.kind === "element"
-                ? unview(target.object)
-                : undefined;
-        if (object?.kind === "local") written.add(object.local);
-    });
-    return written;
-}
 
 /**
  * The arguments every call passes a parameter its function only hands to
@@ -12548,7 +12523,8 @@ export function callbackFunctions(
 /**
  * The function `object.name` is where `object` is a parameter nothing
  * reassigns and every call site passes it an object literal whose `name`
- * field is a closure of that one function; undefined otherwise.
+ * field, which no store changes, is a closure of that one function;
+ * undefined otherwise.
  */
 function passedFieldFunction(
     object: IrExpression,
@@ -12571,7 +12547,11 @@ function parameterFieldFunction(
         return closure?.kind === "closure" ? closure.function : undefined;
     });
     const [first, ...rest] = held;
-    return first && rest.every((each) => each === first) ? first : undefined;
+    return first &&
+        rest.every((each) => each === first) &&
+        !changesField([parameter], name)
+        ? first
+        : undefined;
 }
 
 /**
@@ -12660,9 +12640,9 @@ export function passedFieldCalledFunctions(
     return called;
 }
 
-/** The functions a program's stores give its fields. */
+/** The functions a program gives the fields of its objects: its stores, and its classes' members. */
 interface FieldFunctions {
-    /** By the field's name, what each store gives it: a closure's function, undefined for another value. */
+    /** By the field's name, what each gives it: a closure's function or a method, undefined for another value. */
     readonly named: ReadonlyMap<string, ReadonlySet<IrFunction | undefined>>;
     /** The names stored other than by the object literal making the field. */
     readonly assigned: ReadonlySet<string>;
@@ -12678,6 +12658,11 @@ function fieldFunctions(program: IrProgram): FieldFunctions {
     const named = new Map<string, Set<IrFunction | undefined>>();
     const assigned = new Set<string>();
     let unnamed = false;
+    const give = (name: string, fn: IrFunction | undefined): void => {
+        const functions = named.get(name);
+        if (functions) functions.add(fn);
+        else named.set(name, new Set([fn]));
+    };
     /** Whether the store gives the field `name`, undefined where only the run time knows it, a value other than none. */
     const store = (
         name: string | undefined,
@@ -12694,9 +12679,7 @@ function fieldFunctions(program: IrProgram): FieldFunctions {
             unnamed ||= !value || mayBeFunction(value.type);
             return false;
         }
-        let functions = named.get(name);
-        if (!functions) named.set(name, (functions = new Set()));
-        functions.add(held?.kind === "closure" ? held.function : undefined);
+        give(name, held?.kind === "closure" ? held.function : undefined);
         return true;
     };
     const assign = (
@@ -12705,41 +12688,84 @@ function fieldFunctions(program: IrProgram): FieldFunctions {
     ): void => {
         if (store(name, value)) assigned.add(name!);
     };
+    // What a class or its instances hold under a name, whatever type reads
+    // it: a method's function, and what an accessor's run gives.
+    const statics = new Map<IrLocal, string>();
+    for (const cls of program.classes) {
+        for (const [name, method] of cls.methods) give(name, method);
+        for (const name of cls.accessors.keys()) give(name, undefined);
+        for (const [name, local] of cls.statics) statics.set(local, name);
+        unnamed ||= cls.keyedMethods.some(
+            ({ key }) => !holdsOnly(key.type, ["symbol"]),
+        );
+    }
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "assign" || expression.kind === "update") {
-                const { target } = expression;
-                const value =
-                    expression.kind === "assign" &&
-                    expression.operator === undefined
-                        ? expression.value
-                        : undefined;
-                if (target.kind === "property") assign(target.name, value);
-                // An element at an index is no field.
-                else if (
-                    target.kind === "element" &&
-                    !holdsOnly(target.index.type, ["number"])
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" ||
+                    expression.kind === "update"
                 ) {
-                    const key = generationValue(target.index);
-                    assign(typeof key === "string" ? key : undefined, value);
-                }
-                return;
-            }
-            if (expression.kind !== "view") {
-                const literal = literalMembers(expression);
-                for (const member of literal?.members ?? [])
-                    if (member.kind === "field" || member.kind === "accessor")
-                        store(
-                            literal!.layout.fields[member.field]!.name,
-                            member.kind === "field" ? member.value : undefined,
+                    const { target } = expression;
+                    const value =
+                        expression.kind === "assign" &&
+                        expression.operator === undefined
+                            ? expression.value
+                            : undefined;
+                    const held =
+                        target.kind === "static" || target.kind === "local"
+                            ? statics.get(target.local)
+                            : undefined;
+                    if (held !== undefined) assign(held, value);
+                    else if (target.kind === "property")
+                        assign(target.name, value);
+                    // An element at an index is no field.
+                    else if (
+                        target.kind === "element" &&
+                        !holdsOnly(target.index.type, ["number"])
+                    ) {
+                        const key = generationValue(target.index);
+                        assign(
+                            typeof key === "string" ? key : undefined,
+                            value,
                         );
-                    else if (member.kind === "keyed")
-                        store(undefined, member.value);
-            }
-            for (const { name, value } of libraryStores(expression)?.stores ??
-                [])
-                assign(name, value);
-        });
+                    }
+                    return;
+                }
+                if (expression.kind !== "view") {
+                    const literal = literalMembers(expression);
+                    for (const member of literal?.members ?? [])
+                        if (
+                            member.kind === "field" ||
+                            member.kind === "accessor"
+                        )
+                            store(
+                                literal!.layout.fields[member.field]!.name,
+                                member.kind === "field"
+                                    ? member.value
+                                    : undefined,
+                            );
+                        else if (member.kind === "keyed")
+                            store(undefined, member.value);
+                }
+                for (const { name, value } of libraryStores(expression)
+                    ?.stores ?? [])
+                    assign(name, value);
+            },
+            (statement) => {
+                const held =
+                    statement.kind === "declare"
+                        ? statics.get(statement.local)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    held !== undefined &&
+                    statement.initializer
+                )
+                    store(held, statement.initializer);
+            },
+        );
     const functions = { named, assigned, unnamed };
     fieldFunctionsCache.set(program, functions);
     return functions;
@@ -12747,8 +12773,8 @@ function fieldFunctions(program: IrProgram): FieldFunctions {
 
 /**
  * The functions a field may hold: those the stores of a field of its name, on
- * whatever object, give it, where each gives one it says
- * (`this.onKey = (e) => {...}`); undefined otherwise. The types of the
+ * whatever object, and the classes' members of that name give it, where each
+ * gives one it says (`this.onKey = (e) => {...}`); undefined otherwise. The types of the
  * objects tell no two apart: a cast, a copy or a borrowed method gives an
  * object to code naming another type.
  */
