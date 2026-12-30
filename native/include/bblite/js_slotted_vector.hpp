@@ -314,15 +314,18 @@ private:
         counts_ = (static_cast<std::uint64_t>(elements) << 32) | slots;
     }
 
-    static constexpr bool over_aligned = alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+    /** Asked in member functions alone: an Array of a type not complete yet is one. */
+    [[nodiscard]] static constexpr bool over_aligned() {
+        return alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+    }
     [[nodiscard]] static T* allocate(std::size_t bytes) {
-        if constexpr (over_aligned)
+        if constexpr (over_aligned())
             return static_cast<T*>(::operator new(bytes, std::align_val_t(alignof(T))));
         else
             return static_cast<T*>(::operator new(bytes));
     }
     static void release(T* data) noexcept {
-        if constexpr (over_aligned)
+        if constexpr (over_aligned())
             ::operator delete(data, std::align_val_t(alignof(T)));
         else
             ::operator delete(data);
