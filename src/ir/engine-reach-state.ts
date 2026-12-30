@@ -1672,6 +1672,12 @@ export class ReachState {
      */
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
+    /**
+     * The program calls returning what only generation holds
+     * (`heldByGeneration`), and the values their functions return: the run
+     * takes nothing from them, and what else the functions do stays its own.
+     */
+    readonly generationResults: Set<IrExpression>;
     /** Whether run order passed a `Math.random` override nothing restored yet. */
     randomOverridden: boolean;
     /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
@@ -2138,6 +2144,7 @@ export class ReachState {
         this.engineCreation = {};
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
+        this.generationResults = new Set<IrExpression>();
         this.randomOverridden = false;
         this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
@@ -2399,8 +2406,8 @@ export class ReachState {
 /**
  * Whether a value is one only generation holds (a parsed graph, a set a
  * bake built, a CSG2 solid, a live binding and its bridges): a local
- * holding it, declared with it or written with it, is generation's
- * alone (`generationLocals`).
+ * holding it, declared with it, written with it or a parameter passed it,
+ * is generation's alone (`generationLocals`).
  */
 export function heldByGeneration(reached: Reached | undefined): boolean {
     return (
@@ -2416,6 +2423,37 @@ export function heldByGeneration(reached: Reached | undefined): boolean {
         (reached?.kind === "particle-2d-binding" && reached.live) ||
         reached?.kind === "particle-2d-bridge"
     );
+}
+
+/**
+ * Binds a parameter to what its argument reached, one only generation holds
+ * then its local's alone too.
+ */
+export function bindParameter(
+    state: ReachState,
+    local: IrLocal,
+    reached: Reached | undefined,
+): void {
+    if (reached) state.values.set(local, reached);
+    else state.values.delete(local);
+    if (heldByGeneration(reached)) state.generationLocals.add(local);
+}
+
+/**
+ * What a program call returned, one only generation holds then no result of
+ * the run's: neither the call's nor its function's returned values
+ * (`generationResults`).
+ */
+export function returnedBy(
+    state: ReachState,
+    call: IrExpression,
+    fn: IrFunction,
+    reached: Reached | undefined,
+): Reached | undefined {
+    if (heldByGeneration(reached))
+        for (const each of [call, ...returnedValues(fn)])
+            state.generationResults.add(each);
+    return reached;
 }
 
 /**

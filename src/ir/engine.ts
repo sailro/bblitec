@@ -5881,13 +5881,18 @@ function forwardsShaderOptions(fn: IrFunction): boolean {
  * long as nothing the statement evaluates before the call runs code: the
  * calls keep their run order. Whether one was.
  */
-function hoistCalls(
+export function hoistCalls(
     fn: IrFunction,
     hoists: (call: IrExpression) => boolean,
     nextId: () => number,
     reads: boolean,
+    rebuilt?: (from: IrExpression, to: IrExpression) => void,
 ): boolean {
     let any = false;
+    const around = (from: IrExpression, to: IrExpression): IrExpression => {
+        rebuilt?.(from, to);
+        return to;
+    };
     rewriteBlocks(fn.body, (statement) => {
         const declared: IrStatement[] = [];
         // Once a part the statement evaluates runs code, a later call
@@ -5931,7 +5936,7 @@ function hoistCalls(
                     (argument, index) =>
                         argument.value !== value.arguments[index]!.value,
                 )
-                    ? { ...value, arguments: args }
+                    ? around(value, { ...value, arguments: args })
                     : value;
             }
             if (value.kind === "array") {
@@ -5943,7 +5948,7 @@ function hoistCalls(
                     (element, index) =>
                         element.value !== value.elements[index]!.value,
                 )
-                    ? { ...value, elements }
+                    ? around(value, { ...value, elements })
                     : value;
             }
             if (value.kind === "object") {
@@ -5951,8 +5956,25 @@ function hoistCalls(
                 return fields.some(
                     (field, index) => field !== value.fields[index],
                 )
-                    ? { ...value, fields }
+                    ? around(value, { ...value, fields })
                     : value;
+            }
+            if (value.kind === "view") {
+                const inner = visit(value.value);
+                return inner === value.value
+                    ? value
+                    : around(value, { ...value, value: inner });
+            }
+            if (
+                value.kind === "property" ||
+                (value.kind === "element" && !hasEffects(value.index, reads))
+            ) {
+                const object = visit(value.object);
+                // An accessor the read runs is run after the object's call.
+                if (reads) ordered = false;
+                return object === value.object
+                    ? value
+                    : around(value, { ...value, object });
             }
             if (hasEffects(value, reads)) ordered = false;
             return value;

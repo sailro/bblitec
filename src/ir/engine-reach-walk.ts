@@ -125,6 +125,7 @@ import { operation } from "./engine-reach-ops-scene.js";
 import {
     absorbedFunctions,
     argument,
+    bindParameter,
     bound,
     calledOnce,
     type CountedLoop,
@@ -144,6 +145,7 @@ import {
     RECORDED_STORES,
     recordEngineMsaaSamples,
     refuseUnknownOperation,
+    returnedBy,
     runsInPlace,
     sameReached,
     sceneValue,
@@ -167,6 +169,7 @@ import {
     generationValue,
     type GenerationValue,
     heldValue,
+    hoistCalls,
     holdsPathValue,
     isDecodedDocument,
     isDocumentPart,
@@ -189,8 +192,11 @@ import {
     withoutPathValues,
     withPathValues,
 } from "./engine.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
+    freshLocalId,
+    type IrArgument,
     type IrBlock,
     type IrExpression,
     type IrFunction,
@@ -201,12 +207,7 @@ import {
 } from "./model.js";
 import { refusalUnit, refuse, statementUnit } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
-import {
-    returnedValues,
-    rewriteFunction,
-    walker,
-    walkFunction,
-} from "./walk.js";
+import { returnedValues, rewriter, walker, walkFunction } from "./walk.js";
 
 /** Records any reached shader material variants on `value`. */
 function recordMaterialExprVariants(
@@ -226,6 +227,50 @@ function recordMaterialExprVariants(
 }
 
 /** Walks an argument expression and records any reached material shader variants on it. */
+/**
+ * One system of a built set, or one bridge of a live binding (the generated
+ * registrar throws for an index it has no mapping for).
+ */
+function particleElement(
+    owner: Reached | undefined,
+    at: IrExpression,
+): Reached | undefined {
+    if (
+        owner?.kind !== "particle-systems" &&
+        owner?.kind !== "particle-2d-bridges"
+    )
+        return undefined;
+    const index = generationValue(at);
+    if (owner.kind === "particle-systems")
+        return typeof index === "number"
+            ? { kind: "particle-system", set: owner.set, system: index }
+            : undefined;
+    return typeof index === "number" && Number.isInteger(index) && index >= 0
+        ? {
+              kind: "particle-2d-bridge",
+              request: owner.request,
+              bridge: index,
+          }
+        : refuse(at.node, PARTICLE_2D_BRIDGE_REFUSALS.index);
+}
+
+/**
+ * What a call evaluates before its arguments, in run order: its receiver, or
+ * the value it calls.
+ */
+function calleeReached(
+    state: ReachState,
+    { callee }: IrExpression & { kind: "call" },
+): void {
+    const evaluated =
+        callee.kind === "value"
+            ? callee.value
+            : callee.kind === "method" || callee.kind === "intrinsic"
+              ? callee.receiver
+              : undefined;
+    if (evaluated) expression(state, evaluated);
+}
+
 function reachedArgument(
     state: ReachState,
     value: IrExpression,
@@ -494,16 +539,23 @@ function expression(
                 // program runs in order (`followedCalls`): one walk per
                 // call path. Walked out of run order with its other call
                 // sites otherwise.
-                if (called && state.engineFunctions.running.has(called)) {
+                // So is one passed what only generation holds, whatever
+                // it does with it (a step's store, a read).
+                const running =
+                    called !== undefined &&
+                    state.engineFunctions.running.has(called);
+                if (!running) calleeReached(state, value);
+                const args = value.arguments.map((argument) => {
+                    if (running && argument.spread)
+                        refuse(
+                            argument.value.node,
+                            "A spread argument of a function the engine reach follows.",
+                        );
+                    return reachedArgument(state, argument.value);
+                });
+                const held = args.some(heldByGeneration);
+                if (called && (running || held)) {
                     const fn = called;
-                    const args = value.arguments.map((argument) => {
-                        if (argument.spread)
-                            refuse(
-                                argument.value.node,
-                                "A spread argument of a function the engine reach follows.",
-                            );
-                        return reachedArgument(state, argument.value);
-                    });
                     // A function literal called where it is written
                     // (a settled `then` reaction) is called once.
                     const literal =
@@ -523,44 +575,43 @@ function expression(
                             (state.referenced.has(fn) &&
                                 !state.calledDirectly.has(fn)) ||
                             (!makesObject &&
+                                !held &&
                                 !needsRunOrder(
                                     state,
                                     fn.body,
                                     parametersOf(fn),
                                 )))
                     )
-                        return bindAtRunTime(state, fn, args);
+                        return bindAtRunTime(state, value, fn, args);
                     state.followedCalls.add(value);
-                    return follow(
+                    return returnedBy(
                         state,
+                        value,
                         fn,
-                        value.arguments.map((argument) => argument.value),
-                        args,
-                        value.node,
+                        follow(
+                            state,
+                            fn,
+                            value.arguments.map((argument) => argument.value),
+                            args,
+                            value.node,
+                        ),
                     );
                 }
-                // What the call evaluates runs here, in run order: its
-                // receiver and its arguments (a load it is handed); a
-                // function it is handed is walked out of order
-                // (`expression`'s default), and its callee runs no
-                // engine operation the reach follows. A program
-                // function's result is what its one `return` reached
-                // at run time (`runtimeReturn`).
-                if (value.callee.kind === "method")
-                    expression(state, value.callee.receiver);
-                else if (
-                    value.callee.kind === "intrinsic" &&
-                    value.callee.receiver
-                )
-                    expression(state, value.callee.receiver);
-                else if (value.callee.kind === "value")
-                    expression(state, value.callee.value);
-                for (const argument of value.arguments)
-                    reachedArgument(state, argument.value);
+                // Its callee runs no engine operation the reach follows.
+                // A program function's result is what its one `return`
+                // reached at run time (`runtimeReturn`).
                 const fetched = fetchedUrlOf(state, value);
                 if (fetched !== undefined)
                     return { kind: "fetched-url", url: fetched };
-                return called && runtimeReturn(state, called);
+                return (
+                    called &&
+                    returnedBy(
+                        state,
+                        value,
+                        called,
+                        runtimeReturn(state, called),
+                    )
+                );
             }
             const args = value.arguments.map((argument) =>
                 reachedArgument(state, argument.value),
@@ -721,27 +772,8 @@ function expression(
             const owner = expression(state, value.object);
             const index = generationValue(value.index);
             if (typeof index !== "number") reachUnordered(state, value.index);
-            if (owner?.kind === "particle-systems" && typeof index === "number")
-                return {
-                    kind: "particle-system",
-                    set: owner.set,
-                    system: index,
-                };
-            // One bridge of a live binding: the generated registrar
-            // throws for an index it has no mapping for.
-            if (owner?.kind === "particle-2d-bridges")
-                return Number.isInteger(index) &&
-                    typeof index === "number" &&
-                    index >= 0
-                    ? {
-                          kind: "particle-2d-bridge",
-                          request: owner.request,
-                          bridge: index,
-                      }
-                    : refuse(
-                          value.index.node,
-                          PARTICLE_2D_BRIDGE_REFUSALS.index,
-                      );
+            const particle = particleElement(owner, value.index);
+            if (particle) return particle;
             // An index past the literal's elements reads what the list
             // grew by after it (a push, a proven fill).
             return owner?.kind === "tuple" &&
@@ -2003,14 +2035,180 @@ function materialArrayRestores(
     return restores;
 }
 
+/** The call an expression is, awaited or not. */
+function calledOf(value: IrExpression): IrExpression {
+    const read = unview(value);
+    return read.kind === "await" ? unview(read.value) : read;
+}
+
+/** The program function an expression, awaited or not, calls for what only generation holds (`generationResults`). */
+function generationCallee(
+    state: ReachState,
+    value: IrExpression,
+): IrFunction | undefined {
+    const call = calledOf(value);
+    return state.generationResults.has(call) ? programCallee(call) : undefined;
+}
+
+/** The outermost program calls in `value` returning what only generation holds (`generationResults`), each with its `await`. */
+function generationCalls(
+    state: ReachState,
+    value: IrExpression,
+): IrExpression[] {
+    const calls: IrExpression[] = [];
+    rewriter((each) => {
+        if (!generationCallee(state, each)) return undefined;
+        calls.push(each);
+        return each;
+    }).expression(value);
+    return calls;
+}
+
+/**
+ * Keeps as `generationResults` those of the functions returning what only
+ * generation holds wherever the program calls them: another's result is the
+ * run's too.
+ */
+function settleGenerationResults(state: ReachState): void {
+    const returning = new Map<IrFunction, boolean>();
+    for (const fn of state.program.functions)
+        walkFunction(fn, (each) => {
+            const called = programCallee(each);
+            if (!called) return;
+            returning.set(
+                called,
+                (returning.get(called) ??
+                    (!state.referenced.has(called) ||
+                        state.calledDirectly.has(called))) &&
+                    state.generationResults.has(each),
+            );
+        });
+    for (const fn of state.program.functions)
+        walkFunction(fn, (each) => {
+            const called = programCallee(each);
+            if (called && !returning.get(called))
+                state.generationResults.delete(each);
+        });
+    for (const [fn, all] of returning)
+        if (!all)
+            for (const each of returnedValues(fn))
+                state.generationResults.delete(each);
+}
+
+/**
+ * Refuses a call passing nothing to a parameter another call passes what
+ * only generation holds, where the function tests it: the test one call
+ * settles (`reachSettledTests`) is not the other's.
+ */
+function refuseTestedAbsence(state: ReachState): void {
+    const tested = new Set<IrLocal>();
+    for (const each of state.reachSettledTests.keys())
+        if (each.kind === "if")
+            walker((value) => {
+                if (
+                    value.kind === "local" &&
+                    state.generationLocals.has(value.local)
+                )
+                    tested.add(value.local);
+            }).expression(each.test);
+    if (tested.size === 0) return;
+    for (const fn of state.program.functions)
+        walkFunction(fn, (call) => {
+            if (call.kind !== "call") return;
+            programCallee(call)?.parameters.forEach((parameter, index) => {
+                const passed = call.arguments[index];
+                if (
+                    tested.has(parameter.local) &&
+                    (!passed || generationValue(passed.value) == null)
+                )
+                    refuse(
+                        call.node,
+                        "A call passing nothing where another passes a value only generation holds, which the function tests, is not reached yet.",
+                    );
+            });
+        });
+}
+
+/**
+ * Declares each program call returning what only generation holds that
+ * stands inside a statement by a local of generation's before it
+ * (`hoistCalls`): its value is erased with that local, what else the
+ * function does stays.
+ */
+function declareGenerationCalls(
+    state: ReachState,
+    carry: (from: IrExpression, to: IrExpression) => void,
+): void {
+    if (state.generationResults.size === 0) return;
+    let nextId = freshLocalId(state.program);
+    const reads = definesAccessors(state.program);
+    for (const fn of state.program.functions) {
+        const own = fn.locals.length;
+        hoistCalls(
+            fn,
+            (each) => generationCallee(state, each) !== undefined,
+            () => nextId++,
+            reads,
+            carry,
+        );
+        for (const local of fn.locals.slice(own))
+            state.generationLocals.add(local);
+    }
+}
+
+/**
+ * Drops each statement calling a function for what only generation holds
+ * (`generationResults`) that does nothing else once erased.
+ */
+function dropEmptiedCalls(state: ReachState): void {
+    const emptied = (block: IrBlock): boolean =>
+        block.statements.every((each) =>
+            each.kind === "expression"
+                ? dropped(each.value)
+                : each.kind === "return"
+                  ? !each.value || !hasEffects(each.value, true)
+                  : each.kind === "declare"
+                    ? !each.initializer || !hasEffects(each.initializer, true)
+                    : each.kind === "block" && emptied(each.body),
+        );
+    const following = new Set<IrFunction>();
+    const dropped = (value: IrExpression): boolean => {
+        const call = calledOf(value);
+        const fn = generationCallee(state, call);
+        if (
+            !fn ||
+            call.kind !== "call" ||
+            following.has(fn) ||
+            call.arguments.some(({ value: passed }) => hasEffects(passed, true))
+        )
+            return false;
+        following.add(fn);
+        try {
+            return emptied(fn.body);
+        } finally {
+            following.delete(fn);
+        }
+    };
+    for (const fn of state.program.functions)
+        rewriteBlocks(fn.body, (each) =>
+            each.kind === "expression" && dropped(each.value)
+                ? null
+                : undefined,
+        );
+}
+
 /**
  * Erases what generation consumed (`generated`): its statements, the
  * loops unrolled for it and the locals holding what it made; a call
  * whose spelling the reach prepared reads such a local as a constant
- * standing for it, and any other read refuses. The seed a bake ran
- * leaves no run-time Math.random read behind.
+ * standing for it, a program function takes nothing for a parameter
+ * holding it and returns nothing for it (`generationResults`), and any
+ * other read refuses. The seed a bake ran leaves no run-time Math.random
+ * read behind.
  */
 export function eraseGenerated(state: ReachState): void {
+    settleGenerationResults(state);
+    refuseTestedAbsence(state);
     // A pure-2D binding reports its state only through the canvas
     // dataset (`node-particle-2d-binding`): a local read off one
     // (`binding.bridges[0]`) is generation's, and a dataset write
@@ -2051,17 +2249,20 @@ export function eraseGenerated(state: ReachState): void {
         libraryName(value.target.object.type) === "DOMStringMap" &&
         readsBinding(value.value);
     /**
-     * What stays of a value a local only generation holds is given (its
-     * declaration's initializer, a later write's value): the operation
-     * the run still performs (a native set's build), as a statement.
+     * What stays of a value only generation holds (a declaration's
+     * initializer, a later write's value, one a function returns), as
+     * statements: the operation the run still performs (a native set's
+     * build), or the program calls making it, for what else they do.
      */
-    const performed = (value: IrExpression): IrStatement | null => {
+    const performed = (value: IrExpression): IrStatement[] => {
         const operation = value.kind === "await" ? value.value : value;
-        return operation.kind === "call" &&
+        return (
+            operation.kind === "call" &&
             state.preparedCalls.has(operation) &&
             !state.generated.has(operation)
-            ? { kind: "expression", value }
-            : null;
+                ? [value]
+                : generationCalls(state, value)
+        ).map((each) => ({ kind: "expression", value: each }));
     };
     const consumed = (value: IrExpression): boolean => {
         const read = unview(value);
@@ -2086,39 +2287,88 @@ export function eraseGenerated(state: ReachState): void {
         carried(state.taskTargets);
         carried(state.pickInputs);
         carried(state.keyedStores);
+        carried(state.uboRestores);
+        carried(state.transmissionStores);
+        for (const marked of [
+            state.generated,
+            state.generationAssigns,
+            state.generationResults,
+        ])
+            if (marked.has(from)) marked.add(to);
     };
-    const standIn = (call: IrExpression): IrExpression | undefined => {
-        if (call.kind !== "call" || !state.preparedCalls.has(call))
-            return undefined;
-        if (!call.arguments.some((each) => consumed(each.value)))
-            return undefined;
-        const rebuilt: IrExpression = {
-            ...call,
-            arguments: call.arguments.map((each) =>
-                consumed(each.value)
-                    ? {
-                          ...each,
-                          value: {
-                              node: each.value.node,
-                              type: state.checker.getNumberType(),
-                              kind: "constant",
-                              value: 0,
-                          },
-                      }
-                    : each,
-            ),
+    declareGenerationCalls(state, carry);
+    const constant = (
+        node: ts.Node,
+        type: ts.Type,
+        value: 0 | undefined,
+    ): IrExpression => ({ node, type, kind: "constant", value });
+    // A prepared spelling names what a constant stands for.
+    const spelled = (each: IrArgument): IrArgument =>
+        consumed(each.value)
+            ? {
+                  ...each,
+                  value: constant(
+                      each.value.node,
+                      state.checker.getNumberType(),
+                      0,
+                  ),
+              }
+            : each;
+    // A program function reads nothing of a parameter only generation
+    // holds: it takes undefined, after the program calls the argument runs.
+    const untaken = new Set<IrExpression>();
+    const unread =
+        (parameters: IrFunction["parameters"]) =>
+        (each: IrArgument, index: number): IrArgument => {
+            const parameter = parameters[index];
+            if (
+                each.spread ||
+                !parameter ||
+                parameter.rest ||
+                !state.generationLocals.has(parameter.local) ||
+                untaken.has(each.value)
+            )
+                return each;
+            const nothing = constant(
+                each.value.node,
+                state.checker.getUndefinedType(),
+                undefined,
+            );
+            const calls = generationCalls(state, each.value);
+            const value: IrExpression =
+                calls.length === 0
+                    ? nothing
+                    : {
+                          node: nothing.node,
+                          type: nothing.type,
+                          kind: "sequence",
+                          expressions: [...calls, nothing],
+                      };
+            untaken.add(value);
+            return { ...each, value };
         };
+    const standIn = (call: IrExpression): IrExpression | undefined => {
+        if (call.kind !== "call" && call.kind !== "new") return undefined;
+        const called =
+            call.kind === "new" ? call.class.construct : programCallee(call);
+        const erase = state.preparedCalls.has(call)
+            ? spelled
+            : called && unread(called.parameters);
+        const args = erase && call.arguments.map(erase);
+        if (!args?.some((each, index) => each !== call.arguments[index]))
+            return undefined;
+        const rebuilt: IrExpression = { ...call, arguments: args };
         carry(call, rebuilt);
-        return rebuilt;
+        // The arguments it keeps may read what generation holds in turn.
+        return erasing.expression(rebuilt);
     };
+    const erasing = rewriter(standIn, carry);
     for (const fn of state.program.functions)
         rewriteBlocks(fn.body, (each) => {
             if (each.kind === "expression") {
-                if (
-                    state.generated.has(each.value) ||
-                    bindingReport(each.value)
-                )
-                    return null;
+                if (state.generated.has(each.value))
+                    return performed(each.value);
+                if (bindingReport(each.value)) return null;
                 // A mark stores the arrays its material holds again
                 // first (`materialArrayRestores`).
                 const restores = state.uboRestores.get(each.value);
@@ -2142,6 +2392,12 @@ export function eraseGenerated(state: ReachState): void {
                     ? { kind: "expression", value: transmission }
                     : undefined;
             }
+            if (
+                each.kind === "return" &&
+                each.value !== undefined &&
+                state.generationResults.has(each.value)
+            )
+                return [...performed(each.value), { kind: "return" }];
             if (
                 each.kind === "return" &&
                 each.value !== undefined &&
@@ -2182,8 +2438,8 @@ export function eraseGenerated(state: ReachState): void {
     // A prepared call reading a consumed local, wherever it stands (a
     // statement, an initializer, an assignment's value, a case split's
     // arm), takes its stand-in.
-    for (const fn of state.program.functions)
-        rewriteFunction(fn, standIn, carry);
+    for (const fn of state.program.functions) erasing.rewriteOf(fn);
+    dropEmptiedCalls(state);
     // A mark other than a statement stores the arrays its material
     // holds again nowhere.
     for (const [mark, restores] of state.uboRestores)
@@ -2210,9 +2466,29 @@ export function eraseGenerated(state: ReachState): void {
         walker((each) => {
             inConsumedOptions.add(each);
         }).expression(consumedRead);
+    const unreadCalls = new Set<IrExpression>();
+    for (const fn of state.program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "sequence")
+                    for (const each of value.expressions.slice(0, -1))
+                        unreadCalls.add(calledOf(each));
+            },
+            (each) => {
+                if (each.kind === "expression")
+                    unreadCalls.add(calledOf(each.value));
+            },
+        );
     for (const fn of state.program.functions)
         walkFunction(fn, (value) => {
-            if (consumed(value) && !inConsumedOptions.has(value))
+            if (
+                (consumed(value) ||
+                    (value.kind === "call" &&
+                        generationCallee(state, value) !== undefined &&
+                        !unreadCalls.has(value))) &&
+                !inConsumedOptions.has(value)
+            )
                 refuse(
                     value.node,
                     "A value generation consumed is read at run time.",
@@ -2628,8 +2904,7 @@ function follow(
             else if (known === UNKNOWN_AT_GENERATION)
                 reachUnordered(state, parameter.initializer);
         }
-        if (reached) state.values.set(parameter.local, reached);
-        else state.values.delete(parameter.local);
+        bindParameter(state, parameter.local, reached);
         // A defaulted parameter whose argument is absent or undefined
         // holds its initializer on this path; an absent argument's
         // other parameter is undefined.
@@ -2807,13 +3082,14 @@ function reachBag(
  */
 function bindAtRunTime(
     state: ReachState,
+    call: IrExpression,
     fn: IrFunction,
     args: readonly (Reached | undefined)[],
 ): Reached | undefined {
     const sites = state.bindings.get(fn) ?? [];
     sites.push([...args]);
     state.bindings.set(fn, sites);
-    return runtimeReturn(state, fn);
+    return returnedBy(state, call, fn, runtimeReturn(state, fn));
 }
 
 /**
@@ -3014,8 +3290,7 @@ function reachUnorderedFunction(state: ReachState, fn: IrFunction): void {
             const joined = parameter.rest
                 ? undefined
                 : joinedArgument(sites.map((site) => site[index]));
-            if (joined) state.values.set(parameter.local, joined);
-            else state.values.delete(parameter.local);
+            bindParameter(state, parameter.local, joined);
             if (parameter.initializer)
                 reachUnordered(state, parameter.initializer);
         }
@@ -3828,6 +4103,7 @@ function runtimeValueInner(
     }
     if (read.kind === "element")
         return (
+            particleElement(runtimeValue(state, read.object), read.index) ??
             elementOf(runtimeValue(state, read.object)) ??
             pushedElementOf(state, read.object) ??
             walkFilledElementOf(state, read.object) ??
@@ -3916,6 +4192,19 @@ function reachUnordered(state: ReachState, at: IrExpression | IrBlock): void {
     } finally {
         state.unorderedDepth--;
     }
+}
+
+/** Whether a call out of run order passes a value only generation holds (`heldByGeneration`). */
+function passesGenerationValue(state: ReachState, call: IrExpression): boolean {
+    return (
+        state.generationLocals.size > 0 &&
+        call.kind === "call" &&
+        call.arguments.some(
+            (argument) =>
+                !argument.spread &&
+                heldByGeneration(runtimeValue(state, argument.value)),
+        )
+    );
 }
 
 function reachUnorderedOnce(
@@ -4026,7 +4315,11 @@ function reachUnorderedOnce(
                 )
                     materialArgCalls.push(value);
                 if (name !== undefined) calls.push({ name, call: value });
-                else if (fn && state.engineFunctions.running.has(fn))
+                else if (
+                    fn &&
+                    (state.engineFunctions.running.has(fn) ||
+                        passesGenerationValue(state, value))
+                )
                     calls.push({ call: value, fn });
                 else if (keyed) stores.push(...keyed);
                 else if (
@@ -4085,7 +4378,7 @@ function reachUnorderedOnce(
                         argVals,
                     );
                 } else {
-                    bindAtRunTime(state, fn, argVals);
+                    bindAtRunTime(state, call, fn, argVals);
                 }
             } else if (name !== undefined)
                 profiledCreationRuns(

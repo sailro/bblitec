@@ -2894,6 +2894,210 @@ test("refuses a run-time read of a compressed graph generation decoded", () => {
     );
 });
 
+/** A program of generation-held values: `functions` at the module, `body` in its `main`. */
+const generationHeldSource = (functions: string, body: string): string => {
+    const names = [
+        "addBillboardSystemToScene",
+        "addToScene",
+        "animateParticleSystem",
+        "buildNodeParticleSet",
+        "createAnimationManager",
+        "createArcRotateCamera",
+        "createBox",
+        "createCsgFromMesh",
+        "createEngine",
+        "createMeshFromCsg",
+        "createNodeMaterialBlockLoader",
+        "createParticleBillboard",
+        "createPropertyAnimationClip",
+        "createPropertyAnimationGroup",
+        "createSceneContext",
+        "createSpriteRenderer",
+        "nodeInputBlock",
+        "onBeforeRender",
+        "parseNodeMaterialFromSnippet",
+        "parseNodeParticleSource",
+        "registerNodeParticleSet2D",
+        "registerScene",
+        "startEngine",
+        "startParticleSystem",
+    ];
+    return `import { ${names.join(", ")} } from "babylon-lite";
+type Engine = Awaited<ReturnType<typeof createEngine>>;
+type Scene = ReturnType<typeof createSceneContext>;
+type Particles = Awaited<ReturnType<typeof buildNodeParticleSet>>;
+type System = Particles["systems"][number];
+type Binding = ReturnType<typeof registerNodeParticleSet2D>;
+type Solid = ReturnType<typeof createCsgFromMesh>;
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+${functions}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+};
+const BUILT_SET = `const set = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH), { emitter: { x: 0, y: 1, z: 0 } });
+    const system = set.systems[0]!;`;
+const SHOWN_SYSTEM =
+    "addBillboardSystemToScene(scene, createParticleBillboard(system));";
+
+for (const [held, functions, body, spelled] of [
+    [
+        "a node-particle system",
+        `function warm(system: System): void {
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+}`,
+        `${BUILT_SET}
+    warm(system);
+    ${SHOWN_SYSTEM}`,
+        /create_node_particle_billboard\(\w+, 0, 0\)/,
+    ],
+    [
+        "a node-particle set, through a second function",
+        `function first(system: System): void { startParticleSystem(system); }
+function warm(set: Particles): void { first(set.systems[0]!); }`,
+        `${BUILT_SET}
+    warm(set);
+    ${SHOWN_SYSTEM}`,
+        /create_node_particle_billboard\(\w+, 0, 0\)/,
+    ],
+    [
+        "a CSG solid",
+        `function put(engine: Engine, scene: Scene, solid: Solid): void {
+    addToScene(scene, createMeshFromCsg(engine, solid));
+}`,
+        "put(engine, scene, createCsgFromMesh(createBox(engine, 1)));",
+        /void \w+put\([^]*?\) \{\s+bbl::add_to_scene\([^]*?read_baked_mesh/,
+    ],
+    [
+        "a property animation clip",
+        `function play(box: ReturnType<typeof createBox>, clip: ReturnType<typeof createPropertyAnimationClip>): void {
+    createPropertyAnimationGroup(createAnimationManager(), box, clip, { loop: true });
+}`,
+        `const box = createBox(engine, 1);
+    addToScene(scene, box);
+    play(box, createPropertyAnimationClip("slide", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: 2 }] }]));`,
+        /create_property_animation_clip\("slide"/,
+    ],
+    [
+        "a node material's block loader",
+        `async function load(engine: Engine, blockLoader: ReturnType<typeof createNodeMaterialBlockLoader>) {
+    return await parseNodeMaterialFromSnippet(engine, "", { json: '{"blocks":[]}', blockLoader });
+}`,
+        `const loader = createNodeMaterialBlockLoader([nodeInputBlock]);
+    const box = createBox(engine, 1);
+    box.material = await load(engine, loader);
+    addToScene(scene, box);`,
+        /create_node_material\(/,
+    ],
+    [
+        "a live pure-2D binding, in a frame callback",
+        `function move(binding: Binding, x: number): void {
+    binding.bridges[0]!.originPx[0] = x;
+}`,
+        `${BUILT_SET}
+    const binding = registerNodeParticleSet2D(createSpriteRenderer(engine, { layers: [] }), set, { pixelsPerUnit: 190 });
+    let x = 0;
+    onBeforeRender(scene, () => move(binding, ++x));`,
+        /void \w+move\([^]*?\) \{\s+bbl::upstream::set_node_particle_2d_origin\(0, 0, 0, \w+_x\);/,
+    ],
+] as const)
+    test(`runs a function called once with ${held}, which generation holds`, () => {
+        const { cpp } = compileIrSource(generationHeldSource(functions, body), {
+            fileName: "generation-held-argument.ts",
+        });
+        assert.match(cpp, spelled);
+    });
+
+for (const [where, build] of [
+    [
+        "a declaration",
+        `const solid = cut(engine, scene);
+    addToScene(scene, createMeshFromCsg(engine, solid));`,
+    ],
+    [
+        "an engine operation's argument",
+        "addToScene(scene, createMeshFromCsg(engine, cut(engine, scene)));",
+    ],
+    ["a function's argument", "put(engine, scene, cut(engine, scene));"],
+] as const)
+    test(`runs what else a function returning a value generation holds does, called as ${where}`, () => {
+        const source = (extra: string) =>
+            generationHeldSource(
+                `function cut(engine: Engine, scene: Scene): Solid {
+    ${extra}
+    return createCsgFromMesh(createBox(engine, 1));
+}
+function put(engine: Engine, scene: Scene, solid: Solid): void {
+    addToScene(scene, createMeshFromCsg(engine, solid));
+}`,
+                build,
+            );
+        const compile = (extra: string) =>
+            compileIrSource(source(extra), {
+                fileName: "generation-held-result.ts",
+            }).cpp;
+        const cpp = compile("addToScene(scene, createBox(engine, 3));");
+        assert.match(cpp, /BoxOptions\{3\.0f, 3\.0f, 3\.0f\}/);
+        // The box is added before the solid's mesh, whose call comes after.
+        assert.match(
+            cpp,
+            /_main\(\) \{[^]*?_cut\([^]*?(?:read_baked_mesh|_put\()/,
+        );
+        // A function doing nothing else goes with its value.
+        assert.doesNotMatch(compile(""), /_cut\(/);
+    });
+
+test("refuses a function's run-time use of a value only generation holds", () => {
+    const refuses = (functions: string, body: string, message: RegExp) =>
+        assert.throws(
+            () =>
+                compileIrSource(generationHeldSource(functions, body), {
+                    fileName: "generation-held-read.ts",
+                }),
+            message,
+        );
+    const consumed = /A value generation consumed is read at run time\./;
+    refuses(
+        "function log(system: unknown): void { console.log(system); }",
+        `${BUILT_SET}
+    log(system);`,
+        consumed,
+    );
+    refuses(
+        "function cut(engine: Engine): Solid { return createCsgFromMesh(createBox(engine, 1)); }",
+        "console.log(cut(engine));",
+        consumed,
+    );
+    // One call returns the run's own value.
+    refuses(
+        'function same(value: any): any { console.log("same"); return value; }',
+        `${BUILT_SET}
+    startParticleSystem(same(system));
+    console.log(same(3));`,
+        consumed,
+    );
+    // The test is true at one call, false at the other.
+    refuses(
+        `function warm(system?: System): void {
+    const one = () => 1;
+    console.log(one());
+    if (system) startParticleSystem(system);
+}`,
+        `${BUILT_SET}
+    warm(system);
+    warm();`,
+        /A call passing nothing where another passes a value only generation holds/,
+    );
+});
+
 /**
  * A node-material scene loading the textures its compressed graph's blocks
  * name, in a loop over the decoded blocks (`continue` past the others, a
