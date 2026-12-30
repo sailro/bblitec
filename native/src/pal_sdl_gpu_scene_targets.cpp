@@ -137,6 +137,24 @@ void create_transmission_color(GpuState& state) {
 #endif
 
 #if BBLITE_HAS_PBR_RENDERER
+SDL_GPUGraphicsPipeline* blit_pipeline_for(GpuState& state, SDL_GPUTextureFormat format,
+                                           SDL_GPUSampleCount samples) {
+    const auto key = std::make_pair(format, samples);
+    auto found = state.blit_pipelines.find(key);
+    if (found == state.blit_pipelines.end()) {
+        const OwnedSdlShader vertex =
+            load_shader(state.device, "blit.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, "mainVertex");
+        const OwnedSdlShader fragment = load_shader(
+            state.device, "blit.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, "mainFragment");
+        found = state.blit_pipelines
+                    .emplace(key, create_sdl_fullscreen_pipeline(
+                                      state.device, vertex, fragment, {&format, 1},
+                                      "SDL_CreateGPUGraphicsPipeline blit", {.samples = samples}))
+                    .first;
+    }
+    return found->second.get();
+}
+
 OwnedSdlPipeline build_metal_depth_copy_pipeline(SDL_GPUDevice* device) {
     const PinnedStage vertex =
         load_pinned_stage(device, "depth-copy.vert", SDL_GPU_SHADERSTAGE_VERTEX);

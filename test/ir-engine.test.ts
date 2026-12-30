@@ -19074,17 +19074,35 @@ main().catch(console.error);
         ],
     );
     // The factories are composed from the manifest's tasks, as the CLI composes them.
-    buildIrNative(t, "ir-engine-native/screen-space", cpp, manifest.features, {
-        emit: {
-            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
-            screenSpaceTasks: await Promise.all(
-                manifest.screenSpaceTasks.map(async (task) => ({
-                    manifest: task,
-                    composed: await composeScreenSpaceTask(task),
-                })),
-            ),
+    const built = buildIrNative(
+        t,
+        "ir-engine-native/screen-space",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                screenSpaceTasks: await Promise.all(
+                    manifest.screenSpaceTasks.map(async (task) => ({
+                        manifest: task,
+                        composed: await composeScreenSpaceTask(task),
+                    })),
+                ),
+            },
         },
-    });
+    );
+    // The factories' unit reads the light the contact producer follows.
+    if (built)
+        runNativeFixtureCompiler(built.tools, [
+            ...irRuntimeMacroFlags(manifest.features),
+            "/Zs",
+            "/I",
+            resolve(built.directory, "upstream/include"),
+            resolve(
+                built.directory,
+                "upstream/src/frame_graph_screen_space.cpp",
+            ),
+        ]);
 });
 
 test("a Lite engine tap adopts its audio context and disposes the stream without static sound playback", (t) => {
