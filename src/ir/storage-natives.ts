@@ -3279,6 +3279,34 @@ export function analyzeNativeAllocations(
         }
         return memberLists.get(root) ?? [];
     };
+    const storedByRoot = new Map<
+        Native,
+        readonly (readonly [string, readonly Allocation[]])[]
+    >();
+    /** The fields something stores of the plain objects of a group, each with the values they hold there. */
+    const storedFields = (root: Native) =>
+        memo(storedByRoot, root, () => {
+            const layouts = members(root).filter(isLayout);
+            return fieldNames(layouts).flatMap((name) => {
+                const slots = layouts.flatMap(
+                    (layout) => fields.get(`${layout.id}.${name}`) ?? [],
+                );
+                return slots.some(
+                    (slot) => placeStores.has(slot) || spreadCopies.has(slot),
+                )
+                    ? [
+                          [
+                              name,
+                              [
+                                  ...new Set(
+                                      slots.flatMap((slot) => slot.values),
+                                  ),
+                              ],
+                          ] as const,
+                      ]
+                    : [];
+            });
+        });
     // A closure's type is its cells', an array's or a map's its
     // elements': one whose type contains itself has none, and is dynamic.
     // Globals are no cells, and a dynamic one holds a function boxed.
@@ -5309,25 +5337,15 @@ export function analyzeNativeAllocations(
             const targetLayouts = members(find(target)).filter(isLayout);
             for (const root of layoutRoots(source)) {
                 if (escaped.has(root)) continue;
-                const fromLayouts = members(root).filter(isLayout);
-                for (const name of fieldNames(fromLayouts)) {
-                    if (leftOut(name)) continue;
-                    const fromSlots = fromLayouts.flatMap(
-                        (layout) => fields.get(`${layout.id}.${name}`) ?? [],
-                    );
-                    const stored = fromSlots.some(
-                        (slot) =>
-                            (placeStores.get(slot)?.length ?? 0) > 0 ||
-                            (spreadCopies.get(slot)?.length ?? 0) > 0,
-                    );
-                    if (!stored) continue;
-                    const fromValues = fromSlots.flatMap((slot) => slot.values);
+                for (const [name, values] of storedFields(root)) {
                     if (
-                        fromValues.length > 0 &&
-                        fromValues.every(
-                            (each) =>
-                                isCandidate(each) && !escaped.has(find(each)),
-                        )
+                        leftOut(name) ||
+                        (values.length > 0 &&
+                            values.every(
+                                (each) =>
+                                    isCandidate(each) &&
+                                    !escaped.has(find(each)),
+                            ))
                     )
                         continue;
                     for (const layout of targetLayouts)
