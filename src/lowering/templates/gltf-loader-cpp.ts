@@ -26,6 +26,7 @@ import {
     gltfMaterialStagesCpp,
     gltfMaterialStagingCpp,
     gltfPrimitiveDecodeCpp,
+    gltfTopologyReader,
 } from "./gltf-document-cpp.js";
 /**
  * The generated glTF loader.
@@ -1124,7 +1125,7 @@ PreparedGltfMeshMeta prepare_planned_mesh_meta(
     const ts::JsonValue setup = required(planned, "setup");
     meta.source_clockwise = required(setup, "clockwise").as_boolean();
     const ts::JsonValue topology_value = required(setup, "topology");
-    gltf_primitive_topology(topology_value.as_string_view());
+    ${gltfTopologyReader(nonTrianglePrimitives)}(topology_value.as_string_view());
     const ts::JsonValue& planned_geometry = planned_geometries.at(unsigned_value(required(planned, "geometry")));
     const auto planned_skin = optional(planned, "skin");
     const auto planned_morph = optional(planned, "morph");

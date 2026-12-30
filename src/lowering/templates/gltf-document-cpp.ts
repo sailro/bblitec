@@ -268,6 +268,12 @@ const skinStreamPointers = (set: SkinSet): string => {
     const std::uint8_t* w${set}_ptr = (joints${suffix} && weights${suffix}) ? fast_packed_float_stream(buffer, container, views, *weights${suffix}, 4, vertex_count) : nullptr;`;
 };
 
+/** The native reader of a prepared primitive's topology. */
+export const gltfTopologyReader = (nonTrianglePrimitives: boolean): string =>
+    nonTrianglePrimitives
+        ? "gltf_primitive_topology"
+        : "gltf_triangle_topology";
+
 /** One vertex's joints and weights of a set, from its packed streams or by component. */
 const skinStreamDecode = (set: SkinSet): string => {
     const suffix = set || "";
@@ -333,8 +339,8 @@ MeshTopology gltf_primitive_topology(std::string_view topology) {
         throw std::runtime_error("Unsupported prepared glTF topology.");
     return MeshTopology::triangles;
 }`
-        : `/** The native transport of a prepared primitive's WebGPU topology. */
-MeshTopology gltf_primitive_topology(std::string_view topology) {
+        : `/** The same transport in a loader that draws triangles alone. */
+MeshTopology gltf_triangle_topology(std::string_view topology) {
     if (topology != "triangle-list")
         throw std::runtime_error("Only triangle-list glTF primitives are supported.");
     return MeshTopology::triangles;
@@ -367,7 +373,7 @@ ModelGeometry decode_gltf_primitive(
     const bool flat_normal = streams.flat_normal;
     const bool opaque_colors = colors && component_count(colors->type) < 4;
     ModelGeometry geometry;
-    geometry.topology = gltf_primitive_topology(topology);
+    geometry.topology = ${gltfTopologyReader(nonTrianglePrimitives)}(topology);
     const std::size_t vertex_count = positions.count;
     geometry.vertices.resize(vertex_count);
     const std::uint8_t* pos_ptr = fast_packed_float_stream(buffer, container, views, positions, 3, vertex_count);

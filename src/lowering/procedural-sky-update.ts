@@ -368,10 +368,6 @@ export function lowerProceduralSkyUpdate(
         symbolName: "updateProceduralSkyEnvironment",
         header: "",
         source: `#include <bblite/pal_procedural_sky_environment.hpp>\n#include <bblite/pal_procedural_sky.hpp>\nnamespace bbl {
-static void write_procedural_environment_harmonics(EnvironmentState& target, const std::vector<float>& source) {
-    if(source.size()!=target.spherical_harmonics.size()*4) throw std::runtime_error("Invalid sky harmonic storage.");
-    for(std::size_t i=0;i<target.spherical_harmonics.size();++i) target.spherical_harmonics[i]={source[i*4],source[i*4+1],source[i*4+2]};
-}
 static void invalidate_procedural_scene_uniforms(Scene& scene) {\n${invalidate}\n}
 ${source}\n}\n`,
     };

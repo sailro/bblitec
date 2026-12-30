@@ -100,6 +100,15 @@ inline std::shared_ptr<ProceduralSkyImage> procedural_sky_decode_image(js::Array
     image->encoded.bytes.assign(bytes.data(), bytes.data() + bytes.byte_length());
     return image;
 }
+/** The irradiance polynomials of a sky's vec4 harmonic lanes. */
+inline void write_procedural_environment_harmonics(EnvironmentState& target,
+                                                   const std::vector<float>& source) {
+    if (source.size() != target.spherical_harmonics.size() * 4)
+        throw std::runtime_error("Invalid procedural sky harmonic storage.");
+    for (std::size_t index = 0; index < target.spherical_harmonics.size(); ++index)
+        target.spherical_harmonics[index] = {source[index * 4], source[index * 4 + 1],
+                                             source[index * 4 + 2]};
+}
 inline std::shared_ptr<ProceduralSkyTextureFacade> procedural_sky_texture_facade(
     const std::shared_ptr<ProceduralSkyGpu>& gpu, const std::shared_ptr<TextureData>& brdf,
     const std::vector<float>& irradiance, double lod, const std::vector<float>& harmonics) {
@@ -113,11 +122,7 @@ inline std::shared_ptr<ProceduralSkyTextureFacade> procedural_sky_texture_facade
     value.specular_rgba16f = true;
     value.brdf_lut = *brdf;
     value.lod_generation_scale = static_cast<float>(lod);
-    if (harmonics.size() != value.spherical_harmonics.size() * 4)
-        throw std::runtime_error("Invalid procedural sky harmonic storage.");
-    for (std::size_t index = 0; index < value.spherical_harmonics.size(); ++index)
-        value.spherical_harmonics[index] = {harmonics[index * 4], harmonics[index * 4 + 1],
-                                            harmonics[index * 4 + 2]};
+    write_procedural_environment_harmonics(value, harmonics);
     return result;
 }
 
