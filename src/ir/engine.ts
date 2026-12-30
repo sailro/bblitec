@@ -655,7 +655,6 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker, !pageRealm);
     // Once the folds and the settled awaits took theirs.
     hoistNestedAwaits(program, checker);
-    recordLocalInitializers(program, checker);
     // A settled frame yield's promise is gone: its executor's functions too.
     const settledAwaits = [
         ...helpers,
@@ -11957,11 +11956,20 @@ function inlineGlobalAliases(
 ): void {
     const aliases = new Map<IrLocal, IrExpression>();
     for (const fn of program.functions)
-        for (const local of fn.locals) {
-            const initializer = localInitializer(local);
-            if (initializer && isGlobalObject(initializer))
-                aliases.set(local, initializer);
-        }
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned &&
+                    isGlobalObject(statement.initializer)
+                )
+                    aliases.set(statement.local, statement.initializer);
+            },
+        );
+    const declarations = new Map(aliases);
     /** The global object `value` names, itself or through an alias. */
     const named = (value: IrExpression | undefined) => {
         const read = value && unview(value);
@@ -12032,12 +12040,12 @@ function inlineGlobalAliases(
     }
     for (const local of others) aliases.delete(local);
     if (aliases.size === 0) return;
-    const declarations = new Set(
-        [...aliases.keys()].map((local) => localInitializer(local)),
+    const dropped = new Set(
+        [...aliases.keys()].map((local) => declarations.get(local)),
     );
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
-            if (declarations.has(expression))
+            if (dropped.has(expression))
                 return {
                     node: expression.node,
                     type: expression.type,
