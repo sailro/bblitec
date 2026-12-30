@@ -1137,9 +1137,7 @@ struct GpuScreenSpaceProgram {
 #if BBLITE_GEOMETRY_VELOCITY
 /**
  * A velocity renderable's GPU state, by mesh slot: the previous bone
- * palette and morph weights either family's deformation snapshots, and a
- * PBR renderable's `gm` block as a buffer for a vertex stage the shader compile demoted it in (a stage
- * keeping it in a uniform slot reads the history's block directly). Each
+ * palette and morph weights either family's deformation snapshots. Each
  * resource keeps its own transfer buffer, cycled per write.
  */
 struct GpuGeometryVelocity {
@@ -1151,10 +1149,8 @@ struct GpuGeometryVelocity {
     std::uint32_t bone_texels = 0;
     SDL_GPUBuffer* morph = nullptr;
     std::uint32_t morph_bytes = 0;
-    SDL_GPUBuffer* block = nullptr;
     Staging bones_staging;
     Staging morph_staging;
-    Staging block_staging;
 };
 #endif
 
@@ -2379,21 +2375,18 @@ void write_pinned_bone_texture(GpuState& state, GpuMesh& mesh, const MeshRecord&
 /**
  * The uploads of a geometry task's velocity renderables
  * (`VelocitySink`), recorded into the frame's command buffer ahead of the
- * task's pass: the previous palette into an rgba32float row, the previous
- * weights into a storage buffer, and the `gm` block into its buffer once a
- * demoted stage asked for one (`pbr_velocity_block_buffer`).
+ * task's pass: the previous palette into an rgba32float row and the previous
+ * weights into a storage buffer.
  */
 struct SdlVelocitySink {
     GpuState& state;
     GpuGeometryTask& task;
     SDL_GPUCommandBuffer* command;
-    void block(MeshHandle mesh, std::span<const float> floats);
+    /** A draw pushes the history's `gm` block as a uniform: nothing to upload. */
+    void block(MeshHandle, std::span<const float>) {}
     void bones(MeshHandle mesh, std::span<const float> floats);
     void morph(MeshHandle mesh, std::span<const float> floats);
 };
-
-/** The `gm` block buffer a demoted vertex stage binds, made from the history's block. */
-SDL_GPUBuffer* pbr_velocity_block_buffer(GpuState& state, GpuGeometryTask& task, MeshHandle mesh);
 
 /** Drops a task's velocity GPU state; the next update rewrites what a draw binds. */
 void release_geometry_velocity(GpuState& state, GpuGeometryTask& task);
