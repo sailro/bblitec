@@ -42,7 +42,11 @@ import {
     typedArrayClassElementCpp,
 } from "../compiler/data-types/typed-arrays.js";
 import { BUILTIN_ACCESSOR_KEYS } from "../compiler/shared-tables.js";
-import { STORAGE_METHODS, WEB_STORAGE_AREAS } from "../compiler/web-storage.js";
+import {
+    STORAGE_METHODS,
+    WEB_STORAGE_AREAS,
+    webStorageAreaCpp,
+} from "../compiler/web-storage.js";
 import {
     constructedEventFieldsCpp,
     eventRecordCpp,
@@ -3318,6 +3322,26 @@ function clipboardCpp(spelling: IntrinsicSpelling): string {
     })`;
 }
 
+/** The members of `screen`, each with the window's metric it reads (`ScreenMetrics`). */
+const SCREEN_MEMBERS = [
+    ["width", "width"],
+    ["height", "height"],
+    ["availWidth", "available_width"],
+    ["availHeight", "available_height"],
+    ["colorDepth", "color_depth"],
+    ["pixelDepth", "color_depth"],
+] as const;
+
+/** A metric of the screen the window is on. A program reading it runs in a window realm (`readsScreen`). */
+function screenMetricCpp(
+    spelling: IntrinsicSpelling,
+    field: (typeof SCREEN_MEMBERS)[number][1],
+): string {
+    if (spelling.workerModule())
+        return spelling.refuse("A worker does not have a screen.");
+    return `bbl::pal::window_screen_metrics().${field}`;
+}
+
 /**
  * The library globals read as values: the program's engine's document
  * roots (`IR_DOCUMENT_ROOTS`), each a retained UI element, spelled on the
@@ -3473,7 +3497,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         ] => [
             area,
             () => ({
-                cpp: `bbl::ir::storage_value(${WEB_STORAGE_AREAS[area].cpp})`,
+                cpp: webStorageAreaCpp(area),
                 held: "value",
             }),
         ],
@@ -3499,60 +3523,18 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         }),
     ],
     ["performance.memory", () => ({ cpp: "bbl::ir::Value()", held: "value" })],
-    [
-        "screen.width",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().width"
-                : "1920.0",
-            held: "number",
-        }),
-    ],
-    [
-        "screen.height",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().height"
-                : "1080.0",
-            held: "number",
-        }),
-    ],
-    [
-        "screen.availWidth",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().available_width"
-                : "1920.0",
-            held: "number",
-        }),
-    ],
-    [
-        "screen.availHeight",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().available_height"
-                : "1080.0",
-            held: "number",
-        }),
-    ],
-    [
-        "screen.colorDepth",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().color_depth"
-                : "24.0",
-            held: "number",
-        }),
-    ],
-    [
-        "screen.pixelDepth",
-        (spelling) => ({
-            cpp: spelling.realm()
-                ? "bbl::pal::window_screen_metrics().color_depth"
-                : "24.0",
-            held: "number",
-        }),
-    ],
+    ...SCREEN_MEMBERS.map(
+        ([member, field]): [
+            string,
+            (spelling: IntrinsicSpelling) => SpelledIntrinsic,
+        ] => [
+            `screen.${member}`,
+            (spelling) => ({
+                cpp: screenMetricCpp(spelling, field),
+                held: "number",
+            }),
+        ],
+    ),
     [
         "navigator.userAgent",
         () => ({
@@ -3649,10 +3631,14 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
         }),
     ],
     ["document.title", () => ({ cpp: DOCUMENT_TITLE_CPP, held: "string" })],
+    // One object a realm, its members read where the program reads them.
     [
         "screen",
-        () => ({
-            cpp: `([]() -> bbl::ir::Value { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"width", "height", "availWidth", "availHeight", "colorDepth", "pixelDepth"}); return bbl::ir::make_object(shape, {bbl::ir::Value(1920.0), bbl::ir::Value(1080.0), bbl::ir::Value(1920.0), bbl::ir::Value(1080.0), bbl::ir::Value(24.0), bbl::ir::Value(24.0)}); }())`,
+        (spelling) => ({
+            cpp: `bbl::ir::screen_value({${SCREEN_MEMBERS.map(
+                ([member, field]) =>
+                    `{${cppStringLiteral(member)}, [] { return ${screenMetricCpp(spelling, field)}; }}`,
+            ).join(", ")}})`,
             held: "value",
         }),
     ],
@@ -9007,7 +8993,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [message, name] = plainArguments(call, spelling, 0, 2);
             return {
-                cpp: `bbl::ir::make_named_error(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
+                cpp: `bbl::ir::make_dom_exception(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
                 held: "value",
             };
         },
@@ -9287,7 +9273,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ...IR_ERROR_CLASSES,
             // Not a base: `super()` spells a message-first error.
             ["AggregateError", "bbl::ir::aggregate_error_class"] as const,
-            ["DOMException", "bbl::ir::error_class"] as const,
+            ["DOMException", "bbl::ir::dom_exception_class"] as const,
         ].map(([name, table]): [string, (value: string) => string] => [
             name,
             (value) => `bbl::ir::instance_of(${value}, ${table})`,

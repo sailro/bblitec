@@ -1813,6 +1813,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "the ECMAScript Blob, URL object-URL, anchor download, and file-input objects -- host services with no pinned Babylon module",
         consumers: CMAKE,
     },
+    "browser:file-system": {
+        provenance:
+            "the File System Access API's showDirectoryPicker and its FileSystemHandle objects -- host services with no pinned Babylon module",
+        consumers: CMAKE,
+    },
     "platform:workers": {
         provenance:
             "the HTML dedicated Worker, module graph, event loop and structured-clone host services",

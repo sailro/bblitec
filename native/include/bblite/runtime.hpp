@@ -343,6 +343,7 @@ struct DroppedFiles {
     std::size_t count = 0;
     std::vector<std::uint8_t> bytes;
     std::string name;
+    double last_modified = 0;
 };
 
 /** A file drag over the window: dragenter, dragover, dragleave or drop. */
@@ -447,6 +448,31 @@ struct UiScrollIntoView {
     static Alignment alignment(std::string_view value);
     void set_behavior(std::string_view value);
     void set_container(std::string_view value);
+};
+
+/** A call the projection answers at one control, once per revision. */
+struct UiControlRequest {
+    UiElementHandle element{};
+    std::uint64_t revision = 0;
+    bool operator==(const UiControlRequest&) const = default;
+    void ask(UiElementHandle control) {
+        element = control;
+        ++revision;
+    }
+};
+
+/** The latest request of each kind. */
+struct UiControlRequests {
+    /** The control whose text select() selects. */
+    UiControlRequest text_selection;
+    /** The color input whose picker a click opens. */
+    UiControlRequest color_picker;
+    bool operator==(const UiControlRequests&) const = default;
+    void forget(UiElementHandle control) {
+        for (auto* request : {&text_selection, &color_picker})
+            if (request->element == control)
+                request->element = {};
+    }
 };
 
 /** A scrollLeft/scrollTop write in CSS pixels; the projection clamps it to the scroll range. */
@@ -5763,6 +5789,12 @@ struct UiElementRecord {
         bool italic = false;
         std::string families = "sans-serif";
     };
+    /** Where a text's glyphs and shadow paint, in backing coordinates: the display that shapes it
+     * writes it once, for the clears that follow in the program. */
+    struct CanvasTextInk {
+        double left = 0.0, top = 0.0, right = 0.0, bottom = 0.0;
+        std::atomic<bool> known = false;
+    };
     struct CanvasDrawCommand {
         enum class Kind { Fill, FillRect, Blit, Text } kind = Kind::Fill;
         /** A fill's contours one after the other, or a blit's destination quad. */
@@ -5789,6 +5821,9 @@ struct UiElementRecord {
         std::string text_baseline = "alphabetic";
         std::string shadow_color = "rgba(0,0,0,0)";
         double shadow_blur = 0.0;
+        /** What clears erased of a text, and where it paints. */
+        std::vector<std::array<CanvasPoint, 4>> cleared;
+        std::shared_ptr<CanvasTextInk> ink;
     };
     /** Canvas2D's current transformation matrix: x' = a x + c y + e, y' = b x + d y + f. */
     struct CanvasTransform {
@@ -5878,7 +5913,6 @@ struct UiElementRecord {
     bool markup_content_overridden = false;
     /** Materialized static-markup nodes owned by this element. */
     std::vector<UiElementRef> markup_children;
-    std::vector<js::Callback<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
     FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
@@ -6050,17 +6084,6 @@ struct PageInputCapture {
     PressCapture<std::pair<std::uint64_t, std::uint64_t>> touches;
 };
 
-/** Dispatches to the element's `type` listeners; the list outlives a listener that grows the
- * element arena or removes it. */
-inline void dispatch_ui_listeners(const UiElementRecord& record, const std::string& type,
-                                  const PlatformMouseEvent& event) {
-    const auto found = record.event_callbacks.find(type);
-    if (found == record.event_callbacks.end())
-        return;
-    const auto listeners = found->second;
-    listeners->dispatch(event);
-}
-
 /** One recyclable object-URL slot. Generation prevents stale-handle reuse. */
 struct ObjectUrlRecord {
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
@@ -6117,9 +6140,10 @@ private:
 /** Exact bytes consented to at selection time; no pathname is retained. */
 struct BrowserFileRecord {
     BrowserFileRecord(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                      double selected_last_modified,
                       std::shared_ptr<BrowserFileStorage> selected_storage)
         : bytes(std::move(selected_bytes)), display_name(std::move(selected_display_name)),
-          storage(std::move(selected_storage)) {
+          last_modified(selected_last_modified), storage(std::move(selected_storage)) {
         if (!storage) {
             throw std::runtime_error("Native selected-file storage is unavailable.");
         }
@@ -6129,10 +6153,12 @@ struct BrowserFileRecord {
     BrowserFileRecord& operator=(const BrowserFileRecord&) = delete;
     ~BrowserFileRecord() { storage->release(bytes.size()); }
 
-    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name) {
+    void replace(std::vector<std::uint8_t> selected_bytes, std::string selected_display_name,
+                 double selected_last_modified) {
         storage->resize(bytes.size(), selected_bytes.size());
         bytes.swap(selected_bytes);
         display_name.swap(selected_display_name);
+        last_modified = selected_last_modified;
         projection.reset();
     }
 
@@ -6142,6 +6168,7 @@ struct BrowserFileRecord {
 
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    double last_modified;
     /** The program's FileList of this selection (`project_once`). */
     mutable std::any projection;
 
@@ -6420,6 +6447,8 @@ struct Engine {
      * the window loses focus or its text input stops (`pal::observe_text_composition`).
      */
     bool text_composing = false;
+    /** Whether the last keydown was canceled, so the text its key types is dropped. */
+    bool key_text_withheld = false;
     /** The engine draws into a Window realm's DOM canvas (the pin's `isDomCanvas`). */
     bool dom_canvas = false;
     /** The pin's `resizeSurface`, installed on every realm engine; frame heads run it. */
@@ -6576,13 +6605,13 @@ struct Engine {
     bool ui_diagnostic_safe_area_read = false;
     /** Pointer and touch presses inside and outside the page viewport. */
     PageInputCapture ui_page_capture{};
-    /** The control whose text select() last selected; the projection applies each revision. */
-    UiElementHandle ui_text_selection{};
-    std::uint64_t ui_text_selection_revision = 0;
+    UiControlRequests ui_control_requests;
     /** Scroll requests the projection has not applied yet, in call order. */
     std::vector<std::pair<UiElementHandle, UiScrollRequest>> ui_scroll_requests;
     /** Whether a script element exists, so insertions look for scripts to prepare. */
     bool ui_has_scripts = false;
+    /** Whether a radio input exists, so insertions keep one checked in each group. */
+    bool ui_has_radios = false;
     /** Direct document children in live DOM attachment order. */
     std::vector<UiElementRef> ui_root_children;
     struct DocumentRoots {
@@ -6590,8 +6619,6 @@ struct Engine {
         [[nodiscard]] bool active() const noexcept { return html.value != invalid_handle; }
     } ui_document_roots;
     std::function<void(UiElementHandle, const std::string&)> ui_attribute_changed;
-    /** A Window display's details `open` change goes to the realm, whose change fires `toggle`. */
-    std::function<void(UiElementHandle)> ui_details_toggled;
     /** A link's default action (`ui_set_link_navigation`); set by a program with links. */
     void (*ui_link_navigation)(const std::string& url) = nullptr;
     /** A realm host can synchronously publish pending edits before a source layout read. */
@@ -8115,7 +8142,6 @@ struct UiElementLeaseTable {
         visitor(record.children);
         visitor(record.markup_owner);
         visitor(record.markup_children);
-        visitor(record.click_callbacks);
         for (const auto& [event, listeners] : record.event_callbacks)
             visitor(listeners);
         visitor(record.file_change_callbacks);
@@ -8159,8 +8185,7 @@ inline void reclaim_ui_elements(Engine& engine) {
             engine.ui_element_retired(element);
         if (engine.ui_focused_element == element)
             engine.ui_focused_element = {};
-        if (engine.ui_text_selection == element)
-            engine.ui_text_selection = {};
+        engine.ui_control_requests.forget(element);
         std::erase_if(engine.ui_scroll_requests,
                       [&](const auto& request) { return request.first == element; });
         // Moved out first: destroying the references can end more leases,

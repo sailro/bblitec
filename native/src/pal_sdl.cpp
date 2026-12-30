@@ -509,8 +509,7 @@ static pal::Iteration<int> run_engine_iterations(Engine& engine) {
                 flush_frame_gpu_retirements(engine);
 #endif
             // The page unloads once its frames end, however they end.
-            dispatch_page_lifecycle(engine,
-                                    [](auto& callback, const auto& payload) { callback(payload); });
+            dispatch_page_lifecycle(engine);
             co_return 0;
         }
     }

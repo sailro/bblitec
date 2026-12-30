@@ -43,6 +43,10 @@ std::atomic<bool> saw_canvas = false;
 #if BBLITE_HAS_ENGINE
 bool replayed_after_canvas = false;
 #endif
+/** Entries a canvas that presents every fourth frame holds back; the last is a key. */
+bool slow_canvas = false;
+std::atomic<int> keys_down = 0;
+std::vector<int> keys_at_capture;
 bool reject_first_checkpoint = false;
 bool checked_cleanup = false;
 int presentation_count = 0;
@@ -93,6 +97,14 @@ void request_ready_frame(bbl::pal::WorkerRealm& realm, bbl::UiElementHandle canv
         request_ready_frame(realm, canvas, run, frame + 1);
     });
 }
+void publish_every_fourth(bbl::pal::WorkerRealm& realm, std::shared_ptr<bbl::pal::OffscreenRun> run,
+                          int frame = 0) {
+    realm.request_animation_frame([&realm, run, frame](double) {
+        if (frame % 4 == 0)
+            run->publish(40, 40, std::make_shared<ReadyImage>());
+        publish_every_fourth(realm, run, frame + 1);
+    });
+}
 #if BBLITE_HAS_ENGINE
 // Present the loading document for longer than the entire engine capture.
 void delayed_canvas(bbl::pal::WorkerRealm& realm, int remaining) {
@@ -125,6 +137,8 @@ std::string environment_variable(const char* name) {
         return "1";
     if (engine_capture && key == "BBLITE_INPUT_REPLAY")
         return "KeyA";
+    if (slow_canvas && key == "BBLITE_INPUT_REPLAY")
+        return "-,KeyA,-,-,-,KeyB";
     if (key == "BBLITE_MAX_FRAMES")
         return "9";
     if (key == "BBLITE_SCREENSHOT_FRAME")
@@ -174,6 +188,7 @@ struct ScreenshotPresenter final : WindowPresenter {
                 return false;
             }
             captures.push_back(capture);
+            keys_at_capture.push_back(keys_down);
             write_file(capture, "fresh");
         }
         ++presentation_count;
@@ -355,6 +370,26 @@ int main() {
                },
                engine_options) == 1);
     assert(captures.empty());
+
+    // The canvas holds the tape back, and each capture waits for the entries before its frame.
+    slow_canvas = true;
+    checkpoint_frames = "2";
+    captures.clear();
+    keys_at_capture.clear();
+    assert(run_window_application(
+               [](WorkerRealm& realm) {
+                   auto& engine = window_document_engine();
+                   const auto canvas = ui_create_element(engine, "canvas");
+                   ui_append_to_root(engine, canvas);
+                   on_dom_keyboard(engine, DomEventTarget::window(), "keydown", 1,
+                                   [](const PlatformKeyboardEvent&) { ++keys_down; });
+                   publish_every_fourth(realm, window_canvas(canvas)->rendering_context());
+               },
+               engine_options) == 0);
+    assert((captures == std::vector<std::string>{parsed[1].path, final_path}));
+    assert((keys_at_capture == std::vector<int>{1, 2}));
+    slow_canvas = false;
+    captures.clear();
 
 #if BBLITE_HAS_ENGINE
     engine_capture = true;

@@ -173,8 +173,8 @@ inline std::string string_to_base64(const std::string& input) {
 /** Forgiving-base64 decode into raw bytes, or an InvalidCharacterError. */
 inline std::vector<std::uint8_t> base64_to_bytes(std::string_view input) {
     const auto invalid = [] {
-        return NamedError("InvalidCharacterError",
-                          "The string to be decoded is not correctly encoded.");
+        return make_dom_exception("The string to be decoded is not correctly encoded.",
+                                  "InvalidCharacterError");
     };
     std::string data;
     data.reserve(input.size());

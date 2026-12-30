@@ -363,9 +363,7 @@ int main() {
         event.motion.y = 25;
         assert(!handle_ui_rml_event(runtime, event));
         // A canceled DOM click withholds the native activation, not the end of :active.
-        int clicks = 0, activations = 0;
-        // What the display of a Window adds for the activation the realm runs.
-        ui_element(engine, button).click_callbacks.push_back([&] { ++activations; });
+        int clicks = 0;
         on_dom_pointer(engine, DomEventTarget::node(button), "click", 903,
                        [&](const PlatformMouseEvent& click) {
                            if (++clicks == 1)
@@ -406,13 +404,13 @@ int main() {
         assert(!handle_ui_rml_event(runtime, event));
         event.motion.x = 145;
         assert(!handle_ui_rml_event(runtime, event));
-        assert(!raw->IsPseudoClassSet("active") && clicks == 1 && activations == 0);
+        assert(!raw->IsPseudoClassSet("active") && clicks == 1);
         press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
         press.button.down = true;
         assert(!send() && raw->IsPseudoClassSet("active"));
         press.type = SDL_EVENT_MOUSE_BUTTON_UP;
         press.button.down = false;
-        assert(!send() && clicks == 2 && activations == 1);
+        assert(!send() && clicks == 2);
         assert(!raw->IsPseudoClassSet("active"));
 
         // A key reveals pointer focus before capture, even if its default is withheld.
@@ -559,8 +557,6 @@ int main() {
         ui_append_child(engine, port, inner);
         ui_append_to_root(engine, port);
         std::string events;
-        int port_activations = 0;
-        ui_element(engine, port).click_callbacks.push_back([&] { ++port_activations; });
         const auto owner = DomEventTarget::node(port);
         for (const auto* name :
              {"pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"})
@@ -584,8 +580,7 @@ int main() {
         pointer(true, true, 1);
         pointer(false, true, 1);
         assert(events == "pointerdown@0 mousedown@1 pointerup@0 mouseup@0 ");
-        assert(port_activations == 0 &&
-               runtime.projected_elements.at(port.value).element->GetScrollTop() == 40);
+        assert(runtime.projected_elements.at(port.value).element->GetScrollTop() == 40);
         events.clear();
         pointer(true, true, 2);
         on_dom_pointer(engine, owner, "pointermove", 905,
@@ -1105,25 +1100,22 @@ int main() {
             realm.close();
         };
         on_dom_pointer(engine, DomEventTarget::node(button), "click", 2,
-                       [finish](const PlatformMouseEvent&) {
+                       [](const PlatformMouseEvent&) {
                            assert(input_phase.load() == 1 && animation_count == animation_at_down);
                            assert(moved == motion_count);
                            assert(native_pointer_down.load() == (prevent_down ? 0 : 1));
                            assert(!dom_clicked);
                            dom_clicked = true;
-                           // A prevented pointerdown never reaches the native summary,
-                           // so its default action (below) does not run.
-                           if (prevent_down)
-                               finish();
                        });
-        // The summary's native default opens its details after the DOM click. A slow realm
+        // The summary's native default opens its details after the DOM click, which a prevented
+        // pointerdown does not withhold in Chromium either. A slow realm
         // widens the window in which a display that did not wait for it would present or
         // advance repaint.
         engine.ui_attribute_changed = [finish, details](UiElementHandle changed,
                                                         std::string_view name) {
             if (changed != details || name != "open")
                 return;
-            assert(!prevent_down && dom_clicked);
+            assert(dom_clicked);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             assert(input_phase.load() == 1 && animation_count == animation_at_down);
             finish();

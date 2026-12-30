@@ -82,6 +82,19 @@ void program_view_aliases(Copy method, bool view_first) {
     require(transfer || ir::element_number(bytes, 4.0) == 9.0, "Receiver changed sender");
 }
 
+/** What a file or folder handle holds, kept in a database. */
+void stored_file_system_entries() {
+    auto packet = js::serialize_message(ir::Value());
+    const pal::FileSystemEntry folder{"C:/Users/café/saves", "saves", true},
+        file{"C:/Users/café/saves/a.bin", "a.bin", false};
+    for (const auto& entry : {folder, file}) {
+        packet.nodes.assign({entry});
+        const auto restored = pal::deserialize_from_storage(pal::serialize_for_storage(packet));
+        const auto* read = std::get_if<pal::FileSystemEntry>(&restored.nodes.at(0));
+        require(read && *read == entry, "Changed a file system entry in storage");
+    }
+}
+
 #if BBLITE_WEB_OBJECTS
 void program_data_view(Copy method) {
     const js::CollectOnExit collect;
@@ -89,7 +102,8 @@ void program_data_view(Copy method) {
     const auto view = ir::make_data_view(buffer, ir::Value(3.0), ir::Value(5.0));
     const auto blob = ir::make_blob_bytes({3, 5, 7}, "text/plain");
     const auto other = ir::structured_clone(blob);
-    const auto file = ir::blob_value(js::Blob::from_bytes({0, 7, 255}, "text/plain", "café.txt"));
+    const auto file = ir::blob_value(js::Blob::from_bytes(
+        {0, 7, 255}, "text/plain", pal::FileIdentity{"café.txt", 1700000000123.0}));
     const ir::Value source(js::Array<ir::Value>{view, buffer, view, blob, blob, other, file, file});
     const auto copy = program_copy(source, buffer, method);
     const auto received = ir::element(copy, 3.0);
@@ -110,6 +124,7 @@ void program_data_view(Copy method) {
     const auto restored_file = ir::element(restored, 6.0);
     require(ir::get(received_file, "name") == ir::Value(std::string("café.txt")) &&
                 ir::get(restored_file, "name") == ir::get(received_file, "name") &&
+                ir::get(restored_file, "lastModified") == ir::Value(1700000000123.0) &&
                 ir::get(restored_file, "type") == ir::get(blob, "type") &&
                 ir::get(restored_file, "size") == ir::Value(3.0) &&
                 ir::detail::host_of<js::Blob>(restored_file, "restored file").bytes() ==
@@ -278,6 +293,7 @@ int main() {
     try {
         graph_clone();
         stored_array_properties();
+        stored_file_system_entries();
         for (auto method : {Copy::message, Copy::transfer, Copy::local}) {
             for (bool view_first : {false, true})
                 program_view_aliases(method, view_first);

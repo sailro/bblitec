@@ -407,6 +407,7 @@ export const featureSources: Record<Feature, string[]> = {
     // Dialogs, selected-path reads, and atomic downloads are isolated in
     // their own PAL unit. Blob/object-URL values stay header-only.
     "browser:file": ["src/pal_file.cpp"],
+    "browser:file-system": ["src/pal_file_system.cpp"],
     // The generated scene talks only to bblite's retained UI IR. RmlUi and
     // its SDL_GPU adapter remain an optional PAL implementation detail.
     "ui:rml": [
@@ -533,6 +534,7 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
     // The seam's fetch runs over the native HTTP transport.
     "platform:web-platform": ["platform:http"],
     "browser:image-bitmap": ["platform:web-objects", "image:runtime-decode"],
+    "browser:file-system": ["browser:file", "platform:web-objects"],
     "mesh:thin-instances": ["engine:gpu-retirement"],
     // The stream fetches its sources, decodes WebP images, retires GPU
     // generations behind the queue, parses JSON and collates source URLs.
@@ -1001,6 +1003,9 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             : "") +
         (features.includes("browser:file")
             ? "#include <bblite/js_file.hpp>\n"
+            : "") +
+        (features.includes("browser:file-system")
+            ? "#include <bblite/ir_file_system.hpp>\n"
             : "") +
         (projection.windowStorageReached
             ? "#include <bblite/pal_window_objects.hpp>\n"

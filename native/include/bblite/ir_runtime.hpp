@@ -435,6 +435,8 @@ struct EngineObjectReads {
     std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
     bool (*worker_set)(const EngineObject& object, std::string_view key,
                        const Value& value) = nullptr;
+    /** The document's URL, which an element's URL attributes resolve against. */
+    std::string (*document_url)() = nullptr;
 };
 
 /** Registers a realm-scoped cleanup callback invoked before GC on `RealmScope` teardown. */
@@ -2551,25 +2553,29 @@ inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};
 inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, {}};
 inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
 inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
+inline const Class dom_exception_class{"DOMException", &error_class, {}, {}, nullptr, {}};
 
-/**
- * An Error holding its `name` as its own property, as a DOMException
- * (`new DOMException(message, name)`) does: own `message` and `name`,
- * neither enumerable.
- */
-[[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
-    static const Shape& shape =
-        Shape::root(&error_class).with("message", false).with("name", false);
+namespace detail {
+/** An error of `shape`, whose own `message` and `name`, neither enumerable, are its slots. */
+[[nodiscard]] inline Value make_named_error(const Shape& shape, std::string message,
+                                            std::string name) {
     ObjectSlots slots;
     slots.emplace_back(std::move(message));
     slots.emplace_back(std::move(name));
     return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
+} // namespace detail
+
+/** `new DOMException(message, name)`. */
+[[nodiscard]] inline Value make_dom_exception(std::string message, std::string name) {
+    static const Shape& shape =
+        Shape::root(&dom_exception_class).with("message", false).with("name", false);
+    return detail::make_named_error(shape, std::move(message), std::move(name));
+}
 
 /**
  * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
- * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
- * its own property (`make_named_error`).
+ * native error of a name no class here is (a `SyntaxError`) holds its name as its own property.
  */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
     const auto make_with_message = [&](const Shape& shape) {
@@ -2589,8 +2595,11 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
         return make_with_message(shape);
     }
-    if (name != "Error")
-        return make_named_error(std::move(message), std::string(name));
+    if (name != "Error") {
+        static const Shape& shape =
+            Shape::root(&error_class).with("message", false).with("name", false);
+        return detail::make_named_error(shape, std::move(message), std::string(name));
+    }
     static const Shape& shape = Shape::root(&error_class).with("message", false);
     return make_with_message(shape);
 }
@@ -6393,11 +6402,17 @@ template <typename... Arguments>
         const auto answered = detail::call_trap(*proxied, "has", name);
         return answered ? truthy(*answered) : has_property(proxied->first, key);
     }
-    if (const auto* reference = object.get_if<ObjectRef>()) {
+    const auto* reference = object.get_if<ObjectRef>();
+    const auto* function = object.get_if<Function>();
+    const auto* engine_object = object.get_if<EngineObject>();
+    const bool array = object.is<Array<Value>>() || (engine_object && engine_object->is_array());
+    if ((reference || function || array) && has_own(object, name))
+        return true;
+    if (reference) {
         const Object& target = **reference;
-        if (const auto* numbers = detail::typed_numbers_of(target.internal))
-            if (const auto index = detail::index_key(name))
-                return *index < detail::typed_length(*numbers);
+        // An index a typed array does not hold names nothing, its prototype's members included.
+        if (detail::typed_numbers_of(target.internal) && detail::index_key(name))
+            return false;
         if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
         if ((name == "name" || name == "message") &&
@@ -6408,27 +6423,19 @@ template <typename... Arguments>
             if ((collection && !collection->weak()) || detail::typed_numbers_of(target.internal))
                 return true;
         }
-        return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
+        return find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
                find_unrepresented(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
-    const auto* engine_object = object.get_if<EngineObject>();
-    if (object.is<Array<Value>>() || (engine_object && engine_object->is_array())) {
-        if (has_own(object, name))
-            return true;
+    if (array) {
         const auto& members = detail::array_prototype_members;
         return std::find(members.begin(), members.end(), name) != members.end() ||
                name == "@@iterator" || js::object_prototype_has_property(name);
     }
-    if (const auto* function = object.get_if<Function>()) {
-        const Value own = detail::function_properties(*function);
-        if (const auto* properties = own.get_if<ObjectRef>())
-            if ((*properties)->shape->find(name))
-                return true;
+    if (function) {
         const auto& members = detail::function_members;
-        return detail::function_owns(*function, name) ||
-               find_static(detail::class_of(*function), name) ||
+        return find_static(detail::class_of(*function), name) ||
                std::find(members.begin(), members.end(), name) != members.end() ||
                js::object_prototype_has_property(name);
     }
@@ -12874,7 +12881,8 @@ private:
     } catch (const js::ThrownString& thrown) {
         return Value(thrown.value);
     } catch (const js::NamedError& native) {
-        return make_error(native.name, native.what());
+        return native.dom_exception ? make_dom_exception(native.what(), native.name)
+                                    : make_error(native.name, native.what());
     } catch (const std::exception& native) {
         return make_error("Error", native.what());
     }
@@ -13804,6 +13812,25 @@ template <typename Write> [[nodiscard]] Value clipboard_value(Write) {
         shape, {Value(std::move(platform)), Value(std::string("Mozilla/5.0 (Native) BabylonLite")),
                 Value(language), Value(Array<Value>{Value(language)}), Value(processors),
                 Value(touch_points), Value(true), Value(), std::move(gpu), std::move(clipboard)});
+}
+
+/** `screen` as a value: one object, each of whose `members` is measured as it is read. */
+[[nodiscard]] inline const Value&
+screen_value(std::initializer_list<std::pair<std::string_view, double (*)()>> members) {
+    struct Slot {
+        Value screen;
+    };
+    auto& screen = js::realm_scratch<Slot>().screen;
+    if (is_nullish(screen)) {
+        screen = make_literal();
+        for (const auto& [name, measure] : members)
+            define_accessor(screen, name,
+                            detail::native_function(
+                                std::tuple{measure},
+                                [](auto& held, Args) { return Value(std::get<0>(held)()); }),
+                            {});
+    }
+    return screen;
 }
 
 inline std::string& document_title() {

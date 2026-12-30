@@ -882,11 +882,11 @@ static ParsedUiTextureKey parse_ui_texture_key(std::string_view source) {
 // Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
 static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
     for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
         for (std::size_t channel = 0; channel < 3; ++channel)
-            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
-        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel]);
+        pixels[offset + 3] = static_cast<Rml::byte>((pixels[offset + 3] * tint[3] + 127) / 255);
     }
+    premultiply_image_alpha(pixels);
 }
 
 static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rml::String& source,

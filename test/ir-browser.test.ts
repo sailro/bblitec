@@ -3263,8 +3263,7 @@ int main() {
         std::printf("%d %d;", prevented(), active());
     }, true);
     listeners.add(window, "keydown", 2, [](const auto& event) { event.prevent_default(); });
-    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}),
-                       [](auto& callback, const auto& event) { callback(event); }, &engine);
+    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}), &engine);
     std::printf("%d %d", prevented(), active());
 }
 `,
@@ -3316,7 +3315,7 @@ int main() {
         auto event = bbl::dom_event(
             bbl::PlatformMouseEvent{.buttons = 1, .client_x = 57, .client_y = 68}, type, {window});
         event.dom->time_stamp = 32;
-        listeners.dispatch(event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+        listeners.dispatch(event, &engine);
     }
     const auto first = samples(retained), second = samples(retained);
     if (length_of(first) != 1 || first == second)

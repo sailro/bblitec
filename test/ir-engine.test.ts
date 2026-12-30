@@ -532,7 +532,7 @@ main().catch(console.error);
         [
             "thread_local bbl::StoredEngine stored_engine;",
             // The function creating the engine owns it; the others reach it stored.
-            'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine, &stored_engine);',
+            'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine, [] { return std::string("http://localhost/"); }, &stored_engine);',
             "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3d{1.0, 0.0, 0.0};",
             "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
             "bbl::start_engine(l2_engine);",
@@ -13421,7 +13421,7 @@ void main();
         },
     );
     for (const pattern of [
-        /bbl::ir::make_named_error\(/,
+        /bbl::ir::make_dom_exception\(/,
         /bbl::ir::instance_of\([^;]*bbl::ir::url_class\)/,
         /bbl::ir::stream_get_reader\(/,
         /bbl::ir::make_readable_stream\(/,
@@ -16540,7 +16540,7 @@ test("builds markup of form controls as retained elements, and reads the locatio
     // A form's control by name, its entries, a link's href read and written.
     assert.match(cpp, /bbl::ui_form_named_item\(/);
     assert.match(cpp, /bbl::ir::make_form_data\(bbl::ui_form_entries\(/);
-    assert.match(cpp, /bbl::js::hyperlink_href\(bbl::ui_dataset_value\(/);
+    assert.match(cpp, /bbl::ui_get_url_attribute\([^;]*"href", /);
     assert.match(cpp, /bbl::ui_set_attribute\([^;]*"href", /);
     assert.match(
         cpp,

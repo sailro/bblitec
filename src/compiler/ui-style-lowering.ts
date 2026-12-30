@@ -904,13 +904,14 @@ export class UiStyleLowering {
             }
             if (
                 property === "resize" &&
-                literalValue !== "vertical" &&
-                literalValue !== "none"
+                !/^(?:none|both|horizontal|vertical|inline|block)$/.test(
+                    literalValue,
+                )
             )
                 this.uiStyleRefusal(
                     site,
                     property,
-                    "only vertical or none form-control resizing is represented",
+                    "only none, both, horizontal, vertical, inline and block are represented",
                 );
             if (property === "box-shadow") {
                 if (supportedUiBoxShadow(literalValue)) return;

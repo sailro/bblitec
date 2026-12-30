@@ -1308,11 +1308,14 @@ private:
  * the program holds as values (scene nodes, loaded lights, thin-instance
  * pools), where the program creates its engine; a node's children and lanes
  * are answered where the program generates the node helpers
- * (`BBLITE_SCENE_NODE_TRANSFORMS`). The returned scope ends them with the engine's own.
+ * (`BBLITE_SCENE_NODE_TRANSFORMS`). An element's URLs resolve against `document_url`. The
+ * returned scope ends them with the engine's own.
  */
 [[nodiscard]] inline EngineObjectReadsScope
-install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) {
+install_engine_object_reads(Engine& engine, std::string (*document_url)() = nullptr,
+                            StoredEngine* reset_slot = nullptr) {
     auto& reads = engine_object_reads();
+    reads.document_url = document_url;
     reads.get = &detail::scene_node_get;
     reads.has = &detail::scene_node_has;
     reads.keys = &detail::scene_node_keys;

@@ -8,7 +8,7 @@
 // whose arrayBuffer(), text() and json() read it. Emission includes it where
 // a program reaches one.
 #include <bblite/ir_web.hpp>
-#include <bblite/js_blob.hpp>
+#include <bblite/js_blob_reading.hpp>
 #include <bblite/js_encoding.hpp>
 #include <bblite/pal_fetch_response.hpp>
 #include <bblite/pal_packaged_fetch.hpp>
@@ -26,7 +26,10 @@ namespace detail {
 [[nodiscard]] inline Value blob_stream_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value blob_size(const Value& self, Args arguments);
 [[nodiscard]] inline Value blob_type(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_text_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_array_buffer_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value file_name(const Value& self, Args arguments);
+[[nodiscard]] inline Value file_last_modified(const Value& self, Args arguments);
 [[nodiscard]] inline Value stream_pipe_through_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value stream_locked(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_response(Args arguments);
@@ -124,22 +127,37 @@ inline void append_body_bytes(std::string& out, const Value& part, std::size_t m
 inline const Class blob_class{
     "Blob",
     nullptr,
-    {{"stream", &detail::blob_stream_method}},
+    {{"stream", &detail::blob_stream_method},
+     {"text", &detail::blob_text_method},
+     {"arrayBuffer", &detail::blob_array_buffer_method}},
     {{"size", &detail::blob_size, nullptr}, {"type", &detail::blob_type, nullptr}},
     &detail::construct_blob,
     {},
-    {"arrayBuffer", "bytes", "slice", "text"}};
-inline const Class file_class{"File",
-                              &blob_class,
-                              {},
-                              {{"name", &detail::file_name, nullptr}},
-                              nullptr,
-                              {},
-                              {"lastModified", "webkitRelativePath"}};
+    {"bytes", "slice"}};
+inline const Class file_class{
+    "File",
+    &blob_class,
+    {},
+    {{"name", &detail::file_name, nullptr}, {"lastModified", &detail::file_last_modified, nullptr}},
+    nullptr,
+    {},
+    {"webkitRelativePath"}};
 
 [[nodiscard]] inline Value blob_value(js::Blob blob) {
-    const auto& cls = blob.name() ? file_class : blob_class;
+    const auto& cls = blob.file() ? file_class : blob_class;
     return detail::make_builtin(cls, HostObject(std::move(blob)));
+}
+
+/** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
+[[nodiscard]] inline Value blob_text(const Value& blob) {
+    return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
+}
+
+/** A Blob or selected File returns a fresh buffer without a text conversion. */
+[[nodiscard]] inline Value blob_array_buffer(const Value& blob) {
+    return promise_value(
+        js::blob_array_buffer(detail::host_of<js::Blob>(blob, "Blob.prototype.arrayBuffer")),
+        [](const js::ArrayBuffer& buffer) { return array_buffer_value(buffer); });
 }
 
 inline const Class readable_stream_class{"ReadableStream",
@@ -521,13 +539,22 @@ inline Value blob_size(const Value& self, Args) {
 inline Value blob_type(const Value& self, Args) {
     return Value(host_of<js::Blob>(self, "Blob.prototype.type").type());
 }
-inline Value file_name(const Value& self, Args) {
-    const auto& name = host_of<js::Blob>(self, "File.prototype.name").name();
-    if (!name)
+[[nodiscard]] inline const pal::FileIdentity& file_identity(const Value& self,
+                                                            std::string_view what) {
+    const auto& file = host_of<js::Blob>(self, what).file();
+    if (!file)
         throw js::NamedError("TypeError",
-                             "File.prototype.name called on an incompatible receiver.");
-    return Value(*name);
+                             std::string(what) + " called on an incompatible receiver.");
+    return *file;
 }
+inline Value file_name(const Value& self, Args) {
+    return Value(file_identity(self, "File.prototype.name").name);
+}
+inline Value file_last_modified(const Value& self, Args) {
+    return Value(file_identity(self, "File.prototype.lastModified").last_modified);
+}
+inline Value blob_text_method(const Value& self, Args) { return blob_text(self); }
+inline Value blob_array_buffer_method(const Value& self, Args) { return blob_array_buffer(self); }
 inline Value stream_pipe_through_method(const Value& self, Args arguments) {
     return stream_pipe_through(self, argument(arguments, 0));
 }

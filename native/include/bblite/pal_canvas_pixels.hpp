@@ -55,10 +55,10 @@ BBLITE_CANVAS_INLINE void retain_canvas_fill_rect(UiElementRecord::CanvasState& 
                                                   bool opaque);
 
 /**
- * clearRect erases to transparent black. The retained draw list holds no pixels to erase, so
- * a clear drops the draws it covers whole, keeps the ones it misses and cuts filled rectangles
- * exactly; one that would cut a path, an image or text refuses. putImageData pixels clear by
- * pixel centre.
+ * clearRect erases to transparent black the pixels whose centers it covers, without antialiasing.
+ * The retained draws it covers whole go and the ones it misses stay; of the ones it cuts, a filled
+ * rectangle leaves its pieces, a path or an image its remaining pixels, and a text what `cleared`
+ * spares.
  */
 BBLITE_CANVAS_INLINE void retain_canvas_clear_rect(UiElementRecord::CanvasState& canvas, double x,
                                                    double y, double width, double height);
@@ -72,12 +72,18 @@ struct CanvasRgba {
 };
 
 /**
- * A CSS colour, premultiplied: hexadecimal, `rgb()`/`rgba()`, `hsl()`/`hsla()`, a name or
- * `transparent`; empty for another text.
+ * A CSS colour, premultiplied: hexadecimal, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`, a name
+ * or `transparent`; empty for another text.
  */
 BBLITE_CANVAS_INLINE std::optional<CanvasRgba> parse_canvas_rgba(std::string_view source);
 
-/** The colour a drawing uses: one `parse_canvas_rgba` does not read refuses. */
+/** Writes a colour property: a text that is no CSS colour leaves it as it was. */
+BBLITE_CANVAS_INLINE void set_canvas_color(std::string& property, std::string value);
+inline void set_canvas_fill_style(UiElementRecord::CanvasState& canvas, std::string value) {
+    set_canvas_color(canvas.drawing.fill_style, std::move(value));
+}
+
+/** The colour a drawing uses: a CSS colour `parse_canvas_rgba` does not read refuses. */
 BBLITE_CANVAS_INLINE CanvasRgba canvas_rgba(std::string_view source);
 
 /** An empty `width` x `height` bitmap in the default drawing state, as setting a size leaves it. */
@@ -177,12 +183,15 @@ inline UiElementRecord::CanvasDrawCommand canvas_bitmap_draw(CanvasImageSource b
     return draw;
 }
 
-/** Where a retained draw paints, in backing coordinates; text's extent is unknown. */
+/** Where a retained draw paints, in backing coordinates; a text's is unknown until displayed. */
 inline std::optional<CanvasBounds>
 canvas_draw_bounds(const UiElementRecord::CanvasDrawCommand& draw) {
     using Kind = UiElementRecord::CanvasDrawCommand::Kind;
-    if (draw.kind == Kind::Text)
-        return std::nullopt;
+    if (draw.kind == Kind::Text) {
+        if (!draw.ink || !draw.ink->known.load(std::memory_order_acquire))
+            return std::nullopt;
+        return CanvasBounds{draw.ink->left, draw.ink->top, draw.ink->right, draw.ink->bottom};
+    }
     if (draw.kind == Kind::FillRect)
         return CanvasBounds{draw.destination_x, draw.destination_y,
                             draw.destination_x + draw.destination_width,
@@ -213,6 +222,20 @@ struct CanvasRaster {
 /** Paints a retained draw over a raster, as Chromium's CPU canvas does. A text draw throws. */
 BBLITE_CANVAS_INLINE void paint_canvas_draw(CanvasRaster& raster,
                                             const UiElementRecord::CanvasDrawCommand& draw);
+
+/** A draw's own pixels in an area of whole pixels. */
+inline CanvasRaster raster_canvas_draw(const UiElementRecord::CanvasDrawCommand& draw,
+                                       const CanvasBounds& area) {
+    CanvasRaster raster{static_cast<long long>(area.left),
+                        static_cast<long long>(area.top),
+                        static_cast<long long>(area.right - area.left),
+                        static_cast<long long>(area.bottom - area.top),
+                        {},
+                        true};
+    raster.pixels.resize(static_cast<std::size_t>(raster.columns * raster.rows) * 4);
+    paint_canvas_draw(raster, draw);
+    return raster;
+}
 
 /** The canvas's putImageData pixels as a bitmap; null when it has none. */
 BBLITE_CANVAS_INLINE std::shared_ptr<const UiElementRecord::CanvasBitmap>

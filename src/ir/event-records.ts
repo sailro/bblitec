@@ -15,6 +15,7 @@ import {
     type PlatformEventMember,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
+import { webStorageAreaCpp } from "../compiler/web-storage.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { callbackFunction, unview } from "./engine.js";
 import {
@@ -652,7 +653,7 @@ export function eventRecordCpp(
                 return `(event.${field}.has_value() ? bbl::ir::Value(*event.${field}) : bbl::ir::Value(bbl::js::Null{}))`;
             }
             if (family === "storage" && name === "storageArea")
-                return "bbl::ir::Value(bbl::js::Null{})";
+                return `(event.has_storage_area ? ${webStorageAreaCpp("localStorage")} : bbl::ir::Value(bbl::js::Null{}))`;
             const member: PlatformEventMember | undefined =
                 RECORD_EVENTS[family].members.get(name);
             return member

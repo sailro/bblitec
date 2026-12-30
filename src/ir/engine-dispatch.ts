@@ -486,6 +486,22 @@ export const STORED_ENGINE_HANDLE_CPP = "stored_engine";
 /** The program's engine through its stored engine, which any function reaches once the engine is created. */
 export const STORED_ENGINE_CPP = `(*${STORED_ENGINE_HANDLE_CPP})`;
 
+/**
+ * The scope answering the dynamic reads of `engine`'s objects held as values, an element's URLs
+ * against the document's (`documentUrlCpp`); `slot` is the stored handle it resets as it ends.
+ */
+export function installEngineReadsCpp(
+    engine: string,
+    documentUrl: string,
+    slot?: string,
+): string {
+    return `bbl::ir::install_engine_object_reads(${[
+        engine,
+        `[] { return std::string(${documentUrl}); }`,
+        ...(slot ? [slot] : []),
+    ].join(", ")})`;
+}
+
 /** The C++ name of a program function, in `bbl_program`. */
 export function functionCppName(fn: IrFunction): string {
     return `f${fn.id}_${sanitizeCppIdentifier(fn.name) || "anonymous"}`;

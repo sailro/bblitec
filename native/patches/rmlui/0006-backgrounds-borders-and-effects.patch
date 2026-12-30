@@ -5,8 +5,9 @@ raster border-image slices/longhands, contained image alignment, sized/origin-cl
 decorators, outer box-shadow blur and viewport-band texture scaling,
 clip-path inset()/polygon() rendering, backdrop-filter roots, CSS group
 opacity layers, isolated multiply and difference blending, and rounded premultiplied colour conversion. See also
-closed upstream PR https://github.com/mikke89/RmlUi/pull/1000 and related
-upstream PR https://github.com/mikke89/RmlUi/pull/962.
+closed upstream issue https://github.com/mikke89/RmlUi/issues/1005, closed upstream PR
+https://github.com/mikke89/RmlUi/pull/1000 and related upstream PR
+https://github.com/mikke89/RmlUi/pull/962.
 
 diff --git a/Include/RmlUi/Core/Colour.h b/Include/RmlUi/Core/Colour.h
 index d63540a..01cfe43 100644

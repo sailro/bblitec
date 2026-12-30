@@ -61,7 +61,6 @@ struct ScreenMetrics {
 };
 ScreenMetrics window_screen_metrics();
 InputCapabilities window_input_capabilities();
-const void* window_screen_identity();
 UiClientRect window_element_size(UiElementHandle element);
 /** The element's content box in the display's last layout, in CSS pixels. */
 UiContentBox window_element_content_box(UiElementHandle element);

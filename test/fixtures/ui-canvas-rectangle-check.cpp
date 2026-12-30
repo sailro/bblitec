@@ -123,20 +123,19 @@ UI_FIXTURE(ui_canvas_rectangle) {
     assert(canvas.draws.size() == 7 && area == 200 - 16 - 16 + 4);
     canvas.path = {{{{12, 1}, {14, 1}, {13, 3}}, false}};
     canvas.draws.push_back(canvas_fill_draw(canvas.path, "#abc"));
-    bool refused = false;
-    try {
-        retain_canvas_clear_rect(canvas, 13, 0, 4, 4);
-    } catch (const std::runtime_error&) {
-        refused = true;
-    }
-    assert(refused);
+    // A path it cuts keeps the pixels it misses.
+    auto cut = canvas;
+    retain_canvas_clear_rect(cut, 13, 0, 4, 4);
+    const auto kept = raster_canvas(cut, 12, 1, 2, 1);
+    assert(kept.pixels[3] == 255 && kept.pixels[7] == 0);
     retain_canvas_clear_rect(canvas, 11, 0, 4, 4);
     assert(canvas.draws.size() == 9); // The triangle went with its cover; two pieces were cut.
     canvas.drawing.transform = {0, 1, -1, 0, 10, 0};
     retain_canvas_clear_rect(canvas, -1, -11, 12, 22);
     assert(canvas.draws.empty());
 
-    // putImageData pixels clear when the clear covers their centre.
+    // putImageData pixels clear when the clear covers their center, its right and bottom edges
+    // included and the others not, as Skia rounds.
     const double clears[][4] = {
         {0.6, 0.4, 2.0, 1.2}, {-3, 1.5, 4.5, 9}, {2.5, 0, 0.5, 3}, {3.4, 2.6, 0.2, 0.2}};
     for (const auto& clear : clears) {
@@ -149,8 +148,8 @@ UI_FIXTURE(ui_canvas_rectangle) {
         for (int row = 0; row < 3; ++row)
             for (int column = 0; column < 4; ++column) {
                 const double cx = column + 0.5, cy = row + 0.5;
-                const bool cleared = cx >= clear[0] && cx < clear[0] + clear[2] && cy >= clear[1] &&
-                                     cy < clear[1] + clear[3];
+                const bool cleared = cx > clear[0] && cx <= clear[0] + clear[2] && cy > clear[1] &&
+                                     cy <= clear[1] + clear[3];
                 for (int channel = 0; channel < 4; ++channel)
                     assert(surface.pixels[(row * 4 + column) * 4 + channel] == (cleared ? 0 : 255));
             }

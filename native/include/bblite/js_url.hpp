@@ -952,21 +952,6 @@ private:
     std::shared_ptr<State> state_;
 };
 
-/**
- * HTMLHyperlinkElementUtils `href`: the href attribute parsed against the
- * document's URL; one that does not parse reads as written, none as empty.
- */
-[[nodiscard]] inline std::string hyperlink_href(const Nullable<std::string>& attribute,
-                                                std::string_view document_url) {
-    if (!attribute.has_value())
-        return {};
-    try {
-        return Url(*attribute, document_url).href();
-    } catch (const NamedError&) {
-        return *attribute;
-    }
-}
-
 /** What follows the scheme of a `data:` URL; nothing for a location. */
 [[nodiscard]] inline std::optional<std::string_view> data_url_body(std::string_view source) {
     if (source.size() < 5 || string_lower(std::string(source.substr(0, 5))) != "data:")

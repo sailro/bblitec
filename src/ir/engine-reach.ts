@@ -1010,6 +1010,8 @@ function reachOnce(
         !state.features.has("ui:rml")
             ? []
             : [...hostPageMarkup.lines];
+    if (state.features.has("browser:file-system"))
+        hostUiLines.push("bbl::ir::install_directory_picker();");
     if (
         state.facts.realm &&
         state.options.mirrorPublicDir &&
