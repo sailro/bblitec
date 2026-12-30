@@ -183,11 +183,6 @@ interface Selector {
     readonly requiredOnPresent?: boolean;
 }
 
-/**
- * Splits each creation whose composed option paths or prepared arguments
- * generation knows per outcome of selectors in scope (loop elements,
- * call-site primitives, callback elements, or finite parameter values).
- */
 /** The active program's layout table during `splitCreationCases`, so synthetic layouts register cleanly. */
 let activeProgramLayouts: IrLayout[] | undefined;
 
@@ -205,6 +200,11 @@ function registerSyntheticLayout(
     return layout;
 }
 
+/**
+ * Splits each creation whose composed option paths or prepared arguments
+ * generation knows per outcome of selectors in scope (loop elements,
+ * call-site primitives, callback elements, or finite parameter values).
+ */
 export function splitCreationCases(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -2107,12 +2107,6 @@ function generationValueToIr(
 }
 
 /**
- * An object literal's members with each spread resolved to the data
- * members of the literal it spreads (`residualValue`), appending any fields
- * introduced by spreads onto a cloned layout; undefined where a spread does
- * not resolve to an object literal.
- */
-/**
  * Whether `expr` is a pure direct call to a single-return function returning a
  * non-spread array literal of effect-free elements (captures allowed because
  * the call itself is preserved, not inlined).
@@ -2214,6 +2208,12 @@ function expandSpreadArrayCall(
     return out;
 }
 
+/**
+ * An object literal's members with each spread resolved to the data
+ * members of the literal it spreads (`residualValue`), appending any fields
+ * introduced by spreads onto a cloned layout; undefined where a spread does
+ * not resolve to an object literal.
+ */
 function residualMembers(
     object: IrExpression & { kind: "object-members" },
     reads: AccessorReads,

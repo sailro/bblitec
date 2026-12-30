@@ -95,7 +95,6 @@ function isAbstractClass(declaration: ts.ClassLikeDeclaration): boolean {
     );
 }
 
-/** A static property the program folds from its initializer at generation. */
 /**
  * Whether a static field reads as its initializer wherever it is read: it
  * is readonly, and evaluating the initializer again changes nothing and

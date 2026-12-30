@@ -2014,19 +2014,6 @@ ${features.includes("shadow:csm") ? "#include <bblite/upstream/csm_shadow.hpp>\n
 }
 
 /**
- * The native shadow surface: the generator factory, its caster-input
- * registration, and the scene registration that installs the task.
- *
- * The pin's `ShadowTask` is a scheduler over per-generator `RenderTask`s
- * (`ensurePcfShadowTaskState` builds one depth-only task per generator and
- * adds each caster through its material's own no-colour view), and this
- * repository already carries that render task. So what is emitted is the
- * same construction: a depth-only target over the generator's map, a task
- * naming the generator, and one caster mesh per no-colour view — added
- * ahead of the scene's own tasks the way `ensureShadowTask` unshifts the
- * scheduler.
- */
-/**
  * One generator factory, as the three pinned families spell it.
  *
  * They differ in the light kind they demand, the options struct they take,
@@ -2077,6 +2064,19 @@ ${spec.tail === undefined ? "" : `${spec.tail}\n`}\
 `;
 }
 
+/**
+ * The native shadow surface: the generator factory, its caster-input
+ * registration, and the scene registration that installs the task.
+ *
+ * The pin's `ShadowTask` is a scheduler over per-generator `RenderTask`s
+ * (`ensurePcfShadowTaskState` builds one depth-only task per generator and
+ * adds each caster through its material's own no-colour view), and this
+ * repository already carries that render task. So what is emitted is the
+ * same construction: a depth-only target over the generator's map, a task
+ * naming the generator, and one caster mesh per no-colour view — added
+ * ahead of the scene's own tasks the way `ensureShadowTask` unshifts the
+ * scheduler.
+ */
 export function shadowFactorySource(
     context: LoweringContext,
     // The scene's own feature list, asked directly rather than through one

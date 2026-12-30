@@ -229,16 +229,6 @@ export class NodeParticleLowerer {
     }
 
     /**
-     * `createParticleBlend`, as the C++ the five-arm mapping is.
-     *
-     * This is the second mapping in the family and the exact one: the plain
-     * builder's `blendForMode` names three public descriptors, while the
-     * enabler resolves a private descriptor per mode -- including the two
-     * Babylon.js modes the plain path degrades to Add. Both are read from
-     * their own declarations rather than tabulated here, so a factor the pin
-     * edits changes what we emit and a sixth arm refuses.
-     */
-    /**
      * How many render passes each serialized blend mode draws, read off the
      * pin's own arms.
      *
@@ -297,6 +287,16 @@ export class NodeParticleLowerer {
         };
     }
 
+    /**
+     * `createParticleBlend`, as the C++ the five-arm mapping is.
+     *
+     * This is the second mapping in the family and the exact one: the plain
+     * builder's `blendForMode` names three public descriptors, while the
+     * enabler resolves a private descriptor per mode -- including the two
+     * Babylon.js modes the plain path degrades to Add. Both are read from
+     * their own declarations rather than tabulated here, so a factor the pin
+     * edits changes what we emit and a sixth arm refuses.
+     */
     private particleBlendCpp(): string {
         const { file, declaration, arms } = this.createBlendArms();
         const factory = this.context.functionDeclaration(
@@ -1713,7 +1713,6 @@ function particleColumnsCpp(
     return `\n${declarations.join("\n")}\nconst ParticleRenderColumns render_columns_${index}{${spans.join(", ")}};\n${cells.lines.join("\n")}\nconst auto sprite_cells_${index} = ${cells.expression};\n`;
 }
 
-/** One row of the pure-2D bridge table, per system a binding walks. */
 /** The `ParticleOps` of one live system of a pure-2D binding. */
 function simulationSymbol(entry: { set: number; system: number }): string {
     return `live_simulation_${entry.set}_${entry.system}`;

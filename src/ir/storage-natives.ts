@@ -128,8 +128,6 @@ import {
     ownTypeAt,
 } from "./storage-types.js";
 
-/** A kind of primitive native code holds as itself. */
-
 /** The value whose presence an expression asks: `typeof x`, `x ?? y`, `x === undefined`. */
 function presenceTested(value: IrExpression): IrExpression | undefined {
     if (value.kind === "unary" && value.operator === "typeof")

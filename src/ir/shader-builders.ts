@@ -1400,17 +1400,6 @@ function dropUnreadBuilders(
     }
 }
 
-/**
- * A stage's closed builder run over its arguments, the numbers generation
- * does not know (a local never reassigned) as holes: its lifted text and,
- * per uniform it reads, the value the creation writes. Undefined for a
- * stage that is no such call.
- */
-/**
- * Lifts a template literal (or `wgsl` tagged template) whose interpolations
- * are statically known strings/primitives or closed builders taking pure
- * run-time number arguments (lifted via `liftedStage`).
- */
 let activeReachingExpressions: ReadonlyMap<IrLocal, IrExpression> | undefined;
 
 /**
@@ -1530,6 +1519,11 @@ function returnedPropertyExpression(
     return undefined;
 }
 
+/**
+ * Lifts a template literal (or `wgsl` tagged template) whose interpolations
+ * are statically known strings/primitives or closed builders taking pure
+ * run-time number arguments (lifted via `liftedStage`).
+ */
 function liftedTemplateStage(
     source: IrExpression,
     stage: ShaderStage,
@@ -1927,6 +1921,12 @@ export function liftedTemplateStageVariants(
     }));
 }
 
+/**
+ * A stage's closed builder run over its arguments, the numbers generation
+ * does not know (a local never reassigned) as holes: its lifted text and,
+ * per uniform it reads, the value the creation writes. Undefined for a
+ * stage that is no such call.
+ */
 function liftedStage(
     builder: NonNullable<ReturnType<typeof closedBuilder>>,
     stage: ShaderStage,

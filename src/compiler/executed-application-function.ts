@@ -113,11 +113,6 @@ export interface ExecutedFunctionContext {
      */
     standInText?(expression: ts.Expression): string | undefined;
     /**
-     * The numbers of each argument, by argument index, that generation does
-     * not know: each lane, a key path into that argument, reads as an
-     * accessor that throws `message`.
-     */
-    /**
      * A model run: module state starts as its declarations initialize it and
      * the run's writes to it stay its own, so the run describes the
      * program's first evaluation of the target rather than every one; the
@@ -137,6 +132,11 @@ export interface ExecutedFunctionContext {
      * refuses (a pass over a document the program still holds).
      */
     readonly readOnlyArguments?: boolean;
+    /**
+     * The numbers of each argument, by argument index, that generation does
+     * not know: each lane, a key path into that argument, reads as an
+     * accessor that throws `message`.
+     */
     readonly unreadNumbers?: ReadonlyMap<
         number,
         {

@@ -3323,10 +3323,6 @@ export function nativeTypeof(
         : undefined;
 }
 
-/**
- * What a path holds a local at (`withPathValues`), or a member chain of it
- * (`opts.tone`); undefined for another expression.
- */
 /** Whether `expression` is a local or path member currently bound to a partial generation record (`partialRecordValues`). */
 function isPathPartialRecord(expression: IrExpression): boolean {
     const onPath = pathMember(expression);
@@ -3360,6 +3356,10 @@ function isPathNonNullish(
     return false;
 }
 
+/**
+ * What a path holds a local at (`withPathValues`), or a member chain of it
+ * (`opts.tone`); undefined for another expression.
+ */
 export function pathMember(
     expression: IrExpression,
 ): { readonly value: GenerationValue } | undefined {
@@ -8590,12 +8590,6 @@ export function conditionalOptionLiteral(
 }
 
 /**
- * An object literal's fields by name: a plain literal's, or the data
- * members of a literal of data members alone (`object-members`, a case
- * split's resolved spreads), the last setting a name winning; undefined
- * for another value.
- */
-/**
  * A Texture2D facade object wrapping a `RenderTarget`'s color attachment
  * (`{ get view() { return rt._colorView!; }, sampler, _sampleType } as unknown as Texture2D`):
  * returns the underlying `RenderTarget` expression, or undefined for another expression.
@@ -8664,6 +8658,12 @@ export function renderTargetColorWrap(
     return undefined;
 }
 
+/**
+ * An object literal's fields by name: a plain literal's, or the data
+ * members of a literal of data members alone (`object-members`, a case
+ * split's resolved spreads), the last setting a name winning; undefined
+ * for another value.
+ */
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {

@@ -539,7 +539,6 @@ function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
     );
 }
 
-/** The function-like a node sits in (a parameter belongs to its own). */
 /**
  * Each identifier under `scope` naming `name`'s symbol (not `name` itself),
  * in source order, until `found` returns true; whether it did.
@@ -562,6 +561,7 @@ function eachReference(
     return visit(scope);
 }
 
+/** The function-like a node sits in (a parameter belongs to its own). */
 function enclosingFunctionLike(node: ts.Node): ts.Node | undefined {
     if (ts.isParameter(node)) return node.parent;
     for (let current = node.parent; current; current = current.parent)

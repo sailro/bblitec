@@ -2772,10 +2772,6 @@ export function solveStorageFlow(
     };
 
     /**
-     * The node of a place's current value, and how to store into it;
-     * `stored` the value a plain store gives it (`slotStores`).
-     */
-    /**
      * The uses of parsed JSON as itself: stores into it, reads of its
      * primitives. One `object` holds with objects of the program is one of
      * them there (`parsedInto`), which only the whole flow tells.
@@ -2854,6 +2850,10 @@ export function solveStorageFlow(
             documentUse(object, () => add(into, json));
         else add(into, json);
     };
+    /**
+     * The node of a place's current value, and how to store into it;
+     * `stored` the value a plain store gives it (`slotStores`).
+     */
     const place = (
         target: IrPlace,
         fn: IrFunction,

@@ -618,17 +618,6 @@ ${body}
     }
 
     /**
-     * `loadSplat` minus the fetch and the worker.
-     *
-     * Upstream fetches, forks on the container, builds the geometry, spawns
-     * a sort worker and attaches the renderable. Generation has already done
-     * the fetch and the parse (`src/splat-packager.ts`), and this runtime has
-     * no worker — the sort runs on the frame's own thread before the draw
-     * that reads it, which is what `firstSortReady` is waiting for. What is
-     * left is the geometry build and the scene registration, in the pin's own
-     * order.
-     */
-    /**
      * The pinned re-sort epsilon, read from the declaration rather than
      * repeated. `pinned-depth-state.ts` states the rule this follows: typing
      * a pinned constant into the PALs agrees with the pin only until the
@@ -1023,6 +1012,17 @@ inline bool splat_update_returns(const CameraRecord* camera) {
 `;
     }
 
+    /**
+     * `loadSplat` minus the fetch and the worker.
+     *
+     * Upstream fetches, forks on the container, builds the geometry, spawns
+     * a sort worker and attaches the renderable. Generation has already done
+     * the fetch and the parse (`src/splat-packager.ts`), and this runtime has
+     * no worker — the sort runs on the frame's own thread before the draw
+     * that reads it, which is what `firstSortReady` is waiting for. What is
+     * left is the geometry build and the scene registration, in the pin's own
+     * order.
+     */
     public lowerLoader(options: {
         retainRows: boolean;
         /**

@@ -122,6 +122,15 @@ export function unwrapExpression(expression: ts.Expression): ts.Expression {
     return unwrapSyntaxWrappers(expression);
 }
 
+/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
+function admitsModuleConstant(
+    variable: ts.Node,
+    frozen: boolean | undefined,
+): boolean {
+    const kind = variableKind(variable);
+    return kind === "const" || (frozen === true && kind === "let");
+}
+
 /**
  * The initializer of a module-scope `const` a pinned module declares.
  *
@@ -137,15 +146,6 @@ export function unwrapExpression(expression: ts.Expression): ts.Expression {
  * initial value: a binding the pin mutates at run time (`MAX_LIGHTS`, which
  * `setMaxLights` grows) that this port freezes and refuses the mutation of.
  */
-/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
-function admitsModuleConstant(
-    variable: ts.Node,
-    frozen: boolean | undefined,
-): boolean {
-    const kind = variableKind(variable);
-    return kind === "const" || (frozen === true && kind === "let");
-}
-
 function moduleScopeConstant(
     file: ts.SourceFile,
     name: string,

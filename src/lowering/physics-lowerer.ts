@@ -522,20 +522,6 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
     }
 
     /**
-     * The pinned declarations this port RESTATES, and what must still be
-     * true of each.
-     *
-     * A restated body is safe only while the thing it restates has not
-     * moved, so every rule the emitted template folds is listed against the
-     * declaration that states it. Two shapes cover all of them: expressions
-     * a body must state, and CALLS it must make in order. Both read the
-     * declaration's own nodes rather than its text, because a substring
-     * scan is satisfied by a comment naming the rule, and an ordering a
-     * comment can reorder is not a contract. Each expression is matched
-     * structurally (`expressionMatchesShape`), so formatting, parentheses
-     * and `as` casts do not pin bytes that carry no meaning.
-     */
-    /**
      * `MeshAccumulator`, whose rules the emitted accumulator restates: how it
      * addresses a vertex and how it winds a triangle.
      */
@@ -553,6 +539,20 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
         ];
     }
 
+    /**
+     * The pinned declarations this port RESTATES, and what must still be
+     * true of each.
+     *
+     * A restated body is safe only while the thing it restates has not
+     * moved, so every rule the emitted template folds is listed against the
+     * declaration that states it. Two shapes cover all of them: expressions
+     * a body must state, and CALLS it must make in order. Both read the
+     * declaration's own nodes rather than its text, because a substring
+     * scan is satisfied by a comment naming the rule, and an ordering a
+     * comment can reorder is not a contract. Each expression is matched
+     * structurally (`expressionMatchesShape`), so formatting, parentheses
+     * and `as` casts do not pin bytes that carry no meaning.
+     */
     private static readonly shapeContracts: ReadonlyArray<
         readonly [string, readonly string[]]
     > = [

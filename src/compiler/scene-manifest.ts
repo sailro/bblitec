@@ -1155,8 +1155,7 @@ export class SceneManifestRecorder {
         return "pcf";
     }
 
-    /** All shadow filter kinds recorded for a given light identity (in reach order, deduplicated). */
-    /** The filters of a light's shadow generators, or of every light's. */
+    /** The filters of a light's shadow generators, or of every light's, each once, in reach order. */
     public shadowFiltersForLight(
         lightIdentity?: NonNullable<ObjectFacts["lightIdentity"]>,
     ): readonly ("esm" | "pcf" | "csm")[] {
