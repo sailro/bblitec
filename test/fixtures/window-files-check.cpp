@@ -61,6 +61,78 @@ static void fixture_file_dialog(SDL_FileDialogType type, SDL_DialogFileCallback 
 #undef SDL_ShowFileDialogWithProperties
 #include "pal_file_system.cpp"
 
+/** The names a picked folder's child may have, by Chromium's `IsSafePathComponent`. */
+static void check_child_names(const bbl::pal::FileSystemEntry& folder) {
+    using namespace bbl;
+    std::string wrong;
+    const auto refuses = [&](const std::string& name, bool directory) {
+        try {
+            const auto child = pal::file_system_child(folder, name, directory, true);
+            pal::remove_file_system_entry(child, false);
+            return false;
+        } catch (const js::NamedError& error) {
+            return error.name == "TypeError";
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    for (const char* name : {"CON",
+                             "nul",
+                             "NUL",
+                             "nul.txt",
+                             "Nul.tar.gz",
+                             "aux .txt",
+                             "PRN",
+                             "com1",
+                             "COM9.log",
+                             "lpt1.x",
+                             "com\xC2\xB9",
+                             "clock$",
+                             "CONIN$",
+                             "conout$",
+                             "Desktop.ini",
+                             "thumbs.db",
+                             "a.lnk",
+                             "a.SCF",
+                             ".url",
+                             "a.{0}",
+                             "",
+                             ".",
+                             "..",
+                             "a/b",
+                             "a\\b",
+                             "a:b",
+                             "a*",
+                             "a?",
+                             "a\"",
+                             "a<",
+                             "a>",
+                             "a|",
+                             "a.",
+                             "a ",
+                             " a",
+                             "~a",
+                             "a~",
+                             "..a",
+                             "a\tb",
+                             "a\x7F",
+                             "a\xE2\x80\x8B",
+                             "\xC2\xA0"
+                             "a",
+                             "a\xEF\xBF\xBF"})
+        for (const bool directory : {false, true})
+            if (!refuses(name, directory))
+                wrong += std::string(" '") + name + "' accepted;";
+    for (const char* name :
+         {"com0", "com10", "console.txt", "null", "conin$.txt", ".git", "a.local", "a b.txt",
+          "caf\xC3\xA9.txt", "a.lnk.txt", "my~long~name.json"})
+        for (const bool directory : {false, true})
+            if (refuses(name, directory))
+                wrong += std::string(" '") + name + "' refused;";
+    if (!wrong.empty())
+        throw std::runtime_error("child names:" + wrong);
+}
+
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
 }
@@ -128,6 +200,7 @@ int main() {
                                                             "selected.json"});
                 assert(folder && folder->directory && folder->name == "window-files" &&
                        pal::detail::utf8_file_path(folder->path) == file_path.parent_path());
+                check_child_names(*folder);
                 const js::Blob blob({js::BlobPart("{\"parts\":[]}")}, "application/json");
                 const auto url = js::create_object_url(owner, blob);
                 const auto anchor = ui_create_element(owner, "a");
