@@ -6,8 +6,15 @@
  * is checked once.
  */
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+    mkdirSync,
+    readFileSync,
+    renameSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { processAlive } from "./generation-browser.js";
 import { runConcurrently } from "./run-concurrently.js";
 
 /** One entry of a build tree's `compile_commands.json`. */
@@ -58,6 +65,52 @@ export function syntaxUnits(
             directory,
             command: syntaxCommand(command),
         }));
+}
+
+/**
+ * `count` build trees no other command that runs uses, the first ones free
+ * of `named(0)`, `named(1)`, …; `release` gives them back.
+ */
+export function claimBuildTrees(
+    count: number,
+    named: (index: number) => string,
+): { readonly trees: string[]; readonly release: () => void } {
+    const trees: string[] = [];
+    const lockOf = (tree: string): string => `${tree}.lock`;
+    const claim = (tree: string): boolean => {
+        mkdirSync(dirname(tree), { recursive: true });
+        try {
+            writeFileSync(lockOf(tree), String(process.pid), { flag: "wx" });
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            return false;
+        }
+    };
+    /** Removes the lock of a command that ended without giving its tree back; one command alone can rename it. */
+    const abandoned = (tree: string): boolean => {
+        const taken = `${lockOf(tree)}-${process.pid}`;
+        try {
+            const owner = Number(readFileSync(lockOf(tree), "utf8"));
+            // One just made may not say its owner yet.
+            if (owner === 0 || processAlive(owner)) return false;
+            renameSync(lockOf(tree), taken);
+        } catch {
+            return false;
+        }
+        rmSync(taken, { force: true });
+        return true;
+    };
+    for (let index = 0; trees.length < count; index++) {
+        const tree = named(index);
+        if (claim(tree) || (abandoned(tree) && claim(tree))) trees.push(tree);
+    }
+    return {
+        trees,
+        release: () => {
+            for (const tree of trees) rmSync(lockOf(tree), { force: true });
+        },
+    };
 }
 
 /** What the compiler says of one unit; empty for one it accepts. */

@@ -134,7 +134,7 @@ import {
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
 import { emissionReport } from "./emission-report.js";
-import { SyntaxCheck } from "./cpp-syntax.js";
+import { claimBuildTrees, SyntaxCheck } from "./cpp-syntax.js";
 import { verifyStatus } from "./verify-status.js";
 import {
     canonicalCompiledBackend,
@@ -1144,14 +1144,16 @@ async function runSyntax(target: string): Promise<void> {
     if (vcpkg) installVcpkgManifest(tools.vcpkg!, vcpkg.install, environment);
     const { scenes: inFlight } = buildConcurrency();
     const check = new SyntaxCheck(environment);
-    const free = Array.from(
-        { length: Math.min(inFlight, outputs.length) },
-        (_, index) =>
+    const { trees, release } = claimBuildTrees(
+        Math.min(inFlight, outputs.length),
+        (index) =>
             compiledBuildDirectory(join("native", `build-syntax-${index}`)),
     );
+    process.on("exit", release);
+    const free = [...trees];
     await runConcurrently(
         outputs,
-        free.length,
+        trees.length,
         (output) => output,
         async (output) => {
             const buildDirectory = free.pop()!;
