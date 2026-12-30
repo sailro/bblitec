@@ -112,6 +112,14 @@ UI_FIXTURE(ui_color_input) {
         runtime.context->ProcessMouseButtonDown(0, 0);
         runtime.context->ProcessMouseButtonUp(0, 0);
     };
+    // The page loses focus to the picker, whose field keeps it and takes what is typed.
+    ui_focus(engine, input);
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
+    click_popup("hex");
+    ui_record_focus(engine, {}, false);
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
+    assert(runtime.context->GetFocusElement() ==
+           runtime.color_popup->element()->GetElementById("hex"));
     const auto change = [&](const char* id, const char* value) {
         auto* control = rmlui_dynamic_cast<Rml::ElementFormControl*>(
             runtime.color_popup->element()->GetElementById(id));

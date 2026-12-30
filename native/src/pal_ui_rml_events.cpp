@@ -579,11 +579,13 @@ bool UiRmlRuntime::sync_focus() {
             // RmlUi emits no new focus event when only the input modality changes.
             element->SetPseudoClass("focus-visible", own && engine.ui_focus_visible);
         }
-    } else if (auto* element = context->GetFocusElement()) {
+    } else if (auto* element = context->GetFocusElement();
+               element && element->GetOwnerDocument() == document) {
+        // The focus of a native popup, a document of its own, is not the program's to take.
         element->Blur();
         // RmlUi's Element::Blur() delegates to parent->Focus(), which fails when an ancestor
         // is also visibility:hidden / display:none; fall back to the visible document root.
-        if (context->GetFocusElement() == element && document)
+        if (context->GetFocusElement() == element)
             document->Focus(false);
     }
     // A shape's focus states select its SVG rules: both roots redraw.
