@@ -2575,35 +2575,47 @@ inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {},
     return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
 
-/**
- * `new Error(message)` and its subclasses: own `message`, not enumerable, none where none is
- * given; a native error of a name no class here is (a DOMException's `AbortError`) holds its name as
- * its own property (`make_named_error`).
- */
-[[nodiscard]] inline Value make_error(std::string_view name, std::optional<std::string> message) {
-    const auto make_with_message = [&](const Shape& shape) {
-        if (!message)
-            return Value(js::make_ref<Object>(Shape::root(shape.owner())));
-        ObjectSlots slots;
-        slots.emplace_back(std::move(*message));
-        return Value(js::make_ref<Object>(shape, std::move(slots)));
-    };
+/** The shape of an error of `name` with its own `message`, not enumerable; null for a name no class here is. */
+[[nodiscard]] inline const Shape* error_shape(std::string_view name) {
+    if (name == "Error") {
+        static const Shape& shape = Shape::root(&error_class).with("message", false);
+        return &shape;
+    }
     if (name == "TypeError") {
         static const Shape& shape = Shape::root(&type_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
     if (name == "RangeError") {
         static const Shape& shape = Shape::root(&range_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
     if (name == "AggregateError") {
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
-    if (name != "Error")
-        return make_named_error(std::move(message).value_or(""), std::string(name));
-    static const Shape& shape = Shape::root(&error_class).with("message", false);
-    return make_with_message(shape);
+    return nullptr;
+}
+
+/**
+ * `new Error(message)` and its subclasses; a native error of a name no class here is (a
+ * DOMException's `AbortError`) holds its name as its own property (`make_named_error`).
+ */
+[[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
+    const Shape* shape = error_shape(name);
+    if (!shape)
+        return make_named_error(std::move(message), std::string(name));
+    ObjectSlots slots;
+    slots.emplace_back(std::move(message));
+    return Value(js::make_ref<Object>(*shape, std::move(slots)));
+}
+
+/** `make_error` of a message there may be none of: the error then has none of its own. */
+template <std::same_as<std::optional<std::string>> Message>
+[[nodiscard]] Value make_error(std::string_view name, Message message) {
+    const Shape* shape = error_shape(name);
+    if (message || !shape)
+        return make_error(name, std::move(message).value_or(""));
+    return Value(js::make_ref<Object>(Shape::root(shape->owner())));
 }
 
 namespace detail {
