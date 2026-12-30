@@ -107,7 +107,7 @@ ${bake?.source ?? ""}VatHandle attach_vat(
     record.skinned = false;
     record.skeleton_attached = false;
     record.bone_matrices.clear();
-    const VatHandle handle{mesh, record.vat};
+    const VatHandle handle{record.vat};
     const VatBakeRecord& bake = ${recordAt("engine.vat_bakes", "baked")};
     // \`clip ?? Object.keys(baked.clips)[0] ?? ""\`: the first name in
     // property order, an array index before the other names.

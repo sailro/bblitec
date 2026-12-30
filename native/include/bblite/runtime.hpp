@@ -872,10 +872,12 @@ struct VatBake {
  */
 struct VatData;
 struct VatHandle {
-    /** The mesh `attachVat` baked. */
-    MeshHandle mesh{};
     /** The playback state it attached, which clones of the mesh share. */
     std::shared_ptr<VatData> vat;
+
+    /** Each `attachVat` makes one object of one state. */
+    [[nodiscard]] const void* identity() const noexcept { return vat.get(); }
+    [[nodiscard]] bool operator==(const VatHandle&) const = default;
 };
 
 /**
