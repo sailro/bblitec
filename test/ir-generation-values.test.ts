@@ -4,6 +4,8 @@
  * or the compile refuses.
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
 import { engineProgram } from "./ir-fixture.js";
@@ -82,8 +84,13 @@ test("a call whose evaluation changes something is not folded into its value", (
     );
 });
 
-/** The value a program declaring `helpers`, then running `inner`, composes into a shader's `mark`. */
-function shaderMark(helpers: string, inner: string, mark: string): string {
+/** The value a program declaring `helpers`, then running `inner`, composes into a shader's `mark`, or each the run chooses among. */
+function shaderMark(
+    helpers: string,
+    inner: string,
+    mark: string,
+    fileName = "generation-values.ts",
+): string {
     const { manifest } = compileIrSource(
         helpers +
             engineProgram(
@@ -102,18 +109,31 @@ function shaderMark(helpers: string, inner: string, mark: string): string {
                 {
                     imports: [
                         "addToScene",
+                        "addVec3ToRef",
+                        "createArcRotateCamera",
+                        "createClusteredLightContainer",
+                        "createClusteredPointLight",
+                        "createHemisphericLight",
                         "createSphere",
                         "createShaderMaterial",
+                        "onBeforeRender",
                     ],
                 },
             ),
-        { fileName: "generation-values.ts" },
+        { fileName },
     );
-    const [, value] =
-        /let mark = ([^;]*);/.exec(JSON.stringify(manifest)) ?? [];
-    assert.ok(value !== undefined, "no composed mark");
-    return value;
+    const values = new Set(
+        Array.from(
+            JSON.stringify(manifest).matchAll(/let mark = ([^;]*);/g),
+            ([, value]) => value,
+        ),
+    );
+    assert.ok(values.size > 0, "no composed mark");
+    return [...values].join(" or ");
 }
+/** A program's function that stores 0 over each number under a value that `test` refuses. */
+const mend = (test: string): string =>
+    `function mend(value: unknown): void { if (value === null || typeof value !== "object") return; const record = value as Record<string, unknown>; for (const key of Object.keys(record)) { const child = record[key]; if (typeof child === "number") { if (!${test}(child)) record[key] = 0; } else mend(child); } }`;
 const UNKNOWN_SOURCE = /vertexSource is not a value generation knows here/;
 
 test("a shader source reads a literal as the program leaves it, or is refused", () => {
@@ -448,6 +468,244 @@ ${engineProgram(
         );
 });
 
+test("a store through what a value was put in, copied to or parsed beside changes the literal", () => {
+    const n = "defs.N.toFixed(1)";
+    for (const [store, value] of [
+        [
+            `const box = JSON.parse('{"a":{}}') as { a: { of?: Held } }; box.a.of = defs; box.a.of.N = 8;`,
+        ],
+        [
+            `const box = JSON.parse('{"a":{"b":{}}}') as { a: { b: { of?: Held } } }; box.a.b.of = defs; const again = box.a.b; again.of!.N = 8;`,
+        ],
+        [
+            "const failure = new AggregateError([defs], 'x'); (failure.errors[0] as Held).N = 8;",
+        ],
+        [
+            "class Failure extends Error { constructor(of: object) { super('x', { cause: of }); } } const failure = new Failure(defs); (failure.cause as Held).N = 8;",
+        ],
+        ["const assign = Object.assign; assign(defs, { N: 8 });"],
+        [
+            "const copies = [{ of: defs }].map((each) => Object.assign({}, each)); copies[0]!.of.N = 8;",
+        ],
+        ["Reflect.set(defs, 'N', 8);"],
+        ["Reflect.apply((o: Held) => { o.N = 8; }, undefined, [defs]);"],
+        // A repair of the numbers not finite changes those alone.
+        [`${mend("Number.isInteger")} mend({ of: defs });`],
+        [`${mend("Number.isFinite")} mend({ of: defs });`, "4.0"],
+        // A clone, a property of another name and a push on no list leave it.
+        ["structuredClone(defs).N = 8;", "4.0"],
+        [
+            "const at = { held: defs, own: { N: 1 } }; Reflect.get(at, 'own').N = 8;",
+            "4.0",
+        ],
+        [
+            "const at: Record<string, Held> = {}; Object.defineProperties(at, { own: { value: { N: 1 } }, held: { value: defs } }); at.own!.N = 8;",
+            "4.0",
+        ],
+    ] as const) {
+        const program = `type Held = { N: number }; const defs = { N: 4 }; ${store}`;
+        if (value) assert.equal(shaderMark("", program, n), value, store);
+        else
+            assert.throws(
+                () => shaderMark("", program, n),
+                UNKNOWN_SOURCE,
+                store,
+            );
+    }
+    const most = "const most = { N: Infinity };";
+    assert.equal(shaderMark("", most, "String(most.N)"), "Infinity");
+    assert.throws(
+        () =>
+            shaderMark(
+                "",
+                `${most} ${mend("Number.isFinite")} mend({ of: most });`,
+                "String(most.N)",
+            ),
+        UNKNOWN_SOURCE,
+    );
+});
+
+test("a run at generation reads a constant whose numbers not finite the program replaces, where it holds none", () => {
+    const sum = (values: string, store: string): string =>
+        shaderMark(
+            `${mend("Number.isFinite")}
+const CONFIG = { list: [${values}].map((n) => ({ N: n * 2 })), last: new Map([["a", { N: 1 }]]) };
+function sum(): string { let of = 0; for (const each of CONFIG.list) of += each.N; return of.toFixed(1); }
+`,
+            store,
+            "sum()",
+        );
+    assert.equal(sum("1, 2, 3", "mend(CONFIG);"), "12.0");
+    for (const [values, store] of [
+        ["1, 2, 1 / 0", "mend(CONFIG);"],
+        ["1, 2, 3", "mend(CONFIG); CONFIG.list[0]!.N = 8;"],
+    ] as const)
+        assert.throws(
+            () => sum(values, store),
+            /CONFIG|not a value generation knows/,
+            store,
+        );
+});
+
+test("a copy takes the names its type declares, and a record changed in part keeps the rest", () => {
+    const helpers = `interface Look { tint?: { N: number }; rough?: { N: number } }
+interface Options extends Look { vat?: { N: number }; sway?: { N: number } }
+function merged(base: unknown, over: unknown): unknown {
+    if (over === null || typeof over !== "object" || base === null || typeof base !== "object") return over ?? base;
+    const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+    for (const key of Object.keys(over)) out[key] = merged(out[key], (over as Record<string, unknown>)[key]);
+    return out;
+}
+function swaying(options: Options): string { return options.sway === undefined ? "4.0" : "5.0"; }
+const look = merged({ tint: { N: 1 } }, JSON.parse('{"rough":{"N":2}}')) as Look;
+`;
+    const options =
+        "const options: Options = { ...look, vat: { N: 4 } }; options.tint!.N = 8;";
+    assert.equal(
+        shaderMark(helpers, options, "options.vat!.N.toFixed(1)"),
+        "4.0",
+    );
+    // The names it does declare are its own objects.
+    assert.throws(
+        () => shaderMark(helpers, options, "options.tint!.N.toFixed(1)"),
+        UNKNOWN_SOURCE,
+    );
+    // Nor does a type hide what the record it names holds beside.
+    assert.throws(
+        () =>
+            shaderMark(
+                helpers,
+                `const defs = { N: 4 }; const bag: Record<string, { N: number }> = {}; bag[["v", "at"].map(String).join("")] = defs;
+    const own: Options = { ...(bag as Look) }; if (own.vat) own.vat.N = 8;`,
+                "defs.N.toFixed(1)",
+            ),
+        UNKNOWN_SOURCE,
+    );
+    const part =
+        "const part: Options = { vat: { N: 4 }, tint: { N: 1 } }; part.tint!.N = 8;";
+    for (const [mark, value] of [
+        ["part.vat!.N.toFixed(1)", "4.0"],
+        ["swaying(part)", "4.0"],
+        ["part.tint!.N.toFixed(1)"],
+    ] as const)
+        if (value) assert.equal(shaderMark(helpers, part, mark), value, mark);
+        else
+            assert.throws(
+                () => shaderMark(helpers, part, mark),
+                UNKNOWN_SOURCE,
+                mark,
+            );
+    // What a store adds is the run's.
+    assert.equal(
+        shaderMark(helpers, `${part} part.sway = { N: 1 };`, "swaying(part)"),
+        "4.0 or 5.0",
+    );
+});
+
+test("an engine operation does with what it is given what its own code does", () => {
+    for (const [inner, mark, value] of [
+        // It keeps the object: a store in what holds it is one in the literal.
+        [
+            "const defs: [number, number, number] = [4, 0, 0]; const light = createClusteredPointLight(createClusteredLightContainer(), { position: defs, diffuse: [1, 1, 1] }); light.position[0] = 8;",
+            "defs[0].toFixed(1)",
+        ],
+        [
+            "const defs: [number, number, number] = [4, 0, 0]; const light = createHemisphericLight([0, 1, 0], 1); light.diffuse = defs; light.diffuse[0] = 8;",
+            "defs[0].toFixed(1)",
+        ],
+        // It writes it.
+        [
+            "const defs = { x: 4, y: 0, z: 0 }; addVec3ToRef({ x: 1, y: 1, z: 1 }, { x: 1, y: 1, z: 1 }, defs);",
+            "defs.x.toFixed(1)",
+        ],
+        // It gives it to a function of the program, now or later.
+        [
+            "const defs = [{ N: 4 }]; const kept: { N: number }[] = []; onBeforeRender(scene, () => { kept.push(...defs); for (const each of kept) each.N = 8; });",
+            "defs[0]!.N.toFixed(1)",
+        ],
+        // It reads or copies it.
+        [
+            "const defs = { x: 4, y: 0, z: 0 }; const out = { x: 0, y: 0, z: 0 }; addVec3ToRef(defs, defs, out); console.log(out.x);",
+            "defs.x.toFixed(1)",
+            "4.0",
+        ],
+        [
+            "const defs = { x: 4, y: 0, z: 0 }; const camera = createArcRotateCamera(0, 1, 5, defs); scene.camera = camera; camera.target.x = 8;",
+            "defs.x.toFixed(1)",
+            "4.0",
+        ],
+    ] as const) {
+        const program = `${inner}\n`;
+        if (value) assert.equal(shaderMark("", program, mark), value, inner);
+        else
+            assert.throws(
+                () => shaderMark("", program, mark),
+                UNKNOWN_SOURCE,
+                inner,
+            );
+    }
+});
+
+test("a store any number of names away from a literal changes it, and reading as far leaves it", () => {
+    const names = 250;
+    const boxes = 1500;
+    const helpers = `interface Row { id: number }
+interface Box { readonly row: Row; readonly at: number }
+const boxes: Box[] = [];
+function step0(box: Box): Box { return { ...box }; }
+${Array.from({ length: names }, (_, at) => `function step${at + 1}(box: Box): Box { return { ...step${at}(box), at: ${at} }; }`).join("\n")}
+${Array.from({ length: boxes }, (_, at) => `boxes.push({ row: { id: ${at} }, at: 0 });`).join("\n")}
+`;
+    const through = (use: string): string =>
+        shaderMark(
+            helpers,
+            `const defs: Row = { id: 4 }; boxes.push({ row: defs, at: 1 });
+    for (const box of boxes) { const last = step${names}(box); ${use} }`,
+            "defs.id.toFixed(1)",
+        );
+    assert.equal(through("console.log(last.row.id);"), "4.0");
+    assert.throws(() => through("last.row.id += 1;"), UNKNOWN_SOURCE);
+});
+
+test("what `import()` gives is the module's own values", () => {
+    const folder = mkdtempSync(join(resolve("artifacts"), "test-import-"));
+    try {
+        writeFileSync(
+            join(folder, "parts.ts"),
+            `export const defs = { N: 4 };
+export const other = { N: 1 };
+export const boxes = { a: { of: defs } };
+export function patch(o: { N: number }): void { o.N = 8; }
+export function hold(o: { N: number }): { of: { N: number } } { return { of: o }; }
+`,
+        );
+        const mark = (inner: string): string =>
+            shaderMark(
+                'import { defs } from "./parts.js";\n',
+                inner,
+                "defs.N.toFixed(1)",
+                join(folder, "entry.ts"),
+            );
+        assert.equal(
+            mark(
+                "void import('./parts.js').then((m) => { m.other.N = 8; m.patch(m.other); });",
+            ),
+            "4.0",
+        );
+        for (const inner of [
+            "const m = await import('./parts.js'); m.defs.N = 8;",
+            "(await import('./parts.js')).patch(defs);",
+            "const { defs: d } = await import('./parts.js'); d.N = 8;",
+            "void import('./parts.js').then(({ hold }) => { hold(defs).of.N = 8; });",
+            "const [m] = await Promise.all([import('./parts.js')]); m.boxes.a.of.N = 8;",
+            "const lite = await import('babylon-lite'); const made = lite.createTransformNode('a'); made.metadata = defs; (made.metadata as { N: number }).N = 8;",
+        ])
+            assert.throws(() => mark(inner), UNKNOWN_SOURCE, inner);
+    } finally {
+        rmSync(folder, { recursive: true });
+    }
+});
+
 test("a material's options are known through the objects a program keeps them in", () => {
     const stages = `const VERTEX = "/*HEAD*/struct VertexOutput{@builtin(position) position:vec4<f32>,};@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}";
 const FRAGMENT = "@fragment fn mainFragment()->@location(0) vec4<f32>{return vec4<f32>(1.0);}";
@@ -488,6 +746,41 @@ function project(projection: Projection): ShaderMaterial {
 `,
             `const first = make("first", false); const second = make("second", true);`,
             2,
+        ],
+        [
+            "a list of names is copied, then added to, in a program whose objects say how they convert",
+            `const titled = { toString: () => "titled" };
+function make(name: string, tinted: boolean): ShaderMaterial {
+    const attributes: ("position" | "color" | "uv")[] = tinted ? ["position", "color"] : ["position"];
+    attributes.push("uv");
+    const drawn = attributes.slice();
+    const material = createShaderMaterial({ name, vertexSource: VERTEX, fragmentSource: FRAGMENT, attributes, uniforms: ["worldViewProjection"] });
+    console.log(String(titled), drawn.length);
+    return material;
+}
+`,
+            `const first = make("first", false); const second = make("second", true);`,
+            2,
+        ],
+        [
+            "a call gives a literal of its own, beside one that may give a record the program changes",
+            `interface Look { readonly tint: number; readonly bones?: { readonly eight: boolean; readonly count: number } }
+const merged: Record<string, unknown> = {};
+for (const key of Object.keys(JSON.parse('{"a":1}'))) merged[key] = merged;
+const tinted = merged as unknown as { tint: number };
+function make(name: string, look: Look): ShaderMaterial {
+    const bones = look.bones;
+    let source = VERTEX;
+    if (bones) source = source.replace("/*HEAD*/", bones.eight ? "/* eight */" : "/* four */");
+    if (look.tint > 5) source = source.replace("mainVertex(", "mainVertex( ");
+    return createShaderMaterial({
+        name, vertexSource: source, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["worldViewProjection"],
+        ...(look.tint > 5 ? { depthWrite: false } : {}),
+    });
+}
+`,
+            `const first = make("first", { tint: 1, bones: { eight: canvas.width > 5, count: 2 } }); const second = make("second", { ...tinted, tint: 2 });`,
+            3,
         ],
     ];
     for (const [what, helpers, inner, materials] of programs) {
@@ -554,8 +847,7 @@ make${at}({ id: ${at + 1} });
 `,
 ).join("")}`;
 
-test("a large program keeps what generation knows of the literals it never changes", (t) => {
-    const warn = t.mock.method(console, "warn", () => undefined);
+test("a large program keeps what generation knows of the literals it never changes", () => {
     // It goes through the helpers that only read, as every record of its type.
     assert.equal(
         shaderMark(
@@ -565,30 +857,6 @@ test("a large program keeps what generation knows of the literals it never chang
         ),
         "4.0",
     );
-    assert.deepEqual(
-        warn.mock.calls.map(({ arguments: [message] }) => String(message)),
-        [],
-    );
-    // Past the steps it may take, a store through another name is missed, which generation tells; one through its own never is.
-    const { BBLITE_LITERAL_VISITS } = process.env;
-    t.after(() => {
-        if (BBLITE_LITERAL_VISITS === undefined)
-            delete process.env.BBLITE_LITERAL_VISITS;
-        else process.env.BBLITE_LITERAL_VISITS = BBLITE_LITERAL_VISITS;
-    });
-    process.env.BBLITE_LITERAL_VISITS = "1";
-    const defs = "const defs: Row = { id: 4, tint: [1] }; kept(noted(defs));";
-    const id = "defs.id.toFixed(1)";
-    assert.equal(shaderMark(crowded(1), defs, id), "4.0");
-    assert.match(
-        String(warn.mock.calls.at(-1)?.arguments[0]),
-        /^\d+ literals are taken as declared: /,
-    );
-    assert.throws(
-        () => shaderMark(crowded(1), `${defs} defs.id = 8;`, id),
-        UNKNOWN_SOURCE,
-    );
-    delete process.env.BBLITE_LITERAL_VISITS;
     // What the helpers may change stays the run's, whatever else they hold.
     assert.throws(
         () =>

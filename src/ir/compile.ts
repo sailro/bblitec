@@ -77,11 +77,9 @@ import {
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
-    takeAssumedLiterals,
     type EngineFacts,
     type IrEntryOptions,
 } from "./engine.js";
-import { sourceLocation } from "../source-location.js";
 import { lowerProgram } from "./frontend.js";
 import { walkFunction } from "./walk.js";
 import type { IrFunction, IrProgram, IrStorage } from "./model.js";
@@ -464,21 +462,6 @@ function compileLowered(lowered: IrCompilation): CompileResult {
             };
         },
     });
-    // Emission asks after literals too.
-    const assumed = [
-        ...new Set(
-            takeAssumedLiterals().map(({ name, declaration }) => {
-                const { file, line } = sourceLocation(declaration);
-                return `assumed\t${name}\t${file.fileName}:${line}`;
-            }),
-        ),
-    ].sort();
-    if (report)
-        appendFileSync(report, assumed.map((each) => `${each}\n`).join(""));
-    if (assumed.length > 0)
-        console.warn(
-            `${assumed.length} literals are taken as declared: finding every store that reaches them takes too long (BBLITE_STORAGE_REPORT lists them as assumed).`,
-        );
     result.manifest.inputs = lowered.inputs;
     return result;
 }

@@ -126,10 +126,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                         "addToScene(scene, e)",
                         "Container entity attachment",
                     );
-                    return [
-                        `${indent}add_asset_meshes(scene, record);`,
-                        `${indent}for (const LightHandle light : record.lights) add_to_scene(scene, light);`,
-                    ];
+                    return [`${indent}add_entities();`];
                 }
                 if (
                     ts.isVariableStatement(statement) &&
@@ -246,7 +243,7 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                 return undefined;
             },
         },
-        "        ",
+        "    ",
     );
-    return `    // ${context.provenance(module, "addToScene")}\n    [&] {\n${body}\n    }();`;
+    return `// ${context.provenance(module, "addToScene")}\nvoid attach_container(Scene& scene, AssetRecord& record, const std::function<void()>& add_entities) {\n${body}\n}`;
 }

@@ -81,6 +81,7 @@ import {
     localCalledFunctions,
     passedFieldCalledFunctions,
     unview,
+    ownContainers,
 } from "./engine.js";
 import {
     INTRINSIC_FEATURES,
@@ -502,6 +503,9 @@ function reachOnce(
             );
         state.realmFrame = false;
     }
+    // The engine goes over the entities of a container the program makes.
+    for (const { node } of ownContainers(state.program))
+        reachFeature(state, "scene:node-transforms", node);
     body(state, state.program.entry);
     // A worker module's message listeners on its global (`self` or bare
     // `addEventListener("message", ...)` / `self.onmessage = ...`), each a

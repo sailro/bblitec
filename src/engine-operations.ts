@@ -128,7 +128,6 @@ import {
     SPRITE_ATLAS_FROM_FRAMES,
 } from "./compiler/intrinsics/sprite.js";
 import { BAKED_VIDEO } from "./compiler/executed-video-function.js";
-import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import {
     PARTICLE_REGISTRATION_FEATURES,
@@ -1343,7 +1342,7 @@ const MORPH_TARGETS = {
 export const SCENE_REMOVAL = {
     nodeFeature: "scene:node-transforms",
     /** The node kinds whose removal reaches `nodeFeature`. */
-    nodeKinds: ["scene-node", "transform-node", "asset-root"],
+    nodeKinds: ["scene-node", "transform-node", "asset-root", "asset"],
     cpp: (scene: string, resource: string): string =>
         `bbl::remove_from_scene(${scene}, ${resource})`,
 } as const;
@@ -1739,6 +1738,8 @@ export type EngineArgument =
           readonly writesFields?: readonly string[];
           /** Field names whose values `spell` reads via `.boxed()` rather than natively. */
           readonly boxedFields?: readonly string[];
+          /** The engine keeps the arrays its fields hold as the program's own, and gives them back (`StorageFlowResult.sharedArrays`). */
+          readonly sharesArrays?: true;
           /** Its native form, calling `engine()` only when the bag needs the program's engine. */
           readonly spell: (bag: SpelledField, engine: () => string) => string;
       }
@@ -9086,7 +9087,7 @@ export const ENGINE_OPERATIONS = operations({
                         handle("clustered-light-container"),
                         {
                             kind: "bag",
-                            boxedFields: ["position", "direction", "diffuse"],
+                            sharesArrays: true,
                             spell: (options) =>
                                 clusteredOptionsFromBag(
                                     CLUSTERED_LIGHTS.options[kind],
@@ -11079,12 +11080,16 @@ export const ENGINE_OPERATIONS = operations({
                     const native = entities.handleList?.("scene-node");
                     if (native)
                         return `bbl::ir::engine_handle_array<bbl::SceneNodeHandle>(${native})`;
-                    return `bbl::js::Array<bbl::SceneNodeHandle>{${(
-                        entities.elements?.() ??
-                        entities.fail(
-                            "A container literal's entities are an array literal here.",
-                        )
-                    )
+                    const elements = entities.elements?.();
+                    // Of a type that holds lights too, or other than an array of handles.
+                    if (!elements)
+                        return `bbl::js::array_from_iterable<bbl::SceneNodeHandle>(bbl::ir::engine_handles<bbl::SceneNodeHandle>(${
+                            entities.boxed?.() ??
+                            entities.fail(
+                                "A container's entities are an array value here.",
+                            )
+                        }, "a scene entity"))`;
+                    return `bbl::js::Array<bbl::SceneNodeHandle>{${elements
                         .map(
                             (node) =>
                                 (node.handle === "scene-node" ||
@@ -11107,16 +11112,16 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * `getContainerMeshes(container)` of a loaded container: its asset's
-     * mesh collection, which the loader filled in the walk's order, as the
-     * program's array.
+     * `getContainerMeshes(container)` of a container held as an asset: a
+     * loaded one's mesh collection, which the loader filled in the walk's
+     * order, or the walk of one the program made, as the program's array.
      */
     getContainerMeshes: {
         features: [],
         parameters: [handle("asset")],
         required: 1,
         spell: (engine, [asset]) =>
-            `bbl::ir::engine_array(${handleCollectionLocation("asset", "meshes", asset ?? "", engine)!})`,
+            `bbl::ir::engine_array(bbl::ir::asset_container_meshes(${engine}, ${asset}))`,
         value: true,
         synchronous: true,
     },

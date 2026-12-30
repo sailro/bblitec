@@ -79,9 +79,6 @@ buffers. `BBLITE_CHECKED_HANDLES=1` before building (CMake `BBLITE_CHECKED_HANDL
 fields fall back to dynamic storage (a field names the store that causes it), the places that box native objects (`boxed`;
 rules: [architecture](architecture.md#compiler-invariants)), and what joins the objects of a struct of more than 100 fields (`united`).
 `undecided` lines name what emission holds dynamically or as present against storage's decision; generation refuses them.
-`assumed` lines name the literals generation takes as declared without knowing every store that reaches them: finding those
-takes more steps than `BBLITE_LITERAL_VISITS` allows (default in `src/ir/value-flows.ts`; a higher number answers more of them, up to `MOST_CHANGES` a question). Generation
-prints their number. A store through another name of one is missed: a shader source or an option may then hold its declared value.
 
 ## Checks
 

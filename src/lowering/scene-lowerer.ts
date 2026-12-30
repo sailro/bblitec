@@ -2178,7 +2178,9 @@ MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh) {
         lightChildren: boolean,
     ): string {
         return `${assetRootTransformSource(this.context, nodeHierarchy, lightChildren)}
-void add_asset_meshes(Scene& scene, const AssetRecord& record) {
+${lowerAssetSceneAttachment(this.context)}
+
+void add_container_entities(Scene& scene, const AssetRecord& record) {
     if (record.source_mesh_walks && record.source_mesh_walks->scene) {
         for (const auto index : *record.source_mesh_walks->scene) {
             add_to_scene(scene, record.meshes.at(index));
@@ -2186,6 +2188,7 @@ void add_asset_meshes(Scene& scene, const AssetRecord& record) {
     } else {
         for (const MeshHandle mesh : record.meshes) add_to_scene(scene, mesh);
     }
+    for (const LightHandle light : record.lights) add_to_scene(scene, light);
 }
 
 void add_to_scene(Scene& scene, AssetHandle asset) {
@@ -2197,7 +2200,7 @@ void add_to_scene(Scene& scene, AssetHandle asset) {
     record.hierarchy_linked = true;`
                 : ""
         }
-${lowerAssetSceneAttachment(this.context)}
+    attach_container(scene, record, [&] { add_container_entities(scene, record); });
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }
@@ -2235,8 +2238,7 @@ ${lowerAssetSceneAttachment(this.context)}
     }
     const AssetRecord& record =
         asset_record(*scene.engine, asset.value);
-    add_asset_meshes(scene, record);
-    for (const LightHandle light : record.lights) add_to_scene(scene, light);
+    add_container_entities(scene, record);
     if (record.animation_seek) {
         scene.animation_seekers.push_back(record.animation_seek);
     }

@@ -239,7 +239,7 @@ import {
     type GenerationValue,
     isGenerationList,
     isGenerationRecord,
-    isReadOnlyLiteral,
+    givesDeclared,
     knownOptionRecord,
     literalOf,
     keepsDeclaredElements,
@@ -1757,11 +1757,11 @@ function pbrBaseColorFactor(
     };
     const chosen = unview(factor);
     // A local never reassigned declared with one, which no read changes
-    // (`isReadOnlyLiteral`): the array the pin keeps holds its channels.
+    // (`givesDeclared`): the array the pin keeps holds its channels.
     const declared =
         chosen.kind === "local" &&
         !chosen.local.reassigned &&
-        isReadOnlyLiteral(chosen.local)
+        givesDeclared(chosen.local)
             ? localInitializer(chosen.local)
             : undefined;
     const literal = declared ? unview(declared) : chosen;
@@ -1779,7 +1779,7 @@ function pbrBaseColorFactor(
         );
     const color = (channels: readonly string[]) =>
         `bbl::Color4{${channels.join(", ")}}`;
-    const value = generationValue(factor);
+    const value = generationValue(declared ?? factor);
     const known =
         value === UNKNOWN_AT_GENERATION ? undefined : numberLanes(value, 4);
     if (known && isFourChannels(known) && known.every(Number.isFinite))

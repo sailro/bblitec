@@ -351,6 +351,17 @@ export function libraryName(
         : undefined;
 }
 
+/** Whether a type is an interface of the document or WebGPU library with a class of its name. */
+export function isHostClass(type: ts.Type): boolean {
+    const symbol = type.getSymbol();
+    return (
+        symbol !== undefined &&
+        (symbol.flags & ts.SymbolFlags.Interface) !== 0 &&
+        (symbol.flags & ts.SymbolFlags.Variable) !== 0 &&
+        declaredIn(symbol, "dom", "webgpu")
+    );
+}
+
 /** Whether one declaration lives in a library file — see {@link declaredInDefaultLibrary}. */
 export function declarationInDefaultLibrary(declaration: ts.Node): boolean {
     const origin = declarationOrigin(declaration);
@@ -1388,4 +1399,40 @@ export class CompilerSymbols {
             ? expression.template
             : undefined;
     }
+}
+
+/**
+ * The library interface whose prototype a view's method is: a read-only
+ * view's (`ReadonlyArray.map` is `Array.prototype.map`), and a static
+ * NodeList's, which the IR holds as the array of its elements
+ * (`querySelectorAll`'s, the one NodeList it spells).
+ */
+const PROTOTYPE_VIEWS: ReadonlyMap<string, string> = new Map([
+    ["ReadonlyArray", "Array"],
+    ["ReadonlyMap", "Map"],
+    ["ReadonlySet", "Set"],
+    ["NodeList", "Array"],
+    ["NodeListOf", "Array"],
+]);
+
+/**
+ * The methods EventTarget declares, which the DOM's interfaces declare
+ * again only to type their event maps: a call runs
+ * `EventTarget.prototype.addEventListener` whichever declares its overload.
+ */
+const EVENT_TARGET_METHODS: ReadonlySet<string> = new Set([
+    "addEventListener",
+    "removeEventListener",
+    "dispatchEvent",
+]);
+
+/** `Array.prototype.push`: the qualified name of a method `owner` declares. */
+export function prototypeMethodName(
+    owner: ts.InterfaceDeclaration,
+    method: string,
+): string {
+    if (EVENT_TARGET_METHODS.has(method))
+        return `EventTarget.prototype.${method}`;
+    const { text } = owner.name;
+    return `${PROTOTYPE_VIEWS.get(text) ?? text}.prototype.${method}`;
 }

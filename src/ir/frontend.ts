@@ -128,6 +128,7 @@ import {
     libraryGlobal,
     libraryName,
     libraryStaticMember,
+    prototypeMethodName,
     type LibraryStaticMember,
     forwardedCallShape,
     isLibraryStatic,
@@ -361,31 +362,6 @@ const ABSENT_LIBRARY_GLOBALS: ReadonlySet<string> = new Set([
 const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
     ["NaN", NaN],
     ["Infinity", Infinity],
-]);
-
-/**
- * The library interface whose prototype a view's method is: a read-only
- * view's (`ReadonlyArray.map` is `Array.prototype.map`), and a static
- * NodeList's, which the IR holds as the array of its elements
- * (`querySelectorAll`'s, the one NodeList it spells).
- */
-const PROTOTYPE_VIEWS: ReadonlyMap<string, string> = new Map([
-    ["ReadonlyArray", "Array"],
-    ["ReadonlyMap", "Map"],
-    ["ReadonlySet", "Set"],
-    ["NodeList", "Array"],
-    ["NodeListOf", "Array"],
-]);
-
-/**
- * The methods EventTarget declares, which the DOM's interfaces declare
- * again only to type their event maps: a call runs
- * `EventTarget.prototype.addEventListener` whichever declares its overload.
- */
-const EVENT_TARGET_METHODS: ReadonlySet<string> = new Set([
-    "addEventListener",
-    "removeEventListener",
-    "dispatchEvent",
 ]);
 
 class Frontend {
@@ -5105,9 +5081,7 @@ class Frontend {
                 "a library constructor's member called on a value",
                 `${interfaceName}.${name}`,
             );
-        if (EVENT_TARGET_METHODS.has(name))
-            return `EventTarget.prototype.${name}`;
-        return `${PROTOTYPE_VIEWS.get(interfaceName) ?? interfaceName}.prototype.${name}`;
+        return prototypeMethodName(owner, name);
     }
 
     private construction(node: ts.NewExpression): IrExpression {

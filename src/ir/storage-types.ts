@@ -53,6 +53,7 @@ import {
     declaredIn,
     declaredInDefaultLibrary,
     declaredInDomLibrary,
+    isHostClass,
     libraryName,
 } from "../compiler/symbols.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -1948,17 +1949,6 @@ export function isHostType(type: ts.Type): boolean {
         )
     );
 }
-
-/** Whether a type is an interface of the document or WebGPU library with a class of its name. */
-const isHostClass = (type: ts.Type): boolean => {
-    const symbol = type.getSymbol();
-    return (
-        symbol !== undefined &&
-        (symbol.flags & ts.SymbolFlags.Interface) !== 0 &&
-        (symbol.flags & ts.SymbolFlags.Variable) !== 0 &&
-        declaredIn(symbol, "dom", "webgpu")
-    );
-};
 
 /**
  * The engine object a type is: a pinned handle type, a pinned interface
