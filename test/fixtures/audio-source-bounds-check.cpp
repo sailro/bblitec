@@ -11,16 +11,17 @@ using namespace bbl::pal;
 using namespace labsound_fixture;
 
 /**
- * Each group of five arguments starts a source over a rising 960-frame
- * buffer: when, offset, duration ("-" absent), loop, playback rate. Prints
- * whether it ended, then the first 2304 rendered samples.
+ * Each group of six arguments starts a source over a rising 960-frame
+ * buffer: when, offset, duration ("-" absent), loop, playback rate, the
+ * buffer's sample rate. Prints whether it ended, then the first 2304
+ * rendered samples.
  */
 int main(int argc, char** argv) {
     _putenv_s("BBLITE_AUDIO_CAPTURE", "fixture-unused.wav");
-    for (int at = 1; at + 4 < argc; at += 5) {
+    for (int at = 1; at + 5 < argc; at += 6) {
         const auto context = audio_create_context();
         const auto source = audio_create_buffer_source(context);
-        const auto buffer = audio_create_buffer(context, 1, 960, 48000.0);
+        const auto buffer = audio_create_buffer(context, 1, 960, std::atof(argv[at + 5]));
         auto channel = audio_buffer_channel(buffer, 0);
         for (std::size_t index = 0; index < channel.size(); ++index)
             channel[index] = static_cast<float>(index + 1) / 1024.0f;

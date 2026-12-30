@@ -224,8 +224,8 @@
     },
     {
       "library": "labsound",
-      "file": "native/patches/labsound/0010-sampled-source-bounds.patch",
-      "purpose": "A sampled source keeps its start frame, its end within the bus and its whole-bus loop",
+      "file": "native/patches/labsound/0010-sampled-source-playback.patch",
+      "purpose": "A sampled source plays the frames a browser plays: its start, offset and duration to a fraction of a frame, its rate by linear interpolation, backwards too, its whole-bus loop",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },

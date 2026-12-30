@@ -64,7 +64,7 @@ test(
             "0007-output-in-place-bus.patch",
             "0008-explicit-channel-inputs.patch",
             "0009-analyser-max-decibels.patch",
-            "0010-sampled-source-bounds.patch",
+            "0010-sampled-source-playback.patch",
         ];
         assert.deepEqual(names("labsound", []), [
             "0001-lazy-decoders.patch",

@@ -183,6 +183,8 @@ interface SourceStart {
     readonly duration: number | null;
     readonly loop: boolean;
     readonly rate: number;
+    /** The buffer's sample rate. */
+    readonly sampleRate: number;
 }
 
 /** What Chrome's offline render plays of each start, and whether it ended. */
@@ -203,7 +205,11 @@ async function browserSourceStarts(
                                 2304,
                                 48000,
                             );
-                            const buffer = context.createBuffer(1, 960, 48000);
+                            const buffer = context.createBuffer(
+                                1,
+                                960,
+                                row.sampleRate,
+                            );
                             const channel = buffer.getChannelData(0);
                             for (let i = 0; i < channel.length; i++)
                                 channel[i] = (i + 1) / 1024;
@@ -243,6 +249,7 @@ test(
             duration: null,
             loop: false,
             rate: 1,
+            sampleRate: 48000,
             ...row,
         });
         const frames = (count: number) => count / 48000;
@@ -274,6 +281,71 @@ test(
             }),
             "a slowed duration": start({ duration: frames(500), rate: 0.75 }),
             "a hurried loop": start({ loop: true, rate: 1.5 }),
+            "a loop held on its first frame": start({ loop: true, rate: 0 }),
+            "a rate past the highest": start({ loop: true, rate: 2000 }),
+            "a duration between two frames": start({
+                offset: frames(100.5),
+                duration: frames(300.3),
+            }),
+            "a slowed duration between two frames": start({
+                offset: frames(100.5),
+                duration: frames(300.3),
+                rate: 0.75,
+            }),
+            "a looped start between two frames": start({
+                when: frames(200.25),
+                loop: true,
+                rate: 1.5,
+            }),
+            "a start between two frames": start({ when: frames(200.25) }),
+            "a slowed start between two frames": start({
+                when: frames(200.25),
+                rate: 0.5,
+            }),
+            "a start between two frames, backwards": start({
+                when: frames(200.25),
+                offset: frames(240),
+                rate: -1,
+            }),
+            "a duration started between two frames": start({
+                when: frames(200.25),
+                duration: frames(10.6),
+                rate: 0.5,
+            }),
+            "a duration, backwards": start({
+                offset: frames(240),
+                duration: frames(100),
+                rate: -1,
+            }),
+            // At, below and above the source's own rate, backwards too.
+            ...Object.fromEntries(
+                [
+                    1, 0.005, 0.5, 0.75, 1.0005, 1.5, 2, 3.7, 900, -0.5, -1,
+                    -1.5,
+                ].flatMap((rate) =>
+                    [0, 240, 100.5, 959.7, 960].flatMap((offset) =>
+                        [false, true].map((loop) => [
+                            `rate ${rate} from frame ${offset}${loop ? ", looped" : ""}`,
+                            start({ offset: frames(offset), loop, rate }),
+                        ]),
+                    ),
+                ),
+            ),
+            ...Object.fromEntries(
+                [
+                    [44100, 1],
+                    [44100, 0.5],
+                    [24000, 2],
+                    [96000, 1],
+                ].map(([sampleRate, rate]) => [
+                    `rate ${rate} of a ${sampleRate} Hz buffer`,
+                    start({
+                        offset: 100.5 / sampleRate!,
+                        rate: rate!,
+                        sampleRate: sampleRate!,
+                    }),
+                ]),
+            ),
         };
         const expected = await browserSourceStarts(Object.values(starts));
         const actual = graphFixture(
@@ -285,6 +357,7 @@ test(
                 row.duration === null ? "-" : String(row.duration),
                 row.loop ? "1" : "0",
                 String(row.rate),
+                String(row.sampleRate),
             ]),
         )
             .trimEnd()
@@ -293,16 +366,9 @@ test(
         const differences = Object.keys(starts).flatMap((name, index) => {
             const [ended, ...samples] = actual[index]!;
             const reference = expected[index]!;
-            // The resampler trails by at most one frame of the buffer.
-            const trail = Object.values(starts)[index]!.rate === 1 ? 0 : 1;
-            const at = samples.findIndex((value, frame) =>
-                [0, trail].every(
-                    (late) =>
-                        Math.abs(
-                            value -
-                                reference.samples[Math.max(0, frame - late)]!,
-                        ) > 1.5e-3,
-                ),
+            const at = samples.findIndex(
+                (value, frame) =>
+                    Math.abs(value - reference.samples[frame]!) > 1e-5,
             );
             return [
                 ...(at < 0

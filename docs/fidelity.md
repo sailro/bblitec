@@ -107,5 +107,6 @@ Arbitrary async text builders refuse.
 ## Audio contract
 
 - LabSound plays without an autoplay gate.
+- A slowed `AudioBuffer` above the context rate plays to its end; Chrome stops it early.
 - A sound file below the context rate (48 kHz) is resampled by cubic interpolation, not a sinc filter, so its highest
   frequencies differ from the browser's.
