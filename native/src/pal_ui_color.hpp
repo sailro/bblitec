@@ -33,7 +33,6 @@ inline std::optional<std::string> ui_simple_color(std::string value) {
 class UiColorInput final : public Rml::ElementFormControl {
 public:
     explicit UiColorInput(const Rml::String& tag) : ElementFormControl(tag) {}
-    std::function<void()> activate;
 
     Rml::String GetValue() const override {
         return ui_simple_color(GetAttribute<Rml::String>("value", "")).value_or("#000000");
@@ -87,21 +86,6 @@ protected:
             GetAttribute<Rml::String>("type", "") != "color")
             throw std::runtime_error(
                 "Changing a projected color input into another type is not represented.");
-    }
-    void ProcessDefaultAction(Rml::Event& event) override {
-        ElementFormControl::ProcessDefaultAction(event);
-        if (IsDisabled())
-            return;
-        if (event == Rml::EventId::Click) {
-            if (activate)
-                activate();
-        } else if (event == Rml::EventId::Keydown) {
-            const int key = event.GetParameter<int>("key_identifier", 0);
-            if (key == Rml::Input::KI_RETURN || key == Rml::Input::KI_SPACE) {
-                Click();
-                event.StopPropagation();
-            }
-        }
     }
 
 private:

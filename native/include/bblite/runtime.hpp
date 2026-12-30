@@ -450,6 +450,31 @@ struct UiScrollIntoView {
     void set_container(std::string_view value);
 };
 
+/** A call the projection answers at one control, once per revision. */
+struct UiControlRequest {
+    UiElementHandle element{};
+    std::uint64_t revision = 0;
+    bool operator==(const UiControlRequest&) const = default;
+    void ask(UiElementHandle control) {
+        element = control;
+        ++revision;
+    }
+};
+
+/** The latest request of each kind. */
+struct UiControlRequests {
+    /** The control whose text select() selects. */
+    UiControlRequest text_selection;
+    /** The color input whose picker a click opens. */
+    UiControlRequest color_picker;
+    bool operator==(const UiControlRequests&) const = default;
+    void forget(UiElementHandle control) {
+        for (auto* request : {&text_selection, &color_picker})
+            if (request->element == control)
+                request->element = {};
+    }
+};
+
 /** A scrollLeft/scrollTop write in CSS pixels; the projection clamps it to the scroll range. */
 struct UiScrollOffset {
     bool left = false;
@@ -5756,7 +5781,6 @@ struct UiElementRecord {
     bool markup_content_overridden = false;
     /** Materialized static-markup nodes owned by this element. */
     std::vector<UiElementRef> markup_children;
-    std::vector<js::Callback<void()>> click_callbacks;
     /** Form-control and toggle listeners by event; a list exists only while it listens. */
     FlatStringMap<std::shared_ptr<UiEventListeners>> event_callbacks;
     /** Browser-file state exists only for retained <a>/<input> elements. */
@@ -5927,17 +5951,6 @@ struct PageInputCapture {
     /** By SDL touch device and finger. */
     PressCapture<std::pair<std::uint64_t, std::uint64_t>> touches;
 };
-
-/** Dispatches to the element's `type` listeners; the list outlives a listener that grows the
- * element arena or removes it. */
-inline void dispatch_ui_listeners(const UiElementRecord& record, const std::string& type,
-                                  const PlatformMouseEvent& event) {
-    const auto found = record.event_callbacks.find(type);
-    if (found == record.event_callbacks.end())
-        return;
-    const auto listeners = found->second;
-    listeners->dispatch(event);
-}
 
 /** One recyclable object-URL slot. Generation prevents stale-handle reuse. */
 struct ObjectUrlRecord {
@@ -6298,6 +6311,8 @@ struct Engine {
      * the window loses focus or its text input stops (`pal::observe_text_composition`).
      */
     bool text_composing = false;
+    /** Whether the last keydown was canceled, so the text its key types is dropped. */
+    bool key_text_withheld = false;
     /** The engine draws into a Window realm's DOM canvas (the pin's `isDomCanvas`). */
     bool dom_canvas = false;
     /** The pin's `resizeSurface`, installed on every realm engine; frame heads run it. */
@@ -6454,13 +6469,13 @@ struct Engine {
     bool ui_diagnostic_safe_area_read = false;
     /** Pointer and touch presses inside and outside the page viewport. */
     PageInputCapture ui_page_capture{};
-    /** The control whose text select() last selected; the projection applies each revision. */
-    UiElementHandle ui_text_selection{};
-    std::uint64_t ui_text_selection_revision = 0;
+    UiControlRequests ui_control_requests;
     /** Scroll requests the projection has not applied yet, in call order. */
     std::vector<std::pair<UiElementHandle, UiScrollRequest>> ui_scroll_requests;
     /** Whether a script element exists, so insertions look for scripts to prepare. */
     bool ui_has_scripts = false;
+    /** Whether a radio input exists, so insertions keep one checked in each group. */
+    bool ui_has_radios = false;
     /** Direct document children in live DOM attachment order. */
     std::vector<UiElementRef> ui_root_children;
     struct DocumentRoots {
@@ -6468,8 +6483,6 @@ struct Engine {
         [[nodiscard]] bool active() const noexcept { return html.value != invalid_handle; }
     } ui_document_roots;
     std::function<void(UiElementHandle, const std::string&)> ui_attribute_changed;
-    /** A Window display's details `open` change goes to the realm, whose change fires `toggle`. */
-    std::function<void(UiElementHandle)> ui_details_toggled;
     /** A link's default action (`ui_set_link_navigation`); set by a program with links. */
     void (*ui_link_navigation)(const std::string& url) = nullptr;
     /** A realm host can synchronously publish pending edits before a source layout read. */
@@ -7971,7 +7984,6 @@ struct UiElementLeaseTable {
         visitor(record.children);
         visitor(record.markup_owner);
         visitor(record.markup_children);
-        visitor(record.click_callbacks);
         for (const auto& [event, listeners] : record.event_callbacks)
             visitor(listeners);
         visitor(record.file_change_callbacks);
@@ -8015,8 +8027,7 @@ inline void reclaim_ui_elements(Engine& engine) {
             engine.ui_element_retired(element);
         if (engine.ui_focused_element == element)
             engine.ui_focused_element = {};
-        if (engine.ui_text_selection == element)
-            engine.ui_text_selection = {};
+        engine.ui_control_requests.forget(element);
         std::erase_if(engine.ui_scroll_requests,
                       [&](const auto& request) { return request.first == element; });
         // Moved out first: destroying the references can end more leases,

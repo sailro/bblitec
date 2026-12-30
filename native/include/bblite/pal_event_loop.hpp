@@ -410,6 +410,23 @@ public:
         invoke(std::move(callback));
     }
 
+    /** Native code dispatches events: no script is on the stack, so each listener ends with its
+     * own microtask checkpoint (`dispatch_listener`). */
+    void dispatch_natively(Task dispatch) {
+        require_owner();
+        const NativeDispatch scope(native_dispatch_, true);
+        dispatch();
+    }
+
+    /** One listener of an event: `dispatch_callback` when native code dispatches it, else
+     * `dispatch_synchronous_callback`. */
+    void dispatch_listener(Task listener) {
+        if (!native_dispatch_)
+            return dispatch_synchronous_callback(std::move(listener));
+        const NativeDispatch scope(native_dispatch_, false);
+        dispatch_callback(std::move(listener));
+    }
+
     void post(Task task) {
         require_owner();
         if (!task)
@@ -813,6 +830,15 @@ private:
         rejection_handler_ = {};
         rejection_checks_.clear();
     }
+    struct NativeDispatch {
+        NativeDispatch(bool& state, bool value)
+            : state(state), previous(std::exchange(state, value)) {}
+        NativeDispatch(const NativeDispatch&) = delete;
+        NativeDispatch& operator=(const NativeDispatch&) = delete;
+        ~NativeDispatch() { state = previous; }
+        bool& state;
+        bool previous;
+    };
     void invoke(Task task) {
         checkpoint();
         try {
@@ -1109,6 +1135,7 @@ private:
     std::optional<Clock::duration> frame_interval_;
     unsigned timer_nesting_ = 0;
     bool draining_microtasks_ = false;
+    bool native_dispatch_ = false;
     std::array<bool, completion_lane_count> delivering_ordered_{};
     bool discarding_ = false;
     bool closing_ = false;

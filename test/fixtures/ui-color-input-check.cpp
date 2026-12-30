@@ -64,8 +64,9 @@ UI_FIXTURE(ui_color_input) {
     prevent_activation = false;
     runtime.context->ProcessMouseButtonDown(0, 0);
     runtime.context->ProcessMouseButtonUp(0, 0);
-    assert(runtime.color_popup && !runtime.color_popup->closed());
     assert(clicks == 2);
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
+    assert(runtime.color_popup && !runtime.color_popup->closed());
     pal::update_ui_rml_runtime(runtime, 1280, 720);
     // The picker is a separate document. Its button and editable text
     // must retain dark ink even when the source control inherits white.
@@ -138,6 +139,7 @@ UI_FIXTURE(ui_color_input) {
     assert(swatch_vertices({171, 205, 239}).size() == 4);
     assert(raw->GetProperty<Rml::Colourb>("background-color") == Rml::Colourb(239, 239, 239));
     raw->Click();
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
     assert(!runtime.color_popup->closed());
     change("hex", "#000000");
     click_popup("cancel");
@@ -147,10 +149,12 @@ UI_FIXTURE(ui_color_input) {
     ui_set_boolean_attribute(engine, input, "disabled", true);
     pal::update_ui_rml_runtime(runtime, 1280, 720);
     raw->Click();
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
     assert(runtime.color_popup->closed());
     ui_set_boolean_attribute(engine, input, "disabled", false);
     pal::update_ui_rml_runtime(runtime, 1280, 720);
     raw->Click();
+    pal::update_ui_rml_runtime(runtime, 1280, 720);
     assert(!runtime.color_popup->closed());
     ui_remove(engine, input);
     pal::update_ui_rml_runtime(runtime, 1280, 720);

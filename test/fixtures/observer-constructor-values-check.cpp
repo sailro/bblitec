@@ -48,7 +48,7 @@ int fixture_run_window_application(WorkerEntry initialize, EngineOptions options
         owner.published_record_revision = owner.engine.ui_record_revision;
         owner.published_canvas_revision = owner.engine.ui_canvas_revision;
         owner.published_focus_revision = owner.engine.ui_focus_revision;
-        owner.published_text_selection_revision = owner.engine.ui_text_selection_revision;
+        owner.published_control_requests = owner.engine.ui_control_requests;
         owner.published_input_revision =
             owner.engine.dom_input ? owner.engine.dom_input->revision : 0;
         for (const auto& observer : owner.observers) {

@@ -67,6 +67,7 @@
 #include "pal_ui_font_system.hpp"
 #include "pal_ui_range.hpp"
 #include "pal_ui_control_marks.hpp"
+#include "pal_ui_radio.hpp"
 #include "pal_ui_color.hpp"
 #include "pal_ui_control_scheme.hpp"
 #include "pal_ui_scrollbars.hpp"
@@ -539,8 +540,12 @@ void prepare_connected_scripts(Engine& engine, UiElementHandle node);
 bool ui_is_link(const UiElementRecord& record);
 bool ui_activates_link(const UiElementRecord& record);
 bool ui_activates_label(const Engine& engine, const UiElementRecord& record);
-bool ui_needs_click_listener(const Engine& engine, const UiElementRecord& record);
-bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bool dispatch_dom);
+/** A pointer's click that no device pressed: a script's, a label's or a key's. */
+PlatformMouseEvent ui_click_event(std::vector<DomEventTarget> path, bool trusted);
+/** The radios of a radio button group, the given one included; none for a radio alone. */
+std::vector<UiElementHandle> ui_radio_group(Engine& engine, UiElementHandle radio);
+/** A checked radio unchecks the others of its group. */
+void settle_radio(Engine& engine, UiElementHandle element);
 bool ui_focusable(Engine& engine, UiElementHandle element);
 bool ui_is_focus_target(Engine& engine, UiElementHandle element);
 std::vector<UiElementHandle> ui_svg_tree(const Engine& engine, UiElementHandle root);
@@ -696,6 +701,22 @@ UiComputedStyle ui_serialized_computed_style(Rml::Element& element,
                                              const UiSelectTopLayer& top_layer,
                                              const std::vector<std::string>& custom_properties,
                                              bool transform);
+
+struct UiRmlRuntime;
+
+/**
+ * Every click RmlUi makes, before any of its elements: the program's document owns what a click
+ * activates (`UiActivation`), so RmlUi's own default never runs there. A key's click is dispatched
+ * from here; a pointer's was, with its release.
+ */
+class UiClickListener final : public Rml::EventListener {
+public:
+    explicit UiClickListener(UiRmlRuntime& runtime) : runtime(runtime) {}
+    void ProcessEvent(Rml::Event& event) override;
+
+private:
+    UiRmlRuntime& runtime;
+};
 
 class UiTransitionListener final : public Rml::EventListener {
 public:
@@ -1157,7 +1178,6 @@ struct ProjectedUiElement {
     /** The shrink-to-fit width the intrinsic pass sets, over the element's own inline width. */
     UiScopedStyleProperty intrinsic_width;
     std::uint8_t interaction_states = 0;
-    bool click_listener_attached = false;
     bool had_pointer_listeners = false;
     bool branch_changed = false;
     /** Its last metrics were read mid-animation: the update that ends it reads the final ones. */
@@ -2090,19 +2110,6 @@ struct UiRmlRuntime {
     void sync_style_sheet(bool viewport_changed = false);
 
     /**
-     * A property's cascaded authored value, for the properties RmlUi does
-     * not carry or resolve as authored: matching style rules by specificity
-     * and order, then the style attribute, then CSSOM writes. Empty when
-     * none declares it; private declarations take no part.
-     */
-    std::string cascaded_declaration(UiElementHandle handle, const UiElementRecord& record,
-                                     std::string_view property) const {
-        return cascade_declaration(record, property, [&](auto&& callback) {
-            return for_each_matching_style_rule(handle, callback);
-        });
-    }
-
-    /**
      * The rules the retained matcher selects an SVG descendant with, which has no RmlUi element:
      * no pointer, scrollbar or generated part reaches one; focus is the document's.
      */
@@ -2181,8 +2188,6 @@ struct UiRmlRuntime {
     bool text_node_wrapped(const UiElementRecord& record) const;
 
     void attach_listeners(ProjectedUiElement& projected, UiElementHandle handle);
-
-    void open_color_picker(UiElementHandle handle);
 
     std::vector<Rml::ElementPtr> detach_authored_children(Rml::Element& parent,
                                                           const UiElementRecord& record);
@@ -2357,6 +2362,8 @@ struct UiRmlRuntime {
 
     /** Applies the latest select() to its projected text control. */
     bool sync_text_selection();
+    /** Opens the picker the latest click on a color input asked for. */
+    bool sync_color_picker();
 
     /** Applies the pending scroll requests in call order. */
     bool sync_scroll_requests();
@@ -2448,10 +2455,13 @@ struct UiRmlRuntime {
     std::vector<std::unique_ptr<UiFilterInstancer>> filter_instancers;
     UiControlSchemeProperties control_scheme_properties{};
     UiSchemeDecoratorInstancer<UiRangeDecorator> range_decorator{control_scheme_properties};
+    UiSchemeDecoratorInstancer<UiRadioDecorator> radio_decorator{control_scheme_properties};
     UiSchemeDecoratorInstancer<UiControlMarkDecorator> control_mark_decorator{
         control_scheme_properties};
     UiControlArrowDecoratorInstancer control_arrow_decorator;
     UiSchemeDecoratorInstancer<UiSearchCancelDecorator> search_cancel_decorator{
+        control_scheme_properties};
+    UiSchemeDecoratorInstancer<UiResizeGripDecorator> resize_grip_decorator{
         control_scheme_properties};
     Rml::ElementInstancerGeneric<UiEmojiRun> emoji_instancer;
     Rml::ElementInstancerGeneric<UiTextHost<UiButtonElement>> button_instancer;
@@ -2459,6 +2469,7 @@ struct UiRmlRuntime {
     Rml::ElementInstancerGeneric<UiSummaryElement> summary_instancer;
     Rml::ElementInstancerGeneric<UiCanvasElement> canvas_instancer;
     Rml::ElementInstancerGeneric<UiSelectElement> select_instancer;
+    Rml::ElementInstancerGeneric<UiTextAreaElement> textarea_instancer;
 #if BBLITE_UI_INLINE_SVG
     Rml::ElementInstancerGeneric<UiSvgRootElement> svg_instancer;
 #endif
@@ -2635,7 +2646,8 @@ struct UiRmlRuntime {
     UiElementHandle projected_focused{};
     UiElementHandle suppressed_hidden_focus{};
     std::uint64_t suppressed_hidden_focus_revision = ~std::uint64_t{0};
-    std::uint64_t projected_text_selection_revision = 0;
+    /** The control requests answered so far. */
+    UiControlRequests projected_control_requests;
     std::vector<std::pair<DomEventTarget, std::string>> ended_transitions;
     std::unique_ptr<UiTransitionListener> transition_listener;
     std::vector<DomEventTarget> scrolled_elements;
@@ -3244,17 +3256,22 @@ struct UiRmlRuntime {
     UiElementHandle hit_canvas;
     bool projecting = false;
     bool native_focus_pending = false;
-    // Focus only signals a pending chain change; click resolves its target dynamically via event_targets.
+    // Focus only signals a pending chain change.
     UiEventListener focus_listener{
         engine, {}, "focus", default_prevented, projecting, native_focus_pending, event_targets};
-    UiEventListener click_listener{
-        engine, {}, "click", default_prevented, projecting, native_focus_pending, event_targets};
+    UiClickListener click_listener{*this};
+    /** The key RmlUi handles now, which may click the focused element. */
+    UiActivationKey activation_key = UiActivationKey::None;
     /** The Tab direction (1, -1) or press RmlUi handles now, which focuses an SVG root's stop. */
     int tab_direction = 0;
     bool pressing = false;
-    UiElementHandle resizing{};
-    float resize_start_y = 0;
-    float resize_start_height = 0;
+    /** A textarea's grip held down: where it was pressed, and the field's size then. */
+    struct GripDrag {
+        UiElementHandle element;
+        UiResizeAxes axes;
+        Rml::Vector2f pointer, size;
+    };
+    std::optional<GripDrag> grip_drag;
     std::map<Rml::TouchId, Rml::Touch> native_touches;
     bool initialized = false;
     UiScrollbarProperties scrollbar_properties{};

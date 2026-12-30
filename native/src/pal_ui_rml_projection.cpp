@@ -421,7 +421,7 @@ void UiRmlRuntime::project_markup_styles(Rml::Element& parent) {
 
 bool UiRmlRuntime::has_pointer_listeners(UiElementHandle handle,
                                          const UiElementRecord& record) const {
-    return !record.click_callbacks.empty() || !record.event_callbacks.empty() ||
+    return !record.event_callbacks.empty() ||
            (engine.dom_input && engine.dom_input->pointer_elements.contains(handle.value));
 }
 
@@ -1595,7 +1595,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         if (engine.dom_input && engine.dom_input->pointer_elements.contains(node.value))
             inputs.pointer_targets.push_back(node);
         const auto& record = ui_element(engine, node);
-        next.external_inputs |= !record.click_callbacks.empty() || !record.event_callbacks.empty();
+        next.external_inputs |= !record.event_callbacks.empty();
         auto& rules = matched_rules_cache[node.value];
         const auto match = [&](const UiStyleRule& rule, std::size_t order) {
             rules.emplace_back(&rule, order);
@@ -1621,7 +1621,7 @@ void UiRmlRuntime::sync_svg_element(UiElementHandle handle, Rml::Element& raw,
         if (!inputs.text && (record.tag == "text" || record.tag == "textPath"))
             inputs.text = svg_text_style(raw);
         if (!ui_svg_shape(record) || !record.inner_rml.empty() || !record.event_callbacks.empty() ||
-            !record.click_callbacks.empty() || svg_shape_changed(projected, record)) {
+            svg_shape_changed(projected, record)) {
             reusable = false;
             projected.attributes = record.attributes;
             projected.style_properties = record.style_properties;
@@ -1870,7 +1870,6 @@ bool UiRmlRuntime::sync_text_updates() {
 bool UiRmlRuntime::needs_listeners(UiElementHandle handle, const UiElementRecord& record,
                                    const ProjectedUiElement& projected) const {
     return projected.had_pointer_listeners != has_pointer_listeners(handle, record) ||
-           (!record.click_callbacks.empty() && !projected.click_listener_attached) ||
            std::ranges::any_of(record.event_callbacks, [&](const auto& listeners) {
                return !projected.event_listeners_attached.contains(listeners.first);
            });
@@ -2164,8 +2163,7 @@ bool UiRmlRuntime::sync_inline_updates() {
         const bool selected_changed =
             record.tag == "option" &&
             projected.element->HasAttribute("selected") != ui_get_selected(engine, handle);
-        if (selected_changed ||
-            (checked_changed && ascii_iequals(ui_get_attribute(engine, handle, "type"), "radio")))
+        if (selected_changed)
             return fail("checked-or-selected", &record, index);
         if (attr_changed || style_changed || text_changed || inner_rml_changed || checked_changed ||
             listeners_changed)
@@ -2556,9 +2554,7 @@ bool UiRmlRuntime::sync_inline_updates() {
             }
             if (pointer_listeners_changed)
                 projected.had_pointer_listeners = pointer_listeners;
-            if (attrs_changed || pointer_listeners_changed ||
-                (!record.click_callbacks.empty() && !projected.click_listener_attached) ||
-                !record.event_callbacks.empty()) {
+            if (attrs_changed || pointer_listeners_changed || !record.event_callbacks.empty()) {
                 attach_listeners(projected, handle);
             }
             if (record.svg_namespace) {
@@ -3521,20 +3517,16 @@ void UiRmlRuntime::sync_tree() {
                         new_proj.svg_shapes_rects_valid = false;
                         new_proj.child_order = new_rec.children;
                         const bool pointer_listeners = has_pointer_listeners(new_h, new_rec);
-                        const bool need_click = !new_proj.click_listener_attached &&
-                                                ui_needs_click_listener(engine, new_rec);
                         if (new_proj.had_pointer_listeners != pointer_listeners) {
                             new_proj.had_pointer_listeners = pointer_listeners;
                             update_element(new_h, false, false);
                         }
-                        if (need_click || !new_rec.event_callbacks.empty())
+                        if (!new_rec.event_callbacks.empty())
                             attach_listeners(new_proj, new_h);
                         return;
                     }
 
                     const bool pointer_listeners = has_pointer_listeners(new_h, new_rec);
-                    const bool need_click = !new_proj.click_listener_attached &&
-                                            ui_needs_click_listener(engine, new_rec);
                     const bool style_or_attr_changed =
                         new_proj.attributes != new_rec.attributes ||
                         new_proj.style_properties != new_rec.style_properties ||
@@ -3548,7 +3540,7 @@ void UiRmlRuntime::sync_tree() {
                                              new_proj.had_pointer_listeners != pointer_listeners;
                     if (need_update)
                         update_element(new_h, false, false);
-                    if (need_click || !new_rec.event_callbacks.empty())
+                    if (!new_rec.event_callbacks.empty())
                         attach_listeners(new_proj, new_h);
 
                     const ProjectedChildren new_children(new_rec.children);

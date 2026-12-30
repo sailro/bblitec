@@ -134,6 +134,7 @@ export const RETAINED_INPUT_TYPES: ReadonlySet<string> = new Set([
     "password",
     "range",
     "checkbox",
+    "radio",
     "color",
 ]);
 
@@ -239,7 +240,7 @@ export function parseAuthoredMarkup(
                     !RETAINED_INPUT_TYPES.has(value.toLowerCase())
                 )
                     fail(
-                        `<input> type '${value}' is not represented; text, search, password, range, checkbox and color inputs are supported.`,
+                        `<input> type '${value}' is not represented; text, search, password, range, checkbox, radio and color inputs are supported.`,
                     );
                 attributes.push({
                     name,

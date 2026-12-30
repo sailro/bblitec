@@ -166,7 +166,6 @@ int main() {
                 assert(!snapshot->elements[input.value].file_change_callbacks);
                 assert(!snapshot->elements[input.value].selected_file.get());
                 assert(snapshot->elements[anchor.value].download_url.slot == invalid_handle);
-                assert(snapshot->listeners[input.value].click);
                 // Also activate an attached file input through the actual display -> realm path.
                 ui_set_attribute(owner, input, "style",
                                  "position:absolute;left:120px;top:20px;width:80px;height:30px;");

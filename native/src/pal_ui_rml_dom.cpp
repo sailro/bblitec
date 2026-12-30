@@ -732,7 +732,71 @@ void ui_set_checked(Engine& engine, UiElementHandle element, bool checked) {
         return;
     record.checked = checked;
     mark_ui_records_changed(engine, {element});
+    settle_radio(engine, element);
 }
+
+namespace {
+/** What names a radio button group: a name, its form and its tree, the document's an invalid root. */
+struct RadioGroup {
+    std::string_view name;
+    UiElementHandle form{}, root{};
+    bool operator==(const RadioGroup&) const = default;
+};
+
+/** The group of a radio; none for another element and for a radio without a name, which is alone. */
+std::optional<RadioGroup> radio_group(Engine& engine, UiElementHandle element) {
+    const auto& record = ui_element(engine, element);
+    const auto type = record.attributes.find("type"), name = record.attributes.find("name");
+    if (record.tag != "input" || type == record.attributes.end() ||
+        !ascii_iequals(type->second, "radio") || name == record.attributes.end() ||
+        name->second.empty())
+        return std::nullopt;
+    RadioGroup group{.name = name->second};
+    for (auto node = element; node.value != invalid_handle;) {
+        const auto& ancestor = ui_element(engine, node);
+        if (group.form.value == invalid_handle && ancestor.tag == "form")
+            group.form = node;
+        group.root = ancestor.attached_to_root ? UiElementHandle{} : node;
+        node = ui_tree_parent(ancestor);
+    }
+    return group;
+}
+} // namespace
+
+std::vector<UiElementHandle> ui_radio_group(Engine& engine, UiElementHandle radio) {
+    std::vector<UiElementHandle> members;
+    const auto group = radio_group(engine, radio);
+    if (!group)
+        return members;
+    for (const auto slot : engine.ui_form_elements)
+        if (!engine.ui_elements[slot].retired)
+            if (const auto member = ui_element_handle_at(engine, slot);
+                radio_group(engine, member) == group)
+                members.push_back(member);
+    return members;
+}
+
+void settle_radio(Engine& engine, UiElementHandle element) {
+    if (!engine.ui_has_radios || ui_element(engine, element).tag != "input" ||
+        !ui_get_checked(engine, element))
+        return;
+    for (const auto other : ui_radio_group(engine, element))
+        if (other != element && ui_get_checked(engine, other)) {
+            ui_element(engine, other).checked = false;
+            mark_ui_records_changed(engine, {other});
+        }
+}
+
+namespace {
+/** The checked radios of a subtree that joined a tree, in tree order, take the place of its own. */
+void settle_inserted_radios(Engine& engine, UiElementHandle node) {
+    if (!engine.ui_has_radios)
+        return;
+    settle_radio(engine, node);
+    for (const auto& child : ui_element(engine, node).children)
+        settle_inserted_radios(engine, child);
+}
+} // namespace
 
 bool ui_get_selected(Engine& engine, UiElementHandle element) {
     const auto& record = ui_element(engine, element);
@@ -1199,14 +1263,9 @@ void fire_element_event(Engine& engine, UiElementHandle element, const char* typ
 /**
  * HTML's details notification steps: a change of a details element's `open` attribute queues a
  * task firing a non-bubbling, non-cancelable `toggle` at it (each change its own task; a
- * synchronous program dispatches at once). A Window display runs no script: it hands the change
- * to the realm owning the document.
+ * synchronous program dispatches at once).
  */
 void queue_details_toggle(Engine& engine, UiElementHandle element) {
-    if (engine.ui_details_toggled) {
-        engine.ui_details_toggled(element);
-        return;
-    }
     const auto fire = [&engine, element = ui_element_ref(engine, element)] {
         fire_element_event(engine, element, "toggle");
     };
@@ -1515,6 +1574,13 @@ void ui_set_attribute(Engine& engine, UiElementHandle element, std::string name,
         queue_details_toggle(engine, element);
     load_written_source(engine, element, attr_name);
     mark_ui_records_changed(engine, {element});
+    if (record.tag == "input" &&
+        (attr_name == "type" || attr_name == "name" || attr_name == "checked")) {
+        engine.ui_has_radios =
+            engine.ui_has_radios ||
+            (attr_name == "type" && ascii_iequals(updated.first->second, "radio"));
+        settle_radio(engine, element);
+    }
     if (prepares_script)
         prepare_script(engine, element);
 }
@@ -1889,6 +1955,7 @@ UiElementRef ui_append_child(Engine& engine, UiElementHandle parent, UiElementHa
         engine, parent,
         child_record.tag == "option" && ui_get_selected(engine, child) ? child : UiElementHandle{});
     mark_ui_records_changed(engine, {parent, child, previous_parent}, style_changed);
+    settle_inserted_radios(engine, child);
     prepare_connected_scripts(engine, child);
     // A node inserted into a connected script is its children changing.
     prepare_script(engine, parent);
@@ -1979,6 +2046,7 @@ UiElementRef ui_append_to_root(Engine& engine, UiElementHandle child) {
     if (subtree_has_style && record.tag != "style")
         ++engine.ui_style_revision;
     mark_ui_changed(engine, record);
+    settle_inserted_radios(engine, child);
     prepare_connected_scripts(engine, child);
     return kept;
 }
@@ -2299,10 +2367,7 @@ static UiElementHandle ui_first_labelable(const Engine& engine, const UiElementR
     return {};
 }
 
-/**
- * A label naming a control (`for`) or holding one activates it (RmlUi's label element): clicks
- * reach it as they reach a listener.
- */
+/** A label naming a control (`for`) or holding one activates it: clicks reach it as they reach a listener. */
 bool ui_activates_label(const Engine& engine, const UiElementRecord& record) {
     if (record.tag != "label" || record.svg_namespace)
         return false;
@@ -2311,111 +2376,162 @@ bool ui_activates_label(const Engine& engine, const UiElementRecord& record) {
     return ui_first_labelable(engine, record).value != invalid_handle;
 }
 
-bool ui_needs_click_listener(const Engine& engine, const UiElementRecord& record) {
-    return record.tag == "summary" || !record.click_callbacks.empty() ||
-           ui_activates_link(record) ||
-           (engine.dom_input && engine.dom_input->event_types.contains("click"));
-}
-
-bool dispatch_ui_click(Engine& engine, UiElementHandle element, bool trusted, bool dispatch_dom) {
-    if (ui_activation_disabled(ui_element(engine, element)))
-        return false;
-    // Copy first, matching event dispatch: a callback may mutate the retained
-    // element or register another callback without invalidating this event.
-    const auto callbacks = ui_element(engine, element).click_callbacks;
-    if (dispatch_dom && engine.dom_input && !engine.dom_input->native_pointer_default) {
-        PlatformMouseEvent pointer;
-        pointer.pointer_id = -1;
-        pointer.pointer_type.clear();
-        const auto event = dom_event(pointer, "click", dom_ui_path(engine, element));
-        event.dom->trusted = trusted;
-        dispatch_dom_pointer(engine, event);
-        if (event.default_prevented)
-            return false;
-    }
-    for (const auto& callback : callbacks)
-        callback();
-    if (ui_opens_details(engine, element)) {
-        const auto details = ui_element(engine, element).parent;
-        ui_set_boolean_attribute(engine, details, "open",
-                                 !ui_has_attribute(engine, details, "open"));
-    }
-    // Default actions carry the stable handle because opening a dialog can
-    // synchronously release pointer lock and run callbacks that grow this arena.
-    const std::string tag = ui_element(engine, element).tag;
-    if (tag == "a" && ui_is_link(ui_element(engine, element))) {
-        activate_ui_link(ui_element(engine, element), engine.ui_link_navigation);
-        return true;
-    }
-#if BBLITE_HAS_BROWSER_FILE
-    js::activate_file_element(engine, element);
-#endif
-    return true;
-}
-
 namespace {
-/** HTML's interactive content: a click on it does not activate the label around it. */
-bool ui_is_interactive(const UiElementRecord& record) {
-    if (record.svg_namespace || ui_is_hidden_input(record))
-        return false;
-    return ui_is_link(record) || record.tag == "button" || record.tag == "details" ||
-           record.tag == "iframe" || record.tag == "input" || record.tag == "select" ||
-           record.tag == "textarea" ||
-           (record.tag == "video" && record.attributes.contains("controls"));
+/** The element a label activates: the one it names (`for`), else its first labelable descendant. */
+UiElementRef ui_labeled_control(Engine& engine, UiElementHandle label) {
+    const auto& record = ui_element(engine, label);
+    const auto name = record.attributes.find("for");
+    if (name == record.attributes.end())
+        return ui_element_ref(engine, ui_first_labelable(engine, record));
+    const auto named = ui_find_element_by_id(engine, name->second);
+    return named && ui_is_labelable(ui_element(engine, *named)) ? UiElementRef{*named}
+                                                                : UiElementRef{};
 }
 
-/** Activates the control of the label a click on `target` reaches: it takes focus and a click. */
-void activate_ui_label(Engine& engine, UiElementHandle target) {
-    for (auto node = target; node.value != invalid_handle; node = ui_element(engine, node).parent) {
-        const auto& record = ui_element(engine, node);
-        if (record.tag == "label" && !record.svg_namespace) {
-            UiElementRef control;
-            if (const auto name = record.attributes.find("for"); name != record.attributes.end()) {
-                if (const auto named = ui_find_element_by_id(engine, name->second);
-                    named && ui_is_labelable(ui_element(engine, *named)))
-                    control = *named;
-            } else
-                control = ui_element_ref(engine, ui_first_labelable(engine, record));
-            if (control.value == invalid_handle ||
-                ui_activation_disabled(ui_element(engine, control)))
-                return;
-            ui_focus(engine, control);
-            ui_click(engine, control, true);
-            return;
-        }
-        if (ui_is_interactive(record))
-            return;
-    }
+/** What a click on an input does. */
+UiActivationKind ui_input_activation(Engine& engine, UiElementHandle element) {
+    if (ui_activation_disabled(ui_element(engine, element)))
+        return UiActivationKind::Inert;
+    const std::string type = ui_element_type(engine, element);
+    return type == "checkbox" ? UiActivationKind::Checkbox
+           : type == "radio"  ? UiActivationKind::Radio
+           : type == "color"  ? UiActivationKind::Color
+           : type == "file"   ? UiActivationKind::File
+                              : UiActivationKind::Inert;
 }
 } // namespace
 
-void ui_click(Engine& engine, UiElementHandle element, bool trusted) {
+UiActivationTarget ui_activation_target(Engine& engine, const std::vector<DomEventTarget>& path) {
+    // Interactive content that has no activation of its own: a label around it leaves it alone.
+    bool interactive = false;
+    for (const auto& target : path) {
+        if (target.kind != DomEventTargetKind::Element || !dom_target_current(engine, target))
+            continue;
+        const UiElementHandle element{target.element, target.generation};
+        const auto& record = ui_element(engine, element);
+        if (ui_is_link(record))
+            return {UiActivationKind::Link, element};
+#if BBLITE_HAS_BROWSER_FILE
+        if (!record.download_name.empty())
+            return {UiActivationKind::File, element};
+#endif
+        if (record.svg_namespace)
+            continue;
+        if (record.tag == "input")
+            return {ui_input_activation(engine, element), element};
+        if (record.tag == "button" || record.tag == "select" || record.tag == "textarea")
+            return {UiActivationKind::Inert, element};
+        if (record.tag == "label")
+            return {interactive ? UiActivationKind::Inert : UiActivationKind::Label, element};
+        if (ui_opens_details(engine, element))
+            return {UiActivationKind::Summary, element};
+        interactive = interactive || record.tag == "details" || record.tag == "iframe" ||
+                      (record.tag == "video" && record.attributes.contains("controls"));
+    }
+    return {};
+}
+
+bool ui_ignores_activation_key(Engine& engine, const PlatformMouseEvent& click,
+                               UiActivationKey key) {
+    const auto [kind, element] = ui_activation_target(engine, dom_event_state(click).path);
+    if (key == UiActivationKey::Space)
+        return kind == UiActivationKind::Link ||
+               (kind == UiActivationKind::Radio && ui_get_checked(engine, element));
+    return kind == UiActivationKind::Checkbox || kind == UiActivationKind::Radio;
+}
+
+UiActivation::UiActivation(Engine& engine, const std::vector<DomEventTarget>& path)
+    : engine_(engine) {
+    const auto found = ui_activation_target(engine, path);
+    kind_ = found.kind;
+    if (kind_ == UiActivationKind::Inert)
+        return;
     // A listener may take the element out of its last place.
-    const UiElementRef kept = ui_element_ref(engine, element);
-    if (ui_activation_disabled(ui_element(engine, element)))
+    target_ = ui_element_ref(engine, found.element);
+    if (path.front().kind == DomEventTargetKind::Element)
+        origin_ = {path.front().element, path.front().generation};
+    if (kind_ != UiActivationKind::Checkbox && kind_ != UiActivationKind::Radio)
         return;
-    const std::string type =
-        ui_element(engine, element).tag == "input" ? ui_element_type(engine, element) : "";
-    if (type == "radio" || type == "color")
-        throw std::runtime_error("click() on an <input type=\"" + type +
-                                 "\"> has no native activation.");
-    // The listeners of the click read the state it gives; canceling it takes the state back.
-    const bool checkbox = type == "checkbox";
-    const bool checked = checkbox && ui_get_checked(engine, element);
-    if (checkbox)
-        ui_set_checked(engine, element, !checked);
-    if (!dispatch_ui_click(engine, element, trusted, true)) {
-        if (checkbox)
-            ui_set_checked(engine, element, checked);
+    was_checked_ = ui_get_checked(engine, target_);
+    if (kind_ == UiActivationKind::Radio)
+        for (const auto& radio : ui_radio_group(engine, target_))
+            if (ui_get_checked(engine, radio))
+                previous_ = ui_element_ref(engine, radio);
+    ui_set_checked(engine, target_, kind_ == UiActivationKind::Radio || !was_checked_);
+}
+
+void UiActivation::finish(bool canceled) {
+    switch (kind_) {
+    case UiActivationKind::Inert:
         return;
-    }
-    if (checkbox) {
-        if (ui_is_connected(engine, element))
+    case UiActivationKind::Checkbox:
+    case UiActivationKind::Radio:
+        if (canceled) {
+            ui_set_checked(engine_, target_, was_checked_);
+            if (previous_.value != invalid_handle)
+                ui_set_checked(engine_, previous_, true);
+        } else if ((kind_ == UiActivationKind::Checkbox || !was_checked_) &&
+                   ui_is_connected(engine_, target_)) {
             for (const char* name : {"input", "change"})
-                pal::UiEventListener::dispatch_form_event(engine, element, name);
+                pal::UiEventListener::dispatch_form_event(engine_, target_, name);
+        }
+        return;
+    default:
+        break;
+    }
+    if (canceled)
+        return;
+    switch (kind_) {
+    case UiActivationKind::Link:
+        if (ui_is_link(ui_element(engine_, target_)))
+            activate_ui_link(ui_element(engine_, target_), engine_.ui_link_navigation);
+        return;
+    case UiActivationKind::File:
+#if BBLITE_HAS_BROWSER_FILE
+        js::activate_file_element(engine_, target_);
+#endif
+        return;
+    case UiActivationKind::Color:
+        // Chromium shows a picker for the user alone: a script's click needs a recent gesture.
+        if (engine_.dom_input && engine_.dom_input->user_active()) {
+            engine_.ui_control_requests.color_picker.ask(target_);
+        }
+        return;
+    case UiActivationKind::Summary: {
+        const auto details = ui_element(engine_, target_).parent;
+        if (ui_opens_details(engine_, target_))
+            ui_set_boolean_attribute(engine_, details, "open",
+                                     !ui_has_attribute(engine_, details, "open"));
         return;
     }
-    activate_ui_label(engine, element);
+    case UiActivationKind::Label: {
+        const auto control = ui_labeled_control(engine_, target_);
+        // A click the control itself had is not the label's.
+        if (control.value == invalid_handle ||
+            ui_activation_disabled(ui_element(engine_, control)) ||
+            ui_contains(engine_, control, origin_))
+            return;
+        ui_focus(engine_, control);
+        ui_click(engine_, control, true);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+PlatformMouseEvent ui_click_event(std::vector<DomEventTarget> path, bool trusted) {
+    PlatformMouseEvent pointer;
+    pointer.pointer_id = -1;
+    pointer.pointer_type.clear();
+    auto event = dom_event(std::move(pointer), "click", std::move(path));
+    event.dom->trusted = trusted;
+    return event;
+}
+
+void ui_click(Engine& engine, UiElementHandle element, bool trusted) {
+    if (!ui_activation_disabled(ui_element(engine, element)))
+        dispatch_dom_click(engine, ui_click_event(dom_ui_path(engine, element), trusted));
 }
 
 void ui_set_link_navigation(Engine& engine, void (*navigate)(const std::string& url)) {
@@ -2597,8 +2713,7 @@ void ui_select_text(Engine& engine, UiElementHandle element) {
     // Input types without selectable text ignore it; RmlUi's do as well.
     if (record.file_input)
         return;
-    engine.ui_text_selection = element;
-    ++engine.ui_text_selection_revision;
+    engine.ui_control_requests.text_selection.ask(element);
 }
 
 #if BBLITE_HAS_BROWSER_FILE
