@@ -13,7 +13,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { proceduralSkyModule } from "./procedural-sky-atmosphere.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /** Source lifetime/cancellation with native resource and captured-cell representations. */
 export function lowerProceduralSkyLoader(
@@ -434,11 +434,8 @@ export function lowerProceduralSkyLoader(
                         }
                     }
                 }
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const entry = node.declarationList.declarations[0]!;
+                const entry = soleDeclaration(node);
+                if (entry) {
                     if (!entry.initializer) return undefined;
                     if (ts.isObjectBindingPattern(entry.name)) {
                         context.assertStatementShapes(

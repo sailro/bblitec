@@ -15,7 +15,11 @@ import {
     absentDrawRangeBinding,
     assertDrawRangesUnreached,
 } from "./mesh-draw-range.js";
-import { sameSource, propertyPath } from "../compiler/syntax.js";
+import {
+    sameSource,
+    propertyPath,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const modulePath = "src/mesh/mesh-factories.ts";
 const optionalStreams = new Set(["uvs", "uvs2", "tangents", "colors"]);
@@ -599,13 +603,8 @@ export function lowerMeshGeometryUpdates(context: LoweringContext): string {
                             `${indent}}`,
                         ];
                     }
-                    if (
-                        !ts.isVariableStatement(node) ||
-                        node.declarationList.declarations.length !== 1
-                    )
-                        return undefined;
-                    const variable = node.declarationList.declarations[0]!;
-                    if (!variable.initializer) return undefined;
+                    const variable = soleDeclaration(node);
+                    if (!variable || !variable.initializer) return undefined;
                     if (ts.isArrayBindingPattern(variable.name)) {
                         context.assertExpressionShape(
                             variable.initializer,

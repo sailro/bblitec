@@ -87,7 +87,7 @@ import {
     helperHandleRead,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { unwrapExpression, soleDeclaration } from "../compiler/syntax.js";
 import {
     arrayElementType,
     holdsOnly,
@@ -1784,11 +1784,8 @@ function recursiveMeshWalkStore(node: ts.Node): boolean {
     while (loop && !ts.isForOfStatement(loop) && !ts.isFunctionLike(loop))
         loop = loop.parent;
     const binding =
-        loop &&
-        ts.isForOfStatement(loop) &&
-        ts.isVariableDeclarationList(loop.initializer) &&
-        loop.initializer.declarations.length === 1
-            ? loop.initializer.declarations[0]!.name
+        loop && ts.isForOfStatement(loop)
+            ? soleDeclaration(loop.initializer)?.name
             : undefined;
     return (
         !!binding &&
@@ -3718,12 +3715,7 @@ function fillOfEntities(state: ReachState, read: IrExpression): boolean {
             ? loop.parent.statements
             : undefined;
     const declared = siblings?.[siblings.indexOf(loop!) - 1];
-    const list =
-        declared &&
-        ts.isVariableStatement(declared) &&
-        declared.declarationList.declarations.length === 1
-            ? declared.declarationList.declarations[0]!
-            : undefined;
+    const list = soleDeclaration(declared);
     return (
         list !== undefined &&
         recursiveMeshFlattenFill(list, state.checker, refuse)?.entities ===

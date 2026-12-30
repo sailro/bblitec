@@ -12,7 +12,7 @@ import {
 import { type PinnedBinding } from "./pinned-numeric-lowerer.js";
 
 import { pinnedRecordLiteral } from "./pinned-record-literal.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { soleBindingName, soleDeclaration } from "../compiler/syntax.js";
 
 export const proceduralSkyModule =
     "src/loader-env/procedural-sky-environment.ts";
@@ -214,16 +214,13 @@ export function lowerProceduralSkyAtmosphere(
                         unwrapExpression(node.expression),
                     )
                 ) {
-                    if (
-                        !ts.isVariableDeclarationList(node.initializer) ||
-                        node.initializer.declarations.length !== 1 ||
-                        !ts.isIdentifier(node.initializer.declarations[0]!.name)
-                    )
+                    const declared = soleDeclaration(node.initializer);
+                    if (!declared || !ts.isIdentifier(declared.name))
                         return context.contractError(
                             node,
                             "Expected sky harmonic offset loop.",
                         );
-                    const id = node.initializer.declarations[0]!.name.text;
+                    const id = declared.name.text;
                     lowerer.bindPorts(
                         [[id, { cpp: id, type: "scalar" }]],
                         node.statement,
@@ -239,13 +236,8 @@ export function lowerProceduralSkyAtmosphere(
                         `${indent}}`,
                     ];
                 }
-                if (
-                    !ts.isVariableStatement(node) ||
-                    node.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const entry = node.declarationList.declarations[0]!;
-                if (!entry.initializer) return undefined;
+                const entry = soleDeclaration(node);
+                if (!entry || !entry.initializer) return undefined;
                 if (ts.isArrayBindingPattern(entry.name)) {
                     if (
                         !entry.name.elements.every(

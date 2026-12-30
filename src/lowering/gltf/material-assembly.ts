@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import { gltfJsonPath } from "./shared.js";
@@ -145,13 +146,8 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
             return property ? `gltf_json_number(${property})` : undefined;
         },
         statement(statement, lowerer, indent) {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!variable.initializer) return undefined;
+            const variable = soleDeclaration(statement);
+            if (!variable || !variable.initializer) return undefined;
             const initializer = context.unwrapExpression(variable.initializer);
             if (ts.isArrayBindingPattern(variable.name)) {
                 const awaited =
@@ -391,13 +387,12 @@ export function lowerGltfMaterialAssembly(context: LoweringContext): string {
             return undefined;
         },
         statement(statement, lowerer, indent) {
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
+                !variable ||
+                !ts.isIdentifier(variable.name) ||
+                !variable.initializer
             )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 return undefined;
             lowerer.bindPorts(
                 [

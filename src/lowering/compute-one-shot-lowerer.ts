@@ -17,7 +17,11 @@ import {
     pinnedRecordLiteral,
     pinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { soleBindingName, declaredKey } from "../compiler/syntax.js";
+import {
+    soleBindingName,
+    declaredKey,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const path = "src/compute/compute-one-shot.ts";
 const shotSchema = pinnedRecordSchema("ComputeOneShot", {
@@ -370,11 +374,8 @@ function bodyScope(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

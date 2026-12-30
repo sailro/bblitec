@@ -2590,6 +2590,19 @@ export function sameKeys(
     );
 }
 
+/** The declaration of a statement, or of a loop's head, that declares one variable alone. */
+export function soleDeclaration(
+    node: ts.Node | undefined,
+): ts.VariableDeclaration | undefined {
+    const list =
+        node && ts.isVariableStatement(node) ? node.declarationList : node;
+    return list &&
+        ts.isVariableDeclarationList(list) &&
+        list.declarations.length === 1
+        ? list.declarations[0]
+        : undefined;
+}
+
 /**
  * The one name a binding declares: an identifier's text. A destructuring
  * pattern declares several, so a reader that needs one refuses it.

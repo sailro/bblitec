@@ -1,6 +1,6 @@
 import ts from "typescript";
-import { sameSyntax } from "../compiler/syntax.js";
-import { soleDeclaration, type LoweringContext } from "./context.js";
+import { sameSyntax, soleDeclaration } from "../compiler/syntax.js";
+import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type {
     PinnedBinding,

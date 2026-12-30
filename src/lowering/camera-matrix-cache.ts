@@ -10,7 +10,7 @@ import {
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { CameraLowerer } from "./camera-lowerer.js";
 import { cameraChangeKeyHeader } from "./camera-change-key-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /** Camera-owned F32 caches; GPU consumers copy only at their upload boundary. */
 export function lowerCameraMatrixCaches(
@@ -234,13 +234,9 @@ export function lowerCameraMatrixCaches(
                     return undefined;
                 },
                 statement(node, _lowerer, indent) {
+                    const declaration = soleDeclaration(node);
                     if (
-                        !ts.isVariableStatement(node) ||
-                        node.declarationList.declarations.length !== 1
-                    )
-                        return undefined;
-                    const declaration = node.declarationList.declarations[0]!;
-                    if (
+                        !declaration ||
                         !ts.isIdentifier(declaration.name) ||
                         !declaration.initializer
                     )

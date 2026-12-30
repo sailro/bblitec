@@ -28,6 +28,7 @@
  * contract is in `docs/fidelity.md#physics-contract`.
  */
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { type LoweredSource, type LoweringContext } from "./context.js";
 import { lowerPhysicsBodies } from "./physics-body-lowerer.js";
 import { lowerPhysicsBodyControls } from "./physics-body-control-lowerer.js";
@@ -781,12 +782,8 @@ ${locals}            return pal::${palFunction}(${args.join(", ")});
                 ]),
                 calls: new Map(),
                 statement(statement, numeric, indent) {
-                    if (
-                        ts.isVariableStatement(statement) &&
-                        statement.declarationList.declarations.length === 1
-                    ) {
-                        const local =
-                            statement.declarationList.declarations[0]!;
+                    const local = soleDeclaration(statement);
+                    if (local) {
                         if (
                             ts.isArrayBindingPattern(local.name) &&
                             local.name.elements.length === 4 &&

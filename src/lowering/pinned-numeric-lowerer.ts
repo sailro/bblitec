@@ -55,6 +55,7 @@ import {
     sameSyntax,
     sourceEntry,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import { sourceLocation } from "../source-location.js";
 import {
@@ -1186,17 +1187,14 @@ export class PinnedNumericLowerer {
         }
         if (ts.isForOfStatement(statement)) {
             const list = statement.initializer;
-            if (
-                isSuspensionPoint(statement) ||
-                !ts.isVariableDeclarationList(list) ||
-                list.declarations.length !== 1
-            )
+            const declared = soleDeclaration(list);
+            if (!declared || isSuspensionPoint(statement))
                 return this.fail(
                     statement,
                     "for-of requires one ordinary binding",
                 );
             const names = this.literalNames(statement.expression);
-            const name = list.declarations[0]!.name;
+            const name = declared.name;
             if (names && ts.isIdentifier(name)) {
                 // A literal list of member names runs once per name, each
                 // block reading the member its name selects.
@@ -1229,10 +1227,7 @@ export class PinnedNumericLowerer {
                 );
             }
             return this.withBindings(() => {
-                const iteration = this.forOfIteration(
-                    statement,
-                    list.declarations[0]!.name,
-                );
+                const iteration = this.forOfIteration(statement, declared.name);
                 const loopIndent = iteration.prefix?.length
                     ? indent + "    "
                     : indent;
@@ -3319,11 +3314,13 @@ export class PinnedNumericLowerer {
     private localHelper(
         list: ts.VariableDeclarationList,
     ): { name: ts.Identifier; arrow: ts.ArrowFunction } | undefined {
-        if (list.declarations.length !== 1) return undefined;
-        const declaration = list.declarations[0]!;
-        if (!ts.isIdentifier(declaration.name) || !declaration.initializer) {
+        const declaration = soleDeclaration(list);
+        if (
+            !declaration ||
+            !ts.isIdentifier(declaration.name) ||
+            !declaration.initializer
+        )
             return undefined;
-        }
         const initializer = unwrapExpression(declaration.initializer);
         return ts.isArrowFunction(initializer)
             ? { name: declaration.name, arrow: initializer }

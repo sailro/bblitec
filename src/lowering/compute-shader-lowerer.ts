@@ -19,7 +19,7 @@ import {
     pinnedRecordLiteral,
     type PinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const path = "src/compute/compute-shader.ts";
 export function computeShaderDefaultEntryPoint(): string {
@@ -309,11 +309,8 @@ function scope(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

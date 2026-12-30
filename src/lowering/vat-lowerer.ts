@@ -7,7 +7,7 @@ import { lowerVatBake } from "./vat-bake.js";
 import { lowerPreparedVatValidation } from "./vat-prepared.js";
 
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const VAT_MODULE = "src/vat/vat-baker.ts";
 
@@ -351,11 +351,8 @@ js::Array<VatBake> create_vat_bakes(
             ]),
             calls: new Map(),
             statement: (statement, lowerer, indent) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const decl = statement.declarationList.declarations[0]!;
+                const decl = soleDeclaration(statement);
+                if (decl) {
                     if (
                         ts.isIdentifier(decl.name) &&
                         decl.initializer &&
@@ -479,11 +476,8 @@ ${body}
             ]),
             calls: new Map(),
             statement: (statement, lowerer, indent) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const decl = statement.declarationList.declarations[0]!;
+                const decl = soleDeclaration(statement);
+                if (decl) {
                     if (ts.isIdentifier(decl.name) && decl.initializer) {
                         if (sameSource(decl.initializer, "mesh.vat")) {
                             lowerer.bindPorts(
@@ -652,11 +646,8 @@ ${body}
                 return undefined;
             },
             statement: (statement, lowerer, indent) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const decl = statement.declarationList.declarations[0]!;
+                const decl = soleDeclaration(statement);
+                if (decl) {
                     if (
                         ts.isIdentifier(decl.name) &&
                         decl.initializer &&
@@ -732,12 +723,7 @@ ${body}
             ts.isArrowFunction(upload) && ts.isBlock(upload.body)
                 ? upload.body.statements[0]
                 : undefined;
-        if (
-            !texels ||
-            !ts.isVariableStatement(texels) ||
-            texels.declarationList.declarations.length !== 1 ||
-            !sameSource(texels.declarationList.declarations[0]!.name, "texels")
-        ) {
+        if (!texels || !sameSource(soleDeclaration(texels)?.name, "texels")) {
             return this.context.contractError(
                 upload,
                 "Expected uploadInstances to open with its texel count.",

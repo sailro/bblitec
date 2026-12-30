@@ -7,7 +7,7 @@
  * frames. The PAL (`pal_gpu_volumetric_fog.hpp`) plans and encodes the passes.
  */
 import ts from "typescript";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import {
     bool,
@@ -187,10 +187,10 @@ function closureBody(
 /** The text a `statements` entry names `node` by. */
 function statementMatches(node: ts.Statement, key: string): boolean {
     if (ts.isVariableStatement(node)) {
-        const [declaration] = node.declarationList.declarations;
+        const declaration = soleDeclaration(node);
         return (
-            node.declarationList.declarations.length === 1 &&
-            key === `const ${declaration!.name.getText()}`
+            declaration !== undefined &&
+            key === `const ${declaration.name.getText()}`
         );
     }
     if (ts.isReturnStatement(node))

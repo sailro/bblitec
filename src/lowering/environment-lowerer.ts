@@ -19,7 +19,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { CUBE_FACE_SUFFIXES } from "../cube-face-suffixes.js";
 
 /** The DDS background composite, reached without the `.env` loader. */
@@ -986,13 +986,12 @@ ${spec.background}}
                     ["isFinite", ([value]) => `std::isfinite(${value})`],
                 ]),
                 statement: (statement, lowerer, indent) => {
+                    const local = soleDeclaration(statement);
                     if (
-                        !ts.isVariableStatement(statement) ||
-                        statement.declarationList.declarations.length !== 1
+                        !local ||
+                        !ts.isIdentifier(local.name) ||
+                        !local.initializer
                     )
-                        return undefined;
-                    const local = statement.declarationList.declarations[0]!;
-                    if (!ts.isIdentifier(local.name) || !local.initializer)
                         return undefined;
                     if (local.name.text === "cam") {
                         this.context.assertExpressionShape(

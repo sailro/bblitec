@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
     type LoweringContext,
@@ -262,11 +263,8 @@ function scope(context: LoweringContext, name: string): PinnedNumericScope {
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

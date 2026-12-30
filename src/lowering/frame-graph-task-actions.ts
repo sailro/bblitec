@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 
@@ -25,11 +26,8 @@ export function lowerFrameGraphTaskActions(context: LoweringContext): string {
             ]),
             callShapes: new Map([["fg._tasks.indexOf", "scalar"]]),
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const variable = node.declarationList.declarations[0]!;
+                const variable = soleDeclaration(node);
+                if (variable) {
                     if (
                         ts.isIdentifier(variable.name) &&
                         variable.name.text === "fg" &&

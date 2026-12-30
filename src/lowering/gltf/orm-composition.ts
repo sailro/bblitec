@@ -2,7 +2,7 @@ import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
-import { sourceEntry } from "../../compiler/syntax.js";
+import { sourceEntry, soleDeclaration } from "../../compiler/syntax.js";
 
 /** The pixel loop comes from the pin; Canvas2D calls use the native image adapter. */
 export function lowerGltfOrmComposition(context: LoweringContext): string {
@@ -143,12 +143,12 @@ export function lowerGltfOrmComposition(context: LoweringContext): string {
                 }
             }
             if (!ts.isVariableStatement(statement)) return undefined;
-            if (statement.declarationList.declarations.length !== 1)
+            const variable = soleDeclaration(statement);
+            if (!variable)
                 context.contractError(
                     statement,
                     "Expected one image state declaration.",
                 );
-            const variable = statement.declarationList.declarations[0]!;
             if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 context.contractError(variable, "Expected named image state.");
             const initializer = context.unwrapExpression(variable.initializer);

@@ -16,6 +16,7 @@ import {
     sameSource,
     propertyPath,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const modulePath = "src/engine/gpu-task-timer.ts";
@@ -804,22 +805,16 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
     // after the snapshot factory takes ownership.
     const snapshotStmt = complete.at(-2);
     const publish = complete.at(-1);
-    if (
-        !snapshotStmt ||
-        !ts.isVariableStatement(snapshotStmt) ||
-        snapshotStmt.declarationList.declarations.length !== 1 ||
-        !publish ||
-        !ts.isExpressionStatement(publish)
-    )
+    const snapshotDecl = soleDeclaration(snapshotStmt);
+    if (!publish || !ts.isExpressionStatement(publish) || !snapshotDecl)
         return fail(readback);
-    const snapshotDecl = snapshotStmt.declarationList.declarations[0]!;
     if (
         !ts.isIdentifier(snapshotDecl.name) ||
         snapshotDecl.name.text !== "snapshot" ||
         !snapshotDecl.initializer ||
         !ts.isCallExpression(snapshotDecl.initializer)
     )
-        return fail(snapshotStmt);
+        return fail(snapshotDecl);
     context.assertExpressionShape(
         snapshotDecl.initializer,
         'makeTimingSnapshot("available", true, true, pending.frameIndex, tasks, pending.droppedTaskCount, totalDurationMs)',

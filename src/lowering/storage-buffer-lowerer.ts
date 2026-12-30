@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { unwrapExpression } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -161,9 +162,8 @@ function ownerMethod(
         },
         statement(node, _lowerer, indent) {
             if (ts.isVariableStatement(node)) {
-                const entry = node.declarationList.declarations[0];
+                const entry = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !entry ||
                     !ts.isIdentifier(entry.name) ||
                     !entry.initializer
@@ -408,9 +408,8 @@ function factory(context: LoweringContext): string {
 
         statement(node, lowerer, indent) {
             if (ts.isVariableStatement(node)) {
-                const entry = node.declarationList.declarations[0];
+                const entry = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !entry ||
                     !ts.isIdentifier(entry.name) ||
                     !entry.initializer

@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -324,15 +325,13 @@ export function lowerGltfExtendedTexturePicker(
     const declarations = declaration
         .body!.statements.slice(1, 5)
         .map((statement) => {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
+            const declared = soleDeclaration(statement);
+            if (!declared)
                 context.contractError(
                     statement,
                     "Expected extension texture cache bindings.",
                 );
-            return statement.declarationList.declarations[0]!;
+            return declared;
         });
     const expected = ["_localCache", "_ids", "_nextId", "pickTex"];
     declarations.forEach((variable, index) => {

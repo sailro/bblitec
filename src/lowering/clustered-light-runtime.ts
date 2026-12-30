@@ -28,11 +28,7 @@ import { PinnedRecordModel, type MemberSpec } from "./pinned-record-lowerer.js";
  *    input generation already read.
  */
 import ts from "typescript";
-import {
-    soleDeclaration,
-    type LoweredSource,
-    type LoweringContext,
-} from "./context.js";
+import type { LoweredSource, LoweringContext } from "./context.js";
 import {
     clusteredAddLightToClusters,
     clusteredCalls,
@@ -66,7 +62,11 @@ import {
 } from "./pinned-numeric-lowerer.js";
 
 import { recordAt, recordFind } from "../compiler/record-access.js";
-import { sameSource, soleBindingName } from "../compiler/syntax.js";
+import {
+    sameSource,
+    soleBindingName,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const buildSymbol = "buildClusteredLightGpuState";
 const cameraModule = "src/camera/camera.ts";

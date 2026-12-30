@@ -13,6 +13,7 @@ import {
     propertyPath,
     soleBindingName,
     unwrappedIdentifier,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 export const WRAPPER_CORE = "@recast-navigation/core/dist/index.mjs";
@@ -89,19 +90,12 @@ export function declarationOf(
     name: string,
     at: ts.Node,
 ): { index: number; declaration: ts.VariableDeclaration } {
-    const found = statements.flatMap((statement, index) =>
-        ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1 &&
-        ts.isIdentifier(statement.declarationList.declarations[0]!.name) &&
-        statement.declarationList.declarations[0]!.name.text === name
-            ? [
-                  {
-                      index,
-                      declaration: statement.declarationList.declarations[0]!,
-                  },
-              ]
-            : [],
-    );
+    const found = statements.flatMap((statement, index) => {
+        const declaration = soleDeclaration(statement);
+        return declaration && sameSource(declaration.name, name)
+            ? [{ index, declaration }]
+            : [];
+    });
     if (found.length !== 1 || !found[0]!.declaration.initializer) {
         return contractError(
             at,

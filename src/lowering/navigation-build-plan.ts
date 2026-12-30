@@ -66,6 +66,7 @@ import {
     soleBindingName,
     declaredKey,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const NAVIGATION_MODULE = "src/navigation/navigation.ts";
@@ -540,11 +541,7 @@ function generatorConfig(arm: BuildArm): GeneratorConfig {
         );
     }
     const created = body.statements.flatMap((statement, index) => {
-        const declaration =
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-                ? statement.declarationList.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(statement);
         const call = declaration?.initializer
             ? unwrapExpression(declaration.initializer)
             : undefined;
@@ -1282,11 +1279,7 @@ function configStepFunction(
     }
     const config = generator.creation.config;
     const measures = body.flatMap((statement, index) => {
-        const declaration =
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-                ? statement.declarationList.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(statement);
         return declaration?.initializer &&
             ts.isIdentifier(declaration.name) &&
             context.expressionMatchesShape(
@@ -1462,11 +1455,7 @@ function offMeshPackingFunction(): PlanFunction {
             }
             // `const verts = []`: a JavaScript array the loop pushes
             // numbers onto.
-            const declared =
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-                    ? statement.declarationList.declarations[0]!
-                    : undefined;
+            const declared = soleDeclaration(statement);
             const initializer = declared?.initializer
                 ? unwrapExpression(declared.initializer)
                 : undefined;

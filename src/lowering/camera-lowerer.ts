@@ -25,7 +25,11 @@ import {
     cameraControlPublication,
     lowerCameraControlLifecycle,
 } from "./camera-control-attachment.js";
-import { isValueReference, sameSource } from "../compiler/syntax.js";
+import {
+    isValueReference,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const arcRotateEyeMembers = [
     "alpha",
@@ -715,21 +719,14 @@ ${invalidation}
                 bindings,
                 calls: new Map(),
                 statement: (statement, lowerer, indent) => {
-                    if (!ts.isVariableStatement(statement)) return undefined;
-                    const [declaration] =
-                        statement.declarationList.declarations;
+                    const declaration = soleDeclaration(statement);
                     const field =
                         declaration && ts.isIdentifier(declaration.name)
                             ? storage.get(declaration.name.text)
                             : undefined;
-                    if (
-                        !field ||
-                        statement.declarationList.declarations.length !== 1 ||
-                        !declaration!.initializer
-                    )
-                        return undefined;
+                    if (!field || !declaration?.initializer) return undefined;
                     return [
-                        `${indent}${field} = ${lowerer.expression(declaration!.initializer)};`,
+                        `${indent}${field} = ${lowerer.expression(declaration.initializer)};`,
                     ];
                 },
             },

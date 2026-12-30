@@ -47,6 +47,7 @@ import {
     variableKind,
     hasDeclareModifier,
     isDeclaredInside,
+    soleDeclaration,
 } from "./syntax.js";
 import { typeCanCarryReference } from "./type-facts.js";
 import { writesThroughTrackedRoot } from "./user-functions.js";
@@ -727,9 +728,7 @@ function soleBinding(
     declaration: ts.Declaration,
 ): boolean {
     return (
-        ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1 &&
-        statement.declarationList.declarations[0] === declaration &&
+        soleDeclaration(statement) === declaration &&
         ts.isVariableDeclaration(declaration) &&
         ts.isIdentifier(declaration.name)
     );

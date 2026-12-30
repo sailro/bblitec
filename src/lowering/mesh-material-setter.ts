@@ -3,7 +3,7 @@ import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /**
  * Native handles use an engine-local map; weak owners follow SceneState lifetime.
@@ -165,11 +165,8 @@ export function lowerMeshMaterialSetter(
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -207,14 +204,8 @@ export function lowerMeshMaterialSetter(
                         "scenes",
                         "Material setter subscribers",
                     );
-                    if (
-                        !ts.isVariableDeclarationList(statement.initializer) ||
-                        statement.initializer.declarations.length !== 1 ||
-                        !sameSource(
-                            statement.initializer.declarations[0]!.name,
-                            "scene",
-                        )
-                    )
+                    const declared = soleDeclaration(statement.initializer);
+                    if (!declared || !sameSource(declared.name, "scene"))
                         context.contractError(
                             statement,
                             "Expected a scene subscriber binding.",

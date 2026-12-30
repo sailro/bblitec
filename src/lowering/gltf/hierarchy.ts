@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -60,13 +61,12 @@ export function lowerGltfHierarchy(context: LoweringContext): string {
             return undefined;
         },
         statement(statement, lowerer, indent) {
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
+                !variable ||
+                !ts.isIdentifier(variable.name) ||
+                !variable.initializer
             )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 return undefined;
             const name = variable.name.text;
             if (name === "parentMap") {

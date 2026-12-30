@@ -18,7 +18,7 @@ import {
     collectionBinding,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { stringLiteral } from "../cpp-literals.js";
 
 const modulePath = "src/physics/havok-thin-instances.ts";
@@ -352,11 +352,8 @@ export function lowerPhysicsThinInstances(
             ]),
             calls,
             statement: (statement, numeric, indent) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const local = statement.declarationList.declarations[0]!;
+                const local = soleDeclaration(statement);
+                if (local) {
                     if (
                         ts.isIdentifier(local.name) &&
                         local.name.text === "q" &&
@@ -525,15 +522,9 @@ ${writeRigidBody}
             ]),
             calls,
             statement(statement) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1 &&
-                    ts.isArrayBindingPattern(
-                        statement.declarationList.declarations[0]!.name,
-                    )
-                ) {
-                    const init =
-                        statement.declarationList.declarations[0]!.initializer;
+                const declared = soleDeclaration(statement);
+                if (declared && ts.isArrayBindingPattern(declared.name)) {
+                    const init = declared.initializer;
                     if (
                         init &&
                         (sameSource(init, "poses") ||

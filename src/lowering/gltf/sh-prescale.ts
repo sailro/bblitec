@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -127,13 +128,15 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
     );
     const loop = statements[index];
     index += 1;
+    const declared =
+        loop && ts.isForStatement(loop)
+            ? soleDeclaration(loop.initializer)
+            : undefined;
     if (
+        !declared ||
         !loop ||
         !ts.isForStatement(loop) ||
-        !loop.initializer ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1 ||
-        !ts.isIdentifier(loop.initializer.declarations[0]!.name) ||
+        !ts.isIdentifier(declared.name) ||
         !loop.condition ||
         !ts.isBinaryExpression(loop.condition) ||
         loop.condition.operatorToken.kind !== ts.SyntaxKind.LessThanToken ||
@@ -150,7 +153,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
             "no longer loops once per color channel",
         );
     }
-    const channelName = loop.initializer.declarations[0]!.name.text;
+    const channelName = declared.name.text;
     const slotOf = (
         expression: ts.Expression,
         stride: number,

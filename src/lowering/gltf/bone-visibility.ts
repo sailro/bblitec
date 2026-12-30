@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import { jsToUint32Call } from "../pinned-operators.js";
@@ -81,9 +82,8 @@ export function lowerGltfBoneVisibility(context: LoweringContext): string {
         ]),
         statement(node, numeric, indent) {
             if (ts.isVariableStatement(node)) {
-                const variable = node.declarationList.declarations[0];
+                const variable = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !variable ||
                     !variable.initializer ||
                     !ts.isIdentifier(variable.name) ||

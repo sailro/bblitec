@@ -5,6 +5,7 @@ import {
     equalityOperator,
     operandYield,
     unwrapExpression,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import {
     lowerPinnedBody,
@@ -325,12 +326,8 @@ function overlayListScope(
                 ];
             }
             if (!ts.isVariableStatement(statement)) return undefined;
-            const [declaration] = statement.declarationList.declarations;
-            if (
-                statement.declarationList.declarations.length !== 1 ||
-                !declaration?.initializer ||
-                !ts.isIdentifier(declaration.name)
-            )
+            const declaration = soleDeclaration(statement);
+            if (!declaration?.initializer || !ts.isIdentifier(declaration.name))
                 return undefined;
             const name = declaration.name.text;
             const initializer = declaration.initializer;

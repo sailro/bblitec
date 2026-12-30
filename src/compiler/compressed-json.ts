@@ -24,6 +24,7 @@ import {
     isAsyncFunction,
     isSuspensionPoint,
     variableKind,
+    soleDeclaration,
 } from "./syntax.js";
 
 function identifierIs(
@@ -56,14 +57,10 @@ function propertyCall(
 function constBinding(
     statement: ts.Statement,
 ): { name: string; initializer: ts.Expression } | undefined {
-    if (
-        !ts.isVariableStatement(statement) ||
-        variableKind(statement.declarationList) !== "const" ||
-        statement.declarationList.declarations.length !== 1
-    ) {
+    const declaration = soleDeclaration(statement);
+    if (!declaration || variableKind(declaration) !== "const") {
         return undefined;
     }
-    const declaration = statement.declarationList.declarations[0]!;
     return ts.isIdentifier(declaration.name) && declaration.initializer
         ? {
               name: declaration.name.text,
@@ -208,17 +205,17 @@ function forOfBinding(
 ): { name: string; statements: readonly ts.Statement[] } | undefined {
     if (
         !ts.isForOfStatement(statement) ||
-        !ts.isVariableDeclarationList(statement.initializer) ||
         isSuspensionPoint(statement) ||
         variableKind(statement.initializer) !== "const" ||
-        statement.initializer.declarations.length !== 1 ||
         !identifierIs(statement.expression, collection) ||
         !ts.isBlock(statement.statement)
     ) {
         return undefined;
     }
-    const declaration = statement.initializer.declarations[0]!;
-    return ts.isIdentifier(declaration.name) && !declaration.initializer
+    const declaration = soleDeclaration(statement.initializer);
+    return declaration &&
+        ts.isIdentifier(declaration.name) &&
+        !declaration.initializer
         ? {
               name: declaration.name.text,
               statements: statement.statement.statements,

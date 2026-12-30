@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -115,11 +116,8 @@ export function lowerBabylonHierarchy(context: LoweringContext): string {
 
         expression,
         statement(statement, lowerer, indent) {
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const name = variable.name.text;
@@ -188,15 +186,13 @@ export function lowerBabylonHierarchy(context: LoweringContext): string {
                 ts.isForOfStatement(statement) &&
                 context.expressionMatchesShape(statement.expression, "nodeMap")
             ) {
-                if (
-                    !ts.isVariableDeclarationList(statement.initializer) ||
-                    statement.initializer.declarations.length !== 1
-                )
+                const declared = soleDeclaration(statement.initializer);
+                if (!declared)
                     context.contractError(
                         statement,
                         "Expected node map iteration.",
                     );
-                const name = statement.initializer.declarations[0]!.name;
+                const name = declared.name;
                 if (
                     !ts.isArrayBindingPattern(name) ||
                     name.elements.length !== 2 ||

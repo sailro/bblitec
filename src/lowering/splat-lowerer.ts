@@ -42,7 +42,11 @@ import {
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource, isOneOfSources } from "../compiler/syntax.js";
+import {
+    sameSource,
+    isOneOfSources,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const DATA_MODULE = "src/loader-splat/splat-data.ts";
 const SORT_MODULE = "src/loader-splat/splat-sort-core.ts";
@@ -919,11 +923,8 @@ inline bool splat_update_returns(const CameraRecord* camera) {
             "the CPU commit folds the ordered GPU/worker handoff",
             ["newGeom", "count guard", "gs", "writeTex", ...expressions],
             (statement) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (ts.isIdentifier(variable.name))
                         return variable.name.text;
                 }
@@ -1333,12 +1334,9 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
         const prologue: string[] = [];
         for (const statement of statements) {
             if (statement === loop) break;
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const initializer =
-                    statement.declarationList.declarations[0]!.initializer;
+            const declared = soleDeclaration(statement);
+            if (declared) {
+                const initializer = declared.initializer;
                 if (
                     isOneOfSources(initializer, gpuPrologue) ||
                     (initializer !== undefined &&
@@ -1473,28 +1471,22 @@ ${body}
         const first = statements[0];
         const copy = statements[1];
         const last = statements[statements.length - 1];
-        const opensWithRead =
-            first !== undefined &&
-            ts.isVariableStatement(first) &&
-            first.declarationList.declarations.length === 1 &&
-            first.declarationList.declarations[0]!.initializer !== undefined &&
-            this.context.expressionMatchesShape(
-                first.declarationList.declarations[0]!.initializer,
-                "mesh.splatsData",
-            );
-        if (!opensWithRead) {
+        const read = soleDeclaration(first)?.initializer;
+        if (
+            !read ||
+            !this.context.expressionMatchesShape(read, "mesh.splatsData")
+        ) {
             this.context.contractError(
                 declaration,
                 "Expected the bake to open by reading mesh.splatsData.",
             );
         }
+        const declared = soleDeclaration(copy);
         if (
-            !copy ||
-            !ts.isVariableStatement(copy) ||
-            copy.declarationList.declarations.length !== 1 ||
-            !ts.isIdentifier(copy.declarationList.declarations[0]!.name) ||
-            copy.declarationList.declarations[0]!.name.text !== "newBuffer" ||
-            !copy.declarationList.declarations[0]!.initializer
+            !declared ||
+            !ts.isIdentifier(declared.name) ||
+            declared.name.text !== "newBuffer" ||
+            !declared.initializer
         ) {
             this.context.contractError(
                 declaration,
@@ -1502,7 +1494,7 @@ ${body}
             );
         }
         this.context.assertExpressionShape(
-            copy.declarationList.declarations[0]!.initializer,
+            declared.initializer,
             "arrayBuffer.slice(0)",
             "the bake's retained-buffer copy",
         );
@@ -1617,19 +1609,14 @@ ${multiply}`;
     private assertDecomposeAdapter(declaration: ts.FunctionDeclaration): void {
         const statements = declaration.body!.statements;
         const bound = statements[0];
-        if (
-            statements.length !== 2 ||
-            bound === undefined ||
-            !ts.isVariableStatement(bound) ||
-            bound.declarationList.declarations.length !== 1
-        ) {
+        const binding = soleDeclaration(bound);
+        if (statements.length !== 2 || bound === undefined || !binding) {
             this.context.contractError(
                 declaration,
                 "Expected mat4ToRotationQuat to bind one decomposition and " +
                     "return its four components.",
             );
         }
-        const binding = bound.declarationList.declarations[0]!;
         if (!ts.isIdentifier(binding.name) || !binding.initializer) {
             this.context.contractError(
                 declaration,

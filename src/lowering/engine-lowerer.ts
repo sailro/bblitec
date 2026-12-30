@@ -7,7 +7,11 @@ import {
     meshCompositionRowsCpp,
     type MeshProfileTable,
 } from "./resource-profiles.js";
-import { isAsyncFunction, sameSource } from "../compiler/syntax.js";
+import {
+    isAsyncFunction,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 export class EngineLowerer {
     public constructor(private readonly context: LoweringContext) {}
@@ -185,17 +189,13 @@ ${body}
             ["surface", "widthPx", "heightPx"],
             "setSurfaceSize",
         );
+        const declared = soleDeclaration(first);
         if (
-            !first ||
-            !ts.isVariableStatement(first) ||
-            first.declarationList.declarations.length !== 1 ||
-            !sameSource(
-                first.declarationList.declarations[0]!.name,
-                "canvas",
-            ) ||
-            !first.declarationList.declarations[0]!.initializer ||
+            !declared ||
+            !sameSource(declared.name, "canvas") ||
+            !declared.initializer ||
             !this.context.expressionMatchesShape(
-                first.declarationList.declarations[0]!.initializer,
+                declared.initializer,
                 "surface.canvas",
             )
         ) {
@@ -241,9 +241,7 @@ ${body}
         const notify = tail[4]!;
         if (
             !ts.isForOfStatement(notify) ||
-            !ts.isVariableDeclarationList(notify.initializer) ||
-            notify.initializer.declarations.length !== 1 ||
-            !sameSource(notify.initializer.declarations[0]!.name, "c") ||
+            !sameSource(soleDeclaration(notify.initializer)?.name, "c") ||
             !this.context.expressionMatchesShape(
                 notify.expression,
                 "surface._renderingContexts",

@@ -12,7 +12,11 @@
 import ts from "typescript";
 import { numberPredicateCpp } from "../compiler/number-intrinsics.js";
 import { recordAt } from "../compiler/record-access.js";
-import { conditionalExpression, selectionArms } from "../compiler/syntax.js";
+import {
+    conditionalExpression,
+    selectionArms,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
@@ -338,9 +342,8 @@ function lowerStandardHeightTexture(context: LoweringContext): string {
             memberBindings: surfaces,
             statement(statement, lowerer, indent) {
                 if (!ts.isVariableStatement(statement)) return undefined;
-                const [declaration] = statement.declarationList.declarations;
+                const declaration = soleDeclaration(statement);
                 if (
-                    statement.declarationList.declarations.length !== 1 ||
                     !declaration ||
                     !ts.isIdentifier(declaration.name) ||
                     declaration.name.text !== "height" ||

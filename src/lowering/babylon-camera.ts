@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -55,12 +56,8 @@ export function lowerBabylonCamera(context: LoweringContext): string {
         calls,
         recordLiteral: recordLiteralCpp,
         statement(statement, lowerer, indent) {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const local = statement.declarationList.declarations[0]!;
+            const local = soleDeclaration(statement);
+            if (!local) return undefined;
             const initializer =
                 local.initializer &&
                 context.unwrapExpression(local.initializer);

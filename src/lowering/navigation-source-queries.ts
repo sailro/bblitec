@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { jsToUint32Call } from "./pinned-operators.js";
 import type { LoweringContext } from "./context.js";
 import { recordAt } from "../compiler/record-access.js";
@@ -20,13 +21,8 @@ function mergedStorageStatement(
     lowerer: PinnedNumericLowerer,
     indent: string,
 ): string[] | undefined {
-    if (
-        !ts.isVariableStatement(node) ||
-        node.declarationList.declarations.length !== 1
-    )
-        return undefined;
-    const variable = node.declarationList.declarations[0]!;
-    if (!ts.isIdentifier(variable.name) || !variable.initializer)
+    const variable = soleDeclaration(node);
+    if (!variable || !ts.isIdentifier(variable.name) || !variable.initializer)
         return undefined;
     const name = variable.name.text;
     if (name !== "positions" && name !== "indices") return undefined;
@@ -325,13 +321,12 @@ ${mergeBody}
                 ],
             ]),
             statement(node) {
+                const variable = soleDeclaration(node);
                 if (
-                    !ts.isVariableStatement(node) ||
-                    node.declarationList.declarations.length !== 1
+                    !variable ||
+                    !ts.isIdentifier(variable.name) ||
+                    !variable.initializer
                 )
-                    return undefined;
-                const variable = node.declarationList.declarations[0]!;
-                if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 if (variable.name.text === "s") {
                     context.assertExpressionShape(

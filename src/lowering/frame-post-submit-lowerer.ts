@@ -18,7 +18,12 @@ import {
     pinnedRecordLiteral,
     pinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { sameSource, sourceEntry, isOneOfSources } from "../compiler/syntax.js";
+import {
+    sameSource,
+    sourceEntry,
+    isOneOfSources,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const path = "src/engine/frame-post-submit.ts";
 const stateSchema = pinnedRecordSchema("FramePostSubmitState", {
@@ -215,13 +220,9 @@ function lowerFramePostSubmit(context: LoweringContext): string {
                             `${indent}(void)${lowerer.expression(node.expression)};`,
                         ];
                 }
+                const declaration = soleDeclaration(node);
                 if (
-                    !ts.isVariableStatement(node) ||
-                    node.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const declaration = node.declarationList.declarations[0]!;
-                if (
+                    !declaration ||
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer
                 )

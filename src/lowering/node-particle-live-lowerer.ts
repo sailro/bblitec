@@ -92,6 +92,7 @@ import {
     propertyPath,
     sourceEntry,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const buildModule = "src/particle/node/npe-build.ts";
@@ -2160,9 +2161,9 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
             calls,
             statement: (statement, lowerer, indent) => {
                 if (ts.isVariableStatement(statement)) {
-                    const [local] = statement.declarationList.declarations;
+                    const local = soleDeclaration(statement);
                     if (
-                        statement.declarationList.declarations.length === 1 &&
+                        local &&
                         local?.initializer &&
                         ts.isIdentifier(local.name)
                     ) {
@@ -2206,9 +2207,8 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                         statement,
                         "Expected a particle column loop.",
                     );
-                const [cursor] = statement.initializer.declarations;
+                const cursor = soleDeclaration(statement.initializer);
                 if (
-                    statement.initializer.declarations.length !== 1 ||
                     !cursor ||
                     !ts.isIdentifier(cursor.name) ||
                     cursor.name.text !== "c" ||

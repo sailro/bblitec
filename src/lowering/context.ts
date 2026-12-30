@@ -112,17 +112,6 @@ export function findNodes<T extends ts.Node>(
     return result;
 }
 
-/** The declaration of a statement that declares one variable alone. */
-export function soleDeclaration(
-    node: ts.Node | undefined,
-): ts.VariableDeclaration | undefined {
-    return node &&
-        ts.isVariableStatement(node) &&
-        node.declarationList.declarations.length === 1
-        ? node.declarationList.declarations[0]
-        : undefined;
-}
-
 /** The name a property is declared under, where it is a plain name or literal. */
 export function propertyName(name: ts.PropertyName): string | undefined {
     return propertyKey(name);

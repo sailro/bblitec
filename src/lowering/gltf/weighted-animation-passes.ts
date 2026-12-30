@@ -3,7 +3,11 @@ import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
 import { absentBinding } from "../pinned-numeric-lowerer.js";
-import { sameSource, propertyPath } from "../../compiler/syntax.js";
+import {
+    sameSource,
+    propertyPath,
+    soleDeclaration,
+} from "../../compiler/syntax.js";
 
 /** Source manager traversal; scratch identity and pose accumulation are supplied transports. */
 export function lowerGltfWeightedAnimationPasses(
@@ -146,11 +150,8 @@ export function lowerGltfWeightedAnimationPasses(
             return undefined;
         },
         statement(statement, lowerer, indent) {
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const adapters = new Map([

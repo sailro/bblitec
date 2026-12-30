@@ -65,6 +65,7 @@ import {
     ownParameters,
     hasExportModifier,
     plainArrayBindingNames,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import {
     calledDeclaration,
@@ -7295,10 +7296,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     private forInLines(statement: ts.ForInStatement, indent: string): string[] {
         const list = statement.initializer;
         const object = this.frozenObject(statement.expression);
-        const declaration =
-            ts.isVariableDeclarationList(list) && list.declarations.length === 1
-                ? list.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(list);
         if (!object || !declaration || !ts.isIdentifier(declaration.name))
             return this.refuse(
                 statement,
@@ -11401,11 +11399,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const arms: { test: ts.Expression; hook: ts.Expression }[] = [];
         let forwards = false;
         for (const statement of trap.body.statements) {
-            const declared =
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-                    ? statement.declarationList.declarations[0]!
-                    : undefined;
+            const declared = soleDeclaration(statement);
             const read = declared?.initializer
                 ? unwrapTypePreserving(declared.initializer)
                 : undefined;

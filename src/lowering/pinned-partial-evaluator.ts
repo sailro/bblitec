@@ -28,7 +28,11 @@ import {
     foldConstantBinary,
     jsTypeofValue,
 } from "./pinned-constant-eval.js";
-import { bindingElementKey, variableKind } from "../compiler/syntax.js";
+import {
+    bindingElementKey,
+    variableKind,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** A lexical environment: bindings by name, resolved through the parents. */
 export class Env<B> {
@@ -400,11 +404,8 @@ export class PartialEvaluator<V, B> {
         if (ts.isForOfStatement(statement)) {
             const iterated = this.expression(statement.expression, frame);
             const elements = this.elements(iterated, statement.expression);
-            const initializer = statement.initializer;
-            if (
-                !ts.isVariableDeclarationList(initializer) ||
-                initializer.declarations.length !== 1
-            ) {
+            const declared = soleDeclaration(statement.initializer);
+            if (!declared) {
                 this.fail(statement, "for-of initializer");
             }
             for (const element of elements) {
@@ -412,11 +413,8 @@ export class PartialEvaluator<V, B> {
                     ...frame,
                     env: new Env(frame.env),
                 };
-                this.bindPattern(
-                    initializer.declarations[0]!.name,
-                    element,
-                    scope,
-                    (name, bound) => this.model.declared(name, bound, false),
+                this.bindPattern(declared.name, element, scope, (name, bound) =>
+                    this.model.declared(name, bound, false),
                 );
                 const completion = this.statement(statement.statement, scope);
                 if (completion.kind === "break") break;

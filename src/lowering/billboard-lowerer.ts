@@ -24,7 +24,7 @@ import { recordAt } from "../compiler/record-access.js";
 import { billboardOrderHelpers } from "./billboard-order-lowerer.js";
 import { lowerBillboardHandles } from "./sprite-handles.js";
 import { lowerBillboardInstances } from "./pinned-billboard-instances.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { assertSceneRenderableAdd } from "./scene-deferred.js";
 
 const systemModule = "src/sprite/billboard-sprite.ts";
@@ -783,13 +783,9 @@ inline double billboard_sort_compare(
             bindings: new Map([["axis", { cpp: "axis", type: "f64-buffer" }]]),
             calls: new Map(),
             statement: (statement, lowerer, indent) => {
+                const local = soleDeclaration(statement);
                 if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const local = statement.declarationList.declarations[0]!;
-                if (
+                    !local ||
                     !ts.isIdentifier(local.name) ||
                     local.name.text !== "normalized" ||
                     !local.initializer
@@ -847,10 +843,7 @@ ${body}
             factory.declaration,
             "capacity",
         ).parent.parent.parent;
-        if (
-            !ts.isVariableStatement(capacity) ||
-            capacity.declarationList.declarations.length !== 1
-        )
+        if (!ts.isVariableStatement(capacity) || !soleDeclaration(capacity))
             this.context.contractError(
                 capacity,
                 "Expected the billboard capacity declaration.",

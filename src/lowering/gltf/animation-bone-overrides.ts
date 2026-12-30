@@ -2,7 +2,7 @@ import ts from "typescript";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
-import { sameSource } from "../../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../../compiler/syntax.js";
 import { boneHiddenBit } from "./bone-visibility.js";
 
 /** The source bone hook over entries carrying their glTF node index and override fields. */
@@ -61,19 +61,17 @@ export function lowerGltfAnimationBoneOverrides(
                 "overrides",
                 "Bone override entry storage",
             );
+            const declared = soleDeclaration(statement.initializer);
             if (
-                !ts.isVariableDeclarationList(statement.initializer) ||
-                statement.initializer.declarations.length !== 1 ||
-                !ts.isArrayBindingPattern(
-                    statement.initializer.declarations[0]!.name,
-                ) ||
+                !declared ||
+                !ts.isArrayBindingPattern(declared.name) ||
                 !ts.isBlock(statement.statement)
             )
                 context.contractError(
                     statement,
                     "Expected indexed bone override entries.",
                 );
-            const names = statement.initializer.declarations[0]!.name;
+            const names = declared.name;
             if (
                 !ts.isArrayBindingPattern(names) ||
                 names.elements.length !== 2 ||

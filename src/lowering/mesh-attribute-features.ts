@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { jsToUint32Call } from "./pinned-operators.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -113,11 +114,8 @@ export function lowerMeshFeatures(context: LoweringContext): string {
             return jsToUint32Call(numeric.expression(expression));
         },
         statement(node) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const variable = node.declarationList.declarations[0]!;
+            const variable = soleDeclaration(node);
+            if (variable) {
                 if (
                     ts.isIdentifier(variable.name) &&
                     variable.name.text === "gpu" &&

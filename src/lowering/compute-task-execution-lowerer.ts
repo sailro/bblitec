@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -215,11 +216,8 @@ export function lowerComputeTaskExecution(
                 return undefined;
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const declaration = node.declarationList.declarations[0]!;
+                const declaration = soleDeclaration(node);
+                if (declaration) {
                     if (
                         !ts.isIdentifier(declaration.name) ||
                         !declaration.initializer

@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { soleDeclaration, type LoweringContext } from "./context.js";
+import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     absentBinding,
@@ -11,7 +11,7 @@ import {
     physicsTypeBindings,
     transformMembers,
 } from "./physics-floating-origin-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const havokModule = "src/physics/havok.ts";
 const nativePoseModule = "src/physics/havok-native-pose.ts";

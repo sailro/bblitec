@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { numberPredicateCpp } from "../compiler/number-intrinsics.js";
 import { doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
@@ -94,13 +95,8 @@ export function particleBillboardSync(context: LoweringContext): string {
                 // Only a direction-aligned particle shader captures; none is lowered.
                 return [];
             }
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const local = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(local.name) || !local.initializer)
+            const local = soleDeclaration(statement);
+            if (!local || !ts.isIdentifier(local.name) || !local.initializer)
                 return undefined;
             const value = context.unwrapExpression(local.initializer);
             if (

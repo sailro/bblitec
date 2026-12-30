@@ -9,7 +9,11 @@ import { pinnedHeader } from "./pinned-header.js";
 import { textureSamplerStateCpp } from "../pinned-address-modes.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
-import { variableKind, sameSource } from "../compiler/syntax.js";
+import {
+    variableKind,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const KTX_MODULE = "src/texture/ktx-loader.ts";
 const FORMATS_MODULE = "src/texture/compressed-formats.ts";
@@ -699,12 +703,7 @@ export class CompressedTextureLowerer {
                 "Expected one compressed mip upload loop.",
             );
         const initializer = loop.initializer;
-        const index =
-            initializer &&
-            ts.isVariableDeclarationList(initializer) &&
-            initializer.declarations.length === 1
-                ? initializer.declarations[0]
-                : undefined;
+        const index = soleDeclaration(initializer);
         if (
             !index ||
             !ts.isIdentifier(index.name) ||
@@ -785,11 +784,8 @@ export class CompressedTextureLowerer {
                 calls: new Map(),
                 statement: (statement, lowerer, indent) => {
                     if (ts.isVariableStatement(statement)) {
-                        const variable =
-                            statement.declarationList.declarations[0];
+                        const variable = soleDeclaration(statement);
                         if (
-                            statement.declarationList.declarations.length ===
-                                1 &&
                             variable &&
                             ts.isIdentifier(variable.name) &&
                             variable.name.text === "mip" &&
