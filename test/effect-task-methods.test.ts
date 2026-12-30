@@ -171,6 +171,7 @@ ${[
     .join("\n")}
 ${lowerSceneDisposalCallbacks(context)}
 ${cppFunction(nativeUnitSource("detail/render_task_disposal_impl.inl"), "void dispose_render_task(")}
+${cppFunction(nativeUnitSource("detail/frame_task_disposal_impl.inl"), "void dispose_frame_task_targets(")}
 ${cppFunction(scene, "void dispose_scene(")}
 ${lowerFrameGraphTaskBuild(context, "(void)scene; (void)task;", { effect: true }, true)}
 Engine create_engine(EngineOptions options) { Engine engine; engine.options = options; return engine; }
