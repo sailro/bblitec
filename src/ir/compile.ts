@@ -78,6 +78,7 @@ import {
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
+    withLiteralWrites,
     type EngineFacts,
     type IrEntryOptions,
 } from "./engine.js";
@@ -352,13 +353,21 @@ export function compileIrSource(
     refusals: "throw" | "collect" = "throw",
 ): CompileResult {
     const compiler = irCompilerProgram(source, options);
+    const compile = (
+        frontend: CompilerProgram,
+        own: CompileOptions,
+        workers?: WorkerCompilation,
+    ) =>
+        withLiteralWrites(() =>
+            compileIrProgram(frontend, own, refusals, workers),
+        );
     // A worker application: the entry's program and each worker module's,
     // each its own realm (`compileWorkerApplication`).
     if (usesWorkers(compiler))
         return compileWorkerApplication(
             compiler,
             (frontend, workers) =>
-                compileIrProgram(
+                compile(
                     frontend,
                     frontend === compiler
                         ? options
@@ -366,12 +375,11 @@ export function compileIrSource(
                               options,
                               frontend.sourceFile.fileName,
                           ),
-                    refusals,
                     workers,
                 ),
             (node, message) => refuse(node, message),
         );
-    return compileIrProgram(compiler, options, refusals);
+    return compile(compiler, options);
 }
 
 /** A worker module's options: the application's, its own file, no host page. */

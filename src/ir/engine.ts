@@ -1380,6 +1380,16 @@ let literalWrites: () => LiteralAliases = () => {
     throw new Error("Missing literal alias analysis.");
 };
 
+/** Runs a compilation, whose program and checker nothing keeps for its literals once it ends. */
+export function withLiteralWrites<T>(compile: () => T): T {
+    const outer = literalWrites;
+    try {
+        return compile();
+    } finally {
+        literalWrites = outer;
+    }
+}
+
 /**
  * Whether the run reads of the literal a local holds from its start what
  * generation does: `value`, the whole of it or what the names of `path` read
@@ -2468,7 +2478,7 @@ function closeHeldLocals(
 }
 
 /** Each local's stored `type`s (`input.type = "file"`), as generation knows them (`recordLocalInitializers`). */
-let storedTypes = new Map<
+let storedTypes = new WeakMap<
     IrLocal,
     (GenerationValue | typeof UNKNOWN_AT_GENERATION)[]
 >();
@@ -2492,7 +2502,7 @@ function recordLocalInitializers(
 ): void {
     knownArgumentCache = new WeakMap();
     const reads = new Map<IrLocal, number>();
-    storedTypes = new Map();
+    storedTypes = new WeakMap();
     unwritten = unwrittenCalls(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
