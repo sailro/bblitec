@@ -3462,7 +3462,7 @@ int main() {
     const auto window = bbl::DomEventTarget::window();
     bbl::DomEventListeners<bbl::PlatformMouseEvent> listeners;
     const auto samples = [](const Value& record) {
-        return call_event_value_method(record, "getCoalescedEvents");
+        return call_named_method(record, "getCoalescedEvents");
     };
     for (const char* type : {"pointerdown", "pointermove", "pointerup"}) {
         listeners.add(window, type, 1, [&](const auto& event) {

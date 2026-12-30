@@ -4439,7 +4439,7 @@ export function solveStorageFlow(
             case "Array.prototype.findLastIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
-            // `array.sort(compare)` and `array.reverse()` mutate in place and return the array.
+            // `sort`, `reverse` and `copyWithin` mutate in place and return the array.
             case "Array.prototype.sort":
                 elements((element) =>
                     callback(0, [element, element], new FlowNode()),
@@ -4447,6 +4447,7 @@ export function solveStorageFlow(
                 if (self) flow(self, result);
                 return;
             case "Array.prototype.reverse":
+            case "Array.prototype.copyWithin":
                 if (self) flow(self, result);
                 return;
             case "Array.prototype.filter":

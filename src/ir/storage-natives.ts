@@ -2096,6 +2096,7 @@ export function analyzeNativeAllocations(
         "Array.prototype.slice",
         "Array.prototype.concat",
         "Array.prototype.reverse",
+        "Array.prototype.copyWithin",
         "Array.prototype.at",
         "Array.prototype.pop",
         "Array.prototype.shift",

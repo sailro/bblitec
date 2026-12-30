@@ -50,7 +50,7 @@ void check_worker_errors() {
             worker, listener([&, worker](const Value& event) {
                 seen.push_back(to_string(get(event, "type")) + to_string(get(event, "message")));
                 assert(get(event, "target") == worker);
-                const Value path = call_event_value_method(event, "composedPath");
+                const Value path = call_named_method(event, "composedPath");
                 assert(array_of(path).size() == 1 && array_of(path)[0] == worker);
                 call_event_method(event, "preventDefault");
                 call_event_method(event, "stopImmediatePropagation");
@@ -62,7 +62,7 @@ void check_worker_errors() {
     assert(prevented.empty());
     assert((seen == std::vector<std::string>{"errorstartup failure"}));
     // Past its dispatch, an event has no path, and its methods do nothing.
-    assert(array_of(call_event_value_method(kept, "composedPath")).empty());
+    assert(array_of(call_named_method(kept, "composedPath")).empty());
     call_event_method(kept, "stopPropagation");
     const auto uncaught = uncaught_worker_error([&](const Value& worker) {
         add_worker_error_listener(worker, listener([&](const Value& event) {
@@ -97,7 +97,7 @@ template <typename OnRequest, typename OnTransaction>
         put(request_object, "transaction", transaction_object);
         put(request_object, "onerror", listener([&](const Value& event) {
                 assert(get(event, "target") == request_object);
-                const Value path = call_event_value_method(event, "composedPath");
+                const Value path = call_named_method(event, "composedPath");
                 assert(array_of(path).size() == 2 && array_of(path)[1] == transaction_object);
                 put(request_object, "event", event);
                 result.seen.push_back("request");

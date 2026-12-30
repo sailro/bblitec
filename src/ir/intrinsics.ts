@@ -1046,6 +1046,20 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
+        "Array.prototype.copyWithin",
+        (call, spelling) => {
+            const [target, start, end] = plainArguments(call, spelling, 1, 3);
+            return {
+                cpp: `bbl::ir::native_copy_within(${[
+                    call.receiver!.cpp,
+                    spelling.convert(target!, "number"),
+                    ...rangeBounds(spelling, start, end),
+                ].join(", ")})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    [
         "Array.prototype.reverse",
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
@@ -1153,15 +1167,11 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Array.prototype.fill",
         (call, spelling) => {
             const [value, start, end] = plainArguments(call, spelling, 1, 3);
-            const bounds = [
-                ...(start ? [parameter(spelling, start, "number")] : []),
-                ...(end ? [parameter(spelling, end, "end")] : []),
-            ];
             return {
                 cpp: `bbl::ir::native_fill(${[
                     call.receiver!.cpp,
                     spelling.convert(value!, nativeElements(call, spelling)),
-                    ...bounds,
+                    ...rangeBounds(spelling, start, end),
                 ].join(", ")})`,
                 held: call.receiver!.held,
             };
@@ -1932,6 +1942,18 @@ function stringMethod(
             held: result,
         };
     };
+}
+
+/** The `start` and `end` a call gives of a range (`fill`, `copyWithin`), each only where it does. */
+function rangeBounds(
+    spelling: IntrinsicSpelling,
+    start: IntrinsicOperand | undefined,
+    end: IntrinsicOperand | undefined,
+): string[] {
+    return [
+        ...(start ? [parameter(spelling, start, "number")] : []),
+        ...(end ? [parameter(spelling, end, "end")] : []),
+    ];
 }
 
 /** An `Array.prototype` method over the receiver and dynamic arguments. */
@@ -8237,6 +8259,15 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["Array.prototype.shift", arrayMethod("array_shift", [], 0, "value")],
     ["Array.prototype.unshift", variadicArrayMethod("array_unshift", "number")],
     ["Array.prototype.concat", variadicArrayMethod("array_concat", "value")],
+    [
+        "Array.prototype.copyWithin",
+        arrayMethod(
+            "array_copy_within",
+            ["number", "number", "end"],
+            1,
+            "value",
+        ),
+    ],
     ["Array.prototype.reverse", arrayMethod("array_reverse", [], 0, "value")],
     [
         "Array.prototype.fill",
@@ -8298,6 +8329,19 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
+    // An object's own property of the method's name is what the call runs.
+    ...["hasOwnProperty", "propertyIsEnumerable"].map(
+        (name): [string, Speller] => [
+            `Object.prototype.${name}`,
+            (call, spelling) => {
+                const [key] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::call_named_method(${receiver(call, spelling, "value")}, ${cppStringLiteral(name)}, bbl::ir::Args{${spelling.convert(key!, "value")}})`,
+                    held: "value",
+                };
+            },
+        ],
+    ),
     [
         "Object.hasOwn",
         (call, spelling) => {
@@ -8369,7 +8413,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "composedPath")`,
+                cpp: `bbl::ir::call_named_method(${receiver(call, spelling, "value")}, "composedPath")`,
                 held: "value",
             };
         },
@@ -8379,7 +8423,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return {
-                cpp: `bbl::ir::call_event_value_method(${receiver(call, spelling, "value")}, "getCoalescedEvents")`,
+                cpp: `bbl::ir::call_named_method(${receiver(call, spelling, "value")}, "getCoalescedEvents")`,
                 held: "value",
             };
         },

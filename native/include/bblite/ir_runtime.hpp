@@ -4588,9 +4588,12 @@ inline constexpr std::array<std::string_view, 8> function_members{
             return *std::move(answered);
     if (object.is_array())
         return array_prototype_read(key);
-    if (object.is_collection())
+    if (object.is_collection()) {
         if (const auto* method = collection_method(object.kind(), key))
             return method_value(*method);
+        if (js::object_prototype_has_property(key))
+            return object_prototype_member(key);
+    }
     if (const auto has = object.has_member(key))
         return *has ? object_prototype_member(key) : Value();
     dynamic_engine_object("property read of '" + std::string(key) + "'");
@@ -5545,6 +5548,14 @@ double native_unshift(js::Array<T>& values, Items&&... items) {
     return static_cast<double>(values.size());
 }
 
+/** `values.copyWithin(target, start, end)` of a native array: the array. */
+template <typename T>
+js::Array<T> native_copy_within(js::Array<T> values, double target, double start = 0.0,
+                                double end = std::numeric_limits<double>::infinity()) {
+    js::array_copy_within(values, target, start, end);
+    return values;
+}
+
 /** `values.reverse()` of a native array: reverses in place and returns the array. */
 template <typename T> js::Array<T> native_reverse(js::Array<T> values) {
     js::array_reverse(values);
@@ -6144,10 +6155,9 @@ template <typename T> std::optional<Value> native_member(const T& object, std::s
         return std::nullopt;
     } else if constexpr (is_native_dictionary<T>) {
         const std::string name(key);
-        if (!object.has(name)) {
-            require_own_key(name);
-            return Value();
-        }
+        if (!object.has(name))
+            return js::object_prototype_has_property(name) ? object_prototype_member(name)
+                                                           : Value();
         return box_native(DictionaryValue<T>(native_map_get(object, name)));
     } else {
         if constexpr (requires { object.size(); })
@@ -6625,8 +6635,8 @@ inline constexpr std::size_t short_text = 64;
 namespace detail {
 /**
  * The method `key` names on `target`, a shape the site's cache has not
- * seen: empty where an accessor (a class's or the object's own) gives the
- * function to call, which no cache keeps.
+ * seen: empty where an accessor (a class's or the object's own) or
+ * `Object.prototype` gives the function to call, which no cache keeps.
  */
 [[nodiscard]] inline std::optional<MethodCache::Entry>
 resolve_method_entry(const Object& target, std::string_view key, MethodCache& cache) {
@@ -6642,6 +6652,8 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
         entry = {target.shape, method->thunk, target.shape->version(), 0};
     else {
         refuse_unrepresented(target.shape->owner(), key);
+        if (js::object_prototype_has_property(key))
+            return std::nullopt;
         throw js::NamedError("TypeError", "object." + std::string(key) + " is not a function");
     }
     cache.record(entry);
@@ -6810,7 +6822,12 @@ template <typename Table>
                 if (const auto* object = self.get_if<ObjectRef>())
                     if (const auto slot = (*object)->shape->find(key))
                         return Value((*object)->shape->properties()[*slot].enumerable);
-                return Value(has_own(self, key) && !(is_array(self) && key == "length"));
+                if (const auto* function = self.get_if<Function>()) {
+                    const Value own = function_properties(*function);
+                    return Value(own.is<ObjectRef>() && has_own(own, key));
+                }
+                return Value(has_own(self, key) &&
+                             !(key == "length" && (is_array(self) || self.is<std::string>())));
             }
             throw Unsupported("Object.prototype." + name + " is not represented.");
         });
@@ -10936,6 +10953,25 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
     return array;
 }
 
+/** `copyWithin(target, start, end)`: in place, a hole moved as one. */
+inline Value array_copy_within(const Value array, double target, double start = 0.0,
+                               double end = std::numeric_limits<double>::infinity()) {
+    detail::edit_array(array, [&](Array<Value>& values) {
+        const auto to = js::relative_index(values.size(), target);
+        const auto [from, last] = js::relative_slice_bounds(values.size(), start, end);
+        const auto count = std::min(last - from, values.size() - to);
+        if (count > 0 && detail::frozen(values)) {
+            // The first element the copy writes: the last one where it runs backwards.
+            const auto first = from < to && to < from + count ? to + count - 1 : to;
+            throw js::NamedError("TypeError", "Cannot assign to read only property '" +
+                                                  std::to_string(first) +
+                                                  "' of object '[object Array]'");
+        }
+        js::array_copy_within(values, target, start, end);
+    });
+    return array;
+}
+
 /** `at(index)`: from the end for a negative index; undefined outside. */
 [[nodiscard]] inline Value array_at(const Value& array, double index) {
     return detail::read_slot(js::array_relative_at<Value>(array_of(array), index));
@@ -11051,6 +11087,12 @@ inline constexpr std::array array_prototype_methods{
     ArrayPrototypeMethod{"concat",
                          [](const Value& self, Args arguments) -> Value {
                              return array_concat(self, rest_arguments(arguments, 0));
+                         }},
+    ArrayPrototypeMethod{"copyWithin",
+                         [](const Value& self, Args arguments) -> Value {
+                             return array_copy_within(self, number_argument(arguments, 0, 0),
+                                                      number_argument(arguments, 1, 0),
+                                                      number_argument(arguments, 2, no_end));
                          }},
     ArrayPrototypeMethod{"entries",
                          [](const Value& self, Args) -> Value {
@@ -14063,17 +14105,19 @@ struct CallWithEvent {
 }
 
 /**
- * `event.composedPath()` (or another method) on the event object a listener
- * reading it received; a value without the method throws, as every call does.
+ * A call of the library method `name` on `object` (`event.composedPath()`,
+ * `list.hasOwnProperty(key)`), its own property of that name where it has one;
+ * a value without the method throws, as every call does.
  */
-[[nodiscard]] inline Value call_event_value_method(const Value& event, std::string_view name) {
+[[nodiscard]] inline Value call_named_method(const Value& object, std::string_view name,
+                                             Args arguments = {}) {
     MethodCache cache;
-    return call_method(event, name, cache, Args{});
+    return call_method(object, name, cache, arguments);
 }
 
-/** `event.preventDefault()` or a propagation method: `call_event_value_method` of no result. */
+/** `event.preventDefault()` or a propagation method: `call_named_method` of no result. */
 inline void call_event_method(const Value& event, std::string_view name) {
-    static_cast<void>(call_event_value_method(event, name));
+    static_cast<void>(call_named_method(event, name));
 }
 
 /** `Object.prototype` as a value: an object that has no property but those every object inherits. */
