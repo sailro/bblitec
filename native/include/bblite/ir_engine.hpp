@@ -402,7 +402,7 @@ template <> struct HandleUnion<DomEventTargetValue> : std::true_type {
                         Value(gpu_default_limits.max_buffer_size)});
 }
 
-/** `device.addEventListener("uncapturederror", listener, options)`, its event `gpu_error_event`'s. */
+/** `device.addEventListener("uncapturederror", listener, options)`: its event is `{ error: { message } }`. */
 inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value& listener,
                                    const Value& options = Value()) {
     const std::size_t identity = listener_identity(listener);
@@ -411,8 +411,16 @@ inline void add_gpu_error_listener(const GpuDeviceIdentity& device, const Value&
         [&] {
             bbl::add_gpu_error_listener(
                 device, identity,
-                js::Callback<void(const std::string&)>(
-                    event_callback<std::string>(listener, &gpu_error_event)),
+                event_reading_listener<GpuErrorEvent>(
+                    listener,
+                    [device](const GpuErrorEvent& event) {
+                        static const Shape& error = Shape::literal({"message"});
+                        static const Shape& shape =
+                            detail::event_shape({"error", "type", "target"});
+                        return detail::event_object(
+                            shape, event, make_object(error, {box(event.message)}),
+                            Value(std::string("uncapturederror")), box_engine(device));
+                    }),
                 listener_option_once(options));
         },
         [device, identity] { bbl::remove_gpu_error_listener(device, identity); });
@@ -686,6 +694,22 @@ inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
     return vec3_lists<Vec3>(lines);
 }
 
+/** Their `{ r, g, b, a }` rows, each lane ToNumber; none where the program leaves them out. */
+[[nodiscard]] inline std::optional<std::vector<std::vector<Vec4>>> line_colors(const Value& rows) {
+    if (is_nullish(rows))
+        return std::nullopt;
+    return record_lists(rows, [](const Value& color) {
+        static thread_local struct {
+            PropertyCache r, g, b, a;
+        } caches;
+        const auto lane = [&](std::string_view name, PropertyCache& cache) {
+            return static_cast<float>(to_number(get(color, name, cache)));
+        };
+        return Vec4{lane("r", caches.r), lane("g", caches.g), lane("b", caches.b),
+                    lane("a", caches.a)};
+    });
+}
+
 /**
  * A mesh's `_gpu` as the program sees it: present and truthy for every mesh
  * the loader made; its fields are the engine's, a dynamic read of which is
@@ -739,22 +763,29 @@ template <typename Owner, typename Read, typename Write>
     return object;
 }
 
-/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all. */
-template <std::size_t count, typename Owner, typename Read, typename Write>
-[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+/** A `live_object` of `count` lanes (`x`, `y`, `z`, a quaternion's `w`), whose `set` writes them all through `Set`. */
+template <std::size_t count, typename Owner, typename Read, typename Write, typename Set>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write, Set) {
     static constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     Value vector = live_object(owner, std::span(axes).first(count), read, write);
     detail::add_property(
         **vector.get_if<ObjectRef>(), "set",
         Value(Function(js::make_closure(std::tuple<Owner>{owner},
                                         [](auto& environment, Value self, Args arguments) -> Value {
-                                            for (std::size_t axis = 0; axis < count; ++axis)
-                                                Write{}(std::get<0>(environment), axis,
-                                                        argument(arguments, axis));
+                                            Set{}(std::get<0>(environment), arguments);
                                             return self;
                                         }))),
         false, nullptr);
     return vector;
+}
+
+/** A `live_vector` whose `set` writes one lane after the other. */
+template <std::size_t count, typename Owner, typename Read, typename Write>
+[[nodiscard]] Value live_vector(const Owner& owner, Read read, Write write) {
+    return live_vector<count>(owner, read, write, [](const Owner& at, Args arguments) {
+        for (std::size_t axis = 0; axis < count; ++axis)
+            Write{}(at, axis, argument(arguments, axis));
+    });
 }
 } // namespace detail
 
@@ -780,7 +811,95 @@ template <std::size_t count, typename Owner, typename Read, typename Write>
             const auto& [stored, handle, field] = owner;
             write_camera_vector_component(handle_at(stored->cameras, handle), field, axes[axis],
                                           to_number(value));
+        },
+        [](const auto& owner, Args arguments) {
+            const auto& [stored, handle, field] = owner;
+            const double x = to_number(argument(arguments, 0));
+            const double y = to_number(argument(arguments, 1));
+            const double z = to_number(argument(arguments, 2));
+            set_camera_vector(handle_at(stored->cameras, handle), field, {x, y, z});
         });
+}
+
+namespace detail {
+/** The object a program stored over a camera's `target`, its lanes read and written by name. */
+class ProgramCameraTarget final : public CameraTargetObject {
+public:
+    explicit ProgramCameraTarget(Value stored) : object(std::move(stored)) {}
+    [[nodiscard]] Vec3d read() const override {
+        return {to_number(get(object, "x", caches_[0])), to_number(get(object, "y", caches_[1])),
+                to_number(get(object, "z", caches_[2]))};
+    }
+    void write(double Vec3d::* component, double value) override {
+        const std::size_t axis = component == &Vec3d::x ? 0 : component == &Vec3d::y ? 1 : 2;
+        static constexpr std::array<std::string_view, 3> names{"x", "y", "z"};
+        ir::set(object, names[axis], Value(value), caches_[axis]);
+    }
+    void set(Vec3d value) override {
+        const std::array arguments{Value(value.x), Value(value.y), Value(value.z)};
+        static_cast<void>(call_method(object, "set", set_cache_, arguments));
+    }
+    const Value object;
+
+private:
+    mutable std::array<PropertyCache, 3> caches_;
+    MethodCache set_cache_;
+};
+
+/** The array a program shares with an engine record. */
+class ProgramArray final : public ProgramNumbers {
+public:
+    explicit ProgramArray(Value stored) : array(std::move(stored)) {}
+    [[nodiscard]] double read(std::size_t lane) const override { return tuple_number(array, lane); }
+    void write(std::size_t lane, double value) override {
+        set_element(array, static_cast<double>(lane), Value(value));
+    }
+    const Value array;
+};
+} // namespace detail
+
+/** The vector a clustered light keeps of `array`: the array itself. */
+[[nodiscard]] inline ClusteredVector clustered_vector(Value array) {
+    return ClusteredVector(std::make_shared<detail::ProgramArray>(std::move(array)));
+}
+
+/** A clustered light's vector read whole: the array the light keeps, the same one at each read. */
+[[nodiscard]] inline Value clustered_vector_value(ClusteredVector& vector) {
+    if (!vector.program())
+        vector =
+            clustered_vector(make_array({Value(vector[0]), Value(vector[1]), Value(vector[2])}));
+    return static_cast<const detail::ProgramArray&>(*vector.program()).array;
+}
+
+/** A clustered container's `pointLights`, or its `spotLights`: a list of its lights as they are now. */
+[[nodiscard]] inline Value
+clustered_lights_value(Engine& engine, ClusteredLightContainerHandle container, bool spot) {
+    const auto& record = handle_at(engine.clustered_light_containers, container);
+    const std::size_t count = (spot ? record.spot_lights : record.point_lights).size();
+    Array<Value> lights;
+    lights.reserve(count);
+    for (std::size_t index = 0; index < count; ++index)
+        lights.push_back(
+            box_engine(ClusteredLightHandle{static_cast<std::uint32_t>(index), container, spot}));
+    return Value(std::move(lights));
+}
+
+/** `camera.target = object`: the camera holds the program's object, and its matrix stays until a write marks it dirty. */
+inline void store_camera_target(Engine& engine, CameraHandle camera, Value object) {
+    handle_at(engine.cameras, camera).target_object =
+        std::make_shared<detail::ProgramCameraTarget>(std::move(object));
+}
+
+/** The object a program stored over `camera`'s target, which has one. */
+[[nodiscard]] inline const Value& stored_camera_target(const CameraRecord& camera) {
+    return static_cast<const detail::ProgramCameraTarget&>(*camera.target_object).object;
+}
+
+/** A camera's `target` read whole: the object stored over it, else the camera's own vector. */
+[[nodiscard]] inline Value camera_target_value(Engine& engine, CameraHandle camera) {
+    const CameraRecord& record = handle_at(engine.cameras, camera);
+    return record.target_object ? stored_camera_target(record)
+                                : camera_vector_value(engine, camera, &CameraRecord::target);
 }
 
 /**
@@ -913,6 +1032,43 @@ template <class Declared> [[nodiscard]] Value shader_typed_decl(const Declared& 
     return make_object(shape, {Value(declared.name), Value(declared.type)});
 }
 
+/**
+ * A `uniformDecls` entry of `material`: its `defaultValue` the one its
+ * program declares, else the one its creation, or its source's, was given.
+ */
+[[nodiscard]] inline Value shader_uniform_decl(const Engine& engine, MaterialHandle material,
+                                               const ShaderMaterialMeta::UniformDecl& declared) {
+    const ShaderUniformDefault* value = declared.default_value ? &*declared.default_value : nullptr;
+    const MaterialRecord& record = handle_at(engine.materials, material);
+    for (const ShaderUniformState* state = record.shader_uniforms.get(); !value && state;
+         state = state->source.get())
+        for (const auto& [name, given] : state->creation_defaults)
+            if (name == declared.name)
+                value = &given;
+    if (!value)
+        return shader_typed_decl(declared);
+    static const Shape& shape = Shape::literal({"name", "type", "defaultValue"});
+    const auto held = [&]() -> Value {
+        switch (value->form) {
+        case ShaderUniformDefault::Form::number:
+            return Value(value->lanes.at(0));
+        case ShaderUniformDefault::Form::float32: {
+            std::vector<float> lanes;
+            for (const double lane : value->lanes)
+                lanes.push_back(js::fround_f32(lane));
+            return typed_value(js::F32Array(std::move(lanes)));
+        }
+        case ShaderUniformDefault::Form::list:
+            break;
+        }
+        Array<Value> lanes;
+        for (const double lane : value->lanes)
+            lanes.push_back(Value(lane));
+        return Value(std::move(lanes));
+    };
+    return make_object(shape, {Value(declared.name), Value(declared.type), held()});
+}
+
 [[nodiscard]] inline Value shader_sampler_decl(const ShaderMaterialMeta::SamplerDecl& declared) {
     static const Shape& shape = Shape::literal({"name", "sampleType", "viewDimension"});
     return make_object(
@@ -965,11 +1121,13 @@ template <class Decls, class Decl, class Read>
 }
 } // namespace detail
 
-/** `material.uniformDecls`, each its name and type. */
+/** `material.uniformDecls`: each its name and type, and its default where it has one. */
 [[nodiscard]] inline Value shader_uniform_decls_value(const Engine& engine,
                                                       MaterialHandle material) {
     return detail::shader_list(engine, material, &ShaderMaterialMeta::uniform_decls,
-                               &detail::shader_typed_decl<ShaderMaterialMeta::UniformDecl>);
+                               [&](const ShaderMaterialMeta::UniformDecl& declared) {
+                                   return detail::shader_uniform_decl(engine, material, declared);
+                               });
 }
 [[nodiscard]] inline Value shader_storage_buffer_decls_value(const Engine& engine,
                                                              MaterialHandle material) {
@@ -996,6 +1154,55 @@ template <class Decls, class Decl, class Read>
     return meta ? Value(meta->fragment_source) : Value();
 }
 
+/** `createShaderMaterial` over a declared uniform's run-time `defaultValue`; a nullish one is none. */
+inline void initialize_shader_uniform(Engine& engine, MaterialHandle material,
+                                      std::string_view name, const Value& value) {
+    if (is_nullish(value))
+        return;
+    ShaderUniformDefault given;
+    if (const double* number = value.get_if<double>()) {
+        given.lanes.push_back(*number);
+    } else {
+        const auto* object = value.get_if<ObjectRef>();
+        const auto* typed = object ? detail::typed_numbers_of((*object)->internal) : nullptr;
+        given.form = typed && std::holds_alternative<js::F32Array>(*typed)
+                         ? ShaderUniformDefault::Form::float32
+                         : ShaderUniformDefault::Form::list;
+        for (const double lane : number_list(value))
+            given.lanes.push_back(lane);
+    }
+    bbl::initialize_shader_uniform(engine, material, name, std::move(given));
+}
+
+/** The callbacks of a fog's WGSL source, each read of the program's object as the fog calls it. */
+[[nodiscard]] inline FogSourceCallbacks fog_source_callbacks(const Value& source) {
+    if (is_nullish(source))
+        return {};
+    const auto run = [source](std::string_view name, Array<Value> arguments) {
+        const Value member = get(source, name);
+        return is_nullish(member) ? Value() : call(member, source, std::move(arguments));
+    };
+    return {
+        .write_uniforms =
+            [run](float* out, std::size_t count) {
+                // The array the fog passes holds NaN where the program writes nothing.
+                const js::TypedArray<float> values(count, std::numeric_limits<float>::quiet_NaN());
+                static_cast<void>(run("writeUniforms", {typed_value(values)}));
+                std::copy_n(values.data(), count, out);
+            },
+        .validate = [run] { static_cast<void>(run("validate", {})); },
+        .is_empty = [run] { return truthy(run("isEmpty", {})); },
+    };
+}
+
+/** The `radianceScale` of a fog's selected light or clustered lights, read at each frame. */
+[[nodiscard]] inline std::function<double()> fog_radiance_scale(const Value& options) {
+    return [options] {
+        const Value scale = is_nullish(options) ? Value() : get(options, "radianceScale");
+        return is_nullish(scale) ? 1.0 : to_number(scale);
+    };
+}
+
 /** `material._uniformValues`: each declared uniform's slot, whose `value` is the material's own array. */
 [[nodiscard]] inline Value shader_uniform_slots_value(Engine& engine, MaterialHandle material) {
     const ShaderMaterialMeta* meta = detail::shader_declarations(engine, material);
@@ -1005,7 +1212,7 @@ template <class Decls, class Decl, class Read>
     static const Shape& shape = Shape::literal({"decl", "value"});
     for (const auto& declared : meta->uniform_decls)
         map_set(slots, Value(declared.name),
-                make_object(shape, {detail::shader_typed_decl(declared),
+                make_object(shape, {detail::shader_uniform_decl(engine, material, declared),
                                     typed_value(shader_slot_uniform_value(
                                         engine, material, declared.name, declared.type,
                                         detail::shader_uniform_lanes(declared.type)))}));
@@ -1109,11 +1316,14 @@ private:
  * the program holds as values (scene nodes, loaded lights, thin-instance
  * pools), where the program creates its engine; a node's children and lanes
  * are answered where the program generates the node helpers
- * (`BBLITE_SCENE_NODE_TRANSFORMS`). The returned scope ends them with the engine's own.
+ * (`BBLITE_SCENE_NODE_TRANSFORMS`). An element's URLs resolve against `document_url`. The
+ * returned scope ends them with the engine's own.
  */
 [[nodiscard]] inline EngineObjectReadsScope
-install_engine_object_reads(Engine& engine, StoredEngine* reset_slot = nullptr) {
+install_engine_object_reads(Engine& engine, std::string (*document_url)() = nullptr,
+                            StoredEngine* reset_slot = nullptr) {
     auto& reads = engine_object_reads();
+    reads.document_url = document_url;
     reads.get = &detail::scene_node_get;
     reads.has = &detail::scene_node_has;
     reads.keys = &detail::scene_node_keys;
@@ -1493,15 +1703,24 @@ template <std::size_t Fold> void check_folded_reads() {
             "fov the program was generated with; this run reads others.");
 }
 
+/** The last `count` elements of `list` moved after its first `before`. */
+template <typename Element>
+void place_last(std::vector<Element>& list, std::size_t count, std::size_t before) {
+    std::rotate(list.begin() + static_cast<std::ptrdiff_t>(before),
+                list.end() - static_cast<std::ptrdiff_t>(count), list.end());
+}
+
 /**
  * The textures a material plugin binds, added to `material` after its list's
  * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called
  * once, as the pin calls it to build the bind group, each binding's texture
- * filling the sampler pair declared at its position.
+ * filling the sampler pair declared at its position. They follow the
+ * material's, or the first `before` of them.
  */
 inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle material,
                                                const Value& plugin,
-                                               std::initializer_list<PluginSamplerNames> samplers) {
+                                               std::initializer_list<PluginSamplerNames> samplers,
+                                               std::optional<std::size_t> before = {}) {
     const Value out = make_array({});
     MethodCache method;
     static_cast<void>(call_method(plugin, "bindTextures", method, Args{out}));
@@ -1517,6 +1736,8 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
             unbox_engine<StoredTexture>(get(element(out, index++), "texture", cache), "a texture"),
             names.texture, names.sampler);
     }
+    if (before)
+        place_last(handle_at(engine.materials, material).plugin_textures, samplers.size(), *before);
 }
 
 /**
@@ -1548,10 +1769,13 @@ struct PluginUniformWriter {
 };
 
 /** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */
-inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin) {
+inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin,
+                                       std::optional<std::size_t> before = {}) {
     add_material_plugin_uniform_writer(
         engine, material,
         MaterialRecord::PluginUniformWriter(PluginUniformWriter{std::move(plugin)}));
+    if (before)
+        place_last(*handle_at(engine.materials, material).plugin_uniform_writers, 1, *before);
 }
 
 /** The canvas proxy objects' pointer drag dispatchers, owned per engine and keyed weakly by proxy. */

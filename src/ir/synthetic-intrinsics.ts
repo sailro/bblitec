@@ -26,6 +26,9 @@ export const DISPATCH_CUSTOM_EVENTS: ReadonlyMap<
 /** The element property that is whether its `innerHTML` is the empty string (`spellEmptyMarkupTests`). */
 export const MARKUP_EMPTY = "innerHTML is empty";
 
+/** The `arguments` object of a call, of the values it passed. */
+export const ARGUMENTS_OBJECT = "arguments";
+
 /** The library operation a form's controls collection answers by name. */
 export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
 

@@ -121,6 +121,10 @@ private:
 [[nodiscard]] inline std::filesystem::path utf8_file_path(std::string_view value) {
     return std::filesystem::path{std::u8string(value.begin(), value.end())};
 }
+[[nodiscard]] inline std::string utf8_path_text(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
+}
 
 enum class FileLinks { reject, follow };
 struct FileReadError {

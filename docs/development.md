@@ -238,6 +238,13 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
       --out generated/cottagecore --width 1280 --height 720
   ```
 
+  Compare its C++ with a generation of the same sources by `main`, and explain each construct that grows. A copy, a test
+  or a lambda added at hundreds of sites costs frames that no image shows:
+
+  ```powershell
+  node dist/src/scene-command.js emission generated/cottagecore --previous <main's generated/cottagecore>
+  ```
+
 - Simplify covers the full diff. Write the record (`npm run simplify:record`, content-hashed in `artifacts/reviews/`)
   after applying findings; source changes invalidate it.
 - `npm run status:verify` checks published values, registry names and canvas-only pairs against saved reports.
@@ -261,7 +268,8 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
   `dev-asan-ubsan-posix`, and `dev-tsan-posix` (memory diagnosis: [debugging](debugging.md#memory)).
 - Build dirs: `native/build-<id>-release`, suffixed `-sdl_gpu`/`-dawn` for one backend. `parity`/`check` measure every
   compiled backend unless `--backend` (or an ambient `BBLITE_GPU_BACKEND`) selects one. Single-backend measurements
-  default to the first compiled backend (SDL_GPU in a dual build).
+  default to the first compiled backend (SDL_GPU in a dual build). One backend is measured in its own build when that
+  is current with the generated tree, else in the dual build; both are measured in the dual build.
 - Generation writes `generated/<id>/features.cmake`; `native/dependency-features.cmake` maps features to vcpkg features
   and units. vcpkg SDL is used unless a trimmed SDL (`BBLITE_SDL_DIR`) replaces it.
 - Macros: each feature macro has its own `bblite/features/<name>.hpp` (`src/feature-macros.ts`), included wherever

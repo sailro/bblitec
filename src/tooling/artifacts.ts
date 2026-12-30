@@ -65,6 +65,14 @@ export const ARTIFACT_ROOTS = [
         name: "native-fixture-cache",
         owner: "npm test fixture builds (test/native-fixture-cache.ts)",
     },
+    {
+        name: "native-fixture-macros",
+        owner: "npm test feature macro headers (test/native-fixture.ts)",
+    },
+    {
+        name: "native-fixture-pch",
+        owner: "npm test precompiled preambles (test/native-fixture.ts)",
+    },
     { name: "parity", owner: "scene -- parity" },
     { name: "parity-attribution", owner: "scene -- parity --attribute" },
     { name: "parity-canvas", owner: "canvas-only parity lane" },

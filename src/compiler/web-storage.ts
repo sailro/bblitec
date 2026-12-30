@@ -16,3 +16,10 @@ export const WEB_STORAGE_AREAS = {
         feature: "storage:session",
     },
 } as const;
+
+/** A Web Storage area held as a value (`storage_value`): one object a realm. */
+export function webStorageAreaCpp(
+    area: keyof typeof WEB_STORAGE_AREAS,
+): string {
+    return `bbl::ir::storage_value(${WEB_STORAGE_AREAS[area].cpp})`;
+}

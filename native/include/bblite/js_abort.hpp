@@ -124,8 +124,11 @@ public:
             algorithm(settled);
         }
         // A listener removed by an earlier one, or by an abort algorithm above, does not run.
-        current.listeners.dispatch_with([](Listener& listener) { invoke(listener); });
+        current.listeners.dispatch_while([&current] { return !listeners_stopped(current.event); },
+                                         [](Listener& listener) { invoke(listener); });
     }
+    /** What the listeners' event methods do to the `abort` event, the one a signal fires. */
+    [[nodiscard]] const TargetEventFlags& abort_event() const { return state().event; }
 
     [[nodiscard]] const void* get() const noexcept { return state_.get(); }
     explicit operator bool() const noexcept { return static_cast<bool>(state_); }
@@ -145,6 +148,7 @@ private:
         bool aborted = false;
         std::optional<Error> reason;
         PlatformEventListeners<void(), ListenerKey> listeners;
+        TargetEventFlags event;
         std::vector<std::pair<AlgorithmId, Algorithm>> algorithms;
         AlgorithmId next_algorithm = 1;
         void gc_trace(const TraceVisitor& visitor) const {

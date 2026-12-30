@@ -20,6 +20,8 @@
 
 namespace bbl::pal {
 #ifdef FIXTURE_APPLICATION_ERRORS
+/** An error none prevents asks whether the run captures. */
+std::string environment_variable(const char*) { return {}; }
 inline ApplicationErrors* fixture_application_errors = nullptr;
 bool window_on_application_error(bool rejection, std::uint64_t identity,
                                  ApplicationErrors::Callback callback, bool once,

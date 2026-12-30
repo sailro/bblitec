@@ -23,8 +23,6 @@ test("generated DOM property dispatch follows canonical UI_REFLECTED_ATTRIBUTES"
         "className",
         "title",
         "placeholder",
-        "src",
-        "href",
         "alt",
         "name",
     ]) {
@@ -41,6 +39,20 @@ test("generated DOM property dispatch follows canonical UI_REFLECTED_ATTRIBUTES"
             `expected reflected attribute "${attr}" for "${property}"`,
         );
     }
+});
+
+test("an element held as a value resolves its URLs as its typed reads do, on the tags that have them", () => {
+    const rendered = renderEnginePropertyDispatch();
+    for (const [name, tag] of [
+        ["href", "a"],
+        ["src", "img"],
+    ])
+        assert.match(
+            rendered,
+            new RegExp(
+                `if \\(key == "${name}"\\)\\s+return element_has_tag\\(ui_engine, ui,\\s+\\{"${tag}"[^}]*\\}\\)\\s+\\? Value\\(element_url\\(ui_engine, ui, "${name}"\\)\\)\\s+: Value\\(\\);`,
+            ),
+        );
 });
 
 test("an element held as a value reads its layout extents as its typed reads do", () => {

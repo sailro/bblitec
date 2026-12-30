@@ -6,9 +6,9 @@ namespace bbl::pal {
 
 // Scene overlays, unlike Window pages, leave the scene canvas exposed by default.
 inline constexpr std::string_view ui_overlay_pointer_css =
-    "html{pointer-events:none;}summary,input[type=number],input[type=checkbox],input[type=color],"
-    ":where(input[type=range]),select,select selectbox,select option,scrollbarvertical,"
-    "scrollbarhorizontal{pointer-events:auto;}\n";
+    "html{pointer-events:none;}summary,input[type=number],input[type=checkbox],input[type=radio],"
+    "input[type=color],:where(input,textarea),select,select selectbox,select option,"
+    "scrollbarvertical,scrollbarhorizontal{pointer-events:auto;}\n";
 
 // Browser defaults stay below author rules for both constructed elements and
 // unbound innerHTML descendants. Keep one sheet for the PAL and layout fixtures.
@@ -65,6 +65,9 @@ inline constexpr std::string_view ui_user_agent_css =
     "a:where([href]):where(:bbl-dark-scheme){color:#9e9eff;}\n"
     // Controls reset inherited text shadows unless the author opts back in.
     "button,input,select,textarea{font-effect:none;}\n"
+    "textarea{resize:both;}\n"
+    "textarea bbl-resize-grip{display:block;pointer-events:none;"
+    "decorator:bbl-native-resize-grip();}\n"
     // Chromium's native text selection is independent of the authored foreground.
     "input > selection,textarea > selection{color:#fff;background-color:#3367d1;}\n"
     // Chromium's form-control font (docs/ui.md): the generic sans face two
@@ -104,6 +107,8 @@ inline constexpr std::string_view ui_user_agent_css =
     "input[type=checkbox]:checked:where(:bbl-accent){background-color:var(--bbl-accent);"
     "border-color:var(--bbl-accent);}\n"
     "input:where([type=checkbox]:disabled){opacity:0.45;}\n"
+    "input[type=radio]{display:inline-block;width:13px;height:13px;margin:3px 3px 0 5px;"
+    "padding:0;box-sizing:border-box;tab-index:auto;decorator:bbl-native-radio();}\n"
     "input[type=color]{display:inline-block;width:50px;height:27px;box-sizing:border-box;"
     "padding:1px 2px;border-width:1px;border-style:solid;border-color:#767676;border-radius:2px;background-color:#efefef;"
     "tab-index:auto;cursor:pointer;}\n"

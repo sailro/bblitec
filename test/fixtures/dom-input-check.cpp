@@ -267,11 +267,11 @@ void drive_page() {
             assert(engine.document_hidden == (type != SDL_EVENT_WINDOW_RESTORED));
         }
         assert(ui_element(engine, log).text == order + "VV");
-        runtime.resizing = log;
+        runtime.grip_drag.emplace();
         pal::end_withheld_ui_press(engine, down);
-        assert(runtime.resizing.value == log.value);
+        assert(runtime.grip_drag);
         pal::end_withheld_ui_press(engine, up);
-        assert(runtime.resizing.value == invalid_handle);
+        assert(!runtime.grip_drag);
     }
     {
         Engine engine;

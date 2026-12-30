@@ -428,6 +428,9 @@ export async function composeVolumetricFogProgram(
         fogOptions.densitySource = {
             shader: spec.densityShader,
             uniformFloatCount: spec.densityUniformFloatCount,
+            ...(spec.densitySampleExpression === null
+                ? {}
+                : { sampleExpression: spec.densitySampleExpression }),
             ...(spec.densityUniformFloatCount > 0
                 ? {
                       writeUniforms: (data: Float32Array) => {

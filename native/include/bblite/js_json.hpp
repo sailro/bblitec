@@ -1381,8 +1381,10 @@ template <typename T>
         return JsonValue::from_number(static_cast<double>(blob.size()));
     if (key == "type")
         return JsonValue::from_string(blob.type());
-    if (key == "name" && blob.name())
-        return JsonValue::from_string(*blob.name());
+    if (key == "name" && blob.file())
+        return JsonValue::from_string(blob.file()->name);
+    if (key == "lastModified" && blob.file())
+        return JsonValue::from_number(blob.file()->last_modified);
     return {};
 }
 [[nodiscard]] inline bbl::js::Array<std::string> json_value_keys(const Blob&) { return {}; }

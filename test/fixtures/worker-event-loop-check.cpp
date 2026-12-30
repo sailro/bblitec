@@ -146,7 +146,8 @@ void fixed_animation_clock() {
     std::vector<std::string> order;
     EventLoop::TimerId interval = 0;
     loop.post([&] {
-        loop.set_timeout([&] { order.push_back("real"); }, 0);
+        // Still pending when the clock is selected, it comes due at the epoch.
+        loop.set_timeout([&] { order.push_back("pending"); }, 0);
         loop.use_fixed_animation_time(10);
         loop.set_timeout([&] { order.push_back("timeout"); }, 25);
         interval = loop.set_timeout(
@@ -170,10 +171,62 @@ void fixed_animation_clock() {
         while (loop.poll()) {
         }
     }
-    require(order == std::vector<std::string>{"real", "frame", "interval:10", "interval:20",
+    require(order == std::vector<std::string>{"frame", "pending", "interval:10", "interval:20",
                                               "timeout", "interval:30", "late"},
             "Fixed frame timers must drain once per frame, after RAF, without wall-clock catch-up");
     require(loop.now() == 40, "Fixed clock followed display frequency");
+    loop.close();
+}
+
+void idle_callbacks_between_frames() {
+    // Each busy frame outlasts the display's interval, its next tick queued before it ends.
+    bbl::pal::AnimationFrameSource display;
+    EventLoop loop;
+    display.subscribe(loop.inbox());
+    const auto drain = [&] {
+        while (loop.poll()) {
+        }
+    };
+    bool busy = true;
+    int frames = 0;
+    std::optional<int> due_frame, timed_out_frame, idle_frame;
+    const auto start = EventLoop::Clock::now();
+    std::function<void(double)> frame = [&](double) {
+        ++frames;
+        if (!due_frame && EventLoop::Clock::now() - start >= 60ms)
+            due_frame = frames;
+        loop.request_animation_frame(frame);
+        if (busy) {
+            std::this_thread::sleep_for(20ms);
+            busy = frames < 10;
+            if (busy)
+                display.tick(EventLoop::Clock::now());
+        }
+    };
+    loop.post([&] {
+        loop.request_animation_frame(frame);
+        loop.request_idle_callback(
+            [&](const bbl::pal::IdleDeadline& deadline) {
+                require(deadline.did_timeout && deadline.time_remaining() == 0,
+                        "A timed-out idle callback has no time left");
+                require(EventLoop::Clock::now() - start >= 60ms, "An idle timeout came early");
+                timed_out_frame = frames;
+            },
+            60);
+        loop.request_idle_callback(
+            [&](const bbl::pal::IdleDeadline& deadline) {
+                require(!deadline.did_timeout, "An idle callback runs in the time a frame leaves");
+                require(!busy, "An idle callback ran between frames that leave no time");
+                idle_frame = frames;
+            },
+            0);
+        display.tick(EventLoop::Clock::now());
+    });
+    drain();
+    require(frames == 10, "The busy frames did not follow each other");
+    require(timed_out_frame && due_frame && *timed_out_frame <= *due_frame,
+            "An idle timeout waited past the frame that was running at its deadline");
+    require(idle_frame == 10, "An idle callback waited past the first frame that leaves time");
     loop.close();
 }
 
@@ -204,6 +257,9 @@ void held_fixed_animation_clock() {
         loop.await_engine_clock();
         require(loop.awaiting_engine_clock() && !loop.fixed_animation_time(),
                 "Setup must hold only the performance epoch");
+        // Set on wall time during setup, and still pending when the engine starts.
+        loop.set_timeout([&] { order.push_back(stamp("early", loop.now())); }, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         loop.use_fixed_animation_time(10, /*held=*/true);
         loop.set_timeout([&] { order.push_back(stamp("timeout", loop.now())); }, 10);
         loop.on_rendering_update([&] {
@@ -220,8 +276,8 @@ void held_fixed_animation_clock() {
         }
     }
     require(order == std::vector<std::string>{"setup:0", "render:0", "setup:0", "render:0",
-                                              "frame:0", "render:0", "frame:10", "timeout:10",
-                                              "render:10", "frame:20", "render:20"},
+                                              "frame:0", "render:0", "frame:10", "early:10",
+                                              "timeout:10", "render:10", "frame:20", "render:20"},
             "A held fixed clock must start with the first rendered frame and render each frame");
     loop.close();
 }
@@ -827,6 +883,7 @@ int main(int argc, char** argv) {
         ordering_and_cancellation();
         display_animation_frames();
         fixed_animation_clock();
+        idle_callbacks_between_frames();
         held_fixed_animation_clock();
         animation_receipt_next_batch();
         animation_receipt_cancellation();

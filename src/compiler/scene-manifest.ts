@@ -260,6 +260,8 @@ export class SceneManifestRecorder {
             this.sceneMaterials.pbrMaterialStates.length > 0
                 ? this.sceneMaterials.closePbrPluginSignatures()
                 : undefined;
+        const registeredScenes =
+            this.context.admissions.temporalRegisteredScenes;
         return {
             ...(this.reachedComputePrograms.length
                 ? { computePrograms: this.reachedComputePrograms }
@@ -360,19 +362,21 @@ export class SceneManifestRecorder {
                 : {}),
             sceneMeshes: this.sceneMeshes,
             sceneLightKinds: this.sceneLights.map(({ kind }) => kind),
-            ...(this.context.admissions.temporalRegisteredScenes.length > 1
+            ...(registeredScenes.length > 1
                 ? {
-                      registeredSceneLightKinds:
-                          this.context.admissions.temporalRegisteredScenes.map(
-                              (topology) =>
-                                  topology?.lights.map(({ kind }) => kind) ??
-                                  null,
-                          ),
+                      registeredSceneLightKinds: registeredScenes.map(
+                          (topology) =>
+                              topology?.lights.map(({ kind }) => kind) ?? null,
+                      ),
                   }
                 : {}),
             dynamicSceneLights: this.dynamicSceneLights,
             mutableToneMappingEnabled: this.mutableToneMappingEnabled,
-            ...(this.optionalEnvironment ? { optionalEnvironment: true } : {}),
+            ...(this.optionalEnvironment ||
+            (registeredScenes.length > 1 &&
+                registeredScenes.some((scene) => !scene?.loadsEnvironment))
+                ? { optionalEnvironment: true }
+                : {}),
             ...(this.volumetricFogPrograms.length > 0
                 ? { volumetricFogPrograms: this.volumetricFogPrograms }
                 : {}),
@@ -1521,6 +1525,12 @@ export class SceneManifestRecorder {
      *  IBL scene arms. */
     public recordOptionalEnvironment(): void {
         this.optionalEnvironment = true;
+    }
+
+    /** `scene` loads an environment, so its draws take the IBL arms. */
+    public recordSceneEnvironment(scene: ObjectFacts | undefined): void {
+        if (scene?.sceneTopologyState)
+            writable(scene.sceneTopologyState).loadsEnvironment = true;
     }
 
     public recordVolumetricFogProgram(

@@ -196,7 +196,7 @@ function ownerMethod(
                 )
             )
                 return [
-                    `${indent}assert_storage_buffer_handle(owner, StorageBufferHandle{slot, {}, record.generation});`,
+                    `${indent}assert_storage_buffer_handle(owner, StorageBufferHandle{slot, {}, record.generation, record.byte_length});`,
                 ];
             if (ts.isCallExpression(expression)) {
                 const callee = context.matchingExpressionShape(
@@ -680,7 +680,7 @@ static double storage_buffer_registry_size(const Engine& engine) {
 static std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const Engine& engine) {
     std::vector<StorageBufferHandle> result;
     for (std::uint32_t slot=0;slot<engine.storage_buffers.size();++slot)
-        if (const auto& record = engine.storage_buffers[slot]; record.registered) result.push_back(StorageBufferHandle{slot, {}, record.generation});
+        if (const auto& record = engine.storage_buffers[slot]; record.registered) result.push_back(StorageBufferHandle{slot, {}, record.generation, record.byte_length});
     return result;
 }
 ${lowerStorageHandleCheck(context)}

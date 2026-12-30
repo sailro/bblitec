@@ -2878,6 +2878,64 @@ try {
     );
 });
 
+test("tells a DOMException from an Error, as Node does", (t) => {
+    const source = `
+function kind(run: () => unknown): void {
+    try {
+        run();
+    } catch (error) {
+        console.log(
+            (error as Error).name,
+            error instanceof Error,
+            error instanceof DOMException,
+            error instanceof TypeError,
+        );
+    }
+}
+kind(() => {
+    throw new DOMException("gone", "TypeError");
+});
+kind(() => {
+    throw new TypeError("wrong");
+});
+kind(() => {
+    throw new Error("plain");
+});
+kind(() => JSON.parse("{"));
+kind(() => atob("*"));
+kind(() => structuredClone(() => 1));
+const abort = new AbortController();
+abort.abort();
+kind(() => abort.signal.throwIfAborted());
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "dom-exception.ts",
+    });
+    // Node's own output: a vm context (`expectNodeOutput`) has no DOMException.
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/dom-exception", cpp, {
+                expectedOutput: [
+                    "TypeError true true false",
+                    "TypeError true false true",
+                    "Error true false false",
+                    "SyntaxError true false false",
+                    "InvalidCharacterError true true false",
+                    "DataCloneError true true false",
+                    "AbortError true true false",
+                    "",
+                ].join("\n"),
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
 test("reads and writes a URL's components and query, and a FormData's entries by name", (t) => {
     const source = `
 const url = new URL("https://example.com/a/b?x=1#h");
@@ -6030,6 +6088,33 @@ console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps
     return expectNodeOutput(t, "closure-capture-alias", cpp, source);
 });
 
+test("calls a private field, getter or method behind an optional link, as Node does", (t) => {
+    const source = `class Machine {
+    #step: ((by: number) => number) | undefined;
+    #count = 0;
+    get #current(): (() => number) | undefined { return this.#count > 2 ? () => this.#count : undefined; }
+    #log(text: string): string { return text + this.#count; }
+    start(): void { this.#step = (by) => (this.#count += by); }
+    stop(): void { this.#step = undefined; }
+    run(other: Machine | undefined, seen: string[]): string {
+        const argument = (): number => { seen.push("evaluated"); return 2; };
+        return [this.#step?.(argument()), this.#current?.(), other?.#step?.(argument()), other?.#log("o"), this.#log?.("t")].join();
+    }
+}
+const machine = new Machine(), other = new Machine(), seen: string[] = [];
+console.log(machine.run(undefined, seen), seen.length);
+machine.start();
+other.start();
+console.log(machine.run(other, seen), seen.length);
+console.log(machine.run(other, seen), seen.length);
+other.stop();
+console.log(machine.run(other, seen), seen.length);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "private-optional-calls.ts",
+    });
+    return expectNodeOutput(t, "private-optional-calls", cpp, source);
+});
+
 test("passes a closure's captures by reference, a closure its body replaces copied once, as Node does", (t) => {
     const source = `interface Item { x: number; name: string }
 let version = 0;
@@ -6959,6 +7044,29 @@ async function main(): Promise<void> {
 void main();`;
     const { cpp } = compileIrSource(source, { fileName: "async-close.ts" });
     return expectNodeOutput(t, "async-close", cpp, source, { settled: true });
+});
+
+// Node 22 predates both rules; Chrome 159 follows the specification.
+test("an async iteration over a synchronous iterator closes it when its element rejects or it lacks a `throw`, as Chrome does", (t) => {
+    const source = `const lines: string[] = [];
+const log = (text: string): void => { lines.push(text); };
+function ticks(count: number): void { let p = Promise.resolve(); for (let i = 1; i <= count; i++) p = p.then(() => log(String(i))); }
+async function flush(): Promise<void> { await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); }); console.log(lines.join(" ")); lines.length = 0; }
+function* rejecting(): Generator<unknown> { try { yield 1; yield Promise.reject(new Error("element")); } finally { log("closed"); } }
+async function* overArray(): AsyncGenerator<unknown> { try { yield* [1, 2]; } catch (e) { log((e as Error).name); } }
+async function main(): Promise<void> {
+    ticks(6);
+    try { for await (const v of rejecting()) log("got " + String(v)); } catch (e) { log("threw " + (e as Error).message); }
+    await flush();
+    const it = overArray(); await it.next(); await it.throw(new Error("passed on")); await flush();
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-rejects.ts" });
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/sync-rejects", cpp, {
+        expectedOutput: "1 2 got 1 3 closed 4 threw element 5 6\nTypeError\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
 });
 
 test("closes the generator a loop leaves, also a `for await` over a synchronous one, as Node does", (t) => {

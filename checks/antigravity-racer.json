@@ -2,6 +2,7 @@
   "scene": "antigravity-racer",
   "notes": "Split-screen presents distinct canvas views. Full mode and Attract/Escape lifecycles must keep rendering and support editor selection, dragging, nudging and reset on both backends.",
   "capture": false,
+  "timeoutMs": 180000,
   "phases": [
     { "id": "split", "frame": 600, "tape": ["-*240", "UiKey@Down", "-*10", "UiKey@Return"] },
     { "id": "split-reentered", "frame": 900, "tape": ["-*240", "UiKey@Down", "-*10", "UiKey@Return", "-*180", "UiKey@Escape", "-*10", "UiKey@Down", "-*10", "UiKey@Down", "-*10", "UiKey@Return", "-*180", "UiKey@Down", "-*10", "UiKey@Return"] },

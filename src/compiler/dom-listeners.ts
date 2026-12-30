@@ -75,9 +75,12 @@ const pageLifecycleNames = new Set(["beforeunload", "pagehide"]);
  * input:dom, and whether its listeners need a Document or Window target.
  */
 const DOM_LISTENER_FAMILIES = {
+    // StorageEvent adds its key, values and storageArea, the realm's
+    // `localStorage`: another document shares no session's area.
     storage: {
         names: new Set(["storage"]),
         event: { cppType: "const bbl::PlatformStorageEvent&", baseView: true },
+        feature: "storage:local",
     },
     keyboard: {
         names: new Set(["keydown", "keyup"]),

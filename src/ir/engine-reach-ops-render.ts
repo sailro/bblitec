@@ -181,12 +181,11 @@ import {
     renderTextureValueCpp,
     requiredLimitsCpp,
     RUNTIME_REBUILD_MATERIAL,
+    runtimeColor3dLanes,
     runtimeColor3Lanes,
-    runtimeUniformValueCpp,
     sceneContextCreationCpp,
     shaderMaterialCreationCpp,
-    shaderUniformByNameCpp,
-    shaderUniformNameCpp,
+    shaderUniformDefaultCpp,
     SHADOW_ONLY,
     type SpelledField,
     spelledNumber,
@@ -247,7 +246,6 @@ import {
     spelledTaskDescriptor,
     ssaoGeometryInput,
     storedTexture,
-    taskTexture,
     texture2DSettings,
     texturedSkybox,
     textureSlotWrite,
@@ -278,6 +276,8 @@ import {
     sceneValue,
     spelledOperand,
     type StorageDataKind,
+    recordField,
+    type FogDensityChoice,
     type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
@@ -342,6 +342,13 @@ function fogOptionField(
     return undefined;
 }
 
+const NO_FOG_DENSITY: FogDensityChoice = {
+    shader: null,
+    uniformFloatCount: 0,
+    sampleExpression: null,
+    called: false,
+};
+
 /**
  * Collect all static densitySource arms (plus whether the field may be absent)
  * from `enableVolumetricFog` options, supporting plain fields, conditionals,
@@ -350,17 +357,14 @@ function fogOptionField(
 function collectFogDensityChoices(
     state: ReachState,
     opts: IrExpression,
-): readonly {
-    readonly shader: string | null;
-    readonly uniformFloatCount: number;
-}[] {
-    const out: { shader: string | null; uniformFloatCount: number }[] = [];
+): readonly FogDensityChoice[] {
+    const out: FogDensityChoice[] = [];
     const seen = new Set<string>();
-    const addSpec = (shader: string | null, uniformFloatCount: number) => {
-        const k = `${uniformFloatCount}:${shader ?? ""}`;
+    const addSpec = (choice: FogDensityChoice) => {
+        const k = JSON.stringify(choice);
         if (seen.has(k)) return;
         seen.add(k);
-        out.push({ shader, uniformFloatCount });
+        out.push(choice);
     };
     const collectExpr = (expr: IrExpression): void => {
         const u = unview(expr);
@@ -373,15 +377,22 @@ function collectFogDensityChoices(
             u.kind === "constant" &&
             (u.value === undefined || u.value === null)
         ) {
-            addSpec(null, 0);
+            addSpec(NO_FOG_DENSITY);
             return;
         }
-        const resolved = fogShaderSource(
-            state,
-            u,
-            "enableVolumetricFog densitySource",
-        );
-        addSpec(resolved.shader, resolved.uniformFloatCount);
+        const label = "enableVolumetricFog densitySource";
+        addSpec({
+            ...fogShaderSource(state, u, label),
+            sampleExpression:
+                fogField(
+                    state,
+                    u,
+                    "sampleExpression",
+                    isString,
+                    `${label}.sampleExpression`,
+                    "WGSL string",
+                ) ?? null,
+        });
     };
     const direct = fogOptionField(opts, "densitySource");
     if (direct) {
@@ -403,7 +414,7 @@ function collectFogDensityChoices(
                 foundInSpread = true;
                 collectExpr(field);
             } else {
-                addSpec(null, 0);
+                addSpec(NO_FOG_DENSITY);
             }
         };
         for (const m of u.members) {
@@ -413,7 +424,7 @@ function collectFogDensityChoices(
         }
         if (foundInSpread) return out;
     }
-    return [{ shader: null, uniformFloatCount: 0 }];
+    return [NO_FOG_DENSITY];
 }
 
 /** A frame-graph task's `name` option as a `std::string`, or the pin's default. */
@@ -524,14 +535,25 @@ const isStringList = (
 ): value is readonly string[] & GenerationValue =>
     isGenerationList(value) && value.every(isString);
 
-/** The WGSL and the uniform float count of a fog shader source (`densitySource`, a colour or emission field). */
+/** What generation reads of a fog shader source (`densitySource`, a colour or emission field). */
+interface FogShaderSource {
+    readonly shader: string;
+    readonly uniformFloatCount: number;
+    /** The run calls the source (`fogSourceCallbacksCpp`). */
+    readonly called: boolean;
+}
+
 function fogShaderSource(
     state: ReachState,
     source: IrExpression,
     label: string,
-): { readonly shader: string; readonly uniformFloatCount: number } {
+): FogShaderSource {
     const shader = `${label}.shader`;
+    const type = state.checker.getNonNullableType(source.type);
     return {
+        called: ["writeUniforms", "validate", "isEmpty"].some(
+            (name) => type.getProperty(name) !== undefined,
+        ),
         shader:
             fogField(
                 state,
@@ -557,27 +579,24 @@ function fogShaderSource(
     };
 }
 
-/** Reads `writeUniforms` of the density source `ds_val` into the options `o`. */
-const DENSITY_WRITER_CPP =
-    `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
-    `if (wu_fn.is<bbl::ir::Function>()) { ` +
-    `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
-    `bbl::js::TypedArray<float> arr(count); ` +
-    `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
-    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
-    `}; } `;
+/** The clustered lights' `radianceScale`, which the fog reads of their options each frame. */
+function clusteredRadianceScaleCpp(options: SpelledField | undefined): string {
+    const boxed = options?.boxed?.();
+    if (boxed) return `bbl::ir::fog_radiance_scale(${boxed})`;
+    const scale = options?.field?.("radianceScale")?.number?.();
+    return scale === undefined ? "{}" : `[scale = ${scale}] { return scale; }`;
+}
 
-function densityWriteUniformsCpp(
-    dsField: SpelledField | undefined,
-    uniformFloatCount: number,
+/** The native callbacks of a fog shader source the run calls (`FogSourceCallbacks`). */
+function fogSourceCallbacksCpp(
+    source: SpelledField | undefined,
+    called: boolean,
 ): string {
-    if (!dsField || uniformFloatCount <= 0) return "";
-    const boxed =
-        dsField.boxed?.() ??
-        dsField.fail(
-            "densitySource with writeUniforms must be held as a value.",
-        );
-    return `{ const bbl::ir::Value ds_val = ${boxed}; ${DENSITY_WRITER_CPP}} `;
+    if (!source || !called) return "bbl::FogSourceCallbacks{}";
+    return `bbl::ir::fog_source_callbacks(${
+        source.boxed?.() ??
+        source.fail("a fog source with callbacks must be held as a value.")
+    })`;
 }
 
 function sceneMaterialPreparedKey(
@@ -757,73 +776,48 @@ function lineOptionValues(
     };
 }
 
+/** Rows of per-point lanes: the ones generation knows, or the run's own. */
+type LineRows = number[][][] | typeof UNKNOWN_AT_GENERATION;
+
 /**
  * A line call's geometry: its rows of `{ x, y, z }` points (`missing`
- * where it names none) and of `{ r, g, b, a }` colours, one per point, as
- * the pin checks.
+ * where it names none) and of `{ r, g, b, a }` colours. Where generation
+ * knows both, they are one per point, as the pin checks; the generated
+ * flatten checks the run's.
  */
 function lineGeometry(
     options: IrExpression,
     value: ReturnType<typeof lineOptionValues>,
     missing: string,
     points = false,
-): {
-    /** Its rows generation knows; undefined for rows only the run knows. */
-    readonly lines: number[][][] | undefined;
-    readonly colors?: number[][][];
-} {
-    const key = points ? "points" : "lines";
-    // Rows only the run knows, without colours (whose counts generation
-    // would need), read at run time (`linesCpp`).
-    if (value(key) === UNKNOWN_AT_GENERATION) {
-        if (value("colors") !== undefined)
-            refuse(
-                options.node,
-                "Line colours need their lines' point counts known at generation.",
-            );
-        return { lines: undefined };
-    }
-    // One polyline's points, its one row.
-    if (points) {
-        const known = value(key);
-        const row =
-            known === undefined || known === UNKNOWN_AT_GENERATION
-                ? undefined
-                : knownList(known);
-        const lanes = row?.map((point) => recordLanes(point, ["x", "y", "z"]));
-        if (!lanes || lanes.some((point) => point === undefined))
-            return refuse(options.node, missing);
-        return { lines: [lanes as number[][]] };
-    }
+): { readonly lines: LineRows; readonly colors?: LineRows } {
     const rows = (
         name: string,
         lanes: readonly string[],
-    ): number[][][] | undefined => {
+        single: boolean,
+    ): LineRows | undefined => {
         const known = value(name);
-        if (known === undefined) return undefined;
-        const read = (
-            known === UNKNOWN_AT_GENERATION ? undefined : knownList(known)
-        )?.map((row) =>
+        if (known === undefined || known === UNKNOWN_AT_GENERATION)
+            return known;
+        const list = knownList(known);
+        const read = (single ? list && [known] : list)?.map((row) =>
             knownList(row)?.map((point) => recordLanes(point, lanes)),
         );
-        if (
-            !read ||
-            !read.every(
-                (row): row is number[][] =>
-                    row !== undefined &&
-                    row.every((point) => point !== undefined),
-            )
+        return read?.every(
+            (row): row is number[][] =>
+                row !== undefined && row.every((point) => point !== undefined),
         )
-            return refuse(
-                options.node,
-                `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
-            );
-        return read;
+            ? read
+            : refuse(
+                  options.node,
+                  `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+              );
     };
     const lines =
-        rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
-    const colors = rows("colors", ["r", "g", "b", "a"]);
-    if (colors) {
+        rows(points ? "points" : "lines", ["x", "y", "z"], points) ??
+        refuse(options.node, missing);
+    const colors = rows("colors", ["r", "g", "b", "a"], false);
+    if (typeof colors === "object" && typeof lines === "object") {
         if (colors.length !== lines.length)
             refuse(
                 options.node,
@@ -838,22 +832,43 @@ function lineGeometry(
     return { lines, ...(colors ? { colors } : {}) };
 }
 
+/** What a prepared call of `geometry` is compared by: the rows generation knows. */
+function lineGeometryKey({
+    lines,
+    colors,
+}: ReturnType<typeof lineGeometry>): readonly PreparedKeyValue[] {
+    const key = (rows: LineRows | undefined): PreparedKeyValue =>
+        rows === UNKNOWN_AT_GENERATION ? "run" : rows;
+    return [key(lines), key(colors)];
+}
+
 /**
- * A line call's rows of points as the generated flatten reads them: the
- * ones generation knows, else the run's (`bbl::ir::line_rows`, a list of
- * `{ x, y, z }` points, or a list of such lists).
+ * A line call's rows as the generated flatten reads them, its points then
+ * its colours: the ones generation knows, else the run's
+ * (`bbl::ir::line_rows`, a list of `{ x, y, z }` points, or a list of such
+ * lists; `bbl::ir::line_colors`).
  */
-function linesCpp(
-    geometry: { readonly lines: number[][][] | undefined },
+function lineGeometryCpp(
+    geometry: ReturnType<typeof lineGeometry>,
     options: SpelledField | undefined,
     points: boolean,
     site: ts.Node,
-): string {
-    if (geometry.lines) return lineRowsCpp("bbl::Vec3", geometry.lines);
-    const rows =
-        options?.field?.(points ? "points" : "lines") ??
-        refuse(site, "A line call's rows are not spelled here.");
-    return `bbl::ir::line_rows(${rows.boxed?.() ?? rows.cpp}, ${points})`;
+): readonly [lines: string, colors: string | undefined] {
+    const run = (name: string): string => {
+        const rows =
+            options?.field?.(name) ??
+            refuse(site, `A line call's ${name} are not spelled here.`);
+        return rows.boxed?.() ?? rows.cpp;
+    };
+    const { lines, colors } = geometry;
+    return [
+        lines === UNKNOWN_AT_GENERATION
+            ? `bbl::ir::line_rows(${run(points ? "points" : "lines")}, ${points})`
+            : lineRowsCpp("bbl::Vec3", lines),
+        colors === UNKNOWN_AT_GENERATION
+            ? `bbl::ir::line_colors(${run("colors")})`
+            : colors && lineRowsCpp("bbl::Vec4", colors),
+    ];
 }
 
 /**
@@ -1315,11 +1330,16 @@ export function reachRenderOperation(
             return camera;
         }
         case "setGeospatialOrientation":
-        case "attachGeospatialControls": {
+        case "attachGeospatialControls":
+        case "flyGeospatialCameraToAsync": {
+            // The camera the reach follows, else one its type names.
             const [camera] = args;
+            const typed = argument(call, 0)?.type;
             if (
-                camera?.kind !== "camera" ||
-                camera.factory !== "createGeospatialCamera"
+                camera
+                    ? camera.kind !== "camera" ||
+                      camera.factory !== "createGeospatialCamera"
+                    : !typed || !isPinnedType(typed, ["GeospatialCamera"])
             )
                 return refuse(
                     call.node,
@@ -2272,37 +2292,47 @@ export function reachRenderOperation(
                 target = alphaToCoverageTarget(material.value, (message) =>
                     refuse(call.node, message),
                 );
-                if (material.value.shaderVariant)
+                const programs = shaderVariantsOf(material.value);
+                for (const program of programs ??
+                    [material.value.shaderVariant].filter(
+                        (each) => each !== undefined,
+                    ))
                     state.sceneManifest.reachedShaderProgram(
-                        material.value.shaderVariant,
+                        program,
                         call.node,
                     );
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "ShaderMaterial",
-                ])
-            ) {
-                target = "shader";
-            } else if (
-                object &&
-                isPinnedType(state.checker.getNonNullableType(object.type), [
-                    "PbrMaterialProps",
-                    "StandardMaterialProps",
-                ])
-            ) {
-                target = "record";
-            } else
-                return refuse(
-                    call.node,
-                    "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                if (target === "shader")
+                    state.sceneManifest.coverShaderPrograms(programs);
+            } else {
+                // One of several materials: the membership is the record's
+                // flag whatever its family.
+                const members = object
+                    ? unionMembers(
+                          state.checker.getNonNullableType(object.type),
+                      )
+                    : [];
+                const shader = members.filter((member) =>
+                    isPinnedType(member, ["ShaderMaterial"]),
                 );
-            if (target === "shader")
-                state.sceneManifest.coverShaderPrograms(
-                    material?.kind === "material"
-                        ? shaderVariantsOf(material.value)
-                        : undefined,
-                );
+                if (
+                    members.length === 0 ||
+                    !members.every(
+                        (member) =>
+                            shader.includes(member) ||
+                            isPinnedType(member, [
+                                "PbrMaterialProps",
+                                "StandardMaterialProps",
+                            ]),
+                    )
+                )
+                    return refuse(
+                        call.node,
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
+                    );
+                target = shader.length === members.length ? "shader" : "record";
+                if (shader.length > 0)
+                    state.sceneManifest.coverShaderPrograms(undefined);
+            }
             state.preparedCalls.set(
                 call,
                 preparedCall(
@@ -3512,8 +3542,12 @@ export function reachRenderOperation(
                     u.spreadIndex ?? -1,
                     u.name,
                     u.lifted,
-                    u.components,
                 ]);
+                reachFeature(
+                    state,
+                    "material:shader-uniform-creation-lanes",
+                    call.node,
+                );
                 const postCreate = (
                     engine: string,
                     target: string,
@@ -3545,35 +3579,27 @@ export function reachRenderOperation(
                                     `const auto ${spreadVar} = ${spread.boxed()};`,
                                 );
                             }
-                            const defExpr = `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`;
-                            const valueCpp =
-                                uniform.components === 1
-                                    ? `bbl::ir::to_number(${defExpr})`
-                                    : `bbl::ir::tuple_numbers(${defExpr}, ${uniform.components})`;
-                            return `${shaderUniformByNameCpp(
+                            return `${shaderUniformDefaultCpp(
                                 engine,
                                 target,
-                                shaderUniformNameCpp(uniform.name),
-                                valueCpp,
+                                uniform.name,
+                                `bbl::ir::get(bbl::ir::element(${spreadVar}, ${uniform.spreadIndex}.0), "defaultValue")`,
                             )};`;
                         }
                         const entry =
                             uniforms?.elementAt?.(uniform.index) ??
                             entries?.[uniform.index];
-                        const value =
-                            (uniform.lifted
+                        const value = (
+                            uniform.lifted
                                 ? entry
-                                : entry?.field?.("defaultValue")) ??
-                            refuse(
-                                options.node,
-                                `Shader uniform default '${uniform.name}' is not spelled here.`,
-                            );
-                        return `${shaderUniformByNameCpp(
-                            engine,
-                            target,
-                            shaderUniformNameCpp(uniform.name),
-                            runtimeUniformValueCpp(value, uniform.components),
-                        )};`;
+                                : entry?.field?.("defaultValue")
+                        )?.boxed?.();
+                        return value
+                            ? `${shaderUniformDefaultCpp(engine, target, uniform.name, value)};`
+                            : refuse(
+                                  options.node,
+                                  `Shader uniform default '${uniform.name}' is not spelled here.`,
+                              );
                     });
                     return [...spreadDecls, ...writes].join(" ");
                 };
@@ -4326,8 +4352,7 @@ export function reachRenderOperation(
                     preparedKey(
                         name,
                         system.name,
-                        system.lines ?? null,
-                        system.colors ?? null,
+                        ...lineGeometryKey(system),
                         variant?.id ?? null,
                     ),
                     (_engine, [engine, bag]) => {
@@ -4337,9 +4362,12 @@ export function reachRenderOperation(
                         return lineSystemCreationCpp(
                             owner,
                             stringLiteral(system.name),
-                            linesCpp(system, bag, shape.points, call.node),
-                            system.colors &&
-                                lineRowsCpp("bbl::Vec4", system.colors),
+                            ...lineGeometryCpp(
+                                system,
+                                bag,
+                                shape.points,
+                                call.node,
+                            ),
                             variant
                                 ? lineMaterialCreationCpp(owner, variant.id)
                                 : (bag?.field?.("material")?.cpp ??
@@ -4441,23 +4469,17 @@ export function reachRenderOperation(
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(
-                        name,
-                        geometry.lines ?? null,
-                        geometry.colors ?? null,
-                    ),
+                    preparedKey(name, ...lineGeometryKey(geometry)),
                     (engine, operands) =>
                         lineSystemUpdateCpp(
                             engine,
                             spelledOperand(call, name, operands)(1).cpp,
-                            linesCpp(
+                            ...lineGeometryCpp(
                                 geometry,
                                 spelledOperand(call, name, operands)(2),
                                 false,
                                 call.node,
                             ),
-                            geometry.colors &&
-                                lineRowsCpp("bbl::Vec4", geometry.colors),
                         ),
                 ),
             );
@@ -4785,7 +4807,7 @@ export function reachRenderOperation(
                             `${optNum("roughnessBlur", "1.0")}, ` +
                             `${envCubeCpp}, ${useSceneEnvCpp}, ` +
                             `${optNum("environmentIntensity", "1.0")}, ` +
-                            `${optNum("environmentRotationY", "0.0")}, false, 0.5})`
+                            `${optNum("environmentRotationY", "0.0")}})`
                         );
                     },
                     { features: ["renderer:ssr"] },
@@ -4932,14 +4954,8 @@ export function reachRenderOperation(
             const singleDensity =
                 densityChoices.length === 1 ? densityChoices[0]! : undefined;
             const densitySourceField = fogOptionField(opts, "densitySource");
-            const densityShader: string | null = singleDensity?.shader ?? null;
-            const densityUniformFloatCount =
-                singleDensity?.uniformFloatCount ?? 0;
-            if (
-                densitySourceField &&
-                singleDensity &&
-                densityUniformFloatCount === 0
-            ) {
+            const density = singleDensity ?? NO_FOG_DENSITY;
+            if (densitySourceField && singleDensity && !singleDensity.called) {
                 state.consumedOptions.add(densitySourceField);
             }
             const depthMapField = fogOptionField(opts, "depthMapping");
@@ -5039,9 +5055,7 @@ export function reachRenderOperation(
                 depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: null,
+                density,
                 sunShadowType,
                 ...(sunIdentity
                     ? { sunIdentity }
@@ -5076,7 +5090,7 @@ export function reachRenderOperation(
                         rayDistanceChoices.join(","),
                         temporalChoices.join(","),
                         sunShadowChoices.join(","),
-                        densityChoices.length,
+                        JSON.stringify(densityChoices),
                         samples,
                     ),
                     (engine, operands) => {
@@ -5117,9 +5131,9 @@ export function reachRenderOperation(
                                 const expr = fogOptionField(opts, field);
                                 const known = expr && knownColor3(expr);
                                 if (known) {
-                                    return `bbl::Color3{${known.map(floatLiteral).join(", ")}}`;
+                                    return `bbl::Color3d{${known.map(doubleLiteral).join(", ")}}`;
                                 }
-                                return `bbl::Color3{${runtimeColor3Lanes(
+                                return `bbl::Color3d{${runtimeColor3dLanes(
                                     f,
                                     () =>
                                         f.fail(
@@ -5152,8 +5166,8 @@ export function reachRenderOperation(
                                 `o.height = ${optNum("height", "0.0")}; ` +
                                 `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
                                 `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
-                                `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
-                                `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
+                                `o.albedo = ${optColor3("albedo", "bbl::Color3d{1.0, 1.0, 1.0}")}; ` +
+                                `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3d{0.1, 0.1, 0.1}")}; ` +
                                 `o.sun = ${sunCpp}; ` +
                                 `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
                                 `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
@@ -5174,21 +5188,21 @@ export function reachRenderOperation(
                                     `bbl::VolumetricFogOptions o; ` +
                                     `o.program_id = ${builder.programId}u; ` +
                                     commonOptionsCpp() +
-                                    `o.density_uniform_float_count = ${builder.densityUniformFloatCount}u; ` +
-                                    densityWriteUniformsCpp(
-                                        getField("densitySource"),
-                                        builder.densityUniformFloatCount,
-                                    ) +
+                                    `o.density_uniform_float_count = ${builder.density.uniformFloatCount}u; ` +
+                                    `o.density_callbacks = ${fogSourceCallbacksCpp(getField("densitySource"), builder.density.called)}; ` +
                                     `return o; }()`
                                 );
                             }
 
                             const dsField = getField("densitySource");
+                            const sampled = densityChoices.some(
+                                (choice) => choice.sampleExpression !== null,
+                            );
                             const dsMatchCases = densityChoices
                                 .map((c, idx) =>
                                     c.shader === null
                                         ? ""
-                                        : `if (ds_shader == ${stringLiteral(c.shader)}) { density_idx = ${idx}; o.density_uniform_float_count = ${c.uniformFloatCount}u; }`,
+                                        : `if (ds_shader == ${stringLiteral(c.shader)}${sampled ? ` && ds_sample == ${stringLiteral(c.sampleExpression ?? "")}` : ""}) { density_idx = ${idx}; o.density_uniform_float_count = ${c.uniformFloatCount}u; }`,
                                 )
                                 .filter(Boolean)
                                 .join(" else ");
@@ -5198,9 +5212,12 @@ export function reachRenderOperation(
                                   `{ const bbl::ir::Value ds_val = ${dsField.boxed?.() ?? dsField.cpp}; ` +
                                   `if (!bbl::ir::is_nullish(ds_val)) { ` +
                                   `const std::string ds_shader = bbl::ir::to_string(bbl::ir::get(ds_val, "shader")); ` +
+                                  (sampled
+                                      ? `const bbl::ir::Value ds_expression = bbl::ir::get(ds_val, "sampleExpression"); ` +
+                                        `const std::string ds_sample = bbl::ir::is_nullish(ds_expression) ? std::string() : bbl::ir::to_string(ds_expression); `
+                                      : "") +
                                   `${dsMatchCases} ` +
-                                  `if (o.density_uniform_float_count > 0u) { ` +
-                                  `${DENSITY_WRITER_CPP}} } } `
+                                  `o.density_callbacks = bbl::ir::fog_source_callbacks(ds_val); } } `
                                 : `int density_idx = -1; o.density_uniform_float_count = 0u; `;
                             const programSelectCpp = fogVariantSelectorCpp(
                                 builder.variantPrograms,
@@ -5245,12 +5262,12 @@ export function reachRenderOperation(
                 argument(call, 1) ??
                 refuse(call.node, `${name} takes its field options.`);
             const isColor = name === "enableVolumetricFogColorField";
-            const { shader, uniformFloatCount } = fogShaderSource(
+            const { shader, uniformFloatCount, called } = fogShaderSource(
                 state,
                 fieldArg,
                 `${name} field`,
             );
-            if (uniformFloatCount === 0) {
+            if (!called) {
                 state.consumedOptions.add(fieldArg);
             }
             const key = isColor ? "fog-color-field" : "fog-emission-field";
@@ -5276,46 +5293,19 @@ export function reachRenderOperation(
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, key),
+                    // A called source's count is the run's, which paths may differ on.
+                    preparedKey(name, called ? "run" : uniformFloatCount),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
-                        const fieldOperand = operands[1];
-                        let writeCbCpp = "{}";
-                        if (uniformFloatCount > 0 && fieldOperand) {
-                            const wuField =
-                                fieldOperand.field?.("writeUniforms");
-                            const boxed =
-                                wuField?.boxed?.() ?? fieldOperand.boxed?.();
-                            if (wuField && wuField.boxed) {
-                                writeCbCpp =
-                                    `[&]() -> std::function<void(float*, std::size_t)> { ` +
-                                    `const bbl::ir::Value wu_fn = ${wuField.boxed()}; ` +
-                                    `if (wu_fn.is<bbl::ir::Function>()) { ` +
-                                    `return [wu_fn](float* out, std::size_t count) { ` +
-                                    `bbl::js::TypedArray<float> arr(count); ` +
-                                    `static_cast<void>(bbl::ir::call(wu_fn, bbl::ir::Value(), bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
-                                    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
-                                    `}; } return {}; }()`;
-                            } else if (boxed) {
-                                writeCbCpp =
-                                    `[&]() -> std::function<void(float*, std::size_t)> { ` +
-                                    `const bbl::ir::Value f_val = ${boxed}; ` +
-                                    `const bbl::ir::Value wu_fn = bbl::ir::get(f_val, "writeUniforms"); ` +
-                                    `if (wu_fn.is<bbl::ir::Function>()) { ` +
-                                    `return [f_val, wu_fn](float* out, std::size_t count) { ` +
-                                    `bbl::js::TypedArray<float> arr(count); ` +
-                                    `static_cast<void>(bbl::ir::call(wu_fn, f_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
-                                    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
-                                    `}; } return {}; }()`;
-                            }
-                        }
-                        const ufcField =
-                            fieldOperand?.field?.("uniformFloatCount");
-                        const ufcCpp = `static_cast<std::uint32_t>(${optionCpp(ufcField, "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`;
-                        return isColor
-                            ? `bbl::enable_volumetric_fog_color_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`
-                            : `bbl::enable_volumetric_fog_emission_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`;
+                        const install = isColor
+                            ? "bbl::enable_volumetric_fog_color_field"
+                            : "bbl::enable_volumetric_fog_emission_field";
+                        const source = at(1);
+                        const floats = called
+                            ? `static_cast<std::uint32_t>(${optionCpp(source.field?.("uniformFloatCount"), "number", `${uniformFloatCount}.0`, "uniformFloatCount")})`
+                            : `${uniformFloatCount}u`;
+                        return `${install}(${engine}, ${fogCpp}, ${floats}, ${fogSourceCallbacksCpp(source, called)})`;
                     },
                     { features: ["renderer:volumetric-fog"] },
                 ),
@@ -5442,7 +5432,7 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
                         const { number } = bagOptions(operands[1], name);
-                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, static_cast<std::uint32_t>(${number("resolution", "64.0")}), ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
+                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${number("resolution", "64.0")}, ${number("extent", "40.0")}, ${number("strength", "1.0")}, ${surfaces})`;
                     },
                     {
                         features: ["renderer:volumetric-fog"],
@@ -5521,6 +5511,7 @@ export function reachRenderOperation(
                       readonly uniformFloatCount: number;
                   }
                 | undefined;
+            let densityCalled = false;
             if (dsField) {
                 const label = "createFogVolume densitySource";
                 const functionName = fogField(
@@ -5544,12 +5535,18 @@ export function reachRenderOperation(
                     `${label}.includes`,
                     "list of WGSL strings",
                 );
+                const { called, ...source } = fogShaderSource(
+                    state,
+                    dsField,
+                    label,
+                );
                 densitySource = {
-                    ...fogShaderSource(state, dsField, label),
+                    ...source,
                     functionName,
                     ...(includes?.length ? { includes } : {}),
                 };
-                if (densitySource.uniformFloatCount === 0) {
+                densityCalled = called;
+                if (!called) {
                     state.consumedOptions.add(dsField);
                 }
             }
@@ -5562,6 +5559,7 @@ export function reachRenderOperation(
                         hasMask,
                         densitySource?.functionName ?? "",
                         densitySource?.uniformFloatCount ?? 0,
+                        densityCalled,
                     ),
                     (engine, operands) => {
                         const at = spelledOperand(call, name, operands);
@@ -5574,10 +5572,7 @@ export function reachRenderOperation(
                                 `bbl::populate_fog_volume_options_from_value(o, ${boxedBag}); ` +
                                 `o.density_source_name = ${JSON.stringify(densitySource?.functionName ?? "")}; ` +
                                 `o.density_uniform_float_count = ${densitySource?.uniformFloatCount ?? 0}u; ` +
-                                densityWriteUniformsCpp(
-                                    bag.copied?.field("densitySource"),
-                                    densitySource?.uniformFloatCount ?? 0,
-                                ) +
+                                `o.density_callbacks = ${fogSourceCallbacksCpp(bag.copied?.field("densitySource"), densityCalled)}; ` +
                                 `return o; }())`
                             );
                         }
@@ -5661,10 +5656,7 @@ export function reachRenderOperation(
                             `${boundsCpp} ${fadeCpp} ${maskCpp} ` +
                             `o.density_source_name = ${JSON.stringify(densitySource?.functionName ?? "")}; ` +
                             `o.density_uniform_float_count = ${densitySource?.uniformFloatCount ?? 0}u; ` +
-                            densityWriteUniformsCpp(
-                                bag.field?.("densitySource"),
-                                densitySource?.uniformFloatCount ?? 0,
-                            ) +
+                            `o.density_callbacks = ${fogSourceCallbacksCpp(bag.field?.("densitySource"), densityCalled)}; ` +
                             `return o; }())`
                         );
                     },
@@ -5795,9 +5787,15 @@ export function reachRenderOperation(
                     );
                 }
                 const lightField = objectField(el.value, "light");
+                // An entry the program keeps by name, to change its scale.
+                const entry = lightField
+                    ? undefined
+                    : state.walk.runtimeValue(el.value);
                 const lightReached = lightField
                     ? state.walk.runtimeValue(lightField)
-                    : undefined;
+                    : entry?.kind === "record"
+                      ? recordField(state, entry, "light")
+                      : undefined;
                 if (lightReached?.kind !== "light") {
                     refuse(
                         el.value.node,
@@ -5867,14 +5865,13 @@ export function reachRenderOperation(
                             `for (const auto& item : list) { ` +
                             `bbl::VolumetricFogLightEntry e{}; ` +
                             `e.light = bbl::ir::unbox_engine<bbl::LightHandle>(bbl::ir::get(item, "light"), "a volumetric fog light"); ` +
-                            `const auto rs = bbl::ir::get(item, "radianceScale"); ` +
-                            `e.radiance_scale = bbl::ir::is_nullish(rs) ? 1.0 : bbl::ir::to_number(rs); ` +
+                            `e.radiance_scale = bbl::ir::fog_radiance_scale(item); ` +
                             `const auto sh = bbl::ir::get(item, "shadows"); ` +
                             `e.has_explicit_shadows = !bbl::ir::is_nullish(sh); ` +
                             `e.shadows = e.has_explicit_shadows ? bbl::ir::truthy(sh) : false; ` +
                             `const auto fo = bbl::ir::get(item, "falloff"); ` +
                             `e.falloff_physical = !bbl::ir::is_nullish(fo) && bbl::ir::to_string(fo) == "physical"; ` +
-                            `entries.push_back(e); ` +
+                            `entries.push_back(std::move(e)); ` +
                             `} return entries; }(${lightsCpp}))`
                         );
                     },
@@ -5926,10 +5923,7 @@ export function reachRenderOperation(
                         const at = spelledOperand(call, name, operands);
                         const fogCpp = at(0).cpp;
                         const containerCpp = at(1).cpp;
-                        const rsCpp = bagOptions(operands[2], name).number(
-                            "radianceScale",
-                            "1.0",
-                        );
+                        const rsCpp = clusteredRadianceScaleCpp(operands[2]);
                         return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
                     },
                     {
@@ -6206,6 +6200,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadHdrEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const urlArg = argument(call, 1);
             const { value, url } =
                 args[1]?.kind === "fetched-url" && urlArg
@@ -6238,6 +6233,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadDdsEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const { value, url } = knownString(state, call, 1, name);
             const load = ddsEnvironmentLoad(
                 state.assetRegistry,
@@ -6252,6 +6248,7 @@ export function reachRenderOperation(
         // The options a value at run time, their brdf a URL generation
         // knows and packages.
         case "loadProceduralSkyEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const options = argument(call, 1);
             const brdf = options && finalObjectField(options, "brdfUrl");
             const url = brdf && generationValue(brdf);
@@ -6281,6 +6278,7 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadEnvironment": {
+            state.sceneManifest.recordSceneEnvironment(sceneValue(args[0]));
             const urlArg = argument(call, 1);
             let knownUrl:
                 GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined;
@@ -6637,14 +6635,6 @@ export function reachRenderOperation(
             const depth =
                 objectField(options, "depthTexture") ??
                 refuse(options.node, "createSsaoTask requires a depthTexture.");
-            if (
-                pinnedHandleKind(depth.type) === "render-target" &&
-                !taskTexture(state, depth)
-            )
-                refuse(
-                    depth.node,
-                    "createSsaoTask depthTexture as a scene render target is not lowered; pass a geometry renderer task's geometryDepthTexture.",
-                );
             renderTextureSlot(state, depth, "createSsaoTask depthTexture", {
                 sources: ["geometry-depth"],
             });
@@ -6857,7 +6847,7 @@ export function reachRenderOperation(
             const depth = options && objectField(options, "depth");
             if (depth)
                 renderTextureSlot(state, depth, "Render task depth", {
-                    sources: ["geometry-depth"],
+                    sources: ["geometry-depth", "render-target"],
                 });
             const resolve = options && objectField(options, "rst");
             if (resolve)

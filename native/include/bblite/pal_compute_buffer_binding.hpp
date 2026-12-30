@@ -14,7 +14,7 @@ struct ComputeBufferReference {
         return storage_buffer_record(*engine, *storage);
     }
     bool destroyed() const { return storage ? record().disposed : uniform->destroyed; }
-    double byte_length() const { return storage ? record().byte_length : uniform->byte_length; }
+    double byte_length() const { return storage ? storage->byte_length : uniform->byte_length; }
     std::shared_ptr<pal::StorageBufferAllocation> allocation() const {
         if (!storage)
             return uniform->allocation;

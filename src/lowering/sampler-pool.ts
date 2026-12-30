@@ -1,5 +1,9 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
+import {
+    gltfMaterialReturn,
+    type GltfMaterialBody,
+} from "./gltf/material-object-lowerer.js";
 
 const POOL_MODULE = "src/resource/texture-sampler-pool.ts";
 const SAMPLER_MODULE = "src/resource/sampler-pool.ts";
@@ -21,7 +25,7 @@ interface PinnedSamplerKey {
      * `samplerKey(descriptor)`: the general boundary's statements and the
      * pool's key loop unrolled over its defaults, returning the key.
      */
-    readonly keyFunction: ts.FunctionDeclaration;
+    readonly keyBody: GltfMaterialBody;
 }
 
 const keys = new WeakMap<LoweringContext, PinnedSamplerKey>();
@@ -31,6 +35,14 @@ export function pinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
     let key = keys.get(context);
     if (!key) keys.set(context, (key = readPinnedSamplerKey(context)));
     return key;
+}
+
+function variableName(
+    variable: ts.VariableDeclaration | undefined,
+): ts.Identifier | undefined {
+    return variable && ts.isIdentifier(variable.name)
+        ? variable.name
+        : undefined;
 }
 
 function readPinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
@@ -52,6 +64,14 @@ function readPinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
         SAMPLER_MODULE,
         "getOrCreateSampler",
     ).declaration;
+    const [returned] = general.body!.statements.slice(-1);
+    const call =
+        returned && ts.isReturnStatement(returned) && returned.expression;
+    if (!call || !ts.isCallExpression(call))
+        return context.contractError(
+            general,
+            "Expected the general sampler to return the pooled one.",
+        );
     const members = new Map<string, string | number | undefined>();
     // What the extra key reads: the contract spells each read as
     // `descriptor.<member>` or `descriptor.<member> ?? <default>`.
@@ -127,16 +147,15 @@ function readPinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
         "textureSamplerDefaults",
         "Sampler key fields",
     );
-    const keyStatement = pool.body!.statements.find(
-        (statement) =>
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.some(
-                (variable) =>
-                    ts.isIdentifier(variable.name) &&
-                    variable.name.text === "key",
-            ),
-    );
-    if (!keyStatement)
+    const keyStatement = pool
+        .body!.statements.filter(ts.isVariableStatement)
+        .find(
+            (statement) =>
+                variableName(statement.declarationList.declarations[0])
+                    ?.text === "key",
+        );
+    const key = variableName(keyStatement?.declarationList.declarations[0]);
+    if (!keyStatement || !key)
         return context.contractError(
             pool,
             "Expected sampler key initialization.",
@@ -149,7 +168,8 @@ function readPinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
         loopStatements.length !== 2 ||
         !alias ||
         !ts.isVariableStatement(alias) ||
-        !accumulation
+        !accumulation ||
+        !ts.isExpressionStatement(accumulation)
     )
         return context.contractError(
             loop,
@@ -160,67 +180,70 @@ function readPinnedSamplerKey(context: LoweringContext): PinnedSamplerKey {
         "property as keyof typeof textureSamplerDefaults",
         "Sampler key field alias",
     );
-    const printed = [
-        ...general
-            .body!.statements.slice(0, -1)
-            .map((statement) => statement.getText()),
-        keyStatement.getText(),
-    ];
-    for (const { name, value } of defaults) {
-        // `descriptor[field] ?? textureSamplerDefaults[field]` at this field.
-        const result = ts.transform(accumulation, [
+    context.assertExpressionShape(
+        accumulation.expression,
+        "key += `:${descriptor[field] ?? textureSamplerDefaults[field]}`",
+        "Sampler key accumulation",
+    );
+    // The pool's body inlined into the boundary's: the boundary's own
+    // arguments stand for the pool's parameters.
+    const passed = new Map(
+        (["descriptor", "extraKey"] as const).map((name) => [
+            name as string,
+            call.arguments[
+                pool.parameters.findIndex((parameter) =>
+                    context.expressionMatchesShape(
+                        parameter.name as ts.Identifier,
+                        name,
+                    ),
+                )
+            ]!,
+        ]),
+    );
+    const inlined = <T extends ts.Statement>(
+        statement: T,
+        field?: (typeof defaults)[number],
+    ): T => {
+        const { transformed } = ts.transform(statement, [
             (transformation) => (root) => {
                 const visit: ts.Visitor = (node) => {
-                    if (
-                        ts.isElementAccessExpression(node) &&
-                        context.expressionMatchesShape(
-                            node.argumentExpression,
-                            "field",
+                    if (ts.isIdentifier(node))
+                        return passed.get(node.text) ?? node;
+                    // `descriptor[field] ?? textureSamplerDefaults[field]`.
+                    if (field && ts.isElementAccessExpression(node))
+                        return context.expressionMatchesShape(
+                            node.expression,
+                            "textureSamplerDefaults",
                         )
-                    ) {
-                        if (
-                            context.expressionMatchesShape(
-                                node.expression,
-                                "textureSamplerDefaults",
-                            )
-                        )
-                            return value;
-                        if (
-                            context.expressionMatchesShape(
-                                node.expression,
-                                "descriptor",
-                            )
-                        )
-                            return ts.factory.updateElementAccessExpression(
-                                node,
-                                node.expression,
-                                ts.factory.createStringLiteral(name),
-                            );
-                    }
+                            ? field.value
+                            : ts.factory.updateElementAccessExpression(
+                                  node,
+                                  ts.visitNode(
+                                      node.expression,
+                                      visit,
+                                      ts.isExpression,
+                                  )!,
+                                  ts.factory.createStringLiteral(field.name),
+                              );
                     return ts.visitEachChild(node, visit, transformation);
                 };
-                return ts.visitNode(root, visit, ts.isStatement)!;
+                return ts.visitEachChild(root, visit, transformation);
             },
         ]);
-        printed.push(
-            ts
-                .createPrinter()
-                .printNode(
-                    ts.EmitHint.Unspecified,
-                    result.transformed[0]!,
-                    file,
-                ),
-        );
-        result.dispose();
-    }
-    const keyFile = ts.createSourceFile(
-        SAMPLER_MODULE,
-        `function samplerKey(descriptor) { ${printed.join("\n")} return key; }`,
-        ts.ScriptTarget.Latest,
-        true,
-    );
-    const keyFunction = keyFile.statements[0];
-    if (!keyFunction || !ts.isFunctionDeclaration(keyFunction))
-        throw new Error("Invalid specialized sampler key.");
-    return { members, keyFunction };
+        return transformed[0] as T;
+    };
+    return {
+        members,
+        keyBody: {
+            file,
+            statements: [
+                ...general.body!.statements.slice(0, -1),
+                inlined(keyStatement),
+                ...defaults.map((field) => inlined(accumulation, field)),
+                ...gltfMaterialReturn(key),
+            ],
+            parameters: [{ name: "descriptor", optional: false }],
+            returnsVoid: false,
+        },
+    };
 }

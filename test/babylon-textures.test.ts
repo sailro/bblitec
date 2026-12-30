@@ -385,6 +385,7 @@ test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () 
         fileTextureLoad: "",
         submeshDefaults: "",
         hierarchy: "",
+        computeAabb: "",
         meshConstruction: "",
         sceneData: "",
         materialMaps: "",

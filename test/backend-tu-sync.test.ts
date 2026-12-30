@@ -176,7 +176,7 @@ test("the SDL scene driver releases run resources before its device", () => {
             destructor.indexOf("release(state);"),
     );
     assert.ok(
-        destructor.indexOf("release_scene_sprite_pass") <
+        destructor.indexOf("release_sprite_pass") <
             destructor.indexOf("release(state);"),
     );
     assert.ok(

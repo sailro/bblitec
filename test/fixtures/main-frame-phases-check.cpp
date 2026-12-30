@@ -1,5 +1,6 @@
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
+#include "pal_composited_scenes.hpp"
 #include "pal_sdl_gpu_commands.hpp"
 #include "pal_dawn_resources.hpp"
 #include "pal_frame_conductor.hpp"

@@ -5,6 +5,7 @@
 #include <bblite/features/has_audio.hpp>
 #include <bblite/features/workers.hpp>
 
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_frame.hpp"
 
 #include <bblite/capture_run.hpp>

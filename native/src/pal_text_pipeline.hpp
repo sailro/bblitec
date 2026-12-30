@@ -1,6 +1,10 @@
 #pragma once
 #include <bblite/text.hpp>
+#include <bblite/upstream/pinned_depth_state.hpp>
 #include <bblite/upstream_text_pipeline.hpp>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include "pal_text_capture.hpp"
 
 namespace bbl::pal {
@@ -25,16 +29,30 @@ inline const char* text_blend_factor_name(BlendFactor factor) {
     throw std::runtime_error("Unmapped text blend factor.");
 }
 
+/** A target signature's `GPUCompareFunction` spelling as this runtime's enumerator. */
+inline DepthCompare depth_compare_from_name(std::string_view name) {
+    for (const auto& [spelling, compare] : upstream::depth_compare_names)
+        if (name == spelling)
+            return compare;
+    throw std::runtime_error("Unmapped depth compare: " + std::string(name));
+}
+
+inline const char* depth_compare_name(DepthCompare compare) {
+    for (const auto& [spelling, value] : upstream::depth_compare_names)
+        if (compare == value)
+            return spelling;
+    throw std::runtime_error("Unnamed depth compare.");
+}
+
 inline TextGpuDrawCapture text_pipeline_capture(const upstream::TextPipelineInfo& info,
-                                                std::string color, std::string depth) {
+                                                std::string color, std::string depth,
+                                                DepthCompare compare) {
     TextGpuDrawCapture result;
     result.color_format = std::move(color);
     result.depth_format = std::move(depth);
     result.samples = info.sample_count;
     result.depth_write = info.depth_write;
-    if (info.depth_compare != DepthCompare::greater_equal)
-        throw std::runtime_error("Unmapped text depth compare.");
-    result.depth_compare = info.has_depth ? "greater-equal" : "";
+    result.depth_compare = info.has_depth ? depth_compare_name(compare) : "";
     result.blend_enabled = info.blend_enabled;
     result.alpha_to_coverage = info.alpha_to_coverage;
     result.topology = info.topology;

@@ -5,6 +5,7 @@
 #include <bblite/runtime.hpp>
 #include "pal_sdl_gpu_commands.hpp"
 #include "pal_dawn_resources.hpp"
+#include "pal_pass_target.hpp"
 namespace bbl::pal {
 #include "sdl-page-viewport.hpp"
 }
@@ -58,24 +59,12 @@ extern "C" void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder pass) {
 extern "C" void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder pass) {
     assert(pass == &dawn_pass);
 }
-extern "C" void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder, WGPURenderPipeline) {}
 extern "C" void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder, float, float, float, float,
                                                  float, float) {}
 extern "C" void wgpuRenderPassEncoderSetScissorRect(WGPURenderPassEncoder, uint32_t, uint32_t,
                                                     uint32_t, uint32_t) {}
 extern "C" void SDLCALL SDL_SetGPUViewport(SDL_GPURenderPass*, const SDL_GPUViewport*) {}
 extern "C" void SDLCALL SDL_SetGPUScissor(SDL_GPURenderPass*, const SDL_Rect*) {}
-extern "C" void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder, uint32_t, WGPUBindGroup,
-                                                  size_t, const uint32_t*) {}
-extern "C" void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder, uint32_t, WGPUBuffer,
-                                                     uint64_t, uint64_t) {}
-extern "C" void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder, WGPUBuffer,
-                                                    WGPUIndexFormat, uint64_t, uint64_t) {}
-extern "C" void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder, uint32_t count,
-                                                 uint32_t instances, uint32_t, int32_t, uint32_t) {
-    assert(count == 6 && instances == 1);
-    draws.push_back("ground");
-}
 
 namespace bbl::upstream {
 enum class RenderStage { skybox, opaque, transparent, ground };
@@ -94,8 +83,12 @@ struct StageDrawList {
 struct RenderDrawLists {
     StageDrawList opaque, transparent;
 };
+struct SceneUniforms {};
 inline constexpr RenderDrawLists scene_lists{StageDrawList{{{{1}}}}, StageDrawList{{{{2}}}}};
-enum class PinnedBackgroundArmKind { ground, hdr_skybox };
+enum class PinnedBackgroundArmKind { ground, ground_dither, hdr_skybox };
+struct PinnedBackgroundArm {
+    PinnedBackgroundArmKind kind;
+};
 // Image processing belongs to the generated shader contract, outside this attachment test.
 double inverse_image_processed_channel(double value, double, double, bool) { return value; }
 std::array<float, 16> camera_world_matrix(int) { return {}; }
@@ -103,39 +96,49 @@ std::array<float, 16> build_view_matrix(std::array<float, 16> value) { return va
 std::array<float, 16> build_camera_view_matrix(int) { return {}; }
 } // namespace bbl::upstream
 namespace bbl::pal {
-enum class SkyboxLayer { solid, environment, image };
-constexpr std::array skybox_stage_order{SkyboxLayer::solid, SkyboxLayer::environment,
-                                        SkyboxLayer::image};
-using BackgroundKind = std::optional<upstream::PinnedBackgroundArmKind>;
-// One environment skybox and, when asked for, a ground: the arms whose
-// place in the stage sequence the extracted passes decide.
-struct BackgroundDraws {
-    BackgroundKind ground = upstream::PinnedBackgroundArmKind::ground;
-    BackgroundKind skybox(SkyboxLayer layer) const {
-        return layer == SkyboxLayer::environment
-                   ? BackgroundKind{upstream::PinnedBackgroundArmKind::hdr_skybox}
-                   : std::nullopt;
-    }
-};
 // The scene's own pass configures no clear colour; its resolution is
 // pal_pass_camera.hpp's, which scene-topology-sync runs.
 Color4 scene_pass_clear_color(const Scene& scene) { return scene.clear_color; }
-void record_background(BackgroundKind kind) {
-    if (kind)
-        draws.push_back(*kind == upstream::PinnedBackgroundArmKind::ground ? "ground" : "skybox");
-}
-struct DawnBackgroundArm {
-    WGPURenderPipeline pipeline = nullptr;
-    upstream::PinnedBackgroundArmKind kind;
+using SdlPassTarget = PassTarget<SDL_GPUTextureFormat, SDL_GPUSampleCount>;
+using DawnPassTarget = PassTarget<WGPUTextureFormat, std::uint32_t>;
+// One environment skybox and, when asked for, a ground: the arms whose
+// place in the stage sequence the extracted passes decide.
+struct FixtureBackgroundArm {
+    const upstream::PinnedBackgroundArm* arm = nullptr;
 };
-void draw_dawn_background_arm(WGPURenderPassEncoder, const DawnBackgroundArm& arm, WGPUBindGroup) {
-    record_background(arm.kind);
+using GpuBackgroundArm = FixtureBackgroundArm;
+using DawnBackgroundArm = FixtureBackgroundArm;
+template <class Arm> using SceneBackgrounds = std::vector<Arm>;
+inline constexpr upstream::PinnedBackgroundArm skybox_arm{
+    upstream::PinnedBackgroundArmKind::hdr_skybox},
+    ground_arm{upstream::PinnedBackgroundArmKind::ground};
+struct FixtureEnvironments {
+    struct Environment {
+        std::vector<FixtureBackgroundArm> backgrounds{{&skybox_arm}, {&ground_arm}};
+    } environment;
+    Environment& of(const Scene&) { return environment; }
+};
+// The target each backend drew its last background for.
+SdlPassTarget sdl_background_target;
+DawnPassTarget dawn_background_target;
+void draw_background_arm(SDL_GPUDevice*, SDL_GPUCommandBuffer*, SDL_GPURenderPass*,
+                         const FixtureBackgroundArm& arm, const SdlPassTarget& target,
+                         const upstream::SceneUniforms&) {
+    draws.push_back(arm.arm == &ground_arm ? "ground" : "skybox");
+    sdl_background_target = target;
+}
+template <class State>
+void draw_dawn_background_arm(State&, WGPURenderPassEncoder, const FixtureBackgroundArm& arm,
+                              const DawnPassTarget& target, WGPUBindGroup) {
+    draws.push_back(arm.arm == &ground_arm ? "ground" : "skybox");
+    dawn_background_target = target;
 }
 void record_scene_sprite_pass(SDL_GPUCommandBuffer*, SDL_GPURenderPass*, Engine&, int,
-                              Sprite2DDepthMode mode, unsigned, unsigned) {
+                              const SdlPassTarget&, Sprite2DDepthMode mode) {
     draws.push_back(mode == Sprite2DDepthMode::test_write ? "sprite-opaque" : "sprite-transparent");
 }
-void record_dawn_scene_sprite_pass(WGPURenderPassEncoder, Engine&, int, Sprite2DDepthMode mode) {
+void record_dawn_scene_sprite_pass(WGPURenderPassEncoder, Engine&, int, const DawnPassTarget&,
+                                   Sprite2DDepthMode mode) {
     draws.push_back(mode == Sprite2DDepthMode::test_write ? "sprite-opaque" : "sprite-transparent");
 }
 void record_sprite_pass(SDL_GPUCommandBuffer*, SDL_GPURenderPass*, Engine&, int pass, unsigned,
@@ -146,18 +149,18 @@ void record_dawn_sprite_pass(WGPURenderPassEncoder, Engine&, int pass) {
     draws.push_back(std::to_string(pass));
 }
 struct BorrowedDrawList {
-    int command;
-    operator int() const { return command; }
+    std::array<upstream::RenderDrawCommand, 1> commands{};
+    operator int() const { return commands[0]; }
 };
 // The transparent bucket's merge (pal_transparent_order.hpp) orders the
-// stage's one transparent list before its one billboard system.
+// stage's one transparent list before its blended billboard system.
 enum class TransparentDrawKind { mesh, billboard, external };
 struct TransparentDraw {
     std::size_t index;
     TransparentDrawKind kind;
 };
 struct FixtureBillboardPass {
-    int frame_scene = 0;
+    BillboardSystemHandle system{};
 };
 // The transparent bucket's dispatch by family (pal_transparent_order.hpp).
 template <class Order, class List, class DrawMeshes, class DrawBillboard, class DrawExternal>
@@ -165,7 +168,7 @@ void draw_transparent_bucket(Order& order, const List& meshes, DrawMeshes&& draw
                              DrawBillboard&& draw_billboard, DrawExternal&& draw_external) {
     for (const auto& item : order.sorted()) {
         if (item.kind == TransparentDrawKind::mesh)
-            draw_meshes(BorrowedDrawList{meshes.commands[item.index]});
+            draw_meshes(BorrowedDrawList{{meshes.commands[item.index]}});
         else if (item.kind == TransparentDrawKind::billboard)
             draw_billboard(item.index);
         else
@@ -179,21 +182,59 @@ template <class View> struct TransparentOrder {
         if (list)
             draws.push_back({0, TransparentDrawKind::mesh});
     }
-    void add_billboards(const auto&, const std::vector<FixtureBillboardPass>& passes) {
-        assert(passes.size() == 1);
-        draws.push_back({0, TransparentDrawKind::billboard});
+    void add_billboards(const Engine& engine, const std::vector<FixtureBillboardPass>& passes) {
+        for (std::size_t index = 0; index < passes.size(); ++index)
+            if (engine.billboard_systems[passes[index].system.value].depth_mode !=
+                BillboardDepthMode::cutout)
+                draws.push_back({index, TransparentDrawKind::billboard});
     }
     const std::vector<TransparentDraw>& sorted() const { return draws; }
 };
-void record_billboard_pass(SDL_GPUCommandBuffer*, const auto&, const auto&,
-                           const FixtureBillboardPass&, int) {
-    draws.push_back("billboard-transparent");
+void record_billboard(const Engine& engine, const FixtureBillboardPass& pass) {
+    draws.push_back(engine.billboard_systems[pass.system.value].depth_mode ==
+                            BillboardDepthMode::cutout
+                        ? "billboard-cutout"
+                        : "billboard-transparent");
 }
-void record_dawn_billboard_pass(WGPURenderPassEncoder, const auto&, const FixtureBillboardPass&,
-                                int) {
-    draws.push_back("billboard-transparent");
+void record_billboard_pass(SDL_GPUCommandBuffer*, SDL_GPURenderPass*, const Engine& engine,
+                           const FixtureBillboardPass& pass, const SdlPassTarget&,
+                           const upstream::SceneUniforms&) {
+    record_billboard(engine, pass);
 }
-int dawn_billboard_task_scene(const FixtureBillboardPass&, std::uint32_t) { return 0; }
+void record_dawn_billboard_pass(WGPURenderPassEncoder, const Engine& engine,
+                                const FixtureBillboardPass& pass, const DawnPassTarget&,
+                                std::uint32_t) {
+    record_billboard(engine, pass);
+}
+// A scene's records of one family (pal_scene_renderables.hpp), already following it.
+template <class Records> struct FixtureSceneRecords {
+    struct Entry {
+        Records records;
+    } entry;
+    const Entry& scene(const Scene&) const { return entry; }
+};
+struct SceneSprites {
+    int pass = 0;
+    bool has_pass = true;
+};
+struct FixtureRenderables {
+    FixtureSceneRecords<std::vector<FixtureBillboardPass>> billboards{{{{{0}}, {{1}}}}};
+    FixtureSceneRecords<SceneSprites> scene_sprites;
+    FixtureEnvironments environments;
+};
+using BillboardPass = FixtureBillboardPass;
+using DawnBillboardPass = FixtureBillboardPass;
+using SceneSpritePass = int;
+using DawnSceneSpritePass = int;
+inline constexpr std::uint32_t billboard_scene_pass = invalid_handle;
+/** A blended system, a cutout one and a sprite layer, in one scene. */
+void add_renderables(Engine& engine, Scene& scene, bool sprites) {
+    engine.billboard_systems.resize(2);
+    engine.billboard_systems[1].depth_mode = BillboardDepthMode::cutout;
+    scene.state->billboard_renderables = {{0}, {1}};
+    if (sprites)
+        scene.depth_hosted_sprite_layers = {{0}};
+}
 // A task's colour-pass plan (pal_gpu_targets.hpp): these passes never split.
 struct FixturePassBreaks {
     static bool enabled() { return false; }
@@ -211,6 +252,28 @@ template <class List, class Draw, class Split>
 void draw_split_list(const auto&, FixturePassBreaks&, const List& list, Draw&& draw, Split&&) {
     draw(list);
 }
+// Both drivers' state, as the stages and the renderables' draws read it.
+struct GpuState : FixtureRenderables {
+    SDL_GPUDevice* device = nullptr;
+    SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    SDL_GPUTextureFormat frame_color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    SDL_GPUTexture* msaa_color = nullptr;
+    SDL_GPUTexture* color = nullptr;
+    int shader_pipelines = 0, shader_a2c_pipelines = 0;
+    FixturePassUniforms pass_uniforms;
+};
+struct DawnState : FixtureRenderables {
+    std::uint32_t sample_count = 4;
+    WGPUTextureFormat frame_color_format = WGPUTextureFormat_RGBA8Unorm;
+    std::vector<int> sprite_passes{10, 20, 30};
+    std::vector<WGPUTextureView> sprite_render_texture_views;
+};
+#include "renderables.hpp"
+struct FixturePassBlocks {
+    static int scene(const Scene&) { return 0; }
+    static int pass(const Scene&, std::optional<TaskHandle>) { return 0; }
+};
 struct Stages {
     Engine engine;
     Scene scene;
@@ -226,42 +289,28 @@ struct Stages {
     }
     // The opaque bucket's depth-sorted draw, whose order within the list is outside the stages.
     static void draw_render_opaque_list(int list) { draw_render_list(list); }
-    static void draw_background(BackgroundKind kind) { record_background(kind); }
-    static void draw_billboards(BillboardDepthMode mode) {
-        draws.push_back(mode == BillboardDepthMode::cutout ? "billboard-cutout"
-                                                           : "billboard-transparent");
-    }
 };
 struct SdlStages : Stages {
     SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
     SDL_GPUCommandBuffer* command = nullptr;
     SDL_GPURenderPass* pass = nullptr;
-    struct {
-        SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_4;
-        SDL_GPUTexture* msaa_color;
-        SDL_GPUTexture* color;
-        BackgroundDraws background_draws;
-        std::vector<FixtureBillboardPass> billboard_passes{1};
-        FixturePassUniforms pass_uniforms;
-    } state;
-    struct {
-        static int scene(const Scene&) { return 0; }
-    } pass_blocks;
+    GpuState state;
+    FixturePassBlocks pass_blocks;
     int* camera = nullptr;
     int matrix = 0, frame_view = 0;
+    upstream::SceneUniforms pass_scene_block;
     bool scene_matrix_bound = false;
     // Whether the pass drew so far, as a library pausing it reads.
     bool pass_drawn = false;
-    static int write_billboard_scene_block(int, const Scene&, const Engine&, const int*, int, int) {
-        return 0;
+    static upstream::SceneUniforms write_billboard_scene_block(int, const Scene&, const Engine&,
+                                                               const int*, int, int) {
+        return {};
     }
     SDL_GPUTexture* swapchain = nullptr;
     SDL_GPUTexture* visible_color = nullptr;
     // Whether the frame's swapchain image is opaque, which a translucent sprite clear ends.
     bool swapchain_opaque = true;
-    bool capture_frame = false, transmission_enabled = false, linear_scene_enabled = false,
-         has_scene_sprite_pass = true;
-    int scene_sprite_pass = 0;
+    bool capture_frame = false, transmission_enabled = false, linear_scene_enabled = false;
     std::vector<int> sprite_passes{10, 20, 30};
     std::vector<SDL_GPUTexture*> sprite_render_textures;
     // The scene's external renderables, which this build lowers none of.
@@ -272,14 +321,7 @@ struct SdlStages : Stages {
 struct DawnStages : Stages {
     WGPURenderPassEncoder pass = nullptr;
     WGPUCommandEncoder encoder = nullptr;
-    struct {
-        bool has_scene_sprite_pass = true;
-        int scene_sprite_pass = 0;
-        std::vector<int> sprite_passes{10, 20, 30};
-        std::vector<WGPUTextureView> sprite_render_texture_views;
-        BackgroundDraws background_draws;
-        std::vector<FixtureBillboardPass> billboard_passes{1};
-    } state;
+    DawnState state;
     int* camera = nullptr;
     WGPURenderPipeline bound_pipeline = nullptr;
     // Whether the pass drew so far, as a library pausing it reads.
@@ -290,6 +332,7 @@ struct DawnStages : Stages {
         } frame_camera;
     };
     static Frame current_frame() { return {}; }
+    static WGPUBindGroup pinned_frame_group(const DawnState&) { return nullptr; }
     WGPUTextureView surface_view = nullptr;
     WGPUSurfaceTexture surface_texture = WGPU_SURFACE_TEXTURE_INIT;
     WGPUTexture capture_source = nullptr;
@@ -297,13 +340,13 @@ struct DawnStages : Stages {
 #include "DawnStages.hpp"
 };
 struct Graph {
-    struct {
-        struct {
-            bool scene_stages = true;
-            bool split_linear_opaque = false;
-            RenderTextureRef depth{};
-        } render;
-    } task;
+    Engine engine;
+    Scene graph_scene;
+    FrameTaskRecord task;
+    Graph() {
+        task.kind = FrameTaskKind::render;
+        add_renderables(engine, graph_scene, true);
+    }
     int draw_matrix = 0, task_matrix = 0, task_view = 0, task_camera_record = 0, task_aspect = 0;
     int* task_camera = &task_camera_record;
     struct Matrices {
@@ -313,7 +356,6 @@ struct Graph {
         if (list)
             draws.push_back(list == 1 ? "opaque" : "transparent");
     }
-    static void draw_task_billboards(BillboardDepthMode mode) { Stages::draw_billboards(mode); }
     // The opaque bucket's depth-sorted draw, whose order within the list is outside the stages.
     static void draw_opaque_list(int list) { draw_list(list); }
 };
@@ -325,18 +367,10 @@ struct SdlGraph : Graph {
         std::optional<DepthCompare> depth_compare;
     };
     SDL_GPURenderPass* task_pass = nullptr;
-    int graph_scene = 0, graph_meshes = 0;
+    int graph_meshes = 0;
     SDL_GPUCommandBuffer* command = nullptr;
     bool scene_matrix_bound = false;
-    struct {
-        int shader_pipelines = 0, shader_a2c_pipelines = 0;
-        BackgroundDraws background_draws;
-        SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-        SDL_GPUTextureFormat frame_color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
-        std::vector<FixtureBillboardPass> billboard_passes{1};
-        FixturePassUniforms pass_uniforms;
-    } state;
+    GpuState state;
     struct {
         SDL_GPUTextureFormat color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
@@ -350,32 +384,21 @@ struct SdlGraph : Graph {
         return record.samples;
     }
     std::vector<upstream::RenderDrawLists> task_draw_lists{upstream::scene_lists};
-    MeshHandle handle{0};
-    static void draw_task_background(SDL_GPURenderPass*, MeshHandle, int, const int*,
-                                     BackgroundKind kind) {
-        record_background(kind);
-    }
-    // The pass's retained scene block a billboard program binds, written
-    // from the pass's scene, camera and matrices; the stages only order the
-    // draw.
-    struct {
-        static int pass(int, std::optional<TaskHandle>) { return 0; }
-        static int task(MeshHandle) { return 0; }
-    } pass_blocks;
-    int draw_context = 0, draw_camera = 0, draw_meshes = 0;
-    // The engine as a split pass reads it: the materials its breaks are asked about.
-    struct {
-        std::vector<MaterialRecord> materials;
-    } engine;
+    TaskHandle handle{0};
+    // The pass's retained scene blocks a background and a billboard program
+    // bind, written from the pass's scene, camera and matrices; the stages
+    // only order the draw.
+    FixturePassBlocks pass_blocks;
+    const Scene& draw_context = graph_scene;
+    int draw_camera = 0, draw_meshes = 0;
     std::optional<TaskHandle> pass_task;
-    // The retained block, as `write_billboard_scene_block` returns it.
-    static const int& write_billboard_scene_block(int, int, const auto&, const int*, int, int) {
-        static const int block = 0;
-        return block;
+    static upstream::SceneUniforms write_billboard_scene_block(int, const Scene&, const Engine&,
+                                                               int, int, int) {
+        return {};
     }
-    static const int& write_billboard_scene_block(int, int, const auto&, int, int, int) {
-        static const int block = 0;
-        return block;
+    static upstream::SceneUniforms write_pass_scene_block(int, const Scene&, const Engine&, int,
+                                                          int) {
+        return {};
     }
     // A split pass's own draws, which a plan that never splits makes none of.
     static bool sdl_command_draws_now(const upstream::RenderDrawCommand&, const auto&, int) {
@@ -384,9 +407,6 @@ struct SdlGraph : Graph {
     static void draw_one(const upstream::RenderDrawCommand&, std::nullptr_t) { assert(false); }
     // No pass here splits, so none synchronizes its transparent bindings ahead of its draws.
     bool transparent_bindings_synced = false;
-    static void draw_task_billboards(SDL_GPURenderPass*, BillboardDepthMode mode, int) {
-        Graph::draw_task_billboards(mode);
-    }
     FixturePassBreaks pass_breaks;
     std::function<SDL_GPURenderPass*()> resume_pass = [] { return nullptr; };
     // The task's external renderables, which this build lowers none of.
@@ -405,17 +425,19 @@ struct SdlGraph : Graph {
                           std::get<last - 3>(parameters), std::get<last - 2>(parameters));
     }
 #include "SdlGraphStages.hpp"
-    // The pipelines the pass draws through, which `encode` reads off the
+    // The targets the pass draws through, which `encode` reads off the
     // task's attachments before the stages it runs.
-    ShaderTaskTarget task_shader_target{};
+    ShaderTaskTarget shader_target{};
+    SdlPassTarget pass_target{};
     void graph() {
-        task_shader_target = ShaderTaskTarget{
+        shader_target = ShaderTaskTarget{
             target.color_format,
             task_depth_pointer ? (task.render.depth.source == RenderTextureSource::geometry_depth
                                       ? state.depth_format
                                       : target.depth_format)
                                : SDL_GPU_TEXTUREFORMAT_INVALID,
             target_sample_count(state, target_record), target_record.depth_compare};
+        pass_target = {shader_target.color, shader_target.depth, shader_target.samples};
         graph_stages();
     }
 };
@@ -426,13 +448,18 @@ struct DawnGraph : Graph {
     };
     struct {
         WGPUTextureFormat color_format = WGPUTextureFormat_RGBA8Unorm,
-                          depth_format = WGPUTextureFormat_Depth32Float;
+                          depth_format = WGPUTextureFormat_Depth24PlusStencil8;
         unsigned width = 640, height = 480;
     } target;
     struct {
         std::optional<DepthCompare> depth_compare;
     } target_record;
-    WGPUTextureFormat pass_depth_format = WGPUTextureFormat_Depth32Float;
+    WGPUTextureFormat pass_depth_format = WGPUTextureFormat_Depth24PlusStencil8;
+    DawnPassTarget pass_target{target.color_format, pass_depth_format, 4u};
+    WGPUTextureView borrowed_depth_view = nullptr;
+    struct {
+        bool depth = true;
+    } pass_depth;
     DawnRenderPass task_pass;
     unsigned samples = 4;
     // What the split hook resumes, which these passes never call.
@@ -443,31 +470,20 @@ struct DawnGraph : Graph {
     WGPURenderPassDescriptor pass_descriptor{};
     static void set_task_camera_viewport(WGPURenderPassEncoder, const int*, unsigned, unsigned) {}
     WGPURenderPipeline bound_pipeline = nullptr;
-    bool pass_has_depth = true;
-    int engine = 0;
     int* pass_camera = nullptr;
     const void* task_externals = nullptr;
-    MeshHandle handle{0};
+    TaskHandle handle{0};
     struct {
         upstream::RenderDrawLists draw_lists = upstream::scene_lists;
         WGPUBindGroup pinned_frame_group = nullptr;
         int view_projection = 0;
     } render_task;
-    struct {
-        BackgroundDraws background_draws;
-        std::vector<FixtureBillboardPass> billboard_passes{1};
-        DawnBackgroundArm background_arm(upstream::PinnedBackgroundArmKind kind) const {
-            return {nullptr, kind};
-        }
-    } state;
+    DawnState state;
     static void draw_list_into(WGPURenderPassEncoder, int list, unsigned, WGPURenderPipeline&, bool,
                                WGPUBindGroup, bool, std::uint32_t, int, DawnTaskTarget formats) {
         assert(formats.color == WGPUTextureFormat_RGBA8Unorm &&
-               formats.depth == WGPUTextureFormat_Depth32Float);
+               formats.depth == WGPUTextureFormat_Depth24PlusStencil8);
         draw_list(list);
-    }
-    template <class Function, class... Args> static void count_gpu_draw(Function fn, Args... args) {
-        fn(args...);
     }
 #include "DawnGraphStages.hpp"
 };
@@ -502,8 +518,11 @@ int main() {
                        (resolves ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE));
             }
     DawnStages dawn;
-    for (bool sprites : {true, false}) {
-        sdl.has_scene_sprite_pass = dawn.state.has_scene_sprite_pass = sprites;
+    for (bool sprites : {false, true}) {
+        add_renderables(sdl.engine, sdl.scene, sprites);
+        add_renderables(dawn.engine, dawn.scene, sprites);
+        sdl.state.scene_sprites.entry.records.has_pass = sprites;
+        dawn.state.scene_sprites.entry.records.has_pass = sprites;
         std::vector<std::string> expected{"skybox", "opaque"};
         if (sprites)
             expected.push_back("sprite-opaque");
@@ -558,73 +577,58 @@ int main() {
                attachments[1].red == .25);
     }
     assert(dawn.capture_source == &screenshot);
-    for (bool scene_stages : {false, true})
+    // The scene's renderables draw in every task that mirrors it, compiled
+    // default or not, and for the target the task draws.
+    for (bool mirrors : {false, true})
         for (bool ground : {false, true}) {
             SdlGraph sdl_graph;
             DawnGraph dawn_graph;
-            sdl_graph.task.render.scene_stages = dawn_graph.task.render.scene_stages = scene_stages;
-            sdl_graph.state.background_draws.ground = dawn_graph.state.background_draws.ground =
-                ground ? BackgroundKind{upstream::PinnedBackgroundArmKind::ground} : std::nullopt;
-            std::vector<std::string> expected{"opaque"};
-            if (scene_stages)
-                expected.push_back("billboard-cutout");
+            sdl_graph.task.render.auto_mirror = dawn_graph.task.render.auto_mirror = mirrors;
+            if (!ground) {
+                sdl_graph.state.environments.environment.backgrounds.pop_back();
+                dawn_graph.state.environments.environment.backgrounds.pop_back();
+            }
+            std::vector<std::string> expected;
+            if (mirrors)
+                expected.push_back("skybox");
+            expected.push_back("opaque");
+            if (mirrors)
+                expected.insert(expected.end(), {"sprite-opaque", "billboard-cutout"});
             expected.push_back("transparent");
-            if (scene_stages)
-                expected.push_back("billboard-transparent");
-            if (scene_stages && ground)
+            if (mirrors)
+                expected.insert(expected.end(), {"billboard-transparent", "sprite-transparent"});
+            if (mirrors && ground)
                 expected.push_back("ground");
             draws.clear();
             dawn_graph.graph();
             assert(draws == expected);
-            if (scene_stages)
-                expected.insert(expected.begin(), "skybox");
+            assert(!mirrors || dawn_background_target == dawn_graph.pass_target);
             for (bool depth : {false, true})
-                for (const auto samples : {SDL_GPU_SAMPLECOUNT_1, SDL_GPU_SAMPLECOUNT_4}) {
-                    sdl_graph.task_depth_pointer = depth;
-                    sdl_graph.target_record.samples = samples;
-                    draws.clear();
-                    if (scene_stages && (!depth || samples != sdl_graph.state.sample_count)) {
-                        bool rejected = false;
-                        try {
-                            sdl_graph.graph();
-                        } catch (const std::runtime_error&) {
-                            rejected = true;
-                        }
-                        assert(rejected && draws.empty());
-                        continue;
+                for (const auto samples : {SDL_GPU_SAMPLECOUNT_1, SDL_GPU_SAMPLECOUNT_4})
+                    for (const auto color : {SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                             SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT}) {
+                        sdl_graph.task_depth_pointer = depth;
+                        sdl_graph.target_record.samples = samples;
+                        sdl_graph.target.color_format = color;
+                        draws.clear();
+                        sdl_graph.graph();
+                        assert(draws == expected);
+                        assert(!mirrors || sdl_background_target == sdl_graph.pass_target);
                     }
-                    sdl_graph.graph();
-                    assert(draws == expected);
-                }
         }
     {
         SdlGraph sdl_graph;
         DawnGraph dawn_graph;
         sdl_graph.task.render.split_linear_opaque = dawn_graph.task.render.split_linear_opaque =
             true;
-        sdl_graph.task.render.scene_stages = dawn_graph.task.render.scene_stages = false;
         dawn_graph.task_pass = &dawn_pass;
         draws.clear();
         dawn_graph.graph();
-        assert((draws == std::vector<std::string>{"opaque", "end"}));
+        assert((draws == std::vector<std::string>{"skybox", "opaque", "sprite-opaque",
+                                                  "billboard-cutout", "end"}));
         draws.clear();
         sdl_graph.graph();
-        assert((draws == std::vector<std::string>{"opaque"}));
-    }
-    for (bool mismatched_color : {false, true}) {
-        SdlGraph graph;
-        graph.task_depth_pointer = true;
-        if (mismatched_color)
-            graph.target.color_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-        else
-            graph.target.depth_format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
-        draws.clear();
-        bool rejected = false;
-        try {
-            graph.graph();
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
-        assert(rejected && draws.empty());
+        assert((draws ==
+                std::vector<std::string>{"skybox", "opaque", "sprite-opaque", "billboard-cutout"}));
     }
 }

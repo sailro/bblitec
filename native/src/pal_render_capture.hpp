@@ -704,13 +704,13 @@ inline void write_material(JsonWriter& json, std::size_t index, const MaterialRe
 
     json.key("baseColorFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.base_color_fallback) {
+    for (const std::uint8_t channel : material.base_color_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();
     json.key("ormFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.orm_fallback) {
+    for (const std::uint8_t channel : material.orm_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();
@@ -1838,7 +1838,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     json.begin_object();
     json.field("kind", camera_kind_name(camera.kind));
     json.field("position", camera.position);
-    json.field("target", camera.target);
+    json.field("target", camera_target(camera));
     json.field("alpha", camera.alpha);
     json.field("beta", camera.beta);
     json.field("radius", camera.radius);
@@ -1940,16 +1940,16 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     // capture pairs against the browser's by size.
     FrameOptions every_background;
     every_background.background_flag = "1";
-    select_pinned_backgrounds(every_background, scene.environment)
-        .for_each([&](upstream::PinnedBackgroundArmKind kind) {
-            const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-            const std::vector<std::uint8_t> block =
-                upstream::pinned_background_buffers(arm, scene).mesh_block;
-            std::vector<float> floats(block.size() / sizeof(float));
-            std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
-            write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
-                              floats.data(), floats.size());
-        });
+    for (const upstream::PinnedBackgroundArmKind kind :
+         select_pinned_backgrounds(every_background, scene.environment)) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
+        const std::vector<std::uint8_t> block =
+            upstream::pinned_background_buffers(arm, scene).mesh_block;
+        std::vector<float> floats(block.size() / sizeof(float));
+        std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
+        write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
+                          floats.data(), floats.size());
+    }
 #endif
     json.end_array();
 

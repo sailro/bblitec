@@ -9,6 +9,7 @@ import {
     runGeneratedProgram,
     runHeaderFixture,
 } from "./native-fixture.js";
+import { nodeSettled } from "./language-construct-programs.js";
 
 test("IR memory safety fixture covers realm isolation, weak collections, weak engine, bounded shapes, slot recycling, coroutines and Value teardown", (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -20,6 +21,7 @@ test("IR memory safety fixture covers realm isolation, weak collections, weak en
         "/DBBLITE_WORKERS=1",
         "/DBBLITE_OFFSCREEN_SURFACES=1",
         "/DBBLITE_SCENE_NODE_TRANSFORMS=0",
+        "/DBBLITE_WEB_OBJECTS=1",
     ]);
 });
 
@@ -85,6 +87,38 @@ console.log(b);
         flags: [...OBSERVE_CONSOLE_FLAGS],
     });
 });
+
+for (const { program, keeps } of [
+    {
+        program: "replaced-closures",
+        keeps: "a closure keeps its captures while a call it makes replaces what holds it",
+    },
+    {
+        program: "removed-members",
+        keeps: "a loop keeps the member its body removes or replaces in the container",
+    },
+])
+    test(`${keeps}, under AddressSanitizer`, async (t) => {
+        const tools = optionalNativeFixtureTools(false);
+        if (!tools) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const fileName = resolve(`test/fixtures/memory-programs/${program}.ts`);
+        const source = readFileSync(fileName, "utf8");
+        const { stdout, uncaught } = await nodeSettled(source);
+        assert.equal(uncaught, undefined);
+        runGeneratedProgram(
+            tools,
+            `ir-memory-safety/${program}`,
+            compileIrSource(source, { fileName }).cpp,
+            {
+                flags: OBSERVE_CONSOLE_FLAGS,
+                expectedOutput: stdout,
+                asan: true,
+            },
+        );
+    });
 
 test("a terminated realm unwinds its program without running finally blocks or closing iterators", (t) => {
     const { cpp } = compileIrSource(

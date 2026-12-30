@@ -43,9 +43,11 @@ namespace promise_detail {
 template <typename T> struct State {
     using Fulfilled = Callback<void(const T&)>;
     using Rejected = Callback<void(std::exception_ptr)>;
+    /** Its callbacks, or in their place the coroutine that awaits the outcome. */
     struct Reaction {
         Fulfilled fulfilled;
         Rejected rejected;
+        pal::EventLoop::ContinuationId continuation = 0;
         void gc_trace(const TraceVisitor& visitor) const {
             visitor(fulfilled);
             visitor(rejected);
@@ -99,10 +101,10 @@ template <typename T> class Promise {
         virtual ~View() = default;
         virtual const void* get() const noexcept = 0;
         virtual void require_owner() const = 0;
-        virtual pal::EventLoop* event_loop() const = 0;
         virtual bool pending() const = 0;
         virtual T result() const = 0;
         virtual void observe(typename State::Fulfilled, typename State::Rejected) const = 0;
+        virtual void resumes(pal::EventLoop::ContinuationId) const = 0;
         virtual void gc_trace(const TraceVisitor&) const = 0;
     };
     template <typename U, typename Convert> struct ResultView final : View {
@@ -112,7 +114,6 @@ template <typename T> class Promise {
             : source(std::move(input)), convert(std::move(conversion)) {}
         const void* get() const noexcept override { return source.get(); }
         void require_owner() const override { source.require_owner(); }
-        pal::EventLoop* event_loop() const override { return source.event_loop(); }
         bool pending() const override { return source.pending(); }
         T result() const override { return convert(source.result_value()); }
         void observe(typename State::Fulfilled fulfilled,
@@ -125,6 +126,9 @@ template <typename T> class Promise {
                         std::get<1>(environment).snapshot()(std::get<0>(environment)(value));
                     }),
                 std::move(rejected));
+        }
+        void resumes(pal::EventLoop::ContinuationId continuation) const override {
+            source.resumes(continuation);
         }
         void gc_trace(const TraceVisitor& visitor) const override {
             visitor(source);
@@ -230,12 +234,15 @@ public:
             view_->observe(std::move(fulfilled), std::move(rejected));
             return;
         }
-        state_->handled = true;
-        Reaction reaction{std::move(fulfilled), std::move(rejected)};
-        if (std::holds_alternative<std::monostate>(state_->outcome))
-            state_->reactions.push_back(std::move(reaction));
+        react({std::move(fulfilled), std::move(rejected)});
+    }
+    /** Resumes the coroutine of `continuation` in the turn a reaction would run in. */
+    void resumes(pal::EventLoop::ContinuationId continuation) const {
+        require_owner();
+        if (view_)
+            view_->resumes(continuation);
         else
-            enqueue(std::move(reaction));
+            react({{}, {}, continuation});
     }
     template <typename F> auto then(F callback) const {
         using Returned = std::invoke_result_t<F&, const T&>;
@@ -336,11 +343,7 @@ public:
         std::shared_ptr<View> view;
         bool await_ready() const noexcept { return false; }
         template <typename P> void await_suspend(std::coroutine_handle<P> continuation) {
-            const auto id = continuation.promise().continuation;
-            const Promise source(state, view);
-            auto* loop = source.event_loop();
-            source.observe([loop, id](const T&) { loop->resume_continuation(id); },
-                           [loop, id](std::exception_ptr) { loop->resume_continuation(id); });
+            Promise(state, view).resumes(continuation.promise().continuation);
         }
         T await_resume() const { return Promise(state, view).result_value(); }
     };
@@ -406,7 +409,6 @@ private:
         if (view_)
             throw std::logic_error("A promise result view does not expose a resolver.");
     }
-    pal::EventLoop* event_loop() const { return view_ ? view_->event_loop() : &state_->jobs(); }
     T result_value() const {
         if (view_)
             return view_->result();
@@ -435,7 +437,18 @@ private:
         for (auto& reaction : reactions)
             enqueue(std::move(reaction));
     }
+    void react(Reaction reaction) const {
+        state_->handled = true;
+        if (std::holds_alternative<std::monostate>(state_->outcome))
+            state_->reactions.push_back(std::move(reaction));
+        else
+            enqueue(std::move(reaction));
+    }
     void enqueue(Reaction reaction) const {
+        if (reaction.continuation) {
+            state_->jobs().queue_resumption(reaction.continuation);
+            return;
+        }
         state_->jobs().queue_microtask([state = state_, reaction = std::move(reaction)] {
             if (const auto* value = std::get_if<1>(&state->outcome))
                 reaction.fulfilled(*value);
@@ -445,6 +458,30 @@ private:
     }
     std::shared_ptr<State> state_;
     std::shared_ptr<View> view_;
+};
+
+/** What `await` waits for: a promise, or the turn a value that is none takes. */
+template <typename T> class Awaited {
+public:
+    explicit Awaited(T value) : source_(std::in_place_index<0>, std::move(value)) {}
+    explicit Awaited(const Promise<T>& promise)
+        : source_(std::in_place_index<1>, promise.operator co_await()) {}
+    bool await_ready() const noexcept { return false; }
+    template <typename P> void await_suspend(std::coroutine_handle<P> continuation) {
+        if (auto* promise = std::get_if<1>(&source_)) {
+            promise->await_suspend(continuation);
+            return;
+        }
+        pal::EventLoop::current().queue_resumption(continuation.promise().continuation);
+    }
+    T await_resume() {
+        if (const auto* promise = std::get_if<1>(&source_))
+            return promise->await_resume();
+        return std::move(std::get<0>(source_));
+    }
+
+private:
+    std::variant<T, typename Promise<T>::Awaiter> source_;
 };
 
 inline std::string promise_error_message(std::exception_ptr error) {

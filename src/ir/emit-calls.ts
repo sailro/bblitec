@@ -335,29 +335,26 @@ export function call(
                     node,
                     `super() of the library's ${callee.name} is not spelled yet.`,
                 );
-            if (expression.arguments.length > 1)
-                return refuse(
-                    node,
-                    "An error's options (its cause) are not spelled yet.",
-                );
             if (expression.arguments.some((argument) => argument.spread))
                 return refuse(
                     node,
                     "A spread argument of super() of a library error is not spelled.",
                 );
-            const [message] = this.dynamicCallArguments(
+            const { operands } = this.dynamicCallArguments(
                 expression.arguments,
                 scope,
                 node,
-            ).operands;
+            );
+            const given = operands.map(({ cpp }) => cpp);
             return {
-                cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? UNDEFINED_VALUE_CPP})`,
+                cpp: `bbl::ir::construct_error(${["self", ...(given.length > 0 ? given : [UNDEFINED_VALUE_CPP])].join(", ")})`,
                 held: "void",
             };
         }
         case "private":
             return this.privateMethodCall(
-                callee,
+                this.operand(callee.receiver, scope),
+                callee.name,
                 expression.arguments,
                 scope,
                 node,
@@ -497,15 +494,42 @@ export function call(
                 this.engineProgram?.heldViewDefinitions?.has(expression)
                     ? HELD_VIEW_DEFINITION
                     : callee.name,
-                callee.receiver && !this.erasedSurfaceCanvas(callee.receiver)
-                    ? this.receiverOperand(callee.receiver, scope)
-                    : undefined,
+                !callee.receiver || this.erasedSurfaceCanvas(callee.receiver)
+                    ? undefined
+                    : callee.name.startsWith(OBJECT_METHODS)
+                      ? {
+                            ...checkedReceiver(
+                                this,
+                                this.receiverOperand(callee.receiver, scope),
+                                callee.name.slice(OBJECT_METHODS.length),
+                                node,
+                            ),
+                            effects: true,
+                        }
+                      : this.receiverOperand(callee.receiver, scope),
                 expression.arguments,
                 scope,
                 expression,
             );
         }
     }
+}
+
+/** The library methods every object has, by the prefix of their names. */
+const OBJECT_METHODS = "Object.prototype.";
+
+/** `receiver` as the object a call of its `name` reads the method of: a null or an undefined one throws there. */
+function checkedReceiver(
+    emitter: ProgramEmitter,
+    receiver: Operand,
+    name: string,
+    node: ts.Node,
+): Operand {
+    return {
+        ...receiver,
+        cpp: `bbl::ir::checked_receiver(${emitter.boxed(receiver, node)}, ${stringLiteral(name)})`,
+        held: "value",
+    };
 }
 
 /**
@@ -697,14 +721,7 @@ export function methodCall(
     }
     const cache = this.cache("MethodCache");
     return this.sequenced(
-        [
-            {
-                ...receiver,
-                cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${stringLiteral(name)})`,
-                held: "value",
-            },
-            ...operands,
-        ],
+        [checkedReceiver(this, receiver, name, node), ...operands],
         ([object, ...values]) => ({
             cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, ${array(values)})`,
             held: "value",
@@ -850,9 +867,7 @@ export function closedMethodCall(
             site,
         );
     const receiverChecked: Operand = {
-        ...receiver,
-        cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`,
-        held: "value",
+        ...checkedReceiver(this, receiver, name, node),
         effects: true,
     };
     const sealedSingle =
@@ -1550,7 +1565,7 @@ export function classMethodCall(
         `bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)`,
     );
     const slow = `bbl::ir::call_method(object, ${key}, ${cache}, ${pack})`;
-    const receiverCpp = `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`;
+    const receiverCpp = checkedReceiver(this, receiver, name, node).cpp;
     // The method's result held as its body holds it: an override's,
     // which the boxed call returns, is converted, checked, to it.
     if (result !== "value")
@@ -1903,18 +1918,18 @@ export function privateMemberCall(
 /** `receiver.#m(...)`: a private method called directly, or a field's function called on the receiver. */
 export function privateMethodCall(
     this: ProgramEmitter,
-    callee: IrCallee & { kind: "private" },
+    receiver: Operand,
+    name: IrPrivateName,
     args: readonly IrArgument[],
     scope: Scope,
     node: ts.Node,
 ): Spelled {
-    const receiver = this.operand(callee.receiver, scope);
     const boxed: Operand = {
         ...receiver,
         cpp: this.boxed(receiver, node),
         held: "value",
     };
-    const member = callee.name.member;
+    const member = name.member;
     if (member.kind === "method") {
         const fn = member.function;
         const { operands, spell, bindOnce } = this.callArguments(
@@ -1929,7 +1944,7 @@ export function privateMethodCall(
                 this.privateMemberCall(
                     fn,
                     self!,
-                    callee.name,
+                    name,
                     spell(values),
                     scope,
                     node,
@@ -1944,7 +1959,7 @@ export function privateMethodCall(
         );
     const { operands, array } = this.dynamicCallArguments(args, scope, node);
     return this.sequenced([boxed, ...operands], ([self, ...values]) => ({
-        cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, ${array(values)})`,
+        cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(name)!}, ${array(values)})`,
         held: "value",
     }));
 }
@@ -2451,6 +2466,37 @@ export function chainLink(
                     );
                     return as({
                         cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(this.unwrapNativeHeld(receiver.held)) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                        held: "value",
+                    });
+                }
+                case "private": {
+                    const receiver = object(
+                        callee.receiver,
+                        callee.optional,
+                        true,
+                    );
+                    if (!link.optional || callee.name.member.kind === "method")
+                        return as(
+                            this.privateMethodCall(
+                                receiver,
+                                callee.name,
+                                link.arguments,
+                                scope,
+                                node,
+                            ),
+                        );
+                    // `o.#f?.()`: the field's or getter's value is tested, then called on `o`.
+                    const self = this.boxed(receiver, node);
+                    const method = presentPast(
+                        hold(this.privateRead(self, callee.name, scope, node)),
+                    );
+                    const { operands, array } = this.dynamicCallArguments(
+                        link.arguments,
+                        scope,
+                        node,
+                    );
+                    return as({
+                        cpp: `bbl::ir::call(${this.boxed(method, node)}, ${self}, ${array(operands.map((operand) => operand.cpp))})`,
                         held: "value",
                     });
                 }

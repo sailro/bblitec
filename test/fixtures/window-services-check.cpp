@@ -97,6 +97,17 @@ static bool fixture_set_window_fullscreen(SDL_Window* window, bool fullscreen) {
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
 }
+// A display of its own size, which no default names.
+static bool fixture_display_bounds(SDL_DisplayID, SDL_Rect* bounds) {
+    *bounds = {0, 0, 1600, 900};
+    return true;
+}
+static bool fixture_display_usable_bounds(SDL_DisplayID, SDL_Rect* bounds) {
+    *bounds = {20, 0, 1580, 860};
+    return true;
+}
+#define SDL_GetDisplayBounds fixture_display_bounds
+#define SDL_GetDisplayUsableBounds fixture_display_usable_bounds
 #define SDL_CreateWindow hidden_window
 #define SDL_ShowMessageBox fixture_show_message_box
 #define SDL_SetWindowFullscreen fixture_set_window_fullscreen
@@ -106,6 +117,8 @@ static SDL_Window* hidden_window(const char* title, int width, int height, SDL_W
 #undef SDL_SetWindowFullscreen
 #undef SDL_ShowMessageBox
 #undef SDL_CreateWindow
+#undef SDL_GetDisplayUsableBounds
+#undef SDL_GetDisplayBounds
 #include "pal_media_query.cpp"
 #include "window-frame-unit-fixture.hpp"
 

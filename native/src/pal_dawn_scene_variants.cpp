@@ -359,13 +359,14 @@ void bind_area_light_emission_slots(const DawnAreaLightEmission* area_light_emis
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_MATERIALS &&                     \
     BBLITE_PINNED_MATERIALS
 PinnedResource
-state_resource_for(const DawnState& state, upstream::MaterialTextureSource source,
+state_resource_for(const DawnState& state, const Scene& scene,
+                   upstream::MaterialTextureSource source,
                    [[maybe_unused]] const DawnAreaLightEmission* area_light_emission) {
     switch (source) {
     case upstream::MaterialTextureSource::environment_cube:
-        return PinnedResource{state.environment_cube_view, state.default_sampler};
+        return PinnedResource{state.environments.of(scene).cube_view, state.default_sampler};
     case upstream::MaterialTextureSource::brdf_lut:
-        return PinnedResource{state.brdf_view, state.clamp_sampler};
+        return PinnedResource{state.environments.of(scene).brdf_view, state.clamp_sampler};
     case upstream::MaterialTextureSource::scene_color:
         return PinnedResource{state.transmission_color_view, state.transmission_sampler};
 #if BBLITE_RECT_AREA_LIGHTS
@@ -469,7 +470,7 @@ PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scen
             return PinnedResource{mesh.views[slot->slot], mesh.samplers[slot->slot]};
         }
         const PinnedResource resource =
-            state_resource_for(state, slot->source, area_light_emission);
+            state_resource_for(state, scene, slot->source, area_light_emission);
         if (resource.view != nullptr)
             return resource;
         switch (slot->source) {
@@ -1150,8 +1151,9 @@ WGPUPipelineLayout standard_pipeline_layout_for(DawnState& state, std::size_t va
 }
 
 WGPUBindGroup build_standard_draw_group(
-    DawnState& state, DawnMesh& mesh, const MaterialRecord* material, std::size_t variant,
-    WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms, WGPUBuffer uv_uniforms,
+    DawnState& state, const Scene& scene, DawnMesh& mesh, const MaterialRecord* material,
+    std::size_t variant, WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
+    WGPUBuffer uv_uniforms,
     // Bound only when the composed variant declares the extension's block,
     // which is a reflected binding name rather than a compile-time fact --
     // the same shape `geometry_params` takes below.
@@ -1251,7 +1253,7 @@ WGPUBindGroup build_standard_draw_group(
                 view = diffuse_render_view;
                 sampler = state.clamp_sampler;
             } else if (const PinnedResource scene_owned =
-                           state_resource_for(state, row.source, area_light_emission);
+                           state_resource_for(state, scene, row.source, area_light_emission);
                        scene_owned.view != nullptr) {
                 // A scene-owned row (the area LTC pairs and emission array),
                 // resolved the way the PBR family's are.
@@ -1487,7 +1489,7 @@ void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshe
             }
             if (!draw_state.group) {
                 draw_state.group = build_standard_draw_group(
-                    state, mesh, material, variant, draw_state.mesh_uniforms,
+                    state, scene, mesh, material, variant, draw_state.mesh_uniforms,
                     colour_state.material_uniforms, colour_state.uv_uniforms,
                     colour_state.uv_transform_uniforms, colour_state.mesh_opacity_uniforms,
                     colour_state.parallax_uniforms, geometry.pinned_geometry_params,
@@ -2219,16 +2221,12 @@ WGPUBindGroup build_node_draw_group(
     if (view.env.present) {
         // `pushEnvBindGroupEntries` binds the scene's own EnvironmentTextures,
         // which is what the material families already sample here.
-        if (!state.environment_cube_view || !state.brdf_view) {
-            dawn_error("a node graph reaches the environment in a scene that "
-                       "loaded none.");
-        }
         // Which of our resources each role names is the slot table's
         // answer, the same one `pinned_resource_for` gives the other
         // families -- the graph's names join it by source.
         const auto pair = [&](std::uint32_t texture_binding, std::uint32_t sampler_binding,
                               upstream::MaterialTextureSource source) {
-            const PinnedResource resource = state_resource_for(state, source, nullptr);
+            const PinnedResource resource = state_resource_for(state, scene, source, nullptr);
             WGPUBindGroupEntry texture = WGPU_BIND_GROUP_ENTRY_INIT;
             texture.binding = texture_binding;
             texture.textureView = resource.view;

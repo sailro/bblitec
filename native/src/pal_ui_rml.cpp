@@ -194,6 +194,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         Rml::Factory::RegisterElementInstancer("summary", &summary_instancer);
         Rml::Factory::RegisterElementInstancer("canvas", &canvas_instancer);
         Rml::Factory::RegisterElementInstancer("select", &select_instancer);
+        Rml::Factory::RegisterElementInstancer("textarea", &textarea_instancer);
 #if BBLITE_UI_INLINE_SVG
         Rml::Factory::RegisterElementInstancer("svg", &svg_instancer);
 #endif
@@ -204,6 +205,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         scrollbar_properties = register_ui_scrollbar_properties();
         control_scheme_properties = register_ui_control_scheme_properties();
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-range", &range_decorator);
+        Rml::Factory::RegisterDecoratorInstancer("bbl-native-radio", &radio_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-control-mark",
                                                  &control_mark_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-select-arrow",
@@ -212,6 +214,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                                  &control_arrow_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-search-cancel",
                                                  &search_cancel_decorator);
+        Rml::Factory::RegisterDecoratorInstancer("bbl-native-resize-grip", &resize_grip_decorator);
 #if defined(_WIN32)
         platform_fonts = std::make_unique<Win32UiFontEngine>(*Rml::GetFontEngineInterface());
 #elif defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
@@ -357,6 +360,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             throw std::runtime_error("RmlUi document creation failed.");
         }
         document->SetPseudoClass("root", true);
+        document->AddEventListener(Rml::EventId::Click, &click_listener, true);
         document_head = document->AppendChild(
             Rml::Factory::InstanceElement(document, "*", "head", Rml::XMLAttributes{}));
         document_body = document->AppendChild(
@@ -423,7 +427,6 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // sync_tree already advanced projected_revision. Publish the initial boxes and
         // requested styles now, even when the first update has no layout changes.
         sync_client_rects(true);
-#if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
         input.hit_test = [this](double x, double y) -> DomPointerHit {
             if (this->engine.pointer_locked && this->engine.pointer_lock_canvas) {
@@ -589,14 +592,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // A canceled click still releases the press chain and ends a drag.
         // A textarea resize owns its press instead of handing it to RmlUi.
         input.end_withheld_press = [this] {
-            if (resizing.value != invalid_handle) {
-                resizing = {};
+            if (grip_drag) {
+                grip_drag.reset();
             } else {
                 context->ProcessMouseButtonUp(0, RmlSDL::GetKeyModifierState(), false);
                 input_pseudo_states_dirty = true;
             }
         };
-#endif
     } catch (...) {
         shutdown_rml(*this);
         throw;
@@ -810,7 +812,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool targeted_metric = runtime.metric_target.value != invalid_handle;
     const bool defer_paint = targeted_metric || defer_paint_only;
     const bool text_selection_pending =
-        runtime.projected_text_selection_revision != runtime.engine.ui_text_selection_revision;
+        runtime.projected_control_requests.text_selection.revision !=
+        runtime.engine.ui_control_requests.text_selection.revision;
     const auto active_focus = ui_active_element(runtime.engine);
     const bool suppressed_focus =
         active_focus.value != invalid_handle && active_focus == runtime.suppressed_hidden_focus &&
@@ -854,8 +857,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool focus_changed = runtime.sync_focus();
     const UiElementHandle next_focused = runtime.projected_focused;
     const bool selection_changed = runtime.sync_text_selection();
+    const bool picker_opened = runtime.sync_color_picker();
     const bool focus_within_changed = runtime.sync_focus_within();
-    if (focus_changed || selection_changed || focus_within_changed)
+    if (focus_changed || selection_changed || focus_within_changed || picker_opened)
         update_pre_layout();
     std::vector<std::uint32_t> hover_changed_indices;
     // Synchronous forced layout probes skip pointer hit-testing, so unchanged

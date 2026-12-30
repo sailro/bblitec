@@ -275,21 +275,22 @@ WGPUTexture create_environment_texture(DawnState& state, const EnvironmentState&
     return create_environment_texture(state.device, state.queue, environment, layers);
 }
 
-void upload_environment(DawnState& state, const EnvironmentState& environment) {
-    const auto texture = create_environment_texture(state, environment);
-    if (!texture)
-        return;
-    if (state.environment_cube_view) {
-        wgpuTextureViewRelease(state.environment_cube_view);
-    }
-    if (state.environment_cube) {
-        wgpuTextureRelease(state.environment_cube);
-    }
-    state.environment_cube = texture;
+WGPUTextureView dawn_cube_view(WGPUTexture texture) {
     WGPUTextureViewDescriptor view_descriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
     view_descriptor.dimension = WGPUTextureViewDimension_Cube;
     view_descriptor.arrayLayerCount = 6;
-    state.environment_cube_view = create_dawn_texture_view(texture, &view_descriptor);
+    return create_dawn_texture_view(texture, &view_descriptor);
+}
+
+void upload_environment(DawnState& state, DawnSceneEnvironment& uploaded,
+                        const EnvironmentState& environment) {
+    uploaded.cube = create_environment_texture(state, environment);
+    if (!uploaded.cube)
+        uploaded.cube = create_solid_texture(state, std::vector<std::uint8_t>(8, 0),
+                                             WGPUTextureFormat_RGBA16Float, 6);
+    uploaded.cube_view = dawn_cube_view(uploaded.cube);
+    uploaded.brdf = create_brdf_texture(state.device, state.queue, environment);
+    uploaded.brdf_view = create_dawn_texture_view(uploaded.brdf, nullptr);
 }
 #endif
 
@@ -353,15 +354,6 @@ WGPUTexture create_brdf_texture(WGPUDevice device, WGPUQueue queue,
         half_pixels.data(), half_pixels.size() * sizeof(std::uint16_t), width * 8, "brdf");
 }
 
-void upload_brdf(DawnState& state, const EnvironmentState& environment) {
-    const auto texture = create_brdf_texture(state.device, state.queue, environment);
-    if (state.brdf_view)
-        wgpuTextureViewRelease(state.brdf_view);
-    if (state.brdf_texture)
-        wgpuTextureRelease(state.brdf_texture);
-    state.brdf_texture = texture;
-    state.brdf_view = create_dawn_texture_view(texture, nullptr);
-}
 #endif
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_RECT_AREA_LIGHTS
@@ -544,13 +536,6 @@ WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& env
     return texture.release();
 }
 
-WGPUTextureView dawn_cube_view(WGPUTexture texture) {
-    WGPUTextureViewDescriptor view_descriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    view_descriptor.dimension = WGPUTextureViewDimension_Cube;
-    view_descriptor.arrayLayerCount = 6;
-    return create_dawn_texture_view(texture, &view_descriptor);
-}
-
 WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format) {
     switch (format) {
     case upstream::PinnedVertexFormat::float32x2:
@@ -563,22 +548,12 @@ WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format) {
     throw std::runtime_error("Unmapped pinned vertex format.");
 }
 
-void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& environment,
-                                 std::vector<PinnedBackgroundArmBuffers> arms) {
-    for (auto& [kind, data] : arms) {
-        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-        DawnBackgroundArm resources;
-        resources.arm = &arm;
-        const std::span<const upstream::PinnedVariantBinding> rows(
-            upstream::pinned_background_bindings.data() + arm.first_binding, arm.binding_count);
-        const DawnLayoutKey key{DawnLayoutFamily::background, static_cast<std::size_t>(kind)};
-        WGPUBindGroupLayout group_layout = state.layouts.group(state.device, key, [&] {
-            return reflected_group_layout_entries(
-                {}, rows, [](const upstream::PinnedVariantBinding&) { return false; });
-        });
-        WGPUPipelineLayout pipeline_layout = state.layouts.pipeline(state.device, key, [&] {
-            return std::vector<WGPUBindGroupLayout>{pinned_frame_layout_for(state), group_layout};
-        });
+/** An arm's pipeline for `target`, its vertex layouts, rasterizer, depth write and blend its own. */
+static const DawnRenderPipeline& background_arm_pipeline(DawnState& state,
+                                                         DawnBackgroundArm& resources,
+                                                         const DawnPassTarget& target) {
+    return resources.pipelines.get(target, [&](const DawnPassTarget& signature) {
+        const upstream::PinnedBackgroundArm& arm = *resources.arm;
         DawnShaderModule vertex{load_wgsl_module(state, std::string(arm.vertex_stem))};
         DawnShaderModule fragment{load_wgsl_module(state, std::string(arm.fragment_stem))};
         std::vector<WGPUVertexAttribute> attributes;
@@ -608,7 +583,7 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
             buffers[slot].attributes = attributes.data() + first;
         }
         WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.layout = pipeline_layout;
+        descriptor.layout = resources.layout;
         descriptor.vertex.module = vertex;
         descriptor.vertex.bufferCount = buffers.size();
         descriptor.vertex.buffers = buffers.data();
@@ -617,15 +592,16 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         descriptor.primitive.cullMode =
             arm.cull == upstream::RenderCullMode::back ? WGPUCullMode_Back : WGPUCullMode_None;
         WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-        depth_stencil.format = WGPUTextureFormat_Depth24PlusStencil8;
+        depth_stencil.format = signature.depth;
         depth_stencil.depthWriteEnabled =
             arm.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        depth_stencil.depthCompare = dawn_depth_compare(upstream::pinned_depth_compare);
-        descriptor.depthStencil = &depth_stencil;
-        descriptor.multisample.count = state.sample_count;
+        depth_stencil.depthCompare = dawn_depth_compare(signature.depth_compare);
+        if (signature.depth != WGPUTextureFormat_Undefined)
+            descriptor.depthStencil = &depth_stencil;
+        descriptor.multisample.count = signature.samples;
         descriptor.multisample.mask = ~0u;
         WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-        color_target.format = state.frame_color_format;
+        color_target.format = signature.color;
         const WGPUBlendState blend = blend_state_from(arm.blend_factors);
         if (arm.blend)
             color_target.blend = &blend;
@@ -634,12 +610,33 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         fragment_state.targetCount = 1;
         fragment_state.targets = &color_target;
         descriptor.fragment = &fragment_state;
-        resources.pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!resources.pipeline) {
+        DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
+        if (!pipeline)
             dawn_error(
                 ("background pipeline " + std::string(arm.fragment_stem) + " creation failed.")
                     .c_str());
-        }
+        return pipeline;
+    });
+}
+
+void create_dawn_background_arms(DawnState& state, DawnSceneEnvironment& scene,
+                                 const EnvironmentState& environment,
+                                 std::vector<PinnedBackgroundArmBuffers> arms,
+                                 const std::vector<DawnPassTarget>& targets) {
+    for (auto& [kind, data] : arms) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
+        DawnBackgroundArm resources;
+        resources.arm = &arm;
+        const std::span<const upstream::PinnedVariantBinding> rows(
+            upstream::pinned_background_bindings.data() + arm.first_binding, arm.binding_count);
+        const DawnLayoutKey key{DawnLayoutFamily::background, static_cast<std::size_t>(kind)};
+        WGPUBindGroupLayout group_layout = state.layouts.group(state.device, key, [&] {
+            return reflected_group_layout_entries(
+                {}, rows, [](const upstream::PinnedVariantBinding&) { return false; });
+        });
+        resources.layout = state.layouts.pipeline(state.device, key, [&] {
+            return std::vector<WGPUBindGroupLayout>{pinned_frame_layout_for(state), group_layout};
+        });
         for (std::vector<std::uint8_t>& bytes : data.vertex) {
             resources.vertex_buffers.emplace_back(
                 create_padded_buffer(state, WGPUBufferUsage_Vertex, std::move(bytes)));
@@ -672,7 +669,7 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::hdr_skybox:
-            view = state.environment_cube_view;
+            view = scene.cube_view;
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::image_skybox:
@@ -712,13 +709,15 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
             dawn_error(("background group " + std::string(arm.fragment_stem) + " creation failed.")
                            .c_str());
         }
-        state.background_arms.push_back(std::move(resources));
+        for (const DawnPassTarget& target : targets)
+            static_cast<void>(background_arm_pipeline(state, resources, target));
+        scene.backgrounds.push_back(std::move(resources));
     }
 }
 
-void draw_dawn_background_arm(WGPURenderPassEncoder pass, const DawnBackgroundArm& arm,
-                              WGPUBindGroup frame_group) {
-    wgpuRenderPassEncoderSetPipeline(pass, arm.pipeline);
+void draw_dawn_background_arm(DawnState& state, WGPURenderPassEncoder pass, DawnBackgroundArm& arm,
+                              const DawnPassTarget& target, WGPUBindGroup frame_group) {
+    wgpuRenderPassEncoderSetPipeline(pass, background_arm_pipeline(state, arm, target));
     wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_group, 0, nullptr);
     wgpuRenderPassEncoderSetBindGroup(pass, 1, arm.group, 0, nullptr);
     for (std::size_t slot = 0; slot < arm.vertex_buffers.size(); ++slot) {

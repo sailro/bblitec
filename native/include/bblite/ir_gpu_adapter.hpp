@@ -38,8 +38,8 @@ struct GpuAdapterRequests {
 [[nodiscard]] inline Value request_device(const Value& self) {
     auto& requests = js::realm_scratch<GpuAdapterRequests>();
     if (!requests.engine || !strict_equals(self, requests.adapter))
-        return promise_reject(
-            make_error("OperationError", "The native host makes a GPU device for an engine only."));
+        return promise_reject(make_dom_exception(
+            "The native host makes a GPU device for an engine only.", "OperationError"));
     const Value device = box_engine(gpu_device_identity(*requests.engine));
     requests.adapter = Value();
     requests.engine = nullptr;

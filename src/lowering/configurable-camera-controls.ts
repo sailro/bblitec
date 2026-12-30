@@ -17,6 +17,7 @@ import { recordAt } from "../compiler/record-access.js";
 import {
     cameraScalarWrite,
     cameraVectorComponentWrite,
+    cameraVectorSet,
 } from "../compiler/camera-setters.js";
 import {
     cameraControlLifecycleHelpers,
@@ -97,10 +98,8 @@ function freeCameraBindings(): Map<string, PinnedBinding> {
 function freeCameraCalls(): Map<string, PinnedCallSpelling> {
     const calls = new Map<string, PinnedCallSpelling>();
     calls.set("keys.has", (args) => `pressed(${args.join(", ")})`);
-    calls.set(
-        "camera.target.set",
-        (args) =>
-            `set_camera_vector(camera, &CameraRecord::target, Vec3d{${args.join(", ")}})`,
+    calls.set("camera.target.set", (args) =>
+        cameraVectorSet("camera", "target", `Vec3d{${args.join(", ")}}`),
     );
     return calls;
 }

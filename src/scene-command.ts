@@ -75,6 +75,7 @@ import {
 } from "./tooling/generated-readers.js";
 import {
     enableGpuDebug,
+    measuredBuildDirectory,
     resolveNativeExecutable,
     runMeasured,
     withEnvironment,
@@ -132,6 +133,7 @@ import {
 } from "./scene-diagnosis.js";
 import { holdDistLock } from "./dist-lock.js";
 import { runNeutralityReport } from "./scene-neutrality.js";
+import { emissionReport } from "./emission-report.js";
 import { verifyStatus } from "./verify-status.js";
 import {
     canonicalCompiledBackend,
@@ -453,7 +455,7 @@ async function specializePhysicsDebugGeometry(
     // so the scene's own build is named directly. The run still goes
     // through the measured-run gate: the payload beside the executable is
     // verified and the npm_* variables are scrubbed.
-    runMeasured(resolveNativeExecutable(undefined, scene.buildDirectory), {
+    runMeasured(resolveNativeExecutable(undefined, scene), {
         generatedDirectory: scene.output,
         arguments: ["--physics-constructor-inputs", inputPath],
         timeoutMs: 60_000,
@@ -1357,10 +1359,11 @@ function runStatus(idOrSource: string, parsed: ParsedFlags): boolean {
     const backend = optionalBackend(parsed, "status");
     if (run) holdDistLock(`status ${idOrSource}`);
     const scene = resolveScene(idOrSource);
-    const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
+    const measured = backend === undefined ? undefined : [backend];
+    const executable = resolveNativeExecutable(undefined, scene, measured);
     const status = readSceneStatus(
         scene.output,
-        compiledBuildDirectory(scene.buildDirectory),
+        measuredBuildDirectory(scene, measured),
         executable,
         generationIsCurrent(scene, compilerArguments(scene)),
     );
@@ -1419,16 +1422,17 @@ async function runDeclaredCheck(
     const tree = spec.twin ? twinScene(scene) : scene;
     if (spec.twin) await processTwin(tree);
     const phase = parsed.values.get("--phase");
+    const backends = measuredBackends(parsed.values.get("--backend"), "check");
     const verdict = await runCheck({
         checkId,
         scene,
         spec,
         target: {
             output: tree.output,
-            buildDirectory: compiledBuildDirectory(tree.buildDirectory),
-            executable: resolveNativeExecutable(undefined, tree.buildDirectory),
+            buildDirectory: measuredBuildDirectory(tree, backends),
+            executable: resolveNativeExecutable(undefined, tree, backends),
         },
-        backends: measuredBackends(parsed.values.get("--backend"), "check"),
+        backends,
         ...(phase !== undefined ? { phase } : {}),
         keep: parsed.flags.has("--keep"),
     });
@@ -1671,6 +1675,14 @@ const COMMANDS: readonly CommandSpec[] = [
         lock: true,
     },
     {
+        name: "emission",
+        argument: "<generated>",
+        flags: { value: ["--previous"] },
+        summary:
+            "constructs the generated C++ of a program holds more or less often than --previous <generated>, an earlier generation of it",
+        lock: false,
+    },
+    {
         name: "survey",
         argument: "<id|source.ts|page.html|all>",
         flags: { value: ["--previous", ...AD_HOC_SOURCE_FLAGS] },
@@ -1872,6 +1884,13 @@ async function main(args: readonly string[]): Promise<void> {
         case "neutrality":
             if (!runNeutralityReport(id!).neutral) process.exitCode = 1;
             return;
+        case "emission": {
+            const previous = parsed.values.get("--previous");
+            if (previous === undefined)
+                throw new Error("emission requires --previous <generated>.");
+            for (const line of emissionReport(previous, id!)) console.log(line);
+            return;
+        }
         case "survey":
             await runSurvey(id!, parsed);
             return;

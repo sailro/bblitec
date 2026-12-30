@@ -70,6 +70,40 @@ std::string sprite_program_stem(std::uint32_t program, const SpriteLayerPipeline
 /** Fixed pipeline identity for layers targeting the same scene pass. */
 bool sprite_scene_pipeline_compatible(const Sprite2DLayerRecord& left,
                                       const Sprite2DLayerRecord& right);
+
+/**
+ * A scene's layer pipelines for one target (`getOrCreateSpritePipeline`): the
+ * layers of one fixed state, program and instance layout share one, and each
+ * layer names its own by its place in the scene pass.
+ */
+template <class Pipeline> class SceneSpritePipelines {
+public:
+    /** Names a pipeline for each of `handles`, creating the ones no earlier layer has. */
+    template <class Create>
+    void cover(const Engine& engine, const std::vector<Sprite2DLayerHandle>& handles,
+               Create&& create) {
+        for (std::size_t index = layers_.size(); index < handles.size(); ++index) {
+            const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handles[index]);
+            std::size_t owner = 0;
+            while (owner < index && !sprite_scene_pipeline_compatible(
+                                        handle_at(engine.sprite_layers, handles[owner]), layer))
+                ++owner;
+            if (owner < index) {
+                layers_.push_back(layers_[owner]);
+            } else {
+                layers_.push_back(pipelines_.size());
+                pipelines_.push_back(create(layer, index));
+            }
+        }
+    }
+    [[nodiscard]] const Pipeline& at(std::size_t layer) const {
+        return pipelines_[layers_.at(layer)];
+    }
+
+private:
+    std::vector<Pipeline> pipelines_;
+    std::vector<std::size_t> layers_;
+};
 #endif
 
 #if BBLITE_HAS_SPRITES
@@ -234,18 +268,28 @@ struct BillboardDrawPlan {
 BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
                                       std::uint32_t sample_count);
 
+/** What building one system's pipeline for a target reads, snapshotted from its record. */
+struct BillboardPipelineSource {
+    BillboardDrawPlan plan{};
+    SpriteBlendDescriptor blend{};
+    SpriteBlendDescriptor add_pass_blend{};
+    /** The system's own compare, else its target's. */
+    DepthCompare depth_compare{};
+};
+
+BillboardPipelineSource billboard_pipeline_source(const BillboardSystemRecord& system,
+                                                  std::uint32_t sample_count,
+                                                  DepthCompare target_compare);
+
 /**
- * What building one system's pass reads, snapshotted from the records: the
- * plan, blends, capacity and custom-shader bindings, and the atlas's size,
+ * What building one system's buffers and textures reads, snapshotted from the
+ * records: its capacity and custom-shader bindings, and the atlas's size,
  * chain and sampler. A native job builds from it off the realm; the atlas
  * texels travel beside it, owned by whoever runs the build.
  */
 struct BillboardPassSource {
     BillboardSystemHandle system{};
-    BillboardDrawPlan plan{};
-    SpriteBlendDescriptor blend{};
-    SpriteBlendDescriptor add_pass_blend{};
-    std::optional<DepthCompare> depth_compare{};
+    bool particle_shader = false;
     std::array<float, 8> particle_ubo{};
     std::uint32_t capacity = 0;
     bool custom_shader = false;
@@ -258,8 +302,7 @@ struct BillboardPassSource {
     TextureSamplerState atlas_sampler{};
 };
 
-BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle system,
-                                          std::uint32_t sample_count);
+BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle system);
 
 #endif
 

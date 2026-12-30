@@ -55,14 +55,13 @@ using DawnSpriteAtlasBinding =
 
 /** Per-layer GPU state, matching the pinned `LayerGpu`. */
 struct DawnSpriteLayerResources {
-    // One pipeline per layer: the uvScroll opt-in widens a layer's stride
-    // and adds an attribute, so the layout a pipeline describes is the
-    // layer's, not the renderer's.
-    WGPURenderPipeline pipeline = nullptr;
+    // A standalone layer's pipeline: the uvScroll opt-in widens a layer's
+    // stride and adds an attribute, so the layout a pipeline describes is the
+    // layer's, not the renderer's. A depth-hosted layer has one per target,
+    // which its scene pass holds.
+    DawnRenderPipeline pipeline;
     WGPUBuffer instances = nullptr;
     std::uint64_t instance_buffer_bytes = 0;
-    bool owns_pipeline = true;
-    bool owns_group_layouts = true;
     WGPUBuffer layer_uniforms = nullptr;
     std::array<float, 16> uploaded_layer_ubo{};
     bool layer_ubo_uploaded = false;
@@ -79,9 +78,9 @@ struct DawnSpriteLayerResources {
     // for a pure-2D layer, 1 behind the depth host's scene group.
     WGPUBindGroup sprite_group = nullptr;
     std::uint32_t sprite_group_index = 0;
-    // The groups this layer's pipeline is laid out with. They belong to the
-    // layer for the same reason the pipeline does: a custom shader adds the
-    // fx block and extra pairs to the group, so the interface is the layer's.
+    // The groups this layer's pipelines are laid out with: a custom shader
+    // adds the fx block and extra pairs to the group, so the interface is the
+    // layer's.
     std::vector<WGPUBindGroupLayout> group_layouts;
     // Which layer this belongs to; the SDL_GPU sibling carries the same key
     // and for the same reason -- the pin keys `sr._layerGpu` by the layer.
@@ -128,9 +127,7 @@ struct DawnSceneSpritePassResources {
     std::vector<DawnSpriteLayer> layers;
     std::vector<DawnSpriteAtlasBinding> atlases;
     std::vector<Sprite2DLayerHandle> handles;
-    WGPUTextureFormat target_format = WGPUTextureFormat_Undefined;
-    WGPUTextureFormat depth_format = WGPUTextureFormat_Undefined;
-    std::uint32_t sample_count = 1u;
+    TargetPipelines<DawnPassTarget, SceneSpritePipelines<DawnRenderPipeline>> pipelines;
 };
 inline void release_dawn_scene_sprite_pass_resources(WGPUDevice,
                                                      DawnSceneSpritePassResources&) noexcept;
@@ -266,20 +263,19 @@ create_dawn_sprite_layer_layouts(WGPUDevice device, const SpriteLayerPipelinePla
  * One layer's pipeline and the module it names.
  *
  * The uvScroll opt-in widens a layer's instance stride and adds an
- * attribute, so the layout participates in pipeline identity. Standalone
- * renderer passes retain their per-layer pipeline records; a scene pass
- * reuses the first compatible depth/blend/program/layout pipeline and bind
- * layouts, with ownership held by that first layer.
+ * attribute, so the layout participates in pipeline identity.
  */
-inline WGPURenderPipeline create_dawn_sprite_layer_pipeline(
-    WGPUDevice device, const std::vector<WGPUBindGroupLayout>& group_layouts,
-    const SpriteBlendDescriptor& blend, const SpriteLayerPipelinePlan& plan,
-    std::uint32_t custom_shader, WGPUTextureFormat target_format, WGPUTextureFormat depth_format,
-    std::uint32_t sample_count) {
+inline DawnRenderPipeline create_dawn_sprite_layer_pipeline(WGPUDevice device,
+                                                            const DawnSpriteLayerResources& gpu,
+                                                            const Sprite2DLayerRecord& layer,
+                                                            const DawnPassTarget& target) {
+    const SpriteLayerPipelinePlan plan = sprite_layer_pipeline_plan(layer);
+    const std::vector<WGPUBindGroupLayout>& group_layouts = gpu.group_layouts;
+    const SpriteBlendDescriptor& blend = layer.blend;
     // The program's one module, deployed whole under the fragment stem;
     // both stages enter where it declares them.
     DawnShaderModule module{
-        load_wgsl_module(device, DawnSpriteProgram(custom_shader, plan).fragment)};
+        load_wgsl_module(device, DawnSpriteProgram(layer.custom_shader, plan).fragment)};
 
     // The generated instance layout (sprite_layer.hpp, from
     // sprite-pipeline.ts): the pure-2D attributes at their pinned byte
@@ -333,7 +329,7 @@ inline WGPURenderPipeline create_dawn_sprite_layer_pipeline(
     blend_state.alpha.srcFactor = dawn_sprite_blend_factor(blend.alpha.src);
     blend_state.alpha.dstFactor = dawn_sprite_blend_factor(blend.alpha.dst);
     WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = target_format;
+    color_target.format = target.color;
     color_target.writeMask = WGPUColorWriteMask_All;
     if (blend.enabled) {
         color_target.blend = &blend_state;
@@ -356,53 +352,38 @@ inline WGPURenderPipeline create_dawn_sprite_layer_pipeline(
     descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     descriptor.primitive.cullMode = WGPUCullMode_None;
     WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
-    depth_state.format = depth_format;
-    depth_state.depthCompare = dawn_depth_compare(upstream::pinned_depth_compare);
+    depth_state.format = target.depth;
+    depth_state.depthCompare = dawn_depth_compare(target.depth_compare);
     depth_state.depthWriteEnabled =
         plan.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
     descriptor.depthStencil = plan.has_depth ? &depth_state : nullptr;
-    descriptor.multisample.count = sample_count;
+    descriptor.multisample.count = target.samples;
     descriptor.multisample.mask = 0xFFFFFFFFu;
     descriptor.multisample.alphaToCoverageEnabled =
-        plan.has_depth && plan.depth_write && plan.alpha_to_coverage && sample_count > 1u
+        plan.has_depth && plan.depth_write && plan.alpha_to_coverage && target.samples > 1u
             ? WGPUOptionalBool_True
             : WGPUOptionalBool_False;
     descriptor.fragment = &fragment_state;
     DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(device, &descriptor)};
-    pipeline_layout.reset();
-    // The module lives only until the pipeline names it.
-    module.reset();
     if (!pipeline) {
         dawn_error("wgpuDeviceCreateRenderPipeline sprite");
     }
-    return pipeline.release();
+    return pipeline;
 }
+
 /**
- * Build the GPU resources for ONE layer: its bind-group layouts, pipeline,
- * buffers and atlas bindings.
+ * The bind-group layouts, buffers and atlas bindings of ONE layer; its
+ * pipelines belong to the pass's targets.
  */
-inline DawnSpriteLayer build_dawn_sprite_layer(
-    WGPUDevice device, WGPUQueue queue, Engine& engine, Sprite2DLayerHandle handle,
-    const DawnSpriteAtlasBinding& atlas_binding, WGPUTextureFormat target_format,
-    WGPUTextureFormat depth_format = WGPUTextureFormat_Undefined, std::uint32_t sample_count = 1u,
-    WGPURenderPipeline shared_pipeline = nullptr,
-    std::vector<WGPUBindGroupLayout> shared_group_layouts = {}) {
+inline DawnSpriteLayer build_dawn_sprite_layer(WGPUDevice device, WGPUQueue queue, Engine& engine,
+                                               Sprite2DLayerHandle handle,
+                                               const DawnSpriteAtlasBinding& atlas_binding) {
     const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handle);
     DawnSpriteLayer gpu{device};
     gpu.layer = handle;
     gpu.pipeline_version = layer.pipeline_version;
-    gpu.owns_pipeline = shared_pipeline == nullptr;
-    gpu.owns_group_layouts = shared_pipeline == nullptr;
-    if (shared_pipeline) {
-        gpu.group_layouts = shared_group_layouts;
-        gpu.pipeline = shared_pipeline;
-    } else {
-        const SpriteLayerPipelinePlan plan = sprite_layer_pipeline_plan(layer);
-        gpu.group_layouts = create_dawn_sprite_layer_layouts(device, plan, layer.custom_shader);
-        gpu.pipeline = create_dawn_sprite_layer_pipeline(device, gpu.group_layouts, layer.blend,
-                                                         plan, layer.custom_shader, target_format,
-                                                         depth_format, sample_count);
-    }
+    const SpriteLayerPipelinePlan plan = sprite_layer_pipeline_plan(layer);
+    gpu.group_layouts = create_dawn_sprite_layer_layouts(device, plan, layer.custom_shader);
 
     WGPUBufferDescriptor instance_descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
     instance_descriptor.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
@@ -426,7 +407,7 @@ inline DawnSpriteLayer build_dawn_sprite_layer(
     }
     // The one group the program's module declares, each binding served by
     // the name the pin's composer declares it under.
-    const DawnSpriteProgram program(layer.custom_shader, sprite_layer_pipeline_plan(layer));
+    const DawnSpriteProgram program(layer.custom_shader, plan);
     const auto stages = program.stages();
     const std::uint32_t groups = static_cast<std::uint32_t>(gpu.group_layouts.size());
     if (groups == 0 || dawn_reflected_layout(stages, groups - 1).empty())
@@ -465,9 +446,6 @@ inline void release_dawn_sprite_layer_resources([[maybe_unused]] WGPUDevice devi
         wgpuBindGroupRelease(layer.sprite_group);
     }
     release_dawn_extra_textures(layer.extras);
-    if (layer.owns_pipeline && layer.pipeline) {
-        wgpuRenderPipelineRelease(layer.pipeline);
-    }
     if (layer.instances)
         wgpuBufferRelease(layer.instances);
     if (layer.layer_uniforms) {
@@ -475,16 +453,42 @@ inline void release_dawn_sprite_layer_resources([[maybe_unused]] WGPUDevice devi
     }
     if (layer.fx_uniforms)
         wgpuBufferRelease(layer.fx_uniforms);
-    if (layer.owns_group_layouts) {
-        for (WGPUBindGroupLayout layout : layer.group_layouts) {
-            if (layout)
-                wgpuBindGroupLayoutRelease(layout);
-        }
+    for (WGPUBindGroupLayout layout : layer.group_layouts) {
+        if (layout)
+            wgpuBindGroupLayoutRelease(layout);
     }
     layer = DawnSpriteLayerResources{};
 }
 
 inline void release_dawn_sprite_layer(DawnSpriteLayer& layer) { layer.reset(); }
+
+/**
+ * Rebuilds a layer whose permutation changed, for the group its new program
+ * declares; its shader's clock goes on. False when the layer kept its own.
+ */
+inline bool follow_dawn_sprite_layer_program(WGPUDevice device, WGPUQueue queue, Engine& engine,
+                                             const std::vector<DawnSpriteAtlasBinding>& atlases,
+                                             DawnSpriteLayer& gpu) {
+    const Sprite2DLayerHandle handle = gpu.layer;
+    const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handle);
+    if (gpu.pipeline_version == layer.pipeline_version)
+        return false;
+    const double elapsed_ms = gpu.elapsed_ms;
+    release_dawn_sprite_layer(gpu);
+    gpu = build_dawn_sprite_layer(device, queue, engine, handle,
+                                  find_dawn_sprite_atlas_binding(atlases, layer.atlas));
+    gpu.elapsed_ms = elapsed_ms;
+    return true;
+}
+
+/** A standalone layer's pipeline over its renderer's target: one sample, without depth. */
+inline DawnRenderPipeline create_standalone_sprite_pipeline(WGPUDevice device, const Engine& engine,
+                                                            const DawnSpritePass& pass,
+                                                            const DawnSpriteLayer& gpu) {
+    return create_dawn_sprite_layer_pipeline(
+        device, gpu, handle_at(engine.sprite_layers, gpu.layer),
+        DawnPassTarget{pass.target_format, WGPUTextureFormat_Undefined, 1u});
+}
 
 /**
  * Bring the pass's per-layer records in step with the renderer's list. Why
@@ -508,8 +512,9 @@ rebuild_dawn_sprite_pass_layers(WGPUDevice device, WGPUQueue queue, DawnMipGener
             const auto& atlas = ensure_dawn_sprite_atlas_binding(
                 device, queue, mips, engine, layer.atlas, render_textures, render_texture_views,
                 pass.atlases);
-            return build_dawn_sprite_layer(device, queue, engine, handle, atlas,
-                                           pass.target_format);
+            DawnSpriteLayer gpu = build_dawn_sprite_layer(device, queue, engine, handle, atlas);
+            gpu.pipeline = create_standalone_sprite_pipeline(device, engine, pass, gpu);
+            return gpu;
         },
         [](DawnSpriteLayer& layer) { release_dawn_sprite_layer(layer); },
         [](const DawnSpriteAtlasBinding& atlas) { return atlas.handle; },
@@ -529,20 +534,9 @@ inline void sync_dawn_sprite_pass_layers(WGPUDevice device, WGPUQueue queue, Daw
         rebuild_dawn_sprite_pass_layers(device, queue, mips, engine, pass, render_textures,
                                         render_texture_views);
     }
-    for (std::size_t index = 0; index < renderer.layers.size(); ++index) {
-        const Sprite2DLayerHandle handle = renderer.layers[index];
-        const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handle);
-        DawnSpriteLayer& gpu = pass.layers[index];
-        if (gpu.pipeline_version == layer.pipeline_version) {
-            continue;
-        }
-        const double elapsed_ms = gpu.elapsed_ms;
-        release_dawn_sprite_layer(gpu);
-        gpu = build_dawn_sprite_layer(device, queue, engine, handle,
-                                      find_dawn_sprite_atlas_binding(pass.atlases, layer.atlas),
-                                      pass.target_format);
-        gpu.elapsed_ms = elapsed_ms;
-    }
+    for (DawnSpriteLayer& gpu : pass.layers)
+        if (follow_dawn_sprite_layer_program(device, queue, engine, pass.atlases, gpu))
+            gpu.pipeline = create_standalone_sprite_pipeline(device, engine, pass, gpu);
 }
 
 inline DawnSpritePass create_dawn_sprite_pass(
@@ -655,8 +649,9 @@ inline void upload_dawn_sprite_pass(WGPUDevice device, WGPUQueue queue, Engine& 
 }
 
 inline void record_dawn_sprite_layer(WGPURenderPassEncoder encoder,
-                                     const Sprite2DLayerRecord& layer, const DawnSpriteLayer& gpu) {
-    wgpuRenderPassEncoderSetPipeline(encoder, gpu.pipeline);
+                                     const Sprite2DLayerRecord& layer, const DawnSpriteLayer& gpu,
+                                     WGPURenderPipeline pipeline) {
+    wgpuRenderPassEncoderSetPipeline(encoder, pipeline);
     wgpuRenderPassEncoderSetBindGroup(encoder, gpu.sprite_group_index, gpu.sprite_group, 0,
                                       nullptr);
     wgpuRenderPassEncoderSetVertexBuffer(encoder, 0, gpu.instances, 0,
@@ -681,15 +676,11 @@ inline void record_dawn_sprite_pass(WGPURenderPassEncoder encoder, Engine& engin
             continue;
         }
         const DawnSpriteLayer& gpu = pass.layers[index];
-        record_dawn_sprite_layer(encoder, layer, gpu);
+        record_dawn_sprite_layer(encoder, layer, gpu, gpu.pipeline);
     }
 }
 
-/**
- * Adds a layer to the scene pass for each of `handles` from `first` on; each
- * shares the pipeline and group layouts of the first compatible layer the
- * pass already holds.
- */
+/** Adds a layer to the scene pass for each of `handles` from `first` on. */
 inline void
 append_dawn_scene_sprite_layers(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                                 Engine& engine, DawnSceneSpritePass& pass,
@@ -703,22 +694,11 @@ append_dawn_scene_sprite_layers(WGPUDevice device, WGPUQueue queue, DawnMipGener
         if (layer.depth_mode == Sprite2DDepthMode::none) {
             throw std::runtime_error("A scene-attached Sprite2D layer must have depth enabled.");
         }
-        WGPURenderPipeline shared_pipeline = nullptr;
-        std::vector<WGPUBindGroupLayout> shared_group_layouts;
-        for (std::size_t previous = 0; previous < pass.layers.size(); ++previous) {
-            if (sprite_scene_pipeline_compatible(engine.sprite_layers[pass.handles[previous].value],
-                                                 layer)) {
-                shared_pipeline = pass.layers[previous].pipeline;
-                shared_group_layouts = pass.layers[previous].group_layouts;
-                break;
-            }
-        }
         const DawnSpriteAtlasBinding& atlas_binding =
             ensure_dawn_sprite_atlas_binding(device, queue, mips, engine, layer.atlas,
                                              render_textures, render_texture_views, pass.atlases);
-        pass.layers.push_back(build_dawn_sprite_layer(
-            device, queue, engine, handle, atlas_binding, pass.target_format, pass.depth_format,
-            pass.sample_count, shared_pipeline, shared_group_layouts));
+        pass.layers.push_back(
+            build_dawn_sprite_layer(device, queue, engine, handle, atlas_binding));
         pass.handles.push_back(handle);
     }
 }
@@ -727,13 +707,8 @@ inline DawnSceneSpritePass
 create_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
                               Engine& engine, const std::vector<Sprite2DLayerHandle>& handles,
                               const std::vector<WGPUTexture>& render_textures,
-                              const std::vector<WGPUTextureView>& render_texture_views,
-                              WGPUTextureFormat target_format, WGPUTextureFormat depth_format,
-                              std::uint32_t sample_count) {
+                              const std::vector<WGPUTextureView>& render_texture_views) {
     DawnSceneSpritePass pass{device};
-    pass.target_format = target_format;
-    pass.depth_format = depth_format;
-    pass.sample_count = sample_count;
     const std::array<std::uint16_t, 6> quad_indices{0u, 1u, 2u, 0u, 2u, 3u};
     WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
     descriptor.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
@@ -749,82 +724,51 @@ create_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, DawnMipGenerat
     return pass;
 }
 
-/**
- * The scene pass follows the depth-hosted layers the scene draws
- * (`follow_scene_sprite_layers`), and records the `renderable_version` it
- * followed. Setup calls it, and so does any frame whose scene has built since.
- */
-inline void sync_dawn_scene_sprite_pass(
-    WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips, Engine& engine, const Scene& scene,
-    DawnSceneSpritePass& pass, bool& has_pass, std::uint64_t& renderable_version,
-    const std::vector<WGPUTexture>& render_textures,
-    const std::vector<WGPUTextureView>& render_texture_views, WGPUTextureFormat target_format,
-    WGPUTextureFormat depth_format, std::uint32_t sample_count) {
+/** Makes a scene's pass follow the depth-hosted layers it draws (`follow_scene_sprite_layers`). */
+inline void sync_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, DawnMipGenerator& mips,
+                                        Engine& engine, const Scene& scene,
+                                        DawnSceneSpritePass& pass, bool& has_pass,
+                                        const std::vector<WGPUTexture>& render_textures,
+                                        const std::vector<WGPUTextureView>& render_texture_views) {
     const std::vector<Sprite2DLayerHandle>& members = scene.depth_hosted_sprite_layers;
     follow_scene_sprite_layers(
         pass, has_pass, members,
         [&] {
             return create_dawn_scene_sprite_pass(device, queue, mips, engine, members,
-                                                 render_textures, render_texture_views,
-                                                 target_format, depth_format, sample_count);
+                                                 render_textures, render_texture_views);
         },
         [&](std::size_t first) {
             append_dawn_scene_sprite_layers(device, queue, mips, engine, pass, members, first,
                                             render_textures, render_texture_views);
         });
-    renderable_version = scene.state->renderable_version;
 }
 
-inline void sync_dawn_scene_sprite_pass_pipelines(WGPUDevice device, WGPUQueue queue,
-                                                  Engine& engine, DawnSceneSpritePass& pass) {
-    bool rebuild = false;
-    for (std::size_t index = 0; index < pass.handles.size(); ++index) {
-        const Sprite2DLayerRecord& layer = engine.sprite_layers[pass.handles[index].value];
-        if (layer.depth_mode == Sprite2DDepthMode::none) {
-            throw std::runtime_error("A scene-attached Sprite2D layer must have depth enabled.");
-        }
-        rebuild = rebuild || pass.layers[index].pipeline_version != layer.pipeline_version;
-    }
-    if (!rebuild)
-        return;
-
-    std::vector<double> elapsed_ms;
-    elapsed_ms.reserve(pass.layers.size());
-    for (const DawnSpriteLayer& layer : pass.layers) {
-        elapsed_ms.push_back(layer.elapsed_ms);
-    }
-    // Compatible layers borrow layouts and pipelines from an earlier owner,
-    // so tear borrowers down first before selecting the new ownership graph.
-    for (auto layer = pass.layers.rbegin(); layer != pass.layers.rend(); ++layer) {
-        release_dawn_sprite_layer(*layer);
-    }
-    pass.layers.clear();
-    pass.layers.reserve(pass.handles.size());
-    for (std::size_t index = 0; index < pass.handles.size(); ++index) {
-        const Sprite2DLayerHandle handle = pass.handles[index];
-        const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handle);
-        WGPURenderPipeline shared_pipeline = nullptr;
-        std::vector<WGPUBindGroupLayout> shared_group_layouts;
-        for (std::size_t previous = 0; previous < pass.layers.size(); ++previous) {
-            if (sprite_scene_pipeline_compatible(engine.sprite_layers[pass.handles[previous].value],
-                                                 layer)) {
-                shared_pipeline = pass.layers[previous].pipeline;
-                shared_group_layouts = pass.layers[previous].group_layouts;
-                break;
-            }
-        }
-        pass.layers.push_back(build_dawn_sprite_layer(
-            device, queue, engine, handle,
-            find_dawn_sprite_atlas_binding(pass.atlases, layer.atlas), pass.target_format,
-            pass.depth_format, pass.sample_count, shared_pipeline, shared_group_layouts));
-        pass.layers.back().elapsed_ms = elapsed_ms[index];
-    }
+/** The layers' `bind` for `target`: their pipelines, rebuilt once a layer's permutation moved. */
+inline void bind_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, Engine& engine,
+                                        DawnSceneSpritePass& pass, const DawnPassTarget& target) {
+    require_scene_pass_depth(target.depth != WGPUTextureFormat_Undefined,
+                             "depth-hosted sprite layer");
+    for (DawnSpriteLayer& gpu : pass.layers)
+        if (follow_dawn_sprite_layer_program(device, queue, engine, pass.atlases, gpu))
+            pass.pipelines.clear();
+    pass.pipelines
+        .get(target,
+             [](const DawnPassTarget&) { return SceneSpritePipelines<DawnRenderPipeline>{}; })
+        .cover(engine, pass.handles, [&](const Sprite2DLayerRecord& layer, std::size_t index) {
+            return create_dawn_sprite_layer_pipeline(device, pass.layers[index], layer, target);
+        });
 }
 
+/**
+ * The layers' `update` for a pass over a `width` x `height` `target`. A layer
+ * drawn by several passes keeps one block and one instance buffer, which its
+ * last update leaves for all of them, as the pin's queue does.
+ */
 inline void upload_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, Engine& engine,
-                                          DawnSceneSpritePass& pass, std::uint32_t width,
-                                          std::uint32_t height, double delta_ms) {
-    sync_dawn_scene_sprite_pass_pipelines(device, queue, engine, pass);
+                                          DawnSceneSpritePass& pass, const DawnPassTarget& target,
+                                          std::uint32_t width, std::uint32_t height,
+                                          double delta_ms) {
+    bind_dawn_scene_sprite_pass(device, queue, engine, pass, target);
     for (std::size_t index = 0; index < pass.handles.size(); ++index) {
         upload_dawn_sprite_layer(device, queue, engine, pass.handles[index], pass.layers[index],
                                  width, height, delta_ms);
@@ -833,7 +777,9 @@ inline void upload_dawn_scene_sprite_pass(WGPUDevice device, WGPUQueue queue, En
 
 inline void record_dawn_scene_sprite_pass(WGPURenderPassEncoder encoder, Engine& engine,
                                           const DawnSceneSpritePass& pass,
+                                          const DawnPassTarget& target,
                                           Sprite2DDepthMode depth_mode) {
+    const SceneSpritePipelines<DawnRenderPipeline>& pipelines = pass.pipelines.at(target);
     wgpuRenderPassEncoderSetIndexBuffer(encoder, pass.index_buffer, WGPUIndexFormat_Uint16, 0,
                                         6u * sizeof(std::uint16_t));
     // Scene renderables carry fixed order 100/200 from their depth bucket;
@@ -844,17 +790,14 @@ inline void record_dawn_scene_sprite_pass(WGPURenderPassEncoder encoder, Engine&
         if (layer.depth_mode != depth_mode || !layer.visible || layer.count == 0) {
             continue;
         }
-        record_dawn_sprite_layer(encoder, layer, pass.layers[index]);
+        record_dawn_sprite_layer(encoder, layer, pass.layers[index], pipelines.at(index));
     }
 }
 
 inline void release_dawn_scene_sprite_pass_resources([[maybe_unused]] WGPUDevice device,
                                                      DawnSceneSpritePassResources& pass) noexcept {
-    // Borrowers release their bind groups before the first compatible layer
-    // releases the layouts and pipeline they share.
-    for (auto layer = pass.layers.rbegin(); layer != pass.layers.rend(); ++layer) {
-        release_dawn_sprite_layer(*layer);
-    }
+    for (DawnSpriteLayer& layer : pass.layers)
+        release_dawn_sprite_layer(layer);
     pass.layers.clear();
     release_dawn_sprite_atlas_bindings(pass.atlases);
     if (pass.index_buffer) {
@@ -863,8 +806,6 @@ inline void release_dawn_scene_sprite_pass_resources([[maybe_unused]] WGPUDevice
     }
     pass = DawnSceneSpritePassResources{};
 }
-
-inline void release_dawn_scene_sprite_pass(DawnSceneSpritePass& pass) { pass.reset(); }
 
 inline void release_dawn_sprite_pass_resources([[maybe_unused]] WGPUDevice device,
                                                DawnSpritePassResources& pass) noexcept {

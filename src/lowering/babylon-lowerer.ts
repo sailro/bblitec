@@ -11,6 +11,7 @@ import { lowerBabylonHierarchy } from "./babylon-hierarchy.js";
 import { lowerBabylonMeshConstruction } from "./babylon-mesh-construction.js";
 import { lowerBabylonSceneData } from "./babylon-scene-data.js";
 import { lowerBabylonMaterialMaps } from "./babylon-material-maps.js";
+import { lowerComputeAabb } from "./pinned-compute-aabb.js";
 
 import { loadTexture2DUploadCpp } from "../pinned-address-modes.js";
 import { babylonLoaderCpp } from "./templates/babylon-loader-cpp.js";
@@ -100,6 +101,11 @@ export class BabylonLowerer {
                     cubeFaceExtension: defaultCubeFaceExtension(this.context),
                     submeshDefaults: lowerBabylonSubmeshDefaults(this.context),
                     hierarchy: lowerBabylonHierarchy(this.context),
+                    computeAabb: lowerComputeAabb(this.context, {
+                        arm: "local",
+                        cppName: "babylon_compute_aabb",
+                        positionsType: "std::vector<float>",
+                    }),
                     meshConstruction: lowerBabylonMeshConstruction(
                         this.context,
                     ),

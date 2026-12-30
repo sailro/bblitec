@@ -7,9 +7,11 @@
 
 #include <array>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace bbl::pal {
@@ -70,6 +72,10 @@ struct PreparedSdlDraw {
     Uint32 instance_count = 1;
 };
 
+/** A renderable's own draws, encoded where the queued pass orders them. */
+using PreparedSdlEncode = std::function<void(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)>;
+using PreparedSdlPassDraw = std::variant<PreparedSdlDraw, PreparedSdlEncode>;
+
 struct PreparedSdlScenePass {
     /** Absent for a depth-only pass. */
     std::optional<SDL_GPUColorTargetInfo> target{};
@@ -77,7 +83,7 @@ struct PreparedSdlScenePass {
     /** The R32 copy a depth-only pass refreshes after it (`encode_metal_depth_copy`). */
     SDL_GPUTexture* depth_copy = nullptr;
     std::optional<PixelViewport> viewport{};
-    std::vector<PreparedSdlDraw> draws{};
+    std::vector<PreparedSdlPassDraw> draws{};
 };
 
 inline void encode_sdl_gpu_prepared_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,

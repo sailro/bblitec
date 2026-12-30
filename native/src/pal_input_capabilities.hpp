@@ -1,4 +1,5 @@
-// The platform's pointing devices, as the pointer and hover media features report them.
+// The platform's input devices: the pointing ones as the pointer and hover media features report
+// them, and the input tape's keyboard.
 #pragma once
 
 #include <bblite/pal_window_objects.hpp>
@@ -9,6 +10,12 @@
 #include <string>
 
 namespace bbl::pal {
+/** The keyboard whose keys the input tape queues (`PlatformInputReplay`). */
+inline constexpr SDL_KeyboardID replay_keyboard_id = ~0u;
+inline bool is_replayed_key(const SDL_KeyboardEvent& key) {
+    return key.which == replay_keyboard_id;
+}
+
 /** How many touch devices SDL reports. */
 [[nodiscard]] inline int touch_device_count() {
     int count = 0;

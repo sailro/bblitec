@@ -19,6 +19,8 @@ interface TextureDefinition {
     height: number;
     pixels: number[];
     srgb?: boolean;
+    /** The texel the glTF loader bakes a texture-less slot's factors to, which the record keeps as the slot's fallback. */
+    baked?: true;
 }
 interface MaterialDefinition {
     name?: string;
@@ -638,6 +640,12 @@ const scenes: Record<string, SceneDefinition> = {
                 roughnessFactor: 0.5,
             },
             {
+                name: "loaded white",
+                ormTexture: { ...texel([255, 255, 255, 255]), baked: true },
+                metallicFactor: 0.3,
+                roughnessFactor: 0.7,
+            },
+            {
                 name: "bumpy",
                 standard: true,
                 diffuse: [0.5, 0.25, 1],
@@ -651,7 +659,8 @@ const scenes: Record<string, SceneDefinition> = {
             { name: "points", geometry: quad, topology: 1, material: 1 },
             { name: "lines", geometry: quad, topology: 2 },
             { name: "linestrip", geometry: quad, topology: 3 },
-            { name: "zero uv", geometry: triangle, material: 2 },
+            { name: "loaded", geometry: triangle, material: 2 },
+            { name: "zero uv", geometry: triangle, material: 3 },
             { name: "skinned", geometry: triangle, skinned: true },
             { name: "no instance", geometry: triangle, thinInstances: 0 },
         ],

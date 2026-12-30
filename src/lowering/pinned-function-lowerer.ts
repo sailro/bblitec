@@ -4,7 +4,7 @@
  * statement semantics belong to PinnedNumericLowerer.
  */
 import ts from "typescript";
-import { doubleLiteral } from "../cpp-literals.js";
+import { doubleCpp, doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
 import {
     CPP_ELEMENT,
@@ -47,6 +47,11 @@ interface PinnedLocalStorage {
 interface PinnedFunctionArm {
     condition: string;
     arm: "then" | "else";
+}
+
+/** JavaScript's global `Infinity`, which is a name and no literal. */
+function isInfinity(expression: ts.Expression): boolean {
+    return ts.isIdentifier(expression) && expression.text === "Infinity";
 }
 
 function functionStatements(
@@ -156,7 +161,7 @@ export interface PinnedFunctionParameter {
      * those callers or restate the number beside them --
      * `normalizeVec3(x, y, z)` is the pin's own three-argument spelling in
      * `detailed-picking.ts` and `picking-helpers.ts`, and `1e-10` is not
-     * this port's to retype. Only a numeric or boolean literal is accepted,
+     * this port's to retype. Only a numeric or boolean literal or `Infinity` is accepted,
      * because a defaulted expression is a body the translator has not been
      * given.
      */
@@ -873,6 +878,7 @@ export function lowerPinnedFunctionParts(
         const defaultAnnotation = !defaulted
             ? undefined
             : ts.isNumericLiteral(defaulted) ||
+                isInfinity(defaulted) ||
                 (ts.isIdentifier(defaulted) && context.constantOf(defaulted))
               ? "number"
               : defaulted.kind === ts.SyntaxKind.TrueKeyword ||
@@ -954,7 +960,9 @@ export function lowerPinnedFunctionParts(
             spec.pinnedDefault && defaulted
                 ? defaultAnnotation === "boolean"
                     ? String(defaulted.kind === ts.SyntaxKind.TrueKeyword)
-                    : doubleLiteral(context.numericValue(defaulted, file))
+                    : isInfinity(defaulted)
+                      ? doubleCpp(Infinity)
+                      : doubleLiteral(context.numericValue(defaulted, file))
                 : spec.cppDefault;
         signature.push({
             declared,

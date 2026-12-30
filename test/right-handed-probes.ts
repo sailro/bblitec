@@ -25,7 +25,7 @@ const probes = {
     rightHanded: (context) => context.store.rightHanded(),
     pinnedSource: (context, module) => context.store.getSource(`${module}`),
     shaderSystemBlockFinish: (context) => lowerShaderSystemBlockFinish(context),
-    pipelineFrontFaces: (context, mirroredMeshes) =>
+    pipelineFrontFaces: (context, mirroredMeshes): unknown =>
         lowerPipelineFrontFaces(context, mirroredMeshes === true),
     cameraMatrixCaches: (context) => lowerCameraMatrixCaches(context, false),
     arcRotateFactory: (context) =>

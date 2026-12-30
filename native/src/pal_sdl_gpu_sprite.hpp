@@ -46,15 +46,13 @@ struct SpriteLayerResources {
     // not rebuild it -- `elapsed_ms` below is a per-layer clock that a
     // rebuild would reset for layers nobody touched.
     Sprite2DLayerHandle layer{};
-    // One pipeline per layer: the uvScroll opt-in widens a layer's stride
-    // and adds an attribute, so the layout a pipeline describes is the
-    // layer's, not the renderer's. The pin keys its own cache the same way.
-    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    // A standalone layer's pipeline: the uvScroll opt-in widens a layer's
+    // stride and adds an attribute, so the layout a pipeline describes is the
+    // layer's, not the renderer's. A depth-hosted layer has one per target,
+    // which its scene pass holds.
+    OwnedSdlPipeline pipeline;
     SDL_GPUBuffer* instances = nullptr;
     std::size_t instance_buffer_bytes = 0;
-    // Scene passes share an identical fixed-function/program pipeline. The
-    // first compatible layer owns it; later layers only borrow it.
-    OwnedSdlPipeline owned_pipeline;
     // Owners stay atlas-then-extras for updates and release. The bound list
     // follows the compacted fragment sidecar and may omit either.
     std::vector<SDL_GPUTextureSamplerBinding> textures;
@@ -119,9 +117,10 @@ struct SceneSpritePassResources {
     std::vector<SpriteLayerGpu> layers;
     std::vector<SpriteAtlasGpu> atlases;
     std::vector<Sprite2DLayerHandle> handles;
-    SDL_GPUTextureFormat target_format = SDL_GPU_TEXTUREFORMAT_INVALID;
-    SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
-    SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
+    TargetPipelines<SdlPassTarget, SceneSpritePipelines<OwnedSdlPipeline>> pipelines;
+    // The size of the target last updated for, which the layer blocks carry.
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
 };
 inline void release_scene_sprite_pass_resources(SDL_GPUDevice*, SceneSpritePassResources&) noexcept;
 using SceneSpritePass =
@@ -132,17 +131,12 @@ using SceneSpritePass =
  * One layer's pipeline.
  *
  * The uvScroll opt-in widens a layer's instance stride and adds an
- * attribute, so the layout participates in pipeline identity. Standalone
- * renderer passes retain their per-layer pipeline records; a scene pass
- * reuses the first compatible depth/blend/program/layout pipeline and gives
- * ownership only to that first layer, mirroring the pin's shared cache for
- * the multi-layer case.
+ * attribute, so the layout participates in pipeline identity.
  */
 inline OwnedSdlPipeline
 create_sprite_layer_pipeline(SDL_GPUDevice* device, const SpriteBlendDescriptor& blend, bool scroll,
                              bool has_depth, bool depth_write, bool alpha_to_coverage,
-                             const std::string& program_stem, SDL_GPUTextureFormat target_format,
-                             SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count,
+                             const std::string& program_stem, const SdlPassTarget& pass_target,
                              std::uint32_t instance_stride_bytes) {
     // The program's one module, both stages compiled from it and each
     // created from its own sidecar: the entry point the module declares
@@ -199,7 +193,7 @@ create_sprite_layer_pipeline(SDL_GPUDevice* device, const SpriteBlendDescriptor&
     instance_buffer.instance_step_rate = 0;
 
     SDL_GPUColorTargetDescription target{};
-    target.format = target_format;
+    target.format = pass_target.color;
     target.blend_state.enable_blend = blend.enabled;
     target.blend_state.src_color_blendfactor = sprite_blend_factor(blend.color.src);
     target.blend_state.dst_color_blendfactor = sprite_blend_factor(blend.color.dst);
@@ -216,9 +210,10 @@ create_sprite_layer_pipeline(SDL_GPUDevice* device, const SpriteBlendDescriptor&
     pipeline_info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipeline_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    pipeline_info.multisample_state.sample_count = sample_count;
+    pipeline_info.multisample_state.sample_count = pass_target.samples;
     pipeline_info.multisample_state.enable_alpha_to_coverage =
-        has_depth && depth_write && alpha_to_coverage && sample_count != SDL_GPU_SAMPLECOUNT_1;
+        has_depth && depth_write && alpha_to_coverage &&
+        pass_target.samples != SDL_GPU_SAMPLECOUNT_1;
     pipeline_info.vertex_input_state.vertex_buffer_descriptions = &instance_buffer;
     pipeline_info.vertex_input_state.num_vertex_buffers = 1;
     pipeline_info.vertex_input_state.vertex_attributes = attributes.data();
@@ -226,11 +221,10 @@ create_sprite_layer_pipeline(SDL_GPUDevice* device, const SpriteBlendDescriptor&
     pipeline_info.target_info.color_target_descriptions = &target;
     pipeline_info.target_info.num_color_targets = 1;
     if (has_depth) {
-        pipeline_info.depth_stencil_state.compare_op =
-            gpu_depth_compare(upstream::pinned_depth_compare);
+        pipeline_info.depth_stencil_state.compare_op = gpu_depth_compare(pass_target.depth_compare);
         pipeline_info.depth_stencil_state.enable_depth_test = true;
         pipeline_info.depth_stencil_state.enable_depth_write = depth_write;
-        pipeline_info.target_info.depth_stencil_format = depth_format;
+        pipeline_info.target_info.depth_stencil_format = pass_target.depth;
         pipeline_info.target_info.has_depth_stencil_target = true;
     }
     OwnedSdlPipeline pipeline{
@@ -243,14 +237,11 @@ create_sprite_layer_pipeline(SDL_GPUDevice* device, const SpriteBlendDescriptor&
 
 inline OwnedSdlPipeline create_sprite_layer_pipeline(SDL_GPUDevice* device,
                                                      const Sprite2DLayerRecord& layer,
-                                                     SDL_GPUTextureFormat target_format,
-                                                     SDL_GPUTextureFormat depth_format,
-                                                     SDL_GPUSampleCount sample_count) {
+                                                     const SdlPassTarget& target) {
     const SpriteLayerPipelinePlan plan = sprite_layer_pipeline_plan(layer);
     return create_sprite_layer_pipeline(
         device, layer.blend, plan.scroll, plan.has_depth, plan.depth_write, plan.alpha_to_coverage,
-        sprite_program_stem(layer.custom_shader, plan), target_format, depth_format, sample_count,
-        plan.instance_stride_bytes);
+        sprite_program_stem(layer.custom_shader, plan), target, plan.instance_stride_bytes);
 }
 
 /**
@@ -318,30 +309,16 @@ inline void release_sprite_atlas_cache(SDL_GPUDevice* device, std::vector<Sprite
     }
     cache.clear();
 }
-/**
- * Build the GPU resources for ONE layer: its pipeline, instance buffer and
- * texture bindings. `target_format` is the colour attachment format.
- * Standalone renderers stay single-sampled; a depth-hosted scene layer
- * receives that scene's depth format and multisample count.
- */
-inline SpriteLayerGpu
-build_sprite_layer_gpu(SDL_GPUDevice* device, Engine& engine, Sprite2DLayerHandle handle,
-                       const std::vector<SDL_GPUTexture*>& render_textures,
-                       std::vector<SpriteAtlasGpu>& atlas_cache, SDL_GPUTextureFormat target_format,
-                       SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID,
-                       SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1,
-                       SDL_GPUGraphicsPipeline* shared_pipeline = nullptr) {
+/** The buffers and texture bindings of ONE layer; its pipelines belong to the pass's targets. */
+inline SpriteLayerGpu build_sprite_layer_gpu(SDL_GPUDevice* device, Engine& engine,
+                                             Sprite2DLayerHandle handle,
+                                             const std::vector<SDL_GPUTexture*>& render_textures,
+                                             std::vector<SpriteAtlasGpu>& atlas_cache) {
     Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, handle);
     SpriteLayerGpu gpu{device};
     gpu.layer = handle;
     const PinnedStageSlots slots = read_sprite_layer_slots(layer, gpu);
-    gpu.pipeline = shared_pipeline;
     gpu.pipeline_version = layer.pipeline_version;
-    if (!gpu.pipeline) {
-        gpu.owned_pipeline =
-            create_sprite_layer_pipeline(device, layer, target_format, depth_format, sample_count);
-        gpu.pipeline = gpu.owned_pipeline.get();
-    }
     SDL_GPUBufferCreateInfo buffer_info{};
     buffer_info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
     buffer_info.size = static_cast<Uint32>(layer.instance_data.size() * sizeof(float));
@@ -371,7 +348,6 @@ build_sprite_layer_gpu(SDL_GPUDevice* device, Engine& engine, Sprite2DLayerHandl
 /** Release one layer's GPU objects. */
 inline void release_sprite_layer_resources([[maybe_unused]] SDL_GPUDevice* device,
                                            SpriteLayerResources& layer) noexcept {
-    layer.owned_pipeline.reset();
     if (layer.instances)
         SDL_ReleaseGPUBuffer(device, layer.instances);
     // The pass-level atlas cache owns both entries in slot zero. Extras
@@ -385,6 +361,11 @@ inline void release_sprite_layer_resources([[maybe_unused]] SDL_GPUDevice* devic
 }
 
 inline void release_sprite_layer_gpu(SDL_GPUDevice*, SpriteLayerGpu& layer) { layer.reset(); }
+
+/** A standalone renderer's target: one sample, without depth. */
+inline SdlPassTarget standalone_sprite_target(const SpritePass& pass) {
+    return {pass.target_format, SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1};
+}
 
 /**
  * Bring the pass's per-layer records in step with the renderer's list.
@@ -406,8 +387,11 @@ inline void rebuild_sprite_pass_layers(SDL_GPUDevice* device, Engine& engine, Sp
     reconcile_sprite_membership(
         engine, pass,
         [&](Sprite2DLayerHandle handle) {
-            return build_sprite_layer_gpu(device, engine, handle, render_textures, pass.atlases,
-                                          pass.target_format);
+            SpriteLayerGpu gpu =
+                build_sprite_layer_gpu(device, engine, handle, render_textures, pass.atlases);
+            gpu.pipeline = create_sprite_layer_pipeline(
+                device, handle_at(engine.sprite_layers, handle), standalone_sprite_target(pass));
+            return gpu;
         },
         [&](SpriteLayerGpu& layer) { release_sprite_layer_gpu(device, layer); },
         [](const SpriteAtlasGpu& atlas) { return atlas.atlas; },
@@ -427,18 +411,14 @@ inline void sync_sprite_pass_layers(SDL_GPUDevice* device, Engine& engine, Sprit
     rebuild_sprite_pass_layers(device, engine, pass, render_textures);
 }
 
-inline void rebuild_sprite_layer_pipeline(SDL_GPUDevice* device, const Sprite2DLayerRecord& layer,
-                                          SpriteLayerGpu& gpu, SDL_GPUTextureFormat target_format,
-                                          SDL_GPUTextureFormat depth_format,
-                                          SDL_GPUSampleCount sample_count) {
-    // A permutation change moves the layer to another program, whose
-    // stages keep their blocks and textures at their own slots.
+/**
+ * Follows a layer whose permutation changed: its new program's stages keep
+ * their blocks and textures at their own slots.
+ */
+inline void follow_sprite_layer_program(const Sprite2DLayerRecord& layer, SpriteLayerGpu& gpu) {
     const PinnedStageSlots slots = read_sprite_layer_slots(layer, gpu);
     gpu.bound_textures = select_sprite_fragment_textures(
         slots, gpu.textures, layer.custom_texture_names, "sprite fragment shader");
-    gpu.owned_pipeline =
-        create_sprite_layer_pipeline(device, layer, target_format, depth_format, sample_count);
-    gpu.pipeline = gpu.owned_pipeline.get();
     gpu.pipeline_version = layer.pipeline_version;
 }
 
@@ -448,8 +428,8 @@ inline void sync_sprite_pass_pipelines(SDL_GPUDevice* device, Engine& engine, Sp
         const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, gpu.layer);
         if (gpu.pipeline_version == layer.pipeline_version)
             continue;
-        rebuild_sprite_layer_pipeline(device, layer, gpu, pass.target_format,
-                                      SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_SAMPLECOUNT_1);
+        follow_sprite_layer_program(layer, gpu);
+        gpu.pipeline = create_sprite_layer_pipeline(device, layer, standalone_sprite_target(pass));
     }
 }
 
@@ -543,8 +523,9 @@ inline void upload_sprite_pass(SDL_GPUDevice* device, Engine& engine, SpritePass
 
 inline void record_sprite_layer_gpu(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* render_pass,
                                     const Sprite2DLayerRecord& layer, const SpriteLayerGpu& gpu,
-                                    std::uint32_t width, std::uint32_t height) {
-    SDL_BindGPUGraphicsPipeline(render_pass, gpu.pipeline);
+                                    SDL_GPUGraphicsPipeline* pipeline, std::uint32_t width,
+                                    std::uint32_t height) {
+    SDL_BindGPUGraphicsPipeline(render_pass, pipeline);
     std::array<float, 16> ubo{};
     upstream::build_sprite_layer_ubo(layer, static_cast<float>(width), static_cast<float>(height),
                                      ubo);
@@ -587,14 +568,12 @@ inline void record_sprite_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPass*
             continue;
         }
         const SpriteLayerGpu& gpu = pass.layers[index];
-        record_sprite_layer_gpu(command, render_pass, layer, gpu, width, height);
+        record_sprite_layer_gpu(command, render_pass, layer, gpu, gpu.pipeline.get(), width,
+                                height);
     }
 }
 
-/**
- * Adds a layer to the scene pass for each of `handles` from `first` on; each
- * shares the pipeline of the first compatible layer the pass already holds.
- */
+/** Adds a layer to the scene pass for each of `handles` from `first` on. */
 inline void append_scene_sprite_layers(SDL_GPUDevice* device, Engine& engine, SceneSpritePass& pass,
                                        const std::vector<Sprite2DLayerHandle>& handles,
                                        std::size_t first,
@@ -605,31 +584,17 @@ inline void append_scene_sprite_layers(SDL_GPUDevice* device, Engine& engine, Sc
         if (handle_at(engine.sprite_layers, handle).depth_mode == Sprite2DDepthMode::none) {
             throw std::runtime_error("A scene-attached Sprite2D layer must have depth enabled.");
         }
-        SDL_GPUGraphicsPipeline* shared_pipeline = nullptr;
-        for (std::size_t previous = 0; previous < pass.layers.size(); ++previous) {
-            if (sprite_scene_pipeline_compatible(engine.sprite_layers[pass.handles[previous].value],
-                                                 handle_at(engine.sprite_layers, handle))) {
-                shared_pipeline = pass.layers[previous].pipeline;
-                break;
-            }
-        }
-        pass.layers.push_back(build_sprite_layer_gpu(
-            device, engine, handle, render_textures, pass.atlases, pass.target_format,
-            pass.depth_format, pass.sample_count, shared_pipeline));
+        pass.layers.push_back(
+            build_sprite_layer_gpu(device, engine, handle, render_textures, pass.atlases));
         pass.handles.push_back(handle);
     }
 }
 
-inline SceneSpritePass create_scene_sprite_pass(SDL_GPUDevice* device, Engine& engine,
-                                                const std::vector<Sprite2DLayerHandle>& handles,
-                                                const std::vector<SDL_GPUTexture*>& render_textures,
-                                                SDL_GPUTextureFormat target_format,
-                                                SDL_GPUTextureFormat depth_format,
-                                                SDL_GPUSampleCount sample_count) {
+inline SceneSpritePass
+create_scene_sprite_pass(SDL_GPUDevice* device, Engine& engine,
+                         const std::vector<Sprite2DLayerHandle>& handles,
+                         const std::vector<SDL_GPUTexture*>& render_textures) {
     SceneSpritePass pass{device};
-    pass.target_format = target_format;
-    pass.depth_format = depth_format;
-    pass.sample_count = sample_count;
     const std::array<std::uint16_t, 6> quad_indices{0u, 1u, 2u, 0u, 2u, 3u};
     pass.index_buffer = upload_buffer(device, SDL_GPU_BUFFERUSAGE_INDEX, quad_indices.data(),
                                       quad_indices.size() * sizeof(std::uint16_t));
@@ -637,69 +602,50 @@ inline SceneSpritePass create_scene_sprite_pass(SDL_GPUDevice* device, Engine& e
     return pass;
 }
 
-/**
- * The scene pass follows the depth-hosted layers the scene draws
- * (`follow_scene_sprite_layers`), and records the `renderable_version` it
- * followed. Setup calls it, and so does any frame whose scene has built since.
- */
+/** Makes a scene's pass follow the depth-hosted layers it draws (`follow_scene_sprite_layers`). */
 inline void sync_scene_sprite_pass(SDL_GPUDevice* device, Engine& engine, const Scene& scene,
                                    SceneSpritePass& pass, bool& has_pass,
-                                   std::uint64_t& renderable_version,
-                                   const std::vector<SDL_GPUTexture*>& render_textures,
-                                   SDL_GPUTextureFormat target_format,
-                                   SDL_GPUTextureFormat depth_format,
-                                   SDL_GPUSampleCount sample_count) {
+                                   const std::vector<SDL_GPUTexture*>& render_textures) {
     const std::vector<Sprite2DLayerHandle>& members = scene.depth_hosted_sprite_layers;
     follow_scene_sprite_layers(
         pass, has_pass, members,
-        [&] {
-            return create_scene_sprite_pass(device, engine, members, render_textures, target_format,
-                                            depth_format, sample_count);
-        },
+        [&] { return create_scene_sprite_pass(device, engine, members, render_textures); },
         [&](std::size_t first) {
             append_scene_sprite_layers(device, engine, pass, members, first, render_textures);
         });
-    renderable_version = scene.state->renderable_version;
 }
 
+/** The layers' `bind` for `target`: their pipelines, rebuilt once a layer's permutation moved. */
+inline void bind_scene_sprite_pass(SDL_GPUDevice* device, const Engine& engine,
+                                   SceneSpritePass& pass, const SdlPassTarget& target) {
+    require_scene_pass_depth(target.depth != SDL_GPU_TEXTUREFORMAT_INVALID,
+                             "depth-hosted sprite layer");
+    for (SpriteLayerGpu& gpu : pass.layers) {
+        const Sprite2DLayerRecord& layer = handle_at(engine.sprite_layers, gpu.layer);
+        if (gpu.pipeline_version == layer.pipeline_version)
+            continue;
+        follow_sprite_layer_program(layer, gpu);
+        pass.pipelines.clear();
+    }
+    pass.pipelines
+        .get(target, [](const SdlPassTarget&) { return SceneSpritePipelines<OwnedSdlPipeline>{}; })
+        .cover(engine, pass.handles, [&](const Sprite2DLayerRecord& layer, std::size_t) {
+            return create_sprite_layer_pipeline(device, layer, target);
+        });
+}
+
+/**
+ * The layers' `update` for a pass over a `width` x `height` `target`. A layer
+ * drawn by several passes keeps one block and one instance buffer, which its
+ * last update leaves for all of them, as the pin's queue does.
+ */
 inline void upload_scene_sprite_pass(SDL_GPUDevice* device, Engine& engine, SceneSpritePass& pass,
-                                     double delta_ms, GpuBufferUploadBatch& buffer_uploads) {
-    bool rebuild_pipelines = false;
-    for (std::size_t index = 0; index < pass.handles.size(); ++index) {
-        if (pass.layers[index].pipeline_version !=
-            engine.sprite_layers[pass.handles[index].value].pipeline_version) {
-            rebuild_pipelines = true;
-            break;
-        }
-    }
-    if (rebuild_pipelines) {
-        // Borrowers point at their first compatible owner's pipeline. Tear
-        // down only owners, then resolve the whole small cache again so a
-        // changed layer can leave or join a compatibility class safely.
-        for (SpriteLayerGpu& gpu : pass.layers) {
-            gpu.owned_pipeline.reset();
-            gpu.pipeline = nullptr;
-        }
-        for (std::size_t index = 0; index < pass.handles.size(); ++index) {
-            const Sprite2DLayerRecord& layer = engine.sprite_layers[pass.handles[index].value];
-            SDL_GPUGraphicsPipeline* shared_pipeline = nullptr;
-            for (std::size_t previous = 0; previous < index; ++previous) {
-                if (sprite_scene_pipeline_compatible(
-                        engine.sprite_layers[pass.handles[previous].value], layer)) {
-                    shared_pipeline = pass.layers[previous].pipeline;
-                    break;
-                }
-            }
-            SpriteLayerGpu& gpu = pass.layers[index];
-            if (shared_pipeline) {
-                gpu.pipeline = shared_pipeline;
-                gpu.pipeline_version = layer.pipeline_version;
-                continue;
-            }
-            rebuild_sprite_layer_pipeline(device, layer, gpu, pass.target_format, pass.depth_format,
-                                          pass.sample_count);
-        }
-    }
+                                     const SdlPassTarget& target, std::uint32_t width,
+                                     std::uint32_t height, double delta_ms,
+                                     GpuBufferUploadBatch& buffer_uploads) {
+    bind_scene_sprite_pass(device, engine, pass, target);
+    pass.width = width;
+    pass.height = height;
     for (std::size_t index = 0; index < pass.handles.size(); ++index) {
         upload_sprite_layer_gpu(device, engine, pass.handles[index], pass.layers[index], delta_ms,
                                 buffer_uploads);
@@ -708,8 +654,8 @@ inline void upload_scene_sprite_pass(SDL_GPUDevice* device, Engine& engine, Scen
 
 inline void record_scene_sprite_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* render_pass,
                                      Engine& engine, const SceneSpritePass& pass,
-                                     Sprite2DDepthMode depth_mode, std::uint32_t width,
-                                     std::uint32_t height) {
+                                     const SdlPassTarget& target, Sprite2DDepthMode depth_mode) {
+    const SceneSpritePipelines<OwnedSdlPipeline>& pipelines = pass.pipelines.at(target);
     const SDL_GPUBufferBinding index_binding{pass.index_buffer, 0};
     SDL_BindGPUIndexBuffer(render_pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
     // Scene renderables carry fixed order 100/200 from their depth bucket;
@@ -720,7 +666,8 @@ inline void record_scene_sprite_pass(SDL_GPUCommandBuffer* command, SDL_GPURende
         if (layer.depth_mode != depth_mode || !layer.visible || layer.count == 0) {
             continue;
         }
-        record_sprite_layer_gpu(command, render_pass, layer, pass.layers[index], width, height);
+        record_sprite_layer_gpu(command, render_pass, layer, pass.layers[index],
+                                pipelines.at(index).get(), pass.width, pass.height);
     }
 }
 
@@ -737,8 +684,6 @@ inline void release_scene_sprite_pass_resources([[maybe_unused]] SDL_GPUDevice* 
     }
     pass = SceneSpritePassResources{};
 }
-
-inline void release_scene_sprite_pass(SDL_GPUDevice*, SceneSpritePass& pass) { pass.reset(); }
 
 inline void release_sprite_pass_resources([[maybe_unused]] SDL_GPUDevice* device,
                                           SpritePassResources& pass) noexcept {
