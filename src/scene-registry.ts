@@ -5386,6 +5386,21 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        // A loaded container removed from a running scene, and the scene's
+        // lists and clear colour read back.
+        id: "regression-container-removal",
+        name: "Regression - Container Removal",
+        source: "examples/regression-container-removal.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Container Removal",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 64, 102],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         id: "regression-layered-environments",
         name: "Regression - Environments in Layered Scenes",
         source: "examples/regression-layered-environments.ts",

@@ -31,7 +31,7 @@ int main() {
     assert(bbl::upstream::pinned_scene_has_shadows(engine, scene));
     for (bool caster : {false, true}) for (bool receives : {false, true}) for (bool present : {false, true})
         assert(bbl::upstream::pinned_material_receives_shadows(caster, receives, present) == (!caster && receives && present));
-    scene.lights.pop_back();
+    scene.lights.erase(scene.lights.end() - 1);
     assert(!bbl::upstream::pinned_scene_has_shadows(engine, scene));
 }
 `,

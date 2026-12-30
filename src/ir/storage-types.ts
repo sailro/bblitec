@@ -558,6 +558,29 @@ export function documentNames(
     );
 }
 
+/** What an engine object's slot `value` reads holds where empty, by the type it is declared with (`IrStorage.emptySlot`). */
+export function emptySlot(
+    checker: ts.TypeChecker,
+    value: IrExpression,
+): "null" | "undefined" | undefined {
+    if (absentOf(value.type) !== "none") return undefined;
+    const read = unview(value);
+    if (read.kind === "local") {
+        const initializer = localInitializer(read.local);
+        return initializer && emptySlot(checker, initializer);
+    }
+    if (
+        read.kind !== "property" ||
+        presentEngineHandleKind(read.object.type) === undefined
+    )
+        return undefined;
+    const slot = parsedMemberType(checker, read.object.type, read.name);
+    const absent = slot ? absentOf(slot) : "none";
+    if (absent === "none") return undefined;
+    // An empty handle boxes as undefined where its slot may be either.
+    return absent === "null" ? "null" : "undefined";
+}
+
 /** Whether a type tells nothing of the objects it has (`unknown`, one an instantiation decides, `object`, or `never`, which a view alone gives one). */
 export function tellsNoFields(checker: ts.TypeChecker, type: ts.Type): boolean {
     const members = presentMembers(type);

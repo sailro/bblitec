@@ -1974,18 +1974,13 @@ main().catch(console.error);
             error.detail ===
                 "An effect render task's clear colour generation does not know is not reached yet.",
     );
-    // A program reading the property back may write through it.
-    assert.throws(
-        () =>
-            compile(
-                "{ r: 0.82, g: 0.8, b: 0.86, a: 1 }",
-                "\n    scene.clearColor.r = 0.5;",
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "A store to 'clearColor.r' of an engine object (scene) is not spelled yet.",
-    );
+    // A program that writes through the property writes the object it stored.
+    const written = compile(
+        "{ r: 0.82, g: 0.8, b: 0.86, a: 1 }",
+        "\n    scene.clearColor.r = 0.5;",
+    ).cpp;
+    assert.match(written, /\.clear_color = bbl::ir::clear_color\(/);
+    assert.match(written, /\.clear_color\.set\(0, 0\.5\);/);
 });
 
 test("spells a sprite's uv offset, a pick, a sprite's patch and a scene disposal callback", () => {
@@ -3928,6 +3923,134 @@ ${store}`,
             error.detail ===
                 "Reached scene light list assignment supports clearing to zero.",
     );
+});
+
+test("a slot of an engine object is tested where its type, narrowed by a store, names it present", () => {
+    const tested = (statements: string, test: string) =>
+        compileIrSource(
+            engineProgram(
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0], 1);
+    ${statements}
+    const answer = ${test};
+    console.log(answer === undefined ? "none" : String(answer));`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "createDirectionalLight",
+                        "createPcfDirectionalShadowGenerator",
+                        "removeFromScene",
+                    ],
+                },
+            ),
+            { fileName: "engine-slot.ts" },
+        ).cpp;
+    const removed =
+        "scene.camera = camera; removeFromScene(scene, scene.camera);";
+    for (const [statements, test, slot] of [
+        [removed, "scene.camera === null", "camera"],
+        [removed, "scene.camera !== null", "camera"],
+        [removed, "scene.camera == null", "camera"],
+        [removed, "scene.camera?.alpha", "t\\d+"],
+        [removed, "(scene.camera ?? camera).alpha", "t\\d+"],
+        [`${removed} const gone = scene.camera;`, "gone === null", "gone"],
+        [
+            "addToScene(scene, light); light.shadowGenerator = createPcfDirectionalShadowGenerator(engine, light);",
+            "light.shadowGenerator == null",
+            "shadow_generator",
+        ],
+    ] as const)
+        assert.match(
+            tested(statements, test),
+            new RegExp(`truthy_engine\\([^;]*${slot}\\)`),
+            test,
+        );
+    assert.doesNotMatch(
+        tested(removed, "scene.camera === undefined"),
+        /truthy_engine/,
+    );
+});
+
+test("a scene keeps the clear colour object only where the program can tell it from its colour", () => {
+    const stores = (body: string) => {
+        const { cpp } = compileIrSource(
+            engineProgram(`    ${body}`, {
+                imports: ["createRenderTask", "createRenderTarget"],
+            }),
+            { fileName: "scene-clear-color-store.ts" },
+        );
+        return [...cpp.matchAll(/\.clear_color = ([\w:]+)/g)].map(
+            ([, kept]) => kept,
+        );
+    };
+    const color = "const color = { r: 0, g: 0, b: 0, a: 1 };";
+    const click = (body: string) =>
+        `window.addEventListener("click", () => { ${body} });`;
+    const [copied, literal, held] = [
+        "bbl::Color4",
+        "bbl::ClearColor",
+        "bbl::ir::clear_color",
+    ];
+    for (const [body, kept] of [
+        ["scene.clearColor = { r: 0.2, g: 0, b: 0, a: 1 };", [copied]],
+        [`${color} scene.clearColor = color;`, [copied]],
+        // Changed right before its store, each time.
+        [
+            `${color} ${click("color.r = Math.random(); color.g = 1; scene.clearColor = color;")}`,
+            [copied],
+        ],
+        [
+            `${color} scene.clearColor = color; ${click("color.r = Math.random();")}`,
+            [held],
+        ],
+        [
+            `${color} ${click("color.r = Math.random(); if (color.r > 0.5) scene.clearColor = color;")}`,
+            [held],
+        ],
+        [
+            `${color} const same = color; scene.clearColor = color; ${click("same.r = Math.random();")}`,
+            [held],
+        ],
+        [
+            "scene.clearColor = { r: 0.2, g: 0, b: 0, a: 1 }; console.log(scene.clearColor.r);",
+            [literal],
+        ],
+        [
+            `${color} scene.clearColor = color; console.log(scene.clearColor === color);`,
+            [held],
+        ],
+    ] as const)
+        assert.deepEqual(stores(body), kept, body);
+});
+
+test("refuses a write to a scene's meshes or lights, which its operations alone change", () => {
+    for (const [write, name] of [
+        ["scene.meshes.push(box);", "meshes"],
+        ["scene.meshes.length = 0;", "meshes"],
+        ["scene.meshes[0] = box;", "meshes"],
+        [
+            "const held = scene.meshes; held.sort((a, b) => a.renderOrder! - b.renderOrder!);",
+            "meshes",
+        ],
+        ["scene.lights.splice(0, 1);", "lights"],
+        ["const held = scene.lights; held.length = 0;", "lights"],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    engineProgram(
+                        `    const box = createBox(engine, 1);\n    ${write}`,
+                        { imports: ["createBox"] },
+                    ),
+                    { fileName: "scene-list-write.ts" },
+                ),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    `A write to scene.${name}, which addToScene and removeFromScene alone change, is not spelled.`,
+            write,
+        );
 });
 
 test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
@@ -11118,7 +11241,7 @@ test("reads a scene's animation groups as an array of their handles", () => {
         { fileName: "animation-groups.ts" },
     );
     for (const pattern of [
-        /bbl::ir::engine_array\(\w+\.animation_groups\)/,
+        /bbl::ir::box_native\(\w+\.animation_groups\)/,
         // A frame generation folds to NaN is the limit it is.
         /bbl::go_to_frame\(\w+, \w+, std::numeric_limits<double>::quiet_NaN\(\), false\)/,
         /bbl::pause_animation\(\w+, \w+\)/,
@@ -11210,7 +11333,7 @@ main().catch(console.error);
         // An omitted option is the pinned factory's default.
         /bbl::create_disc\(\w+, bbl::DiscOptions\{0\.5, [\d.]+, 0\.5\}\)/,
         /bbl::create_animation_manager\(\w+, bbl::PropertyAnimationManagerOptions\{\}\)/,
-        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.animation_groups\)/,
+        /bbl::ir::box_native\(bbl::handle_at\(\w+\.assets, \w+\)\.animation_groups\)/,
         /bbl::set_animation_loop\(\w+, [^;]*l\d+_walk[^;]*, true\);/,
         /bbl::set_animation_current_time\(\w+, [^;]*l\d+_walk[^;]*, 0\.5\);/,
         /bbl::add_animation_groups\([^;]*bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
@@ -12219,7 +12342,7 @@ test("loads a glTF container's cameras after enableGltfCameras and renders throu
     assert.match(cpp, /bbl::load_gltf\(\w+, [^;]*, true\)/);
     assert.match(
         cpp,
-        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.cameras\)/,
+        /bbl::ir::box_native\(bbl::handle_at\(\w+\.assets, \w+\)\.cameras\)/,
     );
     for (const feature of ["loader:gltf-cameras", "camera:free"] as const)
         assert.ok(manifest.features.includes(feature), feature);
@@ -22227,6 +22350,7 @@ ${engineProgram(
             "createHemisphericLight",
             "createPbrMaterial",
             "createPointLight",
+            "createStandardMaterial",
             "getContainerMeshes",
             "loadGltf",
             "onBeforeRender",
@@ -22240,6 +22364,35 @@ ${engineProgram(
 )}`,
         { fileName: "program-container.ts" },
     );
+
+test("a glTF loaded past materials a loop or a function makes names its composed materials, not the next handles", () => {
+    const make =
+        "const box = createBox(engine, 1); box.material = createStandardMaterial(); addToScene(scene, box);";
+    const loop = `for (let index = 0; index < 8; index++) { ${make} }`;
+    const called = `const post = () => { ${make} }; post(); post();`;
+    const load =
+        'addToScene(scene, await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb"));';
+    const one =
+        "first.material = createStandardMaterial(); addToScene(scene, first);";
+    const profiled = (body: string) =>
+        containerProgram("", body).manifest.profiledGltfLoads;
+    assert.equal(profiled(`${loop} ${load}`), true);
+    assert.equal(profiled(`${called} ${load}`), true);
+    assert.equal(profiled(loop), undefined);
+    assert.equal(profiled(`${one} ${load}`), undefined);
+});
+
+test("a container the program makes with no entity is its own object", () => {
+    for (const body of [
+        "const own: AssetContainer = { entities: [] }; addToScene(scene, own); removeFromScene(scene, own);",
+        "addToScene(scene, { entities: [], clearColor: { r: 1, g: 0, b: 0, a: 1 } });",
+    ])
+        assert.match(
+            containerProgram("", body).cpp,
+            /add_to_scene\([^;]*bbl::ir::Container\(/,
+            body,
+        );
+});
 
 test("a container the program makes is taken where an AssetContainer is", () => {
     const hide =

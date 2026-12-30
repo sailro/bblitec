@@ -485,12 +485,9 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
     color_attachment.view = surface_view;
     color_attachment.loadOp = WGPULoadOp_Clear;
     color_attachment.storeOp = WGPUStoreOp_Store;
-    color_attachment.clearValue = WGPUColor{
-        scene.clear_color.r,
-        scene.clear_color.g,
-        scene.clear_color.b,
-        scene.clear_color.a,
-    };
+    const Color4 clear_color = scene.clear_color;
+    color_attachment.clearValue =
+        WGPUColor{clear_color.r, clear_color.g, clear_color.b, clear_color.a};
     WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     pass_descriptor.colorAttachmentCount = 1;
     pass_descriptor.colorAttachments = &color_attachment;

@@ -320,6 +320,7 @@ export function spellStored(
                 ? { directUnbox: natural.directUnbox }
                 : {}),
             ...(natural.parts ? { parts: natural.parts } : {}),
+            ...(natural.emptySlot ? { emptySlot: natural.emptySlot } : {}),
             ...(natural.meshWalkFill
                 ? { meshWalkFill: natural.meshWalkFill }
                 : {}),
@@ -674,7 +675,7 @@ export function spellNatural(
                     cpp: this.convertSpelled(read, narrowed, node),
                     held: narrowed,
                 };
-            return read;
+            return this.slotRead(expression, read);
         }
         case "this":
             if (!scope.self)
@@ -878,14 +879,20 @@ export function spellNatural(
             }
             // An engine object's property is the engine's.
             if (this.engineTypeOf(expression.object, true))
-                return this.engineResult(
-                    this.engine(node, scope).read(
-                        this.propertyObjectOperand(expression.object, scope),
-                        expression.name,
-                        expression,
+                return this.slotRead(
+                    expression,
+                    this.engineResult(
+                        this.engine(node, scope).read(
+                            this.propertyObjectOperand(
+                                expression.object,
+                                scope,
+                            ),
+                            expression.name,
+                            expression,
+                        ),
+                        this.heldOf(expression),
+                        node,
                     ),
-                    this.heldOf(expression),
-                    node,
                 );
             const kindRead = this.engineKindRead(expression, scope);
             if (kindRead) return kindRead;

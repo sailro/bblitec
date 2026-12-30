@@ -54,7 +54,7 @@ import {
     siteLiteral,
     isNeverSet,
     nativeHeld,
-    neverNullish,
+    alwaysPresent,
     asOperand,
     type Spelled,
     rebound,
@@ -2025,15 +2025,14 @@ export function chainLink(
                   }),
         );
         return {
-            cpp: name,
-            held: value.held,
+            ...rebound(value, name),
             node,
             effects: false,
             constant: true,
         };
     };
     const stopsAt = (value: Spelled): void => {
-        if (neverNullish(value.held)) return;
+        if (alwaysPresent(value)) return;
         statements.push(
             `if (${this.nullish(value, "nullish").cpp}) ${this.returnUndefined(kind, node)}`,
         );
@@ -2148,22 +2147,25 @@ export function chainLink(
             if (present) {
                 const holder = object(link.object, link.optional);
                 return as(
-                    this.engineResult(
-                        this.engine(node, scope).read(
-                            {
-                                cpp: this.convertSpelled(
-                                    holder,
-                                    heldHandle(present),
-                                    node,
-                                ),
-                                expression: link.object,
-                                handle: present,
-                            },
-                            link.name,
-                            link,
+                    this.slotRead(
+                        link,
+                        this.engineResult(
+                            this.engine(node, scope).read(
+                                {
+                                    cpp: this.convertSpelled(
+                                        holder,
+                                        heldHandle(present),
+                                        node,
+                                    ),
+                                    expression: link.object,
+                                    handle: present,
+                                },
+                                link.name,
+                                link,
+                            ),
+                            stored,
+                            node,
                         ),
-                        stored,
-                        node,
                     ),
                 );
             }

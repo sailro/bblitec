@@ -296,8 +296,8 @@ void check_pass_resolution() {
     engine.cameras.push_back(looking_down_z());
     Scene base, layer;
     base.camera = CameraHandle{0};
-    base.clear_color = Color4{0.25f, 0.5f, 0.75f, 1.0f};
-    layer.clear_color = Color4{0.0f, 0.0f, 0.0f, 0.0f};
+    base.clear_color = ClearColor{0.25, 0.5, 0.75, 1.0};
+    layer.clear_color = ClearColor{0.0, 0.0, 0.0, 0.0};
     assert(scene_pass_camera(engine, base) == &engine.cameras[0]);
     assert(scene_pass_camera(engine, layer) == nullptr);
     assert(same_color(scene_pass_clear_color(base), base.clear_color));

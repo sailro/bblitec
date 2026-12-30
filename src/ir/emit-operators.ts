@@ -50,6 +50,8 @@ import {
     containerOf,
     nativeHeld,
     neverNullish,
+    alwaysPresent,
+    rebound,
     holdsNull,
     precedenceOf,
     asOperand,
@@ -331,6 +333,16 @@ export function nullish(
             held: "boolean",
         };
     }
+    // A handle read from a slot that may be empty, where its type says not.
+    if (
+        operand.emptySlot &&
+        (which === "nullish" || which === operand.emptySlot)
+    )
+        return {
+            cpp: `!bbl::ir::truthy_engine(${operand.cpp})`,
+            held: "boolean",
+            precedence: CPP_PRECEDENCE.unary,
+        };
     // A handle whose sentinel is null, in a place that says no more, or
     // present in one that may be absent another way.
     if (holdsNull(optional?.value ?? operand.held)) {
@@ -1304,7 +1316,7 @@ export function logical(
             ...this.truthy(operand),
             ...(operand.awaitNode ? { awaitNode: operand.awaitNode } : {}),
         });
-        if (neverNullish(left.held)) return tested(left);
+        if (alwaysPresent(left)) return tested(left);
         right = tested(right);
     }
     // Statically nullish left operand (`undefined`, `null`, or a neverSet field):
@@ -1352,7 +1364,7 @@ export function logical(
     }
     // `nonNullable ?? fallback`: a statically non-nullish native/primitive
     // left operand always decides, skipping the lambda and dead nullish test.
-    if (operator === "??" && neverNullish(left.held)) {
+    if (operator === "??" && alwaysPresent(left)) {
         return {
             cpp: this.convertSpelled(left, kind, node),
             held: kind,
@@ -1375,7 +1387,7 @@ export function logical(
         };
     }
     const name = this.temporary();
-    const holder: Spelled = { cpp: name, held: left.held };
+    const holder = rebound(left, name);
     const keep =
         operator === "&&"
             ? this.negateTest(this.truthy(holder)).cpp
@@ -1384,7 +1396,7 @@ export function logical(
               : this.negateTest(this.nullish(holder, "nullish")).cpp;
     // The left value kept is neither null nor undefined, of an optional
     // of an optional both.
-    const kept: { cpp: string; held: Held } = { ...holder };
+    const kept: { cpp: string; held: Held } & Spelled = { ...holder };
     if (operator !== "&&")
         for (
             let optional = optionalOf(kept.held);

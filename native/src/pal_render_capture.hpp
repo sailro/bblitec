@@ -1806,7 +1806,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
 
     json.key("scene");
     json.begin_object();
-    json.field("clearColor", scene.clear_color);
+    json.field("clearColor", Color4(scene.clear_color));
     json.field("fixedDeltaMs", scene.fixed_delta_ms);
     json.field("transmissionEnabled", scene.transmission_enabled);
     json.field("materialFamilyMask", scene.material_family_mask);

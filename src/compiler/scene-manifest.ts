@@ -365,7 +365,10 @@ export class SceneManifestRecorder {
                       ],
                   }
                 : {}),
-            ...(this.profiledGltfLoads
+            ...(this.profiledGltfLoads ||
+            // A record's rank says nothing of when a function made its materials.
+            (this.runtimeMaterialProfiles.size > 0 &&
+                this.currentGltfAssetCount() > 0)
                 ? { profiledGltfLoads: true as const }
                 : {}),
             sceneMeshes: this.sceneMeshes,

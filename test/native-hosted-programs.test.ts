@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 import { compileIrSource } from "../src/ir/compile.js";
 import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -917,6 +919,148 @@ const LOADED_CONTAINERS = `
     }
     void main();
 `;
+
+/** Adds and removes meshes under the loop that reads the scene's list, then says what it saw and what is left. */
+const MESH_WALK = `
+        for (const mesh of scene.meshes) {
+            const at = boxes.indexOf(mesh);
+            order.push(at);
+            if (at === 1) removeFromScene(scene, boxes[0]!);
+            if (at === 3) addToScene(scene, boxes[5]!);
+            if (at === 4) removeFromScene(scene, boxes[6]!);
+            if (at === 5) { removeFromScene(scene, boxes[5]!); addToScene(scene, boxes[7]!); }
+        }
+        scene.meshes.forEach((mesh) => order.push(boxes.indexOf(mesh)));
+`;
+const WALKED = [0, 1, 2, 3, 4, 6];
+
+/** `walked`: what the pin gives `MESH_WALK`. */
+const sceneState = (walked: readonly number[]) => `
+    import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, loadGltf,
+        removeFromScene, startEngine, type AnimationGroup, type AssetContainer, type LightBase, type Mesh } from "@babylonjs/lite";
+    function check(what: string, held: boolean): void {
+        if (!held) throw new Error(what);
+    }
+    /** Writes a list it is given, which its caller's scene may show. */
+    function swap<T>(list: T[], first: T): void {
+        list.splice(0, 1);
+        list.push(first);
+    }
+    function refused(name: string, edit: () => void): boolean {
+        try { edit(); } catch (error) {
+            return error instanceof TypeError && error.message.includes(name);
+        }
+        return false;
+    }
+    async function main() {
+        const engine = await createEngine({} as HTMLCanvasElement);
+        const scene = createSceneContext(engine);
+        const lights = scene.lights;
+        const meshes = scene.meshes;
+        const groups = scene.animationGroups;
+        const light = createHemisphericLight([0, 1, 0], 1);
+        addToScene(scene, light);
+        check("the light is shown", lights.length === 1 && lights[0] === light && lights.includes(light));
+        check("one list of lights", scene.lights === lights);
+        const loaded = await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb");
+        addToScene(scene, loaded);
+        check("one list of meshes", scene.meshes === meshes && meshes.length === 1);
+        check("one list of groups", scene.animationGroups === groups && groups.length === 1);
+        check("both lights", scene.lights.map((each) => each === light).join() === "true,false");
+        removeFromScene(scene, loaded);
+        check("the lists follow a removal", lights.length === 1 && meshes.length === 0 && groups.length === 0);
+        const boxes: Mesh[] = [];
+        for (let index = 0; index < 8; index++) boxes.push(createBox(engine, 1));
+        for (const index of [${WALKED.join()}]) addToScene(scene, boxes[index]!);
+        const order: number[] = [];
+${MESH_WALK}
+        check("the walk " + order.join(), order.join() === "${walked.join()}");
+        const count = meshes.length;
+        check("a write of the meshes", refused("scene.meshes", () => swap<Mesh>(meshes, boxes[0]!)) && meshes.length === count);
+        check("a write of the lights", refused("scene.lights", () => swap<LightBase>(lights, light)) && lights[0] === light);
+
+        const third = await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb");
+        const own = third.animationGroups!;
+        const more = loaded.animationGroups!;
+        check("one list of a container", third.animationGroups === own && own !== more && own.length === 1);
+        own.push(more[0]!);
+        swap<AnimationGroup>(own, own[0]!);
+        check("a container's groups as the program leaves them", third.animationGroups![0] === more[0] && own.length === 2);
+        addToScene(scene, third);
+        check("the scene takes them", groups.length === 2 && groups[0] === more[0]);
+        groups.reverse();
+        check("a scene's groups as the program leaves them", scene.animationGroups[1] === more[0]);
+        removeFromScene(scene, third);
+        check("each is removed", groups.length === 0);
+
+        const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        const spare = createArcRotateCamera(0, 2, 5, { x: 0, y: 0, z: 0 });
+        scene.camera = camera;
+        check("the camera stored", scene.camera !== null && (scene.camera ?? spare) === camera);
+        check("its angle", scene.camera?.beta === 1);
+        removeFromScene(scene, camera);
+        const gone = scene.camera;
+        const boxed: unknown = scene.camera;
+        check("no camera", scene.camera === null && scene.camera == null && scene.camera !== undefined);
+        check("none kept", gone === null && boxed === null);
+        check("another in its place", (scene.camera ?? spare) === spare);
+        check("no angle", scene.camera?.beta === undefined);
+
+        const color = { r: 0.1, g: 0.2, b: 0.3, a: 1 };
+        const first = scene.clearColor;
+        check("one colour", scene.clearColor === first);
+        scene.clearColor = color;
+        check("the object stored", scene.clearColor === color && scene.clearColor !== first);
+        color.g = 0.7;
+        check("its change", scene.clearColor.g === 0.7);
+        scene.clearColor.r += 0.1;
+        check("the scene's change", color.r === 0.2);
+        scene.clearColor = { r: 0.4, g: 0, b: 0, a: 1 };
+        check("a number as it was written", scene.clearColor.r === 0.4 && color.r === 0.2);
+        scene.clearColor = first;
+        check("the first again", scene.clearColor === first);
+        const colored: AssetContainer = { entities: [], clearColor: color };
+        addToScene(scene, colored);
+        check("a container's colour", scene.clearColor === color);
+        color.r = 0.25; color.g = 0.5; color.b = 0.75;
+        await startEngine(engine);
+    }
+    void main();
+`;
+
+test(
+    "a scene's lists, camera and clear colour are what the program reads and stores",
+    { skip: !tools },
+    async () => {
+        const pin = await import("@babylonjs/lite");
+        // Another scene holds the meshes, whose buffers a removal so leaves.
+        const create = (): unknown =>
+            Reflect.apply(pin.createSceneContext, undefined, [
+                { _renderingContexts: [] },
+                { defaultRenderTask: false },
+            ]);
+        const [scene, other] = [create(), create()];
+        const boxes = Array.from({ length: 8 }, () => ({
+            _gpu: {},
+            material: undefined,
+        }));
+        for (const box of boxes)
+            Reflect.apply(pin.addToScene, undefined, [other, box]);
+        for (const index of WALKED)
+            Reflect.apply(pin.addToScene, undefined, [scene, boxes[index]]);
+        const order: number[] = [];
+        runInNewContext(ts.transpile(MESH_WALK), {
+            scene,
+            boxes,
+            order,
+            addToScene: pin.addToScene,
+            removeFromScene: pin.removeFromScene,
+        });
+        assert.deepEqual(order, [0, 1, 3, 4, 5, 1, 2, 3, 4, 7]);
+        const run = runContainers(sceneState(order));
+        assert.match(run, /clear 0\.25 0\.5 0\.75 1/);
+    },
+);
 
 test(
     "removing a loaded container detaches what adding it attached",

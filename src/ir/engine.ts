@@ -7114,7 +7114,7 @@ export function containerLiteralEntity(
 /**
  * Whether an expression is a container the program makes as an object of its
  * own: an object literal, or an instance of a class of its own, whose
- * `entities` are the engine's scene nodes and lights.
+ * `entities` are the engine's scene nodes and lights, or none (`[]`).
  */
 export function isOwnContainer(expression: IrExpression): boolean {
     const made = unview(expression);
@@ -7134,7 +7134,11 @@ export function isOwnContainer(expression: IrExpression): boolean {
         elements !== undefined &&
         unionMembers(elements).every((member) => {
             const kind = engineHandleKind(member);
-            return kind === "light" || isSceneNodeHandle(kind);
+            return (
+                (member.flags & ts.TypeFlags.Never) !== 0 ||
+                kind === "light" ||
+                isSceneNodeHandle(kind)
+            );
         })
     );
 }

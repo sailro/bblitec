@@ -240,8 +240,8 @@ inline CameraRecord* render_task_camera(
  * at the pass. A scene's own pass configures none.
  */
 inline Color4 render_task_clear_color(
-    const std::optional<Color4>& configured,
-    const Color4& scene_clear) {
+    const std::optional<ClearColor>& configured,
+    const ClearColor& scene_clear) {
     return ${clearCpp};
 }
 
