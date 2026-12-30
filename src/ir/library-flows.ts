@@ -13,6 +13,7 @@ import {
     valueKindOf,
 } from "../compiler/type-facts.js";
 import { ITERATOR_FIELD } from "./model.js";
+import { ARGUMENTS_OBJECT } from "./synthetic-intrinsics.js";
 import {
     ELEMENTS,
     EVERY,
@@ -739,6 +740,8 @@ export function libraryFlows(flows: ValueFlows) {
                     maker ? call(maker, given[2]?.held, [each]) : each,
                 );
             }
+            case ARGUMENTS_OBJECT:
+                return listOf(...given.map(({ held }) => held));
             case "Object.values":
                 return listOf(first?.held && read(first.held, EVERY));
             case "Object.entries":

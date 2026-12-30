@@ -37,6 +37,10 @@ function inNode(source: string): unknown {
     return vm.runInNewContext(outputText.replace(/^"use strict";\s*/, ""), {
         ...Object.fromEntries(OPERATIONS.map((name) => [name, lite[name]])),
         scene: { _beforeRender: [] },
+        window: {
+            addEventListener: (_: string, listener: EventListenerObject) =>
+                listener.handleEvent({} as Event),
+        },
         structuredClone,
         console: { log: () => undefined },
     });
@@ -218,6 +222,48 @@ changes("a construction", {
     "a class given": `${DEFS} class Box { constructor(of: Held) { of.N = 8; } } const make = (of: new (held: Held) => Box) => new of(defs); make(Box);`,
 });
 
+changes("a constructor or a prototype an object gives", {
+    "an instance's constructor": `${DEFS} class Box { constructor(of: Held) { of.N = 8; } } const box = new Box({ N: 1 }); new (box.constructor as typeof Box)(defs);`,
+    "an instance's constructor, by a key of the run": `${DEFS} class Box { constructor(of: Held) { of.N = 8; } } const key = "constructor" as string; new ((new Box({ N: 1 }) as any)[key])(defs);`,
+    "an instance's constructor, in a method": `${DEFS} class Box { constructor(of: Held) { of.N = 8; } again(of: Held) { new (this.constructor as typeof Box)(of); } } new Box({ N: 1 }).again(defs);`,
+    "a base instance's constructor": `${DEFS} class Base { static change() { defs.N = 8; } } class Box extends Base {} ((new Box()).constructor as typeof Base).change();`,
+    "a class's static method": `${DEFS} class Box { static change() { defs.N = 8; } } const held = Box; held.change();`,
+    "a class's static method, untyped": `${DEFS} class Box { static change() { defs.N = 8; } } const change = (of: any) => of.change(); change(Box);`,
+    "an instance's constructor's static method": `${DEFS} class Box { static change() { defs.N = 8; } } (new Box() as any).constructor.change();`,
+    "a function's object": `${DEFS} function Box(this: any) { this.of = defs; } const box: any = new (Box as any)(); box.of.N = 8;`,
+    "a function's object's constructor": `${DEFS} function Box(this: any) { this.at = 1; } Box.of = defs; const box: any = new (Box as any)(); box.constructor.of.N = 8;`,
+    "a function's prototype": `${DEFS} function Box(this: any) { this.at = 1; } Box.prototype.of = defs; const box: any = new (Box as any)(); box.of.N = 8;`,
+    "a function's prototype's method": `${DEFS} function Box(this: any) { this.at = 1; } Box.prototype.change = function (this: any) { this.of.N = 8; }; const box: any = new (Box as any)(); box.of = defs; box.change();`,
+    "a function's prototype's constructor": `${DEFS} function Box(this: any) { this.at = 1; } Box.of = defs; (Box.prototype as any).constructor.of.N = 8;`,
+});
+
+changes("the arguments of a call", {
+    "given by apply": `${DEFS} function g(of: Held) { of.N = 8; } function f(..._: Held[]) { g.apply(null, arguments as never); } f(defs);`,
+    "given by apply to a method": `${DEFS} const o = { g(of: Held) { of.N = 8; }, f(..._: Held[]) { this.g.apply(this, arguments as never); } }; o.f(defs);`,
+    spread: `${DEFS} function g(of: Held) { of.N = 8; } function f(..._: Held[]) { g(...(arguments as unknown as [Held])); } f(defs);`,
+    iterated: `${DEFS} function f(..._: Held[]) { for (const each of arguments) each.N = 8; } f(defs);`,
+    "read by an index": `${DEFS} function f(..._: Held[]) { arguments[0].N = 8; } f(defs);`,
+    "read by an arrow in it": `${DEFS} function f(..._: Held[]) { const change = () => { arguments[0].N = 8; }; change(); } f(defs);`,
+    returned: `${DEFS} function f(..._: Held[]) { return arguments; } f({ N: 1 }, defs)[1].N = 8;`,
+    "kept in a list": `${DEFS} const all: any[] = []; function f(..._: Held[]) { all.push(arguments); } f(defs); all[0][0].N = 8;`,
+    sliced: `${DEFS} function f(..._: Held[]) { const all = Array.prototype.slice.call(arguments) as Held[]; all[0]!.N = 8; } f(defs);`,
+    destructured: `${DEFS} function f(..._: Held[]) { const [first] = arguments; first.N = 8; } f(defs);`,
+});
+
+changes("a cast to what holds no object", {
+    "an argument's to never": `${DEFS} const f = (of: Held) => { of.N = 8; }; f(defs as never);`,
+    "an argument list's to never": `${DEFS} const f = (of: Held) => { of.N = 8; }; f.apply(null, [defs] as never);`,
+    "a variable's to never": `${DEFS} const held = defs as never; (held as Held).N = 8;`,
+    "a field's to never": `${DEFS} const o = { of: defs as never }; (o.of as Held).N = 8;`,
+    "an answer's to never": `${DEFS} const f = (): never => defs as never; (f() as Held).N = 8;`,
+    "a set's elements to never": `${DEFS} const all = new Set([defs] as never) as Set<Held>; for (const each of all) each.N = 8;`,
+    "a map's entries to never": `${DEFS} const all = new Map([["a", defs]] as never) as Map<string, Held>; all.get("a")!.N = 8;`,
+    "a parameter's to a string": `${DEFS} const f = (text: string) => { (text as unknown as Held).N = 8; }; f(defs as unknown as string);`,
+    "a variable's to a number": `${DEFS} const held = defs as unknown as number; (held as unknown as Held).N = 8;`,
+    "a field's to a string": `${DEFS} const o = { of: defs as unknown as string }; (o.of as unknown as Held).N = 8;`,
+    "an answer's to a string": `${DEFS} const f = () => defs as unknown as string; (f() as unknown as Held).N = 8;`,
+});
+
 changes("a default", {
     "a parameter's": `${DEFS} const f = (held = defs) => { held.N = 8; }; f();`,
     "a parameter's, of another": `${DEFS} const f = (one: Held, held = one) => { held.N = 8; }; f(defs);`,
@@ -236,6 +282,7 @@ changes("a function kept and called later", {
     "in a field": `class Box { on?: () => void; run() { this.on?.(); } } const box = new Box(); ${DEFS} box.on = () => { defs.N = 8; }; box.run();`,
     "given by another": `${DEFS} const make = (of: Held) => { const held = { of }; return () => held; }; make(defs)().of.N = 8;`,
     "given its argument later": `${DEFS} const curry = (of: Held) => (n: number) => { of.N = n; }; const f = curry(defs); f(8);`,
+    "in a listener object": `${DEFS} const listener = { of: defs, handleEvent() { this.of.N = 8; } }; window.addEventListener("click", listener);`,
     "in a getter": `${DEFS} const o = { get run() { return () => { defs.N = 8; }; } }; o.run();`,
 });
 
@@ -277,6 +324,16 @@ changes("an element of a collection", {
     "a store through a name its type hides": `${DEFS} const at: { of: Held } = { of: { N: 1 } }; const all: Record<string, { of: Held }> = {}; all[["a", "b"].join("")] = at; const copy: { c?: Held; ab?: { of: Held } } = { ...(all as { c?: Held }) }; copy.ab!.of = defs; at.of.N = 8;`,
     "a tuple": `${DEFS} const all: [string, Held] = ["a", defs]; const [, held] = all; held.N = 8;`,
     "an iterator's helper": `${DEFS} [defs].values().filter((each) => each.N > 1).toArray()[0]!.N = 8;`,
+    "a set's intersection": `${DEFS} const all = new Set([defs]); for (const each of all.intersection(all)) each.N = 8;`,
+    "a set's difference": `${DEFS} for (const each of new Set([defs]).difference(new Set<Held>())) each.N = 8;`,
+    "a set's symmetric difference": `${DEFS} for (const each of new Set<Held>().symmetricDifference(new Set([defs]))) each.N = 8;`,
+    "an iterator's map": `${DEFS} for (const each of [defs].values().map((of) => of)) each.N = 8;`,
+    "an iterator's flatMap": `${DEFS} for (const each of [defs].values().flatMap((of) => [of])) each.N = 8;`,
+    "an iterator's take and drop": `${DEFS} for (const each of [defs].values().drop(0).take(1)) each.N = 8;`,
+    "an iterator's reduce": `${DEFS} [defs].values().reduce((_, each) => { each.N = 8; return 0; }, 0);`,
+    "an iterator's forEach": `${DEFS} [defs].values().forEach((each) => { each.N = 8; });`,
+    "an iterator's find": `${DEFS} [defs].values().find(() => true)!.N = 8;`,
+    "an iterator's toArray": `${DEFS} [defs].values().toArray()[0]!.N = 8;`,
     "an untyped list": `${DEFS} const all: any = [defs]; all.at(0).N = 8;`,
     "an untyped map": `${DEFS} const all: any = new Map([["a", defs]]); all.get("a").N = 8;`,
     "a weak map": `${DEFS} const key = {}; const all = new WeakMap<object, Held>([[key, defs]]); all.get(key)!.N = 8;`,
@@ -365,6 +422,7 @@ test("generation keeps a constant only read, copied or passed beside a change", 
         "a class of the same shape": `${DEFS} class Box { N = 1; change() { this.N = 8; } } new Box().change();`,
         "a bound function that reads": `${DEFS} function f(this: Held) { return this.N; } console.log(f.bind(defs)());`,
         "a parameter given another literal": `${DEFS} function look(o: { h: Held }): number { const h = o.h; return h.N; } const two = { h: { N: 1 } }; two.h.N = 8; console.log(look(two), look({ h: defs }));`,
+        "a constructor's name": `${DEFS} class Box { constructor(readonly of: Held) {} } const box = new Box({ N: 1 }); console.log(box.constructor.name, defs.N);`,
         "a list beside": `${DEFS} const all = [[{ N: 1 }], [{ N: 2 }]]; all[1]![0]!.N = 8;`,
     })) {
         assert.equal(inNode(source), "4.0", title);

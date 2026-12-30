@@ -24,7 +24,7 @@ import {
     type Passed,
 } from "./library-flows.js";
 import { holdingOf, holdsNoLiteral } from "./value-holdings.js";
-import { walker, walkFunction } from "./walk.js";
+import { someExpression, walker, walkFunction } from "./walk.js";
 import {
     ITERATOR_FIELD,
     PROXIED_FIELD,
@@ -341,6 +341,13 @@ const isUntyped = (type: ts.Type): boolean =>
 
 /** The key of a class's `prototype`, which no copy of the class takes. */
 const PROTOTYPE = "@prototype";
+/** What an instance gives as its `constructor`: its class. */
+const CONSTRUCTOR = "@constructor";
+/** What the names a class or an instance answers beside its own properties are held under. */
+const INHERITED: ReadonlyMap<string, string> = new Map([
+    ["prototype", PROTOTYPE],
+    ["constructor", CONSTRUCTOR],
+]);
 
 /** What a key whose value only the run knows names: an element, or any name. */
 const unnamedKey = (type: ts.Type): string =>
@@ -413,9 +420,11 @@ export function literalAliases(
     const flow = (from: Place | undefined, to: Place | undefined): void => {
         if (to && !isHost(to)) flows.flow(from, to);
     };
-    const local = (of: IrLocal): Place | undefined => {
+    /** The objects given to what a type says holds none, which a read of such a value as an object may give. */
+    const mistyped = place();
+    const local = (of: IrLocal): Place => {
         if (!locals.has(of)) locals.set(of, typed(of.type, place));
-        return locals.get(of);
+        return locals.get(of) ?? mistyped;
     };
     /** What a call of a function gives, by key. */
     const ofCall = (fn: IrFunction, key: string): Place =>
@@ -446,18 +455,38 @@ export function literalAliases(
         }
         return held;
     };
+    /** An object a construction makes, which is no literal. */
+    const instanceMade = (): Place => {
+        const held = made("record");
+        for (const object of held.holds) others.add(object);
+        return held;
+    };
+    /** Whether the program constructs or completes a function that is no class, which has a prototype of its own then. */
+    const prototypes = someExpression(
+        program,
+        (each) =>
+            each.kind === "construct" ||
+            (each.kind === "property" &&
+                each.name === "prototype" &&
+                unview(each.object).kind !== "class"),
+    );
     const functionObject = (fn: IrFunction): MadeObject => {
         const known = functions.get(fn);
         if (known) return known;
         const object = flows.object("record");
         others.add(object);
         functions.set(fn, object);
+        if (prototypes) {
+            const prototype = instanceMade();
+            flow(prototype, flows.content(object, PROTOTYPE));
+            flows.store(prototype, CONSTRUCTOR, flows.holding(object));
+        }
         const parameters: (Place | undefined)[] = [];
         let rest: Place | undefined;
         for (const parameter of fn.parameters) {
             const taken = local(parameter.local);
             if (parameter.rest) {
-                if (!taken || isHost(taken)) continue;
+                if (isHost(taken)) continue;
                 const list = flows.object("Array");
                 rest = flows.content(list, ELEMENTS);
                 flow(flows.holding(list), taken);
@@ -554,6 +583,7 @@ export function literalAliases(
         for (let each: IrClass | undefined = cls; each; each = each.base)
             if (each.construct) flow(ofCall(each.construct, RESULT), instance);
         flows.store(held, PROTOTYPE, instance);
+        flows.store(instance, CONSTRUCTOR, held);
         const construct = constructorOf(cls);
         const runs = construct && functionObject(construct);
         object.given = (key, value) => {
@@ -561,6 +591,7 @@ export function literalAliases(
         };
         for (const [name, value] of cls.statics) {
             const field = flows.declared(object, name);
+            if (holdingOf(value.type) === "none") continue;
             flow(local(value), field);
             flow(field, local(value));
         }
@@ -593,10 +624,18 @@ export function literalAliases(
     };
 
     /** What the objects of a place hold under a name. */
-    const readNamed = (object: Place, name: string): Place =>
-        name === "prototype"
-            ? flows.either(read(object, name), read(object, PROTOTYPE))!
+    const readNamed = (object: Place, name: string): Place => {
+        const inherited = INHERITED.get(name);
+        return inherited
+            ? flows.either(read(object, name), read(object, inherited))!
             : read(object, name);
+    };
+    /** What they give under a name only the run knows. */
+    const readAny = (object: Place): Place =>
+        flows.either(
+            read(object, EVERY),
+            ...[...INHERITED.values()].map((key) => read(object, key)),
+        )!;
 
     /**
      * Has the objects of a place hold a value under a key: a function there
@@ -976,6 +1015,7 @@ export function literalAliases(
         if (named?.takes.values.has(value)) return place();
         // One no flow gives is an object of its own.
         const own = typed(value.type, () => held ?? opaque());
+        if (!own && value.kind !== "call") flow(held, mistyped);
         if (held && own && own !== held) {
             if (becomesEngine(value)) flows.flow(programsOf(held), engine);
             else if (saysHosts(value)) flows.flow(programsOf(held), own);
@@ -1045,12 +1085,9 @@ export function literalAliases(
                     ? flows.either(
                           ...names.map((name) => readNamed(object, name)),
                       )
-                    : read(
-                          object,
-                          unnamedKey(value.index.type) === ELEMENTS
-                              ? INDEXED
-                              : EVERY,
-                      );
+                    : unnamedKey(value.index.type) === ELEMENTS
+                      ? read(object, INDEXED)
+                      : readAny(object);
             }
             case "has-private":
                 expression(value.object);
@@ -1088,12 +1125,17 @@ export function literalAliases(
                     holdError(instance, value.class.libraryBase!, given);
                 return instance;
             }
-            case "construct":
-                return run(
-                    expression(value.target),
-                    undefined,
-                    passed(value.arguments),
-                );
+            case "construct": {
+                // A class answers its instance, a function the object it is
+                // run on, its prototype's, or another it returns.
+                const target = expression(value.target);
+                const given = passed(value.arguments);
+                if (!target) return undefined;
+                const instance = instanceMade();
+                copy(readNamed(target, "prototype"), instance);
+                flows.store(instance, CONSTRUCTOR, target);
+                return flows.either(instance, run(target, instance, given));
+            }
             case "new-intrinsic":
                 return construction(
                     value.name,
@@ -1207,8 +1249,19 @@ export function literalAliases(
                 return undefined;
             case "optional-chain":
                 return expression(value.value);
-            case "view":
-                return expression(value.value);
+            case "view": {
+                const { value: viewed } = value;
+                if (
+                    viewed.kind === "constant" ||
+                    holdingOf(viewed.type) !== "none" ||
+                    holdingOf(value.type) === "none"
+                )
+                    return expression(viewed);
+                return flows.either(
+                    expression({ ...viewed, type: value.type }),
+                    mistyped,
+                );
+            }
             case "await":
                 return awaited(expression(value.value), value.value.type);
             case "unary":

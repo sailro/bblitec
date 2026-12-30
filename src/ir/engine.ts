@@ -1874,9 +1874,7 @@ export function directCalls(
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const closures: (IrExpression & { kind: "closure" })[] = [];
-    const statics = new Set(
-        program.classes.flatMap((each) => [...each.statics.values()]),
-    );
+    const statics = staticLocals(program);
     const definitions = new Map<IrExpression, IrLocal>();
     const readStatics = new Set<IrLocal>();
     // The member names any access may reach at run time; a keyed call any.
@@ -10769,7 +10767,9 @@ function eraseBrowserHost(
     // alias of the canvas's dataset erased first frees the canvas; a
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
+    // A static member stands: its class held as a value gives it.
     const gone = new Set<IrLocal>();
+    const statics = staticLocals(program);
     const accessors = definesAccessors(program);
     for (let erasing = true; erasing;) {
         erasing = false;
@@ -10789,7 +10789,11 @@ function eraseBrowserHost(
                     erasing = true;
                     return null;
                 }
-                if (statement.kind !== "declare" || reads.has(statement.local))
+                if (
+                    statement.kind !== "declare" ||
+                    reads.has(statement.local) ||
+                    statics.has(statement.local)
+                )
                     return undefined;
                 if (canvases.has(statement.local)) {
                     if (statement.initializer)
@@ -12780,6 +12784,13 @@ export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
     });
     for (const block of blocks) visit.block(block);
     return stored;
+}
+
+/** The locals holding the static members of the program's classes. */
+function staticLocals(program: IrProgram): Set<IrLocal> {
+    return new Set(
+        program.classes.flatMap((each) => [...each.statics.values()]),
+    );
 }
 
 /** Every local some expression of the program reads. */

@@ -38,6 +38,8 @@ export function holdingOf(type: ts.Type): Holding {
     return holding;
 }
 function computeHolding(type: ts.Type): Holding {
+    // What a value is asserted to be to pass anywhere.
+    if ((type.flags & ts.TypeFlags.Never) !== 0) return "plain";
     if (holdsOnly(type, SCALAR_KINDS)) return "none";
     const objects = unionMembers(type).filter(
         (member) =>
