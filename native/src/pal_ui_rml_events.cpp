@@ -4,6 +4,11 @@
 namespace bbl {
 namespace pal {
 
+static void trace_ui_event(Engine& engine, std::string_view type, UiElementHandle target) {
+    std::cerr << "[bblite trace] ui-event type=" << type << " element=" << target.value
+              << " tag=" << ui_element(engine, target).tag << '\n';
+}
+
 void UiEventListener::ProcessEvent(Rml::Event& event) {
     if (event_type == "focus" || event_type == "blur") {
         // RmlUi notifies every ancestor entering or leaving the focus chain.
@@ -77,10 +82,9 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         dispatch_form_event(engine, target, "search");
         return;
     }
-    if (::bbl::pal::runtime_trace_enabled()) {
-        std::cerr << "[bblite trace] ui-event type=" << event_type << " element=" << target.value
-                  << " tag=" << ui_element(engine, target).tag << '\n';
-    }
+    // A click is traced once, where the document takes it (`UiClickListener`).
+    if (runtime_trace_enabled() && event_type != "click")
+        trace_ui_event(engine, event_type, target);
     const auto& record = ui_element(engine, target);
     if (!record.event_callbacks.contains(event_type))
         return;
@@ -116,7 +120,10 @@ void UiClickListener::ProcessEvent(Rml::Event& event) {
     if (ui_scrollbar_hit(event.GetTargetElement()))
         return;
     auto& engine = runtime.engine;
-    const auto click = ui_click_event(runtime.event_path(event.GetTargetElement()), true);
+    const auto path = runtime.event_path(event.GetTargetElement());
+    if (runtime_trace_enabled() && path.front().element < engine.ui_elements.size())
+        trace_ui_event(engine, "click", ui_element_handle_at(engine, path.front().element));
+    const auto click = ui_click_event(path, true);
     if (!engine.dom_input || !engine.dom_input->native_pointer_default) {
         const auto batch = std::make_shared<DomEventBatch>();
         batch->events.push_back(

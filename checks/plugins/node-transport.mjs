@@ -808,26 +808,32 @@ function checkScene149Native(capture, reference, { allowStale = false } = {}) {
         const samplers = draw.bindings.filter((binding) =>
             binding.role.includes("sampler"),
         );
-        assert.equal(textures.length, 1);
-        assert.equal(samplers.length, 1);
+        assert.equal(samplers.length, textures.length);
         const [texture] = textures,
             [sampler] = samplers;
-        assert(texture && sampler);
-        resource(texture.resource);
-        resource(sampler.resource);
-        if (capture.backend === "dawn") {
-            resource(texture.view);
-            resource(draw.group);
+        if (texture && sampler) {
+            assert.equal(textures.length, 1);
+            resource(texture.resource);
+            resource(sampler.resource);
+            if (capture.backend === "dawn") {
+                resource(texture.view);
+                resource(draw.group);
+            }
+            /** @type {[number, number, number]} */
+            const bindings = [texture.resource, texture.view, sampler.resource];
+            if (textureBindings.has(draw.material))
+                assert.deepEqual(
+                    bindings,
+                    textureBindings.get(draw.material),
+                    `Material ${draw.material} changes texture/sampler across views`,
+                );
+            textureBindings.set(draw.material, bindings);
+        } else {
+            // SDL_GPU binds what the compiled fragment reads: the second
+            // geometry view writes nothing of the albedo it samples.
+            assert.equal(capture.backend, "sdl_gpu");
+            assert.equal(pipeline.geometryVariant, 1);
         }
-        /** @type {[number, number, number]} */
-        const bindings = [texture.resource, texture.view, sampler.resource];
-        if (textureBindings.has(draw.material))
-            assert.deepEqual(
-                bindings,
-                textureBindings.get(draw.material),
-                `Material ${draw.material} changes texture/sampler across views`,
-            );
-        textureBindings.set(draw.material, bindings);
         if (capture.backend === "dawn") {
             assert(
                 draw.meshUniform &&

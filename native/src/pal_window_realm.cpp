@@ -3759,14 +3759,14 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // before the first canvas exists. Neither captures nor input start then.
                 const bool waiting_for_engine =
                     BBLITE_HAS_ENGINE && capture_frame_count && frames.empty();
-                const std::uint64_t engine_frames =
-                    frames.empty()
-                        ? 0
-                        : std::min_element(frames.begin(), frames.end(),
-                                           [](const auto& left, const auto& right) {
-                                               return left.frame.sequence < right.frame.sequence;
-                                           })
-                              ->frame.sequence;
+                const auto sequence_of = [](const WindowCanvasFrame& canvas) {
+                    return canvas.frame.sequence;
+                };
+                const auto [slowest, fastest] =
+                    std::ranges::minmax_element(frames, {}, sequence_of);
+                const std::uint64_t engine_frames = frames.empty() ? 0 : slowest->frame.sequence;
+                // A realm that blocks holds its own canvas, not the input the others draw with.
+                const std::uint64_t input_frames = frames.empty() ? 0 : fastest->frame.sequence;
                 // Every canvas whose engine stopped has drawn its last frame,
                 // which is the one the capture waits for.
                 const bool frozen = !frames.empty() &&
@@ -3986,7 +3986,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     // What follows the input that closed a document belongs to the next one.
                     if (!waiting_for_engine && !services->inbox->closed())
                         input_replay.dispatch(
-                            frames.empty() || frozen ? presented : static_cast<long>(engine_frames),
+                            frames.empty() || frozen ? presented : static_cast<long>(input_frames),
                             window.get(), display);
                     if (trace_window && presented % runtime_trace_interval() == 0) {
                         std::ostringstream trace;

@@ -10,6 +10,7 @@
 
 #include <bblite/capture_run.hpp>
 
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_texture_texels.hpp>
 
 #include <iostream>
@@ -213,6 +214,9 @@ void finish_frame(Engine& engine) {
     }
     if (!engine.animation_turn_conducted)
         finish_animation_turn(engine);
+    // The frame a stopped engine draws once more for a capture is its last one too.
+    if (engine.stopped && engine.offscreen_run)
+        engine.offscreen_run->freeze();
 }
 
 void finish_animation_turn(Engine& engine) {
