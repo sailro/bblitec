@@ -27,8 +27,7 @@ struct SceneNodeCopies {
         meshes.push_back(made);
         mesh_of.try_emplace(key(source), made);
     }
-    const TransformNodeHandle& add(const TransformNodeHandle& source,
-                                   const TransformNodeHandle& made) {
+    TransformNodeHandle add(const TransformNodeHandle& source, const TransformNodeHandle& made) {
         node_of.try_emplace(key(source), made);
         return made;
     }
@@ -124,9 +123,12 @@ inline void share_mesh_deformation(Engine& engine, MeshHandle source, MeshHandle
     const bool same =
         loaded.size() == copies.meshes.size() &&
         std::ranges::none_of(loaded, [](MeshHandle mesh) { return mesh.value == invalid_handle; });
-    clone.meshes = same ? std::move(loaded) : copies.meshes;
-    if (same)
+    if (same) {
+        clone.meshes = std::move(loaded);
         clone.source_mesh_walks = source.source_mesh_walks;
+    } else {
+        clone.meshes = copies.meshes;
+    }
     return clone;
 }
 

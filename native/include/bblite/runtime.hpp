@@ -1213,7 +1213,7 @@ public:
         return program_ ? program_->read(lane) : lanes_[lane];
     }
     [[nodiscard]] std::array<double, count> lanes() const {
-        std::array<double, count> read;
+        std::array<double, count> read{};
         for (std::size_t lane = 0; lane < count; ++lane)
             read[lane] = (*this)[lane];
         return read;
@@ -12163,6 +12163,7 @@ bool remove_task(FrameGraphContext& context, TaskHandle task);
  * JavaScript width the pin holds it (a spot's projection near/far reach the
  * perspective volume before any float store).
  */
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init): a field the emitter forgets has to warn.
 struct PcfSpotShadowOptions {
     // No initialisers, for the reason `PcfDirectionalShadowOptions` gives:
     // generation writes every field from the factory's own `??` chain

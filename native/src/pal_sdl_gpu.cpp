@@ -4980,12 +4980,13 @@ public:
                                 order, draw_lists.transparent, draw_transparent_list,
                                 [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_HAS_BILLBOARDS
-                                    draw_renderables([index](const SdlRenderableDraws& draws,
-                                                             SDL_GPUCommandBuffer* into,
-                                                             SDL_GPURenderPass* pass) {
-                                        draws.billboard(into, pass, index);
-                                        return true;
-                                    });
+                                    if (renderables)
+                                        draw_renderables([index](const SdlRenderableDraws& draws,
+                                                                 SDL_GPUCommandBuffer* into,
+                                                                 SDL_GPURenderPass* pass) {
+                                            draws.billboard(into, pass, index);
+                                            return true;
+                                        });
 #endif
                                 },
                                 draw_external);

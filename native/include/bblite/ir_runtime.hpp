@@ -9970,7 +9970,7 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
 
 /** A property key a template takes. */
 template <std::size_t Size> struct ShapeKey {
-    char text[Size];
+    char text[Size]{};
     // NOLINTNEXTLINE(google-explicit-constructor): a string literal is the argument.
     consteval ShapeKey(const char (&key)[Size]) { std::copy_n(key, Size, text); }
 };
@@ -13406,10 +13406,10 @@ private:
 [[noreturn]] inline void throw_value(Value value) { throw Thrown(std::move(value)); }
 
 /** `object`, whose member the source reads; where it is absent, a TypeError saying `message`. */
-template <typename T> [[nodiscard]] const T& present_object(const T& object, const char* message) {
+template <typename T> [[nodiscard]] T present_object(T&& object, const char* message) {
     if (!object) [[unlikely]]
         throw_value(make_error("TypeError", message));
-    return object;
+    return std::forward<T>(object);
 }
 
 /**

@@ -1329,33 +1329,33 @@ using CanvasGlyphs = std::vector<std::pair<Rml::Geometry, Rml::Texture>>;
 
 /** The blurred image of `glyphs` over `size` pixels from `origin`. */
 Rml::CallbackTexture blurred_canvas_glyphs(Rml::RenderManager& render_manager,
-                                           std::shared_ptr<const CanvasGlyphs> glyphs,
+                                           const std::shared_ptr<const CanvasGlyphs>& glyphs,
                                            Rml::Vector2f origin, Rml::Vector2i size, float sigma) {
-    return render_manager.MakeCallbackTexture([glyphs = std::move(glyphs), origin, size,
-                                               sigma](const Rml::CallbackTextureInterface& output) {
-        auto& manager = output.GetRenderManager();
-        const Rml::RenderState state = manager.GetState();
-        manager.ResetState();
-        manager.SetScissorRegion(Rml::Rectanglei::FromSize(size));
-        const auto region = manager.GetScissorRegion();
-        const bool visible = region.Width() > 0 && region.Height() > 0;
-        if (visible) {
-            manager.PushLayer();
-            manager.PushLayer();
-            for (const auto& [geometry, texture] : *glyphs)
-                geometry.Render(-origin, texture);
-            auto blur = manager.CompileFilter("blur", {{"sigma", Rml::Variant(sigma)}});
-            Rml::FilterHandleList filters;
-            blur.AddHandleTo(filters);
-            manager.CompositeLayers(manager.GetTopLayer(), manager.GetNextLayer(),
-                                    Rml::BlendMode::Blend, filters);
-            manager.PopLayer();
-            output.SaveLayerAsTexture();
-            manager.PopLayer();
-        }
-        manager.SetState(state);
-        return visible;
-    });
+    return render_manager.MakeCallbackTexture(
+        [glyphs, origin, size, sigma](const Rml::CallbackTextureInterface& output) {
+            auto& manager = output.GetRenderManager();
+            const Rml::RenderState state = manager.GetState();
+            manager.ResetState();
+            manager.SetScissorRegion(Rml::Rectanglei::FromSize(size));
+            const auto region = manager.GetScissorRegion();
+            const bool visible = region.Width() > 0 && region.Height() > 0;
+            if (visible) {
+                manager.PushLayer();
+                manager.PushLayer();
+                for (const auto& [geometry, texture] : *glyphs)
+                    geometry.Render(-origin, texture);
+                auto blur = manager.CompileFilter("blur", {{"sigma", Rml::Variant(sigma)}});
+                Rml::FilterHandleList filters;
+                blur.AddHandleTo(filters);
+                manager.CompositeLayers(manager.GetTopLayer(), manager.GetNextLayer(),
+                                        Rml::BlendMode::Blend, filters);
+                manager.PopLayer();
+                output.SaveLayerAsTexture();
+                manager.PopLayer();
+            }
+            manager.SetState(state);
+            return visible;
+        });
 }
 } // namespace
 

@@ -249,19 +249,19 @@ inline std::size_t sprite_pass_target_run_end(const Engine& engine, const Sprite
  */
 struct BillboardDrawPlan {
     /** The program's stem: `<stem>.vert` and `<stem>.frag` compile from one module. */
-    const char* program_stem;
+    const char* program_stem = "";
     /** The mode-4 wrapper's second pass, as a stem; empty for a system of one pass. */
     const char* add_program_stem = "";
-    bool axis_locked;
+    bool axis_locked = false;
     /** The pinned depth table pairs `transparent` with writes off, which
      *  is what makes the sorted draw order the composite, and `cutout`
      *  with writes on, which lets the GPU resolve overlap instead. */
-    bool cutout_writes_depth;
+    bool cutout_writes_depth = false;
     /** getOrCreateBillboardPipeline's resolution: the setting counts only
      *  for a depth-writing system on a multisampled target. */
-    bool alpha_to_coverage;
+    bool alpha_to_coverage = false;
 
-    std::uint32_t particle_passes;
+    std::uint32_t particle_passes = 0;
 };
 
 /** The plan for a pass whose target has `sample_count` samples. */

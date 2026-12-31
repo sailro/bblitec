@@ -782,7 +782,7 @@ void update_volumetric_fog_grid(VolumetricFogCpuState& cpu, upstream::FogFrame& 
             cpu.grid ? cpu.grid->depth : fog.depth_slices, width, height));
         frame.sized = true;
     }
-    if (cpu.grid->tile_size == fog.tile_size && cpu.grid->depth == fog.depth_slices) {
+    if (cpu.grid && cpu.grid->tile_size == fog.tile_size && cpu.grid->depth == fog.depth_slices) {
         cpu.refused_grid.reset();
         return;
     }

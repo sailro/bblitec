@@ -1265,9 +1265,9 @@ inline void initialize_shader_uniform(Engine& engine, MaterialHandle material,
 [[nodiscard]] inline FogSourceCallbacks fog_source_callbacks(const Value& source) {
     if (is_nullish(source))
         return {};
-    const auto run = [source](std::string_view name, Array<Value> arguments) {
+    const auto run = [source](std::string_view name, const Array<Value>& arguments) {
         const Value member = get(source, name);
-        return is_nullish(member) ? Value() : call(member, source, std::move(arguments));
+        return is_nullish(member) ? Value() : call(member, source, arguments);
     };
     return {
         .write_uniforms =

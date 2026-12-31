@@ -5407,7 +5407,7 @@ infinity_at(std::string_view value, std::size_t index) {
         std::reverse(low_digits.begin(), low_digits.end());
     }
     // The sign and the 53 bits left, in the smallest radix.
-    std::array<char, 54> high_digits;
+    std::array<char, 54> high_digits{};
     std::size_t first = high_digits.size();
     auto rest = static_cast<std::uint64_t>(integer);
     const auto base = static_cast<unsigned>(radix);

@@ -15,9 +15,11 @@ namespace bbl::js {
  * An erased node is the next one handed out, so a list that loses and gains
  * entries, or is emptied and filled again, asks the heap for nothing.
  */
+// NOLINTBEGIN(cppcoreguidelines-pro-type-member-init): `first_` is raw storage, which a node is made in.
 template <typename T> class NodePool {
 public:
     NodePool() = default;
+    // NOLINTEND(cppcoreguidelines-pro-type-member-init)
     NodePool(const NodePool&) = delete;
     NodePool& operator=(const NodePool&) = delete;
     ~NodePool() {
