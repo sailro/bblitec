@@ -64,6 +64,7 @@ test("parses a declared check and expands tape shorthands", () => {
                         id: "s",
                         actions: [
                             { drag: [1, 2, 3, 4], steps: 8 },
+                            { press: "ArrowRight" },
                             { fill: { selector: "#t", text: "x" } },
                         ],
                         screenshot: "canvas",
@@ -80,6 +81,9 @@ test("parses a declared check and expands tape shorthands", () => {
     assert.deepEqual(observed.observe?.steps[0]?.actions?.[0], {
         drag: [1, 2, 3, 4],
         steps: 8,
+    });
+    assert.deepEqual(observed.observe?.steps[0]?.actions?.[1], {
+        press: "ArrowRight",
     });
 });
 

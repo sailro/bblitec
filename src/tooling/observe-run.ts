@@ -117,6 +117,8 @@ async function playAction(
         await page.mouse.up();
     } else if ("wheel" in action) {
         await page.mouse.wheel(0, action.wheel);
+    } else if ("press" in action) {
+        await page.keyboard.press(action.press);
     } else if ("resize" in action) {
         await page.setViewportSize({
             width: action.resize[0],
