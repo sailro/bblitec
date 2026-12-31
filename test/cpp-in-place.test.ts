@@ -38,6 +38,35 @@ test("a lambda that runs no statement is the conditional expression that gives i
     );
 });
 
+test("a branch that gives no value does not run the other one after it", () => {
+    const handled = {
+        test: "a",
+        then: { run: "f();" },
+        otherwise: {
+            test: "b",
+            then: { run: "g();" },
+            otherwise: { throws: "Error()" },
+        },
+    };
+    const spaced = (cpp: string): string => cpp.replace(/\s+/g, " ");
+    assert.equal(
+        spaced(inPlaceCpp({ body: handled })),
+        "[&]() { if (a) { f(); } else { if (b) { g(); } else { throw Error(); } } }()",
+    );
+    assert.equal(
+        spaced(
+            inPlaceCpp({
+                body: {
+                    test: "a",
+                    then: { run: "f();", value: "1" },
+                    otherwise: { run: "g();", value: "2" },
+                },
+            }),
+        ),
+        "[&]() { if (a) { f(); return 1; } g(); return 2; }()",
+    );
+});
+
 test("the statements of a lambda stay a block, and only what may outlive it is declared around", () => {
     const place = (value: string): string => `x = ${value};`;
     const closed = inPlaceCpp({

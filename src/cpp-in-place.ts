@@ -45,14 +45,22 @@ export interface InPlaceLambda {
 /** Each lambda `inPlaceCpp` spelled, by its C++, which says all of it. */
 const spelled = new Map<string, InPlaceLambda>();
 
+/** Whether nothing runs after `body`: each of its ends returns a value or throws. */
+function leaves(body: InPlace): boolean {
+    return "test" in body
+        ? leaves(body.then) && leaves(body.otherwise)
+        : "throws" in body || body.value !== undefined;
+}
+
 function returning(body: InPlace): string {
     const run = body.run ? `${body.run} ` : "";
     if ("throws" in body) return `${run}throw ${body.throws};`;
-    return !("test" in body)
-        ? body.value === undefined
-            ? run
-            : `${run}return ${body.value};`
-        : `${run}if (${body.test}) { ${returning(body.then)} } ${returning(body.otherwise)}`;
+    if (!("test" in body))
+        return body.value === undefined ? run : `${run}return ${body.value};`;
+    const otherwise = returning(body.otherwise);
+    return `${run}if (${body.test}) { ${returning(body.then)} } ${
+        leaves(body.then) || !otherwise ? otherwise : `else { ${otherwise} }`
+    }`;
 }
 
 /** `value` as a `type`, which its text may say already. */
