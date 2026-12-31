@@ -22,8 +22,9 @@
 #include <vector>
 
 namespace bbl::upstream {
+namespace {
 
-inline PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
+[[maybe_unused]] PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
     const auto world = handle.ownership.lock();
     if (!world || world->handle.value != handle.value) {
         throw std::runtime_error("Physics world has no live engine owner.");
@@ -31,7 +32,7 @@ inline PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
     return *world;
 }
 
-inline PhysicsBody& physics_body_record(PhysicsWorld& world, const PhysicsBody& body) {
+[[maybe_unused]] PhysicsBody& physics_body_record(PhysicsWorld& world, const PhysicsBody& body) {
     const auto found = std::find_if(world.bodies.begin(), world.bodies.end(),
                                     [value = body.handle.value](const PhysicsBody& candidate) {
                                         return candidate.handle.value == value;
@@ -58,8 +59,8 @@ void physics_mutate_node(PhysicsWorldHandle world, PhysicsBody body, Operation o
         body.node);
 }
 
-inline std::optional<PhysicsBodyInstance> physics_event_lookup(const PhysicsEventState& events,
-                                                               double native_id) {
+[[maybe_unused]] std::optional<PhysicsBodyInstance>
+physics_event_lookup(const PhysicsEventState& events, double native_id) {
     const auto found = events.bodies_by_native_id.find(static_cast<std::uint32_t>(native_id));
     return found == events.bodies_by_native_id.end()
                ? std::nullopt
@@ -113,7 +114,8 @@ struct PhysicsNodePose {
  *
  * One write reports the node changed once for both properties.
  */
-inline void write_node_pose(Engine& engine, PhysicsNodeRef node, Vec3d position, Vec4 rotation) {
+[[maybe_unused]] void write_node_pose(Engine& engine, PhysicsNodeRef node, Vec3d position,
+                                      Vec4 rotation) {
     if (const auto* transform_node = std::get_if<TransformNodeHandle>(&node)) {
         TransformNodeRecord& record = bbl::handle_at(engine.transform_nodes, *transform_node);
         record.position = position;
@@ -139,11 +141,12 @@ std::array<double, N> physics_native_lanes(const js::Array<double>& values) {
     return result;
 }
 
-inline std::array<float, 16> physics_matrix_product(const std::array<float, 16>& a,
-                                                    const std::array<float, 16>& b) {
+[[maybe_unused]] std::array<float, 16> physics_matrix_product(const std::array<float, 16>& a,
+                                                              const std::array<float, 16>& b) {
     std::array<float, 16> result{};
     mat4_multiply_into(result, 0, a, 0, b, 0);
     return result;
 }
 
+} // namespace
 } // namespace bbl::upstream

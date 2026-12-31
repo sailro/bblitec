@@ -5,6 +5,7 @@
 #include <array>
 
 namespace bbl {
+namespace {
 
 /** What `computeSceneSize` returns. */
 struct SceneSize {
@@ -13,4 +14,5 @@ struct SceneSize {
     std::array<double, 3> root_position;
 };
 
+} // namespace
 } // namespace bbl

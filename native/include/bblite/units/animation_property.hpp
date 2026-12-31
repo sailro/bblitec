@@ -9,9 +9,10 @@
 #include <stdexcept>
 
 namespace bbl::animation_property_detail {
+namespace {
 
-inline bool same_animation_weight_fade_target(const AnimationWeightFadeTarget& left,
-                                              const AnimationWeightFadeTarget& right) {
+[[maybe_unused]] bool same_animation_weight_fade_target(const AnimationWeightFadeTarget& left,
+                                                        const AnimationWeightFadeTarget& right) {
     if (left.kind != right.kind)
         return false;
     if (left.kind == AnimationWeightFadeTargetKind::property) {
@@ -20,8 +21,8 @@ inline bool same_animation_weight_fade_target(const AnimationWeightFadeTarget& l
     return left.gltf_group.value == right.gltf_group.value;
 }
 
-inline double& animation_weight_fade_target_weight(Engine& engine,
-                                                   const AnimationWeightFadeTarget& target) {
+[[maybe_unused]] double&
+animation_weight_fade_target_weight(Engine& engine, const AnimationWeightFadeTarget& target) {
     if (target.kind == AnimationWeightFadeTargetKind::property) {
         if (!target.property_group) {
             throw std::runtime_error("Property animation group is null.");
@@ -34,15 +35,16 @@ inline double& animation_weight_fade_target_weight(Engine& engine,
     return bbl::handle_at(engine.animation_groups, target.gltf_group).weight;
 }
 
-inline PropertyAnimationManagerRecord& require_manager(const PropertyAnimationManager& manager) {
+[[maybe_unused]] PropertyAnimationManagerRecord&
+require_manager(const PropertyAnimationManager& manager) {
     if (!manager) {
         throw std::runtime_error("Property animation manager is null.");
     }
     return *manager;
 }
 
-inline PropertyAnimationManagerRecord& bind_manager_engine(const PropertyAnimationManager& manager,
-                                                           Engine& engine) {
+[[maybe_unused]] PropertyAnimationManagerRecord&
+bind_manager_engine(const PropertyAnimationManager& manager, Engine& engine) {
     PropertyAnimationManagerRecord& owner = require_manager(manager);
     if (owner.engine && owner.engine != &engine) {
         throw std::runtime_error("Animation manager and group/scene belong to different engines.");
@@ -54,7 +56,8 @@ inline PropertyAnimationManagerRecord& bind_manager_engine(const PropertyAnimati
     return owner;
 }
 
-inline double animation_group_order(Engine& engine, const AnimationGroupReference& reference) {
+[[maybe_unused]] double animation_group_order(Engine& engine,
+                                              const AnimationGroupReference& reference) {
     if (reference.kind == AnimationWeightFadeTargetKind::property)
         return reference.property_group->animation_order.order;
     return bbl::handle_at(engine.animation_groups, reference.gltf_group).animation_order.order;
@@ -81,4 +84,5 @@ struct PropertyTrackSampler {
     double interpolation = 0.0;
 };
 
+} // namespace
 } // namespace bbl::animation_property_detail

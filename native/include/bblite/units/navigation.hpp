@@ -34,14 +34,18 @@ struct NavStraightPathResult {
     bool success = false;
 };
 
-inline std::array<double, 3> query_lanes(Vec3d value) { return {value.x, value.y, value.z}; }
+namespace {
 
-inline Vec3d query_point(const NavQueryResult& result) {
+[[maybe_unused]] std::array<double, 3> query_lanes(Vec3d value) {
+    return {value.x, value.y, value.z};
+}
+
+[[maybe_unused]] Vec3d query_point(const NavQueryResult& result) {
     return Vec3d{result.point.x, result.point.y, result.point.z};
 }
 
-inline NavQueryResult query_nearest_poly(bbl::pal::NavigationHandle plugin, Vec3d position,
-                                         Vec3d half_extents) {
+[[maybe_unused]] NavQueryResult query_nearest_poly(bbl::pal::NavigationHandle plugin,
+                                                   Vec3d position, Vec3d half_extents) {
     NavQueryResult result;
     result.position = query_lanes(position);
     result.extents = query_lanes(half_extents);
@@ -50,8 +54,8 @@ inline NavQueryResult query_nearest_poly(bbl::pal::NavigationHandle plugin, Vec3
     return result;
 }
 
-inline NavQueryResult query_closest_point(bbl::pal::NavigationHandle plugin, Vec3d position,
-                                          Vec3d half_extents) {
+[[maybe_unused]] NavQueryResult query_closest_point(bbl::pal::NavigationHandle plugin,
+                                                    Vec3d position, Vec3d half_extents) {
     NavQueryResult result;
     result.position = query_lanes(position);
     result.extents = query_lanes(half_extents);
@@ -60,8 +64,8 @@ inline NavQueryResult query_closest_point(bbl::pal::NavigationHandle plugin, Vec
     return result;
 }
 
-inline NavQueryResult query_closest_point_on_poly(bbl::pal::NavigationHandle plugin,
-                                                  double poly_ref, Vec3d position) {
+[[maybe_unused]] NavQueryResult query_closest_point_on_poly(bbl::pal::NavigationHandle plugin,
+                                                            double poly_ref, Vec3d position) {
     NavQueryResult result;
     result.poly_ref = poly_ref;
     result.position = query_lanes(position);
@@ -70,8 +74,8 @@ inline NavQueryResult query_closest_point_on_poly(bbl::pal::NavigationHandle plu
     return result;
 }
 
-inline NavQueryResult query_raycast(bbl::pal::NavigationHandle plugin, double start_ref,
-                                    Vec3d start, Vec3d end) {
+[[maybe_unused]] NavQueryResult query_raycast(bbl::pal::NavigationHandle plugin, double start_ref,
+                                              Vec3d start, Vec3d end) {
     NavQueryResult result;
     result.poly_ref = start_ref;
     result.position = query_lanes(start);
@@ -81,18 +85,19 @@ inline NavQueryResult query_raycast(bbl::pal::NavigationHandle plugin, double st
     return result;
 }
 
-inline NavPathResult query_find_path(bbl::pal::NavigationHandle plugin, double start_ref,
-                                     double end_ref, Vec3d start, Vec3d end, double max_polys) {
+[[maybe_unused]] NavPathResult query_find_path(bbl::pal::NavigationHandle plugin, double start_ref,
+                                               double end_ref, Vec3d start, Vec3d end,
+                                               double max_polys) {
     NavPathResult result;
     result.success = bbl::pal::navigation_status_succeed(bbl::pal::navigation_raw_find_path(
         plugin, start_ref, end_ref, query_lanes(start), query_lanes(end), max_polys, result.polys));
     return result;
 }
 
-inline NavStraightPathResult query_find_straight_path(bbl::pal::NavigationHandle plugin,
-                                                      Vec3d start, Vec3d end,
-                                                      const std::vector<std::uint32_t>& polys,
-                                                      double max_points, double options) {
+[[maybe_unused]] NavStraightPathResult
+query_find_straight_path(bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end,
+                         const std::vector<std::uint32_t>& polys, double max_points,
+                         double options) {
     NavStraightPathResult result;
     result.success = bbl::pal::navigation_status_succeed(
         bbl::pal::navigation_raw_straight_path(plugin, query_lanes(start), query_lanes(end), polys,
@@ -100,16 +105,23 @@ inline NavStraightPathResult query_find_straight_path(bbl::pal::NavigationHandle
     return result;
 }
 
+} // namespace
+
 struct NavComputedPath {
     std::vector<Vec3d> path;
     bool success = false;
 };
 
-inline MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine, MeshHandle handle) {
+namespace {
+
+[[maybe_unused]] MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine,
+                                                                MeshHandle handle) {
     const auto& mesh = bbl::handle_at(engine.meshes, handle);
     const auto* geometry =
         mesh.geometry < engine.geometries.size() ? &engine.geometries[mesh.geometry] : nullptr;
     return MeshCpuStreamsView(mesh, geometry);
 }
+
+} // namespace
 
 } // namespace bbl::upstream

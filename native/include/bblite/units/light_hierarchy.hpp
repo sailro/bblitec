@@ -12,10 +12,11 @@
 #include <vector>
 
 namespace bbl::light_hierarchy_detail {
+namespace {
 
 // The invalidation registry of the node a light is parented to.
-inline std::vector<LightHandle>* light_parent_registry(Engine& engine,
-                                                       const SceneNodeHandle& node) {
+[[maybe_unused]] std::vector<LightHandle>* light_parent_registry(Engine& engine,
+                                                                 const SceneNodeHandle& node) {
     if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
         return mesh->value == invalid_handle
                    ? nullptr
@@ -35,8 +36,8 @@ inline std::vector<LightHandle>* light_parent_registry(Engine& engine,
 }
 
 // The node's world, read live the way light_world_matrix reads every parent.
-inline std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
-                                                                 const SceneNodeHandle& node) {
+[[maybe_unused]] std::function<std::array<float, 16>()>
+light_parent_world(Engine& engine, const SceneNodeHandle& node) {
     if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
         return [&engine, parent = *mesh] {
             return upstream::mesh_world_matrix(engine, bbl::handle_at(engine.meshes, parent));
@@ -53,4 +54,5 @@ inline std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
     throw std::runtime_error("Parenting a light to another light is not supported.");
 }
 
+} // namespace
 } // namespace bbl::light_hierarchy_detail

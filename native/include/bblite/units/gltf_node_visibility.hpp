@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 // A glTF node's children are its own meshes and its child nodes; a mesh is
 // the mesh graph's.
@@ -41,4 +42,5 @@ struct GltfNodeVisibilityGraph {
     }
 };
 
+} // namespace
 } // namespace bbl::gltf_detail

@@ -13,6 +13,7 @@
 #include <string_view>
 
 namespace bbl::node_particles_detail {
+namespace {
 
 /** Which systems one registerNodeParticleSet call walked, as it walked them. */
 struct RegisteredSystem {
@@ -72,21 +73,23 @@ struct BridgeLayerViewport {
     BridgeLayerView layer;
 };
 
-inline void attach_bridge_layer(const SpriteRendererView& target, const BridgeLayerView& layer) {
+[[maybe_unused]] void attach_bridge_layer(const SpriteRendererView& target,
+                                          const BridgeLayerView& layer) {
     add_sprite_renderer_layer(*target.engine, target.renderer, layer.layer);
 }
 
-inline void detach_bridge_layer(const SpriteRendererView& target, const BridgeLayerView& layer) {
+[[maybe_unused]] void detach_bridge_layer(const SpriteRendererView& target,
+                                          const BridgeLayerView& layer) {
     static_cast<void>(remove_sprite_renderer_layer(*target.engine, target.renderer, layer.layer));
 }
 
-inline void set_bridge_layer_blend(const BridgeLayerView& layer,
-                                   const SpriteBlendDescriptor& blend) {
+[[maybe_unused]] void set_bridge_layer_blend(const BridgeLayerView& layer,
+                                             const SpriteBlendDescriptor& blend) {
     layer.record().blend = blend;
 }
 
 /** The generated Multiply fragment is the layer's only custom program. */
-inline void attach_multiply_shader(const BridgeLayerView& layer) {
+[[maybe_unused]] void attach_multiply_shader(const BridgeLayerView& layer) {
     layer.record().custom_shader = 1u;
 }
 
@@ -96,4 +99,5 @@ template <class Cells> double particle_sprite_cell(const Cells& cells, std::size
     return static_cast<double>(cells[index]);
 }
 
+} // namespace
 } // namespace bbl::node_particles_detail

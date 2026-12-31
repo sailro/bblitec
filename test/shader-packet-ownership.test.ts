@@ -101,7 +101,7 @@ test("cached uniform writes upload only the slots whose version moved", (t) => {
 #include <cassert>
 #include <cstring>
 namespace bbl {
-${cppFunction(nativeUnitSource("units/material_shader.hpp"), "inline void copy_shader_uniform_slot(")}
+${cppFunction(nativeUnitSource("units/material_shader.hpp"), "void copy_shader_uniform_slot(")}
 ${lowerShaderUniformSnapshot(new LoweringContext())}
 }
 int main() {

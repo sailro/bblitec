@@ -12,13 +12,14 @@
 #include <variant>
 
 namespace bbl::scene_detail {
+namespace {
 
-inline void link_cloned_child(Engine& engine, MeshHandle child, MeshHandle parent) {
+[[maybe_unused]] void link_cloned_child(Engine& engine, MeshHandle child, MeshHandle parent) {
     link_mesh_parent(engine, child, parent);
 }
 
-inline void link_cloned_child(Engine& engine, const TransformNodeChild& child,
-                              const TransformNodeHandle& parent) {
+[[maybe_unused]] void link_cloned_child(Engine& engine, const TransformNodeChild& child,
+                                        const TransformNodeHandle& parent) {
     if (const auto* mesh = std::get_if<MeshHandle>(&child))
         link_mesh_parent(engine, *mesh, parent);
     else
@@ -27,9 +28,10 @@ inline void link_cloned_child(Engine& engine, const TransformNodeChild& child,
 
 // `createSceneNodeFromMatrix`: the raw matrix is the node's local, locked
 // where the node is made of it alone.
-inline TransformNodeHandle transform_node_from_matrix(Engine& engine, std::string name,
-                                                      js::F32Array matrix, bool locked,
-                                                      Vec3d position, Vec4 rotation, Vec3 scaling) {
+[[maybe_unused]] TransformNodeHandle transform_node_from_matrix(Engine& engine, std::string name,
+                                                                js::F32Array matrix, bool locked,
+                                                                Vec3d position, Vec4 rotation,
+                                                                Vec3 scaling) {
     const TransformNodeHandle node =
         create_transform_node(engine, std::move(name), position, rotation, scaling);
     TransformNodeRecord& record = bbl::handle_at(engine.transform_nodes, node);
@@ -38,7 +40,7 @@ inline TransformNodeHandle transform_node_from_matrix(Engine& engine, std::strin
     return node;
 }
 
-inline void detach_scene_node_parent(Engine& engine, const SceneNodeHandle& node) {
+[[maybe_unused]] void detach_scene_node_parent(Engine& engine, const SceneNodeHandle& node) {
     std::visit(
         [&](const auto& concrete) {
             using Handle = std::decay_t<decltype(concrete)>;
@@ -53,4 +55,5 @@ inline void detach_scene_node_parent(Engine& engine, const SceneNodeHandle& node
         node);
 }
 
+} // namespace
 } // namespace bbl::scene_detail

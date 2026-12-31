@@ -11,10 +11,11 @@
 #include <string>
 
 namespace bbl::gizmo_detail {
+namespace {
 
 /** A widget's root: a node at the origin, oriented onto its axis. */
-inline TransformNodeHandle edit_gizmo_root(Engine& engine, Scene& scene,
-                                           const std::array<double, 4>& rotation, Vec3 scaling) {
+[[maybe_unused]] TransformNodeHandle
+edit_gizmo_root(Engine& engine, Scene& scene, const std::array<double, 4>& rotation, Vec3 scaling) {
     const TransformNodeHandle root = create_transform_node(
         engine, "gizmoRoot", Vec3d{0.0, 0.0, 0.0},
         Vec4{static_cast<float>(rotation[0]), static_cast<float>(rotation[1]),
@@ -24,7 +25,7 @@ inline TransformNodeHandle edit_gizmo_root(Engine& engine, Scene& scene,
     return root;
 }
 
-inline UtilityLayerRecord& layer_record(Engine& engine, UtilityLayerHandle layer) {
+[[maybe_unused]] UtilityLayerRecord& layer_record(Engine& engine, UtilityLayerHandle layer) {
     if (layer.value >= engine.utility_layers.size()) {
         throw std::runtime_error("Invalid utility layer handle.");
     }
@@ -32,16 +33,17 @@ inline UtilityLayerRecord& layer_record(Engine& engine, UtilityLayerHandle layer
 }
 
 /** One gizmo mesh: the shared material, unpickable, added to the layer. */
-inline MeshHandle gizmo_mesh(Engine& engine, Scene& scene, MeshHandle mesh,
-                             MaterialHandle material) {
+[[maybe_unused]] MeshHandle gizmo_mesh(Engine& engine, Scene& scene, MeshHandle mesh,
+                                       MaterialHandle material) {
     bbl::handle_at(engine.meshes, mesh).material = material;
     bbl::handle_at(engine.meshes, mesh).pickable = false;
     add_to_scene(scene, mesh);
     return mesh;
 }
 
-inline void place_mesh(Engine& engine, MeshHandle mesh, Vec3d position, Vec3 scaling,
-                       const std::array<double, 4>& rotation, TransformNodeHandle parent) {
+[[maybe_unused]] void place_mesh(Engine& engine, MeshHandle mesh, Vec3d position, Vec3 scaling,
+                                 const std::array<double, 4>& rotation,
+                                 TransformNodeHandle parent) {
     MeshRecord& record = bbl::handle_at(engine.meshes, mesh);
     record.position = position;
     record.scaling = scaling;
@@ -60,4 +62,5 @@ struct GizmoHemisphereGeometry {
     bbl::js::F32Array uvs;
 };
 
+} // namespace
 } // namespace bbl::gizmo_detail

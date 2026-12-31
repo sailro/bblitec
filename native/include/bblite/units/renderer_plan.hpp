@@ -13,8 +13,9 @@
 #include <optional>
 
 namespace bbl::upstream::renderer_plan_detail {
+namespace {
 
-inline RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
+[[maybe_unused]] RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
     const bool transparent = item.bucket == RenderBucket::alpha_blend;
     const bool double_sided = item.cull_mode == RenderCullMode::none;
     switch (item.material_kind) {
@@ -70,7 +71,7 @@ inline RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
 // opaque bundle. Equal defaults preserve the source _renderables walk
 // through stable_sort; an explicit Mesh.renderOrder moves only the draws the
 // source asked it to move.
-inline void order_draw_lists(RenderDrawLists& lists) {
+[[maybe_unused]] void order_draw_lists(RenderDrawLists& lists) {
     const auto before = [](const RenderDrawCommand& left, const RenderDrawCommand& right) {
         if (left.item.direct != right.item.direct)
             return right.item.direct;
@@ -81,6 +82,7 @@ inline void order_draw_lists(RenderDrawLists& lists) {
                      before);
 }
 
+} // namespace
 } // namespace bbl::upstream::renderer_plan_detail
 
 namespace bbl::upstream {

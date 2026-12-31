@@ -5,9 +5,10 @@
 #include <bblite/runtime.hpp>
 
 namespace bbl::mesh_opacity_detail {
+namespace {
 
 // The scenes that own a mesh rebuild their render plans.
-inline void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
+[[maybe_unused]] void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
     const auto owners = engine.mesh_material_scenes.find(mesh.value);
     if (owners == engine.mesh_material_scenes.end() || !owners->second)
         return;
@@ -21,4 +22,5 @@ inline void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
     }
 }
 
+} // namespace
 } // namespace bbl::mesh_opacity_detail

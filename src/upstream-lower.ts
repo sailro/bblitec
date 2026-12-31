@@ -2464,7 +2464,6 @@ ${lowerThinInstanceSync(context)}
         for (const [path, source] of renderLoweredSourceUnits(
             relativeSource,
             lowered.source,
-            lowered.whole,
         )) {
             this.tree.write(path, source);
             if (path.endsWith(".cpp")) units.push(path);

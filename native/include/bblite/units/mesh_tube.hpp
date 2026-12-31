@@ -7,6 +7,7 @@
 #include <vector>
 
 namespace bbl {
+namespace {
 
 /** What `computePath3D` returns. */
 struct TubePath3D {
@@ -16,4 +17,5 @@ struct TubePath3D {
     std::vector<double> distances;
 };
 
+} // namespace
 } // namespace bbl

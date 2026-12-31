@@ -7,8 +7,9 @@
 #include <stdexcept>
 
 namespace bbl::material_texture_setters_detail {
+namespace {
 
-inline MaterialRecord& standard_slot_material(Engine& engine, MaterialHandle material) {
+[[maybe_unused]] MaterialRecord& standard_slot_material(Engine& engine, MaterialHandle material) {
     if (!handle_names_record(engine.materials, material)) {
         throw std::runtime_error("Invalid material handle.");
     }
@@ -24,7 +25,7 @@ inline MaterialRecord& standard_slot_material(Engine& engine, MaterialHandle mat
 // therefore takes the slot through this, which empties both halves first.
 // One writer per slot is the type-level rule; clearing per arm was the
 // whack-a-mole that made this necessary.
-inline TextureData& take_standard_diffuse_slot(Engine& engine, MaterialHandle material) {
+[[maybe_unused]] TextureData& take_standard_diffuse_slot(Engine& engine, MaterialHandle material) {
     MaterialRecord& record = standard_slot_material(engine, material);
     record.has_diffuse_render_texture = false;
     record.base_color_texture = TextureData{};
@@ -32,4 +33,5 @@ inline TextureData& take_standard_diffuse_slot(Engine& engine, MaterialHandle ma
     return record.base_color_texture;
 }
 
+} // namespace
 } // namespace bbl::material_texture_setters_detail

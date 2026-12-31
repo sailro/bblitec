@@ -9,8 +9,9 @@
 #include <variant>
 
 namespace bbl {
+namespace {
 
-inline FileTexture bound_node_texture(const StoredTexture& texture) {
+[[maybe_unused]] FileTexture bound_node_texture(const StoredTexture& texture) {
     return std::visit(
         [](const auto& stored) -> FileTexture {
             using T = std::decay_t<decltype(stored)>;
@@ -40,4 +41,5 @@ inline FileTexture bound_node_texture(const StoredTexture& texture) {
         texture);
 }
 
+} // namespace
 } // namespace bbl

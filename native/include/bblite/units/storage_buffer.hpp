@@ -9,14 +9,16 @@
 #include <vector>
 
 namespace bbl {
+namespace {
 
-inline double storage_buffer_registry_size(const Engine& engine) {
+[[maybe_unused]] double storage_buffer_registry_size(const Engine& engine) {
     return static_cast<double>(std::count_if(engine.storage_buffers.begin(),
                                              engine.storage_buffers.end(),
                                              [](const auto& record) { return record.registered; }));
 }
 
-inline std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const Engine& engine) {
+[[maybe_unused]] std::vector<StorageBufferHandle>
+storage_buffer_registry_snapshot(const Engine& engine) {
     std::vector<StorageBufferHandle> result;
     for (std::uint32_t slot = 0; slot < engine.storage_buffers.size(); ++slot)
         if (const auto& record = engine.storage_buffers[slot]; record.registered)
@@ -24,4 +26,5 @@ inline std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const E
     return result;
 }
 
+} // namespace
 } // namespace bbl

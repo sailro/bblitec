@@ -72,7 +72,7 @@ ${lowerer.lowerFrameResolver()}
 }
 namespace bbl {
 ${constants.join("\n")}
-${cppFunction(nativeUnitSource("units/sprite_2d.hpp"), "inline std::size_t checked_sprite_floats(")}
+${cppFunction(nativeUnitSource("units/sprite_2d.hpp"), "std::size_t checked_sprite_floats(")}
 ${handles.declarations}
 ${lowerSpriteCapacity(context)}
 ${lowerSpriteInstances(context)}

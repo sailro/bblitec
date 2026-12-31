@@ -88,19 +88,20 @@ inline js::Nullable<VatBindingView> vat_binding_of(const VatGroupView& group,
 } // namespace bbl
 
 namespace bbl::vat_detail {
+namespace {
 
-inline VatData& vat_data(const VatHandle& handle) {
+[[maybe_unused]] VatData& vat_data(const VatHandle& handle) {
     if (!handle.vat) {
         throw std::runtime_error("VatHandle names no VAT.");
     }
     return *handle.vat;
 }
 
-inline MeshRecord& vat_mesh(Engine& engine, MeshHandle mesh) {
+[[maybe_unused]] MeshRecord& vat_mesh(Engine& engine, MeshHandle mesh) {
     return bbl::handle_at(engine.meshes, mesh);
 }
 
-inline const VatClipRow* vat_clip(const VatBakeRecord& bake, const std::string& name) {
+[[maybe_unused]] const VatClipRow* vat_clip(const VatBakeRecord& bake, const std::string& name) {
     for (const VatClipRow& clip : bake.clips) {
         if (clip.name == name)
             return &clip;
@@ -109,7 +110,7 @@ inline const VatClipRow* vat_clip(const VatBakeRecord& bake, const std::string& 
 }
 
 // A new bake's handle is its slot in the engine's list.
-inline VatBake vat_store_bake(Engine& engine, VatBakeRecord bake) {
+[[maybe_unused]] VatBake vat_store_bake(Engine& engine, VatBakeRecord bake) {
     engine.vat_bakes.push_back(std::move(bake));
     return VatBake{static_cast<std::uint32_t>(engine.vat_bakes.size() - 1)};
 }
@@ -169,7 +170,8 @@ struct VatFloatBits {
 // bounded sample of its bytes (both ends and evenly spaced interior words),
 // so the cost does not grow with the payload. Equal payloads always agree;
 // the caller settles the rest by comparing bytes.
-inline std::uint64_t vat_payload_key(std::uint32_t width, std::span<const std::uint8_t> bytes) {
+[[maybe_unused]] std::uint64_t vat_payload_key(std::uint32_t width,
+                                               std::span<const std::uint8_t> bytes) {
     constexpr std::size_t edge = 256u;
     constexpr std::size_t samples = 64u;
     const std::array<std::uint64_t, 2> shape{width, bytes.size()};
@@ -186,4 +188,5 @@ inline std::uint64_t vat_payload_key(std::uint32_t width, std::span<const std::u
         hash_bytes(interior.data(), sizeof(interior), hash_bytes(bytes.data(), edge, seed)));
 }
 
+} // namespace
 } // namespace bbl::vat_detail

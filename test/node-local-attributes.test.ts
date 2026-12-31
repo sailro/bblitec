@@ -41,7 +41,7 @@ test("the glTF loader stores each primitive's source lanes untransformed", () =>
     }
     assert.match(
         nativeUnitSource("units/gltf_document.hpp"),
-        /inline Vec3 read_packed_vec3\(const std::uint8_t\* base, std::size_t index\) noexcept \{\s*float v\[3\];\s*std::memcpy\(v, base \+ index \* sizeof\(v\), sizeof\(v\)\);\s*return Vec3\{v\[0\], v\[1\], v\[2\]\};\s*\}/,
+        /Vec3 read_packed_vec3\(const std::uint8_t\* base, std::size_t index\) noexcept \{\s*float v\[3\];\s*std::memcpy\(v, base \+ index \* sizeof\(v\), sizeof\(v\)\);\s*return Vec3\{v\[0\], v\[1\], v\[2\]\};\s*\}/,
     );
     assert.doesNotMatch(
         source,
@@ -136,7 +136,7 @@ test(
         const block = source.slice(begin, end);
         const packedRead = cppFunction(
             source,
-            "inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept",
+            "Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept",
         );
         const output = resolve("artifacts/node-local-normal-check");
         mkdirSync(output, { recursive: true });

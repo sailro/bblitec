@@ -481,7 +481,7 @@ export function gltfMaterialProjection(
  * a material's two images when they differ. Every document material is a
  * candidate; one that fails to assemble composes nothing ahead.
  */
-std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
+[[maybe_unused]] std::set<std::pair<std::size_t, std::size_t>> gltf_orm_composite_pairs(
     const JsonArray& materials,
     const JsonArray& textures,
     const JsonArray& images,

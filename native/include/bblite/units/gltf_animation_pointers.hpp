@@ -23,8 +23,9 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
-inline GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
+[[maybe_unused]] GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
     const ts::JsonValue kind_value = required(value, "kind");
     const std::string_view kind = kind_value.as_string_view();
     if (kind == "undefined")
@@ -63,22 +64,22 @@ inline GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
     throw std::runtime_error("Invalid source pointer material value.");
 }
 
-inline std::optional<double> gltf_pointer_number(const GltfPbrValue& owner, const char* key,
-                                                 int lane = -1) {
+[[maybe_unused]] std::optional<double> gltf_pointer_number(const GltfPbrValue& owner,
+                                                           const char* key, int lane = -1) {
     auto value = owner.get(key, true);
     if (lane >= 0)
         value = value.at(static_cast<double>(lane), true);
     return value.nullish() ? std::nullopt : std::optional<double>{value.number()};
 }
 
-inline bool gltf_pointer_number_changed(const std::optional<double>& value,
-                                        const std::optional<double>& previous) {
+[[maybe_unused]] bool gltf_pointer_number_changed(const std::optional<double>& value,
+                                                  const std::optional<double>& previous) {
     if (value.has_value() != previous.has_value())
         return true;
     return value && std::bit_cast<std::uint64_t>(*value) != std::bit_cast<std::uint64_t>(*previous);
 }
 
-inline void gltf_pointer_material_patch(GltfPbrValue props, const ts::JsonValue& value) {
+[[maybe_unused]] void gltf_pointer_material_patch(GltfPbrValue props, const ts::JsonValue& value) {
     const ts::JsonValue path = required(value, "path");
     const std::size_t depth = path.array_size();
     if (depth == 0)
@@ -212,7 +213,8 @@ using GltfAnimationPointerFunction = GltfPbrValue (*)(const GltfAnimationPointer
                                                       const GltfPbrValue&, GltfPbrValue,
                                                       GltfPbrValue);
 
-inline GltfPbrValue gltf_pointer_path(GltfPbrValue value, std::initializer_list<const char*> path) {
+[[maybe_unused]] GltfPbrValue gltf_pointer_path(GltfPbrValue value,
+                                                std::initializer_list<const char*> path) {
     for (const auto* key : path)
         value = value.get(key, true);
     return value;
@@ -228,7 +230,7 @@ struct GltfAnimationPointerCaptureOwners {
 };
 
 /** Resolves a serialized source capture against its owners. */
-inline GltfPbrValue
+[[maybe_unused]] GltfPbrValue
 read_gltf_animation_pointer_capture(const ts::JsonValue& source,
                                     const GltfAnimationPointerCaptureOwners& owners) {
     const ts::JsonValue kind_value = required(source, "kind");
@@ -281,4 +283,5 @@ read_gltf_animation_pointer_capture(const ts::JsonValue& source,
     throw std::runtime_error("Unrepresented source pointer capture kind.");
 }
 
+} // namespace
 } // namespace bbl::gltf_detail

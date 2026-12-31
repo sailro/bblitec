@@ -82,8 +82,8 @@ test(
         }
         namespace bbl {
             ${handles.declarations}
-            ${cppFunction(core.source, "inline void mark_billboard_dirty(")}
-            ${cppFunction(core.source, "inline void resize_billboard_storage(")}
+            ${cppFunction(core.source, "void mark_billboard_dirty(")}
+            ${cppFunction(core.source, "void resize_billboard_storage(")}
             ${lowerBillboardInstances(context)}
             ${handles.definitions}
             ${definitions}
@@ -249,7 +249,7 @@ test(
             );
         const definitions = [
             "std::array<double, 3> normalize_billboard_axis(",
-            "inline void resize_billboard_storage(",
+            "void resize_billboard_storage(",
             "BillboardSystemHandle create_billboard_system(",
             "void set_billboard_alpha_to_coverage(",
             "void add_billboard_system(",

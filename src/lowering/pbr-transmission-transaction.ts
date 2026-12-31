@@ -245,7 +245,7 @@ export function lowerRebuildTransaction(
         undefined,
     );
     return `// ${context.provenance(module, "rebuildSceneGroups")}
-std::optional<PbrLazyWidening> ${functionName}(Scene& scene, const std::vector<MeshHandle>& meshes,
+[[maybe_unused]] std::optional<PbrLazyWidening> ${functionName}(Scene& scene, const std::vector<MeshHandle>& meshes,
     PbrLazyWidening (*builder)(Scene&, const std::vector<MeshHandle>&)) {
     std::optional<PbrTransmissionTransaction> transmission;
     PbrLazyWidening result;

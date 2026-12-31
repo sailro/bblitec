@@ -8,10 +8,11 @@
 #include <utility>
 
 namespace bbl::material_views_detail {
+namespace {
 
 // The record every material view starts from: its source's own, naming the
 // material the chain of views begins at.
-inline MaterialRecord material_view_record(const Engine& engine, MaterialHandle source) {
+[[maybe_unused]] MaterialRecord material_view_record(const Engine& engine, MaterialHandle source) {
     if (!handle_names_record(engine.materials, source)) {
         throw std::runtime_error("Invalid source material handle.");
     }
@@ -23,7 +24,7 @@ inline MaterialRecord material_view_record(const Engine& engine, MaterialHandle 
 
 enum class EsmShadowFamily { standard, pbr, node };
 
-inline bool material_is(const MaterialRecord& record, EsmShadowFamily family) {
+[[maybe_unused]] bool material_is(const MaterialRecord& record, EsmShadowFamily family) {
     switch (family) {
     case EsmShadowFamily::standard:
         return record.standard_material;
@@ -40,9 +41,10 @@ inline bool material_is(const MaterialRecord& record, EsmShadowFamily family) {
 // `create*EsmShadowMaterialView` clears the blend flag and ORs its ESM
 // output bit, and what differs between them is only which family the source
 // must belong to.
-inline MaterialHandle create_esm_shadow_material_view(Engine& engine, MaterialHandle source,
-                                                      ShadowGeneratorHandle generator,
-                                                      EsmShadowFamily family) {
+[[maybe_unused]] MaterialHandle create_esm_shadow_material_view(Engine& engine,
+                                                                MaterialHandle source,
+                                                                ShadowGeneratorHandle generator,
+                                                                EsmShadowFamily family) {
     MaterialRecord view = material_view_record(engine, source);
     if (!material_is(view, family)) {
         throw std::runtime_error("ESM shadow material view family does not match its source.");
@@ -52,4 +54,5 @@ inline MaterialHandle create_esm_shadow_material_view(Engine& engine, MaterialHa
     return store_material_record(engine, std::move(view));
 }
 
+} // namespace
 } // namespace bbl::material_views_detail
