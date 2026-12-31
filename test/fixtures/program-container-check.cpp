@@ -76,10 +76,26 @@ void add_to_scene(Scene& scene, LightHandle light) {
     scene.lights.push_back(light);
 }
 
+SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node) {
+    const std::size_t meshes = engine.assets.at(std::get<AssetHandle>(node).value).meshes.size();
+    AssetRecord clone;
+    clone.has_synthetic_root = true;
+    for (std::size_t index = 0; index < meshes; ++index)
+        clone.meshes.push_back(create_box(engine, {}));
+    engine.assets.push_back(std::move(clone));
+    return AssetHandle{static_cast<std::uint32_t>(engine.assets.size() - 1)};
+}
+
 void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
-    if (std::holds_alternative<AssetHandle>(node))
+    if (const auto* mesh = std::get_if<MeshHandle>(&node)) {
+        add_to_scene(scene, *mesh);
+        return;
+    }
+    const AssetRecord& asset = scene.engine->assets.at(std::get<AssetHandle>(node).value);
+    if (asset.has_camera)
         throw std::runtime_error("A container is added as its root.");
-    add_to_scene(scene, std::get<MeshHandle>(node));
+    for (const MeshHandle mesh : asset.meshes)
+        add_to_scene(scene, mesh);
 }
 
 void remove_from_scene(Scene& scene, MeshHandle mesh) {
@@ -93,13 +109,14 @@ void remove_from_scene(Scene& scene, LightHandle light) {
         scene.lights.erase(found);
 }
 
+// The nodes of this check have no children but an import's root, whose meshes are.
 std::size_t SceneNodeChildrenView::size() const {
-    static_cast<void>(engine_);
-    return 0;
+    const auto* root = std::get_if<AssetHandle>(&node_);
+    return root ? engine_->assets.at(root->value).meshes.size() : 0;
 }
 
-SceneNodeHandle SceneNodeChildrenView::operator[](std::size_t) const {
-    throw std::out_of_range("The nodes of this check have no children.");
+SceneNodeHandle SceneNodeChildrenView::operator[](std::size_t index) const {
+    return engine_->assets.at(std::get<AssetHandle>(node_).value).meshes.at(index);
 }
 
 // What the program does not ask of a node.

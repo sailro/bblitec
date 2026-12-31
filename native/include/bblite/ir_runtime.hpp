@@ -2850,6 +2850,14 @@ inline constexpr bool is_native_container =
 template <typename K, typename V> inline constexpr bool is_native_container<js::Map<K, V>> = true;
 template <typename V> inline constexpr bool is_native_container<js::WeakMap<V>> = true;
 template <typename T> inline constexpr bool is_native_container<js::Set<T>> = true;
+/**
+ * Whether a union of engine handles has an asset among them, which is then its root node: boxed and
+ * unboxed as the union (`box_engine_union`), it is not the container a bare `AssetHandle` is.
+ */
+template <typename T> inline constexpr bool names_asset_root = false;
+template <typename... Handles>
+inline constexpr bool names_asset_root<std::variant<Handles...>> =
+    (std::is_same_v<Handles, AssetHandle> || ...);
 /** A native function the program defines a dynamic form of: `boxed_function(value)`, and its `function_tag`. */
 template <typename T>
 concept NativeFunction = requires(const T& value) { boxed_function(value); };
@@ -2885,7 +2893,7 @@ template <typename T> [[nodiscard]] Value box_native(const T& value, bool null =
         if (!value)
             return null ? Value(Null{}) : Value();
         return box_native(*value, detail::null_when_absent<typename T::value_type>);
-    } else if constexpr (js::detail::is_variant_v<T>)
+    } else if constexpr (js::detail::is_variant_v<T> && !detail::names_asset_root<T>)
         return std::visit([](const auto& held) { return box_native(held); }, value);
     else if constexpr (js::detail::is_pair_v<T>)
         return Value(js::Array<Value>{box_native(value.first), box_native(value.second)});
@@ -2921,7 +2929,7 @@ template <typename T> [[nodiscard]] std::optional<T> native_if(const Value& valu
                     function->template tagged_environment<T>(function_tag(std::type_identity<T>{})))
                 return *held;
         return std::nullopt;
-    } else if constexpr (js::detail::is_variant_v<T>) {
+    } else if constexpr (js::detail::is_variant_v<T> && !detail::names_asset_root<T>) {
         return [&]<typename... Each>(std::type_identity<std::variant<Each...>>) {
             std::optional<T> found;
             static_cast<void>(([&] {
