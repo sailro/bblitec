@@ -4,9 +4,11 @@
  */
 import ts from "typescript";
 import { absentOf } from "../compiler/type-facts.js";
+import { chainedLiteral } from "../cpp-in-place.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
     appendItems,
+    spreadItems,
     optionalOf,
     dictionaryOf,
     elementsOf,
@@ -37,6 +39,7 @@ import {
     leavesOut,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { mayReadAbsent } from "./effects.js";
 import { unview } from "./engine.js";
 import { isNoOpSpreadSource, mapIteration } from "./storage.js";
 import { surelyPresent } from "./storage-types.js";
@@ -55,12 +58,25 @@ import {
     type SpelledPlace,
     NULL_VALUE_CPP,
     UNDEFINED_VALUE_CPP,
+    copiesTrivially,
 } from "./emit-spelled.js";
 
-/** Whether C++ holds a kind as a trivially copyable value (a number or a boolean, present or not), which `std::move` does not move. */
-function copiesTrivially(kind: Held): boolean {
-    const value = optionalOf(kind)?.value ?? kind;
-    return value === "number" || value === "boolean";
+/** What adds to a literal: the statement on what it makes, and, where one call does, that call in its chain (`chainedLiteral`). */
+export interface LiteralItem {
+    readonly statement: string;
+    readonly call?: string;
+}
+
+/** The runtime's `name`, of `args`, on the literal `object`. */
+function literalItem(
+    object: string,
+    name: "define" | "define_accessor" | "define_spread" | "define_rest",
+    ...args: readonly string[]
+): LiteralItem {
+    return {
+        statement: `bbl::ir::${name}(${[object, ...args].join(", ")});`,
+        call: `.${name}(${args.join(", ")})`,
+    };
 }
 
 /**
@@ -79,18 +95,32 @@ export function objectMembers(
     if (struct !== undefined)
         return this.spreadStructLiteral(expression, struct, scope);
     const { value: members, awaitNode } = this.trackAwait(() =>
-        expression.members.map((member) => {
+        expression.members.map((member): LiteralItem => {
             switch (member.kind) {
                 case "field": {
                     const getter = getterProperty(fields[member.field]!.name);
                     if (getter !== undefined)
-                        return `bbl::ir::define_accessor(${object}, ${stringLiteral(getter)}, ${this.expression(member.value, "value", scope)}, ${UNDEFINED_VALUE_CPP});`;
-                    return `bbl::ir::define(${object}, ${stringLiteral(fields[member.field]!.name)}, ${this.expression(member.value, "value", scope)}, ${this.cache("PropertyCache")});`;
+                        return literalItem(
+                            object,
+                            "define_accessor",
+                            stringLiteral(getter),
+                            this.expression(member.value, "value", scope),
+                            UNDEFINED_VALUE_CPP,
+                        );
+                    return literalItem(
+                        object,
+                        "define",
+                        stringLiteral(fields[member.field]!.name),
+                        this.expression(member.value, "value", scope),
+                        this.cache("PropertyCache"),
+                    );
                 }
                 case "keyed": {
                     // `[key]: value`: the key, then the value, then the definition.
                     const key = this.temporary();
-                    return `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`;
+                    return {
+                        statement: `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`,
+                    };
                 }
                 case "rest":
                 case "spread":
@@ -105,17 +135,34 @@ export function objectMembers(
                         fn
                             ? this.closure(fn, scope, expression.node).cpp
                             : UNDEFINED_VALUE_CPP;
-                    return `bbl::ir::define_accessor(${object}, ${stringLiteral(fields[member.field]!.name)}, ${half(member.get)}, ${half(member.set)});`;
+                    return literalItem(
+                        object,
+                        "define_accessor",
+                        stringLiteral(fields[member.field]!.name),
+                        half(member.get),
+                        half(member.set),
+                    );
                 }
             }
         }),
     );
     return {
-        cpp: this.immediate(
-            "bbl::ir::Value",
-            `auto ${object} = bbl::ir::make_literal(); ${members.join(" ")} return ${object};`,
-            awaitNode,
-        ),
+        cpp:
+            (awaitNode
+                ? undefined
+                : chainedLiteral(
+                      "bbl::ir::ObjectLiteral()",
+                      members.map(({ call }) => call),
+                  )) ??
+            this.immediate(
+                "bbl::ir::Value",
+                {
+                    run: `auto ${object} = bbl::ir::make_literal(); ${members.map(({ statement }) => statement).join(" ")}`,
+                    value: object,
+                    made: true,
+                },
+                awaitNode,
+            ),
         held: "value",
     };
 }
@@ -170,9 +217,9 @@ export function dynamicObjectSpread(
     member: IrCopy,
     expr: IrExpression,
     scope: Scope,
-): string {
+): LiteralItem {
     const raw = unview(expr);
-    if (isNoOpSpreadSource(raw)) return "";
+    if (isNoOpSpreadSource(raw)) return { statement: "", call: "" };
     const excluded =
         member.kind === "rest" ? member.excluded.map(stringLiteral) : [];
     /** Skips a dictionary's key a rest leaves out. */
@@ -180,17 +227,22 @@ export function dynamicObjectSpread(
         excluded.length > 0
             ? `if (${excluded.map((each) => `${key} == ${each}`).join(" || ")}) continue; `
             : "";
-    const define = (cpp: string, kind: Held, node: ts.Node): string => {
+    const define = (cpp: string, kind: Held, node: ts.Node): LiteralItem => {
         const given = this.convert(cpp, kind, "value", node);
         return member.kind === "rest"
-            ? `bbl::ir::define_rest(${object}, ${given}, {${excluded.join(", ")}});`
-            : `bbl::ir::define_spread(${object}, ${given});`;
+            ? literalItem(
+                  object,
+                  "define_rest",
+                  given,
+                  `{${excluded.join(", ")}}`,
+              )
+            : literalItem(object, "define_spread", given);
     };
     const emitNative = (
         kind: Held,
         cpp: string,
         node: ts.Node,
-    ): string | undefined => {
+    ): LiteralItem | undefined => {
         const structId = structOf(kind);
         if (structId !== undefined) {
             const structMeta = this.nativeStruct(structId);
@@ -218,21 +270,27 @@ export function dynamicObjectSpread(
                     return `if (!${access}.is<bbl::js::Undefined>()) { ${defineCall(access, read.held)} }`;
                 return defineCall(access, read.held);
             });
-            return `{ const auto ${tmp} = ${cpp}; if (${tmp}) { ${defines.join(" ")} } }`;
+            return {
+                statement: `{ const auto ${tmp} = ${cpp}; if (${tmp}) { ${defines.join(" ")} } }`,
+            };
         }
         const dictVal = dictionaryOf(kind);
         if (dictVal !== undefined) {
             const tmp = this.temporary();
             const keyVar = this.temporary();
             const valVar = this.temporary();
-            return `{ const auto ${tmp} = ${cpp}; for (const auto& ${keyVar} : bbl::ir::record_keys(${tmp})) { ${leftOut(keyVar)}bbl::ir::PropertyCache uncached; const auto ${valVar} = bbl::ir::native_map_get(${tmp}, ${keyVar}); bbl::ir::define(${object}, ${keyVar}, ${this.convert(valVar, dictVal, "value", node)}, uncached); } }`;
+            return {
+                statement: `{ const auto ${tmp} = ${cpp}; for (const auto& ${keyVar} : bbl::ir::record_keys(${tmp})) { ${leftOut(keyVar)}bbl::ir::PropertyCache uncached; const auto ${valVar} = bbl::ir::native_map_get(${tmp}, ${keyVar}); bbl::ir::define(${object}, ${keyVar}, ${this.convert(valVar, dictVal, "value", node)}, uncached); } }`,
+            };
         }
         const opt = optionalOf(kind);
         if (opt) {
             const tmp = this.temporary();
             const inner = emitNative(opt.value, `(*${tmp})`, node);
             if (inner !== undefined)
-                return `{ const auto ${tmp} = ${cpp}; if (${tmp}.has_value()) { ${inner} } }`;
+                return {
+                    statement: `{ const auto ${tmp} = ${cpp}; if (${tmp}.has_value()) { ${inner.statement} } }`,
+                };
             return undefined;
         }
         const variant = variantOf(kind);
@@ -249,9 +307,11 @@ export function dynamicObjectSpread(
             const arm = this.temporary();
             const branches = variant.members.map(
                 (member) =>
-                    `if constexpr (std::is_same_v<T, ${this.heldType(member)}>) { ${emitNative(member, arm, node)!} }`,
+                    `if constexpr (std::is_same_v<T, ${this.heldType(member)}>) { ${emitNative(member, arm, node)!.statement} }`,
             );
-            return `{ const auto ${tmp} = ${cpp}; std::visit([&]([[maybe_unused]] const auto& ${arm}) { using T = std::decay_t<decltype(${arm})>; ${branches.join(" else ")} }, ${tmp}); }`;
+            return {
+                statement: `{ const auto ${tmp} = ${cpp}; std::visit([&]([[maybe_unused]] const auto& ${arm}) { using T = std::decay_t<decltype(${arm})>; ${branches.join(" else ")} }, ${tmp}); }`,
+            };
         }
         return undefined;
     };
@@ -261,7 +321,9 @@ export function dynamicObjectSpread(
             this.hasNativeDynamicSpread(raw.otherwise))
     ) {
         const cond = this.test(raw.test, scope);
-        return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, member, raw.then, scope)} } else { ${this.dynamicObjectSpread(object, member, raw.otherwise, scope)} }`;
+        return {
+            statement: `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, member, raw.then, scope).statement} } else { ${this.dynamicObjectSpread(object, member, raw.otherwise, scope).statement} }`,
+        };
     }
     if (
         raw.kind === "logical" &&
@@ -269,7 +331,9 @@ export function dynamicObjectSpread(
         this.hasNativeDynamicSpread(raw.right)
     ) {
         const cond = this.test(raw.left, scope);
-        return `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, member, raw.right, scope)} }`;
+        return {
+            statement: `if (${cond.cpp}) { ${this.dynamicObjectSpread(object, member, raw.right, scope).statement} }`,
+        };
     }
     if (
         raw.kind === "logical" &&
@@ -289,7 +353,9 @@ export function dynamicObjectSpread(
                 this.dynamicReceiver(raw.left, "A spread", raw.left.node);
                 return define(leftTemp, leftOp.held, raw.left.node);
             })();
-        return `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody} } else { ${this.dynamicObjectSpread(object, member, raw.right, scope)} } }`;
+        return {
+            statement: `{ const auto ${leftTemp} = ${leftOp.cpp}; if (!(${leftNullish.cpp})) { ${leftBody.statement} } else { ${this.dynamicObjectSpread(object, member, raw.right, scope).statement} } }`,
+        };
     }
     const source = this.operand(expr, scope);
     const native = emitNative(source.held, source.cpp, expr.node);
@@ -473,19 +539,36 @@ export function objectLiteral(
         const type = this.heldType(kind);
         if (expression.fields.length === 0)
             return { cpp: `${type}()`, held: kind };
-        const dict = this.temporary();
-        const { value: stores, awaitNode } = this.trackAwait(() =>
-            expression.layout.fields.map(
-                (field, index) =>
-                    `${dict}.set(std::string(${stringLiteral(field.name)}), ${this.expression(expression.fields[index]!, dictValue, scope)});`,
+        const { value: fields, awaitNode } = this.trackAwait(() =>
+            expression.layout.fields.map((field, index) =>
+                [
+                    `std::string(${stringLiteral(field.name)})`,
+                    this.expression(
+                        expression.fields[index]!,
+                        dictValue,
+                        scope,
+                    ),
+                ].join(", "),
             ),
         );
+        const dict = this.temporary();
         return {
-            cpp: this.immediate(
-                undefined,
-                `${type} ${dict}; ${dict}.reserve(${expression.fields.length}u); ${stores.join(" ")} return ${dict};`,
-                awaitNode,
-            ),
+            cpp:
+                (awaitNode
+                    ? undefined
+                    : chainedLiteral(
+                          `bbl::js::DictionaryLiteral<std::string, ${this.heldType(dictValue)}>(${fields.length}u)`,
+                          fields.map((field) => `.with(${field})`),
+                      )) ??
+                this.immediate(
+                    type,
+                    {
+                        run: `${type} ${dict}; ${dict}.reserve(${fields.length}u); ${fields.map((field) => `${dict}.set(${field});`).join(" ")}`,
+                        value: dict,
+                        made: true,
+                    },
+                    awaitNode,
+                ),
             held: kind,
         };
     }
@@ -885,7 +968,11 @@ export function spreadStructLiteral(
     return {
         cpp: this.immediate(
             this.heldType(kind),
-            `auto ${object} = bbl::js::make_ref<native_${struct}>(native_${struct}{}); ${statements.join(" ")} return ${object};`,
+            {
+                run: `auto ${object} = bbl::js::make_ref<native_${struct}>(native_${struct}{}); ${statements.join(" ")}`,
+                value: object,
+                made: true,
+            },
             awaitNode,
         ),
         held: kind,
@@ -922,11 +1009,22 @@ export function nativeStructLiteral(
             return {
                 member,
                 order: this.structField(struct, entry.name)!.index,
-                cpp: this.expression(entry.value, member.held, scope),
+                ...this.operandOf(
+                    entry.value,
+                    this.spelledAs(entry.value, member.held, scope),
+                ),
             };
         }),
     );
-    const ordered = [...values].sort((a, b) => a.order - b.order);
+    // The struct's fields evaluate in its order: a value which that moves past
+    // a write, or past a throw it may not follow, is evaluated before.
+    const writes = values.some((value) => value.effects && !value.onlyThrows);
+    const ordered = values.filter(
+        (value, index) =>
+            value.effects ||
+            (writes && !value.constant) ||
+            mayReadAbsent(entries[index]!.value),
+    );
     const byOrder = new Map(
         values.map((value, index) => [value.order, { value, index }]),
     );
@@ -948,7 +1046,12 @@ export function nativeStructLiteral(
                   ]
                 : []),
         ].join(", ");
-    if (ordered.every((value, index) => value === values[index]))
+    if (
+        ordered.every(
+            (value, index) =>
+                index === 0 || ordered[index - 1]!.order < value.order,
+        )
+    )
         return {
             cpp: made(
                 `${type}{${initializers((index) => values[index]!.cpp)}}`,
@@ -957,11 +1060,31 @@ export function nativeStructLiteral(
             ...form,
             ...(awaitNode ? { awaitNode } : {}),
         };
-    const temporaries = values.map(() => this.temporary());
+    const temporaries = new Map(
+        ordered.map((value) => [value, this.temporary()]),
+    );
+    const spell = (index: number): string => {
+        const value = values[index]!;
+        const temporary = temporaries.get(value);
+        if (!temporary) return value.cpp;
+        return copiesTrivially(value.held)
+            ? temporary
+            : `std::move(${temporary})`;
+    };
     return {
         cpp: this.immediate(
             this.spelledType({ cpp: type, held: kind, ...form }),
-            `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return ${made(`${type}{${initializers((index) => (copiesTrivially(values[index]!.member.held) ? temporaries[index]! : `std::move(${temporaries[index]!})`))}}`)};`,
+            {
+                run: ordered
+                    .map(
+                        (value) =>
+                            `auto ${temporaries.get(value)!} = ${value.cpp};`,
+                    )
+                    .join(" "),
+                // Each was moved from: its end does nothing.
+                open: true,
+                value: made(`${type}{${initializers(spell)}}`),
+            },
             awaitNode,
         ),
         held: kind,
@@ -1003,7 +1126,7 @@ export function listOf(
         // elements appended in order.
         if (given.some((element) => element.spread)) {
             const values = this.temporary();
-            const append = (value: IrExpression): string => {
+            const append = (value: IrExpression): LiteralItem => {
                 const iter = mapIteration(value);
                 const set = this.presentNativeOperand(
                     this.operand(iter?.receiver ?? value, scope),
@@ -1016,30 +1139,45 @@ export function listOf(
                         iter.part === "keys"
                             ? ["first", map.key]
                             : ["second", map.value];
-                    return `for (const auto& ${entry} : ${set.cpp}) ${values}.push_back(${this.convert(`${entry}.${part}`, held, native, value.node)});`;
+                    return {
+                        statement: `for (const auto& ${entry} : ${set.cpp}) ${values}.push_back(${this.convert(`${entry}.${part}`, held, native, value.node)});`,
+                    };
                 }
-                return appendItems(
-                    values,
-                    native,
-                    { ...set, spread: false, constant: undefined },
-                    this.intrinsicSpelling(value.node, scope),
-                );
+                const source = { ...set, spread: false, constant: undefined };
+                const spelling = this.intrinsicSpelling(value.node, scope);
+                const items = spreadItems(native, source, spelling);
+                return {
+                    statement: appendItems(values, native, source, spelling),
+                    ...(items ? { call: `.spread(${items.arguments})` } : {}),
+                };
             };
-            const { value: appends, awaitNode } = this.trackAwait(() =>
-                given
-                    .map((element) =>
-                        element.spread
-                            ? append(element.value)
-                            : `${values}.push_back(${this.expression(element.value, native, scope)});`,
-                    )
-                    .join(" "),
+            const { value: items, awaitNode } = this.trackAwait(() =>
+                given.map((element): LiteralItem => {
+                    if (element.spread) return append(element.value);
+                    const item = this.expression(element.value, native, scope);
+                    return {
+                        statement: `${values}.push_back(${item});`,
+                        call: `.with(${item})`,
+                    };
+                }),
             );
             return {
-                cpp: this.immediate(
-                    this.heldType(kind),
-                    `${this.heldType(kind)} ${values}; ${appends} return ${values};`,
-                    awaitNode,
-                ),
+                cpp:
+                    (awaitNode
+                        ? undefined
+                        : chainedLiteral(
+                              `bbl::js::ArrayLiteral<${this.heldType(native)}>()`,
+                              items.map(({ call }) => call),
+                          )) ??
+                    this.immediate(
+                        this.heldType(kind),
+                        {
+                            run: `${this.heldType(kind)} ${values}; ${items.map(({ statement }) => statement).join(" ")}`,
+                            value: values,
+                            made: true,
+                        },
+                        awaitNode,
+                    ),
                 held: kind,
             };
         }
@@ -1057,18 +1195,9 @@ export function listOf(
             held: "value",
             ...(awaitNode ? { awaitNode } : {}),
         };
-    const result = this.temporary();
-    const appends = given.map((element, index) =>
-        element.spread
-            ? `bbl::ir::append_spread(${result}, ${elements[index]!});`
-            : `${result}.push_back(${elements[index]!});`,
+    const array = this.arrayOfValues(
+        elements.map((cpp, index) => ({ cpp, spread: given[index]!.spread })),
+        awaitNode,
     );
-    return {
-        cpp: this.immediate(
-            undefined,
-            `bbl::js::Array<bbl::ir::Value> ${result}; ${appends.join(" ")} return bbl::ir::Value(${result});`,
-            awaitNode,
-        ),
-        held: "value",
-    };
+    return { cpp: `bbl::ir::Value(${array})`, held: "value" };
 }

@@ -84,7 +84,8 @@ import type {
 import type { AreaLightImageRequest } from "../pinned-rect-area-lights.js";
 import type { BakedTextureCalls } from "./browser-textures.js";
 import type { BakedReadbacks } from "./canvas-readbacks.js";
-import { definesAccessors } from "./effects.js";
+import type { AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
     ENGINE_MEMBER_DISPATCH,
     isSceneNodeHandle,
@@ -1797,8 +1798,8 @@ export class ReachState {
     /** The retained UI's style lowering (`UiStyleLowering`). */
     readonly uiStyles: UiStyleLowering;
     readonly values: Map<IrLocal, Reached>;
-    /** Whether a property read may run a getter's code (`definesAccessors`). */
-    readonly accessorReads: boolean;
+    /** The program's code the language runs where nothing calls it (`unwrittenCalls`). */
+    readonly accessorReads: AccessorReads;
     /** The scenes the program creates, in run order. */
     readonly scenes: (Reached & { kind: "scene" })[];
     /** Volumetric fog builders collected during reach, finalized into manifest programs. */
@@ -2300,7 +2301,7 @@ export class ReachState {
             sourceFile: this.sourceFile,
         });
         this.values = new Map<IrLocal, Reached>();
-        this.accessorReads = definesAccessors(this.program);
+        this.accessorReads = unwrittenCalls(this.program);
         this.scenes = [];
         this.volumetricFogs = [];
         this.lightCookieScenes = new Set();

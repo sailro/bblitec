@@ -4,6 +4,12 @@
  * `bbl::ir` runtime: the one table emission reads. A name absent here is
  * refused at its call.
  */
+import {
+    inPlaceCpp,
+    readOften,
+    type InPlace,
+    type InPlaceParameter,
+} from "../cpp-in-place.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     jsConcat,
@@ -27,6 +33,7 @@ import {
     HELD_VIEW_DEFINITION,
     READ_PACKAGED_ARRAY_BUFFER,
     WINDOW_HOOK,
+    IR_WEB_FILES_HEADER,
 } from "./synthetic-intrinsics.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import type { IrArgument, IrExpression } from "./model.js";
@@ -154,7 +161,6 @@ import {
     uiSetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
 import {
-    IR_WEB_FILES_HEADER,
     uiElementLoadErrorListenerCpp,
     uiStyleSurfaceRefusal,
     uiStyleWrite,
@@ -872,6 +878,28 @@ export const nativeArrayCallbackIndex = (name: string): number | undefined =>
     ELEMENT_CALLBACK_ROLES.get(name)?.native ? 0 : undefined;
 
 /**
+ * What appends every item `source` gives to a native array of `element`s:
+ * the runtime's `helper`, and its arguments after the array: the source, and
+ * the conversion of an item held otherwise. Undefined where none does.
+ */
+export function spreadItems(
+    element: Held,
+    source: IntrinsicOperand,
+    spelling: Pick<IntrinsicSpelling, "convert">,
+): { readonly helper: string; readonly arguments: string } | undefined {
+    const items = elementsOf(source.held) ?? membersOf(source.held);
+    if (items === undefined) return undefined;
+    if (heldEquals(items, element))
+        return { helper: "bbl::js::array_append", arguments: source.cpp };
+    return elementsOf(source.held)
+        ? {
+              helper: "bbl::js::array_append_projected",
+              arguments: `${source.cpp}, [&](const auto& item) { return ${spelling.convert({ cpp: "item", held: items, spread: false, constant: undefined }, element)}; }`,
+          }
+        : undefined;
+}
+
+/**
  * The statement appending every item `source` gives to the native array
  * named `out`, of `element`s: another native container's as they are or
  * converted, a value's read by the iteration protocol. `holes`: what a
@@ -885,21 +913,19 @@ export function appendItems(
     spelling: Pick<IntrinsicSpelling, "convert">,
     holes?: "kept" | "skipped",
 ): string {
-    const convert = (cpp: string, held: Held): string =>
-        spelling.convert(
-            { cpp, held, spread: false, constant: undefined },
-            element,
-        );
-    const items = elementsOf(source.held) ?? membersOf(source.held);
-    if (items === undefined)
-        return `bbl::ir::native_append_iterable(${out}, ${spelling.convert(source, "value")}, [&](const bbl::ir::Value& item) { return ${convert("item", "value")}; });`;
+    const direct = spreadItems(element, source, spelling);
     const mode =
         holes && elementsOf(source.held) ? `, bbl::js::Holes::${holes}` : "";
-    if (heldEquals(items, element))
-        return `bbl::js::array_append(${out}, ${source.cpp}${mode});`;
-    return elementsOf(source.held)
-        ? `bbl::js::array_append_projected(${out}, ${source.cpp}, [&](const auto& item) { return ${convert("item", items)}; }${mode});`
-        : `{ const auto& source = ${source.cpp}; for (const auto& item : source) ${out}.push_back(${convert("item", items)}); }`;
+    if (direct) return `${direct.helper}(${out}, ${direct.arguments}${mode});`;
+    const convert = (held: Held): string =>
+        spelling.convert(
+            { cpp: "item", held, spread: false, constant: undefined },
+            element,
+        );
+    const items = membersOf(source.held);
+    return items === undefined
+        ? `bbl::ir::native_append_iterable(${out}, ${spelling.convert(source, "value")}, [&](const bbl::ir::Value& item) { return ${convert("value")}; });`
+        : `{ const auto& source = ${source.cpp}; for (const auto& item : source) ${out}.push_back(${convert(items)}); }`;
 }
 
 /**
@@ -942,15 +968,24 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             // A spread native array's elements, appended in order.
             if (call.arguments.some((item) => item.spread))
                 return {
-                    cpp: `[&]() { auto&& values = ${call.receiver!.cpp}; ${call.arguments
-                        .map((item) =>
-                            item.spread
-                                ? appendItems("values", element, item, spelling)
-                                : `values.push_back(${spelling.convert(item, element)});`,
-                        )
-                        .join(
-                            " ",
-                        )} return static_cast<double>(values.size()); }()`,
+                    cpp: inPlaceCpp({
+                        body: {
+                            run: `auto&& values = ${call.receiver!.cpp}; ${call.arguments
+                                .map((item) =>
+                                    item.spread
+                                        ? appendItems(
+                                              "values",
+                                              element,
+                                              item,
+                                              spelling,
+                                          )
+                                        : `values.push_back(${spelling.convert(item, element)});`,
+                                )
+                                .join(" ")}`,
+                            value: "static_cast<double>(values.size())",
+                            nothing: true,
+                        },
+                    }),
                     held: "number",
                 };
             const items = plainArguments(call, spelling, 0, Infinity);
@@ -1032,15 +1067,26 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const element = nativeElements(call, spelling);
             if (call.arguments.some((item) => item.spread)) {
                 return {
-                    cpp: `[&]() { auto&& values = ${call.receiver!.cpp}; std::remove_cvref_t<decltype(values)> prefix; ${call.arguments
-                        .map((item) =>
-                            item.spread
-                                ? appendItems("prefix", element, item, spelling)
-                                : `prefix.push_back(${spelling.convert(item, element)});`,
-                        )
-                        .join(
-                            " ",
-                        )} static_cast<void>(bbl::js::array_splice_insertions(values, 0.0, 0.0, prefix)); return static_cast<double>(values.size()); }()`,
+                    cpp: inPlaceCpp({
+                        body: {
+                            run: `auto&& values = ${call.receiver!.cpp}; std::remove_cvref_t<decltype(values)> prefix; ${call.arguments
+                                .map((item) =>
+                                    item.spread
+                                        ? appendItems(
+                                              "prefix",
+                                              element,
+                                              item,
+                                              spelling,
+                                          )
+                                        : `prefix.push_back(${spelling.convert(item, element)});`,
+                                )
+                                .join(
+                                    " ",
+                                )} static_cast<void>(bbl::js::array_splice_insertions(values, 0.0, 0.0, prefix));`,
+                            value: "static_cast<double>(values.size())",
+                            nothing: true,
+                        },
+                    }),
                     held: "number",
                 };
             }
@@ -1104,19 +1150,24 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const outElem = elementsOf(outHeld) ?? recvElem;
             const initOut = `auto out = ${takenItems("native_slice", call, outHeld, [], spelling)};`;
             return {
-                cpp: `[&]() { ${initOut} ${items
-                    .map((item) => {
-                        return elementsOf(item.held)
-                            ? appendItems(
-                                  "out",
-                                  outElem,
-                                  item,
-                                  spelling,
-                                  "kept",
-                              )
-                            : `out.push_back(${spelling.convert(item, outElem)});`;
-                    })
-                    .join(" ")} return out; }()`,
+                cpp: inPlaceCpp({
+                    body: {
+                        run: `${initOut} ${items
+                            .map((item) => {
+                                return elementsOf(item.held)
+                                    ? appendItems(
+                                          "out",
+                                          outElem,
+                                          item,
+                                          spelling,
+                                          "kept",
+                                      )
+                                    : `out.push_back(${spelling.convert(item, outElem)});`;
+                            })
+                            .join(" ")}`,
+                        value: "out",
+                    },
+                }),
                 held: outHeld,
             };
         },
@@ -1389,11 +1440,18 @@ function soughtElement(
     )
         return spelling.convert(value, heldOptional("undefined", element));
     // Its null is an element's, its undefined none's.
-    const present = spelling.convert(
-        { cpp: "value", held: "value", spread: false, constant: undefined },
-        element,
+    const present = (cpp: string): string =>
+        spelling.convert(
+            { cpp, held: "value", spread: false, constant: undefined },
+            element,
+        );
+    return readOften(
+        spelling.convert(value, "value"),
+        "value",
+        (read) =>
+            `${read}.is<bbl::js::Undefined>() ? std::optional<${type}>() : std::optional<${type}>(${present(read)})`,
+        "const bbl::ir::Value&",
     );
-    return `[&](const bbl::ir::Value& value) { return value.is<bbl::js::Undefined>() ? std::optional<${type}>() : std::optional<${type}>(${present}); }(${spelling.convert(value, "value")})`;
 }
 
 /** A native map receiver's keys and values. */
@@ -2239,11 +2297,24 @@ function uiRows(): [string, Speller][] {
             const cleared = replace
                 ? `static_cast<void>(${uiReplaceChildrenCpp(native, "parent")}); `
                 : "";
+            const over = (run: string): string =>
+                inPlaceCpp({
+                    parameters: [
+                        {
+                            type: "const bbl::UiElementHandle",
+                            name: "parent",
+                            argument: parent,
+                        },
+                    ],
+                    body: { run: `${cleared}${run}` },
+                });
             // A value `node`: a string's text, else an element.
             const appendValue = `if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementRef>(node, "a DOM node")')});`;
             if (call.arguments.some((argument) => argument.spread))
                 return {
-                    cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { ${appendValue} } }(${parent})`,
+                    cpp: over(
+                        `for (const auto& node : ${spelling.array(call.arguments)}) { ${appendValue} }`,
+                    ),
                     held: "void",
                 };
             const nodes = plainArguments(
@@ -2263,7 +2334,7 @@ function uiRows(): [string, Speller][] {
                         )});`,
             );
             return {
-                cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}${nodes.join(" ")} }(${parent})`,
+                cpp: over(nodes.join(" ")),
                 held: "void",
             };
         };
@@ -2295,7 +2366,16 @@ function uiRows(): [string, Speller][] {
                     ? `bbl::ui_replace_with(${args})`
                     : `bbl::ui_insert_siblings(${args}, ${method === "after" ? "true" : "false"})`;
             return {
-                cpp: `[&](bbl::UiElementHandle node) { ${insert}; }(${target})`,
+                cpp: inPlaceCpp({
+                    parameters: [
+                        {
+                            type: "bbl::UiElementHandle",
+                            name: "node",
+                            argument: target,
+                        },
+                    ],
+                    body: { value: insert },
+                }),
                 held: "void",
             };
         };
@@ -2345,7 +2425,20 @@ function uiRows(): [string, Speller][] {
             // A forced toggle sets the class to the force, which it yields.
             return force
                 ? {
-                      cpp: `[&](const bool force) { ${uiClassCpp(native, list, names[0]!, true, "force")}; return force; }(${spelling.convert(force, "boolean")})`,
+                      cpp: inPlaceCpp({
+                          parameters: [
+                              {
+                                  type: "const bool",
+                                  name: "force",
+                                  argument: spelling.convert(force, "boolean"),
+                              },
+                          ],
+                          body: {
+                              run: `${uiClassCpp(native, list, names[0]!, true, "force")};`,
+                              value: "force",
+                              nothing: true,
+                          },
+                      }),
                       held: "boolean",
                   }
                 : {
@@ -2746,7 +2839,7 @@ function uiRows(): [string, Speller][] {
                     true,
                 );
                 return {
-                    cpp: `[&]() { ${body} }()`,
+                    cpp: inPlaceCpp({ body: { run: body } }),
                     held: "void",
                 };
             },
@@ -2924,7 +3017,18 @@ function uiRows(): [string, Speller][] {
                         `static_cast<void>(${(node.text ? uiInsertTextCpp : uiInsertChildCpp)(native, "parent", node.name, "reference")});`,
                 );
                 return {
-                    cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => node.cpp).join(" ")} const auto reference = ${reference}; ${inserted.join(" ")} }(${parent})`,
+                    cpp: inPlaceCpp({
+                        parameters: [
+                            {
+                                type: "const bbl::UiElementHandle",
+                                name: "parent",
+                                argument: parent,
+                            },
+                        ],
+                        body: {
+                            run: `${nodes.map((node) => node.cpp).join(" ")} const auto reference = ${reference}; ${inserted.join(" ")}`,
+                        },
+                    }),
                     held: "void",
                 };
             },
@@ -3234,7 +3338,10 @@ function uiRows(): [string, Speller][] {
                     important,
                     refused: (message) => spelling.refuse(message),
                 });
-                return { cpp: `[&]() { ${statements} }()`, held: "void" };
+                return {
+                    cpp: inPlaceCpp({ body: { run: statements } }),
+                    held: "void",
+                };
             },
         ],
         ...(
@@ -3885,11 +3992,14 @@ function audioElementListener(
         );
     const type = `bbl::pal::AudioElementEvent::${event}`;
     return {
-        cpp: `[&](const bbl::ir::Value& listener) { bbl::pal::audio_element_${
-            removing
-                ? `remove_listener(${audio}, ${type}, bbl::ir::listener_identity(listener), false)`
-                : `add_listener(${audio}, ${type}, bbl::ir::listener_identity(listener), bbl::ir::void_callback(listener), false, false)`
-        }; }(${spelling.convert(listener!, "value")})`,
+        cpp: overListener(
+            spelling.convert(listener!, "value"),
+            `bbl::pal::audio_element_${
+                removing
+                    ? `remove_listener(${audio}, ${type}, bbl::ir::listener_identity(listener), false)`
+                    : `add_listener(${audio}, ${type}, bbl::ir::listener_identity(listener), bbl::ir::void_callback(listener), false, false)`
+            };`,
+        ),
         held: "void",
     };
 }
@@ -3916,17 +4026,62 @@ export function structuralListenerName(
 
 /** A listener change over its target, its listener (none: a native callback, by a fresh identity) and `tail`'s operands, each evaluated once, in order. */
 function listenerChange(
-    params: readonly string[],
-    args: readonly string[],
+    target: readonly InPlaceParameter[],
     listener: string | undefined,
     tail: {
-        readonly params: readonly string[];
-        readonly args: readonly string[];
-        readonly body: string;
+        readonly params: readonly InPlaceParameter[];
+        readonly body: InPlace;
     },
 ): string {
-    const held = listener === undefined ? [] : [listener];
-    return `[&](${[...params, ...held.map(() => "const bbl::ir::Value listener"), ...tail.params].join(", ")}) { ${listener === undefined ? "const std::size_t listener_id = bbl::js::next_callback_identity(); " : ""}${tail.body}; }(${[...args, ...held, ...tail.args].join(", ")})`;
+    return inPlaceCpp({
+        parameters: [
+            ...target,
+            ...(listener === undefined ? [] : [listenerParameter(listener)]),
+            ...tail.params,
+        ],
+        body: {
+            ...tail.body,
+            ...(listener === undefined
+                ? { run: `${FRESH_LISTENER} ${tail.body.run ?? ""}` }
+                : {}),
+        },
+    });
+}
+
+/** The element a listener change or a pointer capture is on. */
+function elementParameter(element: string): InPlaceParameter {
+    return {
+        type: "const bbl::UiElementHandle",
+        name: "element",
+        argument: element,
+    };
+}
+
+/** The identity of a native callback no value holds. */
+const FRESH_LISTENER =
+    "const std::size_t listener_id = bbl::js::next_callback_identity();";
+
+/** A listener change's listener, held as a value: its identity, and what it calls. */
+function listenerParameter(listener: string): InPlaceParameter {
+    return {
+        type: "const bbl::ir::Value",
+        name: "listener",
+        argument: listener,
+    };
+}
+
+/** A listener change's options, which it reads more than once. */
+function optionsParameter(options: string): InPlaceParameter {
+    return {
+        type: "const bbl::ir::Value",
+        name: "listener_options",
+        argument: options,
+    };
+}
+
+/** `change` of `listener`, or of a native callback by a fresh identity. */
+function overListener(listener: string | undefined, change: string): string {
+    return listenerChange([], listener, { params: [], body: { run: change } });
 }
 
 /** The element listener changes a listener record may serve. */
@@ -3950,15 +4105,13 @@ function domListenerRows(): [string, Speller][] {
         surface: string | undefined,
     ): {
         readonly targetCpp: string;
-        readonly params: readonly string[];
-        readonly args: readonly string[];
+        readonly params: readonly InPlaceParameter[];
         readonly dynamic: boolean;
     } => {
         if (surface)
             return {
                 targetCpp: "bbl::DomEventTarget::canvas()",
                 params: [],
-                args: [],
                 dynamic: false,
             };
         const receiverInner = call.receiver
@@ -3971,40 +4124,49 @@ function domListenerRows(): [string, Speller][] {
         )
             return {
                 targetCpp: "bbl::DomEventTarget::node(element)",
-                params: ["const bbl::UiElementHandle element"],
-                args: [
-                    element(call.receiver, spelling, "A DOM listener's target"),
+                params: [
+                    elementParameter(
+                        element(
+                            call.receiver,
+                            spelling,
+                            "A DOM listener's target",
+                        ),
+                    ),
                 ],
                 dynamic: false,
             };
         if (call.receiver?.held === "value")
             return {
                 targetCpp: "dom_target",
-                params: ["const bbl::ir::Value raw_target"],
-                args: [receiver(call, spelling, "value")],
+                params: [
+                    {
+                        type: "const bbl::ir::Value",
+                        name: "raw_target",
+                        argument: receiver(call, spelling, "value"),
+                    },
+                ],
                 dynamic: true,
             };
         return spelling.refuse(
             "A DOM listener's target is not a DOM element the IR holds.",
         );
     };
-    /** The call a program's object with the method is given, then `after`. */
-    const programObjectCall = (
+    /** What a program's object with the method runs, its own, and another `target`, `otherwise`. */
+    const orProgramObject = (
         target: string,
         methodName: string,
         jsMethodArgs: string,
-        after = "",
-    ): string => {
+        otherwise: InPlace,
+    ): InPlace => {
         const method = cppStringLiteral(methodName);
-        return `if (bbl::ir::is_program_object(${target}) && bbl::ir::has_property(${target}, bbl::ir::Value(std::string(${method})))) { bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(${target}, ${method}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}})); ${after}}`;
+        return {
+            test: `bbl::ir::is_program_object(${target}) && bbl::ir::has_property(${target}, bbl::ir::Value(std::string(${method})))`,
+            then: {
+                run: `bbl::ir::MethodCache cache; static_cast<void>(bbl::ir::call_method(${target}, ${method}, cache, bbl::js::Array<bbl::ir::Value>{${jsMethodArgs}}));`,
+            },
+            otherwise,
+        };
     };
-    const dynamicTargetPrelude = (
-        engine: string,
-        methodName: string,
-        jsMethodArgs: string,
-        nativeListener = false,
-    ): string =>
-        `${nativeListener ? "" : `${programObjectCall("raw_target", methodName, jsMethodArgs, "return; ")} `}const auto dom_target = bbl::ir::require_event_target(${engine}, raw_target); `;
     const listenerTail = (params: {
         readonly addBody: string;
         readonly removeBody: string;
@@ -4018,9 +4180,8 @@ function domListenerRows(): [string, Speller][] {
         readonly nativeListener?: boolean;
         readonly spelling: IntrinsicSpelling;
     }): {
-        readonly body: string;
-        readonly params: readonly string[];
-        readonly args: readonly string[];
+        readonly body: InPlace;
+        readonly params: readonly InPlaceParameter[];
     } => {
         const {
             addBody,
@@ -4046,24 +4207,28 @@ function domListenerRows(): [string, Speller][] {
         const coreBody = needsSignal
             ? `bbl::ir::with_optional_abort_signal(${passOptionsParam ? "listener_options" : options ? spelling.convert(options, "value") : ""}, [&] { ${addBody}; }, [=, &engine = ${engineCpp}] { ${removeBody}; })`
             : addBody;
-        const prelude = resolvedTarget.dynamic
-            ? dynamicTargetPrelude(
-                  engineCpp,
-                  methodName,
-                  [
-                      eventTypeValueCpp,
-                      "listener",
-                      ...(passOptionsParam ? ["listener_options"] : []),
-                  ].join(", "),
-                  nativeListener,
-              )
-            : "";
+        const change = `${coreBody};`;
+        const checked: InPlace = {
+            run: `const auto dom_target = bbl::ir::require_event_target(${engineCpp}, raw_target); ${change}`,
+        };
         return {
-            body: `${prelude}${coreBody}`,
+            body: !resolvedTarget.dynamic
+                ? { run: change }
+                : nativeListener
+                  ? checked
+                  : orProgramObject(
+                        "raw_target",
+                        methodName,
+                        [
+                            eventTypeValueCpp,
+                            "listener",
+                            ...(passOptionsParam ? ["listener_options"] : []),
+                        ].join(", "),
+                        checked,
+                    ),
             params: passOptionsParam
-                ? ["const bbl::ir::Value listener_options"]
+                ? [optionsParameter(spelling.convert(options!, "value"))]
                 : [],
-            args: passOptionsParam ? [spelling.convert(options!, "value")] : [],
         };
     };
     const listen =
@@ -4166,9 +4331,12 @@ function domListenerRows(): [string, Speller][] {
                     cpp: listenerChange(
                         [
                             ...resolvedTarget.params,
-                            "const std::string event_type",
+                            {
+                                type: "const std::string",
+                                name: "event_type",
+                                argument: typeCpp,
+                            },
                         ],
-                        [...resolvedTarget.args, typeCpp],
                         spelling.convert(listener!, "value"),
                         tail,
                     ),
@@ -4243,8 +4411,22 @@ function domListenerRows(): [string, Speller][] {
                     spelling.convert(listener!, "value"),
                     ...(options ? [spelling.convert(options, "value")] : []),
                 ].join(", ");
-                const programTarget = (otherwise: string): string =>
-                    `[&](const bbl::ir::Value target) { ${programObjectCall("target", methodName, methodArgs)}${otherwise} }(${receiver(call, spelling, "value")})`;
+                const programTarget = (otherwise: InPlace): string =>
+                    inPlaceCpp({
+                        parameters: [
+                            {
+                                type: "const bbl::ir::Value",
+                                name: "target",
+                                argument: receiver(call, spelling, "value"),
+                            },
+                        ],
+                        body: orProgramObject(
+                            "target",
+                            methodName,
+                            methodArgs,
+                            otherwise,
+                        ),
+                    });
                 const mediaOrRecorderEvent =
                     receiverIface === "MediaRecorder" ||
                     receiverIface === "HTMLMediaElement" ||
@@ -4260,7 +4442,7 @@ function domListenerRows(): [string, Speller][] {
                     name === "error";
                 if (mediaOrRecorderEvent) {
                     return {
-                        cpp: programTarget(""),
+                        cpp: programTarget({}),
                         held: "void",
                     };
                 }
@@ -4272,9 +4454,13 @@ function domListenerRows(): [string, Speller][] {
                 );
                 if (windowDom) {
                     return {
-                        cpp: programTarget(
-                            ` else if (target == bbl::ir::window_object()) { ${windowDom.cpp}; } else { throw bbl::js::NamedError("TypeError", "Expected a Window listener target."); }`,
-                        ),
+                        cpp: programTarget({
+                            test: "target == bbl::ir::window_object()",
+                            then: { run: `${windowDom.cpp};` },
+                            otherwise: {
+                                run: 'throw bbl::js::NamedError("TypeError", "Expected a Window listener target.");',
+                            },
+                        }),
                         held: "void",
                     };
                 }
@@ -4323,7 +4509,6 @@ function domListenerRows(): [string, Speller][] {
             return {
                 cpp: listenerChange(
                     resolvedTarget.params,
-                    resolvedTarget.args,
                     useNativeListener
                         ? undefined
                         : spelling.convert(listener!, "value"),
@@ -4361,7 +4546,12 @@ function domListenerRows(): [string, Speller][] {
             );
             const engine = domEngine(spelling);
             return {
-                cpp: `[&](const bbl::UiElementHandle element) { return ${operation}(bbl::dom_target_value(${engine}, bbl::DomEventTarget::node(element)), ${spelling.convert(id!, "number")}); }(${target})`,
+                cpp: inPlaceCpp({
+                    parameters: [elementParameter(target)],
+                    body: {
+                        value: `${operation}(bbl::dom_target_value(${engine}, bbl::DomEventTarget::node(element)), ${spelling.convert(id!, "number")})`,
+                    },
+                }),
                 held: name === "hasPointerCapture" ? "boolean" : "void",
             };
         };
@@ -4763,15 +4953,11 @@ function domTargetChange(
     return {
         cpp: listenerChange(
             [],
-            [],
             useNative ? undefined : spelling.convert(listener!, "value"),
             {
-                body,
+                body: { run: `${body};` },
                 params: heldOptions.dynamic
-                    ? ["const bbl::ir::Value listener_options"]
-                    : [],
-                args: heldOptions.dynamic
-                    ? [spelling.convert(options!, "value")]
+                    ? [optionsParameter(spelling.convert(options!, "value"))]
                     : [],
             },
         ),
@@ -4811,7 +4997,10 @@ function windowListenerRows(): [string, Speller][] {
             const [, listener] = plainArguments(call, spelling, 2, 3);
             const rejection = known === "unhandledrejection";
             return {
-                cpp: `[&](const bbl::ir::Value listener) { bbl::pal::window_off_application_error(${rejection}, bbl::ir::listener_identity(listener)); }(${spelling.convert(listener!, "value")})`,
+                cpp: overListener(
+                    spelling.convert(listener!, "value"),
+                    `bbl::pal::window_off_application_error(${rejection}, bbl::ir::listener_identity(listener));`,
+                ),
                 held: "void",
             };
         }
@@ -4890,11 +5079,14 @@ function windowListenerRows(): [string, Speller][] {
             );
         if (nativeCb)
             return {
-                cpp: `[&]() { const std::size_t listener_id = bbl::js::next_callback_identity(); static_cast<void>(${addition}); }()`,
+                cpp: overListener(undefined, `static_cast<void>(${addition});`),
                 held: "void",
             };
         return {
-            cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${addition}); }(${spelling.convert(listener, "value")})`,
+            cpp: overListener(
+                spelling.convert(listener, "value"),
+                `static_cast<void>(${addition});`,
+            ),
             held: "void",
         };
     };
@@ -4978,7 +5170,10 @@ function documentListenerRows(): [string, Speller][] {
                           ? off
                           : on;
                 return {
-                    cpp: `[&](const bbl::ir::Value listener) { ${body}; }(${spelling.convert(listener!, "value")})`,
+                    cpp: overListener(
+                        spelling.convert(listener!, "value"),
+                        `${body};`,
+                    ),
                     held: "void",
                 };
             }
@@ -5044,11 +5239,14 @@ function documentListenerRows(): [string, Speller][] {
                       : on;
             if (nativeDocCb)
                 return {
-                    cpp: `[&]() { const std::size_t listener_id = bbl::js::next_callback_identity(); ${body}; }()`,
+                    cpp: overListener(undefined, `${body};`),
                     held: "void",
                 };
             return {
-                cpp: `[&](const bbl::ir::Value listener) { ${body}; }(${spelling.convert(listener!, "value")})`,
+                cpp: overListener(
+                    spelling.convert(listener!, "value"),
+                    `${body};`,
+                ),
                 held: "void",
             };
         };
@@ -5454,7 +5652,7 @@ function webStorageRows(): [string, Speller][] {
                 const called = `(${cpp})->${operation}(${operands.join(", ")})`;
                 return method === "getItem"
                     ? {
-                          cpp: `[](const bbl::js::Nullable<std::string>& found) { return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }(${called})`,
+                          cpp: `bbl::ir::found_text(${called}, bbl::ir::Value(bbl::js::Null{}))`,
                           held: "value",
                       }
                     : { cpp: called, held: "void" };
@@ -6003,15 +6201,14 @@ function requestedLocales(
  */
 function localeRows(): NativeIntrinsicRow[] {
     const features: readonly Feature[] = ["data:locale"];
-    /** `make(locales, options)` for the locale and options `call` ends with. */
-    const made = (
-        make: string,
+    /** The locales and the options `call` gives, as two arguments. */
+    const requested = (
         type: keyof typeof LOCALE_OPTIONS,
         call: IntrinsicCall,
         spelling: IntrinsicSpelling,
     ): string => {
         const [locale, options] = plainArguments(call, spelling, 0, 2);
-        return `bbl::pal::${make}(${requestedLocales(locale, spelling)}, ${localeOptions(type, options, spelling)})`;
+        return `${requestedLocales(locale, spelling)}, ${localeOptions(type, options, spelling)}`;
     };
     const constructor = (
         name: string,
@@ -6021,7 +6218,7 @@ function localeRows(): NativeIntrinsicRow[] {
         name: `Intl.${name}`,
         features,
         spell: (call, spelling) => ({
-            cpp: `bbl::ir::box_engine(${made(make, type, call, spelling)})`,
+            cpp: `bbl::ir::box_engine(bbl::pal::${make}(${requested(type, call, spelling)}))`,
             held: "value",
         }),
     });
@@ -6048,13 +6245,10 @@ function localeRows(): NativeIntrinsicRow[] {
     ): NativeIntrinsicRow => ({
         name: `Date.prototype.${name}`,
         features,
-        spell: (call, spelling) => {
-            const [locale, options] = plainArguments(call, spelling, 0, 2);
-            return {
-                cpp: `bbl::pal::format_date_time(bbl::ir::date_of(${receiver(call, spelling, "value")}), ${requestedLocales(locale, spelling)}, ${localeOptions("DateTimeFormatOptions", options, spelling)}, bbl::pal::DateTimeComponents::${components})`,
-                held: "string",
-            };
-        },
+        spell: (call, spelling) => ({
+            cpp: `bbl::pal::format_date_time(bbl::ir::date_of(${receiver(call, spelling, "value")}), ${requested("DateTimeFormatOptions", call, spelling)}, bbl::pal::DateTimeComponents::${components})`,
+            held: "string",
+        }),
     });
     return [
         constructor(
@@ -6084,13 +6278,10 @@ function localeRows(): NativeIntrinsicRow[] {
         {
             name: "Number.prototype.toLocaleString",
             features,
-            spell: (call, spelling) => {
-                const value = numberReceiver(call, spelling, "toLocaleString");
-                return {
-                    cpp: `bbl::pal::number_format_format(${made("make_number_format", "NumberFormatOptions", call, spelling)}, ${value})`,
-                    held: "string",
-                };
-            },
+            spell: (call, spelling) => ({
+                cpp: `bbl::pal::format_number(${numberReceiver(call, spelling, "toLocaleString")}, ${requested("NumberFormatOptions", call, spelling)})`,
+                held: "string",
+            }),
         },
         {
             name: "String.prototype.localeCompare",
@@ -7335,7 +7526,7 @@ function webDataRows(): NativeIntrinsicRow[] {
             return {
                 cpp: surface
                     ? `bbl::ir::make_dom_rect(0.0, 0.0, ${surface.width}, ${surface.height})`
-                    : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.bounding_width, box.bounding_height); }(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
+                    : `bbl::ir::dom_rect_of_box(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
                 held: "value",
             };
         }),

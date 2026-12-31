@@ -147,6 +147,7 @@ import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
 } from "../conditional-options.js";
+import { readOften } from "../cpp-in-place.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     clearColorCpp,
@@ -203,7 +204,7 @@ import {
 } from "../post-process-effects.js";
 import { noteComposedOption } from "./built-materials.js";
 import { callSiteArgument } from "./case-split.js";
-import { hasEffects } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
 import { storedTextureOperandCpp } from "./emit-engine-args.js";
 import { evaluatedOnceCpp, STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
@@ -327,7 +328,7 @@ function refuseChangedOptions(
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
     checker: ts.TypeChecker,
     call?: IrExpression,
 ): {
@@ -4344,18 +4345,16 @@ function holdEnvironment(
         preparedCall(
             preparedKey("loadEnvironment-held", environment.initializer),
             (engine, [scene]) => {
-                const load = spellEngineOperation(
-                    ENGINE_OPERATIONS.loadEnvironment,
-                    engine,
-                    ["scene", environment.initializer],
-                );
-                return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                return readOften(
                     scene?.cpp ??
-                    refuse(
-                        environment.call.node,
-                        "loadEnvironment takes its scene.",
-                    )
-                })`;
+                        refuse(
+                            environment.call.node,
+                            "loadEnvironment takes its scene.",
+                        ),
+                    "scene",
+                    (read) =>
+                        `bbl::ir::hold_environment(${read}, ${spellEngineOperation(ENGINE_OPERATIONS.loadEnvironment, engine, [read, environment.initializer])})`,
+                );
             },
         ),
     );

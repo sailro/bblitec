@@ -2671,7 +2671,7 @@ export function analyzeNativeAllocations(
         indexedRecords,
         askedForKeys,
         notTuples,
-        lengthReads,
+        measured,
         frozenTargets,
         frozenQueries,
         mutatedAllocations,
@@ -2861,6 +2861,8 @@ export function analyzeNativeAllocations(
     const untrackedPlaces = new Set<FlowNode>();
     // The length of each array literal of no spread (`tupleOf`).
     const tupleLengths = new Map<ArraySite, number>();
+    // Those whose last element may be null or undefined.
+    const absentLast = new Set<ArraySite>();
     // Every value stored into each place, for its native kind.
     const placeStores = new Map<FlowNode, IrExpression[]>();
     // The fields a spread copies into a literal's field slot, and
@@ -3225,11 +3227,18 @@ export function analyzeNativeAllocations(
                         // A tuple's elements, by index.
                         if (arrayNode)
                             if (hasSpread) notTuples.add(arrayNode);
-                            else
+                            else {
                                 tupleLengths.set(
                                     arrayNode,
                                     value.elements.length,
                                 );
+                                const last = value.elements.at(-1);
+                                if (
+                                    last &&
+                                    absentOf(last.value.type) !== "none"
+                                )
+                                    absentLast.add(arrayNode);
+                            }
                         return;
                     }
                 }
@@ -3845,16 +3854,17 @@ export function analyzeNativeAllocations(
             }),
         );
         const [length] = lengths;
-        // A length read where literals differ in theirs is no constant.
-        const literalLengths = new Set(
-            arrays.map((each) => tupleLengths.get(each)),
+        // Of literals of several lengths, the elements a shorter one lacks tell its own.
+        const sizes = arrays.map((each) => tupleLengths.get(each)!);
+        const shortest = Math.min(...sizes);
+        const tellLengths = arrays.every(
+            (each, index) =>
+                !measured.has(each) &&
+                (sizes[index] === shortest || !absentLast.has(each)),
         );
-        return lengths.size === 1 &&
-            length &&
-            !(
-                arrays.some((each) => lengthReads.has(each)) &&
-                literalLengths.size > 1
-            )
+        return length &&
+            lengths.size === 1 &&
+            (sizes.every((size) => size === shortest) || tellLengths)
             ? length
             : undefined;
     };
@@ -6508,6 +6518,7 @@ export function analyzeNativeAllocations(
         calledLocals,
         dynamic,
         tuples,
+        tupleLengths,
         closedMethodCalls,
         uncalled,
         sealedMethodCalls,

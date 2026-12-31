@@ -1308,6 +1308,132 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, /,
     );
     assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
+    // One another store of the field's name may replace is any function,
+    // whatever type the store names its object by: its listener reads the
+    // whole event.
+    const second =
+        '(e) => { e.preventDefault(); console.log("second", e.code); }';
+    const keyboardRecord = (program: string): string | undefined =>
+        /event_reading_listener<bbl::PlatformKeyboardEvent>\([^\n]*?Shape::literal\(\{([^}]*)\}/.exec(
+            compileIrSource(
+                engineProgram(
+                    `    interface Slot { onKey: (e: KeyboardEvent) => void; }\n${program}`,
+                ),
+                { fileName: "dom-field-listener.ts" },
+            ).cpp,
+        )?.[1];
+    const reads = (after: string, declared = ""): string | undefined =>
+        keyboardRecord(`    class Keys {
+        onKey: (e: KeyboardEvent) => void = (e) => { console.log("first", e.key); };
+        listen(): void { window.addEventListener("keydown", this.onKey); }
+    }
+    ${declared}
+    const install = (keys: Keys): void => { ${after} };
+    const keys = new Keys();
+    install(keys);
+    keys.listen();`);
+    assert.equal(reads("void keys;"), '"key"');
+    // Each function the program stores is known: the event has what any reads.
+    assert.equal(
+        reads(`keys.onKey = ${second};`),
+        '"key", "code", "preventDefault"',
+    );
+    const twin = (type: string): string =>
+        `class Twin { onKey: ${type}; more = 1; } void new Twin();`;
+    const listener =
+        '(e: KeyboardEvent) => void = (e) => { console.log("twin", e.key); }';
+    const method =
+        '(e: KeyboardEvent): void { e.preventDefault(); console.log("method", e.code); }';
+    const short = '(e) => { console.log("short", e.key); }';
+    for (const [after, declared] of [
+        [`const slot: Slot = keys; slot.onKey = ${second};`],
+        [`Object.assign(keys, { onKey: ${second} });`],
+        [
+            `(keys as unknown as Record<string, unknown>)[["onKey"][0]!] = ${second};`,
+        ],
+        [`Object.defineProperty(keys, "onKey", { value: ${second} });`],
+        [`Object.defineProperties(keys, { onKey: { value: ${second} } });`],
+        [`Object.defineProperty(keys, "onKey", { get: () => ${second} });`],
+        // Another class: of the same members, wider, or by a cast.
+        [
+            `const same: Same = keys; same.onKey = ${second};`,
+            `class Same { onKey: ${listener}; listen(): void {} } void new Same();`,
+        ],
+        [
+            `const wide: Wide = keys; wide.onKey = ${second};`,
+            "class Wide { onKey: ((e: KeyboardEvent) => void) | null = null; } void new Wide();",
+        ],
+        [
+            `const cast = keys as unknown as Twin; cast.onKey = ${second};`,
+            twin(listener),
+        ],
+        // What another class gives the name: a method of its instances or of
+        // itself, inherited too, an accessor, a static field.
+        ...[
+            [`class Other { onKey${method} }`, "new Other()"],
+            [
+                `class Base { onKey${method} } class Other extends Base {}`,
+                "new Other()",
+            ],
+            [
+                `class Other { get onKey(): Slot["onKey"] { return ${second}; } }`,
+                "new Other()",
+            ],
+            [`class Other { static onKey${method} }`, "Other"],
+            [`class Other { static onKey = ${second}; }`, "Other"],
+            [
+                `class Base { static onKey${method} } class Other extends Base {}`,
+                "Other",
+            ],
+        ].map(
+            ([declared, other]) =>
+                [
+                    `const slots: Slot[] = [keys, ${other}]; for (const slot of slots) window.addEventListener("keydown", slot.onKey);`,
+                    declared!,
+                ] as const,
+        ),
+        [
+            `const other = new Shown(); other.onKey = ${short}; for (const slot of [new Shown(), other]) window.addEventListener("keydown", slot.onKey);`,
+            `class Shown { onKey${method} }`,
+        ],
+        // An object that is no instance runs the method.
+        [
+            `const other = { onKey: ${second}, listen: keys.listen }; other.listen();`,
+        ],
+        [
+            `const other = { onKey: ${second}, listen(): void {} }; keys.listen.call(other);`,
+        ],
+    ] as const) {
+        const whole = reads(
+            after.replaceAll("(e) =>", "(e: KeyboardEvent) =>"),
+            declared,
+        );
+        assert.ok(
+            whole?.includes('"code"') && whole.includes('"preventDefault"'),
+            `${after}: ${whole}`,
+        );
+    }
+    // A field of the literal each call passes, which a store may change
+    // through any name of it.
+    const passed = (written: string): string | undefined =>
+        keyboardRecord(`    const change = (slot: Slot): void => { slot.onKey = ${second}; };
+    const take = (slot: Slot): void => { ${written} window.addEventListener("keydown", slot.onKey); };
+    take({ onKey: ${short} });
+    change({ onKey: ${short} });`);
+    assert.equal(passed(""), '"key"');
+    for (const written of [
+        `slot.onKey = ${second};`,
+        `const other = slot; other.onKey = ${second};`,
+        "change(slot);",
+        `Object.assign(slot, { onKey: ${second} });`,
+        `Object.defineProperty(slot, "onKey", { value: ${second} });`,
+        `for (const each of [slot]) each.onKey = ${second};`,
+    ])
+        assert.match(
+            passed(written.replaceAll("(e) =>", "(e: KeyboardEvent) =>")) ?? "",
+            /"code".*"preventDefault"/,
+            written,
+        );
     // A page lifecycle listener on the window: the pointer family's Window
     // path.
     const unload = compileIrSource(
@@ -1400,7 +1526,7 @@ test("reads an element's layout extents, a created canvas's client box its UI re
         { fileName: "dom-layout-extents.ts" },
     );
     for (const pattern of [
-        /make_dom_rect\(box.left, box.top, box.bounding_width, box.bounding_height\)/,
+        /bbl::ir::dom_rect_of_box\(bbl::ui_get_client_rect\(\w+, \w+_panel\)\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
@@ -1967,7 +2093,7 @@ new Swatches().build();
     assert.match(
         compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
             .cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element inserted that the program may not know still queries the retained tree at run time.
     assert.match(
@@ -1977,7 +2103,7 @@ new Swatches().build();
             ),
             { fileName: "dom-query-retained.ts" },
         ).cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -2223,7 +2349,7 @@ test("reads and writes an element's dataset as its data attributes", () => {
     );
     for (const pattern of [
         /bbl::ui_set_attribute\(\w+, \w+card, "data-player-name", std::string\("ada"\)\);/,
-        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); if \(!found\.has_value\(\)\) return bbl::ir::Value\(\); return bbl::ir::Value\(\*found\);/,
+        /bbl::ir::found_text\(bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\)\)/,
     ])
         assert.match(cpp, pattern);
 });
@@ -3095,7 +3221,7 @@ test("appends to the document's body, and spread nodes in order", () => {
         { fileName: "dom-body.ts" },
     );
     for (const pattern of [
-        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /(?:const auto& parent = \w+list;|parent = \w+list)[^]*for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \}/,
         /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
     ])
         assert.match(cpp, pattern);

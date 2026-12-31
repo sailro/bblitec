@@ -26,7 +26,7 @@ import {
     type Held,
     type IntrinsicConstant,
 } from "./intrinsics.js";
-import type { IrExpression, IrLocal } from "./model.js";
+import { getterProperty, type IrExpression, type IrLocal } from "./model.js";
 import { refuse } from "./refusal.js";
 import {
     containerLiteralEntity,
@@ -43,7 +43,7 @@ import {
     nativeUiStyleProperty,
     uiGetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
-import { hasEffects, readsNoState } from "./effects.js";
+import { givesTheSameAnytime, hasEffects } from "./effects.js";
 import { walker } from "./walk.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import { constantIndex } from "./storage.js";
@@ -54,6 +54,7 @@ import {
     siteLiteral,
     containerOf,
     nativeHeld,
+    endsSilently,
     neverNullish,
     holdsNull,
     numberLiteral,
@@ -81,6 +82,16 @@ export function expression(
     target: Held | undefined,
     scope: Scope,
 ): string {
+    return this.spelledAs(expression, target, scope).cpp;
+}
+
+/** The expression held as `target` (as storage holds it by default), and whether evaluating it may throw. */
+export function spelledAs(
+    this: ProgramEmitter,
+    expression: IrExpression,
+    target: Held | undefined,
+    scope: Scope,
+): Spelled {
     // The pin's container of one entity held as an asset container: the
     // asset the native runtime holds the cloned hierarchy as
     // (`containerLiteralEntity`).
@@ -88,16 +99,39 @@ export function expression(
         target && handleOf(target) === "asset"
             ? containerLiteralEntity(expression)
             : undefined;
-    if (entity)
-        return `bbl::cloned_asset_container(${this.expression(entity, heldHandle("scene-node"), scope)})`;
+    if (entity && target)
+        return {
+            cpp: `bbl::cloned_asset_container(${this.expression(entity, heldHandle("scene-node"), scope)})`,
+            held: target,
+            throws: true,
+        };
     const spelled = this.spell(expression, scope);
-    if (!target) return spelled.cpp;
+    if (!target) return spelled;
+    const throws =
+        spelled.throws || conversionThrows(spelled.held, target)
+            ? { throws: true as const }
+            : {};
     const unread = this.unreadResult(expression.type, spelled, target);
-    if (unread) return unread;
+    if (unread) return { cpp: unread, held: target, ...throws };
     // An operation asks presence of a value whose type says nothing.
     if (absentOf(expression.type) !== "none")
         this.requireAbsence(expression, spelled.held, target);
-    return this.converted(spelled, target, expression.node);
+    return {
+        cpp: this.converted(spelled, target, expression.node),
+        held: target,
+        ...throws,
+    };
+}
+
+/** Whether taking a value held as `held` for a `kind` may find it is none. */
+function conversionThrows(held: Held, kind: Held): boolean {
+    const optional = optionalOf(kind);
+    return (
+        !heldEquals(held, kind) &&
+        kind !== "value" &&
+        kind !== "void" &&
+        !(optional !== undefined && heldEquals(held, optional.value))
+    );
 }
 
 /**
@@ -351,7 +385,6 @@ export function spellStored(
         optionalOf(kind)?.absent === natural.absent
             ? natural.absent
             : undefined;
-    const targetOptional = optionalOf(kind);
     // An element's read boxed, then taken back as it was (`conversions`).
     const source =
         natural.held === "value"
@@ -359,13 +392,8 @@ export function spellStored(
             : undefined;
     const throws =
         natural.throws === true ||
-        (kind !== "value" &&
-            kind !== "void" &&
-            !(natural.held === "value" && absent !== undefined) &&
-            !(
-                targetOptional !== undefined &&
-                heldEquals(natural.held, targetOptional.value)
-            ));
+        (conversionThrows(natural.held, kind) &&
+            !(natural.held === "value" && absent !== undefined));
     return {
         // Only reuse a borrowed read or direct unbox. A native array's
         // bounds check throws a catchable error; an invalid unbox must propagate.
@@ -430,6 +458,18 @@ export function operand(
     return this.operandOf(expression, this.spell(expression, scope, tested));
 }
 
+/** The longest text a `std::string` holds in itself, in bytes, in every standard library. */
+const INLINE_TEXT = 15;
+
+/** Whether making a constant costs no more than testing whether to: a number, a boolean, a text no `std::string` allocates. */
+function isCheapLiteral(value: unknown): boolean {
+    return (
+        typeof value === "number" ||
+        typeof value === "boolean" ||
+        (typeof value === "string" && Buffer.byteLength(value) <= INLINE_TEXT)
+    );
+}
+
 /** An expression's spelling as an operand: its effects, the local it reads, the locals it assigns (`sequenced`). */
 export function operandOf(
     this: ProgramEmitter,
@@ -446,12 +486,11 @@ export function operandOf(
             assigns.add(value.target.local);
         if (value.kind === "local") {
             if (
-                this.globals.has(value.local)
+                (this.globals.has(value.local)
                     ? !this.statics.has(value.local) &&
-                      !this.settled.has(value.local) &&
-                      !this.constants.has(value.local) &&
                       !this.isEngineLocal(value.local)
-                    : this.celled(value.local)
+                    : this.celled(value.local)) &&
+                !this.holdsValue(value.local, value.node)
             )
                 readsCheckedBinding = true;
         }
@@ -464,7 +503,8 @@ export function operandOf(
         effects,
         onlyThrows: effects && !writes,
         constant:
-            !effects && (isConstant(expression) || readsNoState(expression)),
+            !effects &&
+            (isConstant(expression) || givesTheSameAnytime(expression)),
         ...(expression.kind === "local" && !spelled.throws
             ? { local: expression.local }
             : {}),
@@ -522,7 +562,10 @@ export function sequenced(
         )
     )
         return withAwait(combine(operands.map((operand) => operand.cpp)));
-    const { names, declarations } = this.boundOperands(operands, bindOnce);
+    const { names, declarations, open } = this.boundOperands(
+        operands,
+        bindOnce,
+    );
     const { value: combined, awaitNode: combineAwait } = this.trackAwait(() =>
         combine(names),
     );
@@ -540,11 +583,12 @@ export function sequenced(
     return {
         cpp: this.immediate(
             this.spelledType(combined),
-            `${bodyDeclarations.length > 0 ? `${bodyDeclarations.join(" ")} ` : ""}${combined.held === "void" ? `${combined.cpp};` : `return ${combined.cpp};`}`,
+            { run: bodyDeclarations.join(" "), open, value: combined.cpp },
             liftFirstAwait ? restAwait : (operandAwait ?? restAwait),
             liftFirstAwait
                 ? {
-                      declaration: `[[maybe_unused]] auto ${names[0]!}`,
+                      type: "[[maybe_unused]] auto",
+                      name: names[0]!,
                       argument: operands[0]!.cpp,
                   }
                 : undefined,
@@ -591,7 +635,12 @@ export function boundOperands(
     this: ProgramEmitter,
     operands: readonly Operand[],
     bindOnce?: ReadonlySet<number>,
-): { readonly names: string[]; readonly declarations: string[] } {
+): {
+    readonly names: string[];
+    readonly declarations: string[];
+    /** `InPlace.open` of them. */
+    readonly open: boolean;
+} {
     const stable = operands.map((_, index) =>
         this.stableOperand(operands, index, bindOnce),
     );
@@ -607,7 +656,13 @@ export function boundOperands(
                   }),
               ],
     );
-    return { names, declarations };
+    const open = operands.every(
+        (operand, index) =>
+            stable[index] ||
+            this.unchanging.has(operand.cpp) ||
+            endsSilently(operand),
+    );
+    return { names, declarations, open };
 }
 
 /** The C++ type of a spelled value. */
@@ -1188,15 +1243,18 @@ export function spellNatural(
             );
         case "logical": {
             const rightConst = constantOf(expression.right);
+            const read =
+                expression.right.kind === "local" &&
+                !this.celled(expression.right.local) &&
+                !this.globals.has(expression.right.local)
+                    ? this.localHeld(expression.right.local)
+                    : undefined;
             const rightCheap =
-                (rightConst !== undefined &&
-                    (typeof rightConst.value === "number" ||
-                        typeof rightConst.value === "boolean")) ||
-                (expression.right.kind === "local" &&
-                    !this.celled(expression.right.local) &&
-                    !this.globals.has(expression.right.local) &&
-                    (this.localHeld(expression.right.local) === "number" ||
-                        this.localHeld(expression.right.local) === "boolean"));
+                rightConst !== undefined && isCheapLiteral(rightConst.value)
+                    ? "literal"
+                    : read === "number" || read === "boolean"
+                      ? "local"
+                      : undefined;
             return this.logical(
                 expression.operator,
                 this.spell(expression.left, scope, true),
@@ -1402,11 +1460,7 @@ export function spellNatural(
                 then: this.expression(expression.then, kind, scope),
                 otherwise: this.expression(expression.otherwise, kind, scope),
             }));
-            // A value of a class type is returned from an `if`: the static
-            // analyzer loses the destruction of a `?:`'s class prvalue
-            // and reports its allocation leaked
-            // (clang-analyzer-cplusplus.NewDeleteLeaks). A branch that
-            // awaits stays in the coroutine, as a `?:`.
+            // A class type's branches are values of it.
             const classType =
                 kind === "value" ||
                 kind === "string" ||
@@ -1416,7 +1470,11 @@ export function spellNatural(
                 return {
                     cpp: this.immediate(
                         this.heldType(kind),
-                        `if (${test.cpp}) return ${then}; return ${otherwise};`,
+                        {
+                            test: asOperand(test, CPP_PRECEDENCE.logicalOr),
+                            then: { value: then },
+                            otherwise: { value: otherwise },
+                        },
                         undefined,
                     ),
                     held: kind,
@@ -1574,17 +1632,21 @@ export function constant(
     }
 }
 
-/** Whether a property or element read targets a native data value that cannot run a JS getter. */
-export function isPlainRead(
+/** Whether `object` is a native data value that runs no getter where its property `name` is read, or any where it has none. */
+export function isPlainObject(
     this: ProgramEmitter,
-    read: IrExpression & { kind: "property" | "element" },
+    object: IrExpression,
+    name: string | undefined,
 ): boolean {
-    const receiver = this.unwrapNativeHeld(this.heldOf(read.object));
+    const receiver = this.unwrapNativeHeld(this.heldOf(object));
     const struct = structOf(receiver);
     if (struct !== undefined)
-        return read.kind === "property"
-            ? this.nativeAccessor(struct, read.name) === undefined
-            : (this.structClass(struct)?.accessors.size ?? 0) === 0;
+        return name === undefined
+            ? (this.structClass(struct)?.accessors.size ?? 0) === 0 &&
+                  !this.nativeStruct(struct).fields.some(
+                      (field) => getterProperty(field.name) !== undefined,
+                  )
+            : this.nativeAccessor(struct, name) === undefined;
     return (
         receiver === "string" ||
         receiver === "number" ||
@@ -1600,5 +1662,5 @@ export function expressionHasEffects(
     this: ProgramEmitter,
     expression: IrExpression,
 ): boolean {
-    return hasEffects(expression, this.accessorNames, this.plainRead);
+    return hasEffects(expression, this.unwritten, this.plainObject);
 }

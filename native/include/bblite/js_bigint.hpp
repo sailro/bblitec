@@ -137,7 +137,7 @@ public:
     [[nodiscard]] std::string to_string(double radix_number = 10) const {
         const double integer = std::isnan(radix_number) ? 0 : std::trunc(radix_number);
         if (!(integer >= 2 && integer <= 36))
-            throw NamedError("RangeError", "toString() radix must be between 2 and 36");
+            throw NamedError("RangeError", "toString() radix argument must be between 2 and 36");
         const auto radix = static_cast<std::uint32_t>(integer);
         if (is_zero())
             return "0";
@@ -185,7 +185,8 @@ public:
     /** `base ** exponent`; a RangeError for a negative exponent. */
     [[nodiscard]] static BigInt pow(const BigInt& base, const BigInt& exponent) {
         if (exponent.negative_)
-            throw NamedError("RangeError", "Exponent must be non-negative");
+            // V8's text, which names no value.
+            throw NamedError("RangeError", "undefined must be positive");
         BigInt result(1);
         if (exponent.is_zero())
             return result;

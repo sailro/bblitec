@@ -7,6 +7,7 @@
  */
 import type ts from "typescript";
 import {
+    definedProperties,
     fieldSlot,
     isReadOf,
     literalMembers,
@@ -34,20 +35,6 @@ const isConstant = (
     const read = value && unview(value);
     return read?.kind === "constant" && read.value === expected;
 };
-
-/** The arguments of a call of the library function `name`. */
-export function libraryArguments(
-    value: IrExpression | undefined,
-    name: string,
-): readonly IrExpression[] | undefined {
-    const call = value && unview(value);
-    return call?.kind === "call" &&
-        call.callee.kind === "intrinsic" &&
-        call.callee.name === name &&
-        call.arguments.every((each) => !each.spread)
-        ? call.arguments.map((each) => each.value)
-        : undefined;
-}
 
 /** The literal a statement gives its local. */
 const madeLiteral = (
@@ -101,30 +88,6 @@ function definition(
         !readsThis(closure.function)
         ? { get: closure.function, fixed: !redefinable }
         : undefined;
-}
-
-/** The object a call defines properties on, and the descriptor of each. */
-export function definedProperties(value: IrExpression):
-    | {
-          readonly object: IrExpression;
-          readonly descriptors: ReadonlyMap<string, IrExpression>;
-      }
-    | undefined {
-    const one = libraryArguments(value, "Object.defineProperty");
-    if (one) {
-        const [object, key, descriptor] = one;
-        const name = key && unview(key);
-        return object &&
-            descriptor &&
-            name?.kind === "constant" &&
-            typeof name.value === "string"
-            ? { object, descriptors: new Map([[name.value, descriptor]]) }
-            : undefined;
-    }
-    const [object, given] =
-        libraryArguments(value, "Object.defineProperties") ?? [];
-    const descriptors = given && namedFields(given);
-    return object && descriptors ? { object, descriptors } : undefined;
 }
 
 /** The library functions that tell or change how an object's properties are defined. */

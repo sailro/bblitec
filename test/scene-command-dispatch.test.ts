@@ -113,6 +113,7 @@ test("offers one command per question: the consolidated set, nothing else", () =
         "probe",
         "neutrality",
         "emission",
+        "syntax",
         "survey",
     ]);
     // Each retired command is refused, not silently mapped.

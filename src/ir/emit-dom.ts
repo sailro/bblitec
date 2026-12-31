@@ -73,7 +73,7 @@ import {
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import { MARKUP_EMPTY } from "./synthetic-intrinsics.js";
+import { IR_WEB_FILES_HEADER, MARKUP_EMPTY } from "./synthetic-intrinsics.js";
 import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
@@ -398,8 +398,6 @@ function createdFileInput(object: EngineOperand): boolean {
     );
 }
 
-export const IR_WEB_FILES_HEADER = "ir_web_files.hpp";
-
 /**
  * The tag of an element the program creates (`document.createElement`),
  * held by a local: its lower-cased tag, null where generation does not
@@ -467,7 +465,7 @@ export function uiElementRead(
         if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
         return {
-            cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; if (!found.has_value()) return bbl::ir::Value(); return bbl::ir::Value(*found); }()`,
+            cpp: `bbl::ir::found_text(${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))})`,
         };
     }
     // The element view from here on.
@@ -530,7 +528,7 @@ export function uiElementRead(
     }
     if (name === "valueAsNumber" && declaresTags(object, ["input"]))
         return {
-            cpp: `[](const std::string& s) { return s.empty() ? std::numeric_limits<double>::quiet_NaN() : bbl::js::number_from_string(s); }(${uiFormValueCpp(engine, object.cpp)})`,
+            cpp: `bbl::ir::entered_number(${uiFormValueCpp(engine, object.cpp)})`,
             primitive: "number",
         };
     if (name === "selectedIndex" && declaresTags(object, ["select"]))

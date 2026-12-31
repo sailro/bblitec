@@ -1,3 +1,4 @@
+import { recordCpp } from "../cpp-in-place.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import {
     nativeDepthCompare,
@@ -144,23 +145,36 @@ export const RENDER_TARGET_DEPTH_SAMPLING = {
         "withSampledDepthTexture requires a single-sample depth attachment.",
     colorless:
         "A colorless render-target texture requires withSampledDepthTexture.",
-    /** The options `cpp` spells, their depth attachment sampled. */
-    cpp: (cpp: string): string =>
-        `[&]() { auto options = ${cpp}; options.sampled_depth = true; return options; }()`,
+    /** The options `cpp` spells, their depth attachment sampled: where it is a single-sample one if the program chooses. */
+    cpp: (cpp: string, chosen = false): string =>
+        `bbl::${chosen ? "sampling_single_sample_depth" : "sampling_depth"}(${cpp})`,
 } as const;
 
 /** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
 export function renderTargetOptionsCpp(
     parts: RenderTargetOptionSpellings,
 ): string {
-    let cpp = `bbl::RenderTargetOptions{${parts.samples}, ${parts.hasColor ? "true" : "false"}, ${parts.hasDepth ? "true" : "false"}, false, ${parts.width}, ${parts.height}}`;
-    if (parts.depthCompare)
-        cpp = `[&]() { auto options = ${cpp}; options.depth_compare = ${parts.depthCompare}; return options; }()`;
-    if (parts.colorFormat || parts.depthFormat)
-        cpp = `[&]() { auto options = ${cpp}; ${parts.colorFormat ? `options.format = ${parts.colorFormat}; options.has_format = true;` : ""} ${parts.depthFormat ? `options.depth_format = ${parts.depthFormat};` : ""} return options; }()`;
-    if (parts.sizing)
-        cpp = `[&]() { auto options = ${cpp}; ${parts.sizing} return options; }()`;
-    if (parts.mipmapped)
-        cpp = `[&]() { auto options = ${cpp}; options.mipmapped = true; return options; }()`;
-    return cpp;
+    const cpp = recordCpp("bbl::RenderTargetOptions", [
+        ["samples", parts.samples],
+        ["has_color", String(parts.hasColor)],
+        ["has_depth", String(parts.hasDepth)],
+        ["width", parts.width],
+        ["height", parts.height],
+        ...(parts.colorFormat
+            ? ([
+                  ["format", parts.colorFormat],
+                  ["has_format", "true"],
+              ] as const)
+            : []),
+        ...(parts.depthFormat
+            ? ([["depth_format", parts.depthFormat]] as const)
+            : []),
+        ...(parts.depthCompare
+            ? ([["depth_compare", parts.depthCompare]] as const)
+            : []),
+        ...(parts.mipmapped ? ([["mipmapped", "true"]] as const) : []),
+    ]);
+    return parts.sizing
+        ? `[&]() { auto options = ${cpp}; ${parts.sizing} return options; }()`
+        : cpp;
 }

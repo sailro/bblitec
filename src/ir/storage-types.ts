@@ -3,7 +3,6 @@ import ts from "typescript";
 import { site } from "./site.js";
 import {
     arrayElementType,
-    inheritsFrom,
     callSignatures,
     isOpenType,
     presentMembers,
@@ -39,18 +38,15 @@ import {
     nativeArrayCallbackIndex,
 } from "./intrinsics.js";
 import {
-    pinnedHandleKind,
+    engineHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
+export { engineHandleKind };
 import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import {
-    DOM_PLATFORM_HANDLES,
-    SCENE_NODE_HANDLES,
-} from "../compiler/data-types/handles.js";
+import { DOM_PLATFORM_HANDLES } from "../compiler/data-types/handles.js";
 import { helperHandleRead } from "../compiler/properties.js";
 import {
-    declaredIn,
     declaredInDefaultLibrary,
     declaredInDomLibrary,
     isHostClass,
@@ -162,6 +158,8 @@ export interface NativeGroups {
     readonly dynamic: ReadonlyMap<Allocation, string>;
     /** Each tuple group's struct, one field per index (`tupleOf`). */
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+    /** The length of each array literal of no spread. */
+    readonly tupleLengths: ReadonlyMap<ArraySite, number>;
     /** Closed-set polymorphic method dispatch targets per call site. */
     readonly closedMethodCalls: ReadonlyMap<
         IrExpression,
@@ -1971,60 +1969,6 @@ export function isHostType(type: ts.Type): boolean {
                     : isHostClass(each)),
         )
     );
-}
-
-/**
- * The engine object a type is: a pinned handle type, a pinned interface
- * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
- * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
- */
-const engineHandleCache = new WeakMap<ts.Type, HandleKind | null>();
-
-export function engineHandleKind(type: ts.Type): HandleKind | undefined {
-    const cached = engineHandleCache.get(type);
-    if (cached !== undefined) return cached ?? undefined;
-    const computed = computeEngineHandleKind(type);
-    engineHandleCache.set(type, computed ?? null);
-    return computed;
-}
-
-function computeEngineHandleKind(type: ts.Type): HandleKind | undefined {
-    // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
-    // them (`SCENE_NODE_HANDLES`); a union with another member is none.
-    if (type.isUnion()) {
-        const kinds = new Set(type.types.map(engineHandleKind));
-        const [only] = kinds;
-        return kinds.size === 1
-            ? only
-            : [...kinds].every(
-                    (kind) =>
-                        kind === "scene-node" ||
-                        (kind !== undefined &&
-                            SCENE_NODE_HANDLES.includes(kind)),
-                )
-              ? "scene-node"
-              : undefined;
-    }
-    if (type.isIntersection()) {
-        const kinds = new Set(
-            type.types.flatMap((each) => engineHandleKind(each) ?? []),
-        );
-        return kinds.size === 1 ? [...kinds][0] : undefined;
-    }
-    const own = pinnedHandleKind(type);
-    if (own || !declaredIn(type.symbol, "babylon")) return own;
-    // The handle kinds of the pinned types it extends, each the nearest.
-    const kinds = new Set<HandleKind>();
-    inheritsFrom(
-        type,
-        (candidate) => {
-            const kind = pinnedHandleKind(candidate);
-            if (kind) kinds.add(kind);
-            return false;
-        },
-        { through: (candidate) => !pinnedHandleKind(candidate) },
-    );
-    return kinds.size === 1 ? [...kinds][0] : undefined;
 }
 
 /** How one present member of a type is held (`representationOf`). */

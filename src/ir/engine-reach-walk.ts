@@ -179,6 +179,8 @@ import {
     isGenerationRecord,
     iteratedList,
     knownLoopElements,
+    literalFieldValues,
+    type StoredValues,
     localInitializer,
     loopIterable,
     objectField,
@@ -2848,15 +2850,16 @@ function bindAtRunTime(
 /**
  * The engine objects a value may be at run time: what the run holds
  * (`runtimeValue`: a method's return the walk does not follow), else
- * each arm of a conditional, each value a program function running no
- * engine operation returns, each a local's initializer may be, each
- * value pushed on the array an element is read of, or a parameter's
- * (`passedValues`).
+ * each arm of a conditional, each value the program gives a literal's
+ * field a store may change (`literalFieldValues`), each value a program
+ * function running no engine operation returns, each a local's initializer
+ * may be, each value pushed on the array an element is read of, or a
+ * parameter's (`passedValues`).
  */
 function valueChoices(
     state: ReachState,
     value: IrExpression,
-    seen = new Set<IrFunction | IrLocal>(),
+    seen = new Set<IrFunction | IrLocal | IrExpression | StoredValues>(),
 ): (Reached | undefined)[] {
     const known = runtimeValue(state, value);
     if (known) return [known];
@@ -2866,6 +2869,20 @@ function valueChoices(
             ...valueChoices(state, read.then, seen),
             ...valueChoices(state, read.otherwise, seen),
         ];
+    if (read.kind === "property") {
+        // A store of the field reading it adds nothing.
+        if (seen.has(read)) return [];
+        seen.add(read);
+        const field = literalFieldValues(state.program, read.object, read.name);
+        if (field && field.stored.values.length > 0) {
+            // What the stores of a name give is one set, whoever reads it.
+            const stored = seen.has(field.stored) ? [] : field.stored.values;
+            seen.add(field.stored);
+            return [field.made, ...stored].flatMap((each) =>
+                each ? valueChoices(state, each, seen) : [undefined],
+            );
+        }
+    }
     if (
         read.kind === "local" &&
         !read.local.reassigned &&
@@ -3842,7 +3859,47 @@ function runtimeValue(
         return reached;
     } finally {
         activeRuntimeValues.delete(read);
+        if (activeRuntimeValues.size === 0) storedFieldValues.clear();
     }
+}
+
+/**
+ * What the stores of each field's name give it, during one read of a value
+ * (`runtimeValue`): fields stored from one another are each read once, not
+ * once per path between them, and one read again while its stores are being
+ * read is unknown.
+ */
+const storedFieldValues = new Map<StoredValues, Reached | undefined>();
+
+/** The one value the literal making a field and the stores that may change it all give (`joinedArgument`). */
+function literalFieldValue(
+    state: ReachState,
+    object: IrExpression,
+    name: string,
+): Reached | undefined {
+    const field = literalFieldValues(state.program, object, name);
+    if (!field || field.stored.mixed) return undefined;
+    const made = runtimeValue(state, field.made);
+    if (!made || field.stored.values.length === 0) return made;
+    const { stored } = field;
+    if (!storedFieldValues.has(stored)) {
+        storedFieldValues.set(stored, undefined);
+        storedFieldValues.set(stored, joinedStores(state, stored));
+    }
+    return joinedArgument([made, storedFieldValues.get(stored)]);
+}
+
+/** What the stores all give, read no further than two that differ. */
+function joinedStores(
+    state: ReachState,
+    { values: [first, ...others] }: StoredValues,
+): Reached | undefined {
+    let joined = runtimeValue(state, first);
+    for (const each of others) {
+        if (!joined) return undefined;
+        joined = joinedArgument([joined, runtimeValue(state, each)]);
+    }
+    return joined;
 }
 
 function runtimeValueInner(
@@ -3875,20 +3932,8 @@ function runtimeValueInner(
             read,
         );
         if (field) return field;
-        // A field of an object literal the object holds, or a program
-        // function returns last (`const { sun } = createWorldLights()`),
-        // as its return holds it.
-        const returned = heldValue(read.object);
-        const called = programCallee(returned);
-        const last =
-            called && !called.async && !called.generator
-                ? returnedLast(called)
-                : undefined;
-        const value = objectField(last ? last.returned : returned, read.name);
-        if (value) {
-            const r = runtimeValue(state, value);
-            if (r) return r;
-        }
+        const held = literalFieldValue(state, read.object, read.name);
+        if (held) return held;
         const fetched = fetchedUrlOf(state, read);
         return fetched !== undefined
             ? { kind: "fetched-url", url: fetched }

@@ -697,6 +697,21 @@ for (const { name, body } of [
         await registerSceneWithShadowSupport(enabledChoice);
         await registerSceneWithShadowSupport(disabledChoice);`,
     },
+    {
+        name: "returned-and-captured",
+        body: `const pick = (first: boolean): SceneContext => (first ? enabled : disabled);
+        const again = async (scene: SceneContext): Promise<void> => {
+            const register = async (): Promise<void> => {
+                await registerSceneWithShadowSupport(scene);
+            };
+            await register();
+        };
+        const gate = new Float32Array([1]);
+        await registerSceneWithShadowSupport(pick(gate[0]! > 0));
+        await registerSceneWithShadowSupport(pick(gate[0]! < 0));
+        await again(enabled);
+        await again(disabled);`,
+    },
 ])
     test(
         `${name} scene aliases create presentation once and respect disabled scenes`,

@@ -25,6 +25,7 @@ import {
     skippedUnitOf,
     type RecordedRefusal,
 } from "./refusal.js";
+import { UnforeseenValues, type Unforeseen } from "./unforeseen-values.js";
 import { UnsetReads } from "./unset-reads.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
@@ -105,6 +106,8 @@ import {
     stringLiteralValues,
     absentOf,
     admitsUndefined,
+    nullability,
+    untyped,
 } from "../compiler/type-facts.js";
 import {
     absentLiteral,
@@ -401,6 +404,7 @@ class Frontend {
     private current!: FunctionState;
     /** The reads of variables that may find them unset. */
     private unsetReads!: UnsetReads;
+    private readonly unforeseen: UnforeseenValues;
     /** The browser-only helper calls lowered to nothing. */
     private browserHelpers!: BrowserHelperErasure;
 
@@ -410,7 +414,11 @@ class Frontend {
         private readonly hostUi: NativeHostUi | undefined,
         /** The program is a dedicated worker's module. */
         private readonly worker: boolean,
-    ) {}
+    ) {
+        this.unforeseen = new UnforeseenValues(program, checker, (read) =>
+            this.observesUnset(read),
+        );
+    }
 
     public lower(
         entry: ts.SourceFile,
@@ -1385,7 +1393,9 @@ class Frontend {
             this.fail(name, "a declaration the checker binds no symbol to");
         const known = this.locals.get(key);
         if (known) return known;
-        const type = this.checker.getTypeAtLocation(name);
+        const own = this.checker.getTypeAtLocation(name);
+        const inferred = this.unforeseen.inferred(key);
+        const type = inferred ? this.withUnforeseen(own, inferred) : own;
         return this.newLocal(
             name.text,
             declaration,
@@ -1409,7 +1419,14 @@ class Frontend {
     private startsUnset(declaration: ts.Declaration): boolean {
         const kind = variableKind(declaration);
         const variable = ts.findAncestor(declaration, ts.isVariableDeclaration);
-        if (!kind || !variable) return false;
+        // Something else gives an ambient one its value.
+        if (
+            !kind ||
+            !variable ||
+            !loweredSourceFile(declaration.getSourceFile()) ||
+            ts.findAncestor(variable, hasDeclareModifier)
+        )
+            return false;
         if (kind === "var") return !this.declaredAtSite.has(variable);
         const statement = variable.parent.parent;
         return (
@@ -3364,9 +3381,96 @@ class Frontend {
     private at(
         node: ts.Node,
         body: DistributiveOmit<IrExpression, "node" | "type">,
-        type: ts.Type = this.checker.getTypeAtLocation(node),
+        type: ts.Type = this.typeOf(node),
     ): IrExpression {
         return { node, type, ...body };
+    }
+
+    /**
+     * The type of the value `node` gives: the checker's, with what that does
+     * not foresee where what takes the value asks for no type without it.
+     */
+    private typeOf(node: ts.Node): ts.Type {
+        const type = this.checker.getTypeAtLocation(node);
+        if (!ts.isExpression(node)) return type;
+        const unforeseen = this.unforeseen.of(node);
+        return unforeseen && this.takes(node, unforeseen)
+            ? this.withUnforeseen(type, unforeseen)
+            : type;
+    }
+
+    private withUnforeseen(type: ts.Type, unforeseen: Unforeseen): ts.Type {
+        return (
+            unforeseen.declared ??
+            this.checker.getNullableType(
+                type,
+                (unforeseen.null ? ts.TypeFlags.Null : 0) |
+                    (unforeseen.undefined ? ts.TypeFlags.Undefined : 0),
+            )
+        );
+    }
+
+    /**
+     * Whether what takes the value of `node` reads `unforeseen` as it is. One
+     * that reads a member of the value, or only passes it on to a place of a
+     * type without it, has the checker's type: such a value stops the program
+     * there.
+     */
+    private takes(node: ts.Expression, unforeseen: Unforeseen): boolean {
+        const { parent } = node;
+        if (
+            ts.isParenthesizedExpression(parent) ||
+            ts.isNonNullExpression(parent) ||
+            ts.isSatisfiesExpression(parent) ||
+            (ts.isConditionalExpression(parent) && node !== parent.condition)
+        )
+            return this.takes(parent, unforeseen);
+        if (ts.isBinaryExpression(parent)) {
+            const { kind } = parent.operatorToken;
+            if (
+                kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+                (node === parent.right &&
+                    (kind === ts.SyntaxKind.CommaToken ||
+                        kind === ts.SyntaxKind.BarBarToken ||
+                        kind === ts.SyntaxKind.QuestionQuestionToken))
+            )
+                return this.takes(parent, unforeseen);
+        }
+        // A member every kind of the value has is read of the one it is.
+        if (
+            unforeseen.declared &&
+            ts.isPropertyAccessExpression(parent) &&
+            parent.expression === node
+        )
+            return (
+                this.checker.getPropertyOfType(
+                    this.checker.getNonNullableType(unforeseen.declared),
+                    parent.name.text,
+                ) !== undefined
+            );
+        const given = this.checker.getContextualType(node);
+        if (given) {
+            if (unforeseen.declared)
+                return this.checker.isTypeAssignableTo(
+                    unforeseen.declared,
+                    given,
+                );
+            const absent = nullability(given);
+            return (
+                untyped(given) ||
+                ((absent.null || !unforeseen.null) &&
+                    (absent.undefined || !unforeseen.undefined))
+            );
+        }
+        return !(
+            ((isMemberAccess(parent) || ts.isCallExpression(parent)) &&
+                parent.expression === node &&
+                !parent.questionDotToken) ||
+            ts.isReturnStatement(parent) ||
+            ts.isYieldExpression(parent) ||
+            ts.isArrowFunction(parent) ||
+            ts.isPropertyDeclaration(parent)
+        );
     }
 
     /**
@@ -3416,11 +3520,8 @@ class Frontend {
             return this.expression(node.expression);
         if (isTypeOnlyWrapper(node)) {
             const value = this.expression(node.expression);
-            // `v!` of a variable read unset hides nothing.
-            const read = skipParentheses(node.expression);
-            return ts.isNonNullExpression(node) &&
-                ts.isIdentifier(read) &&
-                this.observesUnset(read)
+            // `v!` hides nothing of what the value may be all the same.
+            return ts.isNonNullExpression(node) && this.unforeseen.of(node)
                 ? value
                 : this.at(node, { kind: "view", value });
         }
@@ -3713,16 +3814,8 @@ class Frontend {
             this.defaultExport(node, declaredSymbol(this.checker, node)) ??
             (declaration && this.locals.get(declaration));
         if (local) {
-            // A read in the source has the checker's type there, narrowing
-            // included, but for one that may find the variable unset.
             this.capture(local);
-            return this.at(
-                node,
-                { kind: "local", local },
-                this.observesUnset(node)
-                    ? this.unsetType(this.checker.getTypeAtLocation(node))
-                    : undefined,
-            );
+            return this.at(node, { kind: "local", local });
         }
         // A pinned engine export read as a value (a function passed on, a constant table).
         const engine = symbol && pinnedApiName(symbol);
@@ -3771,13 +3864,7 @@ class Frontend {
         );
     }
 
-    /**
-     * Whether a read of a variable may find it unset where the program can
-     * tell, the variable's type leaving that out and no test narrowing it.
-     * One that reads a member of the value, or only passes it on to a place
-     * whose type has no `undefined`, has the declared type: an absent value
-     * stops the program there.
-     */
+    /** Whether a read of a variable may find it unset, its type leaving that out and no test narrowing it. */
     private observesUnset(node: ts.Identifier): boolean {
         const symbol = valueSymbolOf(this.checker, node);
         const declaration = symbol?.valueDeclaration;
@@ -3788,32 +3875,9 @@ class Frontend {
         )
             return false;
         const type = this.checker.getTypeOfSymbol(symbol);
-        if (
-            admitsUndefined(type) ||
-            this.checker.getTypeAtLocation(node) !== type
-        )
-            return false;
-        let read: ts.Expression = node;
-        while (
-            ts.isParenthesizedExpression(read.parent) ||
-            ts.isNonNullExpression(read.parent) ||
-            (ts.isConditionalExpression(read.parent) &&
-                read !== read.parent.condition)
-        )
-            read = read.parent;
-        const given = this.checker.getContextualType(read);
-        if (given) return admitsUndefined(given);
-        const { parent } = read;
-        return !(
-            (isMemberAccess(parent) && parent.expression === read) ||
-            (ts.isCallExpression(parent) && parent.expression === read) ||
-            ts.isReturnStatement(parent) ||
-            ts.isYieldExpression(parent) ||
-            ts.isArrowFunction(parent) ||
-            ts.isPropertyAssignment(parent) ||
-            ts.isShorthandPropertyAssignment(parent) ||
-            ts.isPropertyDeclaration(parent) ||
-            ts.isArrayLiteralExpression(parent)
+        return (
+            !admitsUndefined(type) &&
+            this.checker.getTypeAtLocation(node) === type
         );
     }
 

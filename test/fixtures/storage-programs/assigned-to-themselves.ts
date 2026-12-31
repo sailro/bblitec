@@ -34,3 +34,16 @@ try { touch(); } catch (e) { console.log((e as Error).name); } let early = 1; to
 function captured(p: number): number { const f = (): void => { p = p; p++; }; f(); var p = p; return p; }
 console.log(captured(1));
 let swap = [1, 2]; [swap[0], swap[1]] = [swap[1]!, swap[0]!]; swap = swap; console.log(swap.join());
+interface Row { u: number }
+function found(p: number, rows: Row[]): string {
+    const heights = new Map<number, number>([[1, 2]]);
+    let q = p; q = heights.get(p) ?? q;
+    let row: Row | undefined = rows[0]; row = rows.find((each) => each.u === p) ?? row;
+    let kept = p; const read = (): number => { kept = heights.get(kept) ?? kept; return kept; };
+    return `${q} ${row?.u} ${read()} ${read()}`;
+}
+console.log(found(1, []), found(2, [{ u: 1 }, { u: 2 }]), found(3, [{ u: 1 }]));
+class Last { static u = 4; static keep(rows: Row[]): number { Last.u = rows.find((each) => each.u > 4)?.u ?? Last.u; return Last.u; } }
+console.log(Last.keep([]), Last.keep([{ u: 5 }]), Last.keep([{ u: 1 }]));
+const search = (): void => { hidden = new Map<number, number>().get(1) ?? hidden; };
+try { search(); } catch (e) { console.log((e as Error).name); } let hidden = 1; search(); console.log(hidden);

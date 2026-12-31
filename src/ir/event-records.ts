@@ -156,6 +156,36 @@ export function eventParameterUse(
     return { ...use, async: fn.async, touchMembers: index.touchMembers };
 }
 
+/**
+ * What the one of `functions` the run calls with an event may do with it
+ * (`eventParameterUse`): all that each does; undefined where one does
+ * anything else, or takes more than the event.
+ */
+export function eventUseOfAny(
+    functions: readonly IrFunction[],
+    program: EventProgram,
+): EventParameterUse | undefined {
+    const uses: EventParameterUse[] = [];
+    for (const fn of functions) {
+        if (fn.parameters.length === 0) continue;
+        const use = eventParameterUse(fn, program);
+        if (!use) return undefined;
+        uses.push(use);
+    }
+    const [first, ...others] = uses;
+    if (!first || others.length === 0) return first;
+    const all = (key: "members" | "methods"): string[] => [
+        ...new Set(uses.flatMap((use) => use[key])),
+    ];
+    return {
+        members: all("members"),
+        methods: all("methods"),
+        // An async function's own methods alone may run after the dispatch.
+        async: uses.some((use) => use.async && use.methods.length > 0),
+        touchMembers: first.touchMembers,
+    };
+}
+
 /** Whether every read of `fn`'s first parameter asks its truth alone: a test, or an operand of `!`, `&&` or `||` of one. */
 export function onlyTestsParameter(
     fn: IrFunction,

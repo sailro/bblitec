@@ -4,6 +4,7 @@
  * the handle-member / method / call / `in`-test dispatch keys both sides
  * inspect, owned in one place with compile-time exhaustiveness.
  */
+import { inPlaceDeclaration } from "../cpp-in-place.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type { standardDiffuseTexture } from "../compiler/assignments.js";
 import type {
@@ -537,6 +538,9 @@ export function evaluatedOnceCpp(
             ? `${attribute}const ${type}& ${name} = ${cpp};`
             : `${attribute}auto& ${name} = ${cpp};`;
     const qualifier = options.isConst ? "const " : "";
+    const declared = inPlaceDeclaration(cpp);
+    if (declared)
+        return `${declared.run ? `${declared.run} ` : ""}${attribute}${qualifier}${type === "auto" ? declared.type : type} ${name} = ${declared.value};`;
     return options.copyVariable
         ? `${attribute}${qualifier}${type} ${name} = bbl::ir::read_now(${cpp});`
         : `${attribute}${qualifier}${type} ${name} = ${cpp};`;

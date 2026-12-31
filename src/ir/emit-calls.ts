@@ -48,6 +48,13 @@ import {
     presentEngineHandleKind,
 } from "./storage.js";
 import { constantOf } from "./constant-folding.js";
+import { mayReadAbsent } from "./effects.js";
+import {
+    inPlaceCpp,
+    namesStorage,
+    renamed,
+    type InPlace,
+} from "../cpp-in-place.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     held,
@@ -277,7 +284,10 @@ export function call(
                             held: result,
                             ...form,
                         }),
-                        `const auto ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
+                        {
+                            run: `const auto ${values} = ${array(operands.map((operand) => operand.cpp))};`,
+                            value: invoke,
+                        },
                         receiverAwait ??
                             operands.find((operand) => operand.awaitNode)
                                 ?.awaitNode,
@@ -405,7 +415,14 @@ export function call(
             const statement = this.engineMethodCall(expression, scope);
             if (statement !== undefined)
                 return {
-                    cpp: `[&]() -> bbl::ir::Value { ${statement} return bbl::ir::Value(); }()`,
+                    cpp: inPlaceCpp({
+                        type: "bbl::ir::Value",
+                        body: {
+                            run: statement,
+                            value: UNDEFINED_VALUE_CPP,
+                            nothing: true,
+                        },
+                    }),
                     held: "value",
                 };
             // A method of the library class every value of the
@@ -588,18 +605,25 @@ export function methodCall(
             if (
                 closure !== undefined ||
                 functionRefOf(unwrappedField) !== undefined
-            )
+            ) {
+                const writes = receiver.effects && !receiver.onlyThrows;
+                const effects =
+                    receiver.effects ||
+                    field.throws === true ||
+                    mayReadAbsent(receiverExpression, true);
                 return this.valueCall(
                     {
                         ...field,
                         node,
-                        effects: true,
-                        constant: false,
+                        effects,
+                        onlyThrows: effects && !writes,
+                        constant: !effects && this.unchanging.has(field.cpp),
                     },
                     args,
                     scope,
                     node,
                 );
+            }
             const closed =
                 field.held === "value" &&
                 this.targetedMethodCall(receiver, name, args, scope, site);
@@ -1669,22 +1693,24 @@ export function callReadFirst(
     return {
         cpp: this.immediate(
             "bbl::ir::Value",
-            [
-                this.evaluatedOnce("bbl::ir::Value", object, receiver, {
-                    isConst: true,
-                }),
-                ...prelude,
-                `const ${resolvedMethod ? "bbl::ir::ResolvedMethod" : "bbl::ir::Value"} ${method} = ${read(object)};`,
-                ...operands.map((operand, index) =>
-                    this.evaluatedOnce(
-                        "bbl::ir::Value",
-                        values[index]!,
-                        operand.cpp,
-                        { isConst: true },
+            {
+                run: [
+                    this.evaluatedOnce("bbl::ir::Value", object, receiver, {
+                        isConst: true,
+                    }),
+                    ...prelude,
+                    `const ${resolvedMethod ? "bbl::ir::ResolvedMethod" : "bbl::ir::Value"} ${method} = ${read(object)};`,
+                    ...operands.map((operand, index) =>
+                        this.evaluatedOnce(
+                            "bbl::ir::Value",
+                            values[index]!,
+                            operand.cpp,
+                            { isConst: true },
+                        ),
                     ),
-                ),
-                `return ${resolvedMethod ? "bbl::ir::call_resolved_method" : "bbl::ir::call"}(${method}, ${object}, ${array(values)});`,
-            ].join(" "),
+                ].join(" "),
+                value: `${resolvedMethod ? "bbl::ir::call_resolved_method" : "bbl::ir::call"}(${method}, ${object}, ${array(values)})`,
+            },
             preludeAwait ??
                 operands.find((operand) => operand.awaitNode)?.awaitNode,
         ),
@@ -1788,7 +1814,9 @@ export function valueCall(
         const bindCallee =
             captures.length > 1 &&
             callee.local === undefined &&
-            !callee.constant;
+            !callee.constant &&
+            ((callee.effects && !callee.onlyThrows) ||
+                !namesStorage(callee.cpp));
         const calleeBindOnce = bindCallee
             ? new Set([0, ...(shifted ?? [])])
             : shifted;
@@ -1965,10 +1993,23 @@ export function privateMethodCall(
 }
 
 /**
- * An optional chain (`a?.b.c`, `o?.m()`, `f?.()`): one lambda evaluating
- * the chain's links in order into temporaries; where an optional link
- * finds what it tests null or undefined, the chain is undefined and the
- * links after it, their keys and arguments, do not run.
+ * A step of an optional chain: a statement, which declares `held.name` to
+ * hold what `held.cpp` gives where that may be read again, or the test under
+ * which the chain stops, undefined.
+ */
+type ChainStep =
+    | {
+          readonly run: string;
+          readonly held?: { readonly name: string; readonly cpp: string };
+      }
+    | { readonly stops: string };
+
+/**
+ * An optional chain (`a?.b.c`, `o?.m()`, `f?.()`): its links evaluated in
+ * order into temporaries; where an optional link finds what it tests null
+ * or undefined, the chain is undefined and the links after it, their keys
+ * and arguments, do not run. A link that names storage nothing writes
+ * before the chain ends is read there again, with no temporary.
  */
 export function optionalChain(
     this: ProgramEmitter,
@@ -1977,14 +2018,54 @@ export function optionalChain(
     scope: Scope,
     node: ts.Node,
 ): Spelled {
-    const statements: string[] = [];
+    const steps: ChainStep[] = [];
     const { value: result, awaitNode } = this.trackAwait(() =>
-        this.chainLink(value, kind, scope, statements),
+        this.chainLink(value, kind, scope, steps),
     );
+    const writes = this.expressionHasEffects(value);
+    const rereads: ((cpp: string) => string)[] = [];
+    const reread = (cpp: string): string =>
+        rereads.reduce((read, each) => each(read), cpp);
+    const ordered: ChainStep[] = [];
+    for (const step of steps) {
+        if ("stops" in step) {
+            ordered.push({ stops: reread(step.stops) });
+            continue;
+        }
+        const cpp = step.held && reread(step.held.cpp);
+        if (
+            step.held &&
+            cpp !== undefined &&
+            (writes
+                ? /^\w+$/.test(cpp) && this.unchanging.has(cpp)
+                : namesStorage(cpp))
+        ) {
+            const { name } = step.held;
+            rereads.push((read) => renamed(read, name, cpp));
+        } else ordered.push({ run: reread(step.run) });
+    }
+    // Each test's rest is the branch it leaves.
+    const undefinedValue =
+        kind === "void" ? "static_cast<void>(0)" : this.undefinedAs(kind, node);
+    let run: string[] = [];
+    let body: InPlace = {
+        value: reread(this.convertSpelled(result, kind, node)),
+        ...(result.cpp === UNDEFINED_VALUE_CPP ? { nothing: true } : {}),
+    };
+    for (const step of ordered.reverse())
+        if ("run" in step) run.unshift(step.run);
+        else {
+            body = {
+                test: step.stops,
+                then: { value: undefinedValue, nothing: true },
+                otherwise: { ...body, run: run.join(" ") },
+            };
+            run = [];
+        }
     return {
         cpp: this.immediate(
             this.heldType(kind),
-            `${statements.join(" ")} return ${this.convertSpelled(result, kind, node)};`,
+            { ...body, run: run.join(" ") },
             awaitNode,
         ),
         held: kind,
@@ -2001,7 +2082,7 @@ export function chainLink(
     link: IrExpression,
     kind: Held,
     scope: Scope,
-    statements: string[],
+    statements: ChainStep[],
     mayBeNullish = false,
 ): Spelled {
     const node = link.node;
@@ -2019,10 +2100,13 @@ export function chainLink(
                 typedOf(unwrapped) !== undefined);
         statements.push(
             mutableNativeOptional
-                ? `[[maybe_unused]] auto ${name} = ${value.cpp};`
-                : this.evaluatedOnce("auto", name, value.cpp, {
-                      maybeUnused: true,
-                  }),
+                ? { run: `[[maybe_unused]] auto ${name} = ${value.cpp};` }
+                : {
+                      run: this.evaluatedOnce("auto", name, value.cpp, {
+                          maybeUnused: true,
+                      }),
+                      held: { name, cpp: value.cpp },
+                  },
         );
         return {
             ...rebound(value, name),
@@ -2033,9 +2117,7 @@ export function chainLink(
     };
     const stopsAt = (value: Spelled): void => {
         if (alwaysPresent(value)) return;
-        statements.push(
-            `if (${this.nullish(value, "nullish").cpp}) ${this.returnUndefined(kind, node)}`,
-        );
+        statements.push({ stops: this.nullish(value, "nullish").cpp });
     };
     // A value `?.` stops at where absent: the present one past the test.
     const presentPast = (held: Operand): Operand => {
@@ -2115,16 +2197,15 @@ export function chainLink(
             if (path) return as(path);
             const retagged =
                 link.optional &&
-                this.optionalRetagLink(
-                    link.object,
-                    link.name,
-                    scope,
-                    node,
-                    statements,
-                );
+                this.optionalRetagLink(link.object, link.name, scope, node);
             if (retagged) {
+                const { owner } = retagged;
                 statements.push(
-                    `if (!(${retagged.found})) ${this.returnUndefined(kind, node)}`,
+                    {
+                        run: `const auto ${owner.name} = ${owner.cpp};`,
+                        held: owner,
+                    },
+                    { stops: `!(${retagged.found})` },
                 );
                 return as({ cpp: retagged.cpp, held: retagged.held });
             }
@@ -2283,7 +2364,9 @@ export function chainLink(
                             callee.receiver,
                             callee.optional,
                         );
-                        statements.push(`static_cast<void>(${receiver.cpp});`);
+                        statements.push({
+                            run: `static_cast<void>(${receiver.cpp});`,
+                        });
                         return as({
                             cpp: UNDEFINED_VALUE_CPP,
                             held: "value",
@@ -2307,8 +2390,8 @@ export function chainLink(
                             expression: callee.receiver,
                             handle: engineObject,
                         };
-                        statements.push(
-                            this.engine(node, scope).method(
+                        statements.push({
+                            run: this.engine(node, scope).method(
                                 operand,
                                 callee.name,
                                 link.arguments.map((argument) => {
@@ -2324,7 +2407,7 @@ export function chainLink(
                                 }),
                                 node,
                             ),
-                        );
+                        });
                         return as({
                             cpp: UNDEFINED_VALUE_CPP,
                             held: "value",
@@ -2356,13 +2439,23 @@ export function chainLink(
                         );
                     }
                     if (this.storage.uncalled(link)) {
-                        statements.push(`static_cast<void>(${receiver.cpp});`);
+                        statements.push({
+                            run: `static_cast<void>(${receiver.cpp});`,
+                        });
                         return as({
                             cpp: UNDEFINED_VALUE_CPP,
                             held: "value",
                         });
                     }
-                    if (!link.optional)
+                    // A native class's method is always there.
+                    const struct = structOf(
+                        this.unwrapNativeHeld(receiver.held),
+                    );
+                    if (
+                        !link.optional ||
+                        (struct !== undefined &&
+                            this.structClass(struct)?.methods.has(callee.name))
+                    )
                         return as(
                             this.methodCall(
                                 receiver,

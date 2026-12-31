@@ -31,13 +31,7 @@ import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import { isImportMetaUrlSyntax } from "../typescript-module-specifiers.js";
 import { moduleRelativeAssetHelper } from "../compiler/module-relative-assets.js";
-import {
-    accessorNames,
-    definesAccessors,
-    hasEffects,
-    hasOwnEffect,
-    type AccessorReads,
-} from "./effects.js";
+import { hasEffects, hasOwnEffect, type AccessorReads } from "./effects.js";
 import {
     runsUnwritten,
     unwrittenCalls,
@@ -125,6 +119,7 @@ import {
     closedPropertyNames,
     admitsUndefined,
     holdsOnly,
+    mayBeFunction,
     presentMembers,
     unionMembers,
 } from "../compiler/type-facts.js";
@@ -167,6 +162,7 @@ import {
     soleClassMethod,
     unview,
 } from "./model.js";
+import { libraryArguments, libraryStores, literalMembers } from "./literals.js";
 export {
     engineCallName,
     localInitializer,
@@ -962,6 +958,8 @@ const programFields = new WeakMap<
         /** The names a read of which may change the value. */
         readonly changing: ReadonlySet<string>;
         readonly stores: readonly LiteralStore[];
+        /** What the stores give each field an object literal makes, by its name. */
+        readonly storedValues: (name: string) => StoredValues;
     }
 >();
 /**
@@ -1027,12 +1025,58 @@ export function stepsNoIterator(statement: IrStatement): boolean {
 interface LiteralStore {
     readonly object: IrExpression;
     readonly name: string | undefined;
+    /** What it stores, where one expression says it. */
+    readonly value: IrExpression | undefined;
+}
+
+/** What the program's stores give a field of one name, whatever object holds it. */
+export interface StoredValues {
+    /** Each store's value, undefined for one that says no single value. */
+    readonly values: readonly (IrExpression | undefined)[];
+    /** Whether a store gives a constant, or no single value: no engine object is what they all give. */
+    readonly mixed: boolean;
+}
+
+const NOTHING_STORED: StoredValues = { values: [], mixed: false };
+
+/** The values the stores give each name, one reading of the stores for them all: those of the name, then those of a name only the run time knows. */
+function storedValuesByName(
+    stores: readonly LiteralStore[],
+): (name: string) => StoredValues {
+    const named = new Map<string | undefined, (IrExpression | undefined)[]>();
+    for (const { object, name, value } of stores) {
+        if (engineObjectStore(object)) continue;
+        const values = named.get(name);
+        if (values) values.push(value);
+        else named.set(name, [value]);
+    }
+    const byName = new Map<string, StoredValues>();
+    return (name) => {
+        let stored = byName.get(name);
+        if (!stored) {
+            const values = [name, undefined].flatMap(
+                (each) => named.get(each) ?? [],
+            );
+            stored = {
+                values,
+                mixed: values.some(
+                    (value) => !value || unview(value).kind === "constant",
+                ),
+            };
+            byName.set(name, stored);
+        }
+        return stored;
+    };
+}
+
+function analyzedFields(program: IrProgram) {
+    const fields = programFields.get(program);
+    if (!fields) throw new Error("Missing program field analysis.");
+    return fields;
 }
 
 export function literalStores(program: IrProgram): readonly LiteralStore[] {
-    const fields = programFields.get(program);
-    if (!fields) throw new Error("Missing program field analysis.");
-    return fields.stores;
+    return analyzedFields(program).stores;
 }
 
 /** Whether nothing writes a property named `name` (`programFields`). */
@@ -1098,12 +1142,9 @@ export function constructorField(
                         undefined
                 )
                     elsewhere.add(expression.target.name);
-                if (
-                    expression.kind === "call" &&
-                    expression.callee.kind === "intrinsic" &&
-                    expression.callee.name === "Object.assign"
-                )
-                    assignsAny = true;
+                for (const { name } of libraryStores(expression)?.stores ?? [])
+                    if (name === undefined) assignsAny = true;
+                    else elsewhere.add(name);
             });
         fields = new Map(
             [...own].map(([cls, names]) => [
@@ -1939,7 +1980,6 @@ function recordParameterArguments(
         // function, of which a copy's is another node (`specializeGenerics`).
         const declaration = ts.getOriginalNode(fn.declaration);
         if (!isEffectFunction(declaration)) continue;
-        let writtenThrough: ReadonlySet<IrLocal> | undefined;
         fn.parameters.forEach((parameter, index) => {
             const source = declaration.parameters[index];
             if (!source || parameter.rest || parameter.local.reassigned) return;
@@ -1983,18 +2023,13 @@ function recordParameterArguments(
                 index,
                 list,
             });
-            // Object literals each call passes a parameter its function
-            // never writes through (`passedRecordArguments`).
             if (!parameter.local.captured) {
                 const records = list.map((call) => argumentAt(call, index));
-                if (records.every((record) => record && objectFields(record))) {
-                    writtenThrough ??= writtenThroughLocals(fn);
-                    if (!writtenThrough.has(parameter.local))
-                        passedRecords.set(
-                            parameter.local,
-                            records as IrExpression[],
-                        );
-                }
+                if (records.every((record) => record && objectFields(record)))
+                    passedRecords.set(
+                        parameter.local,
+                        records as IrExpression[],
+                    );
             }
         });
     }
@@ -2003,29 +2038,10 @@ function recordParameterArguments(
 
 /**
  * The object literals every call site passes a parameter nothing
- * reassigns, no closure captures and its function writes no property
- * through: what reading one of its fields reads (`parameterFieldFunction`).
+ * reassigns and no closure captures: what reading one of its fields no
+ * store changes reads (`parameterFieldFunction`).
  */
 const passedRecords = new WeakMap<IrLocal, readonly IrExpression[]>();
-
-/** The locals `fn` stores to or deletes a property or element through (one walk per function). */
-function writtenThroughLocals(fn: IrFunction): ReadonlySet<IrLocal> {
-    const written = new Set<IrLocal>();
-    walkFunction(fn, (expression) => {
-        const target =
-            expression.kind === "assign" ||
-            expression.kind === "update" ||
-            expression.kind === "delete"
-                ? expression.target
-                : undefined;
-        const object =
-            target?.kind === "property" || target?.kind === "element"
-                ? unview(target.object)
-                : undefined;
-        if (object?.kind === "local") written.add(object.local);
-    });
-    return written;
-}
 
 /**
  * The arguments every call passes a parameter its function only hands to
@@ -2471,8 +2487,6 @@ function recordLocalInitializers(
     knownArgumentCache = new WeakMap();
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
-    storedMembers = new Map();
-    accessorReads = accessorNames(program);
     unwritten = unwrittenCalls(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
@@ -2504,8 +2518,12 @@ function recordLocalInitializers(
     // The locals each function assigns, and those one not declaring them does.
     const assigned = new Set<IrLocal>();
     const assignedElsewhere = new Set<IrLocal>();
-    const storeThrough = (value: IrExpression, name?: string): void => {
-        stores.push({ object: value, name });
+    const storeThrough = (
+        value: IrExpression,
+        name?: string,
+        given?: IrExpression,
+    ): void => {
+        stores.push({ object: value, name, value: given });
         let object = unview(value);
         for (;;) {
             const found = iterationElementTaker(object, "find");
@@ -2515,12 +2533,6 @@ function recordLocalInitializers(
             else break;
         }
         if (object.kind === "local") stored.add(object.local);
-    };
-    const storeMember = (object: IrExpression, name: string): void => {
-        const owner = fieldOwner(object.type);
-        let members = storedMembers.get(owner);
-        if (!members) storedMembers.set(owner, (members = new Set()));
-        members.add(name);
     };
     const takenBy = (value: IrExpression, taker: IrLocal): void => {
         const read = unview(value);
@@ -2532,8 +2544,9 @@ function recordLocalInitializers(
     const fieldReads = new Map<string, number>();
     const unchangingFieldReads = new Map<string, number>();
     const writtenFields = new Set<string>();
-    // `Object.assign` of a source other than an object literal may write
-    // any name: no field is unchanged then.
+    // `Object.assign` of a source other than an object literal, or a
+    // property defined under a name only the run time knows, may write any
+    // name: no field is unchanged then.
     let assignsAny = false;
     const assignedSources: IrLocal[] = [];
     const count = <K>(counts: Map<K, number>, key: K) =>
@@ -2560,8 +2573,6 @@ function recordLocalInitializers(
                     assigned.add(local);
                     if (local.function !== fn) assignedElsewhere.add(local);
                 }
-                if (writeTarget?.kind === "property")
-                    storeMember(writeTarget.object, writeTarget.name);
                 if (
                     writeTarget?.kind === "property" ||
                     writeTarget?.kind === "element"
@@ -2570,6 +2581,10 @@ function recordLocalInitializers(
                         writeTarget.object,
                         writeTarget.kind === "property"
                             ? writeTarget.name
+                            : undefined,
+                        expression.kind === "assign" &&
+                            expression.operator === undefined
+                            ? expression.value
                             : undefined,
                     );
                 if (
@@ -2622,26 +2637,19 @@ function recordLocalInitializers(
                     !engineObjectStore(expression.target.object)
                 )
                     writtenFields.add(expression.target.name);
-                else if (
-                    expression.kind === "call" &&
-                    expression.callee.kind === "intrinsic" &&
-                    expression.callee.name === "Object.assign"
-                ) {
-                    const target = expression.arguments[0];
-                    for (const source of expression.arguments.slice(1)) {
-                        const object = unview(source.value);
-                        if (!source.spread && object.kind === "local")
-                            assignedSources.push(object.local);
-                        if (source.spread || object.kind !== "object") {
-                            assignsAny = true;
-                            if (target) storeThrough(target.value);
-                        } else
-                            for (const field of object.layout.fields) {
-                                writtenFields.add(field.name);
-                                if (target)
-                                    storeThrough(target.value, field.name);
-                            }
-                    }
+                const byLibrary = libraryStores(expression);
+                for (const { name, value } of byLibrary?.stores ?? []) {
+                    if (name === undefined) assignsAny = true;
+                    else writtenFields.add(name);
+                    storeThrough(byLibrary!.object, name, value);
+                }
+                for (const source of libraryArguments(
+                    expression,
+                    "Object.assign",
+                )?.slice(1) ?? []) {
+                    const object = unview(source);
+                    if (object.kind === "local")
+                        assignedSources.push(object.local);
                 }
                 // A spread reads each own property of the object it copies,
                 // as a property read does, leaving it as it is.
@@ -2702,7 +2710,6 @@ function recordLocalInitializers(
                             ) {
                                 for (const name of parameter.writesFields) {
                                     storeThrough(argument.value, name);
-                                    storeMember(argument.value, name);
                                     writtenFields.add(name);
                                 }
                                 continue;
@@ -2906,6 +2913,7 @@ function recordLocalInitializers(
     }
     programFields.set(program, {
         stores,
+        storedValues: storedValuesByName(stores),
         written: assignsAny ? undefined : writtenFields,
         changing: new Set(
             [...fieldReads].flatMap(([name, total]) =>
@@ -3564,19 +3572,10 @@ export function pinnedWgslTemplate(
     return tag === PINNED_WGSL_TAG;
 }
 
-/**
- * The names of the properties the program stores, deletes or updates on
- * values of each owner type (`fieldOwner`), found once per pass
- * (`recordLocalInitializers`).
- */
-let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
-
-/** The names a read of may run an accessor of the program (`accessorNames`), found with `storedMembers`. */
-let accessorReads: AccessorReads = false;
-
-/** The code of the program no call names, found with `storedMembers`. */
+/** The code of the program no call names, found once per pass (`recordLocalInitializers`). */
 let unwritten: UnwrittenCalls = {
-    accessors: false,
+    accessors: new Set(),
+    getters: false,
     conversions: false,
     iterators: false,
 };
@@ -3587,15 +3586,16 @@ let unwritten: UnwrittenCalls = {
  * with (`generateWorld({ width: 96 }).width`), read
  * through the locals and parameters holding the call: the field's value
  * with the helper's parameters at what the call passes (their defaults
- * where it passes none), where the program stores that member on no value
- * of the record's type; `UNKNOWN_AT_GENERATION` otherwise. A call no
- * local holds (`held`) runs only where the member is read: it must change
- * nothing, as the value stands in its place.
+ * where it passes none), where no store of the program changes that member
+ * of what the locals holding the record hold, whatever type it is written
+ * through (`LiteralAliases.changes`); `UNKNOWN_AT_GENERATION` otherwise. A
+ * call no local holds (`holder`) runs only where the member is read: it must
+ * change nothing, as the value stands in its place.
  */
 function returnedRecordMember(
     object: IrExpression,
     name: string,
-    held = false,
+    holder?: IrLocal,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const read = unview(object);
     if (read.kind === "local") {
@@ -3606,7 +3606,7 @@ function returnedRecordMember(
         if (!source) return UNKNOWN_AT_GENERATION;
         readingLocals.add(read.local);
         try {
-            return returnedRecordMember(source, name, true);
+            return returnedRecordMember(source, name, read.local);
         } finally {
             readingLocals.delete(read.local);
         }
@@ -3615,32 +3615,27 @@ function returnedRecordMember(
         read.kind === "call" && read.callee.kind === "function"
             ? read.callee.function
             : undefined;
-    if (
-        read.kind !== "call" ||
-        !fn ||
-        fn.async ||
-        fn.generator ||
-        storedMembers.get(fieldOwner(read.type))?.has(name)
-    )
+    if (read.kind !== "call" || !fn || fn.async || fn.generator)
         return UNKNOWN_AT_GENERATION;
     const last = returnedLast(fn);
     if (
-        !held &&
-        (read.arguments.some((each) => hasEffects(each.value, accessorReads)) ||
+        !holder &&
+        (read.arguments.some((each) => hasEffects(each.value, unwritten)) ||
             last?.before.some(
                 (each) =>
                     each.kind !== "declare" ||
                     (each.initializer &&
-                        hasEffects(each.initializer, accessorReads)),
+                        hasEffects(each.initializer, unwritten)),
             ))
     )
         return UNKNOWN_AT_GENERATION;
     // The literal returned, or the one a local it returns was declared with.
     const returned = last && unview(last.returned);
-    const record =
+    const own =
         returned?.kind === "local" && !returned.local.reassigned
-            ? localInitializer(returned.local)
-            : returned;
+            ? returned.local
+            : undefined;
+    const record = own ? localInitializer(own) : returned;
     const field = record && objectField(record, name);
     if (!field) return UNKNOWN_AT_GENERATION;
     // Each parameter at its argument, or its default where the call
@@ -3669,9 +3664,51 @@ function returnedRecordMember(
         else literals.set(parameter.local, source);
     }
     const value = withPathValues(bound, () => generationValue(field), literals);
-    return value === null || typeof value !== "object"
+    return value !== UNKNOWN_AT_GENERATION &&
+        (value === null || typeof value !== "object") &&
+        !changesField([holder, own], name)
         ? value
         : UNKNOWN_AT_GENERATION;
+}
+
+/** Whether a store may change the field `name` of the objects `locals` hold themselves. */
+const changesField = (
+    locals: readonly (IrLocal | undefined)[],
+    name: string,
+): boolean =>
+    locals.some((local) => local && literalWrites().changes(local, 0, [name]));
+
+/**
+ * What a read of a field of an object literal may give, the literal being
+ * the one the object holds or a program function returns last
+ * (`const { sun } = createWorldLights()`): what the literal gives it, and
+ * where a store may change it, what the stores of the name give. Undefined
+ * where no literal makes the field.
+ */
+export function literalFieldValues(
+    program: IrProgram,
+    object: IrExpression,
+    name: string,
+): { readonly made: IrExpression; readonly stored: StoredValues } | undefined {
+    const read = unview(object);
+    const held = heldValue(read);
+    const called = programCallee(held);
+    const last =
+        called && !called.async && !called.generator
+            ? returnedLast(called)?.returned
+            : undefined;
+    const made = objectField(last ?? held, name);
+    if (!made) return undefined;
+    const locals = [read, last && unview(last)].map((each) =>
+        each?.kind === "local" ? each.local : undefined,
+    );
+    return {
+        made,
+        stored:
+            unwrittenField(program, name) || !changesField(locals, name)
+                ? NOTHING_STORED
+                : analyzedFields(program).storedValues(name),
+    };
 }
 
 /** A record's own property generation knows; a decoded document's member (`documentMember`). */
@@ -3824,7 +3861,7 @@ function bodyValue(
             if (!initializer) return false;
             const value = known(initializer);
             if (value === UNKNOWN_AT_GENERATION)
-                return !hasEffects(initializer, accessorReads);
+                return !hasEffects(initializer, unwritten);
             bound.set(local, value);
             return true;
         },
@@ -4020,7 +4057,7 @@ function queryReads(expression: IrExpression): IrExpression[] {
 }
 
 /** Whether a call's receiver and arguments run no code (`hasEffects`). */
-function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
+function operandsRunNoCode(call: IrExpression, reads: AccessorReads): boolean {
     if (call.kind !== "call") return false;
     const receiver =
         call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
@@ -4041,7 +4078,7 @@ function foldModuleRelativeAssets(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): boolean {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     let changed = false;
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
@@ -4517,7 +4554,7 @@ function foldCompressedJson(
     if (folded.length === 0) return false;
     dropUnreachedFunctions(program, folded);
     const readAfter = localReads(program);
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     const dropped = new Map<IrLocal, IrExpression | undefined>();
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
@@ -4865,7 +4902,7 @@ function unrollDocumentLoops(
         });
     if (!unrolled) return false;
     const readAfter = localReads(program);
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) =>
             statement.kind === "declare" &&
@@ -5397,7 +5434,7 @@ function unrollLiteralMap(program: IrProgram): boolean {
  */
 function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
     let nextId = freshLocalId(program);
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const inlined: { call: IrExpression; from: IrFunction }[] = [];
     for (let pass = 0, grew = true; grew && pass < MAX_INLINE_PASSES; pass++) {
         grew = false;
@@ -5925,7 +5962,7 @@ function hoistCalls(
     fn: IrFunction,
     hoists: (call: IrExpression) => boolean,
     nextId: () => number,
-    reads: boolean,
+    reads: AccessorReads,
 ): boolean {
     let any = false;
     rewriteBlocks(fn.body, (statement) => {
@@ -6641,7 +6678,7 @@ function foldPackagedFetches(
     program: IrProgram,
     compileOptions?: ResolvedCompileOptions,
 ): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const isReadablePackaged = (url: string): boolean => {
         if (!compileOptions) return false;
         const logical = packagedModuleUrl(url);
@@ -7831,7 +7868,7 @@ function settleLoader(
     program: IrProgram,
     loader: NonNullable<IrProgram["loader"]>,
 ): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const dropped: (IrExpression | IrBlock)[] = [];
     pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
     dropUnreachedFunctions(program, dropped);
@@ -7873,7 +7910,7 @@ function settleLoader(
  * nothing reads any more: building one runs no code.
  */
 function foldQueries(program: IrProgram): void {
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "declare" || !statement.initializer)
@@ -7920,9 +7957,7 @@ export function settledTest(
     reads: AccessorReads,
     known?: KnownTruthiness,
 ): boolean | undefined {
-    if (
-        hasEffects(test, reads, (prop) => pathMember(prop.object) !== undefined)
-    )
+    if (hasEffects(test, reads, (object) => pathMember(object) !== undefined))
         return undefined;
     return settledTruthiness(test, new Set(), known);
 }
@@ -8030,7 +8065,7 @@ function settledTruthiness(
  */
 export function settledNullish(
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
 ): boolean | undefined {
     if (hasEffects(value, reads)) return undefined;
     const known = generationValue(value);
@@ -8149,7 +8184,7 @@ function inert(value: IrExpression): boolean {
  * of the page's canvas holds (`pageCanvasRead`).
  */
 function pruneSettledBranches(program: IrProgram): void {
-    const reads = definesAccessors(program);
+    const reads = unwrittenCalls(program);
     const settled = (test: IrExpression): boolean | undefined =>
         settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
     // The branches not taken, whose functions go once nothing else reaches them.
@@ -10753,7 +10788,7 @@ function eraseBrowserHost(
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
     const gone = new Set<IrLocal>();
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (let erasing = true; erasing;) {
         erasing = false;
         const reads = localReads(program);
@@ -12215,7 +12250,7 @@ function eraseUnreadHandleExpandos(
             }
         });
     if (keyedHandleRead) return;
-    const accessors = definesAccessors(program);
+    const accessors = unwrittenCalls(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "expression") return undefined;
@@ -12389,7 +12424,7 @@ export function programCallee(call: IrExpression): IrFunction | undefined {
  * The program function a callback argument is: a function literal, or a
  * local declared once with one (a named function, `const tick = () => {}`)
  * or a path holds at one (`returnedValue`'s callback parameter); among
- * `program`'s functions, a field's (`fieldClosure`).
+ * `program`'s functions, a field's (`fieldClosures`).
  */
 export function callbackFunction(
     expression: IrExpression,
@@ -12405,8 +12440,10 @@ export function callbackFunction(
             ? passedFieldFunction(value.object, value.name)
             : undefined;
     if (passed) return passed;
-    if (value.kind === "property" && program)
-        return fieldClosure(program, value.name, fieldOwner(value.object.type));
+    if (value.kind === "property" && program) {
+        const functions = fieldClosures(program, value.name);
+        return functions?.length === 1 ? functions[0] : undefined;
+    }
     // A call of a synchronous program helper (a local's closure too) that
     // ends returning a closure, no other statement returning: the function
     // each call's closure runs (`onBeforeRender(scene, installSync(camera))`).
@@ -12457,8 +12494,8 @@ export function callbackFunction(
  * (`callbackFunction`), or, for a local taking each element of a
  * read-only array literal a loop iterates (`literalElements`), directly
  * or as one lane of each (a destructured `[id, handler]`), each
- * element's; for a parameter, those its call sites pass; undefined where
- * one is not known.
+ * element's; for a parameter, those its call sites pass; for a field, those
+ * the program stores (`fieldClosures`); undefined where one is not known.
  */
 export function callbackFunctions(
     expression: IrExpression,
@@ -12474,6 +12511,8 @@ export function callbackFunctions(
             : undefined;
     const closure = assigned && callbackFunction(assigned, program);
     if (closure) return [closure];
+    if (value.kind === "property" && program)
+        return fieldClosures(program, value.name);
     if (value.kind !== "local" || value.local.reassigned) return undefined;
     // A parameter: the functions its call sites pass.
     const passed = getParameterArguments(value.local);
@@ -12527,7 +12566,8 @@ export function callbackFunctions(
 /**
  * The function `object.name` is where `object` is a parameter nothing
  * reassigns and every call site passes it an object literal whose `name`
- * field is a closure of that one function; undefined otherwise.
+ * field, which no store changes, is a closure of that one function;
+ * undefined otherwise.
  */
 function passedFieldFunction(
     object: IrExpression,
@@ -12550,7 +12590,11 @@ function parameterFieldFunction(
         return closure?.kind === "closure" ? closure.function : undefined;
     });
     const [first, ...rest] = held;
-    return first && rest.every((each) => each === first) ? first : undefined;
+    return first &&
+        rest.every((each) => each === first) &&
+        !changesField([parameter], name)
+        ? first
+        : undefined;
 }
 
 /**
@@ -12639,84 +12683,155 @@ export function passedFieldCalledFunctions(
     return called;
 }
 
-/** The class a field's object is: its type's, through a class's polymorphic `this`. */
-function fieldOwner(type: ts.Type): ts.Symbol | undefined {
-    const constraint = type.isTypeParameter()
-        ? type.getConstraint()
-        : undefined;
-    return (constraint ?? type).getSymbol();
+/** The functions a program gives the fields of its objects: its stores, and its classes' members. */
+interface FieldFunctions {
+    /** By the field's name, what each gives it: a closure's function or a method, undefined for another value. */
+    readonly named: ReadonlyMap<string, ReadonlySet<IrFunction | undefined>>;
+    /** The names stored other than by the object literal making the field. */
+    readonly assigned: ReadonlySet<string>;
+    /** Whether a store may give a function to a field only the run time knows. */
+    readonly unnamed: boolean;
+}
+
+const fieldFunctionsCache = new WeakMap<IrProgram, FieldFunctions>();
+
+function fieldFunctions(program: IrProgram): FieldFunctions {
+    const cached = fieldFunctionsCache.get(program);
+    if (cached) return cached;
+    const named = new Map<string, Set<IrFunction | undefined>>();
+    const assigned = new Set<string>();
+    let unnamed = false;
+    const give = (name: string, fn: IrFunction | undefined): void => {
+        const functions = named.get(name);
+        if (functions) functions.add(fn);
+        else named.set(name, new Set([fn]));
+    };
+    /** Whether the store gives the field `name`, undefined where only the run time knows it, a value other than none. */
+    const store = (
+        name: string | undefined,
+        value: IrExpression | undefined,
+    ): boolean => {
+        const held = value && unview(value);
+        // A declaration's `undefined`, or a clearing `null`, holds no function.
+        if (
+            held?.kind === "constant" &&
+            (held.value === undefined || held.value === null)
+        )
+            return false;
+        if (name === undefined) {
+            unnamed ||= !value || mayBeFunction(value.type);
+            return false;
+        }
+        give(name, held?.kind === "closure" ? held.function : undefined);
+        return true;
+    };
+    const assign = (
+        name: string | undefined,
+        value: IrExpression | undefined,
+    ): void => {
+        if (store(name, value)) assigned.add(name!);
+    };
+    // What a class or its instances hold under a name, whatever type reads
+    // it: a method's function, and what an accessor's run gives.
+    const statics = new Map<IrLocal, string>();
+    for (const cls of program.classes) {
+        for (const [name, method] of cls.methods) give(name, method);
+        for (const name of cls.accessors.keys()) give(name, undefined);
+        for (const [name, local] of cls.statics) statics.set(local, name);
+        unnamed ||= cls.keyedMethods.some(
+            ({ key }) => !holdsOnly(key.type, ["symbol"]),
+        );
+    }
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" ||
+                    expression.kind === "update"
+                ) {
+                    const { target } = expression;
+                    const value =
+                        expression.kind === "assign" &&
+                        expression.operator === undefined
+                            ? expression.value
+                            : undefined;
+                    const held =
+                        target.kind === "static" || target.kind === "local"
+                            ? statics.get(target.local)
+                            : undefined;
+                    if (held !== undefined) assign(held, value);
+                    else if (target.kind === "property")
+                        assign(target.name, value);
+                    // An element at an index is no field.
+                    else if (
+                        target.kind === "element" &&
+                        !holdsOnly(target.index.type, ["number"])
+                    ) {
+                        const key = generationValue(target.index);
+                        assign(
+                            typeof key === "string" ? key : undefined,
+                            value,
+                        );
+                    }
+                    return;
+                }
+                if (expression.kind !== "view") {
+                    const literal = literalMembers(expression);
+                    for (const member of literal?.members ?? [])
+                        if (
+                            member.kind === "field" ||
+                            member.kind === "accessor"
+                        )
+                            store(
+                                literal!.layout.fields[member.field]!.name,
+                                member.kind === "field"
+                                    ? member.value
+                                    : undefined,
+                            );
+                        else if (member.kind === "keyed")
+                            store(undefined, member.value);
+                }
+                for (const { name, value } of libraryStores(expression)
+                    ?.stores ?? [])
+                    assign(name, value);
+            },
+            (statement) => {
+                const held =
+                    statement.kind === "declare"
+                        ? statics.get(statement.local)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    held !== undefined &&
+                    statement.initializer
+                )
+                    store(held, statement.initializer);
+            },
+        );
+    const functions = { named, assigned, unnamed };
+    fieldFunctionsCache.set(program, functions);
+    return functions;
 }
 
 /**
- * The function a field holds where every store of a field of that name on
- * an object of the owner's type (`this` in its class), anywhere in the
- * program, is a plain store of a closure of that one function
- * (`this.onKey = (e) => {...}`); undefined otherwise, or with no owner.
+ * The functions a field may hold: those the stores of a field of its name, on
+ * whatever object, and the classes' members of that name give it, where each
+ * gives one it says (`this.onKey = (e) => {...}`); undefined otherwise. The types of the
+ * objects tell no two apart: a cast, a copy or a borrowed method gives an
+ * object to code naming another type.
  */
-const fieldClosureIndexCache = new WeakMap<
-    IrProgram,
-    Map<ts.Symbol, Map<string, Set<IrFunction | undefined>>>
->();
-
-function fieldClosureIndex(
-    program: IrProgram,
-): Map<ts.Symbol, Map<string, Set<IrFunction | undefined>>> {
-    const cached = fieldClosureIndexCache.get(program);
-    if (cached) return cached;
-    const index = new Map<
-        ts.Symbol,
-        Map<string, Set<IrFunction | undefined>>
-    >();
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                (expression.kind === "assign" ||
-                    expression.kind === "update") &&
-                expression.target.kind === "property"
-            ) {
-                const owner = fieldOwner(expression.target.object.type);
-                if (!owner) return;
-                const value =
-                    expression.kind === "assign" &&
-                    expression.operator === undefined
-                        ? unview(expression.value)
-                        : undefined;
-                // A declaration's `undefined`, or a clearing `null`, holds
-                // no function.
-                if (
-                    value?.kind === "constant" &&
-                    (value.value === undefined || value.value === null)
-                )
-                    return;
-                let byName = index.get(owner);
-                if (!byName) {
-                    byName = new Map();
-                    index.set(owner, byName);
-                }
-                let stored = byName.get(expression.target.name);
-                if (!stored) {
-                    stored = new Set();
-                    byName.set(expression.target.name, stored);
-                }
-                stored.add(
-                    value?.kind === "closure" ? value.function : undefined,
-                );
-            }
-        });
-    fieldClosureIndexCache.set(program, index);
-    return index;
-}
-
-function fieldClosure(
+function fieldClosures(
     program: IrProgram,
     name: string,
-    owner: ts.Symbol | undefined,
-): IrFunction | undefined {
-    if (!owner) return undefined;
-    const stored = fieldClosureIndex(program).get(owner)?.get(name);
-    if (!stored) return undefined;
-    const [held, ...others] = stored;
-    return others.length === 0 ? held : undefined;
+): readonly IrFunction[] | undefined {
+    const { named, assigned, unnamed } = fieldFunctions(program);
+    // What an object literal alone makes, its place knows (`passedFieldFunction`).
+    if (unnamed || !assigned.has(name)) return undefined;
+    const functions = [...named.get(name)!];
+    return functions.every((each) => each !== undefined)
+        ? functions
+        : undefined;
 }
 
 /**

@@ -1554,6 +1554,18 @@ struct RenderTargetOptions {
     bool mipmapped = false;
 };
 
+/** `options`, their depth attachment one the target's texture samples. */
+[[nodiscard]] inline RenderTargetOptions sampling_depth(RenderTargetOptions options) {
+    options.sampled_depth = true;
+    return options;
+}
+
+/** `sampling_depth` of the options where they have a single-sample depth attachment. */
+[[nodiscard]] inline RenderTargetOptions sampling_single_sample_depth(RenderTargetOptions options) {
+    options.sampled_depth = options.has_depth && options.samples == 1u;
+    return options;
+}
+
 enum class TextureFilter {
     nearest,
     linear,
@@ -1639,14 +1651,14 @@ struct TransmissionGrab {
 };
 
 struct RenderTaskOptions {
-    std::string name;
+    std::string name{};
     RenderTargetHandle target{};
     /**
      * `clrColor`, absent when the task named none: the pass then clears to
      * its scene's live `clearColor`, read at execution
      * (`att.clearValue = cfg.clrColor ?? sc.clearColor`, render-task-base.ts).
      */
-    std::optional<ClearColor> clear_color;
+    std::optional<ClearColor> clear_color{};
     bool clear = false;
     CameraHandle camera{};
     bool has_camera = false;
@@ -3144,12 +3156,12 @@ struct FileTextureLoad;
  */
 struct ParallaxOcclusionProps {
     TextureData height_texture{};
-    std::optional<double> height_scale;
-    std::optional<double> height_center;
-    std::optional<std::string> height_channel;
-    std::optional<double> min_steps;
-    std::optional<double> max_steps;
-    std::optional<double> refinement_steps;
+    std::optional<double> height_scale{};
+    std::optional<double> height_center{};
+    std::optional<std::string> height_channel{};
+    std::optional<double> min_steps{};
+    std::optional<double> max_steps{};
+    std::optional<double> refinement_steps{};
 };
 
 /**
@@ -3394,7 +3406,7 @@ struct FogVolumeOptions {
     std::optional<StoredTexture> density_mask_texture{};
     Vec3 density_mask_tiling{1.0f, 1.0f, 1.0f};
     Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
-    std::string density_source_name;
+    std::string density_source_name{};
     std::uint32_t density_uniform_float_count = 0;
     FogSourceCallbacks density_callbacks{};
 };

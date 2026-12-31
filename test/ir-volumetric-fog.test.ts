@@ -285,7 +285,7 @@ test("a fog reads the options the run gives, its distance from the camera by def
     assert.match(cpp, /bbl::set_fog_volume_options_bounds\(o, [^;]*boxes/);
     assert.match(
         cpp,
-        /o\.max_distance = bbl::default_volumetric_fog_distance\(/,
+        /\.max_distance = bbl::default_volumetric_fog_distance\(/,
     );
     // Options that copy a value read its fields too.
     const copied = (options: string): string =>
@@ -300,7 +300,7 @@ test("a fog reads the options the run gives, its distance from the camera by def
     ])
         assert.match(
             copied(options),
-            /o\.density = [^;]*density[^;]*; o\.height = [^;]*height[^;]*;.* o\.max_density = 2\.0;/,
+            /\.density = \w+_thin->\w+_density, \.height = \w+_thin->\w+_height, [^\n]*\.max_density = 2\.0,/,
         );
 });
 
@@ -329,7 +329,7 @@ test("a fog calls the program's sources and reads its scales each frame", (t) =>
     );
     // The injection evaluates the source's own expression.
     assert.match(JSON.stringify(manifest), /gustAt\(worldPosition,id\)/);
-    assert.match(cpp, /o\.density_callbacks = bbl::ir::fog_source_callbacks\(/);
+    assert.match(cpp, /\.density_callbacks = bbl::ir::fog_source_callbacks\(/);
     assert.equal(cpp.match(/bbl::ir::fog_source_callbacks\(/g)?.length, 2);
     assert.match(cpp, /bbl::ir::fog_radiance_scale\(/);
     buildIrNative(t, "ir-volumetric-fog/callbacks", cpp, manifest.features);

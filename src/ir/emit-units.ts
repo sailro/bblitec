@@ -14,7 +14,7 @@ import {
     type SourceUnit,
 } from "../compiler/source-units.js";
 import { keyIndex } from "../compiler/syntax.js";
-import { stringLiteral, stringViewLiteral } from "../cpp-literals.js";
+import { indent, stringLiteral, stringViewLiteral } from "../cpp-literals.js";
 import { cppWithoutPayloads } from "../compiler/cpp-identifiers.js";
 import {
     IR_ERROR_CLASSES,
@@ -64,7 +64,6 @@ import {
     containerOf,
     nativeHeld,
     type Spelled,
-    indent,
     type CacheSite,
     siteCachesName,
 } from "./emit-spelled.js";
@@ -1669,13 +1668,36 @@ export function nativeMemberPieces(this: ProgramEmitter): {
                     ),
                 );
         }
-        if (struct.length !== undefined)
-            reads.push(
-                at(
-                    "length",
-                    `return bbl::ir::Value(${struct.length.toFixed(1)});`,
-                ),
-            );
+        /**
+         * Whether a tuple has the element at `index`: every literal does, or
+         * one at it or after it is set, a literal's last one being so.
+         */
+        const hasElement = (index: number): string => {
+            const { fields, length = 0 } = struct;
+            if (!fields[index]!.unset) return "true";
+            const set = fields
+                .slice(index, length)
+                .map((field, offset) =>
+                    this.fieldPresent(
+                        `object->${nativeFieldName(field.name, index + offset)}`,
+                        this.storedHeld(field.representation),
+                        field,
+                    ),
+                );
+            return set.length === 0 ? "false" : `(${set.join(" || ")})`;
+        };
+        if (struct.length !== undefined) {
+            const count = struct.fields
+                .slice(0, struct.length)
+                .reduce(
+                    (shorter, field, index) =>
+                        field.unset
+                            ? `(${hasElement(index)} ? ${(index + 1).toFixed(1)} : ${shorter})`
+                            : (index + 1).toFixed(1),
+                    "0.0",
+                );
+            reads.push(at("length", `return bbl::ir::Value(${count});`));
+        }
         const cls = this.structClass(id);
         for (const key of [
             ...(accessors?.keys() ?? []),
@@ -1721,7 +1743,10 @@ export function nativeMemberPieces(this: ProgramEmitter): {
                 continue;
             }
             const cpp = `object->${nativeFieldName(field.name, index)}`;
-            const isSet = this.fieldPresent(cpp, kind, field);
+            const isSet =
+                struct.length === undefined
+                    ? this.fieldPresent(cpp, kind, field)
+                    : hasElement(index);
             own(field.name, isSet);
             tests.push(at(field.name, `return ${isSet};`));
             if (field.name === PROXIED_FIELD) hiddenTests.push(tests.at(-1)!);
