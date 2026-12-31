@@ -4,6 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { compileIrSource } from "../src/ir/compile.js";
+import { buildGlb } from "./glb-fixture.js";
 import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerMeshMaterialSetter } from "../src/lowering/mesh-material-setter.js";
@@ -386,9 +387,11 @@ function runProgram(
     fixture: string,
     program: string,
     options: NativeFixtureOptions = {},
+    asset?: Buffer,
 ): string {
     const { cpp, manifest } = compileIrSource(program, {
         fileName: `${fixture}.ts`,
+        ...(asset ? { readAssetBytes: () => asset } : {}),
     });
     return runNativeFixture(tools!, fixture, {
         ...options,
@@ -742,18 +745,21 @@ test(
     },
 );
 
-/** Runs a program that makes containers over the pin's lowered container operations. */
-function runContainers(program: string): string {
+/** Runs a program that makes containers over the pin's lowered container operations; `asset`, the file its loads name. */
+function runContainers(program: string, asset?: Buffer): string {
     const context = new LoweringContext();
     const core = new SceneLowerer(context).lowerCore().source;
     const removal = lowerSceneNodeRemoval(context);
     const detachment = lowerAssetSceneDetachment(context);
-    return runProgram("program-container-check", program, {
-        flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"],
-        files: {
-            "bblite/upstream/camera_math.hpp": "#pragma once\n",
-            "bblite/upstream/renderer_plan.hpp": MESH_PROFILES,
-            "scene_container.hpp": `namespace bbl {
+    return runProgram(
+        "program-container-check",
+        program,
+        {
+            flags: ["/DBBLITE_SCENE_NODE_TRANSFORMS=1"],
+            files: {
+                "bblite/upstream/camera_math.hpp": "#pragma once\n",
+                "bblite/upstream/renderer_plan.hpp": MESH_PROFILES,
+                "scene_container.hpp": `namespace bbl {
 ${[
     "void require_scene_engine(",
     "AssetRecord& asset_record(",
@@ -776,8 +782,10 @@ ${cppFunction(removal, "void remove_from_scene(Scene& scene, const SceneNodeHand
 ${["void detach_container(", "void remove_from_scene(Scene& scene, AssetHandle asset)"].map((signature) => cppFunction(detachment, signature)).join("\n")}
 }
 `,
+            },
         },
-    });
+        asset,
+    );
 }
 
 const PROGRAM_CONTAINER = `
@@ -933,6 +941,46 @@ const LOADED_CONTAINERS = `
     void main();
 `;
 
+/** A placement of `racer`: the loaded container the first time, then one the program makes of its root's clone. */
+const CLONED_ROOTS = `
+    import { addToScene, cloneTransformNode, createEngine, createSceneContext, getContainerMeshes, loadGltf,
+        removeFromScene, startEngine,
+        type AssetContainer, type Mesh, type SceneContext, type SceneNode, type TransformNode } from "@babylonjs/lite";
+    interface Placement { readonly container: AssetContainer; readonly root: TransformNode; placed: boolean }
+    function check(what: string, held: boolean): void {
+        if (!held) throw new Error(what);
+    }
+    function place(scene: SceneContext, asset: Placement, meshes: Mesh[]): SceneNode {
+        const container = asset.placed ? { entities: [cloneTransformNode(asset.root)] } : asset.container;
+        asset.placed = true;
+        const root = container.entities[0] as TransformNode;
+        addToScene(scene, container);
+        meshes.push(...getContainerMeshes(container));
+        return root;
+    }
+    async function main() {
+        const engine = await createEngine({} as HTMLCanvasElement);
+        const scene = createSceneContext(engine);
+        const container = await loadGltf(engine, "https://playground.babylonjs.com/scenes/BoomBox.glb");
+        const asset: Placement = { container, root: container.entities[0] as TransformNode, placed: false };
+        const meshes: Mesh[] = [];
+        const roots: SceneNode[] = [];
+        for (let index = 0; index < 3; index++) roots.push(place(scene, asset, meshes));
+        for (const mesh of meshes) mesh.receiveShadows = true;
+        check("a mesh of each placement: " + meshes.length, meshes.length === 3 && new Set(meshes).size === 3);
+        check("each in the scene", meshes.every((mesh) => scene.meshes.includes(mesh) && mesh.receiveShadows === true));
+        const held = { entities: [cloneTransformNode(asset.root)] };
+        const apart = held.entities[0];
+        held.entities[0] = roots[1] as TransformNode;
+        check("one root whatever holds it", held.entities[0] === roots[1] && apart !== roots[1] && roots[0] === asset.root);
+        check("the meshes of the root it is given", getContainerMeshes(held)[0] === meshes[1]);
+        removeFromScene(scene, { entities: [roots[2]!] });
+        check("a clone removed as the node it is", scene.meshes.length === 2 && !scene.meshes.includes(meshes[2]!));
+        await startEngine(engine);
+    }
+    void main();
+`;
+
 /** Adds and removes meshes under the loop that reads the scene's list, then says what it saw and what is left. */
 const MESH_WALK = `
         for (const mesh of scene.meshes) {
@@ -1072,6 +1120,22 @@ test(
         assert.deepEqual(order, [0, 1, 3, 4, 5, 1, 2, 3, 4, 7]);
         const run = runContainers(sceneState(order));
         assert.match(run, /clear 0\.25 0\.5 0\.75 1/);
+    },
+);
+
+test(
+    "a container the program makes of a loaded root's clone has the clone's meshes",
+    { skip: !tools },
+    () => {
+        runContainers(
+            CLONED_ROOTS,
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name: "placed" }],
+            }),
+        );
     },
 );
 
