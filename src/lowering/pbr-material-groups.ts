@@ -20,6 +20,7 @@ import {
     conditionalExpression,
     sameSource,
     selectionArms,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { meshTangentFeatureCall } from "./mesh-attribute-features.js";
@@ -255,11 +256,8 @@ export function lowerPbrMaterialGroups(
                 return undefined;
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const variable = node.declarationList.declarations[0]!;
+                const variable = soleDeclaration(node);
+                if (variable) {
                     if (
                         ts.isIdentifier(variable.name) &&
                         variable.initializer &&
@@ -333,11 +331,8 @@ export function lowerPbrMaterialGroups(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const variable = node.declarationList.declarations[0]!;
+            const variable = soleDeclaration(node);
+            if (variable) {
                 if (
                     ts.isIdentifier(variable.name) &&
                     variable.initializer &&
@@ -1425,11 +1420,8 @@ function lowerPbrGroupUpdates(context: LoweringContext): string {
                     : "";
             },
             statement(statement, _lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -1619,9 +1611,8 @@ function lowerPbrGroupReconciliation(context: LoweringContext): string {
                 },
                 statement(node, _numeric, depth) {
                     if (ts.isVariableStatement(node)) {
-                        const variable = node.declarationList.declarations[0];
+                        const variable = soleDeclaration(node);
                         if (
-                            node.declarationList.declarations.length !== 1 ||
                             !variable ||
                             !ts.isIdentifier(variable.name) ||
                             !variable.initializer

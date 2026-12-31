@@ -304,8 +304,7 @@ interface Scope {
 
 /** One walk of a function's body for the uses of one parameter's objects. */
 class EffectWalker {
-    /** What each local binding may hold of the parameter's objects. */
-    /** State of one analysis walk, discarded with the walker. */
+    /** What each local binding may hold of the parameter's objects; one walk's state. */
     private readonly aliases = new Map<ts.Symbol, readonly Projection[]>();
     /** The binding names an alias declares, which are not references; one walk's state. */
     private readonly aliasNames = new Set<ts.Node>();
@@ -1369,14 +1368,6 @@ export function parameterIsReadOnly(
     });
 }
 
-/**
- * The argument a call passes a parameter, when the parameter's reads in
- * the function's body read that argument as written: the call calls the
- * function, no spread precedes the argument, the parameter is read-only
- * (with `held` `"object"`, never rebound: it may be written through),
- * and the argument names nothing the function declares and no invocation
- * context (`this`, `super`, `new.target`, `arguments`).
- */
 /** Pure function of the checked AST: memoized per `(checker, call, parameter)`. */
 const passedArgumentCache = new WeakMap<
     ts.TypeChecker,
@@ -1386,6 +1377,14 @@ const passedArgumentCache = new WeakMap<
     >
 >();
 
+/**
+ * The argument a call passes a parameter, when the parameter's reads in
+ * the function's body read that argument as written: the call calls the
+ * function, no spread precedes the argument, the parameter is read-only
+ * (with `held` `"object"`, never rebound: it may be written through),
+ * and the argument names nothing the function declares and no invocation
+ * context (`this`, `super`, `new.target`, `arguments`).
+ */
 export function passedArgument(
     checker: ts.TypeChecker,
     call: ts.CallExpression,
@@ -1671,11 +1670,6 @@ function heldObjectWritten(
     return written;
 }
 
-/**
- * An engine body writes its argument when both answers allow it: one
- * follows every store the parameter reaches, the other proves a parameter
- * it only reads unchanged.
- */
 /**
  * Whether an engine body visibly writes through `binding`: a write it is seen
  * to make that its own read-only proof does not discount (a write into an

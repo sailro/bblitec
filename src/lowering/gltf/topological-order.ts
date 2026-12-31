@@ -1,5 +1,6 @@
 import ts from "typescript";
-import { soleDeclaration, type LoweringContext } from "../context.js";
+import { soleDeclaration } from "../../compiler/syntax.js";
+import type { LoweringContext } from "../context.js";
 import { jsToInt32Call } from "../pinned-operators.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";

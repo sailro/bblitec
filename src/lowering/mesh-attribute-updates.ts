@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -160,9 +161,8 @@ export function lowerMeshAttributeUpdates(context: LoweringContext): string {
                 foldConditions: false,
                 statement(node, lowerer, indent) {
                     if (!ts.isVariableStatement(node)) return undefined;
-                    const variable = node.declarationList.declarations[0];
+                    const variable = soleDeclaration(node);
                     if (
-                        node.declarationList.declarations.length !== 1 ||
                         !variable?.initializer ||
                         !ts.isIdentifier(variable.name)
                     )

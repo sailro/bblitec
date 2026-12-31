@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "./compiler/syntax.js";
 import type { JsonObject } from "./json-fields.js";
 import { gltfFeatureModules, pinnedGltfFeatureId } from "./gltf-mesh-plan.js";
 import {
@@ -55,13 +56,11 @@ export function pinnedGltfThinInstanceSelection(
             ),
     );
     const features = statements[discovery + 1];
+    const declared = soleDeclaration(features);
     if (
+        !declared ||
         discovery < 0 ||
-        !features ||
-        !ts.isVariableStatement(features) ||
-        features.declarationList.declarations.length !== 1 ||
-        features.declarationList.declarations[0]!.name.getText(loader) !==
-            "features"
+        declared.name.getText(loader) !== "features"
     )
         context.contractError(
             load,

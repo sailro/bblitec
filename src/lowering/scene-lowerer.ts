@@ -1176,8 +1176,8 @@ void add_to_scene(Scene& scene, const SceneNodeHandle& node) {
         return lowerSceneBeforeRenderDispatch(this.context);
     }
 
-    /** A task added to a registered scene waits for its record. */
     /**
+     * A task added to a registered scene waits for its record.
      * `removeTask` keeps a task's recorded passes, so a task added back
      * draws them at once; its draw lists rebuild with the graph's.
      */

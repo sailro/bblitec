@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 
@@ -71,9 +72,8 @@ export function lowerBabylonCubeTexture(context: LoweringContext): string {
                     ];
             }
             if (ts.isVariableStatement(statement)) {
-                const variable = statement.declarationList.declarations[0];
+                const variable = soleDeclaration(statement);
                 if (
-                    statement.declarationList.declarations.length === 1 &&
                     variable &&
                     ts.isIdentifier(variable.name) &&
                     variable.name.text === "cubeName" &&

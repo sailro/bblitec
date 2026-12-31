@@ -29,6 +29,7 @@ import {
     propertyKey,
     unwrapExpression,
     yieldedOperands,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import { holdsOnly, unionMembers } from "../compiler/type-facts.js";
 import type { ObjectFacts } from "../compiler/types.js";
@@ -1624,17 +1625,13 @@ function foldTexturePushes(
     const walk = (statements: readonly ts.Statement[]): void => {
         for (const statement of statements) {
             if (ts.isForOfStatement(statement)) {
-                if (
-                    isSuspensionPoint(statement) ||
-                    !ts.isVariableDeclarationList(statement.initializer) ||
-                    statement.initializer.declarations.length !== 1
-                ) {
+                const variable = soleDeclaration(statement.initializer);
+                if (isSuspensionPoint(statement) || !variable) {
                     refuse(
                         statement,
                         "Plugin texture iteration requires one local binding.",
                     );
                 }
-                const variable = statement.initializer.declarations[0]!;
                 if (!ts.isIdentifier(variable.name)) {
                     refuse(
                         variable,

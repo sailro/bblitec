@@ -21,6 +21,7 @@ import {
     soleBindingName,
     isOneOfSources,
     propertyPath,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const cpuModule = "src/mesh/thin-instance.ts";
@@ -348,11 +349,8 @@ function thinScope(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 const value = declaration.initializer;
                 if (ts.isIdentifier(declaration.name) && value) {
                     const name = declaration.name.text;

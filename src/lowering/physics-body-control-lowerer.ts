@@ -7,7 +7,11 @@ import type {
 } from "./pinned-numeric-lowerer.js";
 import { lowerObjectComponents } from "./pinned-function-lowerer.js";
 import { PinnedNumericLowerer } from "./pinned-numeric-lowerer.js";
-import { bindingElementKey, sameSource } from "../compiler/syntax.js";
+import {
+    bindingElementKey,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** Public controls share the raw native-module transport and retain their source bodies. */
 export function lowerPhysicsBodyControls(
@@ -84,10 +88,9 @@ export function lowerPhysicsBodyControls(
             calls,
             statement(statement, numeric, indent) {
                 if (ts.isVariableStatement(statement)) {
-                    const local = statement.declarationList.declarations[0];
+                    const local = soleDeclaration(statement);
                     if (
                         local &&
-                        statement.declarationList.declarations.length === 1 &&
                         ts.isObjectBindingPattern(local.name) &&
                         local.initializer
                     ) {
@@ -120,7 +123,6 @@ export function lowerPhysicsBodyControls(
                     }
                     if (
                         local &&
-                        statement.declarationList.declarations.length === 1 &&
                         ts.isIdentifier(local.name) &&
                         local.name.text === "pose" &&
                         local.initializer

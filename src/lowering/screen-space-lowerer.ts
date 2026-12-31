@@ -36,7 +36,11 @@ import {
     PINNED_FLOAT_ARRAY_METHODS,
 } from "./pinned-function-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource, isOneOfSources } from "../compiler/syntax.js";
+import {
+    sameSource,
+    isOneOfSources,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const TASK_CAMERA_ALIASES = ["camera", "params.camera", "task.camera"] as const;
 
@@ -1763,9 +1767,8 @@ class FrameWalker {
         indent: string,
     ): string[] | undefined {
         if (ts.isVariableStatement(statement)) {
-            const declaration = statement.declarationList.declarations[0];
+            const declaration = soleDeclaration(statement);
             if (
-                statement.declarationList.declarations.length !== 1 ||
                 !declaration ||
                 !ts.isIdentifier(declaration.name) ||
                 !declaration.initializer

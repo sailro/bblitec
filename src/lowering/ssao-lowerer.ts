@@ -47,6 +47,7 @@ import {
     sameSource,
     sameSyntaxWithSubstitutions,
     truthinessSelection,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { pinnedErrorCodeOf } from "./pinned-error.js";
@@ -1312,11 +1313,8 @@ ${body}
                 ];
             }
         }
-        if (
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-        ) {
-            const declaration = statement.declarationList.declarations[0]!;
+        const declaration = soleDeclaration(statement);
+        if (declaration) {
             if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
                 return undefined;
             const name = declaration.name.text;
@@ -1614,11 +1612,8 @@ ${body}
             calls: taaCalls,
             returnValue: () => "",
             statement: (node, _lowerer, indent) => {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const decl = node.declarationList.declarations[0]!;
+                const decl = soleDeclaration(node);
+                if (decl) {
                     if (
                         ts.isIdentifier(decl.name) &&
                         decl.name.text === "sample" &&
@@ -2359,11 +2354,8 @@ bool ssao_installs_transport(const SsaoTaskOptions& task) {
             lowerer: PinnedNumericLowerer,
             indent: string,
         ): readonly string[] | undefined => {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 const name = ts.isIdentifier(declaration.name)
                     ? declaration.name.text
                     : "";

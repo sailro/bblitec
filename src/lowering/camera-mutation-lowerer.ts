@@ -7,7 +7,7 @@ import {
     cameraVectorComponentWrite,
 } from "../compiler/camera-setters.js";
 import { snakeCase } from "../cpp-literals.js";
-import { soleDeclaration, type LoweringContext } from "./context.js";
+import type { LoweringContext } from "./context.js";
 import {
     absentBinding,
     PinnedNumericLowerer,
@@ -19,7 +19,7 @@ import {
     lowerPinnedBody,
     type PinnedBodyScope,
 } from "./pinned-body-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const ARC = "src/camera/arc-rotate.ts";
 const CONTROLS = "src/camera/arc-rotate-controls.ts";

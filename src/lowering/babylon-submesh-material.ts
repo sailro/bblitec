@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import type { PinnedBodyScope } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -61,11 +62,8 @@ export function babylonSubmeshMaterialScope(
             return undefined;
         },
         statement(statement, lowerer, indent) {
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name)) return undefined;
                 if (variable.name.text === "matIds") {
                     if (

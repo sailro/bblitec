@@ -12,7 +12,6 @@ import {
     type IrClass,
     type IrExpression,
     type IrFunction,
-    type IrProgram,
     type IrStatement,
 } from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
@@ -136,24 +135,9 @@ function pureQueryOperation(value: IrExpression): boolean {
     );
 }
 
-/** The names the program's accessors run for: its classes' and its object literals'. */
-export function accessorNames(program: IrProgram): ReadonlySet<string> {
-    const names = new Set<string>();
-    for (const cls of program.classes)
-        for (const name of cls.accessors.keys()) names.add(name);
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "object-members")
-                for (const member of expression.members)
-                    if (member.kind === "accessor")
-                        names.add(expression.layout.fields[member.field]!.name);
-        });
-    return names;
-}
-
 /**
  * Whether an element's key may name an accessor: any key but a constant
- * number or string none of `accessors` (`accessorNames`) runs for.
+ * number or string none of `accessors` (`UnwrittenCalls.accessors`) runs for.
  */
 export function keyMayRunAccessor(
     index: IrExpression,
@@ -168,7 +152,7 @@ export function keyMayRunAccessor(
 
 /**
  * Whether evaluating the expression may run an accessor: a read of a name
- * one of `accessors` (`accessorNames`) runs for, or by a key that may name
+ * one of `accessors` (`UnwrittenCalls.accessors`) runs for, or by a key that may name
  * one (`keyMayRunAccessor`).
  */
 export function readsRunAccessor(

@@ -6,7 +6,7 @@ import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
-import { propertyPath } from "../compiler/syntax.js";
+import { propertyPath, soleDeclaration } from "../compiler/syntax.js";
 
 /** Source mixer passes over admitted public property tracks and native owner identities. */
 export function lowerPropertyAnimationMixer(context: LoweringContext): string {
@@ -144,11 +144,8 @@ export function lowerPropertyAnimationMixer(context: LoweringContext): string {
             return undefined;
         },
         statement(statement, lowerer, indent) {
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const name = variable.name.text;

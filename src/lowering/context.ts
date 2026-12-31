@@ -112,17 +112,6 @@ export function findNodes<T extends ts.Node>(
     return result;
 }
 
-/** The declaration of a statement that declares one variable alone. */
-export function soleDeclaration(
-    node: ts.Node | undefined,
-): ts.VariableDeclaration | undefined {
-    return node &&
-        ts.isVariableStatement(node) &&
-        node.declarationList.declarations.length === 1
-        ? node.declarationList.declarations[0]
-        : undefined;
-}
-
 /** The name a property is declared under, where it is a plain name or literal. */
 export function propertyName(name: ts.PropertyName): string | undefined {
     return propertyKey(name);
@@ -131,6 +120,15 @@ export function propertyName(name: ts.PropertyName): string | undefined {
 /** The expression under every `as`, `<T>`, `(...)`, `!` and `satisfies` the pin wraps it in. */
 export function unwrapExpression(expression: ts.Expression): ts.Expression {
     return unwrapSyntaxWrappers(expression);
+}
+
+/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
+function admitsModuleConstant(
+    variable: ts.Node,
+    frozen: boolean | undefined,
+): boolean {
+    const kind = variableKind(variable);
+    return kind === "const" || (frozen === true && kind === "let");
 }
 
 /**
@@ -148,15 +146,6 @@ export function unwrapExpression(expression: ts.Expression): ts.Expression {
  * initial value: a binding the pin mutates at run time (`MAX_LIGHTS`, which
  * `setMaxLights` grows) that this port freezes and refuses the mutation of.
  */
-/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
-function admitsModuleConstant(
-    variable: ts.Node,
-    frozen: boolean | undefined,
-): boolean {
-    const kind = variableKind(variable);
-    return kind === "const" || (frozen === true && kind === "let");
-}
-
 function moduleScopeConstant(
     file: ts.SourceFile,
     name: string,

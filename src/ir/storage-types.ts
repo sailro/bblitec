@@ -602,11 +602,6 @@ export type ObjectDemand = readonly {
     readonly required: readonly string[];
 }[];
 
-/**
- * A set of allocations that flow into one place, and the constraints that
- * fire when it grows: copies into other nodes, and the property, element and
- * call rules that read what the set holds.
- */
 /** What runs for each object a place holds, for the expression `at`. */
 export interface FlowRule {
     readonly fire: (value: Allocation) => void;
@@ -618,6 +613,11 @@ interface UnknownRule {
     readonly hosted: () => void;
 }
 
+/**
+ * A set of allocations that flow into one place, and the constraints that
+ * fire when it grows: copies into other nodes, and the property, element and
+ * call rules that read what the set holds.
+ */
 export class FlowNode {
     /** Insertion order is observable in group selection and diagnostics. */
     readonly values: Allocation[] = [];

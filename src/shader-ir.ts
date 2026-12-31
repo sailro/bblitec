@@ -1618,7 +1618,6 @@ export function wgslAttributeInteger(
         : undefined;
 }
 
-/** Every function body's statements, entry points and helpers alike. */
 /**
  * Whether any function of a module passes `texture` to a `textureSample*`
  * builtin -- the filterable read, as opposed to a `textureLoad` -- directly
@@ -2834,14 +2833,6 @@ export function statementSome(
     );
 }
 
-/**
- * Whether any path the expression reads satisfies `matches`.
- *
- * The two questions this answers are the same walk over the same node
- * kinds: a uniform read is `shaderSystem.x` / `shaderUniforms.x` (two
- * parts), and a sampler read is the bare `<name>` / `<name>Sampler` the
- * caller's `textureSample` names (one part).
- */
 /** Whether a shader expression is exactly the dotted path `parts` spells. */
 export function isShaderPath(
     value: ShaderExpression,
@@ -2854,6 +2845,14 @@ export function isShaderPath(
     );
 }
 
+/**
+ * Whether any path the expression reads satisfies `matches`.
+ *
+ * The two questions this answers are the same walk over the same node
+ * kinds: a uniform read is `shaderSystem.x` / `shaderUniforms.x` (two
+ * parts), and a sampler read is the bare `<name>` / `<name>Sampler` the
+ * caller's `textureSample` names (one part).
+ */
 function expressionUsesPath(
     expression: ShaderExpression,
     matches: (parts: readonly string[]) => boolean,

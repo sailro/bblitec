@@ -26,7 +26,11 @@ import {
     type PinnedNumericScope,
     type PinnedIteration,
 } from "./pinned-numeric-lowerer.js";
-import { isSuspensionPoint, variableKind } from "../compiler/syntax.js";
+import {
+    isSuspensionPoint,
+    variableKind,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 import {
     valueKindOf,
     holdsOnly,
@@ -491,10 +495,7 @@ export class CharacterKernelLowerer extends PinnedNumericLowerer {
         binding: ts.BindingName,
     ): PinnedIteration {
         const list = statement.initializer;
-        const element =
-            ts.isVariableDeclarationList(list) && list.declarations.length === 1
-                ? list.declarations[0]!
-                : undefined;
+        const element = soleDeclaration(list);
         if (
             isSuspensionPoint(statement) ||
             !element ||

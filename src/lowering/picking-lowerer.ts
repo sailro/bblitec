@@ -23,6 +23,7 @@ import {
     sameSource,
     soleBindingName,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 /** The pinned modules the detailed pipeline's CPU half lives in. */
@@ -288,9 +289,7 @@ inline std::uint32_t decode_pick_id(const std::uint8_t* color_data) {
         );
         const statements = declaration.body!.statements;
         const declares = (statement: ts.Statement, name: string): boolean =>
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1 &&
-            sameSource(statement.declarationList.declarations[0]!.name, name);
+            sameSource(soleDeclaration(statement)?.name, name);
         const first = statements.findIndex((statement) =>
             declares(statement, "backingWidth"),
         );
@@ -1282,9 +1281,7 @@ void populate_pick_ray(
             declaration,
             (node): node is ts.VariableStatement =>
                 ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1 &&
-                ts.isIdentifier(node.declarationList.declarations[0]!.name) &&
-                node.declarationList.declarations[0]!.name.text === "origin",
+                sameSource(soleDeclaration(node)?.name, "origin"),
         );
         const originStatement = origins[0];
         if (origins.length !== 1 || !originStatement) {

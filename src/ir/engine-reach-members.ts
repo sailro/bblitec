@@ -87,7 +87,7 @@ import {
     helperHandleRead,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { unwrapExpression, soleDeclaration } from "../compiler/syntax.js";
 import {
     arrayElementType,
     holdsOnly,
@@ -185,6 +185,7 @@ import {
     generationValue,
     type GenerationValue,
     isGenerationRecord,
+    literalStores,
     localInitializer,
     objectFields,
     objectField,
@@ -1784,11 +1785,8 @@ function recursiveMeshWalkStore(node: ts.Node): boolean {
     while (loop && !ts.isForOfStatement(loop) && !ts.isFunctionLike(loop))
         loop = loop.parent;
     const binding =
-        loop &&
-        ts.isForOfStatement(loop) &&
-        ts.isVariableDeclarationList(loop.initializer) &&
-        loop.initializer.declarations.length === 1
-            ? loop.initializer.declarations[0]!.name
+        loop && ts.isForOfStatement(loop)
+            ? soleDeclaration(loop.initializer)?.name
             : undefined;
     return (
         !!binding &&
@@ -2256,22 +2254,16 @@ function onlyFovStored(
 ): number | undefined {
     const holder = unview(camera);
     if (holder.kind !== "local") return undefined;
-    const stores: (IrExpression & { kind: "assign" })[] = [];
-    for (const fn of state.program.functions)
-        walkFunction(fn, (each) => {
-            if (
-                each.kind !== "assign" ||
-                each.target.kind !== "property" ||
-                each.target.name !== "fov"
-            )
-                return;
-            const target = unview(each.target.object);
-            if (target.kind === "local" && target.local === holder.local)
-                stores.push(each);
-        });
+    const stores = literalStores(state.program).filter(({ object, name }) => {
+        const target = unview(object);
+        return (
+            name === "fov" &&
+            target.kind === "local" &&
+            target.local === holder.local
+        );
+    });
     const [store] = stores;
-    if (!store || stores.length > 1 || store.operator !== undefined)
-        return undefined;
+    if (!store?.value || stores.length > 1) return undefined;
     const value = resolveExecutedPluginArg(state, store.value, assumed, depth);
     return typeof value === "number" ? value : undefined;
 }
@@ -3718,12 +3710,7 @@ function fillOfEntities(state: ReachState, read: IrExpression): boolean {
             ? loop.parent.statements
             : undefined;
     const declared = siblings?.[siblings.indexOf(loop!) - 1];
-    const list =
-        declared &&
-        ts.isVariableStatement(declared) &&
-        declared.declarationList.declarations.length === 1
-            ? declared.declarationList.declarations[0]!
-            : undefined;
+    const list = soleDeclaration(declared);
     return (
         list !== undefined &&
         recursiveMeshFlattenFill(list, state.checker, refuse)?.entities ===

@@ -207,7 +207,6 @@ export function siteLiteral(node: ts.Node): string {
     return stringLiteral(`${file.fileName.split("/").at(-1)!}:${line}`);
 }
 
-/** A native struct's member for field `name`, its `index` keeping it unique. */
 /** Adds `key` to the own keys `object` keeps (`IrNativeStruct.keyed`). */
 export function addKeyCpp(object: string, key: string): string {
     return `bbl::ir::add_key(${object}->keys_, ${stringLiteral(key)});`;
@@ -218,6 +217,7 @@ export function hasKeyCpp(object: string, key: string): string {
     return `${object}->keys_->find(${stringLiteral(key)}).has_value()`;
 }
 
+/** A native struct's member for field `name`, its `index` keeping it unique. */
 export function nativeFieldName(name: string, index: number): string {
     return `f${index}_${identifier(name)}`;
 }

@@ -9,6 +9,7 @@ import {
     isExpressionWrapper,
     valueConsumer,
     type MemberAccess,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import { isSceneNodeHandle } from "./engine-dispatch.js";
 import { unview } from "./engine.js";
@@ -385,11 +386,7 @@ export function readsOnlyAnsweredSceneNodes(
         const consumer = valueConsumer(site);
         if (consumer.kind === "iterated") {
             const list = consumer.loop.initializer;
-            const declaration =
-                ts.isVariableDeclarationList(list) &&
-                list.declarations.length === 1
-                    ? list.declarations[0]!
-                    : undefined;
+            const declaration = soleDeclaration(list);
             return (
                 declaration !== undefined &&
                 ts.isIdentifier(declaration.name) &&

@@ -31,6 +31,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { endedChain } from "./optional-links.js";
+import { isFollowed } from "../compiler/library-call-facts.js";
 import { unionMembers } from "../compiler/type-facts.js";
 import { solveStorageFlow, type StorageFlowResult } from "./storage-flow.js";
 import { isDictionarySite, isLayout } from "./storage-types.js";
@@ -206,9 +207,9 @@ function answeringLayouts(
     return answering;
 }
 
-/** The library operations that keep a value and give it back as it is. */
-const KEEPING_CALLS =
-    /^(?:(?:Weak)?(?:Map|Set)\.prototype\.(?:get|set|has|add|delete)|Array\.prototype\.(?:push|includes|indexOf))$/;
+/** Whether a library operation keeps what it is given and gives it back as it is: `concat` asks whether it is spread. */
+const keepsAsIs = (name: string): boolean =>
+    isFollowed(name) && name !== "Array.prototype.concat";
 
 /** Writes the program's proxies as literals, where all it does is read, copy and keep them. */
 export function spellLiteralProxies(
@@ -286,7 +287,7 @@ export function spellLiteralProxies(
                             dismiss(value.callee.receiver);
                         if (
                             value.callee.kind === "intrinsic" &&
-                            !KEEPING_CALLS.test(value.callee.name)
+                            !keepsAsIs(value.callee.name)
                         )
                             for (const each of value.arguments)
                                 dismiss(each.value);

@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type {
@@ -61,11 +62,11 @@ export function lowerBabylonTextureSlots(context: LoweringContext): string {
             declaration,
             "Expected one Babylon texture slot loop.",
         );
+    const declared = soleDeclaration(loop.initializer);
     if (
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1 ||
-        !ts.isIdentifier(loop.initializer.declarations[0]!.name) ||
-        loop.initializer.declarations[0]!.name.text !== "slot"
+        !declared ||
+        !ts.isIdentifier(declared.name) ||
+        declared.name.text !== "slot"
     )
         context.contractError(
             loop.initializer,
@@ -366,14 +367,8 @@ export function lowerBabylonTextureSlots(context: LoweringContext): string {
                 },
                 statement(statement, lowerer, indent) {
                     if (ts.isVariableStatement(statement)) {
-                        const variable =
-                            statement.declarationList.declarations[0];
-                        if (
-                            statement.declarationList.declarations.length ===
-                                1 &&
-                            variable &&
-                            ts.isIdentifier(variable.name)
-                        ) {
+                        const variable = soleDeclaration(statement);
+                        if (variable && ts.isIdentifier(variable.name)) {
                             if (
                                 variable.name.text === "t" &&
                                 variable.initializer &&

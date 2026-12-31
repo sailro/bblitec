@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -134,13 +135,9 @@ export function lowerPbrTransmissionSelection(
                     );
                 return [`${indent}return false;`];
             }
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (
+                !variable ||
                 !ts.isIdentifier(variable.name) ||
                 variable.name.text !== "mat" ||
                 !variable.initializer

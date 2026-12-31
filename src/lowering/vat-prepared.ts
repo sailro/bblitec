@@ -1,6 +1,6 @@
 import ts from "typescript";
 import { numberPredicateCpp } from "../compiler/number-intrinsics.js";
-import { plainArrayBindingNames } from "../compiler/syntax.js";
+import { plainArrayBindingNames, soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { jsToUint32Call } from "./pinned-operators.js";
@@ -359,12 +359,7 @@ function entryNames(
     context: LoweringContext,
     statement: ts.ForOfStatement,
 ): readonly [ts.Identifier, ts.Identifier] {
-    const initializer = statement.initializer;
-    const binding =
-        ts.isVariableDeclarationList(initializer) &&
-        initializer.declarations.length === 1
-            ? initializer.declarations[0]!.name
-            : undefined;
+    const binding = soleDeclaration(statement.initializer)?.name;
     const names = binding && plainArrayBindingNames(binding, 2);
     if (!names)
         context.contractError(statement, "Expected a prepared VAT entry pair.");

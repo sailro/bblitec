@@ -11,7 +11,7 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { pinnedRecordLiteral } from "./pinned-record-literal.js";
 import { computeDispatchDescriptorCpp } from "./compute-dispatch-descriptor.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const path = "src/compute/compute-dispatch.ts";
 const methods = {
@@ -112,11 +112,8 @@ function scope(context: LoweringContext): PinnedNumericScope {
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

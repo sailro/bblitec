@@ -10,7 +10,7 @@ import {
     pinnedRecordLiteral,
     type PinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const path = "src/compute/compute-shader.ts";
 const methods = {
@@ -372,13 +372,12 @@ function gpuScope(
                     ts.SyntaxKind.QuestionQuestionEqualsToken
             )
                 return [`${indent}${lowerer.expression(node.expression)};`];
+            const declaration = soleDeclaration(node);
             if (
-                !ts.isVariableStatement(node) ||
-                node.declarationList.declarations.length !== 1
+                !declaration ||
+                !ts.isIdentifier(declaration.name) ||
+                !declaration.initializer
             )
-                return undefined;
-            const declaration = node.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
                 return undefined;
             const name = declaration.name.text,
                 initializer = unwrapExpression(declaration.initializer);

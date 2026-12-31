@@ -55,6 +55,7 @@ import {
     sameSource,
     soleBindingName,
     declaredKey,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const NAVIGATION_MODULE = "src/navigation/navigation.ts";
@@ -203,11 +204,7 @@ class LibraryViews {
         lowerer: PinnedNumericLowerer,
         indent: string,
     ): string[] | undefined {
-        const declared =
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-                ? statement.declarationList.declarations[0]!
-                : undefined;
+        const declared = soleDeclaration(statement);
         const call = declared?.initializer
             ? unwrapExpression(declared.initializer)
             : undefined;
@@ -255,11 +252,7 @@ function emptyNumberList(
     lowerer: PinnedNumericLowerer,
     indent: string,
 ): string[] | undefined {
-    const declared =
-        ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1
-            ? statement.declarationList.declarations[0]!
-            : undefined;
+    const declared = soleDeclaration(statement);
     const initializer = declared?.initializer
         ? unwrapExpression(declared.initializer)
         : undefined;
@@ -615,12 +608,7 @@ export function navigationDebugGeometryDefinition(
         "createDebugNavMeshGeometry",
     );
     const [guard, walk] = declaration.body!.statements;
-    const walkDeclaration =
-        walk &&
-        ts.isVariableStatement(walk) &&
-        walk.declarationList.declarations.length === 1
-            ? walk.declarationList.declarations[0]!
-            : undefined;
+    const walkDeclaration = soleDeclaration(walk);
     const lists =
         walkDeclaration && ts.isArrayBindingPattern(walkDeclaration.name)
             ? walkDeclaration.name.elements.map((element) =>

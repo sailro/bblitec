@@ -6,7 +6,7 @@ import {
 } from "./pinned-body-lowerer.js";
 import { opaqueElement, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { bindingElementKey } from "../compiler/syntax.js";
+import { bindingElementKey, soleDeclaration } from "../compiler/syntax.js";
 
 export function lowerBabylonSceneData(
     context: LoweringContext,
@@ -235,11 +235,8 @@ export function lowerBabylonSceneData(
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (ts.isObjectBindingPattern(variable.name)) {
                         if (
                             variable.initializer &&

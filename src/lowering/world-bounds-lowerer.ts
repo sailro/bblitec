@@ -6,7 +6,11 @@ import type {
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
 import { lowerObjectComponents } from "./pinned-function-lowerer.js";
-import { variableKind, soleBindingName } from "../compiler/syntax.js";
+import {
+    variableKind,
+    soleBindingName,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const boundsModule = "src/mesh/mesh-world-bounds.ts";
 const thinInstanceBoundsModule =
@@ -133,12 +137,8 @@ export function lowerWorldAabbHelpers(
             calls: extra.calls ?? new Map(),
 
             statement: (statement, lowerer, indent) => {
-                if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const [local] = statement.declarationList.declarations;
+                const local = soleDeclaration(statement);
+                if (!local) return undefined;
                 if (
                     local &&
                     ts.isIdentifier(local.name) &&
@@ -151,7 +151,7 @@ export function lowerWorldAabbHelpers(
                         : undefined;
                 if (!literal) return undefined;
                 return [
-                    `${indent}const std::array<double, ${literal.elements.length}> ${soleBindingName(local!.name)}{${literal.elements
+                    `${indent}const std::array<double, ${literal.elements.length}> ${soleBindingName(local.name)}{${literal.elements
                         .map((element) => lowerer.expression(element))
                         .join(", ")}};`,
                 ];

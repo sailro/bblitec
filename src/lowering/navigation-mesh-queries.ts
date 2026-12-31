@@ -11,11 +11,10 @@
  */
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
-import { propertyPath } from "../compiler/syntax.js";
+import { propertyPath, soleDeclaration } from "../compiler/syntax.js";
 import { contractError } from "../source-location.js";
 import {
     propertyName,
-    soleDeclaration,
     unwrapExpression,
     type LoweringContext,
 } from "./context.js";

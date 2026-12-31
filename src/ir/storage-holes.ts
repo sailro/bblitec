@@ -24,7 +24,7 @@ import {
     type IrProgram,
 } from "./model.js";
 import { boundedStores } from "./bounded-stores.js";
-import { accessorNames, runsOnlyItself } from "./effects.js";
+import { runsOnlyItself } from "./effects.js";
 import { ELEMENT_CALLBACK_ROLES } from "./element-callbacks.js";
 import {
     constantIndex,
@@ -36,6 +36,7 @@ import {
     type ArraySite,
     type FlowNode,
 } from "./storage-types.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import { walker, walkFunction } from "./walk.js";
 
 const HOLE = 1;
@@ -518,7 +519,7 @@ export function emptySlots(
                 give(each.element, leftBy(index, each, mayShorten(each)));
     /** The callbacks of a search that may take slots from the array it runs over. */
     const shortening = new Set<IrFunction>();
-    const accessors = accessorNames(program);
+    const { accessors } = unwrittenCalls(program);
     for (const [callback, local, array] of searches) {
         const arrays = arraysOf(array);
         if (

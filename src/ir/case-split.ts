@@ -29,7 +29,7 @@ import {
     nullability,
     recordObjectType,
 } from "../compiler/type-facts.js";
-import { isGenerationScalar, madeAs, madeBy } from "./fold.js";
+import { isGenerationScalar, madeAs, madeBy, takesRight } from "./fold.js";
 import {
     directCalls,
     engineCallName,
@@ -183,11 +183,6 @@ interface Selector {
     readonly requiredOnPresent?: boolean;
 }
 
-/**
- * Splits each creation whose composed option paths or prepared arguments
- * generation knows per outcome of selectors in scope (loop elements,
- * call-site primitives, callback elements, or finite parameter values).
- */
 /** The active program's layout table during `splitCreationCases`, so synthetic layouts register cleanly. */
 let activeProgramLayouts: IrLayout[] | undefined;
 
@@ -205,6 +200,11 @@ function registerSyntheticLayout(
     return layout;
 }
 
+/**
+ * Splits each creation whose composed option paths or prepared arguments
+ * generation knows per outcome of selectors in scope (loop elements,
+ * call-site primitives, callback elements, or finite parameter values).
+ */
 export function splitCreationCases(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -415,7 +415,7 @@ function splitCallSites(
             !bindsByPosition(fn, calls)
         )
             continue;
-        const creations = returnedCreations(fn);
+        const { creations, setters } = returnedCreations(fn);
         if (creations.length === 0) continue;
         const forwardsOptions = creations.some((creation) =>
             optionsForwardsParameter(creation, fn),
@@ -440,7 +440,6 @@ function splitCallSites(
         )
             continue;
         if (!forwardsOptions && calls.length > MAX_ARMS) continue;
-        const setters = materialSetters(fn, creations);
         if (
             !forwardsOptions &&
             !calls.some((call) => taken.has(call)) &&
@@ -559,25 +558,6 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
     );
 }
 
-/** The engine calls of a function taking one of `creations` as their material (a setter's first argument), directly or through a local declared with it. */
-function materialSetters(
-    fn: IrFunction,
-    creations: readonly IrExpression[],
-): IrExpression[] {
-    const taken: { call: IrExpression; material: IrExpression }[] = [];
-    const declaredWith = declaredValues([fn], (call) => {
-        const material = takenMaterial(call);
-        if (material) taken.push({ call, material });
-    });
-    return taken.flatMap(({ call, material }) => {
-        const created =
-            material.kind === "local"
-                ? declaredWith.get(material.local)
-                : material;
-        return created && creations.includes(created) ? [call] : [];
-    });
-}
-
 /**
  * Whether a creation's `plugins` option reads a parameter of `fn`: a list
  * generation folds (`materialPluginFold`), so each call site's own.
@@ -633,13 +613,24 @@ function readsParameter(expression: IrExpression, fn: IrFunction): boolean {
     return reads;
 }
 
-/** The creations of a material at run time a function returns, directly or through a local of its own never reassigned. */
-function returnedCreations(fn: IrFunction): IrExpression[] {
-    const declaredWith = declaredValues([fn]);
-    return returnedValues(fn).flatMap((returned) => {
-        const value = unview(returned);
-        const creation =
-            value.kind === "local" ? declaredWith.get(value.local) : value;
+/**
+ * The creations of a material at run time a function returns, and the
+ * engine calls of it taking one as their material (`takenMaterial`), each
+ * directly or through a local of its own never reassigned.
+ */
+function returnedCreations(fn: IrFunction): {
+    readonly creations: readonly IrExpression[];
+    readonly setters: readonly IrExpression[];
+} {
+    const taken: { call: IrExpression; material: IrExpression }[] = [];
+    const declaredWith = declaredValues([fn], (call) => {
+        const material = takenMaterial(call);
+        if (material) taken.push({ call, material });
+    });
+    const held = (read: IrExpression): IrExpression | undefined =>
+        read.kind === "local" ? declaredWith.get(read.local) : read;
+    const creations = returnedValues(fn).flatMap((returned) => {
+        const creation = held(unview(returned));
         const name = creation && engineCallName(creation);
         return creation &&
             name !== undefined &&
@@ -648,6 +639,13 @@ function returnedCreations(fn: IrFunction): IrExpression[] {
             ? [creation]
             : [];
     });
+    return {
+        creations,
+        setters: taken.flatMap(({ call, material }) => {
+            const created = held(material);
+            return created && creations.includes(created) ? [call] : [];
+        }),
+    };
 }
 
 /** A creation split over its arms: one creation per arm. */
@@ -2107,12 +2105,6 @@ function generationValueToIr(
 }
 
 /**
- * An object literal's members with each spread resolved to the data
- * members of the literal it spreads (`residualValue`), appending any fields
- * introduced by spreads onto a cloned layout; undefined where a spread does
- * not resolve to an object literal.
- */
-/**
  * Whether `expr` is a pure direct call to a single-return function returning a
  * non-spread array literal of effect-free elements (captures allowed because
  * the call itself is preserved, not inlined).
@@ -2214,6 +2206,12 @@ function expandSpreadArrayCall(
     return out;
 }
 
+/**
+ * An object literal's members with each spread resolved to the data
+ * members of the literal it spreads (`residualValue`), appending any fields
+ * introduced by spreads onto a cloned layout; undefined where a spread does
+ * not resolve to an object literal.
+ */
 function residualMembers(
     object: IrExpression & { kind: "object-members" },
     reads: AccessorReads,
@@ -3966,7 +3964,7 @@ function shaderMaterialWrappers(program: IrProgram): Map<IrFunction, number> {
     const wrappers = new Map<IrFunction, number>();
     for (const fn of program.functions) {
         if (fn.async || fn.generator) continue;
-        for (const creation of returnedCreations(fn)) {
+        for (const creation of returnedCreations(fn).creations) {
             if (!optionsForwardsParameter(creation, fn)) continue;
             if (creation.kind !== "call") continue;
             const raw = unview(creation.arguments[0]!.value);
@@ -4200,57 +4198,18 @@ function partialGenerationValue(
                 return declaredPart(at.local, resolved, checker);
         }
     }
-    if (at.kind === "logical" && at.operator === "??") {
-        const left = partialGenerationValue(
-            at.left,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return left === null || left === undefined
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
+    if (at.kind === "logical" && at.operator !== "||") {
+        const defaults = at.operator === "??";
+        const side = (value: IrExpression, type: ts.Type | undefined) =>
+            partialGenerationValue(value, type, checker, depth + 1, seen);
+        const left = side(at.left, defaults ? targetType : undefined);
+        if (left !== UNKNOWN_AT_GENERATION)
+            return takesRight(at.operator, left)
+                ? side(at.right, targetType)
                 : left;
-        }
-        const right = partialGenerationValue(
-            at.right,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (
-            right !== UNKNOWN_AT_GENERATION &&
-            (typeof right === "number" || typeof right === "string")
-        )
+        const right = defaults ? side(at.right, targetType) : left;
+        if (typeof right === "number" || typeof right === "string")
             return markPresentScalar();
-    }
-    if (at.kind === "logical" && at.operator === "&&") {
-        const left = partialGenerationValue(
-            at.left,
-            undefined,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return isPartialRecord(left) || Boolean(left)
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
-                : left;
-        }
     }
     if (at.kind === "conditional") {
         const taken = settledTest(at.test, false);

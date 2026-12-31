@@ -16,6 +16,7 @@ import {
     isSuspensionPoint,
     variableKind,
     sameSource,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const modulePath = "src/shadow/csm-shadow-task-hooks.ts";
@@ -373,11 +374,7 @@ class CsmNumericAdapter extends PinnedNumericLowerer {
         if (ts.isForOfStatement(statement)) {
             const collection = this.value(statement.expression);
             const list = statement.initializer;
-            const declaration =
-                ts.isVariableDeclarationList(list) &&
-                list.declarations.length === 1
-                    ? list.declarations[0]
-                    : undefined;
+            const declaration = soleDeclaration(list);
             if (
                 !collection ||
                 collection.shape.kind !== "array" ||

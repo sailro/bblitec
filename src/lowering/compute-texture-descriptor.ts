@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -69,11 +70,11 @@ export function computeTextureAccessCpp(context: LoweringContext): string {
                     "requested",
                     "Compute access list",
                 );
+                const declared = soleDeclaration(node.initializer);
                 if (
-                    !ts.isVariableDeclarationList(node.initializer) ||
-                    node.initializer.declarations.length !== 1 ||
-                    !ts.isIdentifier(node.initializer.declarations[0]!.name) ||
-                    node.initializer.declarations[0]!.name.text !== "access"
+                    !declared ||
+                    !ts.isIdentifier(declared.name) ||
+                    declared.name.text !== "access"
                 )
                     return context.contractError(
                         node,

@@ -6,7 +6,11 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource, soleBindingName } from "../compiler/syntax.js";
+import {
+    sameSource,
+    soleBindingName,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** The native shadow hook is fixed; retain the pin's wrapper state beside it. */
 export function lowerShadowEnabled(context: LoweringContext): string {
@@ -183,13 +187,9 @@ export function lowerShadowEnabled(context: LoweringContext): string {
                 return sourceExpression(node);
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const name = soleBindingName(
-                        node.declarationList.declarations[0]!.name,
-                    );
+                const declared = soleDeclaration(node);
+                if (declared) {
+                    const name = soleBindingName(declared.name);
                     if (name === "csmData" || name === "callbacks")
                         lowerer.bindPorts(
                             [[name, syncBindings.get(name)!]],

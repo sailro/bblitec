@@ -31,6 +31,7 @@ import type {
     IrClass,
     IrExpression,
     IrFunction,
+    IrLayout,
     IrLocal,
     IrNativeStruct,
     IrPlace,
@@ -49,9 +50,9 @@ import {
     STORED_ENGINE_HANDLE_CPP,
     type StoreSpelling,
 } from "./engine-dispatch.js";
-import { accessorNames, type PlainObject } from "./effects.js";
+import type { PlainObject } from "./effects.js";
 import { unwrittenCalls, type UnwrittenCalls } from "./unwritten-calls.js";
-import { mayFallThrough, walker, walkFunction } from "./walk.js";
+import { mayFallThrough } from "./walk.js";
 import { findStackStructs, type StackStructs } from "./stack-structs.js";
 import { presentEngineHandleKind } from "./storage.js";
 import {
@@ -65,7 +66,6 @@ import {
     type Spelled,
     type StructField,
     type Scope,
-    namedLocals,
     type CacheSite,
 } from "./emit-spelled.js";
 import * as emitArguments from "./emit-arguments.js";
@@ -222,46 +222,12 @@ function initialization(local: IrLocal): {
     return { variable, initialized };
 }
 
-/**
- * The locals a clause of a `switch` in `fn` declares that its other
- * clauses name: every clause shares one scope.
- */
-function clauseSharedLocals(fn: IrFunction): readonly IrLocal[] {
-    const shared: IrLocal[] = [];
-    walkFunction(
-        fn,
-        () => undefined,
-        (statement) => {
-            if (statement.kind !== "switch") return;
-            const clauses = statement.cases.map(({ test, body }) => {
-                const named = new Set<IrLocal>();
-                const walk = walker((expression) => {
-                    for (const local of namedLocals(expression))
-                        named.add(local);
-                });
-                if (test) walk.expression(test);
-                walk.block(body);
-                return { body, named };
-            });
-            for (const clause of clauses)
-                for (const each of clause.body.statements)
-                    if (
-                        each.kind === "declare" &&
-                        clauses.some(
-                            (other) =>
-                                other !== clause && other.named.has(each.local),
-                        )
-                    )
-                        shared.push(each.local);
-        },
-    );
-    return shared;
-}
-
 export class ProgramEmitter {
     // Collected while spelling, so an inlined operation belongs to its caller's unit.
     public readonly bodyHeaders: string[] = [];
     public readonly shapesByKeys = new Map<string, string>();
+    /** The shape of each literal layout read so far (`literalShape`). */
+    public readonly literalShapes = new Map<IrLayout, string>();
     /** The native structs storage holds object literals in, by id. */
     public readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
     /** Their fields by name (`structField`). */
@@ -352,8 +318,6 @@ export class ProgramEmitter {
     }[] = [];
     /** Closure function indices whose nominal environment struct `env_N` is referenced. */
     public readonly usedClosureEnvs = new Set<number>();
-    /** The names the program's accessors run for (`accessorNames`). */
-    public readonly accessorNames: ReadonlySet<string>;
     /** The program's code the language runs where nothing calls it. */
     public readonly unwritten: UnwrittenCalls;
     /** In multi-module programs a body edit must not renumber the next module. */
@@ -826,8 +790,6 @@ export class ProgramEmitter {
                     this.bindingIds.set(local, `${fn.id}_${slot++}`);
             }
             this.functionNames.set(fn, functionCppName(fn));
-            for (const local of clauseSharedLocals(fn))
-                this.clauseShared.add(local);
             for (const captured of fn.captures) {
                 let list = this.capturingFunctions.get(captured);
                 if (!list) this.capturingFunctions.set(captured, (list = []));
@@ -843,9 +805,11 @@ export class ProgramEmitter {
         // A global no code can read before its declaration runs needs no
         // binding to check: a plain global, or, where generation knows its
         // value and storage holds it as that number or boolean, no global.
-        this.accessorNames = accessorNames(program);
         this.unwritten = unwrittenCalls(program);
-        const constants = initializedConstants(program, this.accessorNames);
+        const constants = initializedConstants(
+            program,
+            this.unwritten.accessors,
+        );
         for (const local of constants.initialized) {
             if (!this.globals.has(local)) continue;
             this.statics.add(local);

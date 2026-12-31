@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { moduleCppStem } from "../../cpp-literals.js";
 import {
@@ -181,11 +182,8 @@ export function lowerGltfMaterialProperties(
         let sawRegistration = false;
         const statements = target.statements.filter((statement) => {
             if (target.name !== "prepareMaterial") return true;
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const entry = statement.declarationList.declarations[0]!;
+            const entry = soleDeclaration(statement);
+            if (entry) {
                 if (
                     ts.isIdentifier(entry.name) &&
                     entry.name.text === "previous" &&

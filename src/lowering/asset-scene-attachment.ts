@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -36,15 +37,12 @@ function assertEntityTraversal(
     statement: ts.ForOfStatement,
     call: string,
 ): void {
-    if (
-        !ts.isVariableDeclarationList(statement.initializer) ||
-        statement.initializer.declarations.length !== 1
-    )
+    const entity = soleDeclaration(statement.initializer);
+    if (!entity)
         context.contractError(
             statement,
             "Expected one container entity binding.",
         );
-    const entity = statement.initializer.declarations[0]!;
     if (
         !ts.isIdentifier(entity.name) ||
         entity.name.text !== "e" ||
@@ -151,11 +149,8 @@ export function lowerAssetSceneAttachment(context: LoweringContext): string {
                     );
                     return [`${indent}add_entities();`];
                 }
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -412,11 +407,8 @@ export function lowerAssetSceneDetachment(context: LoweringContext): string {
                         `${indent}}`,
                     ];
                 }
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer

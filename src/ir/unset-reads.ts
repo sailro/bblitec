@@ -7,6 +7,7 @@ import {
     unwrapExpression,
     writeSites,
 } from "../compiler/syntax.js";
+import { memo } from "./memo.js";
 
 /** Whether a `break` or a `continue` in `node` may leave it. */
 function jumpsOut(node: ts.Node): boolean {
@@ -32,6 +33,11 @@ export class UnsetReads {
     private readonly known = new Map<
         ts.Declaration,
         ReadonlySet<ts.Expression>
+    >();
+    /** The index of the first part of each list that sets a binding (`sets`), -1 for none. */
+    private readonly firstSets = new Map<
+        ts.Declaration,
+        Map<readonly ts.Node[], number>
     >();
 
     constructor(
@@ -100,9 +106,7 @@ export class UnsetReads {
                 );
             }
             if (
-                this.runsBefore(at, parent).some((part) =>
-                    this.sets(part, binding),
-                ) ||
+                this.setsBefore(at, parent, binding) ||
                 this.loopSets(parent, at, binding)
             )
                 return true;
@@ -113,23 +117,50 @@ export class UnsetReads {
         return (
             home >= 0 &&
             home < there &&
-            this.modules[home]!.statements.some((statement) =>
-                this.sets(statement, binding),
-            )
+            this.firstSet(this.modules[home]!.statements, binding) >= 0
         );
     }
 
-    /** What always ran before `node` does, among the parts of `parent`. */
-    private runsBefore(node: ts.Node, parent: ts.Node): readonly ts.Node[] {
-        if (
+    private firstSet(
+        parts: readonly ts.Node[],
+        binding: ts.Declaration,
+    ): number {
+        return memo(
+            memo(
+                this.firstSets,
+                binding,
+                () => new Map<readonly ts.Node[], number>(),
+            ),
+            parts,
+            () => parts.findIndex((part) => this.sets(part, binding)),
+        );
+    }
+
+    /** Whether a part of `parent` that always ran before `node` does sets `binding`. */
+    private setsBefore(
+        node: ts.Node,
+        parent: ts.Node,
+        binding: ts.Declaration,
+    ): boolean {
+        const list: readonly ts.Node[] | undefined =
             ts.isBlock(parent) ||
             ts.isSourceFile(parent) ||
             ts.isModuleBlock(parent) ||
             ts.isCaseOrDefaultClause(parent)
-        ) {
-            const statements: readonly ts.Node[] = parent.statements;
-            return statements.slice(0, Math.max(statements.indexOf(node), 0));
-        }
+                ? parent.statements
+                : ts.isVariableDeclarationList(parent)
+                  ? parent.declarations
+                  : undefined;
+        if (!list)
+            return this.runsBefore(node, parent).some((part) =>
+                this.sets(part, binding),
+            );
+        const first = this.firstSet(list, binding);
+        return first >= 0 && first < list.indexOf(node);
+    }
+
+    /** What always ran before `node` does, among the parts of `parent`, no list. */
+    private runsBefore(node: ts.Node, parent: ts.Node): readonly ts.Node[] {
         if (ts.isCaseBlock(parent)) return [parent.parent.expression];
         if (ts.isIfStatement(parent) || ts.isWhileStatement(parent))
             return node === parent.expression ? [] : [parent.expression];
@@ -148,10 +179,6 @@ export class UnsetReads {
             return node === parent.condition ? [] : [parent.condition];
         if (ts.isBinaryExpression(parent))
             return node === parent.right ? [parent.left] : [];
-        if (ts.isVariableDeclarationList(parent)) {
-            const declarations: readonly ts.Node[] = parent.declarations;
-            return declarations.slice(0, declarations.indexOf(node));
-        }
         return [];
     }
 
@@ -249,9 +276,7 @@ export class UnsetReads {
         // Entered at the last clause that has statements, or falling into it.
         let sets = false;
         for (const { statements } of [...clauses].reverse()) {
-            const first = statements.findIndex((statement) =>
-                this.sets(statement, binding),
-            );
+            const first = this.firstSet(statements, binding);
             const run = first < 0 ? statements : statements.slice(0, first + 1);
             const leaves = run.some(jumpsOut);
             sets = !leaves && (first >= 0 || sets);

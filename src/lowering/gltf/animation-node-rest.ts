@@ -2,7 +2,7 @@ import ts from "typescript";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
-import { sameSource } from "../../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../../compiler/syntax.js";
 
 /** The complete node-rest construction section of parseAnimationData. */
 export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
@@ -96,11 +96,8 @@ export function lowerGltfAnimationNodeRest(context: LoweringContext): string {
             return undefined;
         },
         statement(statement, lowerer, indent) {
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const name = variable.name.text,

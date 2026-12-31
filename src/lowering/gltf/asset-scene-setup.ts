@@ -5,7 +5,7 @@ import {
     collectionBinding,
     type PinnedBinding,
 } from "../pinned-numeric-lowerer.js";
-import { sameSource } from "../../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../../compiler/syntax.js";
 import { gltfFeatureRegistry } from "./feature-registry.js";
 
 const module = "src/loader-gltf/load-gltf.ts";
@@ -86,11 +86,8 @@ export function lowerGltfAssetSceneSetup(context: LoweringContext): string {
                     );
                 return [];
             }
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (ts.isObjectBindingPattern(variable.name)) {
                     context.assertStatementShapes(
                         statement,

@@ -12,6 +12,7 @@ import {
     functionKind,
     identifierText,
     stringLiteralText,
+    soleDeclaration,
 } from "./syntax.js";
 
 /** A helper's pathname rewrites, in order: each `[from, to]` of a `pathname.replace`. */
@@ -49,18 +50,12 @@ function moduleUrlPathReplacements(
 ): ModuleUrlPathReplacements | undefined {
     const [declarationStatement, ...tail] = body.statements;
     const returned = tail.at(-1);
+    const declaration = soleDeclaration(declarationStatement);
     if (
-        !declarationStatement ||
-        !ts.isVariableStatement(declarationStatement) ||
-        declarationStatement.declarationList.declarations.length !== 1 ||
         !returned ||
         !ts.isReturnStatement(returned) ||
-        !returned.expression
-    ) {
-        return undefined;
-    }
-    const declaration = declarationStatement.declarationList.declarations[0]!;
-    if (
+        !returned.expression ||
+        !declaration ||
         !ts.isIdentifier(declaration.name) ||
         !declaration.initializer ||
         !ts.isNewExpression(declaration.initializer) ||

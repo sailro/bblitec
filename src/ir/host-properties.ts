@@ -32,10 +32,10 @@ export function refuseHostPropertyWrites(
     const check = (
         node: ts.Node,
         object: IrExpression,
-        names: readonly unknown[],
+        names: () => readonly unknown[],
     ): void => {
         if (!readsWindow(object)) return;
-        const name = names.find(
+        const name = names().find(
             (each): each is string =>
                 typeof each === "string" && isHostProperty(checker, each),
         );
@@ -58,9 +58,11 @@ export function refuseHostPropertyWrites(
                 case "delete": {
                     const { target } = expression;
                     if (target.kind === "property")
-                        check(expression.node, target.object, [target.name]);
+                        check(expression.node, target.object, () => [
+                            target.name,
+                        ]);
                     else if (target.kind === "element")
-                        check(expression.node, target.object, [
+                        check(expression.node, target.object, () => [
                             generationValue(target.index),
                         ]);
                     return;
@@ -68,16 +70,14 @@ export function refuseHostPropertyWrites(
                 case "call": {
                     const defined = definedProperties(expression);
                     if (defined)
-                        check(expression.node, defined.object, [
+                        check(expression.node, defined.object, () => [
                             ...defined.descriptors.keys(),
                         ]);
                     const [object, ...sources] =
                         libraryArguments(expression, "Object.assign") ?? [];
                     if (object)
                         for (const source of sources)
-                            check(
-                                expression.node,
-                                object,
+                            check(expression.node, object, () =>
                                 checker
                                     .getPropertiesOfType(source.type)
                                     .map((each) => each.name),

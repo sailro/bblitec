@@ -360,21 +360,13 @@ export type SplatFragmentManifest =
           fragmentSlots: { slot: string; code: string }[];
       };
 
-/**
- * One `create*ShadowGenerator` call, in reach order.
- *
- * Everything here is what the composed receiver fragment is keyed by or what
- * the PAL sizes its resources from; the light-space matrices themselves are
- * computed at run time from the light, exactly as `renderPcfShadowMap`
- * recomputes them when the light moves.
- */
-/** One mesh `setShadowTaskCasterMeshes` named, and what it carries. */
 /** Which mesh a generator casts from, before its material is resolved. */
 export interface ShadowCasterMeshManifest {
     /** Its `sceneMeshes` row. */
     meshIndex: number;
 }
 
+/** One mesh `setShadowTaskCasterMeshes` named, and what it carries. */
 interface ShadowCasterManifest extends ShadowCasterMeshManifest {
     /**
      * Its `scenePbrMaterials` row, or `null` for a material of another
@@ -454,6 +446,14 @@ export interface VolumetricFogProgramManifest {
     readonly samples: number;
 }
 
+/**
+ * One `create*ShadowGenerator` call, in reach order.
+ *
+ * Everything here is what the composed receiver fragment is keyed by or what
+ * the PAL sizes its resources from; the light-space matrices themselves are
+ * computed at run time from the light, exactly as `renderPcfShadowMap`
+ * recomputes them when the light moves.
+ */
 export interface ShadowGeneratorManifest {
     /**
      * The pinned filter. Composition maps it onto the receiver fragment's
@@ -511,13 +511,6 @@ export interface ShadowGeneratorManifest {
     dynamicCasters?: true;
 }
 
-/**
- * One `createSprite2DCustomShader` / `createBillboardCustomShader` descriptor.
- *
- * The caller's WGSL fragment body is scene data, so it travels to generation
- * rather than being read back out of the pin: what the pin owns is the
- * composition around it, which the lowerer folds from the pin's own builder.
- */
 /**
  * One bind-group entry an `EffectWrapper` declares.
  *
@@ -579,6 +572,13 @@ export interface PickDiscardRuleManifest {
     storage: { name: string; type: string; vertex: boolean }[];
 }
 
+/**
+ * One `createSprite2DCustomShader` / `createBillboardCustomShader` descriptor.
+ *
+ * The caller's WGSL fragment body is scene data, so it travels to generation
+ * rather than being read back out of the pin: what the pin owns is the
+ * composition around it, which the lowerer folds from the pin's own builder.
+ */
 export interface SpriteCustomShaderManifest {
     family: "sprite" | "billboard";
     fragment: string;
@@ -674,14 +674,6 @@ export interface SceneMeshManifest {
     shaderVariants?: readonly string[];
 }
 
-/**
- * One scene-code `createPbrMaterial(...)` call's resolved options, in creation
- * order. The pin's own `createPbrMaterial` is `{...props}` — the props ARE the
- * material record its feature derivation and extension detects read — so this
- * carries the reached option values verbatim for the composer, textures as
- * presence. Recorded by `compilePbrMaterialOptions`, which already resolves
- * every option to a static value.
- */
 /** The `setPbrSheen` options a scene stamps on a material. Values the scene
  *  computes at runtime stay in emitted C++ and are absent here, so composition
  *  replays the pinned writer's own defaults instead of inventing a number. */
@@ -815,7 +807,6 @@ export type PbrStateTarget =
       }
     | { readonly kind: "assets" };
 
-/** The composition-relevant values writes give the materials of one target. */
 /** `plugins = [...plugins, plugin]` on a list of signature `signature` gives signature `grown`. */
 export interface PbrPluginAppend {
     readonly signature: number;
@@ -823,6 +814,7 @@ export interface PbrPluginAppend {
     readonly grown: number;
 }
 
+/** The composition-relevant values writes give the materials of one target. */
 export interface PbrMaterialStateWrites {
     readonly target: PbrStateTarget;
     /** `alphaBlend` values written. */
@@ -848,6 +840,14 @@ export interface PbrMaterialStateWrites {
     readonly pluginAppends: readonly number[];
 }
 
+/**
+ * One scene-code `createPbrMaterial(...)` call's resolved options, in creation
+ * order. The pin's own `createPbrMaterial` is `{...props}` — the props ARE the
+ * material record its feature derivation and extension detects read — so this
+ * carries the reached option values verbatim for the composer, textures as
+ * presence. Recorded by `compilePbrMaterialOptions`, which already resolves
+ * every option to a static value.
+ */
 export interface ScenePbrMaterialManifest {
     readonly localCubemapCandidates?: number;
     /**
@@ -1123,20 +1123,6 @@ export interface CompiledShaderUniformDefault {
 }
 
 /**
- * One Babylon NME graph a scene handed `parseNodeMaterialFromSnippet`.
- *
- * The graph is carried whole rather than summarised: what it means is the
- * pin's own compiler to decide, and composition runs that compiler over
- * exactly these bytes.
- *
- * Two routes reach one, because the corpus writes graphs both ways. A module
- * that exports the object outright is read as data — the fold, and the one to
- * prefer, because a literal cannot drift. A module that *builds* its graph at
- * load (id counters, spread-composed inputs, arrays it pushes into) is code
- * this compiler does not lower, so it is executed instead, exactly as a drawn
- * atlas and a computed pixel buffer are.
- */
-/**
  * One shadow generator a node material receives from.
  *
  * `_shadowType` is the whole of what the pin reads off the generator, and
@@ -1164,6 +1150,20 @@ export interface NodeMaterialBlockEmitter {
     module: string;
 }
 
+/**
+ * One Babylon NME graph a scene handed `parseNodeMaterialFromSnippet`.
+ *
+ * The graph is carried whole rather than summarised: what it means is the
+ * pin's own compiler to decide, and composition runs that compiler over
+ * exactly these bytes.
+ *
+ * Two routes reach one, because the corpus writes graphs both ways. A module
+ * that exports the object outright is read as data — the fold, and the one to
+ * prefer, because a literal cannot drift. A module that *builds* its graph at
+ * load (id counters, spread-composed inputs, arrays it pushes into) is code
+ * this compiler does not lower, so it is executed instead, exactly as a drawn
+ * atlas and a computed pixel buffer are.
+ */
 export type CompiledNodeMaterial = {
     hasInstances?: boolean;
     /**
@@ -1208,16 +1208,6 @@ export type CompiledNodeMaterial = {
 );
 
 /**
- * The scene's whole node-particle program: every set it built, the ordered
- * calls it made on their systems, and which of those systems it froze.
- *
- * It IS the bake request `src/pinned-node-particle.ts` replays -- one record
- * per SCENE rather than per set, because the deterministic seed a scene
- * installs is global, so a scene stepping two sets draws one random sequence
- * across both. Only `synced` is this side's: the compiler refuses a second
- * write to one frozen state, which the driver has no opinion about.
- */
-/**
  * A `createTexture2DFromPixels` call, as the bake driver replays it: the
  * executed module that produces the bytes, the size the call named, and the
  * sampler literals it passed, in the pin's own spelling.
@@ -1245,6 +1235,16 @@ interface NodeParticleTextureAssignment extends PixelsTextureSource {
     system: number;
 }
 
+/**
+ * The scene's whole node-particle program: every set it built, the ordered
+ * calls it made on their systems, and which of those systems it froze.
+ *
+ * It IS the bake request `src/pinned-node-particle.ts` replays -- one record
+ * per SCENE rather than per set, because the deterministic seed a scene
+ * installs is global, so a scene stepping two sets draws one random sequence
+ * across both. Only `synced` is this side's: the compiler refuses a second
+ * write to one frozen state, which the driver has no opinion about.
+ */
 export interface CompiledNodeParticles extends Omit<
     NodeParticleBakeRequest,
     "sets" | "billboards" | "registrations"
@@ -1559,15 +1559,6 @@ export type PostProcessOptionValue =
     | readonly number[];
 
 /**
- * One reached post-process pass, in reach order.
- *
- * The pin builds every effect on one `createPostProcessTask`, so what varies
- * between two passes is the `_shader` record its factory hands over — which is
- * why this carries the entry point and the options that reach the composed
- * text, and nothing about the pass itself. `shaderIndex` is the reach order,
- * which is the generated shader table's index order.
- */
-/**
  * One reached composite pass, in reach order.
  *
  * What its passes are is the pin's own factory's to say, so this carries only
@@ -1587,6 +1578,15 @@ export interface PostProcessCompositeManifest {
     readonly scalarAccesses?: readonly string[];
 }
 
+/**
+ * One reached post-process pass, in reach order.
+ *
+ * The pin builds every effect on one `createPostProcessTask`, so what varies
+ * between two passes is the `_shader` record its factory hands over — which is
+ * why this carries the entry point and the options that reach the composed
+ * text, and nothing about the pass itself. `shaderIndex` is the reach order,
+ * which is the generated shader table's index order.
+ */
 export interface PostProcessTaskManifest {
     shaderIndex: number;
     /** The Babylon Lite entry point the pass was created through. */

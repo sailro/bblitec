@@ -10,7 +10,11 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { sameSource, declaredKey } from "../compiler/syntax.js";
+import {
+    sameSource,
+    declaredKey,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** Source validation, level iteration and task closures over PAL-owned mip bindings. */
 export function lowerComputeTextureMipmaps(
@@ -215,13 +219,12 @@ export function lowerComputeTextureMipmaps(
                     return [`${indent}prepared.push_back(bind_group);`];
                 }
             }
+            const declaration = soleDeclaration(node);
             if (
-                !ts.isVariableStatement(node) ||
-                node.declarationList.declarations.length !== 1
+                !declaration ||
+                !ts.isIdentifier(declaration.name) ||
+                !declaration.initializer
             )
-                return undefined;
-            const declaration = node.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
                 return undefined;
             const name = declaration.name.text,
                 init = declaration.initializer;

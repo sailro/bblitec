@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { featureMacroInclude } from "../feature-macros.js";
 import {
@@ -293,11 +294,8 @@ function factoryScope(context: LoweringContext): PinnedNumericScope {
                     "#endif",
                 ];
             }
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

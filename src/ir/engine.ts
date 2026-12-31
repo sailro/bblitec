@@ -113,6 +113,7 @@ import {
     generationTruthy,
     isGenerationScalar,
     knownMethodCall,
+    takesRight,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./fold.js";
@@ -655,7 +656,6 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker, !pageRealm);
     // Once the folds and the settled awaits took theirs.
     hoistNestedAwaits(program, checker);
-    recordLocalInitializers(program, checker);
     // A settled frame yield's promise is gone: its executor's functions too.
     const settledAwaits = [
         ...helpers,
@@ -1380,6 +1380,16 @@ let changedLiterals = new WeakSet<IrLocal>();
 let literalWrites: () => LiteralAliases = () => {
     throw new Error("Missing literal alias analysis.");
 };
+
+/** Runs a compilation, whose program and checker nothing keeps for its literals once it ends. */
+export function withLiteralWrites<T>(compile: () => T): T {
+    const outer = literalWrites;
+    try {
+        return compile();
+    } finally {
+        literalWrites = outer;
+    }
+}
 
 /**
  * Whether the run reads of the literal a local holds from its start what
@@ -2469,7 +2479,7 @@ function closeHeldLocals(
 }
 
 /** Each local's stored `type`s (`input.type = "file"`), as generation knows them (`recordLocalInitializers`). */
-let storedTypes = new Map<
+let storedTypes = new WeakMap<
     IrLocal,
     (GenerationValue | typeof UNKNOWN_AT_GENERATION)[]
 >();
@@ -2493,7 +2503,7 @@ function recordLocalInitializers(
 ): void {
     knownArgumentCache = new WeakMap();
     const reads = new Map<IrLocal, number>();
-    storedTypes = new Map();
+    storedTypes = new WeakMap();
     unwritten = unwrittenCalls(program);
     const typeAssigns: { local: IrLocal; value: IrExpression | undefined }[] =
         [];
@@ -3283,13 +3293,9 @@ export function generationValue(
                     isPathPartialRecord(expression.left)
                     ? generationValue(expression.right)
                     : left;
-            const takesRight =
-                expression.operator === "||"
-                    ? !left
-                    : expression.operator === "&&"
-                      ? Boolean(left)
-                      : left === null || left === undefined;
-            return takesRight ? generationValue(expression.right) : left;
+            return takesRight(expression.operator, left)
+                ? generationValue(expression.right)
+                : left;
         }
         case "call":
             return generationCall(expression);
@@ -3323,10 +3329,6 @@ export function nativeTypeof(
         : undefined;
 }
 
-/**
- * What a path holds a local at (`withPathValues`), or a member chain of it
- * (`opts.tone`); undefined for another expression.
- */
 /** Whether `expression` is a local or path member currently bound to a partial generation record (`partialRecordValues`). */
 function isPathPartialRecord(expression: IrExpression): boolean {
     const onPath = pathMember(expression);
@@ -3360,6 +3362,10 @@ function isPathNonNullish(
     return false;
 }
 
+/**
+ * What a path holds a local at (`withPathValues`), or a member chain of it
+ * (`opts.tone`); undefined for another expression.
+ */
 export function pathMember(
     expression: IrExpression,
 ): { readonly value: GenerationValue } | undefined {
@@ -8590,12 +8596,6 @@ export function conditionalOptionLiteral(
 }
 
 /**
- * An object literal's fields by name: a plain literal's, or the data
- * members of a literal of data members alone (`object-members`, a case
- * split's resolved spreads), the last setting a name winning; undefined
- * for another value.
- */
-/**
  * A Texture2D facade object wrapping a `RenderTarget`'s color attachment
  * (`{ get view() { return rt._colorView!; }, sampler, _sampleType } as unknown as Texture2D`):
  * returns the underlying `RenderTarget` expression, or undefined for another expression.
@@ -8664,6 +8664,12 @@ export function renderTargetColorWrap(
     return undefined;
 }
 
+/**
+ * An object literal's fields by name: a plain literal's, or the data
+ * members of a literal of data members alone (`object-members`, a case
+ * split's resolved spreads), the last setting a name winning; undefined
+ * for another value.
+ */
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {
@@ -11957,11 +11963,20 @@ function inlineGlobalAliases(
 ): void {
     const aliases = new Map<IrLocal, IrExpression>();
     for (const fn of program.functions)
-        for (const local of fn.locals) {
-            const initializer = localInitializer(local);
-            if (initializer && isGlobalObject(initializer))
-                aliases.set(local, initializer);
-        }
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned &&
+                    isGlobalObject(statement.initializer)
+                )
+                    aliases.set(statement.local, statement.initializer);
+            },
+        );
+    const declarations = new Map(aliases);
     /** The global object `value` names, itself or through an alias. */
     const named = (value: IrExpression | undefined) => {
         const read = value && unview(value);
@@ -12032,12 +12047,12 @@ function inlineGlobalAliases(
     }
     for (const local of others) aliases.delete(local);
     if (aliases.size === 0) return;
-    const declarations = new Set(
-        [...aliases.keys()].map((local) => localInitializer(local)),
+    const dropped = new Set(
+        [...aliases.keys()].map((local) => declarations.get(local)),
     );
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
-            if (declarations.has(expression))
+            if (dropped.has(expression))
                 return {
                     node: expression.node,
                     type: expression.type,

@@ -9,13 +9,9 @@ import ts from "typescript";
 import { stringLiteral } from "../cpp-literals.js";
 import { jsNamedError } from "../compiler/js-cpp-spelling.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { lightKinds, nativeLightKind } from "../compiler/types.js";
-import {
-    soleDeclaration,
-    type LoweredSource,
-    type LoweringContext,
-} from "./context.js";
+import type { LoweredSource, LoweringContext } from "./context.js";
 import { pinnedErrorCode, pinnedErrorMessage } from "./pinned-error.js";
 import {
     lowerPinnedFunction,

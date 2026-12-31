@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -93,10 +94,7 @@ export class LightLowerer {
                 name,
             );
             const owner = initializer.parent.parent.parent;
-            if (
-                !ts.isVariableStatement(owner) ||
-                owner.declarationList.declarations.length !== 1
-            )
+            if (!ts.isVariableStatement(owner) || !soleDeclaration(owner))
                 this.context.contractError(
                     initializer,
                     "Expected one spot state declaration.",

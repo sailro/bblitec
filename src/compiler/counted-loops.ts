@@ -8,6 +8,7 @@ import {
     variableKind,
     type VariableKind,
     type WriteSite,
+    soleDeclaration,
 } from "./syntax.js";
 
 /** A comparison of a loop counter against its bound, the counter on the left. */
@@ -82,15 +83,12 @@ function countedLoopShape(
     loop: ts.ForStatement,
     symbolOf: (identifier: ts.Identifier) => ts.Symbol | undefined,
 ): CountedLoopShape | undefined {
-    const list = loop.initializer;
+    const declaration = soleDeclaration(loop.initializer);
     if (
-        !list ||
-        !ts.isVariableDeclarationList(list) ||
-        list.declarations.length !== 1
+        !declaration ||
+        !ts.isIdentifier(declaration.name) ||
+        !declaration.initializer
     )
-        return undefined;
-    const declaration = list.declarations[0]!;
-    if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
         return undefined;
     const symbol = symbolOf(declaration.name);
     if (!symbol) return undefined;
@@ -101,7 +99,7 @@ function countedLoopShape(
     return {
         binding: declaration.name,
         symbol,
-        keyword: variableKind(list),
+        keyword: variableKind(declaration),
         start: declaration.initializer,
         ...condition(loop.condition, names),
         ...step(loop.incrementor, names),

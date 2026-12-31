@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import {
     lowerPinnedBody,
@@ -101,11 +102,8 @@ export function lowerGltfSkeletonPose(context: LoweringContext): string {
         expression,
 
         statement(node, numeric, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const variable = node.declarationList.declarations[0]!;
+            const variable = soleDeclaration(node);
+            if (variable) {
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 const name = variable.name.text;

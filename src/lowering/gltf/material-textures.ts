@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import { gltfJsonPath } from "./shared.js";
@@ -112,13 +113,9 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
                     .join(", ")}}, std::nullopt}`;
             },
             statement(statement, lowerer, indent) {
+                const variable = soleDeclaration(statement);
                 if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const variable = statement.declarationList.declarations[0]!;
-                if (
+                    !variable ||
                     !ts.isIdentifier(variable.name) ||
                     !variable.initializer ||
                     !ts.isArrowFunction(variable.initializer)
@@ -254,12 +251,7 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
             ];
             for (const [index, name] of resourceBindings.entries()) {
                 const statement = statements[index];
-                const variable =
-                    statement &&
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                        ? statement.declarationList.declarations[0]
-                        : undefined;
+                const variable = soleDeclaration(statement);
                 if (
                     !variable ||
                     !ts.isIdentifier(variable.name) ||
@@ -350,13 +342,9 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
                     : path;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
+                const variable = soleDeclaration(statement);
+                if (!variable || !ts.isIdentifier(variable.name))
                     return undefined;
-                const variable = statement.declarationList.declarations[0]!;
-                if (!ts.isIdentifier(variable.name)) return undefined;
                 const name = variable.name.text,
                     init =
                         variable.initializer &&

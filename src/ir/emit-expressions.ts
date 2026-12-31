@@ -712,26 +712,8 @@ export function spellNatural(
                     "A JSON document generation decoded is read at run time.",
                 );
             return this.constant(expression.value);
-        case "local": {
-            const read = this.readLocal(expression.local, scope, node);
-            if (this.storage.boxedRead(expression))
-                return {
-                    cpp: this.convertSpelled(read, "value", node),
-                    held: "value",
-                };
-            const narrowed = this.heldOf(expression);
-            if (
-                variantOf(read.held) !== undefined &&
-                !heldEquals(read.held, narrowed) &&
-                narrowed !== "value" &&
-                narrowed !== "void"
-            )
-                return {
-                    cpp: this.convertSpelled(read, narrowed, node),
-                    held: narrowed,
-                };
-            return this.slotRead(expression, read);
-        }
+        case "local":
+            return localValue.call(this, expression, scope);
         case "this":
             if (!scope.self)
                 return refuse(node, "`this` outside a method is not spelled.");
@@ -850,285 +832,10 @@ export function spellNatural(
             );
         case "optional-chain":
             return this.optionalChain(expression.value, kind, scope, node);
-        case "property": {
-            if (expression.optional)
-                return refuse(
-                    node,
-                    "An optional link outside its optional chain is not spelled.",
-                );
-            // A field of the struct a call's body returns by value.
-            const owner = unview(expression.object);
-            if (this.stackStructs.calls.has(owner)) {
-                const struct = this.stackStruct(owner, scope);
-                const member = this.nativeField(
-                    structOf(struct.held)!,
-                    expression.name,
-                    node,
-                );
-                return {
-                    cpp: `${struct.cpp}.${member.cpp}`,
-                    held: member.held,
-                };
-            }
-            // A field of a struct on the stack, read through the
-            // local's address: its own, whatever an engine object's
-            // property of that name is.
-            if (
-                owner.kind === "local" &&
-                this.stackStructs.locals.has(owner.local)
-            ) {
-                const struct = this.readLocal(owner.local, scope, node);
-                const member = this.nativeField(
-                    structOf(struct.held)!,
-                    expression.name,
-                    node,
-                );
-                return {
-                    cpp: `${struct.cpp}->${member.cpp}`,
-                    held: member.held,
-                };
-            }
-            // A read the engine reach spelled whole, its object unread.
-            const whole =
-                this.engineProgram &&
-                this.engine(node, scope).wholeRead(expression);
-            if (whole)
-                return this.engineResult(whole, this.heldOf(expression), node);
-            const surface = this.surfaceCanvasRead(expression, scope);
-            if (surface) return surface;
-            const path = this.enginePathRead(expression, scope);
-            if (path) return path;
-            // A lane's component of an engine object (`mesh.position.y`).
-            const lane = this.engineVectorComponentRead(expression, scope);
-            if (lane) return lane;
-            const target = this.renderTaskTargetRead(expression, scope);
-            if (target) return target;
-            // A dynamic CSSStyleDeclaration (e.g. `getComputedStyle(el)` or
-            // a parameter accepting either `el.style` or a computed style):
-            // dispatch between retained element inline style and JS object read.
-            if (
-                domViewOf(expression.object) === "style" &&
-                this.heldOf(expression.object) === "value"
-            ) {
-                const styleVal = this.expression(
-                    expression.object,
-                    "value",
-                    scope,
-                );
-                const engineCpp = this.intrinsicSpelling(node, scope).engine();
-                const cssProp = stringLiteral(
-                    nativeUiStyleProperty(expression.name),
-                );
-                const jsProp = stringLiteral(expression.name);
-                const cache = this.cache("PropertyCache");
-                if (engineCpp) {
-                    return {
-                        cpp: `[&](const bbl::ir::Value& s) -> std::string { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementRef>(s)) return ${uiGetStylePropertyCpp(engineCpp, "*h", cssProp)}; return bbl::ir::to_string(bbl::ir::get(s, ${jsProp}, ${cache})); }(${styleVal})`,
-                        held: "string",
-                    };
-                }
-                return {
-                    cpp: `bbl::ir::to_string(bbl::ir::get(${styleVal}, ${jsProp}, ${cache}))`,
-                    held: "string",
-                };
-            }
-            // An engine object's property is the engine's.
-            if (this.engineTypeOf(expression.object, true))
-                return this.slotRead(
-                    expression,
-                    this.engineResult(
-                        this.engine(node, scope).read(
-                            this.propertyObjectOperand(
-                                expression.object,
-                                scope,
-                            ),
-                            expression.name,
-                            expression,
-                        ),
-                        this.heldOf(expression),
-                        node,
-                    ),
-                );
-            const kindRead = this.engineKindRead(expression, scope);
-            if (kindRead) return kindRead;
-            const object = this.spell(expression.object, scope);
-            return this.propertyRead(
-                expression.object.kind === "local"
-                    ? { ...object, local: expression.object.local }
-                    : object,
-                expression.name,
-                node,
-                expression,
-                scope.selecting ? scope.selectorReads : undefined,
-                scope.selecting ? scope.selectorValues : undefined,
-            );
-        }
-        case "element": {
-            if (expression.optional)
-                return refuse(
-                    node,
-                    "An optional link outside its optional chain is not spelled.",
-                );
-            // A read the engine reach spelled whole, its object unread.
-            const whole =
-                this.engineProgram &&
-                this.engine(node, scope).wholeRead(expression, () =>
-                    this.engineOperand(expression.index, scope),
-                );
-            if (whole)
-                return this.engineResult(whole, this.heldOf(expression), node);
-            const named = this.namedEngineRead(expression, scope);
-            if (named) return named;
-            const container = this.unwrapNativeHeld(
-                held(this.storage.representation(expression.object)),
-            );
-            // A map entry's key or value.
-            const entry = entryOf(container);
-            if (entry) {
-                const at = constantIndex(expression.index);
-                if (at !== 0 && at !== 1)
-                    return refuse(
-                        node,
-                        "A native map entry is read at its index 0 or 1.",
-                    );
-                const object = this.operand(expression.object, scope);
-                return this.sequenced([object], ([pair]) => ({
-                    cpp: `${pair!}.${at === 0 ? "first" : "second"}`,
-                    held: at === 0 ? entry.key : entry.value,
-                }));
-            }
-            const record = structOf(container);
-            if (record !== undefined) {
-                const object = this.presentNativeOperand(
-                    this.operand(expression.object, scope),
-                    node,
-                );
-                // A tuple's element at a constant index: its field.
-                const at = constantIndex(expression.index);
-                if (
-                    at !== undefined &&
-                    this.nativeStruct(record).length !== undefined
-                ) {
-                    const field = this.nativeField(record, String(at), node);
-                    return this.sequenced([object], ([values]) => ({
-                        cpp: `${values!}->${field.cpp}`,
-                        held: field.held,
-                    }));
-                }
-                const index = this.operand(expression.index, scope);
-                // At a key its type names a field of: that field.
-                const names = stringLiteralValues(expression.index.type);
-                if (names) {
-                    const kind = held(this.storage.representation(expression));
-                    return this.sequenced([object, index], ([values, key]) => ({
-                        cpp: this.keyedFieldRead(
-                            record,
-                            values!,
-                            this.convert(key!, index.held, "string", node),
-                            names,
-                            kind,
-                            node,
-                        ),
-                        held: kind,
-                    }));
-                }
-                return this.sequenced([object, index], ([values, key]) =>
-                    this.recordRead(
-                        record,
-                        values!,
-                        key!,
-                        index.held,
-                        held(this.storage.representation(expression)),
-                        node,
-                    ),
-                );
-            }
-            const elements =
-                indexedElements(container) ?? variantNumbers(container);
-            if (elements)
-                return this.nativeElementRead(expression, elements, scope);
-            this.dynamicReceiver(expression.object, "An element read", node);
-            // A string a function indexes, through its code units.
-            const indexed = unview(expression.object);
-            if (
-                indexed.kind === "local" &&
-                this.hasStringIndex(scope.function, indexed.local) &&
-                this.heldOf(expression.index) === "number"
-            )
-                return {
-                    cpp: `bbl::ir::string_element(${this.localName(indexed.local)}_units, ${this.expression(expression.index, "number", scope)})`,
-                    held: "value",
-                };
-            const object = this.operand(expression.object, scope);
-            const key = this.operand(expression.index, scope);
-            const boxedArray = object.held === "value" && key.held === "number";
-            return this.sequenced([object, key], ([held, value]) => {
-                if (
-                    boxedArray &&
-                    this.storage.mayBox(expression.object).length > 0
-                )
-                    return this.boxedNativeRead(
-                        expression,
-                        [
-                            (held === object.cpp
-                                ? object.borrowed
-                                : undefined) ?? held!,
-                            value!,
-                        ],
-                        ([from, at]) =>
-                            this.elementRead(
-                                { cpp: from!, held: "value" },
-                                { cpp: at!, held: "number", simple: true },
-                                node,
-                                true,
-                                expression.object.type,
-                            ),
-                        (native, [values, at]) => {
-                            const elements = indexedElements(native);
-                            return (
-                                elements &&
-                                this.nativeElement(
-                                    values!,
-                                    at!,
-                                    elements,
-                                    this.heldOf(expression),
-                                    node,
-                                )
-                            );
-                        },
-                    );
-                return this.elementRead(
-                    {
-                        cpp: held!,
-                        held: object.held,
-                        // Read in place (no temporary took it first).
-                        ...(held === object.cpp && object.borrowed
-                            ? { borrowed: object.borrowed }
-                            : {}),
-                    },
-                    {
-                        cpp: value!,
-                        held: key.held,
-                        ...(value === key.cpp
-                            ? {
-                                  ...(key.identifier
-                                      ? { identifier: true as const }
-                                      : {}),
-                                  ...(key.simple
-                                      ? { simple: true as const }
-                                      : {}),
-                              }
-                            : { identifier: true as const }),
-                    },
-                    node,
-                    !key.effects || key.constant,
-                    expression.object.type,
-                    key.held === "number"
-                        ? this.typedHandle(expression.object, scope)
-                        : undefined,
-                );
-            });
-        }
+        case "property":
+            return propertyValue.call(this, expression, scope);
+        case "element":
+            return elementValue.call(this, expression, scope);
         case "call":
             return this.call(expression, scope);
         case "new":
@@ -1164,65 +871,8 @@ export function spellNatural(
                 };
             return this.nativeClosure(expression, kind, scope);
         }
-        case "unary": {
-            // `typeof context.createStereoPanner`: a method the
-            // platform declares on an engine object, a function.
-            const tested = unview(expression.operand);
-            const declaration =
-                tested.kind === "property"
-                    ? tested.type.getSymbol()?.declarations?.[0]
-                    : undefined;
-            if (
-                expression.operator === "typeof" &&
-                tested.kind === "property" &&
-                !tested.optional &&
-                this.engineTypeOf(tested.object) &&
-                declaration &&
-                ts.isMethodSignature(declaration) &&
-                declarationOrigin(declaration) === "dom"
-            )
-                return {
-                    cpp: hasEffects(tested.object, true)
-                        ? `(static_cast<void>(${this.unconverted(tested.object, scope).cpp}), std::string("function"))`
-                        : 'std::string("function")',
-                    held: "string",
-                };
-            // `typeof ResizeObserver`: a Window interface native
-            // represents; `typeof navigator.getGamepads`: a function it
-            // calls.
-            const represented =
-                expression.operator === "typeof" && tested.kind === "global"
-                    ? (windowInterfaceTypeof(
-                          tested.name,
-                          this.engineProgram?.facts.realm === true,
-                      ) ??
-                      (tested.name.includes(".") &&
-                      IR_INTRINSICS.has(tested.name) &&
-                      tested.type.getCallSignatures().length > 0
-                          ? "function"
-                          : undefined))
-                    : undefined;
-            const native =
-                expression.operator === "typeof"
-                    ? nativeTypeof(expression.operand)
-                    : undefined;
-            if (represented ?? native)
-                return {
-                    cpp: `std::string(${stringLiteral((represented ?? native)!)})`,
-                    held: "string",
-                };
-            return this.unary(
-                expression.operator,
-                expression.operator === "typeof"
-                    ? this.unconverted(expression.operand, scope)
-                    : this.operand(
-                          expression.operand,
-                          scope,
-                          expression.operator === "!",
-                      ),
-                node,
-            );
-        }
+        case "unary":
+            return unaryValue.call(this, expression, scope);
         case "binary":
             // The class operand of instanceof is a class of the program, not a value.
             if (expression.operator === "instanceof")
@@ -1264,326 +914,18 @@ export function spellNatural(
                 rightCheap,
             );
         }
-        case "conditional": {
-            // Flatten right-nested conditional chains (`a ? x : b ? y : ...`)
-            // into a single immediate lambda with flat `if (...) return ...;`
-            // statements once deep enough, so multi-variant case-split chains
-            // stay below MSVC's 128-level nested block/expression limit (C1061)
-            // without altering small 1-3 arm ternaries.
-            const branches: {
-                test: IrExpression;
-                then: IrExpression;
-            }[] = [];
-            let tail: IrExpression = expression;
-            while (tail.kind === "conditional") {
-                branches.push({ test: tail.test, then: tail.then });
-                tail = tail.otherwise;
-            }
-            if (branches.length >= 4) {
-                const cachesBefore = this.caches.length;
-                const tempsBefore = this.temporaries;
-                const selector = this.selectorScope(scope, branches);
-                const localSelectorReads =
-                    !selector && branches.length >= 16
-                        ? new Map<string, string>()
-                        : undefined;
-                const selectorValues: SelectorValueCache | undefined =
-                    (selector || localSelectorReads) &&
-                    this.canHoistSelectorValues(branches)
-                        ? {
-                              entries: new Map(),
-                              localIndex: selector !== undefined,
-                          }
-                        : undefined;
-                const testScope: Scope = selector
-                    ? {
-                          ...selector,
-                          selectorValues,
-                      }
-                    : localSelectorReads
-                      ? {
-                            ...scope,
-                            selectorReads: localSelectorReads,
-                            selectorValues,
-                            selecting: true,
-                        }
-                      : { ...scope, selectorValues: undefined };
-                const factored = this.factorConditionalArms(
-                    branches.map((branch) => branch.then),
-                    tail,
-                    scope,
-                );
-                const armScope: Scope = factored.map.size
-                    ? { ...scope, factoredCalls: factored.map }
-                    : scope;
-                const allArms = [
-                    ...branches.map((branch) => branch.then),
-                    tail,
-                ];
-                const classes: IrExpression[] = [];
-                const armClass: number[] = [];
-                for (const arm of allArms) {
-                    let found = -1;
-                    for (let c = 0; c < classes.length; c++) {
-                        if (this.sameLoweredExpr(classes[c]!, arm, armScope)) {
-                            found = c;
-                            break;
-                        }
-                    }
-                    if (found < 0) {
-                        found = classes.length;
-                        classes.push(arm);
-                    }
-                    armClass.push(found);
-                }
-                const {
-                    value: { tests, classCpp },
-                    awaitNode: branchAwait,
-                } = this.trackAwait(() => ({
-                    tests: branches.map((branch) =>
-                        this.test(branch.test, testScope),
-                    ),
-                    classCpp: classes.map((rep) =>
-                        this.expression(rep, kind, armScope),
-                    ),
-                }));
-                const emitted = branches.map((_, index) => ({
-                    test: tests[index]!,
-                    then: classCpp[armClass[index]!]!,
-                }));
-                const tailClass = armClass[branches.length]!;
-                const otherwise = classCpp[tailClass]!;
-                if (branchAwait === undefined) {
-                    const localPrologue: string[] = [];
-                    for (const cacheName of localSelectorReads?.values() ?? [])
-                        localPrologue.push(
-                            `[[maybe_unused]] auto& ${cacheName} = ${this.cache("PropertyCache")};`,
-                        );
-                    if (!selector && selectorValues)
-                        localPrologue.push(
-                            ...this.selectorValuePrologue(
-                                selectorValues.entries,
-                            ),
-                        );
-                    localPrologue.push(...factored.helpers);
-                    let body: string;
-                    if (selector) {
-                        body = this.selectedBranch(
-                            scope,
-                            emitted,
-                            otherwise,
-                            selectorValues?.entries,
-                        );
-                    } else if (classes.length === 1) {
-                        const runTests = tests.map(
-                            (test) => `if (${test.cpp}) return;`,
-                        );
-                        body = `[&]() -> void {\n${runTests.join("\n")}\n}();\nreturn ${otherwise};`;
-                    } else if (classes.length < allArms.length) {
-                        const pickLines = tests.map(
-                            (test, index) =>
-                                `if (${test.cpp}) return ${armClass[index]!};`,
-                        );
-                        const cases = classCpp.flatMap((cpp, classIndex) =>
-                            classIndex === tailClass
-                                ? []
-                                : [`case ${classIndex}: return ${cpp};`],
-                        );
-                        body = `switch ([&]() -> int {\n${pickLines.join("\n")}\nreturn ${tailClass};\n}()) {\n${cases.join("\n")}\ndefault: return ${otherwise};\n}`;
-                    } else {
-                        body = [
-                            ...emitted.map(
-                                ({ test, then }) =>
-                                    `if (${test.cpp}) return ${then};`,
-                            ),
-                            `return ${otherwise};`,
-                        ].join("\n");
-                    }
-                    const fullBody = localPrologue.length
-                        ? `${localPrologue.join("\n")}\n${body}`
-                        : body;
-                    return {
-                        cpp: this.immediate(
-                            this.heldType(kind),
-                            `\n${fullBody}\n`,
-                            undefined,
-                        ),
-                        held: kind,
-                    };
-                }
-                // Fallback when an arm awaits: rewind caches/temps from the
-                // discarded pass and re-emit without local lambda-scoped
-                // helpers/selector reads so the ternary stays valid in the coroutine.
-                if (localSelectorReads?.size || factored.helpers.length) {
-                    this.caches.length = cachesBefore;
-                    this.temporaries = tempsBefore;
-                    const fallback = this.trackAwait(() => ({
-                        emitted: branches.map((branch) => ({
-                            test: this.test(branch.test, scope),
-                            then: this.expression(branch.then, kind, scope),
-                        })),
-                        otherwise: this.expression(tail, kind, scope),
-                    }));
-                    let cpp = fallback.value.otherwise;
-                    for (
-                        let i = fallback.value.emitted.length - 1;
-                        i >= 0;
-                        i--
-                    ) {
-                        const { test, then } = fallback.value.emitted[i]!;
-                        cpp = `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${cpp})`;
-                    }
-                    return {
-                        cpp,
-                        held: kind,
-                        ...(fallback.awaitNode !== undefined
-                            ? { awaitNode: fallback.awaitNode }
-                            : {}),
-                    };
-                }
-                let cpp = otherwise;
-                for (let i = emitted.length - 1; i >= 0; i--) {
-                    const { test, then } = emitted[i]!;
-                    cpp = `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${cpp})`;
-                }
-                return {
-                    cpp,
-                    held: kind,
-                    awaitNode: branchAwait,
-                };
-            }
-            const {
-                value: { test, then, otherwise },
-                awaitNode: branchAwait,
-            } = this.trackAwait(() => ({
-                test: this.test(expression.test, scope),
-                then: this.expression(expression.then, kind, scope),
-                otherwise: this.expression(expression.otherwise, kind, scope),
-            }));
-            // A class type's branches are values of it.
-            const classType =
-                kind === "value" ||
-                kind === "string" ||
-                kind === "bigint" ||
-                optionalOf(kind) !== undefined;
-            if (classType && branchAwait === undefined)
-                return {
-                    cpp: this.immediate(
-                        this.heldType(kind),
-                        {
-                            test: asOperand(test, CPP_PRECEDENCE.logicalOr),
-                            then: { value: then },
-                            otherwise: { value: otherwise },
-                        },
-                        undefined,
-                    ),
-                    held: kind,
-                };
-            return {
-                cpp: `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${otherwise})`,
-                held: kind,
-                ...(branchAwait ? { awaitNode: branchAwait } : {}),
-            };
-        }
+        case "conditional":
+            return conditionalValue.call(this, expression, kind, scope);
         case "assign":
             return this.assignment(expression, kind, scope);
         case "update":
             return this.update(expression, kind, scope);
         case "template":
             return this.template(expression, scope);
-        case "await": {
-            if (!scope.async)
-                return refuse(node, "An await outside an async function.");
-            this.recordAwait(node);
-            // The call of an async function whose promise stays native:
-            // its coroutine's native promise, awaited directly.
-            const awaited = unview(expression.value);
-            if (
-                awaited.kind === "call" &&
-                awaited.callee.kind === "function" &&
-                this.storage.settled(awaited.callee.function)
-            ) {
-                const called = this.call(awaited, scope, true);
-                return {
-                    cpp: `(co_await ${called.cpp})`,
-                    held: called.held,
-                    awaitNode: node,
-                };
-            }
-            const closedTargets =
-                awaited.kind === "call"
-                    ? this.storage.closedMethodTargets(awaited)
-                    : undefined;
-            if (
-                awaited.kind === "call" &&
-                closedTargets !== undefined &&
-                closedTargets.length === 1 &&
-                this.storage.settled(closedTargets[0]!.fn) !== undefined
-            ) {
-                const called = this.call(awaited, scope);
-                const inner = promiseOf(this.unwrapNativeHeld(called.held));
-                if (inner !== undefined) {
-                    const present = this.presentNative(called, node);
-                    return {
-                        cpp: `(co_await ${present.cpp})`,
-                        held: inner,
-                        awaitNode: node,
-                    };
-                }
-            }
-            const spelled = this.spell(expression.value, scope);
-            const inner = promiseOf(this.unwrapNativeHeld(spelled.held));
-            if (inner !== undefined) {
-                const present = this.presentNative(spelled, node);
-                return {
-                    cpp: `(co_await ${present.cpp})`,
-                    held: inner,
-                    awaitNode: node,
-                };
-            }
-            // A native value no promise is among: itself, a turn later.
-            if (nativeHeld(spelled.held) && !variantOf(spelled.held))
-                return {
-                    cpp: `(co_await bbl::js::Promise<${this.heldType(spelled.held)}>::resolved(${spelled.cpp}))`,
-                    held: spelled.held,
-                    awaitNode: node,
-                };
-            return {
-                cpp: `(co_await bbl::ir::awaited(${this.convertSpelled(spelled, "value", node)}))`,
-                held: "value",
-                awaitNode: node,
-            };
-        }
-        case "view": {
-            // A literal of a Texture2D's GPU parts cast to one (`TEXTURE2D_PARTS`),
-            // or a facade wrapping a RenderTarget's `_colorView`.
-            const isTextureView = this.engineTypeOf(expression) === "texture";
-            const parts = isTextureView
-                ? objectFields(expression.value)
-                : undefined;
-            if (parts && texture2DParts(parts))
-                return this.engineResult(
-                    this.engine(node, scope).partsTexture(
-                        (name) => this.engineOperand(parts.get(name)!, scope),
-                        node,
-                    ),
-                    kind,
-                    node,
-                );
-            const rtWrap = isTextureView
-                ? renderTargetColorWrap(expression.value, scope.visible)
-                : undefined;
-            if (rtWrap)
-                return this.engineResult(
-                    this.engine(node, scope).renderTargetColorTexture(
-                        this.engineOperand(rtWrap, scope),
-                        node,
-                    ),
-                    kind,
-                    node,
-                );
-            return this.spell(expression.value, scope);
-        }
+        case "await":
+            return awaitedValue.call(this, expression, scope);
+        case "view":
+            return viewedValue.call(this, expression, kind, scope);
         case "sequence": {
             const parts = expression.expressions.map((part) =>
                 this.spell(part, scope),
@@ -1595,6 +937,762 @@ export function spellNatural(
             };
         }
     }
+}
+
+/** A local's value, as the expression reads it. */
+function localValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "local" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    const read = this.readLocal(expression.local, scope, node);
+    if (this.storage.boxedRead(expression))
+        return {
+            cpp: this.convertSpelled(read, "value", node),
+            held: "value",
+        };
+    const narrowed = this.heldOf(expression);
+    if (
+        variantOf(read.held) !== undefined &&
+        !heldEquals(read.held, narrowed) &&
+        narrowed !== "value" &&
+        narrowed !== "void"
+    )
+        return {
+            cpp: this.convertSpelled(read, narrowed, node),
+            held: narrowed,
+        };
+    return this.slotRead(expression, read);
+}
+
+/** A property's value: a field, an engine object's property, or a read of a dynamic value. */
+function propertyValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "property" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    if (expression.optional)
+        return refuse(
+            node,
+            "An optional link outside its optional chain is not spelled.",
+        );
+    const stacked = stackField.call(this, expression, scope);
+    if (stacked) return stacked;
+    // A read the engine reach spelled whole, its object unread.
+    const whole =
+        this.engineProgram && this.engine(node, scope).wholeRead(expression);
+    if (whole) return this.engineResult(whole, this.heldOf(expression), node);
+    const surface = this.surfaceCanvasRead(expression, scope);
+    if (surface) return surface;
+    const path = this.enginePathRead(expression, scope);
+    if (path) return path;
+    // A lane's component of an engine object (`mesh.position.y`).
+    const lane = this.engineVectorComponentRead(expression, scope);
+    if (lane) return lane;
+    const target = this.renderTaskTargetRead(expression, scope);
+    if (target) return target;
+    const style = dynamicStyleRead.call(this, expression, scope);
+    if (style) return style;
+    // An engine object's property is the engine's.
+    if (this.engineTypeOf(expression.object, true))
+        return this.slotRead(
+            expression,
+            this.engineResult(
+                this.engine(node, scope).read(
+                    this.propertyObjectOperand(expression.object, scope),
+                    expression.name,
+                    expression,
+                ),
+                this.heldOf(expression),
+                node,
+            ),
+        );
+    const kindRead = this.engineKindRead(expression, scope);
+    if (kindRead) return kindRead;
+    const object = this.spell(expression.object, scope);
+    return this.propertyRead(
+        expression.object.kind === "local"
+            ? { ...object, local: expression.object.local }
+            : object,
+        expression.name,
+        node,
+        expression,
+        scope.selecting ? scope.selectorReads : undefined,
+        scope.selecting ? scope.selectorValues : undefined,
+    );
+}
+
+/** A field of a struct on the stack; undefined for another property. */
+function stackField(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "property" },
+    scope: Scope,
+): Spelled | undefined {
+    const { node } = expression;
+    // A field of the struct a call's body returns by value.
+    const owner = unview(expression.object);
+    if (this.stackStructs.calls.has(owner)) {
+        const struct = this.stackStruct(owner, scope);
+        const member = this.nativeField(
+            structOf(struct.held)!,
+            expression.name,
+            node,
+        );
+        return {
+            cpp: `${struct.cpp}.${member.cpp}`,
+            held: member.held,
+        };
+    }
+    // A field of a struct on the stack, read through the
+    // local's address: its own, whatever an engine object's
+    // property of that name is.
+    if (owner.kind === "local" && this.stackStructs.locals.has(owner.local)) {
+        const struct = this.readLocal(owner.local, scope, node);
+        const member = this.nativeField(
+            structOf(struct.held)!,
+            expression.name,
+            node,
+        );
+        return {
+            cpp: `${struct.cpp}->${member.cpp}`,
+            held: member.held,
+        };
+    }
+    return undefined;
+}
+
+/**
+ * A property of a dynamic CSSStyleDeclaration (`getComputedStyle(el)`, or a
+ * parameter accepting either `el.style` or a computed style): the retained
+ * element's inline style or the JS object's property, by what it is; undefined
+ * for another property.
+ */
+function dynamicStyleRead(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "property" },
+    scope: Scope,
+): Spelled | undefined {
+    const { node } = expression;
+    if (
+        domViewOf(expression.object) === "style" &&
+        this.heldOf(expression.object) === "value"
+    ) {
+        const styleVal = this.expression(expression.object, "value", scope);
+        const engineCpp = this.intrinsicSpelling(node, scope).engine();
+        const cssProp = stringLiteral(nativeUiStyleProperty(expression.name));
+        const jsProp = stringLiteral(expression.name);
+        const cache = this.cache("PropertyCache");
+        if (engineCpp) {
+            return {
+                cpp: `[&](const bbl::ir::Value& s) -> std::string { if (const auto h = bbl::ir::engine_handle_if<bbl::UiElementRef>(s)) return ${uiGetStylePropertyCpp(engineCpp, "*h", cssProp)}; return bbl::ir::to_string(bbl::ir::get(s, ${jsProp}, ${cache})); }(${styleVal})`,
+                held: "string",
+            };
+        }
+        return {
+            cpp: `bbl::ir::to_string(bbl::ir::get(${styleVal}, ${jsProp}, ${cache}))`,
+            held: "string",
+        };
+    }
+    return undefined;
+}
+
+/** An element's value, by what holds it. */
+function elementValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "element" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    if (expression.optional)
+        return refuse(
+            node,
+            "An optional link outside its optional chain is not spelled.",
+        );
+    // A read the engine reach spelled whole, its object unread.
+    const whole =
+        this.engineProgram &&
+        this.engine(node, scope).wholeRead(expression, () =>
+            this.engineOperand(expression.index, scope),
+        );
+    if (whole) return this.engineResult(whole, this.heldOf(expression), node);
+    const named = this.namedEngineRead(expression, scope);
+    if (named) return named;
+    const container = this.unwrapNativeHeld(
+        held(this.storage.representation(expression.object)),
+    );
+    // A map entry's key or value.
+    const entry = entryOf(container);
+    if (entry) {
+        const at = constantIndex(expression.index);
+        if (at !== 0 && at !== 1)
+            return refuse(
+                node,
+                "A native map entry is read at its index 0 or 1.",
+            );
+        const object = this.operand(expression.object, scope);
+        return this.sequenced([object], ([pair]) => ({
+            cpp: `${pair!}.${at === 0 ? "first" : "second"}`,
+            held: at === 0 ? entry.key : entry.value,
+        }));
+    }
+    const record = structOf(container);
+    if (record !== undefined)
+        return structElement.call(this, expression, record, scope);
+    const elements = indexedElements(container) ?? variantNumbers(container);
+    if (elements) return this.nativeElementRead(expression, elements, scope);
+    return dynamicElement.call(this, expression, scope);
+}
+
+/** An element of a native struct: the field at a constant index or at a key its type names, else the field the key finds as the program runs. */
+function structElement(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "element" },
+    record: number,
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    const object = this.presentNativeOperand(
+        this.operand(expression.object, scope),
+        node,
+    );
+    // A tuple's element at a constant index: its field.
+    const at = constantIndex(expression.index);
+    if (at !== undefined && this.nativeStruct(record).length !== undefined) {
+        const field = this.nativeField(record, String(at), node);
+        return this.sequenced([object], ([values]) => ({
+            cpp: `${values!}->${field.cpp}`,
+            held: field.held,
+        }));
+    }
+    const index = this.operand(expression.index, scope);
+    // At a key its type names a field of: that field.
+    const names = stringLiteralValues(expression.index.type);
+    if (names) {
+        const kind = held(this.storage.representation(expression));
+        return this.sequenced([object, index], ([values, key]) => ({
+            cpp: this.keyedFieldRead(
+                record,
+                values!,
+                this.convert(key!, index.held, "string", node),
+                names,
+                kind,
+                node,
+            ),
+            held: kind,
+        }));
+    }
+    return this.sequenced([object, index], ([values, key]) =>
+        this.recordRead(
+            record,
+            values!,
+            key!,
+            index.held,
+            held(this.storage.representation(expression)),
+            node,
+        ),
+    );
+}
+
+/** An element of a value no native container holds. */
+function dynamicElement(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "element" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    this.dynamicReceiver(expression.object, "An element read", node);
+    // A string a function indexes, through its code units.
+    const indexed = unview(expression.object);
+    if (
+        indexed.kind === "local" &&
+        this.hasStringIndex(scope.function, indexed.local) &&
+        this.heldOf(expression.index) === "number"
+    )
+        return {
+            cpp: `bbl::ir::string_element(${this.localName(indexed.local)}_units, ${this.expression(expression.index, "number", scope)})`,
+            held: "value",
+        };
+    const object = this.operand(expression.object, scope);
+    const key = this.operand(expression.index, scope);
+    const boxedArray = object.held === "value" && key.held === "number";
+    return this.sequenced([object, key], ([held, value]) => {
+        if (boxedArray && this.storage.mayBox(expression.object).length > 0)
+            return this.boxedNativeRead(
+                expression,
+                [
+                    (held === object.cpp ? object.borrowed : undefined) ??
+                        held!,
+                    value!,
+                ],
+                ([from, at]) =>
+                    this.elementRead(
+                        { cpp: from!, held: "value" },
+                        { cpp: at!, held: "number", simple: true },
+                        node,
+                        true,
+                        expression.object.type,
+                    ),
+                (native, [values, at]) => {
+                    const elements = indexedElements(native);
+                    return (
+                        elements &&
+                        this.nativeElement(
+                            values!,
+                            at!,
+                            elements,
+                            this.heldOf(expression),
+                            node,
+                        )
+                    );
+                },
+            );
+        return this.elementRead(
+            {
+                cpp: held!,
+                held: object.held,
+                // Read in place (no temporary took it first).
+                ...(held === object.cpp && object.borrowed
+                    ? { borrowed: object.borrowed }
+                    : {}),
+            },
+            {
+                cpp: value!,
+                held: key.held,
+                ...(value === key.cpp
+                    ? {
+                          ...(key.identifier
+                              ? { identifier: true as const }
+                              : {}),
+                          ...(key.simple ? { simple: true as const } : {}),
+                      }
+                    : { identifier: true as const }),
+            },
+            node,
+            !key.effects || key.constant,
+            expression.object.type,
+            key.held === "number"
+                ? this.typedHandle(expression.object, scope)
+                : undefined,
+        );
+    });
+}
+
+/** A unary operator's value. */
+function unaryValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "unary" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    // `typeof context.createStereoPanner`: a method the
+    // platform declares on an engine object, a function.
+    const tested = unview(expression.operand);
+    const declaration =
+        tested.kind === "property"
+            ? tested.type.getSymbol()?.declarations?.[0]
+            : undefined;
+    if (
+        expression.operator === "typeof" &&
+        tested.kind === "property" &&
+        !tested.optional &&
+        this.engineTypeOf(tested.object) &&
+        declaration &&
+        ts.isMethodSignature(declaration) &&
+        declarationOrigin(declaration) === "dom"
+    )
+        return {
+            cpp: hasEffects(tested.object, true)
+                ? `(static_cast<void>(${this.unconverted(tested.object, scope).cpp}), std::string("function"))`
+                : 'std::string("function")',
+            held: "string",
+        };
+    // `typeof ResizeObserver`: a Window interface native
+    // represents; `typeof navigator.getGamepads`: a function it
+    // calls.
+    const represented =
+        expression.operator === "typeof" && tested.kind === "global"
+            ? (windowInterfaceTypeof(
+                  tested.name,
+                  this.engineProgram?.facts.realm === true,
+              ) ??
+              (tested.name.includes(".") &&
+              IR_INTRINSICS.has(tested.name) &&
+              tested.type.getCallSignatures().length > 0
+                  ? "function"
+                  : undefined))
+            : undefined;
+    const native =
+        expression.operator === "typeof"
+            ? nativeTypeof(expression.operand)
+            : undefined;
+    if (represented ?? native)
+        return {
+            cpp: `std::string(${stringLiteral((represented ?? native)!)})`,
+            held: "string",
+        };
+    return this.unary(
+        expression.operator,
+        expression.operator === "typeof"
+            ? this.unconverted(expression.operand, scope)
+            : this.operand(
+                  expression.operand,
+                  scope,
+                  expression.operator === "!",
+              ),
+        node,
+    );
+}
+
+/** One test of a chain of conditionals, and its arm. */
+interface ConditionalBranch {
+    readonly test: IrExpression;
+    readonly then: IrExpression;
+}
+
+/** A conditional's value, held as `kind`. */
+function conditionalValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "conditional" },
+    kind: Held,
+    scope: Scope,
+): Spelled {
+    // Flatten right-nested conditional chains (`a ? x : b ? y : ...`)
+    // into a single immediate lambda with flat `if (...) return ...;`
+    // statements once deep enough, so multi-variant case-split chains
+    // stay below MSVC's 128-level nested block/expression limit (C1061)
+    // without altering small 1-3 arm ternaries.
+    const branches: ConditionalBranch[] = [];
+    let tail: IrExpression = expression;
+    while (tail.kind === "conditional") {
+        branches.push({ test: tail.test, then: tail.then });
+        tail = tail.otherwise;
+    }
+    if (branches.length >= 4)
+        return conditionalChain.call(this, branches, tail, kind, scope);
+    const {
+        value: { test, then, otherwise },
+        awaitNode: branchAwait,
+    } = this.trackAwait(() => ({
+        test: this.test(expression.test, scope),
+        then: this.expression(expression.then, kind, scope),
+        otherwise: this.expression(expression.otherwise, kind, scope),
+    }));
+    // A class type's branches are values of it.
+    const classType =
+        kind === "value" ||
+        kind === "string" ||
+        kind === "bigint" ||
+        optionalOf(kind) !== undefined;
+    if (classType && branchAwait === undefined)
+        return {
+            cpp: this.immediate(
+                this.heldType(kind),
+                {
+                    test: asOperand(test, CPP_PRECEDENCE.logicalOr),
+                    then: { value: then },
+                    otherwise: { value: otherwise },
+                },
+                undefined,
+            ),
+            held: kind,
+        };
+    return {
+        cpp: `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${otherwise})`,
+        held: kind,
+        ...(branchAwait ? { awaitNode: branchAwait } : {}),
+    };
+}
+
+/**
+ * A deep chain of conditionals: an immediate lambda's flat statements, each
+ * distinct arm spelled once; nested ternaries where a branch awaits.
+ */
+function conditionalChain(
+    this: ProgramEmitter,
+    branches: readonly ConditionalBranch[],
+    tail: IrExpression,
+    kind: Held,
+    scope: Scope,
+): Spelled {
+    const cachesBefore = this.caches.length;
+    const tempsBefore = this.temporaries;
+    const selector = this.selectorScope(scope, branches);
+    const localSelectorReads =
+        !selector && branches.length >= 16
+            ? new Map<string, string>()
+            : undefined;
+    const selectorValues: SelectorValueCache | undefined =
+        (selector || localSelectorReads) &&
+        this.canHoistSelectorValues(branches)
+            ? {
+                  entries: new Map(),
+                  localIndex: selector !== undefined,
+              }
+            : undefined;
+    const testScope: Scope = selector
+        ? {
+              ...selector,
+              selectorValues,
+          }
+        : localSelectorReads
+          ? {
+                ...scope,
+                selectorReads: localSelectorReads,
+                selectorValues,
+                selecting: true,
+            }
+          : { ...scope, selectorValues: undefined };
+    const factored = this.factorConditionalArms(
+        branches.map((branch) => branch.then),
+        tail,
+        scope,
+    );
+    const armScope: Scope = factored.map.size
+        ? { ...scope, factoredCalls: factored.map }
+        : scope;
+    const { classes, armClass } = distinctArms.call(
+        this,
+        [...branches.map((branch) => branch.then), tail],
+        armScope,
+    );
+    const {
+        value: { tests, classCpp },
+        awaitNode: branchAwait,
+    } = this.trackAwait(() => ({
+        tests: branches.map((branch) => this.test(branch.test, testScope)),
+        classCpp: classes.map((rep) => this.expression(rep, kind, armScope)),
+    }));
+    const emitted = branches.map((_, index) => ({
+        test: tests[index]!,
+        then: classCpp[armClass[index]!]!,
+    }));
+    const otherwise = classCpp[armClass[branches.length]!]!;
+    if (branchAwait === undefined) {
+        const localPrologue: string[] = [];
+        for (const cacheName of localSelectorReads?.values() ?? [])
+            localPrologue.push(
+                `[[maybe_unused]] auto& ${cacheName} = ${this.cache("PropertyCache")};`,
+            );
+        if (!selector && selectorValues)
+            localPrologue.push(
+                ...this.selectorValuePrologue(selectorValues.entries),
+            );
+        localPrologue.push(...factored.helpers);
+        const body = selector
+            ? this.selectedBranch(
+                  scope,
+                  emitted,
+                  otherwise,
+                  selectorValues?.entries,
+              )
+            : pickedArm(
+                  tests.map((test) => test.cpp),
+                  classCpp,
+                  armClass,
+              );
+        const fullBody = localPrologue.length
+            ? `${localPrologue.join("\n")}\n${body}`
+            : body;
+        return {
+            cpp: this.immediate(
+                this.heldType(kind),
+                `\n${fullBody}\n`,
+                undefined,
+            ),
+            held: kind,
+        };
+    }
+    // Fallback when an arm awaits: rewind caches/temps from the
+    // discarded pass and re-emit without local lambda-scoped
+    // helpers/selector reads so the ternary stays valid in the coroutine.
+    if (localSelectorReads?.size || factored.helpers.length) {
+        this.caches.length = cachesBefore;
+        this.temporaries = tempsBefore;
+        const fallback = this.trackAwait(() => ({
+            emitted: branches.map((branch) => ({
+                test: this.test(branch.test, scope),
+                then: this.expression(branch.then, kind, scope),
+            })),
+            otherwise: this.expression(tail, kind, scope),
+        }));
+        return {
+            cpp: nestedTernary(
+                fallback.value.emitted,
+                fallback.value.otherwise,
+            ),
+            held: kind,
+            ...(fallback.awaitNode !== undefined
+                ? { awaitNode: fallback.awaitNode }
+                : {}),
+        };
+    }
+    return {
+        cpp: nestedTernary(emitted, otherwise),
+        held: kind,
+        awaitNode: branchAwait,
+    };
+}
+
+/** The arms that spell the same C++ as one class: a representative of each, and each arm's class. */
+function distinctArms(
+    this: ProgramEmitter,
+    arms: readonly IrExpression[],
+    scope: Scope,
+): { readonly classes: IrExpression[]; readonly armClass: number[] } {
+    const classes: IrExpression[] = [];
+    const armClass = arms.map((arm) => {
+        const found = classes.findIndex((each) =>
+            this.sameLoweredExpr(each, arm, scope),
+        );
+        return found < 0 ? classes.push(arm) - 1 : found;
+    });
+    return { classes, armClass };
+}
+
+/** The statements that return the arm of the first test that holds, else the last arm: `arms` are the classes' C++, `armClass` the class of each arm in order. */
+function pickedArm(
+    tests: readonly string[],
+    arms: readonly string[],
+    armClass: readonly number[],
+): string {
+    const last = armClass[tests.length]!;
+    if (arms.length === 1)
+        return `[&]() -> void {\n${tests.map((test) => `if (${test}) return;`).join("\n")}\n}();\nreturn ${arms[last]!};`;
+    if (arms.length < armClass.length) {
+        const picks = tests.map(
+            (test, index) => `if (${test}) return ${armClass[index]!};`,
+        );
+        const cases = arms.flatMap((cpp, index) =>
+            index === last ? [] : [`case ${index}: return ${cpp};`],
+        );
+        return `switch ([&]() -> int {\n${picks.join("\n")}\nreturn ${last};\n}()) {\n${cases.join("\n")}\ndefault: return ${arms[last]!};\n}`;
+    }
+    return [
+        ...tests.map(
+            (test, index) => `if (${test}) return ${arms[armClass[index]!]!};`,
+        ),
+        `return ${arms[last]!};`,
+    ].join("\n");
+}
+
+/** A chain of conditionals as nested ternaries. */
+function nestedTernary(
+    branches: readonly { readonly test: Spelled; readonly then: string }[],
+    otherwise: string,
+): string {
+    return branches.reduceRight(
+        (rest, { test, then }) =>
+            `(${asOperand(test, CPP_PRECEDENCE.logicalOr)} ? ${then} : ${rest})`,
+        otherwise,
+    );
+}
+
+/** What an await gives. */
+function awaitedValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "await" },
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    if (!scope.async)
+        return refuse(node, "An await outside an async function.");
+    this.recordAwait(node);
+    // The call of an async function whose promise stays native:
+    // its coroutine's native promise, awaited directly.
+    const awaited = unview(expression.value);
+    if (
+        awaited.kind === "call" &&
+        awaited.callee.kind === "function" &&
+        this.storage.settled(awaited.callee.function)
+    ) {
+        const called = this.call(awaited, scope, true);
+        return {
+            cpp: `(co_await ${called.cpp})`,
+            held: called.held,
+            awaitNode: node,
+        };
+    }
+    const closedTargets =
+        awaited.kind === "call"
+            ? this.storage.closedMethodTargets(awaited)
+            : undefined;
+    if (
+        awaited.kind === "call" &&
+        closedTargets !== undefined &&
+        closedTargets.length === 1 &&
+        this.storage.settled(closedTargets[0]!.fn) !== undefined
+    ) {
+        const called = this.call(awaited, scope);
+        const inner = promiseOf(this.unwrapNativeHeld(called.held));
+        if (inner !== undefined) {
+            const present = this.presentNative(called, node);
+            return {
+                cpp: `(co_await ${present.cpp})`,
+                held: inner,
+                awaitNode: node,
+            };
+        }
+    }
+    const spelled = this.spell(expression.value, scope);
+    const inner = promiseOf(this.unwrapNativeHeld(spelled.held));
+    if (inner !== undefined) {
+        const present = this.presentNative(spelled, node);
+        return {
+            cpp: `(co_await ${present.cpp})`,
+            held: inner,
+            awaitNode: node,
+        };
+    }
+    // A native value no promise is among: itself, a turn later.
+    if (nativeHeld(spelled.held) && !variantOf(spelled.held))
+        return {
+            cpp: `(co_await bbl::js::Promise<${this.heldType(spelled.held)}>::resolved(${spelled.cpp}))`,
+            held: spelled.held,
+            awaitNode: node,
+        };
+    return {
+        cpp: `(co_await bbl::ir::awaited(${this.convertSpelled(spelled, "value", node)}))`,
+        held: "value",
+        awaitNode: node,
+    };
+}
+
+/** A value under a type view. */
+function viewedValue(
+    this: ProgramEmitter,
+    expression: IrExpression & { kind: "view" },
+    kind: Held,
+    scope: Scope,
+): Spelled {
+    const { node } = expression;
+    // A literal of a Texture2D's GPU parts cast to one (`TEXTURE2D_PARTS`),
+    // or a facade wrapping a RenderTarget's `_colorView`.
+    const isTextureView = this.engineTypeOf(expression) === "texture";
+    const parts = isTextureView ? objectFields(expression.value) : undefined;
+    if (parts && texture2DParts(parts))
+        return this.engineResult(
+            this.engine(node, scope).partsTexture(
+                (name) => this.engineOperand(parts.get(name)!, scope),
+                node,
+            ),
+            kind,
+            node,
+        );
+    const rtWrap = isTextureView
+        ? renderTargetColorWrap(expression.value, scope.visible)
+        : undefined;
+    if (rtWrap)
+        return this.engineResult(
+            this.engine(node, scope).renderTargetColorTexture(
+                this.engineOperand(rtWrap, scope),
+                node,
+            ),
+            kind,
+            node,
+        );
+    return this.spell(expression.value, scope);
 }
 
 export function constant(

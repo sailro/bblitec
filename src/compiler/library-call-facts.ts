@@ -145,9 +145,23 @@ export interface ContainerMethodFacts {
     readonly computed?: true;
     /** It calls a function it is given. */
     readonly calls?: true;
+    /** The storage flow (ir/storage-flow.ts) follows what it answers of the container. */
+    readonly followed?: true;
 }
 
 const CONTAINER_READ: ContainerMethodFacts = { receiver: "reads" };
+const CONTAINER_ELEMENTS: ContainerMethodFacts = {
+    receiver: "reads",
+    followed: true,
+};
+const CONTAINER_MOVE: ContainerMethodFacts = {
+    receiver: "moves",
+    followed: true,
+};
+const CONTAINER_TAKE: ContainerMethodFacts = {
+    receiver: "removes",
+    followed: true,
+};
 const CONTAINER_TEST: ContainerMethodFacts = {
     receiver: "reads",
     computed: true,
@@ -166,10 +180,10 @@ const CONTAINER_REMOVAL: ContainerMethodFacts = {
  */
 export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
     new Map<string, ContainerMethodFacts>([
-        ["Array.prototype.at", CONTAINER_READ],
-        ["Array.prototype.concat", CONTAINER_READ],
-        ["Array.prototype.copyWithin", { receiver: "moves" }],
-        ["Array.prototype.entries", CONTAINER_READ],
+        ["Array.prototype.at", CONTAINER_ELEMENTS],
+        ["Array.prototype.concat", CONTAINER_ELEMENTS],
+        ["Array.prototype.copyWithin", CONTAINER_MOVE],
+        ["Array.prototype.entries", CONTAINER_ELEMENTS],
         ["Array.prototype.every", CONTAINER_WALK],
         ["Array.prototype.fill", CONTAINER_STORE],
         ["Array.prototype.filter", CONTAINER_WALK],
@@ -183,16 +197,16 @@ export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
         ["Array.prototype.includes", CONTAINER_TEST],
         ["Array.prototype.indexOf", CONTAINER_TEST],
         ["Array.prototype.join", CONTAINER_TEST],
-        ["Array.prototype.keys", CONTAINER_READ],
+        ["Array.prototype.keys", CONTAINER_ELEMENTS],
         ["Array.prototype.lastIndexOf", CONTAINER_TEST],
         ["Array.prototype.map", CONTAINER_WALK],
-        ["Array.prototype.pop", { receiver: "removes" }],
+        ["Array.prototype.pop", CONTAINER_TAKE],
         ["Array.prototype.push", CONTAINER_STORE],
         ["Array.prototype.reduce", CONTAINER_WALK],
         ["Array.prototype.reduceRight", CONTAINER_WALK],
-        ["Array.prototype.reverse", { receiver: "moves" }],
-        ["Array.prototype.shift", { receiver: "removes" }],
-        ["Array.prototype.slice", CONTAINER_READ],
+        ["Array.prototype.reverse", CONTAINER_MOVE],
+        ["Array.prototype.shift", CONTAINER_TAKE],
+        ["Array.prototype.slice", CONTAINER_ELEMENTS],
         ["Array.prototype.some", CONTAINER_WALK],
         ["Array.prototype.sort", { receiver: "moves", calls: true }],
         ["Array.prototype.splice", CONTAINER_STORE],
@@ -202,27 +216,27 @@ export const CONTAINER_METHOD_FACTS: ReadonlyMap<string, ContainerMethodFacts> =
         ["Array.prototype.toSpliced", CONTAINER_READ],
         ["Array.prototype.toString", CONTAINER_TEST],
         ["Array.prototype.unshift", CONTAINER_STORE],
-        ["Array.prototype.values", CONTAINER_READ],
+        ["Array.prototype.values", CONTAINER_ELEMENTS],
         ["Array.prototype.with", CONTAINER_READ],
         ["Map.prototype.clear", CONTAINER_REMOVAL],
         ["Map.prototype.delete", CONTAINER_REMOVAL],
-        ["Map.prototype.entries", CONTAINER_READ],
+        ["Map.prototype.entries", CONTAINER_ELEMENTS],
         ["Map.prototype.forEach", CONTAINER_WALK],
-        ["Map.prototype.get", CONTAINER_READ],
+        ["Map.prototype.get", CONTAINER_ELEMENTS],
         ["Map.prototype.has", CONTAINER_TEST],
-        ["Map.prototype.keys", CONTAINER_READ],
+        ["Map.prototype.keys", CONTAINER_ELEMENTS],
         ["Map.prototype.set", CONTAINER_STORE],
-        ["Map.prototype.values", CONTAINER_READ],
+        ["Map.prototype.values", CONTAINER_ELEMENTS],
         ["Set.prototype.add", CONTAINER_STORE],
         ["Set.prototype.clear", CONTAINER_REMOVAL],
         ["Set.prototype.delete", CONTAINER_REMOVAL],
-        ["Set.prototype.entries", CONTAINER_READ],
+        ["Set.prototype.entries", CONTAINER_ELEMENTS],
         ["Set.prototype.forEach", CONTAINER_WALK],
         ["Set.prototype.has", CONTAINER_TEST],
-        ["Set.prototype.keys", CONTAINER_READ],
-        ["Set.prototype.values", CONTAINER_READ],
+        ["Set.prototype.keys", CONTAINER_ELEMENTS],
+        ["Set.prototype.values", CONTAINER_ELEMENTS],
         ["WeakMap.prototype.delete", CONTAINER_REMOVAL],
-        ["WeakMap.prototype.get", CONTAINER_READ],
+        ["WeakMap.prototype.get", CONTAINER_ELEMENTS],
         ["WeakMap.prototype.has", CONTAINER_TEST],
         ["WeakMap.prototype.set", CONTAINER_STORE],
         ["WeakSet.prototype.add", CONTAINER_STORE],
@@ -237,6 +251,17 @@ export function keepsNothing(name: string): boolean {
     return (
         (method?.computed === true && !method.calls) ||
         (facts?.arguments === "reads" && facts.result === "computed")
+    );
+}
+
+/** Whether the storage flow follows all a container's method stores and answers, which calls nothing. */
+export function isFollowed(name: string): boolean {
+    const method = CONTAINER_METHOD_FACTS.get(name);
+    return (
+        method !== undefined &&
+        (method.receiver === "stores" ||
+            method.followed === true ||
+            keepsNothing(name))
     );
 }
 

@@ -19,7 +19,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { CUBE_FACE_SUFFIXES } from "../cube-face-suffixes.js";
 
 /** The DDS background composite, reached without the `.env` loader. */
@@ -560,15 +560,6 @@ ${DEFERRED_BACKGROUND_CPP}
         };
     }
 
-    /**
-     * The pinned DDS background composite's own shape, before it is emitted.
-     *
-     * `addDdsEnvironmentBackground` is a composite rather than a builder: it
-     * calls `computeSceneSize` and pushes the same two renderables the `.env`
-     * loader's builder pushes, with `enableNoise` threaded into both. Each of
-     * those is a claim about the pin that the emitted body depends on, so
-     * each is checked here rather than assumed.
-     */
     /** The size, mip count and data offset `loadDdsCube` reads from the header words. */
     private lowerDdsCubeHeader(): string {
         const { file, declaration } = this.context.functionDeclaration(
@@ -613,6 +604,15 @@ ${DEFERRED_BACKGROUND_CPP}
         });
     }
 
+    /**
+     * The pinned DDS background composite's own shape, before it is emitted.
+     *
+     * `addDdsEnvironmentBackground` is a composite rather than a builder: it
+     * calls `computeSceneSize` and pushes the same two renderables the `.env`
+     * loader's builder pushes, with `enableNoise` threaded into both. Each of
+     * those is a claim about the pin that the emitted body depends on, so
+     * each is checked here rather than assumed.
+     */
     private readDdsBackgroundContract(): { sceneSizeCall: string } {
         const { file, declaration } = this.context.functionDeclaration(
             DDS_BACKGROUND_MODULE,
@@ -986,13 +986,12 @@ ${spec.background}}
                     ["isFinite", ([value]) => `std::isfinite(${value})`],
                 ]),
                 statement: (statement, lowerer, indent) => {
+                    const local = soleDeclaration(statement);
                     if (
-                        !ts.isVariableStatement(statement) ||
-                        statement.declarationList.declarations.length !== 1
+                        !local ||
+                        !ts.isIdentifier(local.name) ||
+                        !local.initializer
                     )
-                        return undefined;
-                    const local = statement.declarationList.declarations[0]!;
-                    if (!ts.isIdentifier(local.name) || !local.initializer)
                         return undefined;
                     if (local.name.text === "cam") {
                         this.context.assertExpressionShape(

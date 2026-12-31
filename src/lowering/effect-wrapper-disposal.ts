@@ -3,7 +3,7 @@ import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { soleBindingName, soleDeclaration } from "../compiler/syntax.js";
 
 const module = "src/effect/effect-renderer.ts";
 
@@ -141,12 +141,8 @@ export function lowerEffectWrapperDisposal(
                         ? []
                         : [`${indent}continue;`];
                 if (!ts.isVariableStatement(node)) return undefined;
-                const [local] = node.declarationList.declarations;
-                if (
-                    node.declarationList.declarations.length !== 1 ||
-                    !local?.initializer ||
-                    !ts.isIdentifier(local.name)
-                )
+                const local = soleDeclaration(node);
+                if (!local?.initializer || !ts.isIdentifier(local.name))
                     return context.contractError(
                         node,
                         "Expected one effect slot lookup.",

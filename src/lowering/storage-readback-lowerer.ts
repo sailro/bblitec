@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -302,11 +303,8 @@ export function lowerStorageReadback(context: LoweringContext): LoweredSource {
                         ...lowerer.statements(node.tryBlock.statements, indent),
                     ];
                 }
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const entry = node.declarationList.declarations[0]!;
+                const entry = soleDeclaration(node);
+                if (entry) {
                     if (
                         ts.isIdentifier(entry.name) &&
                         entry.initializer &&

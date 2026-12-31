@@ -708,10 +708,6 @@ ${body}
     }
 
     /**
-     * `compareLayers`, the comparator `spriteRendererUpdate` sorts a
-     * renderer's layers by, translated from `sprite-renderer.ts`.
-     */
-    /**
      * `spriteRendererUpdate`'s `if (rr.layers.length > 1) rr._layers.sort(
      * compareLayers)`: the renderer's own list sorted IN PLACE once per frame,
      * after its hooks ran and before anything reads it. JavaScript's sort is
@@ -797,6 +793,10 @@ inline void sort_sprite_renderer_layers(
 }`;
     }
 
+    /**
+     * `compareLayers`, the comparator `spriteRendererUpdate` sorts a
+     * renderer's layers by, translated from `sprite-renderer.ts`.
+     */
     private compareLayersCpp(): string {
         const layer = (name: string) => ({
             pinned: name,

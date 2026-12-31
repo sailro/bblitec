@@ -31,7 +31,11 @@ import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { jsToUint32Call } from "./pinned-operators.js";
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
-import { conditionalExpression, selectionArms } from "../compiler/syntax.js";
+import {
+    conditionalExpression,
+    selectionArms,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 import { javascriptModuleUrl } from "../data-url.js";
 import { transpileForBrowser } from "../typescript-transpile.js";
 import { importPinnedModule } from "../pinned-shader-composer.js";
@@ -476,11 +480,11 @@ function lowerValidateMaterial(context: LoweringContext): string {
         statement(statement) {
             // `const family = material._buildGroup?._materialFamily` reads
             // the bound family itself.
+            const declared = soleDeclaration(statement);
             if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1 &&
+                declared &&
                 context.expressionMatchesShape(
-                    statement.declarationList.declarations[0]!.initializer!,
+                    declared.initializer!,
                     "material._buildGroup?._materialFamily",
                 )
             )

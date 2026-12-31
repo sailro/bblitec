@@ -626,18 +626,16 @@ export function emitUnits(
         return candidate;
     };
 
-    const sharedCacheNames = new Set<string>();
-    const collectCaches = (lines: readonly string[]): void => {
-        for (const line of lines) {
-            for (const m of cppWithoutPayloads(line).matchAll(
-                /\bcache_\d+(?:_\d+)?\b/g,
-            ))
-                sharedCacheNames.add(m[0]);
-        }
-    };
-    collectCaches(this.globalDefinitions.map((g) => g.decl));
-    collectCaches(classDefs);
-    collectCaches(this.engineProgram?.native.bodies() ?? []);
+    /** The names the definitions every unit shares use, the caches of those spelled with one of them. */
+    const namedByShared = (): ReadonlySet<string> =>
+        scanCode(
+            [
+                ...this.globalDefinitions.map((g) => g.decl),
+                ...classDefs,
+                ...(this.engineProgram?.native.bodies() ?? []),
+            ].join("\n"),
+        ).identifiers;
+    let sharedNames = namedByShared();
 
     /**
      * The caches of the unit at `path` no shared definition reaches:
@@ -653,7 +651,7 @@ export function emitUnits(
         const sites = units.flatMap((u) =>
             this.caches
                 .slice(u.cacheStart, u.cacheEnd)
-                .filter((site) => !sharedCacheNames.has(site.name)),
+                .filter((site) => !sharedNames.has(site.name)),
         );
         const name = siteCachesName(path);
         return {
@@ -784,9 +782,8 @@ export function emitUnits(
                 if (currentBytes >= 40_000) flushChunk();
             }
             flushChunk();
-            // Re-scan caches that entry statements may have emitted inside shared definitions.
-            collectCaches(this.globalDefinitions.map((g) => g.decl));
-            collectCaches(this.engineProgram?.native.bodies() ?? []);
+            // The entry's statements may have added shared definitions.
+            sharedNames = namedByShared();
             for (let k = 0; k < chunks.length; k++) {
                 const chunk = chunks[k]!;
                 const stepName = `entry_step_${k}`;
@@ -826,8 +823,8 @@ export function emitUnits(
     const unitResetNames = plannedUnits
         .map((u) => u.resetName)
         .filter((name): name is string => name !== undefined);
-    // Re-scan caches that the entry may have emitted inside shared definitions.
-    collectCaches(this.globalDefinitions.map((g) => g.decl));
+    // The entry may have added shared definitions.
+    sharedNames = namedByShared();
     const entryLocalCaches = unitLocalCaches("main.cpp", [
         {
             cacheStart: entryOutlined ? this.caches.length : entryCacheStart,
@@ -845,7 +842,7 @@ export function emitUnits(
     );
     const sharedCachesName = "caches_shared";
     const sharedSites = this.caches.filter((site) =>
-        sharedCacheNames.has(site.name),
+        sharedNames.has(site.name),
     );
     const sharedCaches = siteCacheDeclarations(sharedCachesName, sharedSites);
 
