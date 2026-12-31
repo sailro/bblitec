@@ -99,7 +99,7 @@ test("the grown-array builders flow their pinned defaults and rounding", () => {
     // operator would flatten to the constant 1.
     assert.match(
         lowered.source,
-        /return bbl::js::number_truthy\(static_cast<double>\((pinned_\w+)\)\) \? static_cast<double>\(\1\) : static_cast<double>\(1\.0\)/,
+        /const double nl = bbl::js::number_or\(static_cast<double>\(std::sqrt\(.*, 1\.0\);/,
     );
     // A grown list rounds once, through the pin's own conversion.
     assert.match(lowered.source, /bbl::js::f32_array_from\(/);
