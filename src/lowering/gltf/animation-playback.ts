@@ -306,7 +306,7 @@ export function lowerGltfAnimationPlayback(
                     node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
                     context.expressionMatchesShape(node.left, "group.frameRate")
                 )
-                    return `bbl::js::or_number(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
+                    return `bbl::js::number_or(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
                 return undefined;
             },
             calls: new Map([

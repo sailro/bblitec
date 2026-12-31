@@ -165,7 +165,7 @@ ${lowerPinnedBody(source.file, source.declaration.body!.statements, {
                     node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
                     context.expressionMatchesShape(node.left, "group.frameRate")
                 )
-                    return `bbl::js::or_number(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
+                    return `bbl::js::number_or(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
                 return undefined;
             },
             statement(statement, _lowerer, indent) {

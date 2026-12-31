@@ -71,7 +71,7 @@ export function lowerGltfAnimationGroupFactory(
                 node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
                 context.expressionMatchesShape(node.left, "clip.frameRate")
             )
-                return `bbl::js::or_number(${numeric.expression(node.left)}, ${numeric.expression(node.right)})`;
+                return `bbl::js::number_or(${numeric.expression(node.left)}, ${numeric.expression(node.right)})`;
             return undefined;
         },
     });
