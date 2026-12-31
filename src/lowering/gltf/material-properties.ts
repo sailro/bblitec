@@ -426,14 +426,14 @@ ${lowerGltfExtensionImages(context, true)}
 ${bodies.join("\n")}
 ${setup.source}
 ${lowerGltfSamplers(context)}
-bool gltf_pbr_has_texture_wrap(GltfPbrValue document) {
+[[maybe_unused]] bool gltf_pbr_has_texture_wrap(GltfPbrValue document) {
     return ${textureWrapTriggers.map((trigger) => `${trigger.cpp}(document).truthy()`).join(" || ") || "false"};
 }
 GltfPbrValue gltf_pbr_apply_feature(GltfPbrValue feature, GltfPbrValue material, const GltfPbrContext& context) {
 ${features.map(({ handler }, index) => `    if (feature.number() == ${index}.0) return ${handler.cpp}(material${handler.contextParameter ? ", context" : ""});`).join("\n")}
     throw std::runtime_error("Unknown glTF material feature.");
 }
-GltfPbrValue gltf_pbr_material_features(GltfPbrValue document) {
+[[maybe_unused]] GltfPbrValue gltf_pbr_material_features(GltfPbrValue document) {
     auto result = GltfPbrValue::array({});
 ${features.map(({ trigger }, index) => `    if (${trigger.cpp}(document).truthy()) result.push(GltfPbrValue{${index}.0});`).join("\n")}
     return result;
