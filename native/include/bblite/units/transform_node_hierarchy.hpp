@@ -13,16 +13,17 @@
 namespace bbl::scene_detail {
 namespace {
 
-inline void set_scene_child_parent(Engine& engine, const TransformNodeChild& child,
-                                   const TransformNodeHandle& parent) {
+[[maybe_unused]] void set_scene_child_parent(Engine& engine, const TransformNodeChild& child,
+                                             const TransformNodeHandle& parent) {
     if (const auto* mesh = std::get_if<MeshHandle>(&child))
         set_mesh_transform_parent(engine, *mesh, parent);
     else
         set_transform_node_parent(engine, std::get<TransformNodeHandle>(child), parent);
 }
 
-inline void require_acyclic_transform_node_parent(const Engine& engine, TransformNodeHandle node,
-                                                  TransformNodeHandle parent) {
+[[maybe_unused]] void require_acyclic_transform_node_parent(const Engine& engine,
+                                                            TransformNodeHandle node,
+                                                            TransformNodeHandle parent) {
     if (node.value >= engine.transform_nodes.size()) {
         throw std::runtime_error("Invalid transform-node child handle.");
     }
@@ -45,8 +46,9 @@ inline void require_acyclic_transform_node_parent(const Engine& engine, Transfor
     }
 }
 
-inline void validate_transform_node_traversal(const Engine& engine, TransformNodeHandle node,
-                                              std::vector<bool>& active) {
+[[maybe_unused]] void validate_transform_node_traversal(const Engine& engine,
+                                                        TransformNodeHandle node,
+                                                        std::vector<bool>& active) {
     if (node.value >= engine.transform_nodes.size()) {
         throw std::runtime_error("Invalid transform-node handle.");
     }

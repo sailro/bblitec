@@ -31,7 +31,8 @@
 namespace bbl::gltf_detail {
 namespace {
 
-inline void set_gltf_camera_parent_world(CameraRecord& camera, const Matrix& parent_world) {
+[[maybe_unused]] void set_gltf_camera_parent_world(CameraRecord& camera,
+                                                   const Matrix& parent_world) {
     if (camera.has_parent_world && camera.parent_world == parent_world)
         return;
     camera.parent_world = parent_world;
@@ -39,7 +40,7 @@ inline void set_gltf_camera_parent_world(CameraRecord& camera, const Matrix& par
     dirty_camera_transform(camera);
 }
 
-inline void set_gltf_parent(std::vector<int>& parents, double child, double parent) {
+[[maybe_unused]] void set_gltf_parent(std::vector<int>& parents, double child, double parent) {
     if (!std::isfinite(child) || child < 0 || std::floor(child) != child ||
         child >= double(parents.size()) || !std::isfinite(parent) || parent < 0 ||
         std::floor(parent) != parent || parent >= double(parents.size()) ||
@@ -48,7 +49,7 @@ inline void set_gltf_parent(std::vector<int>& parents, double child, double pare
     parents.at(static_cast<std::size_t>(child)) = static_cast<int>(parent);
 }
 
-inline void validate_gltf_parents(const std::vector<int>& parents) {
+[[maybe_unused]] void validate_gltf_parents(const std::vector<int>& parents) {
     std::vector<std::uint8_t> states(parents.size());
     for (std::size_t start = 0; start < parents.size(); ++start) {
         auto node = static_cast<int>(start);
@@ -67,14 +68,14 @@ inline void validate_gltf_parents(const std::vector<int>& parents) {
 }
 
 /** EXT_lights_image_based's split-sum BRDF table, packaged as rgba16f. */
-inline std::vector<std::uint8_t> gltf_ibl_brdf_lut() {
+[[maybe_unused]] std::vector<std::uint8_t> gltf_ibl_brdf_lut() {
     return pal::read_binary_file(asset_path("gltf-ibl-brdf-lut.rgba16f"));
 }
 
-inline bool gltf_images_allow_zero_copy(const ts::ArrayBuffer& buffer,
-                                        const upstream::ParsedGlbContainer& container,
-                                        const std::vector<BufferViewInfo>& views,
-                                        const JsonArray& images) {
+[[maybe_unused]] bool gltf_images_allow_zero_copy(const ts::ArrayBuffer& buffer,
+                                                  const upstream::ParsedGlbContainer& container,
+                                                  const std::vector<BufferViewInfo>& views,
+                                                  const JsonArray& images) {
     const std::size_t buffer_bytes = buffer.byte_length();
     if (buffer_bytes == 0 || !buffer.shared_owner())
         return false;

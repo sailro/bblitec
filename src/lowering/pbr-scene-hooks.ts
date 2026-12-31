@@ -392,7 +392,7 @@ js::Set<PbrSceneHook> get_pbr_scene_hooks() {
 ${getBody}
 }
 // ${context.provenance(builderModule, "buildPbrRenderables")}
-void run_pbr_scene_hooks_impl(Scene& scene, const std::vector<MeshHandle>& meshes) {
+[[maybe_unused]] void run_pbr_scene_hooks_impl(Scene& scene, const std::vector<MeshHandle>& meshes) {
 ${dispatch}
 }
 ${lowerPbrTransmissionSelection(context)}

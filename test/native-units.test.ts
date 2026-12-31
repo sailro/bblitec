@@ -100,4 +100,11 @@ test("the helpers of one unit have internal linkage", () => {
         )
         .map(({ file }) => file.replace(/^.*\//, ""));
     assert.deepEqual(external, shared);
+    // `inline` raises the compiler's inlining threshold: the unit grows with every call.
+    const hinted = natives.flatMap(({ file, source }) =>
+        [...source.matchAll(/^namespace \{\n([^]*?)\n\} \/\/ namespace$/gm)]
+            .filter(([, body]) => /^inline /m.test(body!))
+            .map(() => file),
+    );
+    assert.deepEqual(hinted, []);
 });

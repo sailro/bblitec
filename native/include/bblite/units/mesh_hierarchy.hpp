@@ -15,17 +15,18 @@ namespace bbl::scene_detail {
 namespace {
 
 // A typed-array handle copy retains its view identity, including for const or temporary receivers.
-inline js::F32Array copy_hierarchy_binding_matrices(js::F32Array matrices, double target,
-                                                    double start, double end) {
+[[maybe_unused]] js::F32Array copy_hierarchy_binding_matrices(js::F32Array matrices, double target,
+                                                              double start, double end) {
     js::array_copy_within(matrices, target, start, end);
     return matrices;
 }
 
-inline void set_scene_child_parent(Engine& engine, MeshHandle child, MeshHandle parent) {
+[[maybe_unused]] void set_scene_child_parent(Engine& engine, MeshHandle child, MeshHandle parent) {
     set_mesh_transform_parent(engine, child, parent);
 }
 
-inline void require_acyclic_mesh_parent(const Engine& engine, MeshHandle child, MeshHandle parent) {
+[[maybe_unused]] void require_acyclic_mesh_parent(const Engine& engine, MeshHandle child,
+                                                  MeshHandle parent) {
     MeshHandle cursor = parent;
     std::size_t depth = 0;
     while (cursor.value < engine.meshes.size()) {
@@ -36,15 +37,15 @@ inline void require_acyclic_mesh_parent(const Engine& engine, MeshHandle child, 
     }
 }
 
-inline HierarchyInstancePoolRecord& hierarchy_instance_pool(Engine& engine,
-                                                            HierarchyInstancePoolHandle handle) {
+[[maybe_unused]] HierarchyInstancePoolRecord&
+hierarchy_instance_pool(Engine& engine, HierarchyInstancePoolHandle handle) {
     if (handle.value >= engine.hierarchy_instance_pools.size()) {
         throw std::runtime_error("Invalid hierarchy instance pool handle.");
     }
     return bbl::handle_at(engine.hierarchy_instance_pools, handle);
 }
 
-inline std::array<float, 16> hierarchy_instance_matrix(const std::vector<float>& matrix) {
+[[maybe_unused]] std::array<float, 16> hierarchy_instance_matrix(const std::vector<float>& matrix) {
     if (matrix.size() < 16) {
         throw std::runtime_error("Hierarchy instance matrix requires sixteen values.");
     }

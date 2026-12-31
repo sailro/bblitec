@@ -9,7 +9,7 @@
 namespace bbl::picking_detail {
 namespace {
 
-inline GpuPickerRecord& picker_record(Engine& engine, GpuPickerHandle picker) {
+[[maybe_unused]] GpuPickerRecord& picker_record(Engine& engine, GpuPickerHandle picker) {
     if (picker.value >= engine.gpu_pickers.size()) {
         throw std::runtime_error("Invalid GPU picker handle.");
     }

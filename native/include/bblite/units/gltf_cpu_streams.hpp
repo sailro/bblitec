@@ -31,7 +31,7 @@ struct PreparedMeshCpuStreams {
 
 // Validates one array and names its backing buffer in `buffer_views`, which
 // copy_gltf_cpu_stream_view fills: ahead of the load, or where it is hydrated.
-inline PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
+[[maybe_unused]] PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
     std::unordered_map<std::size_t, std::vector<std::uint8_t>>& buffer_views, std::size_t index,
     std::uint32_t component_type, const ts::ArrayBuffer& binary,
     const upstream::ParsedGlbContainer& container, const std::vector<BufferViewInfo>& views,
@@ -53,10 +53,11 @@ inline PreparedCpuAccessorRef prepare_gltf_cpu_accessor(
     return PreparedCpuAccessorRef{index, accessor.buffer_view, accessor.offset, accessor.count};
 }
 
-inline void copy_gltf_cpu_stream_view(std::vector<std::uint8_t>& target,
-                                      std::size_t buffer_view_index, const ts::ArrayBuffer& binary,
-                                      const upstream::ParsedGlbContainer& container,
-                                      const std::vector<BufferViewInfo>& views) {
+[[maybe_unused]] void copy_gltf_cpu_stream_view(std::vector<std::uint8_t>& target,
+                                                std::size_t buffer_view_index,
+                                                const ts::ArrayBuffer& binary,
+                                                const upstream::ParsedGlbContainer& container,
+                                                const std::vector<BufferViewInfo>& views) {
     const auto& view = views.at(buffer_view_index);
     const auto* start = binary.data() + container.bin_offset + view.offset;
     target.assign(start, start + view.length);

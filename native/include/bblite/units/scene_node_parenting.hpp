@@ -15,28 +15,29 @@
 namespace bbl::scene_detail {
 namespace {
 
-inline MeshRecord& scene_node_record(Engine& engine, MeshHandle node) {
+[[maybe_unused]] MeshRecord& scene_node_record(Engine& engine, MeshHandle node) {
     return bbl::handle_at(engine.meshes, node);
 }
 
-inline TransformNodeRecord& scene_node_record(Engine& engine, const TransformNodeHandle& node) {
+[[maybe_unused]] TransformNodeRecord& scene_node_record(Engine& engine,
+                                                        const TransformNodeHandle& node) {
     return bbl::handle_at(engine.transform_nodes, node);
 }
 
-inline bool is_scene_node(const Engine& engine, MeshHandle node) {
+[[maybe_unused]] bool is_scene_node(const Engine& engine, MeshHandle node) {
     return node.value < engine.meshes.size();
 }
 
-inline bool is_scene_node(const Engine& engine, const TransformNodeHandle& node) {
+[[maybe_unused]] bool is_scene_node(const Engine& engine, const TransformNodeHandle& node) {
     return node.value < engine.transform_nodes.size();
 }
 
-inline std::array<float, 16> scene_node_world(const Engine& engine, MeshHandle node) {
+[[maybe_unused]] std::array<float, 16> scene_node_world(const Engine& engine, MeshHandle node) {
     return upstream::mesh_world_matrix(engine, bbl::handle_at(engine.meshes, node));
 }
 
-inline std::array<float, 16> scene_node_world(const Engine& engine,
-                                              const TransformNodeHandle& node) {
+[[maybe_unused]] std::array<float, 16> scene_node_world(const Engine& engine,
+                                                        const TransformNodeHandle& node) {
     return upstream::transform_node_world(engine, node);
 }
 
@@ -75,19 +76,20 @@ std::optional<std::array<float, 16>> scene_node_local_matrix(Engine& engine, con
     return local;
 }
 
-inline void keep_scene_node_local_matrix(Engine& engine, MeshHandle node,
-                                         const std::array<float, 16>& local) {
+[[maybe_unused]] void keep_scene_node_local_matrix(Engine& engine, MeshHandle node,
+                                                   const std::array<float, 16>& local) {
     scene_node_record(engine, node).local_matrix = local;
 }
 
-inline void keep_scene_node_local_matrix(Engine& engine, const TransformNodeHandle& node,
-                                         const std::array<float, 16>& local) {
+[[maybe_unused]] void keep_scene_node_local_matrix(Engine& engine, const TransformNodeHandle& node,
+                                                   const std::array<float, 16>& local) {
     scene_node_record(engine, node).local_matrix.emplace(local.begin(), local.end());
 }
 
-inline void unlock_scene_node_local_matrix(Engine&, MeshHandle) {}
+[[maybe_unused]] void unlock_scene_node_local_matrix(Engine&, MeshHandle) {}
 
-inline void unlock_scene_node_local_matrix(Engine& engine, const TransformNodeHandle& node) {
+[[maybe_unused]] void unlock_scene_node_local_matrix(Engine& engine,
+                                                     const TransformNodeHandle& node) {
     scene_node_record(engine, node).local_matrix_locked = false;
 }
 
@@ -101,7 +103,7 @@ void remove_first_child_entry(Children& children, const Child& child) {
 
 // The public `children` arrays setParent keeps in step with the link. A
 // mesh's parent is in one of two tables, a transform node's in its own.
-inline void leave_parent_children(Engine& engine, MeshHandle child) {
+[[maybe_unused]] void leave_parent_children(Engine& engine, MeshHandle child) {
     const MeshRecord& record = scene_node_record(engine, child);
     if (TransformNodeRecord* parent = handle_find(engine.transform_nodes, record.transform_parent))
         remove_first_child_entry(parent->children, child);
@@ -109,7 +111,7 @@ inline void leave_parent_children(Engine& engine, MeshHandle child) {
         remove_first_child_entry(parent->children, child);
 }
 
-inline void leave_parent_children(Engine& engine, const TransformNodeHandle& child) {
+[[maybe_unused]] void leave_parent_children(Engine& engine, const TransformNodeHandle& child) {
     const TransformNodeHandle old_parent = scene_node_record(engine, child).parent;
     if (is_scene_node(engine, old_parent))
         remove_first_child_entry(scene_node_record(engine, old_parent).children, child);
@@ -147,18 +149,18 @@ void store_scene_node_parent(Engine& engine, MeshHandle child, const Parent& par
     record.outer_has_rotation_quaternion = false;
 }
 
-inline bool has_scene_node_parent(Engine& engine, const TransformNodeHandle& child,
-                                  const TransformNodeHandle& parent) {
+[[maybe_unused]] bool has_scene_node_parent(Engine& engine, const TransformNodeHandle& child,
+                                            const TransformNodeHandle& parent) {
     return scene_node_record(engine, child).parent == parent;
 }
 
-inline void store_scene_node_parent(Engine& engine, const TransformNodeHandle& child,
-                                    const TransformNodeHandle& parent) {
+[[maybe_unused]] void store_scene_node_parent(Engine& engine, const TransformNodeHandle& child,
+                                              const TransformNodeHandle& parent) {
     set_transform_node_parent(engine, child, parent);
 }
 
-inline std::array<float, 16> scene_node_matrix_product(const std::array<float, 16>& left,
-                                                       const std::array<float, 16>& right) {
+[[maybe_unused]] std::array<float, 16>
+scene_node_matrix_product(const std::array<float, 16>& left, const std::array<float, 16>& right) {
     std::array<float, 16> product{};
     upstream::mat4_multiply_into(product, 0, left, 0, right, 0);
     return product;

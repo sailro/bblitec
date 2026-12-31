@@ -11,8 +11,9 @@ namespace bbl {
 namespace {
 
 // Native representation of the pin's per-engine WeakMap<Engine, Set<Resource>>.
-inline void register_compute_resource(const std::shared_ptr<Engine>& engine,
-                                      const std::shared_ptr<ComputeStorageTexture>& resource) {
+[[maybe_unused]] void
+register_compute_resource(const std::shared_ptr<Engine>& engine,
+                          const std::shared_ptr<ComputeStorageTexture>& resource) {
     auto registry = engine->compute_storage_textures.lock();
     if (!registry) {
         registry = std::make_shared<ComputeStorageTextureRegistry>();

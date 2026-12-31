@@ -27,7 +27,7 @@ using namespace gltf_detail;
     throw std::runtime_error("loadGltf from bytes does not support " + what + ".");
 }
 
-inline bool gltf_has_entries(const ts::JsonValue& document, std::string_view key) {
+[[maybe_unused]] bool gltf_has_entries(const ts::JsonValue& document, std::string_view key) {
     return !gltf_array_or_empty(document, key).empty();
 }
 
@@ -44,7 +44,8 @@ bool gltf_primitive_any(const ts::JsonValue& document, const Predicate& predicat
     });
 }
 
-inline bool gltf_document_uses(const ts::JsonValue& document, std::string_view extension) {
+[[maybe_unused]] bool gltf_document_uses(const ts::JsonValue& document,
+                                         std::string_view extension) {
     return gltf_array_any(document, "extensionsUsed", [&](const ts::JsonValue& used) {
         return used.as_string_view() == extension;
     });
@@ -63,8 +64,9 @@ std::array<double, Lanes> gltf_lanes(const ts::JsonValue& node, std::string_view
     return lanes;
 }
 
-inline GltfPrimitiveStreams runtime_primitive_streams(const std::vector<AccessorInfo>& accessors,
-                                                      const ts::JsonValue& primitive) {
+[[maybe_unused]] GltfPrimitiveStreams
+runtime_primitive_streams(const std::vector<AccessorInfo>& accessors,
+                          const ts::JsonValue& primitive) {
     const ts::JsonValue attributes = required(primitive, "attributes");
     const auto stream = [&](const ts::JsonValue& owner, const char* name) -> const AccessorInfo* {
         const auto index = optional(owner, name);

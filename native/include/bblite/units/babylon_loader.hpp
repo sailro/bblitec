@@ -37,12 +37,13 @@ struct BabylonNodeMap {
     auto end() const { return entries.end(); }
 };
 
-inline std::size_t find_babylon_node(const BabylonNodeMap& nodes, const std::string& id) {
+[[maybe_unused]] std::size_t find_babylon_node(const BabylonNodeMap& nodes, const std::string& id) {
     const auto found = nodes.indices.find(id);
     return found != nodes.indices.end() ? nodes.entries.at(found->second).second : invalid_handle;
 }
 
-inline void set_babylon_node(BabylonNodeMap& nodes, const std::string& id, std::size_t node) {
+[[maybe_unused]] void set_babylon_node(BabylonNodeMap& nodes, const std::string& id,
+                                       std::size_t node) {
     const auto [found, inserted] = nodes.indices.try_emplace(id, nodes.entries.size());
     if (inserted)
         nodes.entries.emplace_back(id, node);
@@ -55,7 +56,8 @@ using Json = nlohmann::json;
 // The camera derivation's reads: the pinned parseBabylonCamera consumes the
 // JSON values as JavaScript numbers, so these stay double up to the record's
 // own stores instead of round-tripping through a float lane.
-inline double double_at(const Json& object, const char* name, std::size_t index, double fallback) {
+[[maybe_unused]] double double_at(const Json& object, const char* name, std::size_t index,
+                                  double fallback) {
     const auto values = object.find(name);
     return values != object.end() && values->is_array() && index < values->size() &&
                    (*values)[index].is_number()
@@ -67,8 +69,8 @@ inline double double_at(const Json& object, const char* name, std::size_t index,
 // rather than omitting it -- Sponza writes every unset id, texture slot and
 // parent that way -- so reading one has to treat null as absent instead of
 // asking nlohmann to convert it.
-inline std::string string_or(const Json& object, const char* name,
-                             std::string fallback = std::string{}) {
+[[maybe_unused]] std::string string_or(const Json& object, const char* name,
+                                       std::string fallback = std::string{}) {
     const auto found = object.find(name);
     return found != object.end() && found->is_string() ? found->get<std::string>() : fallback;
 }
@@ -78,7 +80,7 @@ inline std::string string_or(const Json& object, const char* name,
 // (`md.localMatrix && bakeLocalMatrix`, load-babylon.ts). A matrix that is
 // not sixteen numbers reaches arithmetic the pin runs over `undefined`,
 // which is refused here instead.
-inline std::array<double, 16> babylon_local_matrix(const Json& value) {
+[[maybe_unused]] std::array<double, 16> babylon_local_matrix(const Json& value) {
     std::array<double, 16> matrix{};
     if (!value.is_array() || value.size() != matrix.size() ||
         !std::all_of(value.begin(), value.end(),
@@ -94,9 +96,9 @@ inline std::array<double, 16> babylon_local_matrix(const Json& value) {
 // Project the linked source hierarchy into native records and traversal
 // order: a mesh keeps its own TRS and local vertices, and composes under its
 // parent nodes' world, which the pin's node hierarchy holds.
-inline void realize_babylon_hierarchy(Engine& engine, AssetRecord& asset,
-                                      const std::vector<BabylonHierarchyNode>& nodes,
-                                      const std::vector<std::size_t>& roots) {
+[[maybe_unused]] void realize_babylon_hierarchy(Engine& engine, AssetRecord& asset,
+                                                const std::vector<BabylonHierarchyNode>& nodes,
+                                                const std::vector<std::size_t>& roots) {
     std::vector<std::array<float, 16>> worlds(nodes.size());
     std::vector<std::uint8_t> state(nodes.size());
     const auto world = [&](auto&& self, std::size_t index) -> const std::array<float, 16>& {
@@ -137,7 +139,7 @@ inline void realize_babylon_hierarchy(Engine& engine, AssetRecord& asset,
     }
 }
 
-inline bool babylon_json_truthy(const Json& object, const char* key) {
+[[maybe_unused]] bool babylon_json_truthy(const Json& object, const char* key) {
     const auto found = object.find(key);
     if (found == object.end() || found->is_null())
         return false;
@@ -150,30 +152,30 @@ inline bool babylon_json_truthy(const Json& object, const char* key) {
     return true;
 }
 
-inline const Json& babylon_json_field(const Json& object, const char* key) {
+[[maybe_unused]] const Json& babylon_json_field(const Json& object, const char* key) {
     static const Json absent;
     const auto found = object.find(key);
     return found == object.end() ? absent : *found;
 }
 
-inline double babylon_json_length(const Json& object, const char* key) {
+[[maybe_unused]] double babylon_json_length(const Json& object, const char* key) {
     const auto& value = babylon_json_field(object, key);
     return value.is_array() ? static_cast<double>(value.size()) : 0.0;
 }
 
-inline Vec3d babylon_vec3(const std::array<double, 3>& values) {
+[[maybe_unused]] Vec3d babylon_vec3(const std::array<double, 3>& values) {
     return Vec3d{values[0], values[1], values[2]};
 }
 
-inline Color3d babylon_color3(const std::array<double, 3>& values) {
+[[maybe_unused]] Color3d babylon_color3(const std::array<double, 3>& values) {
     return Color3d{values[0], values[1], values[2]};
 }
 
-inline std::vector<float> babylon_f32(const Json& values) {
+[[maybe_unused]] std::vector<float> babylon_f32(const Json& values) {
     return values.get<std::vector<float>>();
 }
 
-inline std::vector<std::uint32_t> babylon_u32(const Json& values) {
+[[maybe_unused]] std::vector<std::uint32_t> babylon_u32(const Json& values) {
     std::vector<std::uint32_t> result;
     result.reserve(values.size());
     for (const auto& value : values)
@@ -210,11 +212,12 @@ std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& posi
     return store_geometry_record(engine, std::move(geometry));
 }
 
-inline std::size_t create_babylon_mesh(Engine& engine, std::vector<BabylonHierarchyNode>& nodes,
-                                       const std::string& name, const std::string& id,
-                                       MaterialHandle material, bool receives_shadows,
-                                       std::uint32_t geometry,
-                                       const upstream::TrsLanes& transform) {
+[[maybe_unused]] std::size_t create_babylon_mesh(Engine& engine,
+                                                 std::vector<BabylonHierarchyNode>& nodes,
+                                                 const std::string& name, const std::string& id,
+                                                 MaterialHandle material, bool receives_shadows,
+                                                 std::uint32_t geometry,
+                                                 const upstream::TrsLanes& transform) {
     MeshRecord mesh;
     mesh.name = name;
     mesh.id = id;
@@ -235,8 +238,8 @@ inline std::size_t create_babylon_mesh(Engine& engine, std::vector<BabylonHierar
     return index;
 }
 
-inline std::size_t create_babylon_container(std::vector<BabylonHierarchyNode>& nodes,
-                                            const upstream::TrsLanes& transform) {
+[[maybe_unused]] std::size_t create_babylon_container(std::vector<BabylonHierarchyNode>& nodes,
+                                                      const upstream::TrsLanes& transform) {
     const auto index = nodes.size();
     BabylonHierarchyNode node;
     node.transform = transform;
@@ -244,7 +247,7 @@ inline std::size_t create_babylon_container(std::vector<BabylonHierarchyNode>& n
     return index;
 }
 
-inline std::vector<std::string> babylon_material_ids(const Json& values) {
+[[maybe_unused]] std::vector<std::string> babylon_material_ids(const Json& values) {
     std::vector<std::string> result;
     result.reserve(values.size());
     for (const auto& value : values)

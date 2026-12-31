@@ -12,13 +12,13 @@
 namespace bbl {
 namespace {
 
-inline Engine::DeviceRecoveryState& recovery_state(Engine& engine) {
+[[maybe_unused]] Engine::DeviceRecoveryState& recovery_state(Engine& engine) {
     if (!engine.device_recovery)
         engine.device_recovery = std::make_shared<Engine::DeviceRecoveryState>();
     return *engine.device_recovery;
 }
 
-inline PlatformEventListeners<void(const GpuErrorEvent&)>&
+[[maybe_unused]] PlatformEventListeners<void(const GpuErrorEvent&)>&
 gpu_error_listeners(const GpuDeviceIdentity& device) {
     if (!device.engine)
         throw std::runtime_error("Invalid GPU device identity.");

@@ -12,11 +12,12 @@ struct DragStep {
     double distance = 0.0;
 };
 
-inline Vec3d drag_anchor(const Engine& engine, const EditGizmoRecord& drag) {
+[[maybe_unused]] Vec3d drag_anchor(const Engine& engine, const EditGizmoRecord& drag) {
     return bbl::handle_at(engine.transform_nodes, drag.root).position;
 }
 
-inline PointerDragHandle drag_pick(PointerDragDispatcher& state, const PickingInfo& info) {
+[[maybe_unused]] PointerDragHandle drag_pick(PointerDragDispatcher& state,
+                                             const PickingInfo& info) {
     if (!info.hit || info.picked_kind != PickedNodeKind::mesh)
         return {};
     for (const auto drag : state.drags) {
@@ -26,7 +27,7 @@ inline PointerDragHandle drag_pick(PointerDragDispatcher& state, const PickingIn
     return {};
 }
 
-inline void drag_clear_hover(PointerDragDispatcher& state) {
+[[maybe_unused]] void drag_clear_hover(PointerDragDispatcher& state) {
     if (state.hovered.value < state.engine->edit_gizmos.size()) {
         bbl::handle_at(state.engine->edit_gizmos, state.hovered).hovering = false;
         pointer_drag_hover(*state.engine, state.hovered, false);
@@ -34,7 +35,7 @@ inline void drag_clear_hover(PointerDragDispatcher& state) {
     state.hovered = {};
 }
 
-inline void drag_end(PointerDragDispatcher& state) {
+[[maybe_unused]] void drag_end(PointerDragDispatcher& state) {
     if (state.active.value < state.engine->edit_gizmos.size()) {
         bbl::handle_at(state.engine->edit_gizmos, state.active).dragging = false;
         pointer_drag_hover(*state.engine, state.active, false);

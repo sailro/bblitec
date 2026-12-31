@@ -35,7 +35,7 @@ template <typename T> js::TypedArray<T> retained_upload_stream(const js::TypedAr
     return source.owns_elements() ? source : source.copy_range(0, source.size());
 }
 
-inline js::F32Array retained_upload_stream(const std::optional<js::F32Array>& source) {
+[[maybe_unused]] js::F32Array retained_upload_stream(const std::optional<js::F32Array>& source) {
     return source ? retained_upload_stream(*source) : js::F32Array{};
 }
 
@@ -43,7 +43,8 @@ inline js::F32Array retained_upload_stream(const std::optional<js::F32Array>& so
 // generations own submitted buffers until topology rematching releases them.
 // retainMeshGeometry rewrites boundMin/boundMax from the new positions,
 // present when they fold a finite box.
-inline void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh, bool has_bounds) {
+[[maybe_unused]] void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh,
+                                                         bool has_bounds) {
     auto& record = bbl::handle_at(engine.meshes, mesh);
     record.has_bounds = has_bounds;
     record.bounds_min_override = {};

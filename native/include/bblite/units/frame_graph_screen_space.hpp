@@ -17,8 +17,8 @@ struct ScreenSpaceResetDecision {
     bool restart_phase = false;
 };
 
-inline Vec3d screen_space_light_direction(const Engine& engine,
-                                          const ScreenSpaceTaskOptions& task) {
+[[maybe_unused]] Vec3d screen_space_light_direction(const Engine& engine,
+                                                    const ScreenSpaceTaskOptions& task) {
     if (task.light_direction.light.value == invalid_handle) {
         return task.light_direction.value;
     }

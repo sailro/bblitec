@@ -325,13 +325,14 @@ struct GltfAnimationOverrideRows {
     }
 };
 
-inline GltfAnimationOverrideRows gltf_animation_override_rows(const Engine& engine,
-                                                              std::size_t asset_index) {
+[[maybe_unused]] GltfAnimationOverrideRows gltf_animation_override_rows(const Engine& engine,
+                                                                        std::size_t asset_index) {
     return {asset_index < engine.assets.size() ? &engine.assets[asset_index].bone_overrides
                                                : nullptr};
 }
 
-inline Matrix gltf_animation_matrix(const GltfAnimationFloats& values, std::size_t index) {
+[[maybe_unused]] Matrix gltf_animation_matrix(const GltfAnimationFloats& values,
+                                              std::size_t index) {
     Matrix result{};
     for (std::size_t lane = 0; lane < result.size(); ++lane)
         result[lane] = values.at(index * 16 + lane);
@@ -344,8 +345,8 @@ inline Matrix gltf_animation_matrix(const GltfAnimationFloats& values, std::size
 namespace bbl {
 namespace {
 
-inline BoneHandle gltf_bone_named(const std::unordered_map<std::string, BoneHandle>& bones,
-                                  const std::string& name) {
+[[maybe_unused]] BoneHandle
+gltf_bone_named(const std::unordered_map<std::string, BoneHandle>& bones, const std::string& name) {
     const auto found = bones.find(name);
     return found == bones.end() ? BoneHandle{} : found->second;
 }
@@ -356,8 +357,8 @@ inline BoneHandle gltf_bone_named(const std::unordered_map<std::string, BoneHand
 namespace bbl::gltf_detail {
 namespace {
 
-inline double weighted_mask_name_index(const std::vector<std::string>& names,
-                                       const std::string& name) {
+[[maybe_unused]] double weighted_mask_name_index(const std::vector<std::string>& names,
+                                                 const std::string& name) {
     const auto found = std::find(names.begin(), names.end(), name);
     return found == names.end() ? -1.0 : static_cast<double>(found - names.begin());
 }

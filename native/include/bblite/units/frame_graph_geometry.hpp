@@ -11,7 +11,7 @@
 namespace bbl::frame_graph_geometry_detail {
 namespace {
 
-inline FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
+[[maybe_unused]] FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
     if (handle.value >= engine.frame_tasks.size()) {
         throw std::runtime_error("Invalid frame task handle.");
     }
@@ -25,12 +25,12 @@ namespace bbl {
 namespace {
 
 // src/frame-graph/render-task-mesh-refresh.ts#enableRenderTaskMeshRefresh (src/frame-graph/render-task.ts#queueMesh)
-inline void order_render_task_generation(FrameTaskRecord& task) {
+[[maybe_unused]] void order_render_task_generation(FrameTaskRecord& task) {
     std::stable_partition(task.render_meshes.begin(), task.render_meshes.end(),
                           [](const RenderTaskMesh& entry) { return !entry.follows_material; });
 }
 
-inline void insert_render_task_mesh(FrameTaskRecord& task, RenderTaskMesh entry) {
+[[maybe_unused]] void insert_render_task_mesh(FrameTaskRecord& task, RenderTaskMesh entry) {
     if (task.record_state == FrameTaskRecordState::recorded) {
         order_render_task_generation(task);
         task.render_meshes.push_back(std::move(entry));

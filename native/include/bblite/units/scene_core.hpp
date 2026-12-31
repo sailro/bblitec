@@ -33,12 +33,12 @@ inline void erase_mesh_material_scene(MeshMaterialSceneOwners& owners,
 namespace bbl::scene_detail {
 namespace {
 
-inline void require_scene_engine(const Scene& scene) {
+[[maybe_unused]] void require_scene_engine(const Scene& scene) {
     if (!scene.engine)
         throw std::runtime_error("Scene is not associated with an engine.");
 }
 
-inline std::uint32_t material_family_bit(const Engine& engine, MeshHandle mesh) {
+[[maybe_unused]] std::uint32_t material_family_bit(const Engine& engine, MeshHandle mesh) {
     if (mesh.value >= engine.meshes.size())
         return 0;
     const MaterialHandle material = bbl::handle_at(engine.meshes, mesh).material;
@@ -48,7 +48,7 @@ inline std::uint32_t material_family_bit(const Engine& engine, MeshHandle mesh) 
     return bbl::material_family_bit(record);
 }
 
-inline std::uint32_t scene_material_families(const Scene& scene) {
+[[maybe_unused]] std::uint32_t scene_material_families(const Scene& scene) {
     std::uint32_t result = 0;
     if (scene.state->source_material_publication) {
         for (const auto& output : scene.state->material_outputs)
@@ -64,14 +64,14 @@ inline std::uint32_t scene_material_families(const Scene& scene) {
 
 // `list.splice(list.indexOf(mesh), 1)`: the first entry only, as the pin
 // removes it.
-inline void erase_first_mesh(std::vector<MeshHandle>& list, MeshHandle mesh) {
+[[maybe_unused]] void erase_first_mesh(std::vector<MeshHandle>& list, MeshHandle mesh) {
     const auto found = std::find(list.begin(), list.end(), mesh);
     if (found != list.end())
         list.erase(found);
 }
 
 /** Every scene task's share of removeMeshFromScene; whether a non-render entry went. */
-inline bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandle mesh) {
+[[maybe_unused]] bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandle mesh) {
     bool task_mesh_removed = false;
     for (const TaskHandle task_handle : scene.frame_passes()) {
         FrameTaskRecord& task = bbl::handle_at(engine.frame_tasks, task_handle);
@@ -88,7 +88,7 @@ inline bool remove_mesh_from_scene_tasks(Engine& engine, Scene& scene, MeshHandl
     return task_mesh_removed;
 }
 
-inline AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {
+[[maybe_unused]] AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {
     if (asset >= engine.assets.size()) {
         throw std::runtime_error("Invalid asset handle.");
     }

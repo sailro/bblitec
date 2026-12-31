@@ -80,7 +80,7 @@ export function lowerGltfDefaultSampler(
         ) +
         `
 TextureSamplerState gltf_project_sampler(const GltfPbrValue& descriptor);
-TextureSamplerState ${prefix}_state() {
+[[maybe_unused]] TextureSamplerState ${prefix}_state() {
     return gltf_project_sampler(${prefix}_descriptor());
 }`
     );

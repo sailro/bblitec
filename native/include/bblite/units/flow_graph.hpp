@@ -24,7 +24,7 @@ struct FlowGraphHost {
 // BBLITE_RUNTIME_TRACE, read the way the PAL reads it: the attach, each
 // pick the bridge takes and each node it dispatches print a line, so an
 // input replay can assert what a tap selected by name.
-inline bool flow_graph_trace_enabled() {
+[[maybe_unused]] bool flow_graph_trace_enabled() {
     static const bool enabled = [] {
         const std::string text = pal::environment_variable("BBLITE_RUNTIME_TRACE");
         return !text.empty() && text != "0" && text != "false" && text != "off";
@@ -52,7 +52,8 @@ struct FlowGraphMeshNode {
     std::size_t node;
 };
 
-inline std::optional<FlowGraphMeshNode> flow_graph_mesh_node(const Scene& scene, MeshHandle mesh) {
+[[maybe_unused]] std::optional<FlowGraphMeshNode> flow_graph_mesh_node(const Scene& scene,
+                                                                       MeshHandle mesh) {
     for (const auto& runtime : scene.state->flow_graphs) {
         const AssetRecord& asset = bbl::handle_at(scene.engine->assets, runtime->asset_scope);
         for (std::size_t index = 0; index < asset.meshes.size() && index < asset.mesh_nodes.size();
@@ -77,7 +78,8 @@ void for_each_pointer_runtime(const Scene& scene, AssetHandle asset, const Visit
 }
 
 // src/flow-graph/scene-flow-graph-pointer.ts#isFlowGraphMeshSelectable
-inline bool is_flow_graph_mesh_selectable(const Scene& scene, const FlowGraphMeshNode& owner) {
+[[maybe_unused]] bool is_flow_graph_mesh_selectable(const Scene& scene,
+                                                    const FlowGraphMeshNode& owner) {
     bool any = false;
     bool selectable = true;
     for_each_pointer_runtime(scene, owner.asset, [&](const FlowGraphRuntime& runtime) {

@@ -19,11 +19,13 @@
 namespace bbl::material_shader_detail {
 namespace {
 
-inline std::vector<std::string_view> shader_sampler_names(const upstream::ShaderVariantInfo& info) {
+[[maybe_unused]] std::vector<std::string_view>
+shader_sampler_names(const upstream::ShaderVariantInfo& info) {
     return {info.samplers.begin(), info.samplers.end()};
 }
 
-inline std::vector<std::string_view> shader_storage_names(const upstream::ShaderVariantInfo& info) {
+[[maybe_unused]] std::vector<std::string_view>
+shader_storage_names(const upstream::ShaderVariantInfo& info) {
     std::vector<std::string_view> names;
     for (const auto& slot : info.storage_buffers)
         names.emplace_back(slot.name);
@@ -34,7 +36,7 @@ inline std::vector<std::string_view> shader_storage_names(const upstream::Shader
 // `previous_names`) gave each name, else the source slot of that name, else
 // the view's own. `moved` takes each own entry's index in the view's lists
 // before, or invalid_handle.
-inline std::vector<std::uint32_t>
+[[maybe_unused]] std::vector<std::uint32_t>
 shader_view_table(const std::vector<std::string_view>& names,
                   const std::vector<std::string_view>& source_names,
                   const std::vector<std::string_view>& previous_names,
@@ -79,13 +81,14 @@ void move_own_shader_slots(std::vector<Value>& list, const std::vector<std::uint
 namespace bbl {
 namespace {
 
-inline ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state, std::string_view name) {
+[[maybe_unused]] ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state,
+                                                        std::string_view name) {
     return state.find_by_name(name);
 }
 
 // src/material/shader/enable-shader-material-uniform-caching.ts#writeCachedCustomUniforms
-inline void copy_shader_uniform_slot(const MaterialRecord& material,
-                                     const ShaderUniformSlot& slot) {
+[[maybe_unused]] void copy_shader_uniform_slot(const MaterialRecord& material,
+                                               const ShaderUniformSlot& slot) {
     const std::size_t lane_count = slot.value.size();
     if (slot.offset + lane_count > material.shader_uniform_values.size())
         throw std::out_of_range("Shader uniform snapshot offset exceeds buffer.");
